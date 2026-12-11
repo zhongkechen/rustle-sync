@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::time::{Duration, Instant};
+
+use anyhow::{ensure, Context, Result};
+use rustix::net::{self, sockopt, AddressFamily, SocketFlags, SocketType};
+
+use crate::bencode::{bytes, decode, dict, encode, int, Value};
+use crate::wire::PeerId;
+
+const PREFIX: &[u8] = b"RESSN\0";
+const PORT: u16 = 3838;
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 192, 0, 0);
+const ANNOUNCE: Duration = Duration::from_secs(3);
+
+pub(crate) fn interfaces() -> BTreeSet<(String, IpAddr)> {
+    let mut head = std::ptr::null_mut();
+    // getifaddrs returns an owned, null-terminated linked list on success.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return BTreeSet::new();
+    }
+    let mut current = head;
+    let mut addresses = BTreeSet::new();
+    // Each addr belongs to the list and its family specifies its layout.
+    unsafe {
+        while let Some(interface) = current.as_ref() {
+            current = interface.ifa_next;
+            if interface.ifa_flags & libc::IFF_UP as u32 == 0 || interface.ifa_name.is_null() {
+                continue;
+            }
+            let Some(address) = interface.ifa_addr.as_ref() else {
+                continue;
+            };
+            let ip = match i32::from(address.sa_family) {
+                libc::AF_INET => {
+                    let address = &*interface.ifa_addr.cast::<libc::sockaddr_in>();
+                    IpAddr::V4(Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()))
+                }
+                libc::AF_INET6 => {
+                    let address = &*interface.ifa_addr.cast::<libc::sockaddr_in6>();
+                    IpAddr::V6(Ipv6Addr::from(address.sin6_addr.s6_addr))
+                }
+                _ => continue,
+            };
+            let name = std::ffi::CStr::from_ptr(interface.ifa_name)
+                .to_string_lossy()
+                .into_owned();
+            addresses.insert((name, ip));
+        }
+        libc::freeifaddrs(head);
+    }
+    addresses
+}
+
+pub(crate) struct Lan {
+    rx: UdpSocket,
+    tx: UdpSocket,
+    targets: Vec<SocketAddr>,
+}
+
+impl Lan {
+    pub(crate) fn open(
+        mode: u8,
+        port: Option<u16>,
+        group: Option<Ipv4Addr>,
+        interface: Option<&str>,
+    ) -> Result<Self> {
+        let interface = match interface {
+            Some("lo") => Ipv4Addr::LOCALHOST,
+            Some(ip) => ip
+                .parse()
+                .ok()
+                .or_else(|| {
+                    interfaces().into_iter().find_map(|(name, address)| {
+                        if name == ip {
+                            if let IpAddr::V4(address) = address {
+                                return Some(address);
+                            }
+                        }
+                        None
+                    })
+                })
+                .context("bind_interface has no IPv4 address")?,
+            None => Ipv4Addr::UNSPECIFIED,
+        };
+        let port = port.unwrap_or(PORT);
+        let group = group.unwrap_or(GROUP);
+        ensure!(
+            (1..=3).contains(&mode) && port != 0 && group.is_multicast(),
+            "invalid IPv4 LAN configuration"
+        );
+        let fd = net::socket_with(
+            AddressFamily::INET,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        sockopt::set_socket_reuseaddr(&fd, true)?;
+        sockopt::set_socket_reuseport(&fd, true)?;
+        net::bind(&fd, &SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+        let rx = UdpSocket::from(fd);
+        rx.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let tx = UdpSocket::bind((interface, 0))?;
+        let mut targets = Vec::new();
+        if mode & 1 != 0 {
+            rx.join_multicast_v4(&group, &interface)?;
+            tx.set_multicast_ttl_v4(3)?;
+            tx.set_multicast_loop_v4(true)?;
+            sockopt::set_ip_multicast_if(&tx, &interface)?;
+            targets.push(SocketAddr::from((group, port)));
+        }
+        if mode & 2 != 0 {
+            tx.set_broadcast(true)?;
+            let broadcast = if interface.is_loopback() {
+                Ipv4Addr::new(127, 255, 255, 255)
+            } else {
+                Ipv4Addr::BROADCAST
+            };
+            targets.push(SocketAddr::from((broadcast, port)));
+        }
+        Ok(Self { rx, tx, targets })
+    }
+
+    pub(crate) fn open_v6(
+        port: Option<u16>,
+        group: Option<Ipv6Addr>,
+        interface: Option<&str>,
+    ) -> Result<Option<Self>> {
+        let port = port.unwrap_or(PORT);
+        let group = group.unwrap_or("ff08::f:5f:1c:6f".parse().expect("IPv6 LAN group"));
+        ensure!(
+            port != 0 && group.is_multicast(),
+            "invalid IPv6 LAN configuration"
+        );
+        let interfaces = fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+        let interfaces: BTreeSet<_> = interfaces
+            .lines()
+            .filter_map(|line| {
+                let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+                let (raw, index, name) = (*fields.first()?, *fields.get(1)?, *fields.get(5)?);
+                let octets: [u8; 16] = hex::decode(raw).ok()?.try_into().ok()?;
+                let address = Ipv6Addr::from(octets);
+                let index = u32::from_str_radix(index, 16).ok()?;
+                let matches = interface.map_or(!address.is_loopback(), |wanted| {
+                    wanted == name || wanted.parse::<Ipv6Addr>().ok() == Some(address)
+                });
+                matches.then_some((index, address.is_loopback()))
+            })
+            .collect();
+        if interfaces.is_empty() {
+            return Ok(None);
+        }
+        let fd = net::socket_with(
+            AddressFamily::INET6,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        sockopt::set_socket_reuseaddr(&fd, true)?;
+        sockopt::set_socket_reuseport(&fd, true)?;
+        sockopt::set_ipv6_v6only(&fd, true)?;
+        net::bind(&fd, &SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
+        let rx = UdpSocket::from(fd);
+        rx.set_read_timeout(Some(Duration::from_millis(250)))?;
+        rx.set_multicast_loop_v6(true)?;
+        sockopt::set_ipv6_multicast_hops(&rx, 3)?;
+        let mut targets = Vec::new();
+        for (index, loopback) in interfaces {
+            if rx.join_multicast_v6(&group, index).is_ok() {
+                targets.push(SocketAddr::V6(SocketAddrV6::new(group, port, 0, index)));
+            }
+            if loopback {
+                targets.push(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+            }
+        }
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            tx: rx.try_clone()?,
+            rx,
+            targets,
+        }))
+    }
+
+    pub(crate) fn run(
+        self,
+        local: PeerId,
+        peer_port: u16,
+        shares: impl Fn() -> Vec<Vec<u8>>,
+        discovered: impl Fn(&[u8], SocketAddr, PeerId),
+        running: impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut next_announce = Instant::now();
+        let mut recent = HashMap::new();
+        let mut packet = [0; 2048];
+        while running() {
+            if Instant::now() >= next_announce {
+                for chunk in shares().chunks(39) {
+                    let announcement = dict([
+                        ("m", bytes(b"ping")),
+                        ("peer", bytes(local)),
+                        ("port", int(peer_port.into())),
+                        ("shares", Value::List(chunk.iter().map(bytes).collect())),
+                    ]);
+                    let datagram = [PREFIX, &encode(&announcement)].concat();
+                    for target in &self.targets {
+                        let _ = self.tx.send_to(&datagram, target);
+                    }
+                }
+                next_announce = Instant::now() + ANNOUNCE;
+                recent.retain(|_, time: &mut Instant| time.elapsed() < ANNOUNCE);
+            }
+            let (length, mut source) = match self.rx.recv_from(&mut packet) {
+                Ok(packet) => packet,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let Some(ping) = packet[..length]
+                .strip_prefix(PREFIX)
+                .and_then(|payload| decode(payload).ok())
+            else {
+                continue;
+            };
+            let Some((remote, port, ids)) = announcement(&ping, local) else {
+                continue;
+            };
+            source.set_port(port);
+            if recent.len() >= 1024 {
+                continue;
+            }
+            for id in ids {
+                let Ok(id) = id.bytes() else { continue };
+                if matches!(id.len(), 20 | 32) {
+                    let key = (id.to_vec(), source, remote);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = recent.entry(key) {
+                        entry.insert(Instant::now());
+                        discovered(id, source, remote);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn announcement(ping: &Value, local: PeerId) -> Option<(PeerId, u16, &[Value])> {
+    if ping.data("m").ok()? != b"ping" {
+        return None;
+    }
+    let remote: PeerId = ping.data("peer").ok()?.try_into().ok()?;
+    let port = u16::try_from(ping.num("port").ok()?).ok()?;
+    if remote == local || port == 0 {
+        return None;
+    }
+    let shares = match ping.get("shares") {
+        Some(values) => values.list().ok()?,
+        None => std::slice::from_ref(ping.get("share")?),
+    };
+    (shares.len() <= 39).then_some((remote, port, shares))
+}

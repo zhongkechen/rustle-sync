@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::RwLock;
+
+use anyhow::{bail, ensure, Context, Result};
+use data_encoding::BASE32_NOPAD;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use openssl::hash::MessageDigest;
+use openssl::pkey::{PKey, Private};
+use openssl::rsa::{Padding, Rsa};
+use openssl::sign::{RsaPssSaltlen, Signer as RsaSigner, Verifier};
+use openssl::ssl::{Ssl, SslContextBuilder, SslMethod, SslStream, SslVerifyMode, SslVersion};
+use openssl::x509::X509;
+use sha3::{Digest, Keccak256};
+
+use crate::bencode::{bytes, decode, dict, encode, int, Value};
+use crate::crypto::{random, sha1};
+use crate::folder::save;
+use crate::wire::PeerId;
+
+mod acl;
+mod certificate;
+
+pub(crate) use acl::{entry_digest, entry_id};
+use acl::{signed_record, Acl};
+use certificate::{certificate, certificate_id, parse_rsa, verify_access};
+
+type UserId = [u8; 32];
+
+pub(crate) fn keccak(data: &[u8]) -> UserId {
+    Keccak256::digest(data).into()
+}
+
+#[derive(Clone)]
+pub(crate) struct Invitation {
+    pub(crate) share: [u8; 32],
+    pub(crate) secret: [u8; 20],
+}
+
+impl Invitation {
+    pub(crate) fn parse(link: &str) -> Result<Self> {
+        ensure!(
+            link.len() <= 8192,
+            "advanced invitation exceeds the size limit"
+        );
+        let url = url::Url::parse(link)?;
+        let fields = match url.scheme() {
+            "https"
+                if url.host_str() == Some("link.resilio.com")
+                    && url.username().is_empty()
+                    && url.password().is_none() =>
+            {
+                url.fragment().context("missing invitation fragment")?
+            }
+            "rslsync" | "btsync" => link
+                .split_once("://")
+                .context("invalid invitation")?
+                .1
+                .trim_start_matches(['?', '#']),
+            _ => bail!("expected an advanced invitation"),
+        };
+        let mut values = BTreeMap::new();
+        for (name, value) in url::form_urlencoded::parse(fields.as_bytes()).take(17) {
+            ensure!(
+                values.insert(name, value).is_none(),
+                "duplicate advanced invitation field"
+            );
+        }
+        ensure!(
+            values.len() <= 16 && values.get("t").is_some_and(|value| value == "2"),
+            "invalid advanced invitation fields"
+        );
+        let share = values.get("s").context("missing advanced share")?;
+        let secret = values
+            .get("i")
+            .and_then(|value| value.strip_prefix('C'))
+            .context("missing advanced invitation secret")?;
+        Ok(Self {
+            share: parse_base32(share)?,
+            secret: parse_base32(secret)?,
+        })
+    }
+
+    pub(crate) fn link(&self, name: &str) -> String {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query
+            .append_pair("f", name)
+            .append_pair("t", "2")
+            .append_pair("s", &BASE32_NOPAD.encode(&self.share))
+            .append_pair("i", &format!("C{}", BASE32_NOPAD.encode(&self.secret)))
+            .append_pair("v", "3.1")
+            .append_pair("a", "2");
+        format!("https://link.resilio.com/#{}", query.finish())
+    }
+
+    pub(crate) fn id(&self) -> [u8; 20] {
+        sha1(&[&self.secret])
+    }
+}
+
+fn denial_message(share: &[u8], invite_id: &[u8], user: &UserId) -> Vec<u8> {
+    [
+        b"rustle-sync advanced denial v1\0".as_slice(),
+        share,
+        invite_id,
+        user.as_slice(),
+    ]
+    .concat()
+}
+
+pub(crate) fn verify_denial(
+    reply: &Value,
+    share: &[u8],
+    secret: &[u8],
+    user: &UserId,
+) -> Result<()> {
+    let root = reply.data("root_cert")?;
+    ensure!(
+        keccak(root).as_slice() == share,
+        "denial does not match the invited share"
+    );
+    let public = X509::from_der(root)?.public_key()?;
+    let mut verifier = Verifier::new(MessageDigest::sha256(), &public)?;
+    verifier.set_rsa_padding(Padding::PKCS1_PSS)?;
+    verifier.set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))?;
+    verifier.set_rsa_mgf1_md(MessageDigest::sha256())?;
+    verifier.update(&denial_message(share, &sha1(&[secret]), user))?;
+    ensure!(
+        verifier.verify(reply.data("signature")?)?,
+        "invalid enrollment denial signature"
+    );
+    Ok(())
+}
+
+fn parse_base32<const N: usize>(text: &str) -> Result<[u8; N]> {
+    let value = BASE32_NOPAD.decode(text.as_bytes())?;
+    ensure!(
+        BASE32_NOPAD.encode(&value) == text,
+        "invalid Base32 encoding"
+    );
+    value.try_into().ok().context("invalid Base32 length")
+}
+
+pub(crate) struct Identity {
+    name: Vec<u8>,
+    access: PKey<Private>,
+    authority: PKey<Private>,
+    file: SigningKey,
+    pub(crate) user: UserId,
+    keys: Value,
+}
+
+impl Identity {
+    pub(crate) fn create(name: &[u8]) -> Result<Self> {
+        Self::new(name, Rsa::generate(2048)?, Rsa::generate(2048)?, random())
+    }
+
+    pub(crate) fn load(data: &Value) -> Result<Self> {
+        Self::new(
+            data.data("name")?,
+            Rsa::private_key_from_der(data.data("access")?)?,
+            Rsa::private_key_from_der(data.data("authority")?)?,
+            data.data("file")?.try_into()?,
+        )
+    }
+
+    fn new(
+        name: &[u8],
+        access: Rsa<Private>,
+        authority: Rsa<Private>,
+        seed: [u8; 32],
+    ) -> Result<Self> {
+        let file = SigningKey::from_bytes(&seed);
+        let keys = dict([
+            ("access", bytes(access.public_key_to_der_pkcs1()?)),
+            ("authority", bytes(authority.public_key_to_der_pkcs1()?)),
+            ("file", bytes(file.verifying_key().to_bytes())),
+        ]);
+        let user = validate_identity(name, &keys)?;
+        Ok(Self {
+            name: name.to_vec(),
+            access: PKey::from_rsa(access)?,
+            authority: PKey::from_rsa(authority)?,
+            file,
+            user,
+            keys,
+        })
+    }
+
+    pub(crate) fn private(&self) -> Result<Value> {
+        Ok(dict([
+            ("name", bytes(&self.name)),
+            ("access", bytes(self.access.rsa()?.private_key_to_der()?)),
+            (
+                "authority",
+                bytes(self.authority.rsa()?.private_key_to_der()?),
+            ),
+            ("file", bytes(self.file.to_bytes())),
+        ]))
+    }
+
+    pub(crate) fn public(&self) -> Value {
+        dict([
+            ("name", bytes(&self.name)),
+            ("public_keys", self.keys.clone()),
+        ])
+    }
+
+    pub(crate) fn denial(&self, root: &[u8], invite_id: &[u8], user: &UserId) -> Result<Value> {
+        let mut signer = RsaSigner::new(MessageDigest::sha256(), &self.authority)?;
+        signer.set_rsa_padding(Padding::PKCS1_PSS)?;
+        signer.set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))?;
+        signer.set_rsa_mgf1_md(MessageDigest::sha256())?;
+        signer.update(&denial_message(&keccak(root), invite_id, user))?;
+        Ok(dict([
+            ("m", bytes(b"denied")),
+            ("root_cert", bytes(root)),
+            ("signature", bytes(signer.sign_to_vec()?)),
+        ]))
+    }
+
+    pub(crate) fn enroll_owner(&self, peer: PeerId) -> Result<Value> {
+        let root = certificate(self.user, &self.authority, None, &self.authority, true)?;
+        let issuer = certificate_id(root.subject_name())?;
+        let access = certificate(self.user, &self.access, Some(&root), &self.authority, false)?;
+        let acl = Acl::new([
+            signed_record(
+                &self.authority,
+                issuer,
+                peer,
+                3,
+                1,
+                0,
+                None,
+                [("cert", bytes(root.to_der()?))],
+            )?,
+            signed_record(
+                &self.authority,
+                issuer,
+                peer,
+                1,
+                1,
+                0,
+                None,
+                [
+                    ("name", bytes(&self.name)),
+                    ("public_keys", self.keys.clone()),
+                ],
+            )?,
+            signed_record(
+                &self.authority,
+                issuer,
+                peer,
+                2,
+                1,
+                0,
+                None,
+                [("id", bytes(random::<8>())), ("user", bytes(self.user))],
+            )?,
+        ])?;
+        Ok(dict([
+            ("root_cert", bytes(root.to_der()?)),
+            ("access_cert", bytes(access.to_der()?)),
+            ("acl", Value::List(acl.records())),
+        ]))
+    }
+}
+
+pub(crate) fn validate_identity(name: &[u8], keys: &Value) -> Result<UserId> {
+    ensure!(
+        (1..=1024).contains(&name.len()) && keys.map()?.len() == 3,
+        "invalid advanced identity"
+    );
+    parse_rsa(keys.data("access")?)?;
+    parse_rsa(keys.data("authority")?)?;
+    VerifyingKey::from_bytes(keys.data("file")?.try_into()?)?;
+    Ok(keccak(&encode(keys)))
+}
+
+pub(crate) struct Advanced {
+    pub(crate) share: [u8; 32],
+    pub(crate) identity: std::sync::Arc<Identity>,
+    pub(crate) owner: UserId,
+    root: X509,
+    access: X509,
+    file: PathBuf,
+    state: RwLock<(Acl, bool)>,
+}
+
+impl Advanced {
+    pub(crate) fn load(
+        identity: std::sync::Arc<Identity>,
+        enrollment: &Value,
+        pinned: Option<UserId>,
+        file: PathBuf,
+    ) -> Result<Self> {
+        let root_der = enrollment.data("root_cert")?;
+        let share = keccak(root_der);
+        ensure!(
+            pinned.is_none_or(|pinned| pinned == share),
+            "advanced enrollment root differs from invitation"
+        );
+        let root = X509::from_der(root_der)?;
+        let access = X509::from_der(enrollment.data("access_cert")?)?;
+        let owner = certificate_id(root.subject_name())?[..32].try_into()?;
+        ensure!(
+            verify_access(&root, &access)? == identity.user
+                && access.public_key()?.public_eq(&identity.access),
+            "advanced enrollment differs from local identity"
+        );
+        let original = Acl::verified(enrollment.field("acl")?.list()?, &root)?;
+        ensure!(
+            original.member(&identity.user).is_some(),
+            "advanced enrollment omits the local identity"
+        );
+        let state = match fs::read(&file) {
+            Ok(data) => {
+                let value = decode(&data)?;
+                let acl = Acl::verified(value.field("acl")?.list()?, &root)?;
+                original.check_update(&acl)?;
+                (acl, value.number_or("revoked", 0)? != 0)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (original, false),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            share,
+            identity,
+            owner,
+            root,
+            access,
+            file,
+            state: RwLock::new(state),
+        })
+    }
+
+    fn save(&self, acl: &Acl, revoked: bool) -> Result<()> {
+        save(
+            &self.file,
+            &encode(&dict([
+                ("acl", Value::List(acl.records())),
+                ("revoked", int(revoked as usize)),
+            ])),
+        )
+    }
+
+    pub(crate) fn role(&self) -> &'static str {
+        self.role_for(&self.identity.user)
+    }
+
+    pub(crate) fn role_for(&self, user: &UserId) -> &'static str {
+        let state = self.state.read().unwrap();
+        if self.owner == *user {
+            "owner"
+        } else if (state.1 && self.identity.user == *user) || !state.0.active(user) {
+            "revoked"
+        } else if state.0.write_since(user).is_some() {
+            "write"
+        } else {
+            "read"
+        }
+    }
+
+    pub(crate) fn mark_revoked(&self) -> Result<()> {
+        let mut state = self.state.write().unwrap();
+        self.save(&state.0, true)?;
+        state.1 = true;
+        Ok(())
+    }
+
+    pub(crate) fn can_write(&self) -> bool {
+        matches!(self.role(), "owner" | "write")
+    }
+
+    pub(crate) fn write_since(&self) -> Option<i64> {
+        let state = self.state.read().unwrap();
+        (!state.1)
+            .then(|| state.0.write_since(&self.identity.user))
+            .flatten()
+    }
+
+    pub(crate) fn sign(&self, main: &mut Value) -> Result<Signature> {
+        let since = self
+            .write_since()
+            .context("no local advanced write grant")?;
+        ensure!(
+            main.num("time")? >= since,
+            "manifest predates the write grant"
+        );
+        main.put("user", bytes(self.identity.user));
+        Ok(self.identity.file.sign(&encode(main)))
+    }
+
+    pub(crate) fn verify(&self, entry: &Value) -> Result<()> {
+        let state = self.state.read().unwrap();
+        let main = entry.field("main")?;
+        let signature = entry.data("sig")?;
+        let public = state.0.manifest_key(main, signature)?;
+        public.verify_strict(&encode(main), &Signature::from_slice(signature)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn active(&self, user: &UserId) -> bool {
+        self.state.read().unwrap().0.active(user)
+    }
+
+    pub(crate) fn records(&self) -> Vec<Value> {
+        self.state.read().unwrap().0.records()
+    }
+
+    pub(crate) fn hash(&self) -> [u8; 20] {
+        self.state.read().unwrap().0.hash
+    }
+
+    pub(crate) fn hashes(&self) -> BTreeMap<Vec<u8>, [u8; 20]> {
+        self.state.read().unwrap().0.hashes()
+    }
+
+    pub(crate) fn entries(&self, ids: &[Value]) -> Result<Vec<Value>> {
+        let state = self.state.read().unwrap();
+        ids.iter().map(|id| state.0.record(id.bytes()?)).collect()
+    }
+
+    pub(crate) fn accept(&self, entries: &[Value], expected: Option<&[u8]>) -> Result<()> {
+        let mut state = self.state.write().unwrap();
+        let new = match expected {
+            Some(hash) => {
+                let new = Acl::verified(entries, &self.root)?;
+                ensure!(
+                    new.hash == hash,
+                    "advanced ACL differs from the advertised digest"
+                );
+                new
+            }
+            None => state.0.merged(entries, &self.root)?,
+        };
+        if new.hash != state.0.hash {
+            state.0.check_update(&new)?;
+            self.save(&new, state.1)?;
+            state.0 = new;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_member(
+        &self,
+        peer: PeerId,
+        user: UserId,
+        role: &str,
+        identity: Option<&Value>,
+        prior: Vec<Value>,
+    ) -> Result<Option<Vec<u8>>> {
+        ensure!(
+            self.owner == self.identity.user && self.owner != user,
+            "advanced change requires the owner and a different member"
+        );
+        let mut state = self.state.write().unwrap();
+        let previous = state.0.member(&user);
+        let authority = &self.identity.authority;
+        let issuer = certificate_id(self.root.subject_name())?;
+        let mut records = Vec::new();
+        if let Some(identity) = identity {
+            let name = identity.data("name")?;
+            let keys = identity.field("public_keys")?;
+            ensure!(
+                user == validate_identity(name, keys)? && role != "revoked",
+                "invalid enrollment identity"
+            );
+            if previous.is_none() {
+                records.push(signed_record(
+                    authority,
+                    issuer,
+                    peer,
+                    1,
+                    1,
+                    0,
+                    None,
+                    [("name", bytes(name)), ("public_keys", keys.clone())],
+                )?);
+            }
+        }
+        if let Some(previous) = previous {
+            ensure!(
+                previous.num("state")? == 1,
+                "advanced member has been revoked"
+            );
+            if role == "revoked" {
+                records.push(signed_record(
+                    authority,
+                    issuer,
+                    peer,
+                    1,
+                    2,
+                    crate::folder::now(),
+                    Some(previous),
+                    [
+                        ("name", bytes(previous.data("name")?)),
+                        ("public_keys", previous.field("public_keys")?.clone()),
+                    ],
+                )?);
+            }
+        } else {
+            ensure!(identity.is_some(), "unknown advanced member");
+        }
+        let grants: Vec<_> = state.0.active_grants(&user).collect();
+        if role == "write" && grants.is_empty() {
+            records.push(signed_record(
+                authority,
+                issuer,
+                peer,
+                2,
+                1,
+                crate::folder::now(),
+                None,
+                [("id", bytes(random::<8>())), ("user", bytes(user))],
+            )?);
+        }
+        if role != "write" {
+            for grant in grants {
+                records.push(signed_record(
+                    authority,
+                    issuer,
+                    peer,
+                    2,
+                    2,
+                    crate::folder::now(),
+                    Some(grant),
+                    [
+                        ("id", bytes(grant.data("id")?)),
+                        ("user", bytes(user)),
+                        ("valid_signatures", Value::List(prior.clone())),
+                    ],
+                )?);
+            }
+        }
+        let access = identity
+            .map(|identity| -> Result<_> {
+                let public = parse_rsa(identity.field("public_keys")?.data("access")?)?;
+                Ok(certificate(user, &public, Some(&self.root), authority, false)?.to_der()?)
+            })
+            .transpose()?;
+        let next = state.0.merged(&records, &self.root)?;
+        state.0.check_update(&next)?;
+        self.save(&next, state.1)?;
+        state.0 = next;
+        Ok(access)
+    }
+
+    pub(crate) fn tls(
+        &self,
+        socket: TcpStream,
+        server: bool,
+    ) -> Result<(SslStream<TcpStream>, UserId)> {
+        let mut config = SslContextBuilder::new(SslMethod::tls())?;
+        config.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        config.set_certificate(&self.access)?;
+        config.set_private_key(&self.identity.access)?;
+        config.check_private_key()?;
+        config.cert_store_mut().add_cert(self.root.clone())?;
+        config.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+        let ssl = Ssl::new(&config.build())?;
+        let stream = if server {
+            ssl.accept(socket)?
+        } else {
+            ssl.connect(socket)?
+        };
+        let peer = stream
+            .ssl()
+            .peer_certificate()
+            .context("advanced peer has no access certificate")?;
+        let user = verify_access(&self.root, &peer)?;
+        let state = self.state.read().unwrap();
+        let member = state
+            .0
+            .member(&user)
+            .context("unknown advanced TLS identity")?;
+        let key = parse_rsa(member.field("public_keys")?.data("access")?)?;
+        ensure!(
+            peer.public_key()?.public_eq(&key) && (server || state.0.active(&user)),
+            "advanced TLS identity is unauthorized"
+        );
+        Ok((stream, user))
+    }
+}

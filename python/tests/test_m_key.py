@@ -1,0 +1,251 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Unit, multi-device linking, HTTP API tests for M keys."""
+
+from pathlib import Path
+import socket
+from tempfile import TemporaryDirectory
+import time
+import unittest
+
+from rustle_sync import Client
+from rustle_sync.daemon import Node
+from rustle_sync.master import (
+    build_device_info, generate_identity, peer_id_base32, peer_id_from_base32,
+    read_master_directory, write_bencode_atomic,
+)
+from rustle_sync.protocol import StandardKey
+from rustle_sync.store import Store
+
+
+def wait_until(predicate, timeout=15.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval)
+    return predicate()
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class MKeyCryptoAndSchemaTests(unittest.TestCase):
+    def test_m_key_derivation_matches_sync_secret_v3(self):
+        m_key = StandardKey.generate(master=True)
+        self.assertEqual(m_key.kind, "M")
+        self.assertEqual(len(m_key.key), 33)
+        self.assertTrue(m_key.is_master)
+        self.assertTrue(m_key.encrypted)
+        self.assertFalse(m_key.is_ciphertext_only)
+        self.assertEqual(m_key.version, 3)
+        self.assertEqual(m_key.digest_size, 20)
+        self.assertIsNotNone(m_key.signer)
+        self.assertEqual(len(m_key.enc_key), 16)
+        self.assertEqual(len(m_key.password), 20)
+        self.assertEqual(len(m_key.share), 20)
+
+        # Identical SyncSecret_v3 cryptography to D with the same 20-byte body
+        d_equiv = StandardKey(b"D" + m_key.key[1:])
+        self.assertEqual(m_key.public, d_equiv.public)
+        self.assertEqual(m_key.password, d_equiv.password)
+        self.assertEqual(m_key.enc_key, d_equiv.enc_key)
+        self.assertEqual(m_key.share, d_equiv.share)
+        self.assertEqual(m_key.read_key, d_equiv.read_key)
+        self.assertEqual(m_key.encrypt_key, d_equiv.encrypt_key)
+        self.assertTrue(m_key.read_key.startswith("E"))
+        self.assertTrue(m_key.encrypt_key.startswith("F"))
+
+        with self.assertRaises(ValueError):
+            StandardKey("M" + "A" * 20)
+        with self.assertRaises(ValueError):
+            StandardKey.generate(master=True, version=4)
+
+    def test_identity_and_device_info_schema(self):
+        pid = bytes(range(20))
+        b32 = peer_id_base32(pid)
+        self.assertEqual(len(b32), 32)
+        self.assertEqual(peer_id_from_base32(b32), pid)
+
+        ident = generate_identity("Alice Sync")
+        self.assertEqual(ident[b"name"], b"Alice Sync")
+        self.assertEqual(set(ident[b"public_keys"].keys()), {b"access", b"authority", b"file"})
+        self.assertEqual(set(ident[b"private_keys"].keys()), {b"access", b"authority", b"file"})
+        self.assertEqual(len(ident[b"public_keys"][b"file"]), 32)
+        self.assertEqual(len(ident[b"private_keys"][b"file"]), 32)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_bencode_atomic(root / "identity.dat", ident)
+            info = build_device_info(pid, "Workstation", def_mode=2, storage_path=root)
+            write_bencode_atomic(root / "devices" / b32 / "info.dat", info)
+            read_ident, devices, ads = read_master_directory(root)
+            self.assertEqual(read_ident[b"name"], b"Alice Sync")
+            self.assertIn(b32, devices)
+            self.assertEqual(devices[b32][b"name"], b"Workstation")
+            self.assertEqual(devices[b32][b"def_mode"], 2)
+            self.assertEqual(ads, {})
+
+
+class MKeyIntegrationTests(unittest.TestCase):
+    def _start_node(self, root, name, **extra):
+        store_dir = root / f"{name}.store"
+        default_dir = root / f"{name}.default"
+        default_dir.mkdir(exist_ok=True)
+        store = Store(store_dir)
+        node = Node(store, {
+            "device_name": name,
+            "listening_address": "127.0.0.1",
+            "listening_port": 0,
+            "folders_storage_path": str(default_dir),
+            "folder_rescan_interval": 0.2,
+            "enable_utp": False,
+            **extra,
+        })
+        node.start()
+        return store, node, default_dir
+
+    def test_direct_client_operations_with_m_key(self):
+        key_m = StandardKey.generate(master=True)
+        key_e = StandardKey(key_m.read_key)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_dir = root / "m_srv"
+            srv_dir.mkdir()
+            (srv_dir / "note.txt").write_bytes(b"secret master payload")
+            store, node, _ = self._start_node(root, "m-direct")
+            try:
+                node.add_folder(str(srv_dir), key_m, searchlan=False, force=True)
+                self.assertTrue(wait_until(
+                    lambda: len(next(iter(node.folders.values())).records) >= 1,
+                    timeout=10,
+                ))
+
+                ro = Client("127.0.0.1", node.peer_port, key_e.key)
+                self.assertEqual([f.path for f in ro.list_files()], ["note.txt"])
+                out = root / "pulled"
+                self.assertEqual(ro.pull(out), 1)
+                self.assertEqual((out / "note.txt").read_bytes(), b"secret master payload")
+
+                rw = Client("127.0.0.1", node.peer_port, key_m.key)
+                up = root / "up.txt"
+                up.write_bytes(b"uploaded via M key")
+                self.assertTrue(rw.publish(up, remote_path="added.txt"))
+                self.assertTrue(wait_until(
+                    lambda: (srv_dir / "added.txt").is_file()
+                    and (srv_dir / "added.txt").read_bytes() == b"uploaded via M key",
+                    timeout=10,
+                ))
+                self.assertEqual(rw.delete("added.txt"), 1)
+                self.assertTrue(wait_until(lambda: not (srv_dir / "added.txt").exists(), timeout=10))
+            finally:
+                node.close()
+                store.close()
+
+    def test_multi_device_master_linking_and_folder_propagation(self):
+        """Device A creates an M identity; Device B (mode=2) auto-syncs shares; Device C (mode=0) sees disconnected."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s_a, n_a, _ = self._start_node(root, "dev-a")
+            s_b, n_b, def_b = self._start_node(root, "dev-b")
+            s_c, n_c, _ = self._start_node(root, "dev-c")
+            try:
+                # 1. Device A initializes new identity (M key)
+                st_a = n_a.init_master_folder(identity_name="Team Identity", searchlan=False, defaultsynclevel=2)
+                self.assertTrue(st_a["active"])
+                self.assertEqual(st_a["status"], 2)
+                self.assertEqual(st_a["identity_name"], "Team Identity")
+                m_secret = st_a["secret"]
+                self.assertTrue(m_secret.startswith("M"))
+                # Master folder is a hidden service folder (not in user folders)
+                self.assertEqual(len(n_a.folders), 0)
+
+                # 2. Device B joins with mode=2 (full sync) and Device C joins with mode=0 (disconnected)
+                n_b.init_master_folder(
+                    secret=m_secret, hosts=[f"127.0.0.1:{n_a.peer_port}"],
+                    searchlan=False, defaultsynclevel=2,
+                )
+                n_c.init_master_folder(
+                    secret=m_secret, hosts=[f"127.0.0.1:{n_a.peer_port}"],
+                    searchlan=False, defaultsynclevel=0,
+                )
+
+                # Wait until identity.dat & all 3 devices converge
+                self.assertTrue(wait_until(
+                    lambda: (
+                        n_b.master_status()["status"] == 2
+                        and n_b.master_status()["identity_name"] == "Team Identity"
+                        and n_c.master_status()["status"] == 2
+                        and n_c.master_status()["identity_name"] == "Team Identity"
+                        and len(n_a.master_devices()) == 3
+                        and len(n_b.master_devices()) == 3
+                    ),
+                    timeout=15,
+                ))
+
+                # 3. Device A adds a G/H share and a D/E/F encrypted share
+                dir_g = root / "a_docs_gh"
+                dir_d = root / "a_vault_def"
+                dir_g.mkdir()
+                dir_d.mkdir()
+                (dir_g / "plan.txt").write_bytes(b"propagated G/H share content")
+                (dir_d / "cipher.txt").write_bytes(b"propagated D/E/F encrypted content")
+
+                n_a.add_folder(str(dir_g), StandardKey.generate(version=4), name="docs-gh", searchlan=False, force=True)
+                n_a.add_folder(str(dir_d), StandardKey.generate(encrypted=True), name="vault-def", searchlan=False, force=True)
+
+                # Device B (defaultsynclevel=2) automatically creates & syncs BOTH shares and their contents!
+                self.assertTrue(wait_until(
+                    lambda: (
+                        (def_b / "docs-gh" / "plan.txt").is_file()
+                        and (def_b / "docs-gh" / "plan.txt").read_bytes() == b"propagated G/H share content"
+                        and (def_b / "vault-def" / "cipher.txt").is_file()
+                        and (def_b / "vault-def" / "cipher.txt").read_bytes() == b"propagated D/E/F encrypted content"
+                    ),
+                    timeout=20,
+                ))
+
+                # Device C (defaultsynclevel=0) automatically sees BOTH shares as disconnected (path=None)
+                self.assertTrue(wait_until(
+                    lambda: {f.config.name for f in n_c.folders.values() if f.config.path is None} == {"docs-gh", "vault-def"},
+                    timeout=15,
+                ))
+
+                # 4. Rename Device B -> propagates to Device A
+                b_id = peer_id_base32(n_b.peer_id)
+                n_b.rename_master_device(b_id, "DevB-Laptop")
+                self.assertTrue(wait_until(
+                    lambda: any(d["id"] == b_id and d["name"] == "DevB-Laptop" for d in n_a.master_devices()),
+                    timeout=15,
+                ))
+
+                # 5. Restart Device B -> master folder & default_sync_level persist across restart
+                n_b.close()
+                s_b.close()
+                s_b = Store(root / "dev-b.store")
+                n_b = Node(s_b, {
+                    "listening_address": "127.0.0.1", "listening_port": 0,
+                    "folder_rescan_interval": 0.2, "enable_utp": False,
+                })
+                n_b.start()
+                st_b2 = n_b.master_status()
+                self.assertTrue(st_b2["active"])
+                self.assertEqual(st_b2["secret"], m_secret)
+                self.assertEqual(st_b2["defaultsynclevel"], 2)
+                self.assertEqual(st_b2["identity_name"], "Team Identity")
+
+                # 6. Disconnect Device C from master identity
+                disc = n_c.disconnect_master_folder()
+                self.assertFalse(disc["active"])
+                self.assertEqual(n_c.master_devices(), [])
+            finally:
+                for node, store in ((n_c, s_c), (n_b, s_b), (n_a, s_a)):
+                    node.close()
+                    store.close()
+
+if __name__ == "__main__":
+    unittest.main()

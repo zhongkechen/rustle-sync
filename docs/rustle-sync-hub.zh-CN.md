@@ -1,0 +1,80 @@
+# 自托管 Hub
+
+[English](rustle-sync-hub.md) | 简体中文
+
+把 `rustle-sync hub` 跑在同步节点都能访问的主机上。Hub 帮对端互相发现，并在不能直连时中继流量。持有共享文件的设备仍各自运行[守护进程](rustle-sync-daemon.zh-CN.md)。Hub 不创建共享，也不存放文件副本；同一局域网或已知地址直连都可以不经 Hub。
+
+## 在本机试跑
+
+先按 [README](../README.zh-CN.md#安装) 安装 Rustle Sync。打开一个终端启动 Hub：
+
+~~~sh
+rustle-sync hub --tracker 127.0.0.1:3000 --relay 127.0.0.1:3001 --conf 127.0.0.1:8080
+
+# 在第二个终端运行
+curl -fsS http://127.0.0.1:8080/sync.conf
+~~~
+
+配置响应应列出 `trackers`、`relays` 的回环地址，以及以秒为单位的 `refresh`。回环地址只在同一台主机上可用。再运行 `curl -fsS http://127.0.0.1:8080/link -o /dev/null` 可单独检查默认分享链接落地页。
+
+## 让其他主机访问 Hub
+
+把 `hub.example.com` 换成所有参与节点都能解析、访问的主机名。示例监听所有 IPv4 网卡；在内网中优先绑定内网网卡，或将入站访问限制在同步节点。若通过公网 HTTPS 反向代理发布配置，建议让 `--conf` 继续监听回环，并让客户端使用代理上的 HTTPS 配置地址。
+
+~~~sh
+rustle-sync hub \
+  --tracker 0.0.0.0:3000 \
+  --relay 0.0.0.0:3001 \
+  --conf 0.0.0.0:8080 \
+  --public-host hub.example.com
+~~~
+
+| 服务 | 默认或示例端口 | 对端何时需要访问 |
+| --- | --- | --- |
+| Tracker | TCP 3000 | 需要发现同一共享中的其他对端时。 |
+| 中继 | TCP 3001 | 对端无法直连，需要中继流量时。部署时要估算中继带宽。 |
+| 配置和链接落地页 | HTTP TCP 8080，默认回环监听 | 通过 `/sync.conf` 获取服务地址，或打开公开的链接落地页时。 |
+| 可选 DHT 引导 | 本例使用 UDP 6881 | 需要时加上 `--dht 0.0.0.0:6881` 并放行该 UDP 端口；节点也须为共享启用 DHT。 |
+
+`--public-host` 改的是 `/sync.conf` 公告的主机名，不是监听地址或端口。IPv4 监听为通配地址且未设置该参数时，会公告 `127.0.0.1`。使用 NAT 或容器端口转发时，要保证公告端口对客户端可达；HTTP 反向代理不会自动开放 Tracker 和中继端口。需要公告 IPv6 地址时可用 `--public-host6`。`--refresh` 控制客户端刷新服务地址的间隔（默认 3600 秒）；`--peer-ttl` 控制 Tracker 注册的有效时间（默认 600 秒）。
+
+## 让守护进程使用 Hub
+
+先从**另一台主机**访问 `/sync.conf`，核对返回的服务地址是否可达。把下面的字段合并到每个节点已有的 JSON 中，再用 `rustle-sync serve --config /path/to/config.json` 重启。示例用的是受信网络内的 HTTP 监听：
+
+~~~json
+{
+  "sync_conf_url": "http://hub.example.com:8080/sync.conf",
+  "folder_defaults": {
+    "use_tracker": true,
+    "use_relay": true
+  }
+}
+~~~
+
+这些默认值供未显式指定选项的新共享使用。通过 Web UI 创建或加入时，请在表单勾选 Tracker 和 Relay；对已有共享，请在同步偏好中显式启用。若在 `shared_folders` 中声明启动共享，逐共享字段叫 `use_tracker` 和 `use_relay_server`，与 `folder_defaults.use_relay` 的拼写不同。只配置 URL，不会为共享自动启用 Tracker 或中继。
+
+验证 Tracker 时，用两个节点加入同一个测试共享，暂时去掉已知对端并关闭该共享的局域网发现和 DHT，确认对端可以连接并收到小文件。验证中继时，另选两端不能直连、但都能访问 Hub 的受控网络，检查对端连接类型和文件内容。直连成功不说明中继可用。两项验证都用临时共享，不动真实数据。
+
+如果读不到 Hub 配置，先查 HTTP 监听、防火墙和反向代理；配置能读但发现不了对端，查公告地址、TCP 3000 和共享的 Tracker 设置；已发现但传不动，再查直连是否可达，或查 TCP 3001 和中继设置。完整参数见 `rustle-sync hub --help`。
+
+## 自托管分享链接落地页
+
+Hub 在 `/sync.conf` 使用的 HTTP 端口上默认提供 `/link` 和首页 `/`。可用 `--link-path` 增加一个自定义路径，原有路径仍可用。只需要链接服务时，可关闭 Tracker 和中继：
+
+~~~sh
+rustle-sync hub --no-tracker --no-relay --conf 127.0.0.1:8080 --link-path /shares/open
+rustle-sync serve --link-url https://links.example.com/shares/open
+~~~
+
+把域名指向 HTTPS 反向代理，将落地页路径原样转发给 Hub。Hub 本身不终止 TLS，本机测试可显式填写 HTTP URL。页面所需资源都内嵌，不需要为 JS 或 CSS 单独配置转发。不要把守护进程的管理端口当公共链接站点暴露。只想保留 `/sync.conf` 可用 `hub --no-link`；`--no-conf` 会关闭整个 HTTP 监听。
+
+JSON 启动配置可写 `"link_url": "https://links.example.com/shares/open"`，命令行 `serve --link-url` 优先。地址里的协议、端口和明确指定的路径都会保留，包括明确写出的 `/` 或结尾斜杠。原有 `--link-domain` 和 `link_domain` 仍可用；省略路径时默认为 `/link`，只写域名时默认为 HTTPS。URL 不能带登录信息、查询字符串或片段。设定只影响新生成的链接；未配置时，一次性文件发送仍生成原有 URI。
+
+- **文件夹：** 在发送端 Web UI 的共享详情生成只读或读写链接，接收端到「添加共享 → 加入」中粘贴。管理 API 可用 `POST /api/v2/folders/{id}/link`（默认只读，可传 `hosts` 和 `readonly`）生成，再用 `POST /api/v2/folders` 提交 `link` 和本机 `path`。普通文件夹链接携带对应共享密钥，不另设邀请到期、审批或逐成员撤销。
+- **一次性文件发送：** 使用原有文件发送和接收界面；链接保留任务有效期、文件信息和已指定的直连地址。
+- **已有的原版邀请：** 落地页可在用户点击后通过 `btsync:` 交给已安装的客户端。这不代表实现了高级共享邀请、审批或其他原版服务。
+
+链接数据放在 `#` 后，不随 HTTP 请求发送。落地页不存邀请、不接收文件上传，也不加载第三方资源。把完整网址当作密钥保管。接收端可直接粘贴链接，无须访问落地页；文件仍由对端直传或经现有中继传输。不在同一局域网时，请配置发现服务或随链接提供可访问的对端地址。
+
+[返回文档目录](../README.zh-CN.md#更多详细文档)

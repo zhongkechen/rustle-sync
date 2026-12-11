@@ -1,0 +1,83 @@
+# Command-line usage
+
+English | [简体中文](cli.zh-CN.md)
+
+On Linux with Python 3.10 or later, install from the repository root:
+
+```sh
+python3 -m pip install ./python
+```
+
+Use `rustle-sync cli` for one-off operations or `rustle-sync serve` for continuous sync. You can also run `python3 -m rustle_sync cli ...`. The CLI accepts `IPv4:port` and `[IPv6]:port`. The examples use addresses reserved for documentation. Replace them with the addresses and key files for peers you have permission to access:
+
+```sh
+rustle-sync cli --peer 192.0.2.10:36481 --key-file ./share-key list --all
+rustle-sync cli --peer 192.0.2.10:36481 --key-file ./share-key pull ./download --cache ./.pieces
+rustle-sync cli --peer 192.0.2.10:36481 --key-file ./share-key resume nested/demo.bin ./download ./.pieces --fallback-peer 192.0.2.11:36481
+rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./peer.id publish ./demo.bin --remote-path nested/demo.bin
+```
+
+| Command | What it does |
+| --- | --- |
+| `list [--all]` | Lists and verifies the share manifest. `--all` includes entries other than regular files as well as deletion records. |
+| `pull OUTPUT [--cache CACHE] [--delete]` | Downloads a directory snapshot. The piece cache can be reused on later runs. Only use `--delete` if you want remote deletion records to remove local entries. |
+| `resume PATH OUTPUT CACHE [--fallback-peer HOST:PORT]` | Resumes a download for one path relative to the share. Repeat `--fallback-peer` to specify more than one alternate source. |
+| `publish SOURCE [--remote-path PATH] [--replace]` | Publishes a file or directory tree. Only use `--replace` if you intend to overwrite existing entries. |
+| `delete PATH [--recursive]` | Publishes a deletion record for an entry in the share. Deleting a nonempty directory requires `--recursive`. |
+
+Standard shares use `A/B` or `G/H`; encrypted shares use `D/E/F`. Device linking uses `M`. Publishing and deleting require a read-write key. An `F` replica stores ciphertext and cannot decrypt it. Keep your key file and persistent peer ID outside shared directories. Don't paste read-write keys into logs or issues. Try commands on test directories and independent copies first.
+
+
+## Offline recovery from an encrypted replica
+
+Stop the client cleanly, then use a consistent copy of both the ciphertext folder
+and its database. Run on a trusted machine: the D or E key and the exported
+plaintext should never be left on an untrusted storage node.
+
+```sh
+rustle-sync decrypt --key-file ./recovery-key ./state/rustle-sync.sqlite3 ./ciphertext ./recovered
+```
+
+For a split-format replica, pass the share's main `.db`; keep its matching
+`.files.db` next to it and preserve the ciphertext folder's `.sync/ID`.
+The destination's parent must exist, and the destination must be new or empty.
+The command reads only local state, does not modify the replica, and only
+publishes the output directory after recovery succeeds. It restores live
+files and directories, including empty files, and relative symlinks that stay
+inside the output. It does not restore deleted versions, incomplete files or
+extended attributes. An F key alone cannot decrypt.
+
+
+## Migrate a stopped client's state
+
+Stop the original client cleanly. Keep a consistent snapshot of its state directory
+and share directories, including their hidden per-share metadata directories.
+The importer opens the original databases read-only and never starts a network
+session. It does not use an uncheckpointed SQLite WAL. Never run both clients
+against the same share directories at once.
+
+```sh
+rustle-sync migrate ./original-state ./new-state --dry-run
+rustle-sync migrate ./original-state ./new-state
+rustle-sync serve --storage ./new-state
+```
+
+The output's parent must exist, and the output must be new or empty. Optional
+`--map /old/share=/snapshot/share` remaps a share to its snapshot location;
+it can be repeated. Optional `--config ./original.json` reads supported settings
+such as known hosts and transfer limits from the original startup JSON.
+Use the management interface to inspect the new state and unpause explicitly
+when ready.
+
+The importer handles compatible standard and encrypted shares, verifies signed
+index records, and rehashes partial bytes before retaining any complete piece.
+It does not trust availability flags without matching content. The JSON report
+counts skipped folders, unverified index rows, retained pieces and rejected
+pieces. Read-only shares without a verified public key import configuration
+only. Selective shares require review; only verified local files and entries
+with download progress are selected automatically. The new state treats legacy
+`.rsls` placeholders as internal rather than publishing them as files. Advanced ACL shares, device
+identity shares, extended attributes, original archive indexes, transfer jobs,
+credentials and licenses are not migrated. Keep the original snapshot as a fallback.
+
+[Back to the documentation index](../../README.md#more-documentation)

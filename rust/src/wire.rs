@@ -1,0 +1,811 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::Aes128;
+use anyhow::{bail, ensure, Context, Result};
+use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
+use num_bigint::BigUint;
+use openssl::ssl::{ErrorCode, SslStream};
+use subtle::ConstantTimeEq;
+
+use crate::bencode::{bytes, decode, dict, frame, int, Value, MAX_RECORD};
+use crate::crypto::{random, sha1};
+
+const MODULUS: &str = concat!(
+    "d77946826e811914b39401d56a0a7843a8e7575d738c672a090ab1187d690dc4",
+    "3872fc06a7b6a43f3b95beaec7df04b9d242ebdc481111283216ce816e004b78",
+    "6c5fce856780d41837d95ad787a50bbe90bd3a9c98ac0f5fc0de744b1cde1891",
+    "690894bc1f65e00de15b4b2aa6d87100c9ecc2527e45eb849deb14bb2049b163",
+    "ea04187fd27c1bd9c7958cd40ce7067a9c024f9b7c5a0b4f5003686161f0605b"
+);
+const GREETING: &[u8] = b"RESSN\0";
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const VERSION: &[u8] = b"3.1.3";
+
+pub(crate) type ChannelId = [u8; 4];
+pub(crate) type PeerId = [u8; 20];
+
+pub(crate) struct Credential {
+    pub(crate) password: Vec<u8>,
+    pub(crate) encrypted: bool,
+}
+
+struct StreamCipher {
+    cipher: Aes128,
+    nonce: u128,
+    counter: u128,
+    used: usize,
+    block: [u8; 16],
+}
+
+impl StreamCipher {
+    fn new(key: &[u8], nonce: &[u8]) -> Result<Self> {
+        let mut counter = [0; 16];
+        counter[12..].copy_from_slice(&key[16..20]);
+        Ok(Self {
+            cipher: Aes128::new_from_slice(&key[..16]).expect("fixed AES-128 key"),
+            nonce: u128::from_le_bytes(nonce.try_into().context("invalid SRP nonce")?),
+            counter: u128::from_be_bytes(counter),
+            used: 16,
+            block: [0; 16],
+        })
+    }
+
+    fn xor(&mut self, data: &mut [u8]) {
+        let mut data = data;
+        while !data.is_empty() {
+            if self.used == 16 {
+                let mut block = (self.nonce ^ self.counter).to_le_bytes().into();
+                self.cipher.encrypt_block(&mut block);
+                self.block = block.into();
+                self.counter += 16;
+                self.used = 0;
+            }
+            let size = (16 - self.used).min(data.len());
+            for (byte, key) in data[..size].iter_mut().zip(&self.block[self.used..]) {
+                *byte ^= key;
+            }
+            self.used += size;
+            data = &mut data[size..];
+        }
+    }
+}
+
+struct Srp {
+    raw_modulus: Vec<u8>,
+    modulus: BigUint,
+    generator: BigUint,
+    multiplier: BigUint,
+    private: BigUint,
+    public_power: BigUint,
+}
+
+impl Srp {
+    fn new() -> Self {
+        let raw_modulus = hex::decode(MODULUS).expect("protocol constant");
+        let modulus = BigUint::from_bytes_be(&raw_modulus);
+        let generator = BigUint::from(2_u8);
+        let mut padded = vec![0; raw_modulus.len()];
+        *padded.last_mut().unwrap() = 2;
+        let multiplier = BigUint::from_bytes_be(&sha1(&[&raw_modulus, &padded]));
+        let private = BigUint::from_bytes_be(&random::<32>()) + modulus.bits();
+        let public_power = generator.modpow(&private, &modulus);
+        Self {
+            raw_modulus,
+            modulus,
+            generator,
+            multiplier,
+            private,
+            public_power,
+        }
+    }
+
+    fn private_key(&self, share: &[u8], password: &[u8], salt: &[u8]) -> BigUint {
+        BigUint::from_bytes_be(&sha1(&[salt, &sha1(&[share, b":", password])]))
+    }
+
+    fn public_value(&self, raw: &[u8]) -> Result<BigUint> {
+        ensure!(
+            !raw.is_empty() && raw.len() <= self.raw_modulus.len(),
+            "invalid SRP public value length"
+        );
+        let public = BigUint::from_bytes_be(raw);
+        ensure!(
+            public != BigUint::ZERO && public < self.modulus,
+            "invalid SRP public value"
+        );
+        Ok(public)
+    }
+
+    fn scramble(&self, initiator: &[u8], responder: &[u8]) -> Result<BigUint> {
+        let length = self.raw_modulus.len();
+        let mut padded = vec![0; 2 * length];
+        padded[length - initiator.len()..length].copy_from_slice(initiator);
+        padded[2 * length - responder.len()..].copy_from_slice(responder);
+        let scramble = BigUint::from_bytes_be(&sha1(&[&padded]));
+        ensure!(scramble != BigUint::ZERO, "invalid SRP scramble");
+        Ok(scramble)
+    }
+
+    fn proof(
+        &self,
+        share: &[u8],
+        salt: &[u8],
+        initiator: &[u8],
+        responder: &[u8],
+        session: &[u8],
+    ) -> [u8; 20] {
+        let mut group = sha1(&[&self.raw_modulus]);
+        for (left, right) in group.iter_mut().zip(sha1(&[b"\x02"])) {
+            *left ^= right;
+        }
+        sha1(&[&group, &sha1(&[share]), salt, initiator, responder, session])
+    }
+}
+
+fn session_secret(secret: BigUint) -> [u8; 40] {
+    let number = secret.to_bytes_be();
+    let mut session = [0; 40];
+    session[..20].copy_from_slice(&sha1(&[&number, &[0, 0, 0, 0]]));
+    session[20..].copy_from_slice(&sha1(&[&number, &[0, 0, 0, 1]]));
+    session
+}
+
+fn read_exact(stream: &mut Stream, data: &mut [u8]) -> io::Result<()> {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer read timed out",
+            ));
+        }
+        stream.set_read_timeout(Some(timeout))?;
+        match stream.read(remaining) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(size) => remaining = &mut remaining[size..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn read_message(mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Value> {
+    let mut header = [0; 4];
+    read(&mut header)?;
+    let length = u32::from_be_bytes(header) as usize;
+    ensure!((1..=4096).contains(&length), "invalid greeting length");
+    let mut data = vec![0; length];
+    read(&mut data)?;
+    decode(&data)
+}
+
+fn receive_plain(stream: &mut Stream) -> Result<Value> {
+    read_message(|data| Ok(read_exact(stream, data)?))
+}
+
+pub(crate) enum Stream {
+    Tcp(TcpStream),
+    Relayed(UnixStream, SocketAddr),
+    Utp(UnixStream, SocketAddr),
+    Docker(crate::cli::docker::DockerStream),
+    Tls(Box<SslStream<TcpStream>>),
+}
+
+impl From<TcpStream> for Stream {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+impl Stream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_read_timeout(timeout),
+            Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.set_read_timeout(timeout),
+            Self::Docker(stream) => stream.socket.set_read_timeout(timeout),
+            Self::Tls(stream) => stream.get_ref().set_read_timeout(timeout),
+        }
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => {
+                stream.set_nodelay(true)?;
+                stream.set_write_timeout(Some(IO_TIMEOUT))
+            }
+            Self::Relayed(stream, _) | Self::Utp(stream, _) => {
+                stream.set_write_timeout(Some(IO_TIMEOUT))
+            }
+            Self::Docker(stream) => stream.socket.set_write_timeout(Some(IO_TIMEOUT)),
+            Self::Tls(stream) => stream.get_ref().set_write_timeout(Some(IO_TIMEOUT)),
+        }
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(stream) => stream.peer_addr(),
+            Self::Relayed(_, endpoint) | Self::Utp(_, endpoint) => Ok(*endpoint),
+            Self::Docker(stream) => Ok(stream.address),
+            Self::Tls(stream) => stream.get_ref().peer_addr(),
+        }
+    }
+
+    fn peek(&mut self) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.peek(&mut [0]),
+            Self::Relayed(stream, _) | Self::Utp(stream, _) => {
+                rustix::net::recv(stream, &mut [0][..], rustix::net::RecvFlags::PEEK)
+                    .map(|(_, length)| length)
+                    .map_err(Into::into)
+            }
+            Self::Docker(stream) => {
+                rustix::net::recv(&stream.socket, &mut [0][..], rustix::net::RecvFlags::PEEK)
+                    .map(|(_, length)| length)
+                    .map_err(Into::into)
+            }
+            Self::Tls(stream) => match stream.ssl_peek(&mut [0]) {
+                Ok(length) => Ok(length),
+                Err(error) if error.code() == ErrorCode::ZERO_RETURN => Ok(0),
+                Err(error) => Err(error.into_io_error().unwrap_or_else(io::Error::other)),
+            },
+        }
+    }
+
+    pub(crate) fn prefix(&mut self) -> Result<[u8; 4]> {
+        self.prepare()?;
+        let mut prefix = [0; 4];
+        read_exact(self, &mut prefix)?;
+        Ok(prefix)
+    }
+
+    pub(crate) fn advanced_opening(mut self, length: [u8; 4]) -> Result<(TcpStream, [u8; 32])> {
+        ensure!(
+            u32::from_be_bytes(length) == 44,
+            "invalid advanced TLS opening length"
+        );
+        let mut greeting = [0; 44];
+        read_exact(&mut self, &mut greeting)?;
+        let share = decode(&greeting)?.data("share")?.try_into()?;
+        match self {
+            Self::Tcp(stream) => Ok((stream, share)),
+            _ => bail!("advanced shares require TCP"),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(out),
+            Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.read(out),
+            Self::Docker(stream) => stream.socket.read(out),
+            Self::Tls(stream) => stream.read(out),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(data),
+            Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.write(data),
+            Self::Docker(stream) => stream.socket.write(data),
+            Self::Tls(stream) => stream.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.flush(),
+            Self::Docker(stream) => stream.socket.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+pub(crate) struct Tunnel {
+    stream: Stream,
+    tx: Option<StreamCipher>,
+    rx: Option<StreamCipher>,
+    packed: Vec<u8>,
+    position: usize,
+    compression: Option<CompressionBuffer>,
+    compressed_tx_bytes: (u64, u64),
+    pub(crate) share: Vec<u8>,
+    pub(crate) local: PeerId,
+    pub(crate) remote: PeerId,
+    pub(crate) remote_user: Option<[u8; 32]>,
+}
+
+struct CompressionBuffer {
+    data: Vec<u8>,
+    started: Instant,
+    threshold: usize,
+    delay: Duration,
+}
+
+#[derive(Debug)]
+pub(crate) struct AccessRevoked;
+
+impl std::fmt::Display for AccessRevoked {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("advanced share access revoked")
+    }
+}
+
+impl std::error::Error for AccessRevoked {}
+
+pub(crate) struct MuxFrame {
+    pub(crate) op: u8,
+    pub(crate) channel: ChannelId,
+    pub(crate) payload: Vec<u8>,
+}
+
+impl Tunnel {
+    pub(crate) fn address(&self) -> Option<SocketAddr> {
+        self.stream.peer_addr().ok()
+    }
+
+    pub(crate) fn transport(&self) -> &'static str {
+        match &self.stream {
+            Stream::Relayed(..) => "relay",
+            Stream::Utp(..) => "utp",
+            _ => "tcp",
+        }
+    }
+
+    pub(crate) fn connect(
+        stream: impl Into<Stream>,
+        local: PeerId,
+        share: &[u8],
+        credential: Credential,
+    ) -> Result<Self> {
+        let mut stream = stream.into();
+        stream.prepare()?;
+        let relayed = matches!(&stream, Stream::Relayed(..));
+        let nonce = random::<16>();
+        let mut hello = dict([("nonce", bytes(nonce)), ("share", bytes(share))]);
+        if credential.encrypted {
+            hello.put("type", int(4));
+        }
+        stream.write_all(GREETING)?;
+        stream.write_all(&frame(&hello)?)?;
+        let offer = receive_plain(&mut stream)?;
+        let salt = offer.data("salt")?;
+        let remote_public = offer.data("pub")?;
+        ensure!(salt.len() == 16, "invalid SRP salt");
+        let srp = Srp::new();
+        let remote_number = srp.public_value(remote_public)?;
+        let public = srp.public_power.to_bytes_be();
+        let secret = srp.private_key(share, &credential.password, salt);
+        let scramble = srp.scramble(&public, remote_public)?;
+        let correction =
+            (&srp.multiplier * srp.generator.modpow(&secret, &srp.modulus)) % &srp.modulus;
+        let base = (remote_number + &srp.modulus - correction) % &srp.modulus;
+        ensure!(base != BigUint::ZERO, "invalid SRP session base");
+        let session =
+            session_secret(base.modpow(&(srp.private.clone() + scramble * secret), &srp.modulus));
+        let proof = srp.proof(share, salt, &public, remote_public, &session);
+        stream.write_all(&frame(&dict([
+            ("pub", bytes(&public)),
+            ("resp", bytes(proof)),
+        ]))?)?;
+        let answer = receive_plain(&mut stream)?;
+        ensure!(
+            bool::from(
+                answer
+                    .data("resp")?
+                    .ct_eq(&sha1(&[&public, &proof, &session]))
+            ),
+            "SRP responder proof did not verify"
+        );
+        let destination = stream.peer_addr()?;
+        let mut tunnel = Self {
+            stream,
+            tx: Some(StreamCipher::new(&session[..20], &nonce)?),
+            rx: Some(StreamCipher::new(&session[20..], answer.data("nonce")?)?),
+            packed: Vec::new(),
+            position: 0,
+            compression: None,
+            compressed_tx_bytes: (0, 0),
+            share: share.to_vec(),
+            local,
+            remote: [0; 20],
+            remote_user: None,
+        };
+        let mut hello = tunnel.hello(b"tunnel_connect");
+        if relayed {
+            hello.put("ifp", int(10000));
+        }
+        hello.put("a", bytes(socket_bytes(destination)));
+        tunnel.send(&frame(&hello)?)?;
+        tunnel.receive_hello(b"tunnel_accept")?;
+        Ok(tunnel)
+    }
+
+    pub(crate) fn accept(
+        mut stream: Stream,
+        local: PeerId,
+        lookup: impl FnOnce(&[u8]) -> Option<Credential>,
+    ) -> Result<Self> {
+        let mut greeting = [0; 2];
+        read_exact(&mut stream, &mut greeting)?;
+        ensure!(greeting == GREETING[4..], "unsupported peer greeting");
+        let hello = receive_plain(&mut stream)?;
+        let share = hello.data("share")?;
+        let remote_nonce = hello.data("nonce")?;
+        ensure!(
+            matches!(share.len(), 20 | 32) && remote_nonce.len() == 16,
+            "invalid SRP greeting"
+        );
+        let credential = lookup(share).context("share unavailable")?;
+        let srp = Srp::new();
+        let salt = random::<16>();
+        let verifier = srp.generator.modpow(
+            &srp.private_key(share, &credential.password, &salt),
+            &srp.modulus,
+        );
+        let public =
+            ((&srp.multiplier * &verifier + &srp.public_power) % &srp.modulus).to_bytes_be();
+        let mut offer = dict([("salt", bytes(salt)), ("pub", bytes(&public))]);
+        if credential.encrypted {
+            offer.put("type", int(4));
+        }
+        stream.write_all(&frame(&offer)?)?;
+        let answer = receive_plain(&mut stream)?;
+        let remote_public = answer.data("pub")?;
+        let remote_number = srp.public_value(remote_public)?;
+        let scramble = srp.scramble(remote_public, &public)?;
+        let base = (remote_number * verifier.modpow(&scramble, &srp.modulus)) % &srp.modulus;
+        let session = session_secret(base.modpow(&srp.private, &srp.modulus));
+        let proof = srp.proof(share, &salt, remote_public, &public, &session);
+        ensure!(
+            bool::from(answer.data("resp")?.ct_eq(&proof)),
+            "SRP initiator proof did not verify"
+        );
+        let nonce = random::<16>();
+        stream.write_all(&frame(&dict([
+            ("nonce", bytes(nonce)),
+            ("resp", bytes(sha1(&[remote_public, &proof, &session]))),
+        ]))?)?;
+        let mut tunnel = Self {
+            stream,
+            tx: Some(StreamCipher::new(&session[20..], &nonce)?),
+            rx: Some(StreamCipher::new(&session[..20], remote_nonce)?),
+            packed: Vec::new(),
+            position: 0,
+            compression: None,
+            compressed_tx_bytes: (0, 0),
+            share: share.to_vec(),
+            local,
+            remote: [0; 20],
+            remote_user: None,
+        };
+        tunnel.receive_hello(b"tunnel_connect")?;
+        tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
+        Ok(tunnel)
+    }
+
+    pub(crate) fn secure(
+        stream: SslStream<TcpStream>,
+        local: PeerId,
+        share: &[u8],
+        user: [u8; 32],
+        incoming: bool,
+        revoked: bool,
+    ) -> Result<Self> {
+        let stream = Stream::Tls(Box::new(stream));
+        stream.prepare()?;
+        let mut tunnel = Self {
+            stream,
+            tx: None,
+            rx: None,
+            packed: Vec::new(),
+            position: 0,
+            compression: None,
+            compressed_tx_bytes: (0, 0),
+            share: share.to_vec(),
+            local,
+            remote: [0; 20],
+            remote_user: Some(user),
+        };
+        if incoming {
+            tunnel.receive_hello(b"tunnel_connect")?;
+            if revoked {
+                tunnel.send(&frame(&dict([
+                    ("m", bytes(b"error")),
+                    ("code", int(0x8010)),
+                ]))?)?;
+                return Err(AccessRevoked.into());
+            }
+            tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
+        } else {
+            let mut hello = tunnel.hello(b"tunnel_connect");
+            hello.put("a", bytes(socket_bytes(tunnel.stream.peer_addr()?)));
+            tunnel.send(&frame(&hello)?)?;
+            tunnel.receive_hello(b"tunnel_accept")?;
+        }
+        Ok(tunnel)
+    }
+
+    fn hello(&self, kind: &[u8]) -> Value {
+        dict([
+            ("m", bytes(kind)),
+            ("encryption_required", int(1)),
+            ("ifp", int(100)),
+            ("p", bytes(self.local)),
+            ("v", bytes(VERSION)),
+        ])
+    }
+
+    fn receive_hello(&mut self, kind: &[u8]) -> Result<()> {
+        let response = read_message(|data| self.read(data))?;
+        if self.remote_user.is_some()
+            && response.data("m")? == b"error"
+            && matches!(response.num("code")?, 0x8010 | 0x800F)
+        {
+            return Err(AccessRevoked.into());
+        }
+        ensure!(response.data("m")? == kind, "unexpected tunnel greeting");
+        self.remote = response.data("p")?.try_into().context("invalid peer ID")?;
+        ensure!(
+            self.remote != self.local,
+            "cannot sync with the local peer ID"
+        );
+        Ok(())
+    }
+
+    fn send(&mut self, data: &[u8]) -> Result<()> {
+        if let Some(tx) = &mut self.tx {
+            let mut encrypted = data.to_vec();
+            tx.xor(&mut encrypted);
+            self.stream.write_all(&encrypted)?;
+        } else {
+            self.stream.write_all(data)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, data: &mut [u8]) -> Result<()> {
+        read_exact(&mut self.stream, data)?;
+        if let Some(rx) = &mut self.rx {
+            rx.xor(data);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mux(&mut self, op: u8, channel: ChannelId, payload: &[u8]) -> Result<()> {
+        ensure!(
+            payload.len() <= MAX_RECORD + 4,
+            "multiplexed payload exceeds wire limit"
+        );
+        // A maximum-sized record includes its four-byte length prefix. Split
+        // the substream across frames when the prefix puts it over the limit.
+        if payload.len() > MAX_RECORD {
+            self.mux(op, channel, &payload[..MAX_RECORD])?;
+            return self.mux(op, channel, &payload[MAX_RECORD..]);
+        }
+        let mut data = Vec::with_capacity(10 + payload.len());
+        data.push(2);
+        data.extend(((10 + payload.len()) as u32).to_be_bytes());
+        data.push(op);
+        data.extend(channel);
+        data.extend(payload);
+        if let Some(buffer) = &self.compression {
+            if buffer.data.len() + data.len() > MAX_RECORD || op == 5 {
+                self.flush()?;
+            }
+            let buffer = self.compression.as_mut().expect("configured compression");
+            if data.len() > MAX_RECORD || op == 5 {
+                return self.send(&data);
+            }
+            if buffer.data.is_empty() {
+                buffer.started = Instant::now();
+            }
+            buffer.data.extend(data);
+            if buffer.data.len() >= buffer.threshold
+                || buffer.started.elapsed() >= buffer.delay
+                || matches!(op, 1 | 2 | 4)
+            {
+                return self.flush();
+            }
+            Ok(())
+        } else {
+            self.send(&data)
+        }
+    }
+
+    pub(crate) fn compression(&mut self, threshold: usize, delay: Duration) {
+        self.compression = Some(CompressionBuffer {
+            data: Vec::new(),
+            started: Instant::now(),
+            threshold,
+            delay,
+        });
+    }
+
+    pub(crate) fn compressed_tx_bytes(&self) -> (u64, u64) {
+        self.compressed_tx_bytes
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let Some(buffer) = self
+            .compression
+            .as_mut()
+            .filter(|buffer| !buffer.data.is_empty())
+        else {
+            return Ok(());
+        };
+        let raw = std::mem::take(&mut buffer.data);
+        if raw.len() > 128 {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&raw)?;
+            let compressed = encoder.finish()?;
+            if compressed.len() + 10 < raw.len() {
+                let mut frame = Vec::with_capacity(10 + compressed.len());
+                frame.push(2);
+                frame.extend(((10 + compressed.len()) as u32).to_be_bytes());
+                frame.extend([6, 0, 0, 0, 0]);
+                frame.extend(compressed);
+                self.send(&frame)?;
+                let (raw_bytes, wire_bytes) = &mut self.compressed_tx_bytes;
+                *raw_bytes = raw_bytes.saturating_add(raw.len() as u64);
+                *wire_bytes = wire_bytes.saturating_add(frame.len() as u64);
+                return Ok(());
+            }
+        }
+        self.send(&raw)
+    }
+
+    pub(crate) fn message(&mut self, channel: ChannelId, message: &Value) -> Result<()> {
+        self.mux(3, channel, &frame(message)?)
+    }
+
+    pub(crate) fn ready(&mut self, timeout: Duration) -> Result<bool> {
+        self.flush()?;
+        if self.position < self.packed.len() {
+            return Ok(true);
+        }
+        self.stream
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+        match self.stream.peek() {
+            Ok(0) => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn read_record(&mut self, channel: ChannelId) -> Result<Value> {
+        let mut data = Vec::new();
+        for _ in 0..256 {
+            let segment = self.receive()?;
+            ensure!(
+                segment.op == 3 && segment.channel == channel,
+                "unexpected invitation substream frame"
+            );
+            ensure!(
+                data.len() + segment.payload.len() <= MAX_RECORD + 4,
+                "oversized invitation message"
+            );
+            data.extend(segment.payload);
+            if data.len() >= 4 {
+                let expected = u32::from_be_bytes(data[..4].try_into()?) as usize + 4;
+                ensure!(
+                    expected <= MAX_RECORD + 4 && data.len() <= expected,
+                    "invalid invitation message length"
+                );
+                if data.len() == expected {
+                    return decode(&data[4..]);
+                }
+            }
+        }
+        bail!("incomplete invitation message")
+    }
+
+    pub(crate) fn receive(&mut self) -> Result<MuxFrame> {
+        self.flush()?;
+        for _ in 0..64 {
+            self.fill(10)?;
+            let header: [u8; 10] = self.packed[self.position..self.position + 10]
+                .try_into()
+                .unwrap();
+            let length = mux_length(&header)?;
+            ensure!(header[5] != 6, "nested compressed frame");
+            self.fill(length)?;
+            let start = self.position;
+            self.position += length;
+            if header[5] != 5 {
+                return Ok(MuxFrame {
+                    op: header[5],
+                    channel: header[6..].try_into().unwrap(),
+                    payload: self.packed[start + 10..start + length].to_vec(),
+                });
+            }
+        }
+        bail!("too many consecutive tunnel heartbeats")
+    }
+
+    fn fill(&mut self, amount: usize) -> Result<()> {
+        for _ in 0..64 {
+            if self.packed.len() - self.position >= amount {
+                return Ok(());
+            }
+            self.packed.drain(..self.position);
+            self.position = 0;
+            let mut header = [0; 10];
+            self.read(&mut header)?;
+            let mut payload = vec![0; mux_length(&header)? - 10];
+            self.read(&mut payload)?;
+            if header[5] == 6 {
+                self.packed.extend(inflate(&payload)?);
+            } else {
+                self.packed.extend(header);
+                self.packed.extend(payload);
+            }
+        }
+        bail!("fragmented multiplexed frame exceeds limit")
+    }
+}
+
+pub(crate) fn inflate(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = Decompress::new(true);
+    let mut decoded = Vec::new();
+    let mut block = [0; 8192];
+    loop {
+        let consumed = decoder.total_in() as usize;
+        let produced = decoder.total_out() as usize;
+        let status = decoder.decompress(&payload[consumed..], &mut block, FlushDecompress::None)?;
+        let new_size = decoder.total_out() as usize;
+        ensure!(
+            new_size <= MAX_RECORD,
+            "compressed payload exceeds the record limit"
+        );
+        decoded.extend(&block[..new_size - produced]);
+        if status == Status::StreamEnd {
+            ensure!(
+                decoder.total_in() as usize == payload.len(),
+                "trailing compressed bytes"
+            );
+            return Ok(decoded);
+        }
+        ensure!(
+            decoder.total_in() as usize != consumed || new_size != produced,
+            "truncated compressed payload"
+        );
+    }
+}
+
+fn mux_length(header: &[u8; 10]) -> Result<usize> {
+    let length = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+    ensure!(
+        header[0] == 2 && (10..=MAX_RECORD + 10).contains(&length),
+        "invalid multiplexed frame"
+    );
+    Ok(length)
+}
+
+fn socket_bytes(address: SocketAddr) -> Vec<u8> {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    };
+    [ip, address.port().to_be_bytes().to_vec()].concat()
+}

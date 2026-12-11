@@ -1,0 +1,90 @@
+name: PyPI
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/pypi.yml'
+      - 'python/pyproject.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-python:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    uses: ./.github/workflows/python-ci.yml
+
+  test-rust:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    uses: ./.github/workflows/rust-ci.yml
+
+  build:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        working-directory: python
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+          expected = "v" + project["version"]
+          if os.environ["RELEASE_TAG"] != expected or os.environ["GITHUB_REF"] != "refs/tags/" + expected:
+              raise SystemExit(f"Expected release tag {expected!r} for this version.")
+          PY
+
+      - name: Build and check distributions
+        working-directory: python
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Save distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-distributions
+          path: python/dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: [test-python, test-rust, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: pypi-${{ github.event.release.tag_name }}
+      cancel-in-progress: false
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rustle-sync/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download checked distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-distributions
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Drive the real dashboard over Chromium's local DevTools pipe, not --dump-dom.
+import {spawn} from "node:child_process";
+import {setTimeout as sleep} from "node:timers/promises";
+
+const [chromium, profile, url, ...expected] = process.argv.slice(2);
+const browser = spawn(chromium, [
+    "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+    "--disable-background-networking", "--disable-component-update",
+    "--no-first-run", "--no-default-browser-check", "--remote-debugging-pipe",
+    "--user-data-dir=" + profile, "--no-startup-window",
+], {stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], detached: true});
+const advanced = process.env.RUSTLE_ADVANCED_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_ADVANCED_BROWSER_CASE) : null;
+const deadline = Date.now() + (advanced ? 75_000 : 45_000);
+let acceptedDialogs = 0;
+const outstanding = new Map();
+const pageErrors = [];
+let nextId = 0;
+let buffer = "";
+let browserLog = "";
+let disconnected = null;
+let sessionId;
+
+browser.stderr.setEncoding("utf8").on("data", text => {
+    browserLog = (browserLog + text).slice(-8000);
+});
+
+function disconnect(error) {
+    disconnected ??= error;
+    for (const callback of outstanding.values()) callback(disconnected);
+}
+
+browser.on("error", disconnect);
+browser.on("exit", (code, signal) => disconnect(new Error("Chromium exited: " + (signal ?? code))));
+browser.stdio[3].on("error", disconnect);
+browser.stdio[4].on("error", disconnect);
+browser.stdio[4].on("end", () => disconnect(new Error("Chromium closed its DevTools pipe")));
+browser.stdio[4].setEncoding("utf8").on("data", chunk => {
+    buffer += chunk;
+    for (;;) {
+        const end = buffer.indexOf("\0");
+        if (end < 0) break;
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        if (!line) continue;
+        let message;
+        try {
+            message = JSON.parse(line);
+        } catch (error) {
+            disconnect(error);
+            return;
+        }
+        if (message.id) {
+            outstanding.get(message.id)?.(message.error ? new Error(message.error.message) : null, message.result);
+        } else if (message.sessionId === sessionId) {
+            const p = message.params;
+            if (advanced && message.method === "Page.javascriptDialogOpening") {
+                if (p.type !== "confirm") pageErrors.push("Unexpected dialog: " + p.type);
+                acceptedDialogs++;
+                call("Page.handleJavaScriptDialog", {accept: true}, sessionId)
+                    .catch(error => pageErrors.push(error.message));
+            } else if (message.method === "Runtime.exceptionThrown") {
+                pageErrors.push(p.exceptionDetails.exception?.description ?? p.exceptionDetails.text);
+            } else if (message.method === "Log.entryAdded" && p.entry.level === "error" &&
+                       ["security", "javascript"].includes(p.entry.source)) {
+                pageErrors.push(p.entry.text);
+            }
+        }
+    }
+});
+
+function call(method, params = {}, session) {
+    if (disconnected) return Promise.reject(disconnected);
+    const id = ++nextId;
+    return new Promise((resolve, reject) => {
+        const settle = (error, result) => {
+            clearTimeout(timer);
+            outstanding.delete(id);
+            if (error) reject(error); else resolve(result);
+        };
+        const timer = setTimeout(() => settle(new Error("Timed out waiting for Chromium: " + method)),
+                                 Math.max(0, deadline - Date.now()));
+        outstanding.set(id, settle);
+        browser.stdio[3].write(JSON.stringify({id, method, params, sessionId: session}) + "\0");
+    });
+}
+
+async function evaluate(expression) {
+    const {result, exceptionDetails} = await call("Runtime.evaluate", {
+        expression, returnByValue: true,
+    }, sessionId);
+    if (exceptionDetails) throw new Error("Dashboard evaluation failed: " + exceptionDetails.text);
+    return result.value;
+}
+
+async function until(description, expression) {
+    const end = Math.min(deadline, Date.now() + 15_000);
+    while (Date.now() < end) {
+        if (pageErrors.length) throw new Error(pageErrors.join("\n"));
+        if (await evaluate(expression).catch(error => {
+            if (/execution context was destroyed|Cannot find (?:default )?context/i.test(error.message)) return false;
+            throw error;
+        })) return;
+        await sleep(160);
+    }
+    throw new Error("Advanced dashboard timed out: " + description);
+}
+
+async function advancedWorkflow() {
+    let navigationIndex = 0;
+    const click = async selector => {
+        const target = "document.querySelector(" + JSON.stringify(selector) + ")";
+        await until("control ready", target + " && !document.querySelector('#advanced-submit').disabled");
+        return evaluate(target + ".click()");
+    };
+    const value = (selector, input) => evaluate(
+        "(() => {const e=document.querySelector(" + JSON.stringify(selector) + ");e.value=" +
+        JSON.stringify(input) + ";e.dispatchEvent(new Event('change'));})()");
+    const go = async origin => {
+        const dest = origin + "?advanced-test=" + ++navigationIndex;
+        const result = await call("Page.navigate", {url: dest}, sessionId);
+        if (result.errorText) throw new Error(result.errorText);
+        await until("loaded new dashboard", "location.href === " + JSON.stringify(dest) +
+            " && document.readyState === 'complete' && !!document.querySelector('#btn-advanced')");
+        await click("#btn-advanced");
+        await until("modal ready", "document.querySelector('#advanced-status').textContent.length > 0");
+    };
+    const waitRole = (role, refresh = false) => until("share role " + role,
+        (refresh ? "document.querySelector('#advanced-refresh').click();" : "") +
+        "document.querySelector('#advanced-status').dataset.role===" + JSON.stringify(role));
+    const waitRow = (container, role, refresh = false) => until("member role " + role,
+        (refresh ? "document.querySelector('#advanced-refresh').click();" : "") +
+        "!!document.querySelector(" + JSON.stringify("#advanced-" + container + " [data-member][data-role=" + role + "]") + ")");
+    await go(url);
+    await value("#advanced-path", advanced.ownerPath);
+    await click("#advanced-submit");
+    await waitRole("owner");
+    await click("#advanced-generate");
+    await until("invitation generated", "document.querySelector('#advanced-invite-output').value.length > 0");
+    const invite = await evaluate("document.querySelector('#advanced-invite-output').value");
+
+    await go(advanced.memberUrl);
+    await value("#advanced-mode", "join");
+    await value("#advanced-path", advanced.memberPath);
+    await value("#advanced-invite-input", invite);
+    await value("#advanced-address", advanced.ownerAddress);
+    await click("#advanced-submit");
+    await waitRole("pending");
+
+    await go(url);
+    await waitRow("requests", "pending", true);
+    await click("#advanced-requests button[data-action=approve][data-role=read]");
+    await waitRow("members", "read");
+    await go(advanced.memberUrl);
+    await waitRole("read", true);
+    if (await evaluate("!document.querySelector('#advanced-owner').classList.contains('hidden')")) {
+        throw new Error("Member must not see owner actions");
+    }
+
+    await go(url);
+    await waitRow("members", "read");
+    await click("#advanced-members button[data-action=role][data-role=write]");
+    await waitRow("members", "write");
+    await go(advanced.memberUrl);
+    await waitRole("write", true);
+
+    await go(url);
+    await waitRow("members", "write");
+    await click("#advanced-members button[data-action=role][data-role=read]");
+    await waitRow("members", "read");
+    await go(advanced.memberUrl);
+    await waitRole("read", true);
+
+    await go(url);
+    await waitRow("members", "read");
+    await click("#advanced-members button[data-action=revoke]");
+    await waitRow("members", "revoked");
+    await go(advanced.memberUrl);
+    await waitRole("revoked", true);
+    await value("#advanced-mode", "join");
+    await value("#advanced-path", advanced.deniedPath);
+    await value("#advanced-invite-input", invite);
+    await value("#advanced-address", advanced.ownerAddress);
+    await click("#advanced-submit");
+    await waitRole("pending");
+    await go(url);
+    await waitRow("requests", "pending", true);
+    await click("#advanced-requests button[data-action=deny]");
+    await until("denied request removed", "!document.querySelector('#advanced-requests [data-member]')");
+    await go(advanced.memberUrl);
+    const deniedId = await evaluate("Array.from(document.querySelector('#advanced-shares').options)" +
+        ".find(option => option.textContent === " + JSON.stringify(advanced.deniedPath) + ").value");
+    await value("#advanced-shares", deniedId);
+    await waitRole("denied", true);
+    if (acceptedDialogs !== 3) throw new Error("Promotion, revocation and denial must require confirmation");
+}
+
+let lastText = "";
+try {
+    const {targetId} = await call("Target.createTarget", {url: "about:blank"});
+    ({sessionId} = await call("Target.attachToTarget", {targetId, flatten: true}));
+    await call("Runtime.enable", {}, sessionId);
+    await call("Log.enable", {}, sessionId);
+    if (advanced) {
+        await call("Page.enable", {}, sessionId);
+        await advancedWorkflow();
+        if (pageErrors.length) throw new Error(pageErrors.join("\n"));
+        console.log("Advanced sharing browser lifecycle passed.");
+    } else {
+        const navigation = await call("Page.navigate", {url}, sessionId);
+        if (navigation.errorText) throw new Error(navigation.errorText);
+        while (Date.now() < deadline) {
+            const evaluated = await call("Runtime.evaluate", {
+                expression: "document.body?.innerText ?? ''", returnByValue: true,
+            }, sessionId).catch(error => {
+                // Navigation may replace the execution context between command and response.
+                if (/execution context was destroyed|Cannot find (?:default )?context/i.test(error.message)) return null;
+                throw error;
+            });
+            lastText = evaluated?.result?.value ?? lastText;
+            if (pageErrors.length || expected.every(text => lastText.includes(text))) break;
+            await sleep(100);
+        }
+        if (pageErrors.length) throw new Error("Dashboard browser errors:\n" + pageErrors.join("\n"));
+        const missing = expected.filter(text => !lastText.includes(text));
+        if (missing.length) throw new Error("Dashboard did not render: " + missing.join(", "));
+        if (process.env.RUSTLE_BROWSER_CHECK_DIAGNOSTICS === "1") {
+            await evaluate("document.querySelector('#btn-diagnostics').click()");
+            await until("diagnostics history and session rendering",
+                "document.querySelector('#diagnostics-history').textContent.includes('Folder added') && " +
+                "document.querySelector('#diagnostics-session').textContent.includes('已结束的同步隧道')");
+            await evaluate(`(() => {
+                const original = window.fetch;
+                window.fetch = (...args) => {
+                    if (!String(args[0]).startsWith("/api/v2/client/history?")) return original(...args);
+                    window.fetch = original;
+                    return new Promise(resolve => {
+                        window.releaseDiagnosticHistory = () => resolve(original(...args));
+                    });
+                };
+            })()`);
+            await until("refresh held while changing the filter",
+                "!!window.releaseDiagnosticHistory || (document.querySelector('#diagnostics-refresh').click(), false)");
+            await evaluate("document.querySelector('#diagnostics-query').value='no matching fixture';" +
+                "document.querySelector('#diagnostics-filter').requestSubmit();" +
+                "window.releaseDiagnosticHistory()");
+
+            await until("filtered diagnostics history",
+                "document.querySelector('#diagnostics-history').textContent.includes('无匹配历史')");
+        }
+        if (pageErrors.length) throw new Error(pageErrors.join("\n"));
+        console.log("Dashboard rendered all expected content without JavaScript or CSP errors.");
+    }
+} catch (error) {
+    console.error(error.message);
+    if (lastText) console.error("Rendered page:\n" + lastText.slice(-2500));
+    if (browserLog) console.error("Chromium stderr:\n" + browserLog);
+    process.exitCode = 1;
+} finally {
+    if (browser.pid) {
+        try { process.kill(-browser.pid, "SIGKILL"); } catch (error) {
+            if (error.code !== "ESRCH") throw error;
+        }
+    }
+    browser.stdio[3].destroy();
+    browser.stdio[4].destroy();
+}

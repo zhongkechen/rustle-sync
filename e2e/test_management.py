@@ -1,0 +1,541 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""REST and legacy management workflows."""
+
+import base64
+import json
+import time
+from pathlib import Path
+
+from fixtures import DaemonTestCase
+from http_helpers import legacy_session, raw_request, wait_until
+from profiles import requires_version
+
+
+class ManagementTests(DaemonTestCase):
+    @requires_version("rustle")
+    def test_diagnostics_history_events_and_preferences(self):
+        from concurrent.futures import ThreadPoolExecutor
+        node = self.start_node("diagnostics")
+        # Consume the startup event and wait for new settings activity.
+        cursor = node.http("GET", "events")["next"]
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            event = workers.submit(node.http, "GET", f"events?after={cursor}&timeout=5")
+            time.sleep(0.15)
+            self.assertFalse(event.done(), "Event request must wait for new activity")
+            node.http("PATCH", "client/settings", {"dlrate": 1234})
+            items = event.result(timeout=8)["events"]
+        self.assertTrue(any(item["kind"] == "management" for item in items))
+        matches = node.http("GET", "client/history?kind=management&q=settings")["history"]
+        self.assertTrue(matches)
+        self.assertFalse(node.http("GET", "client/history?kind=alert&q=settings")["history"])
+        [pref] = node.http("GET", "client/preferences?q=dlrate")["preferences"]
+        self.assertEqual(pref["value"], 1234)
+        node.http("POST", "client/preferences/reset", {"name": "dlrate"})
+        self.assertEqual(node.http("GET", "client/settings")["dlrate"], pref["default"])
+        counters = node.http("POST", "client/session/reset", {})
+        self.assertEqual(counters["completed_tunnels"], 0)
+        self.assertGreater(counters["since"], 0)
+        wait_until(lambda: node.http("GET", "debug/metrics")["samples"])
+        self.assertTrue(node.http("GET", "debug/log.json")["lines"])
+        _, legacy = legacy_session(node)
+        status, data = legacy("history", length=1000, startid=1)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["value"])
+        status, data = legacy("events", after=cursor, timeout=0)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["value"])
+        node.stop()
+        node.start(10)
+        self.assertTrue(node.http("GET", "client/history?kind=management&q=settings")["history"])
+        jobs = node.http("DELETE", f"debug/log?before={int(time.time()) + 1}")
+        self.assertGreater(jobs["removed"], 0)
+        self.assertFalse(node.http("GET", "client/history?kind=management&q=settings")["history"])
+
+    @requires_version("rustle")
+    def test_diagnostics_file_history_filters_verified_download(self):
+        sender = self.start_node("history-source", command=self.peer_cli_command)
+        receiver = self.start_node("history-target")
+        owner = sender.add("ab")
+        followed = receiver.add("ab", owner["read_key"])
+        receiver.connect(followed["id"], sender)
+        content = b"verified diagnostic file" * 1000
+        (sender.share / "history-example.bin").write_bytes(content)
+        received = receiver.share / "history-example.bin"
+        wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
+        route = f"client/history?kind=file&q=history-example.bin&folder={followed['id']}"
+        wait_until(lambda: receiver.http("GET", route)["history"], timeout=10)
+        events = receiver.http("GET", route)["history"]
+        self.assertTrue(all(event["folder"] == followed["id"] for event in events))
+        self.assertNotIn(owner["key"], json.dumps(events))
+
+    @requires_version("rustle")
+    def test_folder_status_reports_sync_activity_and_preferences(self):
+        sender = self.start_node("folder-status-source", command=self.peer_cli_command)
+        receiver = self.start_node("folder-status-target")
+        owned = sender.add("ab")
+        followed = receiver.add("ab", owned["read_key"])
+        fid = followed["id"]
+        self.assertEqual(receiver.http("GET", f"folders/{fid}")["lastsync"], 0)
+        receiver.connect(fid, sender)
+        (sender.share / "status.txt").write_bytes(b"observable status")
+        wait_until(lambda: (receiver.share / "status.txt").is_file(), timeout=20)
+
+        def status():
+            [folder] = receiver.http("GET", "folders")["folders"]
+            return folder
+        wait_until(lambda: status()["lastsync"] > 0 and status()["onlinepeerscount"] > 0)
+        current = status()
+        self.assertEqual(current["id"], fid)
+        self.assertTrue(current["has_key"])
+        self.assertFalse(current["paused"])
+        self.assertFalse(current["selectivesync"])
+        self.assertEqual(current["error"], 0)
+        self.assertNotIn("secret", current)
+        activity = receiver.http("GET", "folders/activity")["activity"][0]
+        self.assertGreater(activity["lastsync"], 0)
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"paused": True})
+        receiver.http("PATCH", f"folders/{fid}", {"synclevel": 1})
+        current = status()
+        self.assertTrue(current["paused"])
+        self.assertTrue(current["selectivesync"])
+
+    @requires_version("rustle")
+    def test_legacy_folder_preferences_accept_share_key_and_name(self):
+        node = self.start_node("legacy-folder-lookup")
+        folder = node.http("POST", "folders", {"path": str(node.share), "version": 2,
+                           "name": "compat-folder", "searchlan": False})
+        _, legacy = legacy_session(node)
+        fid = folder["id"]
+        self.assertNotEqual(legacy("setfolderpref", secret=folder["secret"], name="wrong",
+                                   searchlan="true")[0], 200)
+        self.assertFalse(node.http("GET", f"folders/{fid}/prefs")["searchlan"])
+        status, _ = legacy("setfolderpref", secret=folder["secret"], name="compat-folder", searchlan="true")
+        self.assertEqual(status, 200)
+        self.assertTrue(node.http("GET", f"folders/{fid}/prefs")["searchlan"])
+
+    @requires_version("rustle")
+    def test_session_reports_and_resets_compressed_bytes(self):
+        sender = self.start_node("compression-stats-source", tunnel_compress_stream=True,
+                                 tunnel_compress_delay_size=2048, tunnel_compress_delay_time=15000)
+        settings = sender.http("GET", "client/settings")
+        self.assertTrue(settings["tunnel_compress_stream"])
+        self.assertEqual(settings["tunnel_compress_delay_size"], 2048)
+        self.assertEqual(settings["tunnel_compress_delay_time"], 15000)
+        self.assertTrue(settings["transfer_job_verify_downloaded_files"])
+        receiver = self.start_node("compression-stats-target", command=self.peer_cli_command)
+        owned = sender.add("ab")
+        followed = receiver.add("ab", owned["read_key"])
+        content = b"repeatable compression counter fixture\n" * 12000
+        (sender.share / "compressible.bin").write_bytes(content)
+        receiver.connect(followed["id"], sender)
+        path = receiver.share / "compressible.bin"
+        wait_until(lambda: path.is_file() and path.read_bytes() == content, timeout=20)
+        receiver.stop()  # Incoming tunnels contribute to the sender's counters when they finish.
+        wait_until(lambda: sender.http("GET", "client/session")["compressed_tx_wire_bytes"] > 0, timeout=15)
+        counters = sender.http("GET", "client/session")
+        self.assertGreater(counters["completed_tunnels"], 0)
+        self.assertGreater(counters["compressed_tx_raw_bytes"], counters["compressed_tx_wire_bytes"])
+        reset = sender.http("POST", "client/session/reset", {})
+        for field in ("completed_tunnels", "compressed_tx_raw_bytes", "compressed_tx_wire_bytes"):
+            self.assertEqual(reset[field], 0)
+            self.assertEqual(sender.http("GET", "client/session")[field], 0)
+
+    @requires_version("rustle")
+    def test_diagnostics_alert_acknowledges_and_marks_notification_read(self):
+        node = self.start_node("diagnostic-alert")
+        from compat import allocate_ports
+        [unavailable] = allocate_ports(1)
+        folder = node.http("POST", "folders", {"path": str(node.share), "version": 2,
+                           "known_hosts": [f"127.0.0.1:{unavailable}"], "searchlan": False})
+        folder_id = folder["id"]
+        def alerts():
+            return node.http("GET", "alerts")["alerts"]
+        wait_until(alerts, timeout=20)
+        [alert] = alerts()
+        self.assertEqual(alert["folder"], folder_id)
+        self.assertTrue(node.http("GET", f"alerts/{folder_id}")["message"])
+        node.http("PATCH", f"alerts/{folder_id}", {"acknowledged": True})
+        self.assertTrue(node.http("GET", f"alerts/{folder_id}")["acknowledged"])
+        notices = node.http("GET", "notifications?kind=alert")["notifications"]
+        self.assertTrue(notices)
+        node.http("DELETE", f"notifications/{notices[0]['id']}")
+        ids = {event["id"] for event in node.http("GET", "notifications")["notifications"]}
+        self.assertNotIn(notices[0]["id"], ids)
+        node.http("DELETE", f"folders/{folder_id}")
+        wait_until(lambda: not alerts(), timeout=12)
+
+    def check_advanced_denial(self, *, peer_owns):
+        owner = self.start_node("denial-owner", command=self.peer_cli_command if peer_owns else None)
+        applicant = self.start_node("denial-applicant", command=None if peer_owns else self.peer_cli_command)
+        (owner.share / "private.txt").write_bytes(b"not shared with a denied applicant")
+        owner_id = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
+        route = f"advanced/{owner_id}"
+        invite = owner.http("POST", route + "/invites", {})["invite"]
+        applicant_id = applicant.http("POST", "advanced", {
+            "path": str(applicant.share), "invite": invite, "address": f"127.0.0.1:{owner.peer_port}",
+        })["id"]
+        applicant_route = f"advanced/{applicant_id}"
+        wait_until(lambda: owner.http("GET", route + "/requests")["requests"], timeout=20)
+        [request] = owner.http("GET", route + "/requests")["requests"]
+        self.assertEqual(applicant.http("GET", applicant_route)["role"], "pending")
+        applicant.stop()
+        owner.http("POST", route + "/members", {"member": request["id"], "action": "deny"})
+        owner.stop()
+        owner.start(10)
+        self.assertFalse(owner.http("GET", route + "/requests")["requests"])
+        self.assertFalse(owner.http("GET", route + "/members")["members"])
+        with self.assertRaises(RuntimeError):
+            owner.http("POST", route + "/members", {"member": request["id"], "action": "approve", "role": "read"})
+
+        applicant.start(10)
+        wait_until(lambda: applicant.http("GET", applicant_route)["role"] == "denied", timeout=20)
+        applicant.stop()
+        applicant.start(10)
+        self.assertEqual(applicant.http("GET", applicant_route)["role"], "denied")
+        self.assertFalse(list(applicant.share.iterdir()))
+        self.assertFalse(owner.http("GET", route + "/requests")["requests"])
+
+    @requires_version("rustle")
+    def test_advanced_owner_denies_pending_enrollment(self):
+        self.check_advanced_denial(peer_owns=False)
+
+    @requires_version("rustle")
+    def test_advanced_peer_owner_denies_pending_enrollment(self):
+        self.check_advanced_denial(peer_owns=True)
+
+    @requires_version("rustle")
+    def test_weekly_schedule_pauses_and_survives_restart(self):
+        node = self.start_node("weekly-schedule", api_key="fixture-key")
+        rules = [{"day": day, "start": 0, "end": 24, "down_limit": 0, "up_limit": 0} for day in range(7)]
+        _, legacy = legacy_session(node)
+        status, response = legacy("setscheduler", enabled="true", rules=json.dumps(rules))
+        self.assertEqual(status, 200)
+        self.assertTrue(response["enabled"])
+        self.assertEqual(response["value"]["rules"], rules)
+        self.assertTrue(node.http("GET", "client")["paused"])
+        self.assertEqual(legacy("pause")[1]["value"], {"paused": True, "sources": [4]})
+        self.assertEqual(legacy("setpause", value="true")[1]["value"]["sources"], [1, 4])
+        self.assertEqual(legacy("setpause", value="false")[1]["value"]["sources"], [4])
+        node.stop()
+        node.start(10)
+        self.assertTrue(node.http("GET", "client")["paused"])
+        _, legacy = legacy_session(node)
+        status, response = legacy("getscheduler")
+        self.assertEqual(status, 200)
+        self.assertTrue(response["enabled"])
+        self.assertEqual(response["value"]["rules"], rules)
+        self.assertEqual(legacy("setscheduler", enabled="false", rules=json.dumps(rules))[0], 200)
+        self.assertFalse(node.http("GET", "client")["paused"])
+        self.assertEqual(legacy("getstatuses")[1]["value"], {"loading": False, "paused": False, "sources": []})
+
+    @requires_version("rustle")
+    def test_m_key_discovers_linked_python_device_and_folder(self):
+        destination = self.root / "linked-folders"
+        destination.mkdir()
+        owner = self.start_node("identity", command=self.peer_cli_command)
+        linked = self.start_node("linked", folders_storage_path=str(destination))
+        master = owner.http("POST", "master", {"name": "Linked identity", "searchlan": False})
+        linked.http("POST", "master", {"secret": master["secret"], "defaultsynclevel": 2,
+                                        "searchlan": False, "known_hosts": [f"127.0.0.1:{owner.peer_port}"]})
+        wait_until(lambda: linked.http("GET", "master")["identity_name"] == "Linked identity", timeout=15)
+        wait_until(lambda: len(linked.http("GET", "master/devices")["devices"]) == 2, timeout=15)
+        payload = b"linked without mounting the share manually"
+        (owner.share / "advertised.txt").write_bytes(payload)
+        owner.http("POST", "folders", {"path": str(owner.share), "force": True, "version": 4,
+                                        "name": "Advertised", "searchlan": False})
+        received = destination / "Advertised" / "advertised.txt"
+        wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=20)
+
+    @requires_version("rustle")
+    def test_folder_patch_rejects_invalid_preferences_without_saving_other_fields(self):
+        node = self.start_node("folder-update", api_key="fixture-key")
+        entry = node.http("POST", "folders", {"path": str(node.share), "name": "Before", "version": 2})
+        route = f"folders/{entry['id']}"
+        original = node.http("GET", f"{route}/prefs")
+        request = {"name": "After", "transferpriority": 999}
+        status, _, body = raw_request(
+            node.http_port, "PATCH", f"/api/v2/{route}", body=json.dumps(request),
+            headers={"X-Api-Key": node.api_key, "Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body)["status"], 400)
+        self.assertEqual(node.http("GET", route)["name"], "Before")
+        self.assertEqual(node.http("GET", f"{route}/prefs"), original)
+        node.stop()
+        node.start(10)
+        self.assertEqual(node.http("GET", route)["name"], "Before")
+        self.assertEqual(node.http("GET", f"{route}/prefs"), original)
+
+        updated = node.http("PATCH", route, {"name": "After", "transferpriority": 2})
+        self.assertEqual(updated["name"], "After")
+        self.assertEqual(node.http("GET", f"{route}/prefs")["transferpriority"], 2)
+
+    @requires_version("rustle")
+    def test_m_key_rest_and_legacy_http_api(self):
+        node = self.start_node("api-m", api_key="m-tok")
+        api = node.http
+
+        # Generate M key via POST secret
+        sec = api("POST", "secret", {"master": True})
+        self.assertEqual(sec["type"], "M")
+        self.assertTrue(sec["secret"].startswith("M"))
+        self.assertTrue(sec["rosecret"].startswith("E"))
+        self.assertTrue(sec["encryptsecret"].startswith("F"))
+
+        # REST master lifecycle
+        st0 = api("GET", "master")
+        self.assertFalse(st0["active"])
+
+        st1 = api("POST", "master", {"name": "RestIdentity", "defaultsynclevel": 1, "searchlan": False})
+        self.assertTrue(st1["active"])
+        self.assertEqual(st1["status"], 2)
+        self.assertEqual(st1["identity_name"], "RestIdentity")
+        self.assertEqual(st1["defaultsynclevel"], 1)
+
+        devs = api("GET", "master/devices")["devices"]
+        self.assertEqual(len(devs), 1)
+        self.assertTrue(devs[0]["self"])
+        self_id = devs[0]["id"]
+
+        renamed = api("PATCH", f"master/devices/{self_id}", {"name": "MyLinuxBox"})
+        self.assertEqual(renamed["name"], "MyLinuxBox")
+
+        # Legacy /gui/?action= compatibility
+        _, call = legacy_session(node)
+
+        def legacy(action, **params):
+            status, response = call(action, **params)
+            self.assertEqual(status, 200)
+            return response["value"]
+
+        self.assertEqual(legacy("getmasterfolder")["identity_name"], "RestIdentity")
+        self.assertEqual(len(legacy("getmfdevices")), 1)
+        self.assertEqual(legacy("setdefaultsynclevel", synclevel=2), 2)
+        self.assertEqual(legacy("defaultsynclevel"), 2)
+        self.assertEqual(legacy("useridentity")["username"], "RestIdentity")
+        self.assertFalse(legacy("disconnectmf")["active"])
+
+    @requires_version("rustle")
+    def test_remove_folder_from_my_devices_preserves_files_after_offline_rejoin(self):
+        owner = self.start_node("m-owner", folder_rescan_interval=0.25)
+        member_storage = self.root / "member-folders"
+        member_storage.mkdir()
+        member = self.start_node("m-member", command=self.peer_cli_command, folder_rescan_interval=0.25,
+                                 folders_storage_path=str(member_storage))
+        created = owner.http("POST", "folders", {"path": str(owner.share), "name": "Shared", "version": 2})
+        route = f"folders/{created['id']}"
+        rm = "?fromalldevices=true"
+        status, _, _ = raw_request(owner.http_port, "DELETE", f"/api/v2/{route}{rm}")
+        self.assertEqual(status, 409)
+
+        identity = owner.http("POST", "master", {"name": "Linked devices", "searchlan": False})
+        member.http("POST", "master", {
+            "secret": identity["secret"], "defaultsynclevel": 2, "searchlan": False,
+            "known_hosts": [f"127.0.0.1:{owner.peer_port}"],
+        })
+        def shares(node):
+            listing = node.http("GET", "folders")
+            return listing["folders"] + listing["disconnectedfolders"]
+
+        def linked_share():
+            return next((f for f in shares(member) if f["name"] == "Shared"), None)
+
+        self.assertTrue(wait_until(linked_share, timeout=30), "The linked node did not add the share")
+        linked = linked_share()
+        source_file = owner.share / "keep.txt"
+        target_file = Path(linked["path"]) / "keep.txt"
+        original = b"keep this data on both devices"
+        source_file.write_bytes(original)
+        # The identity share and the ordinary data share use the same sync listener.
+        self.assertTrue(wait_until(lambda: target_file.is_file() and target_file.read_bytes() == original,
+                                   timeout=30), "The linked node never received the file")
+        member.stop()
+        self.assertTrue(owner.http("DELETE", route + rm)["removed"])
+        self.assertFalse(shares(owner))
+        self.assertEqual(source_file.read_bytes(), original)
+
+        owner.stop()
+        owner.start(10)
+        member.start(10)
+        self.assertTrue(wait_until(lambda: not shares(member), timeout=30),
+                        "The device did not process removal after reconnecting")
+        self.assertFalse(shares(owner))
+        member.stop()
+        member.start(10)
+        self.assertFalse(shares(member))
+        self.assertEqual(target_file.read_bytes(), original)
+        self.assertEqual(source_file.read_bytes(), original)
+        status, _, _ = raw_request(
+            owner.http_port, "POST", "/api/v2/folders",
+            body=json.dumps({"path": str(owner.share), "secret": created["secret"], "force": True}),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 409, "An old key must not resurrect a removed share")
+
+        # A fresh folder is independent; the legacy endpoint must also remove
+        # a folder that has already been disconnected on this device.
+        other = self.root / "other"
+        other.mkdir()
+        item = owner.http("POST", "folders", {"path": str(other), "version": 2})
+        _, legacy = legacy_session(owner)
+        status, _ = legacy("removefolder", folderid=item["id"], fromalldevices="false")
+        self.assertEqual(status, 200)
+        self.assertEqual([f["id"] for f in shares(owner)], [item["id"]])
+        status, _ = legacy("removefolder", folderid=item["id"], fromalldevices="true")
+        self.assertEqual(status, 200)
+        self.assertFalse(shares(owner))
+
+    @requires_version("rustle")
+    def test_http_api_encrypted_share_creation_secrets_and_f_constraints(self):
+        node = self.start_node("api-enc", api_key="testkey")
+        d_dir, f_dir = node.share, node.root / "f_share"
+        f_dir.mkdir()
+        (d_dir / "note.txt").write_bytes(b"api-visible plaintext")
+        api = node.http
+
+        sec = api("POST", "secret", {})
+        for fields, kind in (({"encrypted": True}, "D"), ({"encrypted": False}, "A"),
+                             ({"version": 2}, "A"), ({"version": 4}, "G")):
+            with self.subTest(key_request=fields):
+                self.assertEqual(api("POST", "secret", fields)["type"], kind)
+        self.assertEqual(sec["type"], "D")
+        self.assertTrue(sec["secret"].startswith("D"))
+        self.assertTrue(sec["rosecret"].startswith("E"))
+        self.assertTrue(sec["encryptsecret"].startswith("F"))
+        self.assertEqual(len(sec["rosecret"]), 59)
+        self.assertEqual(len(sec["encryptsecret"]), 33)
+
+        # A new folder defaults to an encrypted share.
+        created = api("POST", "folders", {
+            "path": str(d_dir), "force": True, "searchlan": False,
+        })
+        self.assertTrue(created["encrypted"])
+        self.assertEqual(created["secrettype"], "D")
+        self.assertTrue(created["iswritable"])
+        self.assertTrue(created["secret"].startswith("D"))
+        self.assertTrue(created["rosecret"].startswith("E"))
+        self.assertTrue(created["encryptsecret"].startswith("F"))
+        fid_d = created["id"]
+
+        # File list on D folder shows plaintext filename
+        self.assertTrue(wait_until(
+            lambda: any(f["path"] == "note.txt" for f in api("GET", f"folders/{fid_d}/files")["files"]),
+            timeout=10,
+        ))
+
+        # Adding ciphertext-only F folder with selective_sync=true must fail with 400
+        payload = {"path": str(f_dir), "secret": sec["encryptsecret"],
+                   "selective_sync": True, "searchlan": False}
+        status, _, _ = raw_request(
+            node.http_port, "POST", "/api/v2/folders", body=json.dumps(payload),
+            headers={"X-Api-Key": node.api_key, "Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+
+        # Adding F folder normally succeeds with override=True default and encrypted=True
+        created_f = api("POST", "folders", {
+            "path": str(f_dir), "secret": sec["encryptsecret"], "searchlan": False,
+        })
+        self.assertTrue(created_f["encrypted"])
+        self.assertEqual(created_f["secrettype"], "F")
+        self.assertFalse(created_f["iswritable"])
+
+        # Legacy /gui/?action=secret&type=1 returns D/E/F keys
+        _, call = legacy_session(node)
+        for fields, kind in (({}, "D"), ({"type": "1"}, "D"), ({"type": "0"}, "A"),
+                             ({"type": "4"}, "G")):
+            with self.subTest(legacy_key_request=fields):
+                status, response = call("secret", **fields)
+                self.assertEqual(status, 200)
+                legacy_sec = response["value"]
+                self.assertEqual(legacy_sec["type"], kind)
+                if kind == "D":
+                    self.assertTrue(legacy_sec["encryptsecret"].startswith("F"))
+
+    @requires_version("rustle")
+    def test_http_api_dht_prefs_settings_and_zero_unsolicited_default(self):
+        node = self.start_node("dht", enable_dht=True,
+                               enable_file_system_notifications=False)
+        call = node.http
+
+        settings = call("GET", "client/settings")
+        self.assertGreater(settings["dht_port"], 0)
+        self.assertEqual(settings["dht_bootstrap_nodes"], [])
+        self.assertEqual(settings["dht_nodes_count"], 0)
+
+        created = call("POST", "folders", {
+            "path": str(node.share),
+            "version": 4,
+            "force": True,
+            "searchlan": False,
+            "searchdht": True,
+        })
+        fid = created["id"]
+        prefs = call("GET", f"folders/{fid}/prefs")
+        self.assertTrue(prefs["searchdht"])
+
+        updated = call("PATCH", f"folders/{fid}/prefs", {"searchdht": False})
+        self.assertFalse(updated["searchdht"])
+
+        # Master folder also supports searchdht
+        master = call("POST", "master", {"name": "DHT Identity", "searchdht": True})
+        self.assertTrue(master["searchdht"])
+        master2 = call("PATCH", "master", {"searchdht": False})
+        self.assertFalse(master2["searchdht"])
+
+    @requires_version("rustle")
+    def test_http_api_toggles_usetracker_and_relay_prefs(self):
+        node = self.start_node("tracker")
+        fid = node.add("ab")["id"]
+        _, legacy = legacy_session(node)
+        status, response = legacy("folderpref", id=fid)
+        self.assertEqual(status, 200)
+        self.assertFalse(response["value"]["usetracker"])
+        self.assertFalse(response["value"]["relay"])
+
+        node.http("PATCH", f"folders/{fid}", {"usetracker": True, "relay": True})
+        status, response = legacy("folderpref", id=fid)
+        self.assertEqual(status, 200)
+        self.assertTrue(response["value"]["usetracker"])
+        self.assertTrue(response["value"]["relay"])
+
+    @requires_version("rustle")
+    def test_management_sessions_share_state_and_restart(self):
+        node = self.start_node("state", api_key="state-api-key")
+        auth = "Basic " + base64.b64encode(f"fixture:{node.http_password}".encode()).decode()
+        status, _, _ = raw_request(node.http_port, "GET", "/gui/token.html")
+        self.assertEqual(status, 401)
+        token, legacy = legacy_session(node, auth=auth, method="POST")
+        status, _, _ = raw_request(node.http_port, "GET", f"/gui/?action=version&token={token}",
+                                   headers={"Authorization": auth})
+        self.assertEqual(status, 400)
+
+        status, response = legacy("addsyncfolder", path=str(node.share), secret="", searchlan="false")
+        self.assertEqual(status, 200)
+        entry = response["value"]
+        fid = entry["folderid"]
+        self.assertTrue(entry["secret"].startswith("D"))
+        self.assertTrue(entry["rosecret"].startswith("E"))
+        self.assertTrue(entry["encryptsecret"].startswith("F"))
+        self.assertEqual(legacy("setknownhosts", id=fid, isfolder="true", hosts="127.0.0.1:1")[0], 200)
+        hosts = node.http("GET", f"folders/{fid}/knownhosts")["knownhosts"]
+        self.assertEqual([(host["host"], host["port"]) for host in hosts], [("127.0.0.1", 1)])
+        self.assertEqual(legacy("setpause", value="true")[0], 200)
+        old_peer_id = node.http("GET", "client")["peerid"]
+        node.stop()
+        node.start(10)
+
+        self.assertEqual(node.http("GET", "client")["peerid"], old_peer_id)
+        self.assertEqual(legacy("getsyncfolders")[0], 400)
+        self.assertEqual(node.http("GET", "folders")["folders"][0]["folderid"], fid)
+        self.assertTrue(node.http("GET", "client")["paused"])
+        local = node.share / "keep.txt"
+        local.write_text("preserved")
+        node.http("DELETE", f"folders/{fid}")
+        self.assertEqual(local.read_text(), "preserved")
+        self.assertEqual(node.http("GET", "folders")["disconnectedfolders"][0]["folderid"], fid)
+        connected = node.http("PATCH", f"folders/{fid}", {"path": str(node.share), "synclevel": 2})
+        self.assertEqual(connected["path"], str(node.share))
+        self.assertEqual(node.http("GET", "folders")["folders"][0]["folderid"], fid)
+        self.assertEqual(local.read_text(), "preserved")

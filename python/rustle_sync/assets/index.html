@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rustle Sync</title>
+  <link rel="stylesheet" href="/gui/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 28 28" aria-hidden="true">
+        <rect x="2" y="2" width="24" height="24" rx="7" fill="currentColor" opacity="0.14"/>
+        <path d="M9 11.5A5.5 5.5 0 0 1 18.6 9M19 16.5A5.5 5.5 0 0 1 9.4 19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="M16.5 6.8L19.1 9.3L15.8 10.4M11.5 21.2L8.9 18.7L12.2 17.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div>
+        <div class="brand-title">
+          <span id="device-name">Rustle Sync</span>
+          <span id="version-badge" class="badge subtle hidden"></span>
+        </div>
+        <div class="brand-meta">
+          <button id="copy-peer-id" class="link-mono" type="button" title="点击复制节点 Peer ID">Peer ID: —</button>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-send-files" class="btn ghost" type="button">文件发送</button>
+      <button id="btn-advanced" class="btn ghost" type="button">高级共享</button>
+      <button id="btn-devices" class="btn ghost" type="button">我的设备</button>
+      <button id="btn-pause" class="btn ghost" type="button">暂停同步</button>
+      <button id="btn-refresh" class="btn ghost" type="button">刷新</button>
+      <button id="btn-diagnostics" class="btn ghost" type="button">状态与诊断</button>
+      <button id="btn-settings" class="btn ghost" type="button">设置</button>
+      <button id="btn-theme" class="btn ghost icon-btn" type="button" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
+      <button id="btn-add-folder" class="btn primary" type="button">+ 添加共享</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid" aria-label="节点概览">
+      <div class="stat-card">
+        <div class="stat-label">活跃共享</div>
+        <div id="stat-folders" class="stat-value">0</div>
+        <div id="stat-disconnected" class="stat-sub">已断开 0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">在线对端</div>
+        <div id="stat-peers" class="stat-value">0</div>
+        <div id="stat-sync-state" class="stat-sub">运行中</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">带宽限制</div>
+        <div id="stat-rates" class="stat-value">不限</div>
+        <div id="stat-trash" class="stat-sub">归档保留 30 天</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">监听与网络</div>
+        <div id="stat-port" class="stat-value">—</div>
+        <div id="stat-net-extra" class="stat-sub">隧道压缩: 关闭</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>共享目录</h2>
+          <p class="muted">支持标准共享（A/B、SHA-256 G/H）、端到端加密共享（D/E/F）及身份主密钥（M）</p>
+        </div>
+        <div class="panel-tools">
+          <input id="folder-search" class="input compact" type="search" placeholder="筛选名称、路径或类型…">
+        </div>
+      </div>
+      <div id="folders-empty" class="empty-state hidden">
+        <div class="empty-title">还没有共享目录</div>
+        <p class="muted">创建一个新的 G/H、A/B 或加密 D/E/F 共享，或使用已有密钥加入同步。</p>
+        <button id="btn-empty-add" class="btn primary" type="button">+ 添加第一个共享</button>
+      </div>
+      <div id="folders-list" class="folder-list"></div>
+    </section>
+
+    <section id="disconnected-section" class="panel hidden">
+      <div class="panel-header">
+        <div>
+          <h2>已断开的共享</h2>
+          <p class="muted">仅保留配置与密钥，未挂载本地目录</p>
+        </div>
+      </div>
+      <div id="disconnected-list" class="folder-list"></div>
+    </section>
+  </main>
+
+  <!-- Add / Join Folder Modal -->
+  <div id="modal-add" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="add-modal-title">添加共享目录</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="modal-add" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-add-mode="create" type="button">新建共享</button>
+        <button class="tab" data-add-mode="join" type="button">通过密钥或链接加入</button>
+      </div>
+      <form id="form-add-folder" class="modal-body">
+        <div id="add-create-fields">
+          <label class="field">
+            <span>共享模式</span>
+            <select id="add-key-mode" class="input">
+              <option value="D" selected>D / E / F — 加密共享（v3，默认，支持 F 密文副本）</option>
+              <option value="G">G / H — SHA-256 标准共享（v4，53 字符）</option>
+              <option value="A">A / B — 经典标准共享（v2，33 字符）</option>
+              <option value="M">M — 身份主服务共享密钥（v3 加密，33 字符）</option>
+            </select>
+          </label>
+        </div>
+        <div id="add-join-fields" class="hidden">
+          <label class="field">
+            <span>共享密钥或链接 <span id="detected-key-badge" class="badge subtle hidden"></span></span>
+            <input id="add-secret" class="input mono" type="text" placeholder="粘贴共享密钥或文件夹链接" autocomplete="off">
+          </label>
+        </div>
+        <label class="field">
+          <span>本地目录绝对路径</span>
+          <input id="add-path" class="input mono" type="text" placeholder="/path/to/folder" required>
+        </label>
+        <label class="field">
+          <span>显示名称（可选）</span>
+          <input id="add-name" class="input" type="text" placeholder="留空则使用目录名">
+        </label>
+        <div class="checkbox-grid">
+          <label class="check"><input id="add-force" type="checkbox" checked> 允许非空目录 (force)</label>
+          <label class="check" id="wrap-add-selective"><input id="add-selective" type="checkbox"> 选择性同步</label>
+          <label class="check"><input id="add-lan" type="checkbox" checked> LAN 局域网发现</label>
+          <label class="check"><input id="add-dht" type="checkbox"> DHT 分布式发现</label>
+          <label class="check"><input id="add-tracker" type="checkbox"> Tracker 发现</label>
+          <label class="check"><input id="add-relay" type="checkbox"> Relay 中继回退</label>
+        </div>
+        <label class="field">
+          <span>已知主机（可选，每行一个 host:port 或 [IPv6]:port）</span>
+          <textarea id="add-hosts" class="input mono" rows="2" placeholder="192.168.1.10:36481"></textarea>
+        </label>
+        <div class="modal-footer">
+          <button class="btn ghost" data-close="modal-add" type="button">取消</button>
+          <button class="btn primary" type="submit">创建并添加</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Folder Detail Modal -->
+  <div id="modal-detail" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="detail-title">共享详情</h3>
+          <div id="detail-subtitle" class="muted mono small"></div>
+        </div>
+        <button class="btn ghost icon-btn modal-close" data-close="modal-detail" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-detail-tab="keys" type="button">密钥与设置</button>
+        <button class="tab" data-detail-tab="files" type="button">文件</button>
+        <button class="tab" data-detail-tab="peers" type="button">对端</button>
+        <button class="tab" data-detail-tab="hosts" type="button">已知主机</button>
+        <button class="tab" data-detail-tab="archive" type="button">历史归档</button>
+      </div>
+      <div class="modal-body">
+        <!-- Tab: Keys & Prefs -->
+        <div id="tab-keys" class="detail-pane">
+          <div class="key-box">
+            <div class="key-row">
+              <div>
+                <div class="key-label">当前密钥 (<span id="key-type-label">—</span>)</div>
+                <div id="key-secret" class="mono break-all">—</div>
+              </div>
+              <button class="btn ghost compact-btn" data-copy-target="key-secret" type="button">复制</button>
+            </div>
+            <div class="key-row">
+              <div>
+                <div class="key-label">只读密钥 (RO)</div>
+                <div id="key-rosecret" class="mono break-all">—</div>
+              </div>
+              <button class="btn ghost compact-btn" data-copy-target="key-rosecret" type="button">复制</button>
+            </div>
+            <div id="key-encrypt-row" class="key-row hidden">
+              <div>
+                <div class="key-label">加密副本密钥 (F · 零知识密文)</div>
+                <div id="key-encryptsecret" class="mono break-all">—</div>
+              </div>
+              <button class="btn ghost compact-btn" data-copy-target="key-encryptsecret" type="button">复制</button>
+            </div>
+          </div>
+          <section id="folder-link-options" class="prefs-section hidden">
+            <h4>浏览器分享链接</h4>
+            <label class="field"><span>供接收端直连的地址（可选，每行一个 IP:端口）</span>
+              <textarea id="folder-link-hosts" class="input mono" rows="2"></textarea>
+            </label>
+            <button id="folder-link-read" class="btn ghost" type="button">生成只读链接</button>
+            <button id="folder-link-write" class="btn ghost" type="button">生成读写链接</button>
+            <input id="folder-link-output" class="input mono hidden" type="text" readonly aria-label="分享链接">
+          </section>
+          <form id="form-prefs" class="prefs-section">
+            <h4>同步偏好</h4>
+            <div class="checkbox-grid">
+              <label class="check"><input id="pref-paused" type="checkbox"> 暂停此共享</label>
+              <label class="check"><input id="pref-searchlan" type="checkbox"> LAN 局域网发现</label>
+              <label class="check"><input id="pref-searchdht" type="checkbox"> DHT 分布式发现</label>
+              <label class="check"><input id="pref-usetracker" type="checkbox"> Tracker 发现</label>
+              <label class="check"><input id="pref-relay" type="checkbox"> Relay 中继</label>
+              <label class="check"><input id="pref-usehosts" type="checkbox"> 使用已知主机</label>
+              <label class="check"><input id="pref-deletetotrash" type="checkbox"> 删除/替换时归档</label>
+              <label class="check"><input id="pref-placeholders" type="checkbox"> 选择性同步：显示 .rsls 占位符</label>
+              <label class="check"><input id="pref-override" type="checkbox"> 只读端覆盖本地改动</label>
+            </div>
+            <label class="field inline-field">
+              <span>传输优先级</span>
+              <select id="pref-priority" class="input compact">
+                <option value="0">0 — 默认顺序</option>
+                <option value="1">1 — 小文件优先</option>
+                <option value="2">2 — 大文件优先</option>
+                <option value="3">3 — 较旧修改优先</option>
+                <option value="4">4 — 最新修改优先</option>
+              </select>
+            </label>
+            <div class="detail-actions">
+              <button id="btn-disconnect-folder" class="btn danger" type="button">断开共享</button>
+              <button id="btn-remove-linked-folder" class="btn danger hidden" type="button">从所有关联设备移除</button>
+              <button class="btn primary" type="submit">保存偏好</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Tab: Files -->
+        <div id="tab-files" class="detail-pane hidden">
+          <div class="pane-toolbar">
+            <input id="file-search" class="input compact" type="search" placeholder="搜索文件或目录…">
+            <button id="btn-reload-files" class="btn ghost compact-btn" type="button">刷新列表</button>
+          </div>
+          <div id="files-list" class="table-wrap"></div>
+        </div>
+
+        <!-- Tab: Peers -->
+        <div id="tab-peers" class="detail-pane hidden">
+          <div id="peers-list" class="table-wrap"></div>
+        </div>
+
+        <!-- Tab: Known Hosts -->
+        <div id="tab-hosts" class="detail-pane hidden">
+          <form id="form-add-host" class="inline-form">
+            <input id="host-input" class="input mono" type="text" placeholder="host:port 或 [IPv6]:port" required>
+            <button class="btn primary compact-btn" type="submit">添加主机</button>
+          </form>
+          <div id="hosts-list" class="table-wrap"></div>
+        </div>
+
+        <!-- Tab: Archive -->
+        <div id="tab-archive" class="detail-pane hidden">
+          <div id="archive-list" class="table-wrap"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- My Devices (Master Folder M Key) Modal -->
+  <div id="modal-advanced" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="advanced-title">
+    <section class="modal">
+      <header class="modal-header">
+        <div>
+          <h3 id="advanced-title">高级共享</h3>
+          <p class="muted">邀请只允许申请访问。所有者审批后，成员才能同步文件。</p>
+        </div>
+        <button class="btn ghost icon-btn modal-close" data-close="modal-advanced" type="button" aria-label="关闭">✕</button>
+      </header>
+      <div class="modal-body">
+        <form id="advanced-form" class="stack">
+          <label>操作
+            <select id="advanced-mode">
+              <option value="create">创建高级共享</option>
+              <option value="join">使用邀请加入</option>
+            </select>
+          </label>
+          <label>本地目录
+            <input id="advanced-path" type="text" placeholder="/path/to/folder" required />
+          </label>
+          <div id="advanced-join-fields" class="stack hidden">
+            <label>邀请链接
+              <input id="advanced-invite-input" type="text" autocomplete="off" spellcheck="false" />
+            </label>
+            <label>所有者的 TCP 同步地址（可选）
+              <input id="advanced-address" type="text" placeholder="host.example:36481" autocomplete="off" spellcheck="false" />
+            </label>
+            <p class="muted">加入时使用空目录。地址留空时通过局域网或已配置的 Tracker 查找所有者。手填时使用同步地址，不是 Web UI 地址；IPv6 地址请加方括号。</p>
+          </div>
+          <div><button id="advanced-submit" class="btn primary" type="submit">创建高级共享</button></div>
+        </form>
+        <hr />
+        <div class="stack">
+          <label>已创建或加入的共享
+            <select id="advanced-shares" aria-label="高级共享列表"></select>
+          </label>
+          <div><button id="advanced-refresh" class="btn ghost" type="button">刷新状态</button></div>
+          <p id="advanced-status" role="status" aria-live="polite"></p>
+          <p id="advanced-error" role="alert"></p>
+        </div>
+        <div id="advanced-owner" class="stack hidden">
+          <div><button id="advanced-generate" class="btn" type="button">生成邀请</button></div>
+          <div id="advanced-invite-result" class="stack hidden">
+            <label>邀请链接 <textarea id="advanced-invite-output" readonly rows="2"></textarea></label>
+            <p class="muted">发送邀请即可申请加入。若无法自动发现，可另外提供成员可访问的 TCP 同步地址。</p>
+            <div><button id="advanced-copy" class="btn ghost" type="button">复制邀请</button></div>
+          </div>
+          <h4>待审批请求</h4>
+          <div id="advanced-requests" class="stack"></div>
+          <h4>成员权限</h4>
+          <div id="advanced-members" class="stack"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="modal-devices" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="devices-title">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="devices-title">我的设备（M 密钥身份关联）</h3>
+          <div id="master-subtitle" class="muted small">使用 M 主密钥在多台设备间同步身份与共享目录</div>
+        </div>
+        <button class="btn ghost icon-btn modal-close" data-close="modal-devices" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="master-unlinked">
+          <div class="tabs" role="tablist">
+            <button class="tab active" data-master-mode="create" type="button">创建新身份 (生成 M 密钥)</button>
+            <button class="tab" data-master-mode="join" type="button">输入 M 密钥关联设备</button>
+          </div>
+          <form id="form-master-init" class="prefs-section">
+            <div id="master-create-fields">
+              <label class="field">
+                <span>身份名称</span>
+                <input id="master-identity-name" class="input" type="text" placeholder="例如 My Sync Identity">
+              </label>
+            </div>
+            <div id="master-join-fields" class="hidden">
+              <label class="field">
+                <span>M 密钥（33 字符）</span>
+                <input id="master-secret-input" class="input mono" type="text" placeholder="粘贴 M 开头的 33 字符主密钥" autocomplete="off">
+              </label>
+            </div>
+            <label class="field inline-field">
+              <span>接收关联设备新共享的默认模式</span>
+              <select id="master-init-defmode" class="input compact">
+                <option value="0">0 — 已断开（手动连接目录）</option>
+                <option value="1">1 — 选择性同步</option>
+                <option value="2">2 — 全量同步</option>
+              </select>
+            </label>
+            <div class="checkbox-grid">
+              <label class="check"><input id="master-lan" type="checkbox" checked> LAN 局域网发现</label>
+              <label class="check"><input id="master-dht" type="checkbox"> DHT 分布式发现</label>
+              <label class="check"><input id="master-tracker" type="checkbox"> Tracker 发现</label>
+              <label class="check"><input id="master-relay" type="checkbox"> Relay 中继</label>
+            </div>
+            <label class="field">
+              <span>已知关联设备地址（可选，每行一个 host:port）</span>
+              <textarea id="master-hosts" class="input mono" rows="2" placeholder="192.168.1.10:36481"></textarea>
+            </label>
+            <div class="modal-footer">
+              <button class="btn primary" type="submit">启用身份关联</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="master-linked" class="hidden">
+          <div class="key-box">
+            <div class="key-row">
+              <div>
+                <div class="key-label">身份名称与状态</div>
+                <div class="folder-head">
+                  <span id="master-linked-name" class="folder-name">—</span>
+                  <span id="master-status-badge" class="badge ok">已连接</span>
+                </div>
+              </div>
+              <button id="btn-master-disconnect" class="btn danger compact-btn" type="button">解除关联</button>
+            </div>
+            <div class="key-row">
+              <div>
+                <div class="key-label">M 主密钥（用于关联其他设备）</div>
+                <div id="master-key-secret" class="mono break-all">—</div>
+              </div>
+              <button class="btn ghost compact-btn" data-copy-target="master-key-secret" type="button">复制</button>
+            </div>
+          </div>
+          <div class="inline-form">
+            <label class="field inline-field">
+              <span>新共享默认模式</span>
+              <select id="master-defmode" class="input compact">
+                <option value="0">0 — 已断开</option>
+                <option value="1">1 — 选择性同步</option>
+                <option value="2">2 — 全量同步</option>
+              </select>
+            </label>
+            <button id="btn-save-master-defmode" class="btn primary compact-btn" type="button">保存</button>
+          </div>
+          <h4>已关联设备</h4>
+          <div id="master-devices-list" class="table-wrap"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Send / Receive Files (One-Time TransferJob) Modal -->
+  <div id="modal-jobs" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="jobs-title">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="jobs-title">一次性文件发送 / 接收</h3>
+          <div class="muted small">生成带有效期的一次性只读链接，接收完成后自动校验并安全落盘</div>
+        </div>
+        <button class="btn ghost icon-btn modal-close" data-close="modal-jobs" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-jobs-tab="send" type="button">发送文件</button>
+        <button class="tab" data-jobs-tab="receive" type="button">接收文件</button>
+        <button class="tab" data-jobs-tab="list" type="button">传输任务 (<span id="jobs-count-badge">0</span>)</button>
+      </div>
+      <div class="modal-body">
+        <div id="jobs-pane-send" class="detail-pane">
+          <form id="form-job-send" class="prefs-section">
+            <label class="field">
+              <span>待发送的文件或目录绝对路径（每行一个）</span>
+              <textarea id="job-send-paths" class="input mono" rows="3" placeholder="/path/to/report.pdf" required></textarea>
+            </label>
+            <div class="two-col">
+              <label class="field">
+                <span>任务名称（可选）</span>
+                <input id="job-send-name" class="input" type="text" placeholder="留空自动使用文件名">
+              </label>
+              <label class="field">
+                <span>链接有效期 (TTL)</span>
+                <select id="job-send-ttl" class="input">
+                  <option value="3600">1 小时</option>
+                  <option value="86400">1 天</option>
+                  <option value="259200" selected>3 天（默认）</option>
+                  <option value="604800">7 天</option>
+                  <option value="0">永不过期</option>
+                </select>
+              </label>
+            </div>
+            <div class="checkbox-grid">
+              <label class="check"><input id="job-send-lan" type="checkbox" checked> LAN 局域网发现</label>
+              <label class="check"><input id="job-send-dht" type="checkbox"> DHT 分布式发现</label>
+              <label class="check"><input id="job-send-tracker" type="checkbox"> Tracker 发现</label>
+              <label class="check"><input id="job-send-relay" type="checkbox"> Relay 中继</label>
+            </div>
+            <label class="field">
+              <span>链接附带的直连地址（可选，每行一个 host:port）</span>
+              <textarea id="job-send-hosts" class="input mono" rows="2" placeholder="192.168.1.10:36481"></textarea>
+            </label>
+            <div class="modal-footer">
+              <button class="btn primary" type="submit">生成一次性发送链接</button>
+            </div>
+          </form>
+          <div id="job-send-result" class="key-box hidden">
+            <div class="key-row">
+              <div>
+                <div class="key-label">一次性分享链接（只读密钥 · 过期或源文件改动自动失效）</div>
+                <div id="job-created-link" class="mono break-all">—</div>
+              </div>
+              <button class="btn ghost compact-btn" data-copy-target="job-created-link" type="button">复制链接</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="jobs-pane-receive" class="detail-pane hidden">
+          <form id="form-job-receive" class="prefs-section">
+            <label class="field">
+              <span>分享链接（rslsync:// 或 btsync://）</span>
+              <textarea id="job-recv-link" class="input mono" rows="2" placeholder="粘贴发送方生成的 rslsync://... 链接" required></textarea>
+            </label>
+            <div class="inline-form">
+              <button id="btn-job-parse" class="btn ghost compact-btn" type="button">解析预览</button>
+              <span id="job-parse-preview" class="muted small"></span>
+            </div>
+            <label class="field">
+              <span>接收目标目录（留空使用默认接收目录，重名文件自动序号防覆盖）</span>
+              <input id="job-recv-path" class="input mono" type="text" placeholder="/path/to/downloads">
+            </label>
+            <div class="checkbox-grid">
+              <label class="check"><input id="job-recv-lan" type="checkbox" checked> LAN 局域网发现</label>
+              <label class="check"><input id="job-recv-dht" type="checkbox"> DHT 分布式发现</label>
+              <label class="check"><input id="job-recv-tracker" type="checkbox"> Tracker 发现</label>
+              <label class="check"><input id="job-recv-relay" type="checkbox"> Relay 中继</label>
+            </div>
+            <label class="field">
+              <span>额外已知发送端地址（可选，每行一个 host:port）</span>
+              <textarea id="job-recv-hosts" class="input mono" rows="2" placeholder="192.168.1.10:36481"></textarea>
+            </label>
+            <div class="modal-footer">
+              <button class="btn primary" type="submit">开始接收文件</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="jobs-pane-list" class="detail-pane hidden">
+          <div class="pane-toolbar">
+            <span id="jobs-default-path-hint" class="muted small"></span>
+            <button id="btn-reload-jobs" class="btn ghost compact-btn" type="button">刷新任务</button>
+          </div>
+          <div id="jobs-list-wrap" class="table-wrap"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Settings Modal -->
+  <div id="modal-diagnostics" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="diagnostics-title">
+    <section class="modal modal-wide">
+      <header class="modal-header">
+        <h3 id="diagnostics-title">状态与诊断</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="modal-diagnostics" type="button" aria-label="关闭">✕</button>
+      </header>
+      <div class="modal-body stack">
+        <p id="diagnostics-error" role="alert"></p>
+        <div class="detail-actions">
+          <button id="diagnostics-refresh" type="button" class="btn ghost">刷新</button>
+          <button id="diagnostics-reset" type="button" class="btn ghost">重置会话统计</button>
+        </div>
+        <p id="diagnostics-session"></p>
+        <details open>
+          <summary>告警与通知</summary>
+          <div id="diagnostics-alerts" class="stack"></div>
+          <div id="diagnostics-notifications" class="stack"></div>
+        </details>
+        <details open>
+          <summary>历史</summary>
+          <form id="diagnostics-filter" class="stack">
+            <label>搜索 <input id="diagnostics-query" maxlength="128" /></label>
+            <label>类型 <select id="diagnostics-kind">
+              <option value="">全部</option><option value="folder">共享</option>
+              <option value="file">文件</option><option value="alert">告警</option><option value="management">管理</option>
+              <option value="system">系统</option>
+            </select></label>
+            <label>级别 <select id="diagnostics-level">
+              <option value="">全部</option><option value="info">信息</option>
+              <option value="warning">警告</option><option value="error">错误</option>
+            </select></label>
+            <button type="submit" class="btn ghost">筛选</button>
+          </form>
+          <div id="diagnostics-history" class="stack"></div>
+          <div class="detail-actions">
+            <button id="diagnostics-export" type="button" class="btn ghost">导出日志</button>
+            <button id="diagnostics-prune" type="button" class="btn danger">删除 24 小时前的日志</button>
+          </div>
+        </details>
+        <details open>
+          <summary>CPU 与磁盘（最近 15 分钟）</summary>
+          <p id="diagnostics-metrics"></p>
+          <canvas id="diagnostics-chart" width="600" height="120" aria-label="CPU 和磁盘占用曲线"></canvas>
+          <p id="diagnostics-io"></p>
+          <canvas id="diagnostics-io-chart" width="600" height="90" aria-label="磁盘读写速率曲线"></canvas>
+        </details>
+        <details>
+          <summary>高级首选项</summary>
+          <label>搜索首选项 <input id="diagnostics-pref-query" maxlength="128" /></label>
+          <div id="diagnostics-preferences" class="stack"></div>
+        </details>
+      </div>
+    </section>
+  </div>
+
+  <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="settings-title">节点设置</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="modal-settings" type="button" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-settings" class="modal-body">
+        <label class="field">
+          <span>设备名称</span>
+          <input id="set-devicename" class="input" type="text" required>
+        </label>
+        <label class="field">
+          <span>默认存储目录</span>
+          <input id="set-storage-path" class="input mono" type="text" required>
+        </label>
+        <div class="two-col">
+          <label class="field">
+            <span>下载限速 (KiB/s，0 或 -1 不限)</span>
+            <input id="set-dlrate" class="input mono" type="number" min="-1" step="1">
+          </label>
+          <label class="field">
+            <span>上传限速 (KiB/s，0 或 -1 不限)</span>
+            <input id="set-ulrate" class="input mono" type="number" min="-1" step="1">
+          </label>
+        </div>
+        <label class="field">
+          <span>归档保留天数 (sync_trash_ttl，0 表示关闭自动清理)</span>
+          <input id="set-trash-ttl" class="input mono" type="number" min="0" step="1">
+        </label>
+        <div class="modal-footer">
+          <button class="btn ghost" data-close="modal-settings" type="button">取消</button>
+          <button class="btn primary" type="submit">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- API Key Auth Modal -->
+  <div id="modal-auth" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="auth-title">需要 API Key 认证</h3>
+      </div>
+      <form id="form-auth" class="modal-body">
+        <p class="muted">当前管理接口启用了访问保护，请输入 <code>api_key</code> 以连接节点。</p>
+        <label class="field">
+          <span>API Key</span>
+          <input id="auth-apikey" class="input mono" type="password" autocomplete="off" required>
+        </label>
+        <div class="modal-footer">
+          <button class="btn primary" type="submit">连接</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/gui/app.js" defer></script>
+</body>
+</html>

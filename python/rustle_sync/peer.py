@@ -1,0 +1,633 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Standard-share sessions for listening and scheduled peer reconciliation."""
+
+from collections import deque
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, field
+from ipaddress import ip_address
+from pathlib import Path
+import select
+import socket
+import ssl
+from tempfile import TemporaryDirectory
+import time
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from .advanced import AdvancedKey
+from .codec import decode, encode, sha, uint
+from .download import download_file
+from .filesystem import apply_metadata, destination, install_chunks, safe_name, safe_symlink_target
+from .manifest import manifest_entries, node_children
+from .protocol import (
+    AdvancedAccessRevoked,
+    DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
+    MAX_RECORD, VERSION, SocketWire, Tunnel, decode_record, open_state,
+)
+from .publish import V2, V3, V2Upload, v3_reply
+from .resume import download_v2, download_v2_bytes
+from .tree import Tree, is_sync_path, newer
+
+
+def block(buffer):
+    if len(buffer) < 4:
+        return None
+    size = uint(buffer[:4])
+    if size > MAX_RECORD:
+        raise ValueError("Substream record exceeds the size limit")
+    if len(buffer) < size + 4:
+        return None
+    payload = bytes(buffer[4:4 + size])
+    del buffer[:4 + size]
+    return payload
+
+
+def entry_path(entry, *, digest_size=20):
+    main = entry[b"main"]
+    path = tuple(main[b"path"])
+    if not 1 <= len(path) <= 32 or any(not safe_name(part) for part in path):
+        raise ValueError("Invalid path in the peer manifest")
+    entry_type = main[b"type"]
+    if (main[b"state"] not in (1, 2) or entry_type not in (1, 2, 3, 5)
+            or len(main[b"owner"]) != 20 or len(entry[b"sig"]) != 64):
+        raise ValueError("Invalid signed entry")
+    if entry_type == 3:
+        link = main.get(b"link")
+        if not isinstance(link, bytes) or (main[b"state"] == 1 and not safe_symlink_target(link)):
+            raise ValueError("Invalid symbolic link manifest")
+    if entry_type == 5 and len(path) < 2:
+        raise ValueError("Invalid extended attribute path")
+    if not all(isinstance(number, int) and 0 <= number < 2**63 for number in (
+        main[b"time"], main.get(b"mtime", 0), main.get(b"otime", 0), main.get(b"size", 0),
+    )):
+        raise ValueError("Invalid version or size")
+    if entry_type in (1, 5) and main.get(b"size", 0) and (
+        len(main[b"hash"]) != digest_size or not 0 < main[b"npieces"] < 2**32
+    ):
+        raise ValueError("Invalid signed content metadata")
+    if main[b"state"] == 1 and entry_type in (1, 5) and main.get(b"size", 0):
+        available = entry.get(b"have", 0)
+        if not isinstance(available, int) or not 0 <= available <= main[b"npieces"]:
+            raise ValueError("Invalid advertised piece count")
+    return path
+
+
+def apply_order(entry):
+    main = entry[b"main"]
+    path = tuple(main[b"path"])
+    entry_type = main[b"type"]
+    if main[b"state"] == 2:
+        return (3 if entry_type == 5 else 4), -len(path), path
+    if entry_type == 2:
+        return 0, len(path), path
+    if entry_type == 5:
+        return 2, len(path), path
+    return 1, len(path), path
+
+
+def request_size(rate, maximum):
+    return min(maximum, rate * 2048) if rate > 0 else maximum
+
+
+@dataclass
+class Channel:
+    kind: str = ""
+    buffer: bytearray = field(default_factory=bytearray)
+    files: list = field(default_factory=list)
+    offset: int = 0
+    upload: V2Upload | None = None
+    sent_v3: bool = False
+    path: tuple = ()
+    resources: ExitStack = field(default_factory=ExitStack)
+
+
+class PeerSession:
+    def __init__(self, tunnel, folder, name, *, incoming, max_time_diff=0):
+        self.tunnel = tunnel
+        self.folder = folder
+        self.config = folder.config
+        self.name = name
+        self.incoming = incoming
+        self.max_time_diff = max_time_diff
+        self.advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
+        self.refresh_tree()
+        self.channels = {}
+        self.served = set()
+        self.offers = deque()
+        self.tunnel.on_unmatched = self.frame
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.tunnel.on_unmatched = None
+        for channel in self.channels.values():
+            channel.resources.close()
+
+    def peer_record(self):
+        return {b"m": b"id", b"peer": self.tunnel.peer, b"name": self.name, b"share": self.tunnel.share,
+                b"pk": self.folder.public or bytes(32), b"v": VERSION, b"tags": []}
+
+    def refresh_tree(self):
+        self.tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
+
+    def receive(self):
+        if self.folder.config != self.config:
+            raise EOFError("Folder settings changed")
+        self.frame(*self.tunnel.read_frame())
+
+    def apply_offers(self):
+        while self.offers:
+            verifier, entries = self.offers.popleft()
+            apply_entries(self.folder, self.tunnel, verifier, entries)
+            self.refresh_tree()
+
+    def frame(self, opcode, channel_id, payload):
+        if self.advanced is not None and (self.advanced.revoked or not self.advanced.active(self.advanced.user)
+                                          or not self.advanced.active(self.tunnel.wire.sock.advanced_user)):
+            raise EOFError("Advanced peer access was revoked")
+        if opcode == 1:
+            if channel_id in self.channels or len(self.channels) >= 32:
+                self.tunnel.mux(4, channel_id)
+                return
+            self.channels[channel_id] = Channel()
+            self.tunnel.mux(2, channel_id)
+        elif opcode == 4:
+            channel = self.channels.pop(channel_id, None)
+            if channel is not None:
+                if channel.sent_v3 or channel.upload is not None:
+                    self.served.add(channel.path)
+                channel.resources.close()
+        elif opcode == 3 and channel_id in self.channels:
+            channel = self.channels[channel_id]
+            channel.buffer.extend(payload)
+            if len(channel.buffer) > MAX_RECORD + 24:
+                raise ValueError("Incoming substream exceeds the size limit")
+            self.process(channel_id, channel)
+
+    def process(self, channel_id, channel):
+        if not channel.kind and channel.buffer:
+            if channel.buffer[0] == 19:
+                if len(channel.buffer) < len(V2) + 4:
+                    return
+                magic = bytes(channel.buffer[:len(V2)])
+                if magic not in (V2, V3):
+                    raise ValueError("Unknown file substream protocol")
+                size = uint(channel.buffer[len(V2):len(V2) + 4])
+                if not 0 < size <= 4096:
+                    raise ValueError("Invalid file login length")
+                end = len(V2) + 4 + size
+                if len(channel.buffer) < end:
+                    return
+                login = decode(bytes(channel.buffer[len(V2) + 4:end]))
+                del channel.buffer[:end]
+                try:
+                    self.start_upload(channel_id, channel, magic, login)
+                except (ValueError, OSError, KeyError, TypeError):
+                    channel.resources.close()
+                    self.channels.pop(channel_id, None)
+                    self.tunnel.mux(4, channel_id)
+                    return
+            else:
+                channel.kind = "state"
+        while (packet := block(channel.buffer)) is not None:
+            if channel.upload is not None:
+                channel.upload.packet(packet)
+            elif channel.kind == "state":
+                self.state(channel_id, channel, decode_record(packet))
+
+    def start_upload(self, channel_id, channel, magic, login):
+        limit = self.tunnel.wire.content_limit(uploading=True)
+        if limit == 0:
+            raise ValueError("File uploads are paused")
+        path = tuple(login[b"f"].split(b"/"))
+        if not is_sync_path(path):
+            raise ValueError("Invalid requested file path")
+        entry = self.tree.entries[path]
+        main = entry[b"main"]
+        expected = {
+            b"f": b"/".join(path), b"sig": entry[b"sig"],
+            b"i": self.folder.key.hash_fn(self.tunnel.share + b"\0".join(path) + main[b"hash"]),
+        }
+        modern = {**expected, b"p": self.tunnel.remote_peer, b"s": self.tunnel.share}
+        if login != modern and (magic == V3 or login != expected):
+            raise ValueError("File login differs from the signed version")
+        channel.path = path
+        channel.kind = "upload"
+        source, info, pieces = channel.resources.enter_context(self.folder.source(path, entry[b"sig"]))
+        if magic == V3:
+            if pieces is not None:
+                raise ValueError("Partial sources require a v2 data stream")
+            self.tunnel.message(channel_id, v3_reply(source, info))
+            channel.sent_v3 = True
+            channel.resources.close()
+        else:
+            channel.upload = V2Upload(
+                self.tunnel, channel_id, login, source, info, pieces,
+                max_request=request_size(limit, 131072), digest_size=self.folder.key.digest_size,
+            )
+
+    def state(self, channel_id, channel, message):
+        kind = message.get(b"m")
+        send = self.tunnel.message
+        if kind == b"id":
+            if message[b"peer"] != self.tunnel.remote_peer or message[b"share"] != self.tunnel.share:
+                raise ValueError("Peer identity differs from the authenticated tunnel")
+            if self.advanced is None:
+                self.folder.remember_public(message[b"pk"])
+            send(channel_id, self.peer_record())
+        elif kind == b"get_root":
+            now = int(time.time())
+            remote_time = message.get(b"time")
+            if self.max_time_diff > 0 and isinstance(remote_time, int):
+                skew = abs(now - remote_time)
+                if skew > self.max_time_diff:
+                    send(channel_id, {
+                        b"m": b"error", b"code": 300,
+                        b"message": b"Clock skew exceeds sync_max_time_diff",
+                    })
+                    raise ValueError(f"Peer clock skew ({skew}s) exceeds sync_max_time_diff ({self.max_time_diff}s)")
+            self.refresh_tree()
+            root = {b"m": b"root", b"hash": self.tree.root, b"time": now,
+                    b"your_time": message.get(b"time", 0), b"extra": {}}
+            if self.advanced is not None:
+                root[b"acl_hash"] = self.advanced.acl[b"hash"]
+            send(channel_id, root)
+        elif kind == b"get_acl_nodes" and self.advanced is not None:
+            nodes = [{b"id": ident, b"hash": entry[b"hash"]}
+                     for ident, entry in self.advanced.entries().items()]
+            send(channel_id, {b"m": b"acl_nodes", b"list": nodes})
+        elif kind == b"get_acl_entries" and self.advanced is not None:
+            entries = self.advanced.entries()
+            result = [{b"main": entries[ident][b"main"], b"signature": entries[ident][b"signature"]}
+                      for ident in message[b"list"]]
+            send(channel_id, {b"m": b"acl_entries", b"list": result})
+        elif kind == b"acl_entries" and self.advanced is not None:
+            self.advanced.accept_entries(message[b"list"])
+            send(channel_id, {b"m": b"acl_entries_accepted"})
+        elif kind == b"get_nodes":
+            nodes = {}
+            for query in message[b"paths"]:
+                key, offset = (query[b"path"], query.get(b"from", 0)) if isinstance(query, dict) else (query, 0)
+                path = tuple(segment for segment in key.split(b"/") if segment)
+                if not isinstance(offset, int) or offset < 0:
+                    raise ValueError("Invalid directory offset")
+                nodes[key] = self.tree.node(path, offset, max(1, 1000 // max(1, len(message[b"paths"]))))
+            send(channel_id, {b"m": b"nodes", b"nodes": nodes})
+        elif kind in (b"get_files", b"get_files_next"):
+            if kind == b"get_files":
+                channel.files = self.tree.query(message[b"paths"])
+                channel.offset = 0
+            page = channel.files[channel.offset:channel.offset + 256]
+            channel.offset += len(page)
+            send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
+        elif kind == b"get_have_pieces":
+            availability, bits = self.tree.availability()
+            response = {
+                b"m": b"have_pieces", b"hash": availability,
+                b"prev_hash": message.get(b"prev_hash", bytes(self.folder.key.digest_size)),
+            }
+            if bits and availability != message.get(b"prev_hash"):
+                response[b"bitlist"] = bits
+            send(channel_id, response)
+        elif kind == b"files" and self.incoming and (self.advanced is not None or self.folder.public is not None):
+            if len(self.offers) >= 32:
+                raise ValueError("Too many outstanding peer offers")
+            verifier = self.advanced or Ed25519PublicKey.from_public_bytes(self.folder.public)
+            for entry in message[b"files"]:
+                entry_path(entry, digest_size=self.folder.key.digest_size)
+                if self.folder.key.encrypted:
+                    if not isinstance(entry[b"main"].get(b"epart"), bytes):
+                        raise ValueError("Encrypted share offer is missing epart")
+                    if self.folder.key.enc_key is not None:
+                        self.folder.logical_main(entry[b"main"])
+                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
+            # File frames can arrive while another transfer holds the folder's receive lock.
+            self.offers.append((verifier, message[b"files"]))
+
+
+def apply_entries(folder, tunnel, verifier, entries):
+    hash_fn = folder.key.hash_fn
+    digest_size = folder.key.digest_size
+    sign_raw = folder.key.sign_raw
+    advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
+
+    def still_authorized(entry):
+        if advanced is not None:
+            if advanced.revoked or not advanced.active(advanced.user):
+                raise EOFError("Local advanced membership is revoked")
+            advanced.verify_manifest(advanced, entry[b"sig"], entry[b"main"])
+
+    def priority(entry):
+        logical = folder.logical_main(entry[b"main"])
+        group, depth, path = apply_order({b"main": logical})
+        order = (0, logical.get(b"size", 0), -logical.get(b"size", 0), logical[b"time"], -logical[b"time"])
+        return group, order[folder.config.transferpriority] if group == 1 else 0, depth, path
+
+    dir_mtimes = []
+    for entry in sorted(entries, key=priority):
+        main = entry[b"main"]
+        wire_path = tuple(main[b"path"])
+        logical = folder.logical_main(main)
+        disk_path = tuple(logical[b"path"])
+        limit = tunnel.wire.content_limit(uploading=False)
+        if limit == 0 and logical[b"state"] == 1 and logical[b"type"] in (1, 5) and logical.get(b"size", 0):
+            continue
+
+        def fetch(root, check_install):
+            if logical[b"type"] == 5:
+                return download_v2_bytes(
+                    tunnel, verifier, hash_fn(encode(main)), entry,
+                    request_size=request_size(limit, 32768),
+                    encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
+                    hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+                )
+            data, info = download_file(
+                tunnel, verifier, hash_fn(encode(main)), entry, return_info=True,
+                encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
+                hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+            )
+            install_chunks(root, disk_path, (data,), before_replace=check_install)
+            return info
+
+        use_v2 = (
+            logical[b"state"] == 1 and logical[b"type"] == 1 and logical.get(b"size", 0) > 0
+            and entry.get(b"have", 0) > 0
+            and not (
+                # Direct torrents are not supported by encrypted peer sessions.
+                not folder.key.encrypted and limit < 0 and logical[b"size"] <= 1024 * 1024
+                and entry.get(b"have") == logical[b"npieces"]
+                and (folder.partials.get(wire_path) is None or folder.partials[wire_path].entry[b"sig"] != entry[b"sig"])
+            )
+        )
+        if use_v2:
+            eligible = folder.can_download(entry)
+            if eligible is not None:
+                config, root = eligible
+                cached = download_v2(
+                    tunnel, entry, root, folder.cache_dir,
+                    request_size=request_size(limit, 32768),
+                    open_cache=lambda info: folder.open_piece_cache(config, entry, info),
+                    install=False, peer_id=tunnel.remote_peer, fail_on_bad_piece=False,
+                    enc_key=folder.key.enc_key, disk_path=disk_path, logical_main=logical,
+                    hash_fn=hash_fn, digest_size=digest_size,
+                )
+                if cached is not None:
+                    with folder.receive_lock:
+                        still_authorized(cached.entry)
+                        def install_cached(target_root, check_install):
+                            cached.install(
+                                target_root, before_replace=check_install,
+                                enc_key=folder.key.enc_key, disk_path=disk_path, logical_main=logical,
+                            )
+                            return cached.info
+
+                        if folder.apply({**cached.entry, b"have": cached.count}, install_cached):
+                            with folder.lock:
+                                folder.last_sync = int(time.time())
+                continue
+
+        with folder.receive_lock:
+            still_authorized(entry)
+            config = folder.config
+            if folder.apply(entry, fetch):
+                if logical[b"state"] == 1 and logical[b"type"] == 2 and b"mtime" in logical and config.path:
+                    dir_mtimes.append((disk_path, destination(Path(config.path), disk_path), logical[b"mtime"]))
+                with folder.lock:
+                    folder.last_sync = int(time.time())
+
+    for _, target, mtime in sorted(dir_mtimes, key=lambda item: len(item[0]), reverse=True):
+        if target.is_dir() and not target.is_symlink():
+            apply_metadata(target, mtime=mtime, is_dir=True)
+
+
+def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20, sign_raw=False):
+    names = sorted(node_children(tunnel, channel, (), root, hash_fn=hash_fn, digest_size=digest_size))
+    entries = {}
+    for start in range(0, len(names), 256):
+        for entry in manifest_entries(tunnel, channel, names[start:start + 256]):
+            path = entry_path(entry, digest_size=digest_size)
+            if path in entries:
+                raise ValueError("Duplicate path in the peer manifest")
+            entries[path] = entry
+    tree = Tree(entries, hash_fn=hash_fn, digest_size=digest_size)
+    tree.verify(verifier, root, sign_raw=sign_raw)
+    return tree
+
+
+def reconcile(session):
+    tunnel, folder = session.tunnel, session.folder
+    session.refresh_tree()
+    session.served.clear()
+    public = folder.public or Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    channel, verifier, root = open_state(
+        tunnel, public, folder.key.password, session.tree.root,
+        share_public=folder.public, verify_public=folder.key.verify_public if session.advanced is None else None,
+        name=session.name, max_time_diff=session.max_time_diff, advanced_key=session.advanced,
+    )
+    if session.advanced is None:
+        folder.remember_public(verifier.public_bytes_raw())
+    session.channels[channel] = Channel(kind="state")
+    if root == session.tree.root:
+        availability, _ = session.tree.availability()
+        tunnel.message(channel, {b"m": b"get_have_pieces", b"prev_hash": availability})
+        if tunnel.expect(channel, b"have_pieces")[b"hash"] == availability:
+            tunnel.mux(4, channel)
+            session.channels.pop(channel, None)
+            return
+    remote = remote_tree(
+        tunnel, channel, verifier, root,
+        hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
+    )
+    apply_entries(folder, tunnel, verifier, remote.entries.values())
+    session.refresh_tree()
+    if folder.key.signer is None and not session.tree.entries:
+        tunnel.mux(4, channel)
+        session.channels.pop(channel, None)
+        return
+
+    offers = []
+    pending = set()
+    for path, entry in session.tree.entries.items():
+        previous = remote.entries.get(path)
+        main = entry[b"main"]
+        available = entry.get(b"have", 0)
+        count = main.get(b"npieces", 0)
+        if main[b"state"] == 1 and main[b"type"] in (1, 5) and not available and count:
+            continue
+        incomplete = 0 < available < count
+        previous_have = previous.get(b"have", 0) if previous is not None else 0
+        if previous is None or newer(entry, previous, hash_fn=folder.key.hash_fn) or (
+            entry[b"sig"] == previous[b"sig"] and (available > previous_have or incomplete and previous_have < count)
+        ):
+            offers.append(entry)
+            if main[b"state"] == 1 and available:
+                pending.add(path)
+    offers.sort(key=apply_order)
+    for start in range(0, len(offers), 128):
+        tunnel.message(channel, {b"m": b"files", b"files": offers[start:start + 128]})
+    idle_deadline = time.monotonic() + 2.0
+    while (remaining := pending - session.served):
+        if any(item.upload is not None or item.sent_v3 for item in session.channels.values()):
+            session.receive()
+            idle_deadline = time.monotonic() + 2.0
+            continue
+        wait = idle_deadline - time.monotonic()
+        tunnel.flush_compressed()
+        if not tunnel.has_buffered_rx() and (wait <= 0 or not select.select([tunnel.wire.sock], [], [], wait)[0]):
+            break
+        before_served = len(session.served)
+        session.receive()
+        if (
+            len(session.served) != before_served
+            or any(item.upload is not None or item.sent_v3 for item in session.channels.values())
+        ):
+            idle_deadline = time.monotonic() + 2.0
+    tunnel.mux(4, channel)
+    tunnel.flush_compressed()
+    session.channels.pop(channel, None)
+
+
+def sync_peer_connection(
+    folder, connection, endpoint, port, name, *,
+    track=None, max_time_diff=0, ifp=100,
+    compress_stream=False,
+    compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
+    compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
+    on_tunnel_stats=None,
+):
+    advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
+    if advanced is not None:
+        if advanced.revoked:
+            connection.close()
+            raise EOFError("Local advanced membership is revoked")
+        try:
+            connection = advanced.wrap_tls(connection, server_side=False)
+        except (OSError, ValueError):
+            connection.close()
+            raise
+    with connection, (track(connection) if track else nullcontext(SocketWire(connection))) as wire:
+        try:
+            tunnel = Tunnel(
+                wire, endpoint, port, folder.key, folder.peer_id,
+                verbose=False, ifp=ifp,
+                compress_stream=compress_stream,
+                compress_delay_size=compress_delay_size,
+                compress_delay_time=compress_delay_time,
+                secure_share=advanced.share if advanced is not None else None,
+            )
+        except (AdvancedAccessRevoked, ssl.SSLError) as error:
+            # An alert before authenticating the owner does not establish revocation.
+            if (advanced is not None and connection.advanced_user == advanced.owner
+                    and (isinstance(error, AdvancedAccessRevoked)
+                         or error.reason == "SSLV3_ALERT_CERTIFICATE_REVOKED")):
+                advanced.mark_revoked()
+            raise
+        wire.authenticated = True
+        if tunnel.remote_peer == folder.peer_id:
+            raise ValueError("Cannot sync with the local peer ID")
+        try:
+            with PeerSession(tunnel, folder, name, incoming=False, max_time_diff=max_time_diff) as session:
+                reconcile(session)
+                return tunnel.remote_peer.hex()
+        finally:
+            if on_tunnel_stats is not None:
+                on_tunnel_stats(tunnel)
+
+
+def _canonical_ip(raw_ip):
+    addr = ip_address(raw_ip.split("%", 1)[0])
+    return getattr(addr, "ipv4_mapped", None) or addr
+
+
+def sync_peer(
+    folder, address, port, name, *,
+    track=None, max_time_diff=0,
+    compress_stream=False,
+    compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
+    compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
+    on_tunnel_stats=None,
+):
+    connection = socket.create_connection((address, port), timeout=5)
+    endpoint = _canonical_ip(connection.getpeername()[0])
+    return sync_peer_connection(
+        folder, connection, endpoint, port, name,
+        track=track, max_time_diff=max_time_diff, ifp=100,
+        compress_stream=compress_stream,
+        compress_delay_size=compress_delay_size,
+        compress_delay_time=compress_delay_time,
+        on_tunnel_stats=on_tunnel_stats,
+    )
+
+
+def accept_peer(
+    wire, get_folder, peer_id, name, *,
+    max_time_diff=0, peer_address=None, ifp=100, transport=None,
+    compress_stream=False,
+    compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
+    compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
+    on_authenticated=None, on_closed=None, on_tunnel_stats=None, secure_share=None, invitations=None,
+    reject_revoked=False,
+):
+    def key_for_share(share):
+        folder = get_folder(share)
+        if folder is not None:
+            return None if isinstance(folder.key, AdvancedKey) else folder.key
+        return invitations.credential(share) if invitations is not None else None
+
+    tunnel = Tunnel.accept(
+        wire, key_for_share, peer_id, ifp=ifp,
+        compress_stream=compress_stream,
+        compress_delay_size=compress_delay_size,
+        compress_delay_time=compress_delay_time,
+        secure_share=secure_share,
+        reject_revoked=reject_revoked,
+    )
+    if invitations is not None and secure_share is None and invitations.serve_invite(tunnel):
+        return
+    wire.authenticated = True
+    connection = wire.sock
+    folder = get_folder(tunnel.share)
+    if folder is None:
+        raise EOFError("Folder is unavailable")
+    pid = tunnel.remote_peer.hex()
+    if transport is None:
+        transport = "relay" if ifp >= 10000 else "tcp"
+    if on_authenticated is not None and on_authenticated(folder, pid, transport, connection) is False:
+        raise EOFError("Incoming session superseded by direct connection")
+    age = int(time.time())
+    if peer_address is None:
+        try:
+            remote = connection.getpeername()
+            if isinstance(remote, tuple) and remote:
+                peer_address = str(_canonical_ip(remote[0]))
+            else:
+                peer_address = "relay"
+        except (OSError, ValueError):
+            peer_address = "relay"
+    peer = {"id": pid, "address": peer_address, "online": True, "lastseen": age, "transport": transport}
+    with folder.lock:
+        folder.peers[f"incoming:{pid}"] = peer
+    try:
+        with PeerSession(tunnel, folder, name, incoming=True, max_time_diff=max_time_diff) as session:
+            next_poll = time.monotonic() + 1
+            while True:
+                delay = max(0, next_poll - time.monotonic())
+                session.tunnel.flush_compressed()
+                if session.tunnel.has_buffered_rx() or (delay > 0 and select.select([connection], [], [], delay)[0]):
+                    session.receive()
+                else:
+                    reconcile(session)
+                    with folder.lock:
+                        folder.last_sync = int(time.time())
+                    next_poll = time.monotonic() + 3
+                session.apply_offers()
+    finally:
+        if on_tunnel_stats is not None:
+            on_tunnel_stats(tunnel)
+        if on_closed is not None:
+            on_closed(folder, pid, transport, connection)
+        with folder.lock:
+            peer["online"] = False
+            peer["lastseen"] = int(time.time())

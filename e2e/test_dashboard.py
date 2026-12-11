@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Public Web UI and Chromium workflows."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+from client_adapters import LOOPBACK
+from fixtures import DaemonTestCase
+from http_helpers import raw_request, wait_until
+from profiles import requires_version
+
+
+class DashboardTests(DaemonTestCase):
+    @requires_version("rustle")
+    def test_redirects_static_assets_security_headers_and_legacy_compat(self):
+        port = self.start_node("ui-loopback").http_port
+        for path in ("/", "/gui"):
+            status, headers, _ = raw_request(port, "GET", path)
+            self.assertEqual(status, 302)
+            self.assertEqual(headers.get("Location"), "/gui/")
+
+        status, headers, body = raw_request(port, "GET", "/gui/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(headers.get("Referrer-Policy"), "no-referrer")
+        self.assertIn("script-src 'self'", headers.get("Content-Security-Policy", ""))
+        self.assertIn(b"/gui/app.js", body)
+
+        status, headers, body = raw_request(port, "GET", "/gui/app.css")
+        self.assertEqual(status, 200)
+        self.assertIn("text/css", headers.get("Content-Type", ""))
+        self.assertTrue(body.strip())
+
+        status, headers, body = raw_request(port, "GET", "/gui/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("application/javascript", headers.get("Content-Type", ""))
+        self.assertTrue(body.strip())
+
+        # Non-GET on static UI returns 405
+        status, _, _ = raw_request(port, "POST", "/gui/")
+        self.assertEqual(status, 405)
+
+        # Legacy /gui/token.html & /gui/?action=version remain intact
+        status, headers, html = raw_request(port, "GET", "/gui/token.html")
+        self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        token = html.decode().split(">")[2].split("<")[0]
+        status, _, raw = raw_request(
+            port, "GET", f"/gui/?action=version&token={token}", headers={"Cookie": cookie},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["status"], 200)
+
+    @requires_version("rustle")
+    def test_basic_auth_protects_webui_assets(self):
+        node = self.start_node("ui-basic", api_key="fixture-api-key")
+        port = node.http_port
+        for path in ("/gui/", "/gui/app.css", "/gui/app.js"):
+            status, headers, _ = raw_request(port, "GET", path)
+            self.assertEqual(status, 401)
+            self.assertIn('Basic realm="Rustle Sync"', headers.get("WWW-Authenticate", ""))
+
+        auth = "Basic " + base64.b64encode(f"fixture:{node.http_password}".encode()).decode("ascii")
+        status, _, body = raw_request(port, "GET", "/gui/", headers={"Authorization": auth})
+        self.assertEqual(status, 200)
+        self.assertIn(b"/gui/app.js", body)
+
+    @requires_version("rustle")
+    def test_webui_rest_workflow_create_prefs_rescan_hosts_and_settings(self):
+        node = self.start_node("ui-flow", api_key="ui-secret")
+        dir_g, dir_d = node.share, node.root / "encrypted"
+        dir_d.mkdir()
+        (dir_g / "hello.txt").write_bytes(b"hello webui")
+        api = node.http
+
+        # 1. Create G (v4) and D (encrypted) folders just like the Web UI add modal
+        fg = api("POST", "folders", {
+            "path": str(dir_g), "version": 4, "force": True, "searchlan": False,
+        })
+        self.assertEqual(fg["secrettype"], "G")
+        self.assertTrue(fg["secret"].startswith("G"))
+        self.assertTrue(fg["rosecret"].startswith("H"))
+
+        fd = api("POST", "folders", {
+            "path": str(dir_d), "encrypted": True, "force": True, "searchlan": False,
+        })
+        self.assertEqual(fd["secrettype"], "D")
+        self.assertTrue(fd["encryptsecret"].startswith("F"))
+
+        # 2. Read & update folder prefs via folders/<id>/prefs
+        prefs = api("GET", f"folders/{fg['id']}/prefs")
+        self.assertFalse(prefs["searchlan"])
+        self.assertTrue(prefs["deletetotrash"])
+
+        updated = api("PATCH", f"folders/{fg['id']}/prefs", {
+            "usetracker": True, "relay": True, "transferpriority": 2,
+        })
+        self.assertTrue(updated["usetracker"])
+        self.assertTrue(updated["relay"])
+        self.assertEqual(updated["transferpriority"], 2)
+
+        # 3. Trigger rescan via POST folders/<id>/rescan
+        rescan = api("POST", f"folders/{fg['id']}/rescan")
+        self.assertEqual(rescan["folderid"], fg["id"])
+
+        self.assertTrue(wait_until(
+            lambda: any(
+                item["path"] == "hello.txt"
+                for item in api("GET", f"folders/{fg['id']}/files")["files"]
+            ),
+            timeout=10,
+        ))
+
+        # 4. Known host add & remove
+        added_host = api("POST", f"folders/{fg['id']}/knownhosts", {
+            "host": "127.0.0.1", "port": 36481,
+        })
+        self.assertEqual(added_host["port"], 36481)
+        hosts = api("DELETE", f"folders/{fg['id']}/knownhosts/{added_host['id']}")["knownhosts"]
+        self.assertEqual(hosts, [])
+
+        # 5. Global settings update & pause toggle
+        settings = api("PATCH", "client/settings", {
+            "devicename": "Renamed Node", "dlrate": 512, "ulrate": 256, "sync_trash_ttl": 14,
+        })
+        self.assertEqual(settings["devicename"], "Renamed Node")
+        self.assertEqual(settings["dlrate"], 512)
+        self.assertEqual(settings["sync_trash_ttl"], 14)
+
+        paused = api("PATCH", "client", {"paused": True})
+        self.assertTrue(paused["paused"])
+
+        # 6. Disconnect folder
+        api("DELETE", f"folders/{fd['id']}")
+        listing = api("GET", "folders")
+        self.assertEqual(len(listing["folders"]), 1)
+        self.assertEqual(len(listing["disconnectedfolders"]), 1)
+
+    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @requires_version("rustle")
+    def test_headless_chromium_renders_live_dashboard_without_csp_or_js_errors(self):
+        node = self.start_node("browser", device_name="ChromiumSmokeNode")
+        dir_g, dir_d, profile = (node.root / name for name in ("docs_gh", "vault_def", "chrome_prof"))
+        for directory in (dir_g, dir_d, profile):
+            directory.mkdir()
+        (dir_g / "readme.txt").write_bytes(b"hello")
+        node.http("POST", "folders", {"path": str(dir_g), "version": 4, "force": True, "searchlan": False})
+        node.http("POST", "folders", {"path": str(dir_d), "encrypted": True, "searchlan": False})
+        env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+               "XDG_CACHE_HOME": str(profile), "RUSTLE_BROWSER_CHECK_DIAGNOSTICS": "1"}
+        result = subprocess.run(
+            [
+                "node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+                shutil.which("chromium"), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/",
+                "ChromiumSmokeNode", "docs_gh", "vault_def", "G · SHA-256 读写", "D · 加密读写",
+            ],
+            capture_output=True, text=True, timeout=55, env=env,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @requires_version("rustle")
+    def test_headless_chromium_advanced_share_membership_lifecycle(self):
+        owner = self.start_node("advanced-owner", folder_rescan_interval=0.25)
+        member = self.start_node("advanced-member", command=self.peer_cli_command, folder_rescan_interval=0.25)
+        profile = self.root / "advanced_chrome_profile"
+        profile.mkdir()
+        deny_path = self.root / "denied_join"
+        deny_path.mkdir()
+        settings = {
+            "ownerPath": str(owner.share),
+            "deniedPath": str(deny_path),
+            "memberPath": str(member.share),
+            "memberUrl": f"http://{LOOPBACK}:{member.http_port}/gui/",
+            "ownerAddress": f"{LOOPBACK}:{owner.peer_port}",
+        }
+        env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+               "XDG_CACHE_HOME": str(profile), "RUSTLE_ADVANCED_BROWSER_CASE": json.dumps(settings)}
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             shutil.which("chromium"), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
+            capture_output=True, text=True, timeout=85, env=env,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        [owner_share] = owner.http("GET", "advanced")["shares"]
+        [enrolled] = owner.http("GET", f"advanced/{owner_share['id']}/members")["members"]
+        self.assertEqual(enrolled["role"], "revoked")
+        member_shares = member.http("GET", "advanced")["shares"]
+        self.assertEqual({item["role"] for item in member_shares}, {"revoked", "denied"})
+        self.assertFalse(list(deny_path.iterdir()))

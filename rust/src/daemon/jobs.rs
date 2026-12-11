@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::Ordering, Arc};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tiny_http::Method;
+use url::form_urlencoded;
+
+use crate::crypto::{random, read_path, ShareKey};
+use crate::folder::{
+    display_path, now, open_share_file, stamp, visible_name, Folder, OpenDirectory, Preferences,
+    Stamp,
+};
+use crate::links;
+use crate::transfer::{content_hash, make_info};
+
+use super::{file_views, KnownHost, Node, NotFound, Registered, Registration, RequestError, State};
+
+const DRAFT: u8 = 1;
+const WORKING: u8 = 3;
+const SEEDING: u8 = 7;
+const FINISHED: u8 = 10;
+const EXPIRED: u8 = 11;
+const ERROR: u8 = 12;
+pub(super) const MAX_TTL: u64 = 365 * 86400;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Source {
+    path: PathBuf,
+    snapshot: Stamp,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Job {
+    id: String,
+    key: String,
+    name: String,
+    master: bool,
+    state: u8,
+    from: Vec<PathBuf>,
+    snapshots: Vec<Source>,
+    destination: PathBuf,
+    ttl: u64,
+    expiration: i64,
+    size: u64,
+    files: usize,
+    hosts: Vec<String>,
+    advertised: Vec<String>,
+    prefs: Preferences,
+    link: String,
+    created: i64,
+    finished: i64,
+    error: String,
+    delivered: Vec<Value>,
+}
+
+impl Job {
+    fn view(&self) -> Value {
+        json!({
+            "id": self.id, "name": self.name, "master": self.master,
+            "type": if self.master {4} else {5}, "state": self.state, "state_version": 13,
+            "path": self.destination, "ttl": self.ttl, "expiration": self.expiration,
+            "expired": self.expired(), "created_at": self.created, "finish_time": self.finished,
+            "size": self.size, "downloaded": if self.state == FINISHED {self.size} else {0},
+            "files_count": self.files, "progress": if matches!(self.state, FINISHED | SEEDING) {100} else {0},
+            "link": self.link, "known_hosts": self.hosts, "usehosts": self.prefs.usehosts,
+            "searchlan": self.prefs.searchlan, "searchdht": self.prefs.searchdht,
+            "usetracker": self.prefs.usetracker, "relay": self.prefs.relay,
+            "peers_online": 0, "delivered_files": self.delivered, "error": self.error,
+        })
+    }
+
+    fn expired(&self) -> bool {
+        self.state == EXPIRED || self.expiration > 0 && now() > self.expiration
+    }
+
+    fn identifier(&self) -> Result<String> {
+        Ok(hex::encode(ShareKey::parse(&self.key)?.share))
+    }
+
+    fn set_ttl(&mut self, ttl: u64) -> Result<()> {
+        ensure!(ttl <= MAX_TTL, "invalid file transfer lifetime");
+        self.ttl = ttl;
+        self.expiration = if ttl == 0 { 0 } else { now() + ttl as i64 };
+        Ok(())
+    }
+
+    fn link(
+        &self,
+        base: Option<&url::Url>,
+        name: Option<&str>,
+        hosts: &[String],
+    ) -> Result<String> {
+        let key = ShareKey::parse(&self.key)?.read_key();
+        let size = self.size.to_string();
+        let expiration = self.expiration.to_string();
+        let count = self.files.to_string();
+        let hosts = hosts.join(",");
+        let mut fields = vec![
+            ("f", name.unwrap_or(&self.name)),
+            ("s", &key),
+            ("t", "4"),
+            ("i", &self.id),
+            ("fc", &count),
+            ("sz", &size),
+        ];
+        if self.expiration > 0 {
+            fields.push(("e", expiration.as_str()));
+        }
+        if !hosts.is_empty() {
+            fields.push(("h", hosts.as_str()));
+        }
+        if let Some(url) = base {
+            links::create(url, "job", &fields)
+        } else {
+            let fragment = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(fields)
+                .finish();
+            ensure!(fragment.len() <= 8180, "transfer link exceeds size limit");
+            Ok(format!("rslsync://{fragment}"))
+        }
+    }
+
+    fn new(preferences: &Preferences) -> Self {
+        Self {
+            id: hex::encode(random::<16>()),
+            key: String::new(),
+            name: String::new(),
+            master: false,
+            state: DRAFT,
+            from: Vec::new(),
+            snapshots: Vec::new(),
+            destination: PathBuf::new(),
+            ttl: 0,
+            expiration: 0,
+            size: 0,
+            files: 0,
+            hosts: Vec::new(),
+            advertised: Vec::new(),
+            prefs: Preferences {
+                deletetotrash: false,
+                overwrite: true,
+                ..preferences.clone()
+            },
+            link: String::new(),
+            created: now(),
+            finished: 0,
+            error: String::new(),
+            delivered: Vec::new(),
+        }
+    }
+}
+
+struct Invitation {
+    key: ShareKey,
+    name: String,
+    id: String,
+    size: u64,
+    files: usize,
+    expiration: i64,
+    hosts: Vec<String>,
+}
+
+impl Invitation {
+    fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        ensure!(
+            !value.is_empty() && value.len() <= 8192,
+            "invalid file transfer link length"
+        );
+        let query = if let Some(rest) = value
+            .strip_prefix("rslsync://")
+            .or_else(|| value.strip_prefix("btsync://"))
+        {
+            rest.split_once('#')
+                .or_else(|| rest.split_once('?'))
+                .map_or(rest.trim_start_matches('/'), |(_, fragment)| fragment)
+        } else if value.starts_with("http://") || value.starts_with("https://") {
+            value
+                .split_once('#')
+                .or_else(|| value.split_once('?'))
+                .context("missing file transfer fields")?
+                .1
+        } else {
+            value.trim_start_matches(['#', '?'])
+        };
+        let mut fields = std::collections::BTreeMap::new();
+        for (name, value) in form_urlencoded::parse(query.as_bytes()).take(65) {
+            ensure!(
+                fields.insert(name, value).is_none(),
+                "duplicate file transfer field"
+            );
+        }
+        ensure!(
+            fields.len() <= 64 && fields.get("r").is_none_or(|kind| kind == "job"),
+            "invalid file transfer link"
+        );
+        let key = ShareKey::parse(fields.get("s").context("missing file transfer key")?)?;
+        ensure!(
+            !matches!(key.kind, b'F' | b'M'),
+            "this key cannot receive files"
+        );
+        let number = |field: &str| -> Result<u64> {
+            Ok(fields
+                .get(field)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.parse::<u64>())
+                .transpose()?
+                .unwrap_or_default())
+        };
+        Ok(Self {
+            key,
+            name: fields
+                .get("f")
+                .filter(|name| !name.is_empty())
+                .map_or("Shared Files".into(), |name| name.to_string()),
+            id: fields.get("i").map_or(String::new(), |id| id.to_string()),
+            size: number("sz")?,
+            files: usize::try_from(number("fc")?)?,
+            expiration: i64::try_from(number("e")?)?,
+            hosts: links::valid_hosts(
+                fields
+                    .get("h")
+                    .into_iter()
+                    .flat_map(|hosts| hosts.split(','))
+                    .map(str::to_owned),
+            )?,
+        })
+    }
+
+    fn view(&self) -> Value {
+        json!({"secret": self.key.text, "name": self.name, "type": 4, "key_type": char::from(self.key.kind).to_string(),
+            "job_id": self.id, "size": self.size, "expiration": self.expiration,
+            "expired": self.expiration > 0 && now() > self.expiration, "files_count": self.files, "hosts": self.hosts})
+    }
+}
+
+impl Node {
+    fn job_stage(&self, job: &Job) -> PathBuf {
+        self.storage
+            .join(".TransferJobs")
+            .join(&job.id)
+            .join(if job.master { "seed" } else { "recv" })
+    }
+
+    fn mount_job(&self, state: &mut State, job: &Job) -> Result<(String, Arc<Folder>)> {
+        let key = ShareKey::parse(&job.key)?;
+        let id = hex::encode(&key.share);
+        ensure!(
+            !state.folders.contains_key(&id),
+            "a matching service share is already registered"
+        );
+        let path = self.job_stage(job);
+        fs::create_dir_all(&path)?;
+        let index = hex::encode(random::<16>());
+        let folder = Arc::new(Folder::new(
+            path.clone(),
+            key,
+            self.storage.join("folders").join(&index),
+            self.peer,
+            false,
+            job.prefs.clone(),
+        )?);
+        state.folders.insert(
+            id.clone(),
+            Registration {
+                path,
+                index,
+                secret: job.key.clone(),
+                name: job.name.clone(),
+                disconnected: false,
+                prefs: job.prefs.clone(),
+                job: Some(job.id.clone()),
+                master: false,
+                hosts: job
+                    .hosts
+                    .iter()
+                    .map(|host| KnownHost::parse(host))
+                    .collect::<Result<_>>()?,
+            },
+        );
+        Ok((id, folder))
+    }
+
+    fn commit_job(
+        &self,
+        job: &mut Job,
+        registered: &mut Registered,
+        hosts: Vec<String>,
+    ) -> Result<()> {
+        ensure!(
+            job.master && job.state == DRAFT && !job.from.is_empty(),
+            "job is not ready to send"
+        );
+        let stage = self.job_stage(job);
+        let parent = stage.parent().context("invalid staging path")?;
+        fs::create_dir_all(parent)?;
+        let scratch = tempfile::Builder::new()
+            .prefix(".rustle-seed-")
+            .tempdir_in(parent)?;
+        let mut seen = BTreeSet::new();
+        for path in &job.from {
+            let name = path.file_name().context("source path has no name")?;
+            let target = scratch.path().join(unique_name(&mut seen, name));
+            stage_path(path, &target, &mut job.snapshots)?;
+        }
+        job.files = job.snapshots.len();
+        ensure!(job.files > 0, "transfer has no regular files");
+        job.size = job.snapshots.iter().try_fold(0_u64, |total, source| {
+            total
+                .checked_add(source.snapshot.size)
+                .context("transfer size overflow")
+        })?;
+        fs::rename(scratch.path(), &stage)?;
+        job.state = SEEDING;
+        job.set_ttl(job.ttl)?;
+        job.advertised = hosts;
+        job.link = job.link(self.link_url.as_ref(), None, &job.advertised)?;
+        let mut next = registered.persisted.clone();
+        let (id, folder) = self.mount_job(&mut next, job)?;
+        folder.scan()?;
+        next.jobs.insert(job.id.clone(), job.clone());
+        self.persist(&next)?;
+        registered.persisted = next;
+        registered.folders.insert(id, folder);
+        Ok(())
+    }
+
+    fn accessible_job_path(&self, path: &Path, create: bool) -> Result<PathBuf> {
+        let absolute = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let root = if create && !absolute.exists() {
+            let (mut current, mut missing) = (absolute.as_path(), Vec::new());
+            while !current.exists() {
+                missing.push(current.file_name().context("invalid destination path")?);
+                current = current.parent().context("invalid destination path")?;
+            }
+            let mut part = current.canonicalize()?;
+            for name in missing.into_iter().rev() {
+                part.push(name);
+            }
+            part
+        } else {
+            absolute.canonicalize()?
+        };
+        ensure!(
+            root.starts_with(&self.directory)
+                && !root.starts_with(&self.storage)
+                && !self.storage.starts_with(&root),
+            "job path is outside the configured root or overlaps daemon storage"
+        );
+        if create {
+            fs::create_dir_all(&root)?;
+        }
+        Ok(root)
+    }
+
+    pub(super) fn jobs(&self, method: &Method, route: &[&str], body: Value) -> Result<Value> {
+        let mut registered = self.registered.lock().unwrap();
+        let configuration = registered
+            .persisted
+            .settings
+            .as_ref()
+            .expect("settings initialized");
+        match (method, route) {
+            (Method::Get, []) => {
+                return Ok(
+                    json!({"jobs": registered.persisted.jobs.values().map(Job::view).collect::<Vec<_>>(),
+                "path": configuration.file_directory, "show_always": configuration.show_file_directory,
+                "share_file_ttl": configuration.job_ttl}),
+                )
+            }
+            (Method::Post, ["parse"]) => {
+                let mut invitation =
+                    Invitation::parse(body["link"].as_str().context("missing job link")?)?.view();
+                invitation["default_path"] = json!(configuration.file_directory);
+                invitation["show_always"] = json!(configuration.show_file_directory);
+                return Ok(invitation);
+            }
+            (Method::Post, ["send"]) => {
+                let mut job = Job::new(&self.folder_defaults);
+                job.master = true;
+                let version = body
+                    .get("version")
+                    .map(|value| value.as_u64().context("invalid share version"))
+                    .transpose()?
+                    .unwrap_or(4);
+                job.key = ShareKey::generate(Some(u8::try_from(version)?), None)?.text;
+                job.name = body["name"].as_str().unwrap_or_default().to_owned();
+                job.prefs = job.prefs.update(&body)?;
+                job.set_ttl(body["ttl"].as_u64().unwrap_or(configuration.job_ttl))?;
+                job.hosts = request_hosts(&body, false)?;
+                job.from = self.job_paths(&body)?;
+                if job.name.is_empty() {
+                    job.name = job
+                        .from
+                        .first()
+                        .and_then(|path| path.file_name())
+                        .map_or(String::new(), |name| name.to_string_lossy().into_owned());
+                }
+                if !job.from.is_empty() && body["commit"].as_bool().unwrap_or(true) {
+                    let hosts = body
+                        .get("advertise_hosts")
+                        .map(host_list)
+                        .transpose()?
+                        .unwrap_or_else(|| job.hosts.clone());
+                    self.commit_job(&mut job, &mut registered, hosts)?;
+                } else {
+                    self.save_job(&mut registered, job.clone())?;
+                }
+                return Ok(job.view());
+            }
+            (Method::Post, ["receive"]) => {
+                let link = body["link"].as_str().context("missing job link")?;
+                let invitation = Invitation::parse(link)?;
+                if invitation.expiration != 0 && invitation.expiration < now() {
+                    return Err(RequestError(410, "Transfer link has expired").into());
+                }
+                let mut job = Job::new(&self.folder_defaults);
+                job.state = WORKING;
+                job.key = invitation.key.read_key();
+                job.name = invitation.name;
+                job.destination = self.accessible_job_path(
+                    body["path"]
+                        .as_str()
+                        .map(Path::new)
+                        .unwrap_or(&configuration.file_directory),
+                    true,
+                )?;
+                job.expiration = invitation.expiration;
+                job.ttl = invitation.expiration.saturating_sub(now()).max(0) as u64;
+                job.size = invitation.size;
+                job.files = invitation.files;
+                job.hosts = links::valid_hosts(
+                    invitation
+                        .hosts
+                        .into_iter()
+                        .chain(request_hosts(&body, false)?),
+                )?;
+                job.link = link.to_owned();
+                job.prefs = job.prefs.update(&body)?;
+                let mut state = registered.persisted.clone();
+                let (share, folder) = self.mount_job(&mut state, &job)?;
+                state.jobs.insert(job.id.clone(), job.clone());
+                self.persist(&state)?;
+                registered.persisted = state;
+                registered.folders.insert(share, folder);
+                return Ok(job.view());
+            }
+            _ => {}
+        }
+        let (id, action) = route.split_first().ok_or(NotFound)?;
+        let mut job = registered
+            .persisted
+            .jobs
+            .get(*id)
+            .cloned()
+            .ok_or(NotFound)?;
+        match (method, action) {
+            (Method::Get, []) => return Ok(job.view()),
+            (Method::Delete, []) => {
+                self.detach_job(&mut registered, &job, true)?;
+                return Ok(json!({}));
+            }
+            (Method::Post, ["paths"]) => {
+                ensure!(job.master && job.state == DRAFT, "job is already committed");
+                for path in self.job_paths(&body)? {
+                    if !job.from.contains(&path) {
+                        job.from.push(path);
+                    }
+                }
+                if job.name.is_empty() {
+                    job.name = job
+                        .from
+                        .first()
+                        .and_then(|path| path.file_name())
+                        .map_or(String::new(), |name| name.to_string_lossy().into_owned());
+                }
+                self.save_job(&mut registered, job.clone())?;
+                return Ok(json!({"id": job.id, "result": true, "files_count": job.from.len()}));
+            }
+            (Method::Post, ["commit"]) => {
+                if job.state == DRAFT {
+                    let hosts = body
+                        .get("advertise_hosts")
+                        .or(body.get("hosts"))
+                        .map(host_list)
+                        .transpose()?
+                        .unwrap_or_else(|| job.hosts.clone());
+                    self.commit_job(&mut job, &mut registered, hosts)?;
+                }
+                return Ok(job.view());
+            }
+            (Method::Patch | Method::Put, ["ttl"]) => {
+                ensure!(job.master, "only the sender can set job lifetime");
+                job.set_ttl(body["ttl"].as_u64().context("invalid transfer lifetime")?)?;
+                if job.state == SEEDING {
+                    job.link = job.link(self.link_url.as_ref(), None, &job.advertised)?;
+                }
+            }
+            (Method::Get | Method::Post, ["link"]) => {
+                ensure!(
+                    job.master && job.state == SEEDING,
+                    "job link is unavailable"
+                );
+                let hosts = body
+                    .get("advertise_hosts")
+                    .or(body.get("hosts"))
+                    .map(host_list)
+                    .transpose()?
+                    .unwrap_or_else(|| job.advertised.clone());
+                let name = body["name"].as_str();
+                return Ok(json!({"id": job.id, "name": name.unwrap_or(&job.name),
+                    "link": job.link(self.link_url.as_ref(), name, &hosts)?}));
+            }
+            (Method::Get, ["prefs"]) => return Ok(serde_json::to_value(&job.prefs)?),
+            (Method::Patch | Method::Put, ["prefs"]) => {
+                job.prefs = job.prefs.update(&body)?;
+                let result = serde_json::to_value(&job.prefs)?;
+                self.save_job(&mut registered, job)?;
+                return Ok(result);
+            }
+            (Method::Get, ["files"]) => {
+                let mut files = job.delivered;
+                if let Some(folder) = registered
+                    .folders
+                    .get(&hex::encode(ShareKey::parse(&job.key)?.share))
+                {
+                    files = file_views(folder)?
+                        .into_iter()
+                        .filter(|row| row["type"] == 1)
+                        .collect();
+                }
+                return Ok(json!({"files": files}));
+            }
+            (Method::Get | Method::Patch | Method::Put, ["knownhosts"]) => {
+                if method != &Method::Get {
+                    job.hosts = request_hosts(&body, false)?;
+                    self.save_job(&mut registered, job.clone())?;
+                }
+                let hosts = job
+                    .hosts
+                    .iter()
+                    .map(|host| Ok(KnownHost::parse(host)?.view()))
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(json!({"knownhosts": hosts}));
+            }
+            _ => return Err(NotFound.into()),
+        }
+        self.save_job(&mut registered, job.clone())?;
+        Ok(job.view())
+    }
+
+    fn job_paths(&self, body: &Value) -> Result<Vec<PathBuf>> {
+        let Some(paths) = body.get("paths").or(body.get("path")) else {
+            return Ok(Vec::new());
+        };
+        let paths: Vec<PathBuf> = if let Some(path) = paths.as_str() {
+            vec![PathBuf::from(path)]
+        } else {
+            serde_json::from_value(paths.clone())?
+        };
+        paths
+            .iter()
+            .map(|path| self.accessible_job_path(path, false))
+            .collect()
+    }
+
+    fn save_job(&self, registered: &mut Registered, job: Job) -> Result<()> {
+        let mut next = registered.persisted.clone();
+        let share = job.identifier()?;
+        if let Some(details) = next
+            .folders
+            .get_mut(&share)
+            .filter(|details| details.job.as_ref() == Some(&job.id))
+        {
+            details.prefs = job.prefs.clone();
+            details.hosts = job
+                .hosts
+                .iter()
+                .map(|host| KnownHost::parse(host))
+                .collect::<Result<_>>()?;
+        }
+        next.jobs.insert(job.id.clone(), job.clone());
+        self.persist(&next)?;
+        registered.persisted = next;
+        if let Some(folder) = registered.folders.get(&share) {
+            folder.set_preferences(job.prefs);
+        }
+        Ok(())
+    }
+
+    fn detach_job(&self, registered: &mut Registered, job: &Job, remove: bool) -> Result<()> {
+        let share = job.identifier()?;
+        let mut next = registered.persisted.clone();
+        let mounted = next
+            .folders
+            .get(&share)
+            .is_some_and(|folder| folder.job.as_ref() == Some(&job.id));
+        if mounted {
+            next.folders.remove(&share);
+        }
+        if remove {
+            next.jobs.remove(&job.id);
+        } else {
+            next.jobs.insert(job.id.clone(), job.clone());
+        }
+        self.persist(&next)?;
+        registered.persisted = next;
+        if mounted {
+            if let Some(folder) = registered.folders.remove(&share) {
+                folder.active.store(false, Ordering::Release);
+            }
+        }
+        let stage = self.job_stage(job);
+        if let Some(directory) = stage.parent() {
+            let _ = fs::remove_dir_all(directory);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_jobs(&self) -> Result<()> {
+        let ids: Vec<_> = self
+            .registered
+            .lock()
+            .unwrap()
+            .persisted
+            .jobs
+            .values()
+            .filter(|job| matches!(job.state, WORKING | SEEDING))
+            .map(|job| job.id.clone())
+            .collect();
+        for id in ids {
+            let mut registered = self.registered.lock().unwrap();
+            let Some(mut job) = registered.persisted.jobs.get(&id).cloned() else {
+                continue;
+            };
+            if !matches!(job.state, WORKING | SEEDING) {
+                continue;
+            }
+            if job.expired()
+                || job.master
+                    && job.snapshots.iter().any(|source| {
+                        fs::symlink_metadata(&source.path).ok().as_ref().map(stamp)
+                            != Some(source.snapshot)
+                    })
+            {
+                job.state = EXPIRED;
+                job.error = "Transfer expired or a source file changed".to_owned();
+                self.detach_job(&mut registered, &job, false)?;
+                continue;
+            }
+            if job.master {
+                continue;
+            }
+            let Some(folder) = registered.folders.get(&job.identifier()?).cloned() else {
+                continue;
+            };
+            let tree = folder.tree()?;
+            let mut files = Vec::new();
+            let mut complete = true;
+            let mut size = 0_u64;
+            for (wire, entry) in tree.entries {
+                let logical = folder.key.logical(entry.field("main")?)?;
+                if logical.num("state")? != 1 || logical.num("type")? != 1 {
+                    continue;
+                }
+                if !folder.materialized(&wire, entry.data("sig")?)? {
+                    complete = false;
+                    break;
+                }
+                let path = read_path(logical.field("path")?)?;
+                let file_size: u64 = logical.number_or("size", 0)?.try_into()?;
+                let expected = logical
+                    .get("hash")
+                    .map(crate::bencode::Value::bytes)
+                    .transpose()?;
+                let verified = if let Some(expected) = expected.filter(|_| {
+                    self.verify_job_downloads && !folder.key.encrypted() && file_size > 0
+                }) {
+                    let file = open_share_file(&folder.root, &path)?;
+                    let observed = stamp(&file.metadata()?);
+                    let info = make_info(&file, observed, &folder.key)?;
+                    if observed.size != file_size || content_hash(&info, &folder.key)? != expected {
+                        complete = false;
+                        break;
+                    }
+                    Some(observed)
+                } else {
+                    None
+                };
+                size = size
+                    .checked_add(file_size)
+                    .context("transfer size overflow")?;
+                files.push((path, verified));
+            }
+            if !complete || files.is_empty() || files.len() < job.files || size < job.size {
+                continue;
+            }
+            let final_files = files
+                .iter()
+                .map(|(path, verified)| {
+                    self.deliver_job_file(&folder.root, &job.destination, path, *verified)
+                })
+                .collect::<Result<Vec<_>>>();
+            match final_files {
+                Ok(files) => {
+                    job.state = FINISHED;
+                    job.finished = now();
+                    job.files = files.len();
+                    job.size = size;
+                    job.delivered = files;
+                }
+                Err(error) => {
+                    job.state = ERROR;
+                    job.error = error.to_string();
+                }
+            }
+            self.detach_job(&mut registered, &job, false)?;
+        }
+        Ok(())
+    }
+
+    fn deliver_job_file(
+        &self,
+        source: &Path,
+        destination: &Path,
+        relative: &[Vec<u8>],
+        verified: Option<Stamp>,
+    ) -> Result<Value> {
+        let mut file = open_share_file(source, relative)?;
+        let size = file.metadata()?.len();
+        let (name, parents) = relative
+            .split_last()
+            .context("missing transfer file path")?;
+        let mut parent = destination.to_path_buf();
+        let mut pinned = OpenDirectory::root(destination)?;
+        for name in parents {
+            ensure!(visible_name(name), "invalid transfer directory");
+            parent.push(OsStr::from_bytes(name));
+            pinned = pinned.child(name, true)?;
+        }
+        let mut temp = tempfile::Builder::new()
+            .prefix(".rustle-transfer-")
+            .tempfile_in(pinned.proc_path())?;
+        let before = stamp(&file.metadata()?);
+        ensure!(
+            verified.is_none_or(|verified| verified == before),
+            "transfer file changed after verification"
+        );
+        io::copy(&mut file, temp.as_file_mut())?;
+        ensure!(
+            stamp(&file.metadata()?) == before,
+            "transfer file changed during delivery"
+        );
+        temp.as_file().sync_all()?;
+        let mut seen = BTreeSet::new();
+        let absolute = loop {
+            ensure!(
+                seen.len() < 10000,
+                "too many destination filename conflicts"
+            );
+            let name = unique_name(&mut seen, OsStr::from_bytes(name));
+            match temp.persist_noclobber(pinned.path(name.as_bytes())) {
+                Ok(_) => break parent.join(name),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    temp = error.file
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        Ok(json!({"name": display_path(relative.to_vec()), "path": absolute, "size": size}))
+    }
+}
+
+fn host_list(value: &Value) -> Result<Vec<String>> {
+    let hosts: Vec<String> = if let Some(value) = value.as_str() {
+        value.split(',').map(str::to_owned).collect()
+    } else {
+        serde_json::from_value(value.clone())?
+    };
+    links::valid_hosts(hosts)
+}
+
+fn request_hosts(value: &Value, advertised: bool) -> Result<Vec<String>> {
+    let name = if advertised {
+        "advertise_hosts"
+    } else {
+        "known_hosts"
+    };
+    value
+        .get(name)
+        .or(value.get("hosts"))
+        .map(host_list)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn unique_name(names: &mut BTreeSet<OsString>, name: &OsStr) -> OsString {
+    let mut candidate = name.to_owned();
+    let path = Path::new(name);
+    let mut i = 1;
+    while !names.insert(candidate.clone()) {
+        candidate = path.file_stem().unwrap_or(name).to_owned();
+        candidate.push(format!(" ({i})"));
+        if let Some(extension) = path.extension() {
+            candidate.push(".");
+            candidate.push(extension);
+        }
+        i += 1;
+    }
+    candidate
+}
+
+fn stage_path(source: &Path, target: &Path, snapshots: &mut Vec<Source>) -> Result<()> {
+    let status = fs::symlink_metadata(source)?;
+    if status.is_dir() {
+        fs::create_dir(target)?;
+        for child in fs::read_dir(source)? {
+            let child = child?;
+            let name = child.file_name();
+            if visible_name(name.as_bytes()) {
+                stage_path(&child.path(), &target.join(name), snapshots)?;
+            }
+        }
+    } else if status.is_file() {
+        let before = stamp(&status);
+        let mut input = File::from(rustix::fs::open(
+            source,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )?);
+        ensure!(
+            stamp(&input.metadata()?) == before,
+            "source changed before staging"
+        );
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(status.mode() & 0o777)
+            .open(target)?;
+        io::copy(&mut input, &mut output)?;
+        ensure!(
+            stamp(&input.metadata()?) == before,
+            "source changed during staging"
+        );
+        output.sync_all()?;
+        snapshots.push(Source {
+            path: source.to_owned(),
+            snapshot: before,
+        });
+    } else {
+        bail!("only regular files and directories can be staged");
+    }
+    Ok(())
+}

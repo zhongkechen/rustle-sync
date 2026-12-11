@@ -1,0 +1,80 @@
+# Run a self-hosted Hub
+
+English | [简体中文](rustle-sync-hub.zh-CN.md)
+
+Run `rustle-sync hub` on a host that your sync nodes can reach. A Hub helps peers find each other and can relay traffic when they cannot connect directly. The [daemon](rustle-sync-daemon.md) still runs on each device that holds shared files. The Hub does not create folders or store copies of your files, and same-LAN or known-address sync can work without it.
+
+## Try it locally
+
+Install Rustle Sync as described in the [README](../README.md#installation). Start the Hub in one terminal:
+
+~~~sh
+rustle-sync hub --tracker 127.0.0.1:3000 --relay 127.0.0.1:3001 --conf 127.0.0.1:8080
+
+# Run in a second terminal
+curl -fsS http://127.0.0.1:8080/sync.conf
+~~~
+
+The config response should list `trackers` and `relays` with loopback addresses and a `refresh` interval in seconds. Loopback works only on this host. Use `curl -fsS http://127.0.0.1:8080/link -o /dev/null` to check the default share-link landing page separately.
+
+## Make the Hub reachable across hosts
+
+Replace `hub.example.com` with a hostname that resolves to a reachable address from every participating node. This example listens on all IPv4 interfaces. On a private network, prefer binding to the private interface or restricting incoming traffic to your peers. If you use a public HTTPS reverse proxy for config, leave `--conf` on loopback instead and use the HTTPS config URL on the clients.
+
+~~~sh
+rustle-sync hub \
+  --tracker 0.0.0.0:3000 \
+  --relay 0.0.0.0:3001 \
+  --conf 0.0.0.0:8080 \
+  --public-host hub.example.com
+~~~
+
+| Service | Default or example port | What peers need |
+| --- | --- | --- |
+| Tracker | TCP 3000 | Reach this port to discover other peers in the same share. |
+| Relay | TCP 3001 | Reach this port when peers need to relay traffic. Allow for relay bandwidth when sizing the Hub. |
+| Configuration and link landing pages | HTTP TCP 8080, loopback by default | Reach `/sync.conf` to fetch endpoints and the landing route to open public share links. |
+| Optional DHT bootstrap | UDP 6881 in this example | Add `--dht 0.0.0.0:6881` and allow UDP on that port only if you want DHT bootstrap. Nodes also need DHT enabled for the share. |
+
+`--public-host` changes the host advertised in `/sync.conf`, not the bind address or port. Without it, a wildcard IPv4 listener is advertised as `127.0.0.1`. If using NAT or container port forwarding, make the advertised service ports reachable from peers; publishing HTTP through a reverse proxy does not expose the Tracker or Relay ports. Use `--public-host6` if peers also need an advertised IPv6 address. `--refresh` controls endpoint refresh (default 3600 seconds); `--peer-ttl` controls how long Tracker registrations last (default 600 seconds).
+
+## Connect daemons to the Hub
+
+Fetch `/sync.conf` from a **different** host and check that the addresses it returns are reachable from there. Merge the following into each daemon's existing JSON and restart it with `rustle-sync serve --config /path/to/config.json`. These example values use the HTTP listener on a trusted network:
+
+~~~json
+{
+  "sync_conf_url": "http://hub.example.com:8080/sync.conf",
+  "folder_defaults": {
+    "use_tracker": true,
+    "use_relay": true
+  }
+}
+~~~
+
+These defaults apply when a new share does not explicitly specify the settings. For shares created or joined through the Web UI, check Tracker and Relay in the form; for existing shares, enable them in sync preferences. For a startup `shared_folders` entry, the per-share keys are `use_tracker` and `use_relay_server`, rather than `folder_defaults.use_relay`. Merely setting the config URL does not enable either feature on a share.
+
+To verify Tracker discovery, join the same test share on two nodes, temporarily remove known peer addresses and disable LAN discovery and DHT for that share, then confirm that the peers connect and a small test file arrives. To verify Relay separately, test on a network where direct peer connections are unavailable but both nodes can reach the Hub. Check the peer connection type and the file contents: a successful direct transfer does not exercise the relay. Keep the test on disposable shares.
+
+If the Hub config is unreachable, check the HTTP listener, firewall and proxy first. If it loads but peers do not appear, check the advertised addresses, peer access to TCP 3000, and each share's Tracker setting. If they appear but a transfer stalls, check direct peer reachability or TCP 3001 and the Relay setting. Use `rustle-sync hub --help` for the full list of options.
+
+## Self-host the share-link landing page
+
+The hub serves the link page at `/link` (also `/`) by default, on the same listener as `/sync.conf`. Use `--link-path` to serve an additional custom path without changing existing links. A link-only hub can run without a tracker or relay:
+
+~~~sh
+rustle-sync hub --no-tracker --no-relay --conf 127.0.0.1:8080 --link-path /shares/open
+rustle-sync serve --link-url https://links.example.com/shares/open
+~~~
+
+Point the domain at a TLS reverse proxy and forward the landing path unchanged to the Hub. The Hub does not terminate TLS; an explicit HTTP URL can be used on loopback. The page includes its own static assets, so a reverse proxy rule need only forward the landing path, not separate asset routes. Do not expose the daemon's management listener as the public link site. Use `hub --no-link` to keep only `/sync.conf`, or `--no-conf` to turn off the HTTP listener.
+
+For JSON startup configuration, set `"link_url": "https://links.example.com/shares/open"`. `serve --link-url` overrides JSON. The scheme, port and explicit path are used as configured, including an explicit `/` or trailing slash. The old `--link-domain` and `link_domain` still work; when you omit the path, it defaults to `/link`, and a bare hostname uses HTTPS. A URL cannot contain credentials, a query, or a fragment. The setting controls new links; when omitted, newly generated one-time file links retain their existing URI scheme.
+
+- **Folders:** In the sender's Web UI, generate a read-only or read/write link in the folder's details. The recipient pastes it into **Add folder → Join**. The management API accepts `POST /api/v2/folders/{id}/link` (read-only by default, optional `hosts` and `readonly`), and `POST /api/v2/folders` with `link` and the local `path`. Folder links carry the chosen share key, so there is no separate per-invite expiration, approval, or revocation.
+- **One-time file transfers:** Generate and receive links in the existing file-transfer screen. The public URL retains the job's expiration, file metadata, and any specified direct peer addresses.
+- **Existing app invitations:** The landing page can hand a legacy fragment link to an installed client via `btsync:` after the recipient clicks. This is not a compatibility claim for advanced-share invitations, approval, or other upstream services.
+
+Link data belongs after `#` so it stays in the browser, not in HTTP requests. The landing page has no database, uploads, or third-party assets. Keep the complete URL private like a key. Neither client needs to fetch the landing page to join; file bytes still travel through the normal peer connection or relay. Configure discovery or supply a reachable peer address if the peers are not on the same LAN.
+
+[Back to the documentation index](../README.md#more-documentation)

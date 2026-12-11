@@ -1,0 +1,2520 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Foreground daemon and its REST management interface.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Read};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use crate::crypto::{random, read_path, sha1, ShareKey};
+use crate::folder::{display_path, save, visible_name, Folder, Preferences};
+use crate::lan::Lan;
+use crate::peer::Session;
+use crate::rate::Rates;
+use crate::wire::{PeerId, Stream, Tunnel};
+use crate::{dht::Dht, links, relay, tracker, utp};
+
+mod advanced;
+mod diagnostics;
+mod discovery;
+mod jobs;
+mod master;
+mod migrate;
+mod nat;
+mod settings;
+mod watch;
+mod web;
+
+use discovery::{Discovered, Discovery};
+use jobs::Job;
+use settings::Settings;
+use web::Management;
+
+pub use migrate::{migrate_state, Migration};
+
+const MAX_CONNECTIONS: usize = 32;
+const MAX_FOLDERS: usize = 256;
+const MAX_HOSTS: usize = 64;
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop_signal(_signal: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::Release);
+}
+
+/// Optional CLI overrides for the daemon configuration.
+#[derive(Default)]
+pub struct Options {
+    pub config: Option<PathBuf>,
+    pub storage: Option<PathBuf>,
+    pub listen: Option<String>,
+    pub http: Option<String>,
+    pub link_url: Option<String>,
+    pub interval: Option<f64>,
+    pub verbose: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct Config {
+    storage_path: Option<PathBuf>,
+    directory_root: Option<PathBuf>,
+    folder_rescan_interval: Option<f64>,
+    listening_address: Option<String>,
+    listening_port: Option<u16>,
+    lan_discovery: Option<bool>,
+    lan_discovery_mode: Option<u8>,
+    lan_port: Option<u16>,
+    lan_group: Option<Ipv4Addr>,
+    lan_group6: Option<Ipv6Addr>,
+    bind_interface: Option<String>,
+    enable_ipv6: Option<bool>,
+    network_check_interval: Option<f64>,
+    sync_extended_attributes: Option<bool>,
+    ignore_symlinks: Option<bool>,
+    enable_file_system_notifications: Option<bool>,
+    shared_folders: Option<Vec<StartupFolder>>,
+    master_secret: Option<String>,
+    identity: Option<String>,
+    master_hosts: Option<Value>,
+    master_search_lan: Option<bool>,
+    master_use_dht: Option<bool>,
+    master_use_tracker: Option<bool>,
+    master_use_relay: Option<bool>,
+    download_limit: Option<u64>,
+    upload_limit: Option<u64>,
+    device_name: Option<String>,
+    folders_storage_path: Option<PathBuf>,
+    files_default_path: Option<PathBuf>,
+    share_file_ttl: Option<u64>,
+    transfer_job_verify_downloaded_files: Option<bool>,
+    sync_trash_ttl: Option<u64>,
+    #[serde(alias = "link_domain")]
+    link_url: Option<String>,
+    #[serde(alias = "config_url")]
+    sync_conf_url: Option<String>,
+    config_refresh_interval: Option<f64>,
+    tracker_refresh_interval: Option<f64>,
+    tracker_mode: Option<String>,
+    max_parallel_peers: Option<usize>,
+    relay_fallback_delay: Option<f64>,
+    direct_upgrade_interval: Option<f64>,
+    sync_max_time_diff: Option<u64>,
+    #[serde(default)]
+    folder_defaults: FolderDefaults,
+    #[serde(default)]
+    folder_config: tracker::SyncConf,
+    trackers: Option<Vec<tracker::Endpoint>>,
+    relays: Option<Vec<tracker::Endpoint>>,
+    tunnel_protocols: Option<Protocols>,
+    tracker_protocols: Option<Protocols>,
+    enable_utp: Option<bool>,
+    use_upnp: Option<bool>,
+    external_port: Option<u16>,
+    upnp_lease_duration: Option<u32>,
+    upnp_ssdp_address: Option<nat::SsdpAddress>,
+    upnp_timeout: Option<f64>,
+    natpmp_gateway: Option<Ipv4Addr>,
+    natpmp_port: Option<u16>,
+    tunnel_compress_stream: Option<bool>,
+    tunnel_compress_delay_size: Option<usize>,
+    tunnel_compress_delay_time: Option<u64>,
+    enable_dht: Option<bool>,
+    use_dht: Option<bool>,
+    dht_port: Option<u16>,
+    dht_refresh_interval: Option<f64>,
+    dht_query_timeout: Option<f64>,
+    dht_bootstrap_nodes: Option<Vec<String>>,
+    webui: Option<WebUi>,
+}
+
+#[derive(Default, Deserialize)]
+struct FolderDefaults {
+    lan_discovery_mode: Option<u8>,
+    use_tracker: Option<bool>,
+    use_relay: Option<bool>,
+    use_dht: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Protocols {
+    List(Vec<String>),
+    Text(String),
+}
+
+impl Protocols {
+    fn allows(list: Option<&Self>, name: &str) -> bool {
+        let matches = |value: &str| value.trim().eq_ignore_ascii_case(name);
+        match list {
+            None => true,
+            Some(Self::List(list)) => list.iter().any(|value| matches(value)),
+            Some(Self::Text(list)) => list.split([',', ';']).any(matches),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StartupFolder {
+    dir: PathBuf,
+    secret: Option<String>,
+    known_hosts: Option<Value>,
+    search_lan: Option<bool>,
+    #[serde(alias = "search_dht")]
+    use_dht: Option<bool>,
+    use_tracker: Option<bool>,
+    use_relay_server: Option<bool>,
+    overwrite_changes: Option<bool>,
+    use_sync_trash: Option<bool>,
+    selective_sync: Option<bool>,
+    enable_placeholders: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct WebUi {
+    listen: Option<String>,
+    api_key: Option<String>,
+    login: Option<String>,
+    password: Option<String>,
+    #[serde(alias = "password_hash_unified")]
+    password_hash: Option<String>,
+    #[serde(rename = "password_hash_salt_unified")]
+    password_salt: Option<String>,
+    #[serde(default)]
+    force_https: bool,
+    ssl_certificate: Option<PathBuf>,
+    ssl_private_key: Option<PathBuf>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct KnownHost {
+    host: String,
+    port: u16,
+}
+
+impl KnownHost {
+    fn parse(text: &str) -> Result<Self> {
+        let (host, port) = text
+            .rsplit_once(':')
+            .context("expected host:port address")?;
+        Ok(Self {
+            host: host.trim_matches(['[', ']']).to_owned(),
+            port: port.parse()?,
+        })
+    }
+
+    fn id(&self) -> String {
+        hex::encode(sha1(&[
+            self.host.as_bytes(),
+            b":",
+            self.port.to_string().as_bytes(),
+        ]))
+    }
+
+    fn addresses(&self) -> io::Result<impl Iterator<Item = SocketAddr>> {
+        (self.host.as_str(), self.port).to_socket_addrs()
+    }
+
+    fn view(&self) -> Value {
+        json!({"id": self.id(), "host": self.host, "port": self.port})
+    }
+
+    fn format(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+impl From<SocketAddr> for KnownHost {
+    fn from(address: SocketAddr) -> Self {
+        let host = match address {
+            SocketAddr::V6(address) if address.scope_id() != 0 => {
+                format!("{}%{}", address.ip(), address.scope_id())
+            }
+            _ => address.ip().to_string(),
+        };
+        Self {
+            host,
+            port: address.port(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Registration {
+    path: PathBuf,
+    secret: String,
+    index: String,
+    hosts: Vec<KnownHost>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    disconnected: bool,
+    #[serde(default)]
+    job: Option<String>,
+    #[serde(default)]
+    master: bool,
+    #[serde(flatten)]
+    prefs: Preferences,
+}
+
+impl Registration {
+    fn user_share(&self) -> bool {
+        self.job.is_none() && !self.master
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct State {
+    peer: PeerId,
+    paused: bool,
+    #[serde(default)]
+    settings: Option<Settings>,
+    folders: BTreeMap<String, Registration>,
+    #[serde(default)]
+    jobs: BTreeMap<String, Job>,
+    #[serde(default)]
+    master: Option<String>,
+}
+
+pub(crate) fn replica_index(state: &Path, key: &ShareKey) -> Result<(PathBuf, ShareKey)> {
+    let root = state.parent().context("missing daemon state directory")?;
+    let persisted: State = serde_json::from_slice(&fs::read(state)?)?;
+    let folder = persisted
+        .folders
+        .get(&hex::encode(&key.share))
+        .context("database has no ciphertext replica for this key")?;
+    let storage_key = ShareKey::parse(&folder.secret)?;
+    ensure!(
+        storage_key.share == key.share && storage_key.kind == b'F',
+        "database has no matching F replica"
+    );
+    ensure!(
+        folder.index.len() == 32 && hex::decode(&folder.index).is_ok(),
+        "invalid replica index ID"
+    );
+    Ok((root.join("folders").join(&folder.index), storage_key))
+}
+
+struct Registered {
+    persisted: State,
+    folders: BTreeMap<String, Arc<Folder>>,
+}
+
+struct Node {
+    storage: PathBuf,
+    directory: PathBuf,
+    peer_endpoint: SocketAddr,
+    http_endpoint: SocketAddr,
+    peer: PeerId,
+    paused: Arc<AtomicBool>,
+    stopping: AtomicBool,
+    external_port: u16,
+    mapping_enabled: bool,
+    mapping: Mutex<Option<nat::Mapping>>,
+    network: Mutex<BTreeSet<(String, IpAddr)>>,
+    network_reloads: AtomicUsize,
+    changes: (Mutex<u64>, Condvar),
+    registered: Mutex<Registered>,
+    folder_defaults: Preferences,
+    verify_job_downloads: bool,
+    advanced: Mutex<advanced::Shares>,
+    contacts: Mutex<Contacts>,
+    max_parallel_peers: usize,
+    relay_fallback_delay: Duration,
+    direct_upgrade_interval: Duration,
+    sync_interval: Duration,
+    discovered_peers: Mutex<Discovered>,
+    peer_history: Mutex<BTreeMap<(Vec<u8>, PeerId), PeerStatus>>,
+    diagnostics: Arc<diagnostics::Diagnostics>,
+    sync_max_time_diff: u64,
+    relay_clients: Mutex<Vec<Arc<relay::Client>>>,
+    tracker_configured: bool,
+    tcp_enabled: bool,
+    utp: Option<Arc<utp::Endpoint>>,
+    utp_tunnels: bool,
+    utp_tracker: bool,
+    tcp_tracker: bool,
+    relay_enabled: bool,
+    compression: CompressionConfig,
+    link_url: Option<url::Url>,
+    dht_port: u16,
+    dht_size: Arc<AtomicUsize>,
+    dht_bootstrap: Vec<String>,
+    dht_configured: Mutex<Vec<SocketAddr>>,
+    incoming: AtomicUsize,
+    extended_attributes: bool,
+    ignore_symlinks: bool,
+    rates: Arc<Rates>,
+    verbose: bool,
+}
+
+struct CompressionConfig {
+    enabled: bool,
+    threshold: usize,
+    delay_micros: u64,
+}
+
+struct PeerStatus {
+    sessions: usize,
+    last_seen: i64,
+    transport: &'static str,
+    address: Option<SocketAddr>,
+    last_direct: Option<Instant>,
+}
+
+type ContactKey = (String, String, bool);
+
+#[derive(Default)]
+struct Contacts {
+    active: HashSet<ContactKey>,
+    started: HashMap<ContactKey, Instant>,
+}
+
+struct Contact<'a> {
+    id: &'a str,
+    host: KnownHost,
+    folder: &'a Arc<Folder>,
+    peer: Option<PeerId>,
+    utp_only: bool,
+    tracker_seen: Option<Instant>,
+}
+
+impl Contact<'_> {
+    fn key(&self) -> ContactKey {
+        (self.id.to_owned(), self.host.id(), self.utp_only)
+    }
+}
+
+impl Node {
+    fn load(
+        storage: PathBuf,
+        directory: PathBuf,
+        extended_attributes: bool,
+        settings: Settings,
+        peer_endpoint: SocketAddr,
+        http_endpoint: SocketAddr,
+        options: &Options,
+        config: &Config,
+        dht: Option<&Dht>,
+        dht_bootstrap: Vec<String>,
+        sync_interval: Duration,
+        utp: Option<Arc<utp::Endpoint>>,
+    ) -> Result<Self> {
+        let compression = CompressionConfig {
+            enabled: config.tunnel_compress_stream.unwrap_or_default(),
+            threshold: config.tunnel_compress_delay_size.unwrap_or(102400),
+            delay_micros: config.tunnel_compress_delay_time.unwrap_or(10000),
+        };
+        ensure!(
+            compression.threshold > 0,
+            "tunnel_compress_delay_size must be positive"
+        );
+        let index_path = storage.join("folders");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(index_path)?;
+        let path = storage.join("state.json");
+        let mut persisted: State = match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).context("invalid Rust daemon state")?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let state = State {
+                    peer: random(),
+                    paused: false,
+                    settings: Some(settings.clone()),
+                    folders: BTreeMap::new(),
+                    jobs: BTreeMap::new(),
+                    master: None,
+                };
+                save(&path, &serde_json::to_vec(&state)?)?;
+                state
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut folders = BTreeMap::new();
+        for (id, registration) in &persisted.folders {
+            let key = ShareKey::parse(&registration.secret)?;
+            ensure!(
+                hex::encode(&key.share) == *id,
+                "invalid persisted folder ID"
+            );
+            ensure!(
+                registration.index.len() == 32 && hex::decode(&registration.index).is_ok(),
+                "invalid persisted index ID"
+            );
+            if registration.disconnected {
+                continue;
+            }
+            let folder = Folder::new(
+                registration.path.clone(),
+                key,
+                storage.join("folders").join(&registration.index),
+                persisted.peer,
+                extended_attributes,
+                Preferences {
+                    ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
+                    ..registration.prefs.clone()
+                },
+            )?;
+            folders.insert(id.clone(), Arc::new(folder));
+        }
+        let effective = persisted.settings.get_or_insert(settings);
+        ensure!(
+            effective.job_ttl <= jobs::MAX_TTL,
+            "invalid transfer lifetime"
+        );
+        let rates = Rates::new(effective.download, effective.upload)?;
+        let advanced = advanced::Shares::load(&storage, persisted.peer, extended_attributes)?;
+        let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
+        let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
+        let max_parallel_peers = config.max_parallel_peers.unwrap_or(1);
+        ensure!(
+            (1..=16).contains(&max_parallel_peers),
+            "max_parallel_peers must be between 1 and 16"
+        );
+        let relay_fallback = config.relay_fallback_delay.unwrap_or(5.0);
+        let direct_upgrade = config.direct_upgrade_interval.unwrap_or(10.0);
+        ensure!(
+            (0.0..=86400.0).contains(&relay_fallback) && (0.0..=86400.0).contains(&direct_upgrade),
+            "invalid relay fallback or direct upgrade interval"
+        );
+        Ok(Self {
+            diagnostics: Arc::new(diagnostics::Diagnostics::new(&storage)),
+            storage,
+            directory,
+            peer_endpoint,
+            http_endpoint,
+            peer: persisted.peer,
+            paused: Arc::new(AtomicBool::new(persisted.paused)),
+            stopping: AtomicBool::new(false),
+            external_port: config.external_port.unwrap_or_default(),
+            mapping_enabled: config.use_upnp.unwrap_or(false),
+            mapping: Mutex::new(None),
+            network: Mutex::new(crate::lan::interfaces()),
+            network_reloads: AtomicUsize::new(0),
+            changes: (Mutex::new(0), Condvar::new()),
+            registered: Mutex::new(Registered { persisted, folders }),
+            folder_defaults: Preferences {
+                searchlan: true,
+                searchdht: config
+                    .folder_defaults
+                    .use_dht
+                    .or(config.use_dht)
+                    .unwrap_or_default(),
+                usetracker: config.folder_defaults.use_tracker.unwrap_or_default(),
+                relay: config.folder_defaults.use_relay.unwrap_or_default(),
+                ..Preferences::default()
+            },
+            verify_job_downloads: config.transfer_job_verify_downloaded_files.unwrap_or(true),
+            advanced: Mutex::new(advanced),
+            contacts: Mutex::new(Contacts::default()),
+            max_parallel_peers,
+            relay_fallback_delay: Duration::from_secs_f64(relay_fallback),
+            direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
+            sync_interval,
+            discovered_peers: Mutex::new(Discovered::new()),
+            peer_history: Mutex::new(BTreeMap::new()),
+            sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
+            relay_clients: Mutex::new(Vec::new()),
+            tracker_configured: config.sync_conf_url.is_some()
+                || config
+                    .trackers
+                    .as_ref()
+                    .or(config.folder_config.trackers.as_ref())
+                    .is_some_and(|endpoints| !endpoints.is_empty()),
+            tcp_enabled: Protocols::allows(config.tunnel_protocols.as_ref(), "tcp"),
+            relay_enabled: Protocols::allows(config.tunnel_protocols.as_ref(), "relay"),
+            utp,
+            utp_tunnels,
+            utp_tracker,
+            tcp_tracker: Protocols::allows(config.tracker_protocols.as_ref(), "tcp"),
+            compression,
+            link_url: options
+                .link_url
+                .as_deref()
+                .or(config.link_url.as_deref())
+                .map(links::base)
+                .transpose()?,
+            dht_port: dht.map_or(0, |dht| dht.endpoint().port()),
+            dht_size: dht.map(Dht::size).unwrap_or_default(),
+            dht_bootstrap,
+            dht_configured: Mutex::new(Vec::new()),
+            incoming: AtomicUsize::new(0),
+            extended_attributes,
+            ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
+            rates: Arc::new(rates),
+            verbose: options.verbose || std::env::var_os("RUSTLE_SYNC_DEBUG").is_some(),
+        })
+    }
+
+    fn persist(&self, state: &State) -> Result<()> {
+        save(
+            &self.storage.join("state.json"),
+            &serde_json::to_vec(state)?,
+        )
+    }
+
+    fn add(&self, input: &AddFolder) -> Result<Arc<Folder>> {
+        let root = input.path.canonicalize().context("folder must exist")?;
+        ensure!(
+            root.starts_with(&self.directory),
+            "folder is outside the configured directory root"
+        );
+        ensure!(
+            !root.starts_with(&self.storage) && !self.storage.starts_with(&root),
+            "folder and daemon storage must be separate"
+        );
+        let link = input.link.as_deref().map(links::parse_folder).transpose()?;
+        ensure!(
+            link.is_none() || input.secret.is_none(),
+            "provide a link or a key"
+        );
+        let (key, link_name, link_hosts) = match link {
+            Some(link) => (link.key, link.name, link.hosts),
+            None => (
+                match input.secret.as_deref().filter(|key| !key.is_empty()) {
+                    Some(secret) => ShareKey::parse(secret)?,
+                    None => ShareKey::generate(input.version, input.encrypted)?,
+                },
+                None,
+                Vec::new(),
+            ),
+        };
+        ensure!(
+            key.kind != b'M',
+            "add identity keys through the master endpoint"
+        );
+        let mut prefs = Preferences {
+            overwrite: key.kind == b'F',
+            ..self.folder_defaults.clone()
+        }
+        .update(&input.prefs)?;
+        prefs.ignore_symlinks = self.ignore_symlinks;
+        if let Some(selective) = input.selective {
+            prefs.selective = selective;
+        }
+        ensure!(prefs.transferpriority < 5, "invalid transfer priority");
+        ensure!(
+            !prefs.selective || key.kind != b'F',
+            "selective sync is unavailable for F shares"
+        );
+        let id = hex::encode(&key.share);
+        let mut state = self.registered.lock().unwrap();
+        if self.master_share_removed(&state, &id)? {
+            return Err(RequestError(
+                409,
+                "This share was removed from My Devices; use a new share key",
+            )
+            .into());
+        }
+        ensure!(
+            state.folders.len() < MAX_FOLDERS,
+            "too many registered folders"
+        );
+        ensure!(
+            !state.folders.contains_key(&id),
+            "this share is already registered"
+        );
+        ensure!(
+            !state
+                .folders
+                .values()
+                .any(|other| other.root.starts_with(&root) || root.starts_with(&other.root)),
+            "folder overlaps an existing share"
+        );
+        ensure!(
+            !self.advanced.lock().unwrap().overlaps(&root),
+            "folder overlaps an advanced share"
+        );
+        let previous = state
+            .persisted
+            .folders
+            .get(&id)
+            .filter(|old| old.path == root && old.secret == key.text);
+        let name = input.name.clone().or(link_name).unwrap_or_else(|| {
+            root.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        let entry = Registration {
+            path: root.clone(),
+            secret: key.text.clone(),
+            name,
+            index: previous
+                .map(|old| old.index.clone())
+                .unwrap_or_else(|| hex::encode(random::<16>())),
+            hosts: if let Some(hosts) = &input.known_hosts {
+                master::known_hosts(hosts)?
+            } else if link_hosts.is_empty() {
+                previous.map(|old| old.hosts.clone()).unwrap_or_default()
+            } else {
+                link_hosts
+                    .iter()
+                    .map(|text| KnownHost::parse(text))
+                    .collect::<Result<_>>()?
+            },
+            disconnected: false,
+            job: None,
+            master: false,
+            prefs: prefs.clone(),
+        };
+        let folder = Arc::new(Folder::new(
+            root,
+            key,
+            self.storage.join("folders").join(&entry.index),
+            self.peer,
+            self.extended_attributes,
+            prefs,
+        )?);
+        let mut next = state.persisted.clone();
+        next.folders.insert(id.clone(), entry);
+        self.persist(&next)?;
+        state.persisted = next;
+        state.folders.insert(id, Arc::clone(&folder));
+        self.wake_sync();
+        Ok(folder)
+    }
+
+    fn configure_shares(&self, config: &Config) -> Result<()> {
+        for share in config.shared_folders.as_deref().unwrap_or_default() {
+            let secret = share
+                .secret
+                .as_ref()
+                .context("startup share requires a secret")?;
+            let key = ShareKey::parse(secret)?;
+            let id = hex::encode(&key.share);
+            {
+                let state = self.registered.lock().unwrap();
+                if state.persisted.folders.contains_key(&id)
+                    || self.master_share_removed(&state, &id)?
+                {
+                    continue;
+                }
+            }
+            self.add(&AddFolder {
+                path: share.dir.clone(),
+                secret: Some(secret.clone()),
+                known_hosts: share.known_hosts.clone(),
+                link: None,
+                version: None,
+                encrypted: None,
+                name: None,
+                selective: share.selective_sync,
+                prefs: json!({
+                    "searchlan": share.search_lan.unwrap_or(self.folder_defaults.searchlan),
+                    "searchdht": share.use_dht.unwrap_or(self.folder_defaults.searchdht),
+                    "usetracker": share.use_tracker.unwrap_or(self.folder_defaults.usetracker),
+                    "relay": share.use_relay_server.unwrap_or(self.folder_defaults.relay),
+                    "override": share.overwrite_changes.unwrap_or(key.kind == b'F'),
+                    "deletetotrash": share.use_sync_trash.unwrap_or(true),
+                    "placeholders": share.enable_placeholders.unwrap_or_default(),
+                }),
+            })?;
+        }
+        if (config.master_secret.is_some() || config.identity.is_some())
+            && self.registered.lock().unwrap().persisted.master.is_none()
+        {
+            self.master(
+                &Method::Post,
+                &[],
+                json!({"secret": config.master_secret, "name": config.identity,
+                "known_hosts": config.master_hosts.as_ref().cloned().unwrap_or(json!([])),
+                "searchlan": config.master_search_lan.unwrap_or(true),
+                "searchdht": config.master_use_dht.unwrap_or(self.folder_defaults.searchdht),
+                "usetracker": config.master_use_tracker.unwrap_or(self.folder_defaults.usetracker),
+                "relay": config.master_use_relay.unwrap_or(self.folder_defaults.relay)}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn incoming(self: Arc<Self>, peer: TcpListener) {
+        for stream in peer.incoming() {
+            match stream {
+                Ok(stream) if self.tcp_enabled => self.start_incoming(stream.into(), None),
+                Ok(_) => {}
+                Err(error) => self.log(Err(error.into())),
+            }
+        }
+    }
+
+    fn start_incoming(self: &Arc<Self>, stream: Stream, expected: Option<PeerId>) {
+        if self.incoming.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+            self.incoming.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let node = Arc::clone(self);
+        thread::spawn(move || {
+            let result = node.accept(stream, expected);
+            node.incoming.fetch_sub(1, Ordering::AcqRel);
+            node.log(result);
+        });
+    }
+
+    fn accept(&self, mut stream: Stream, expected: Option<PeerId>) -> Result<()> {
+        let prefix = stream.prefix()?;
+        if prefix != *b"RESS" {
+            ensure!(expected.is_none(), "advanced shares require direct TCP");
+            let (socket, share) = stream.advanced_opening(prefix)?;
+            return self.accept_advanced(socket, share);
+        }
+        let mut selected = None;
+        let mut tunnel = Tunnel::accept(stream, self.peer, |share| {
+            if self.paused.load(Ordering::Acquire) {
+                return None;
+            }
+            let state = self.registered.lock().unwrap();
+            let id = hex::encode(share);
+            if expected.is_some()
+                && !state
+                    .persisted
+                    .folders
+                    .get(&id)
+                    .is_some_and(|entry| entry.prefs.relay)
+            {
+                return None;
+            }
+            if let Some(folder) = state.folders.get(&id).filter(|folder| folder.running()) {
+                selected = Some(Arc::clone(folder));
+                return Some(folder.credential());
+            }
+            drop(state);
+            expected
+                .is_none()
+                .then(|| self.invitation_credential(share))
+                .flatten()
+        })?;
+        ensure!(
+            expected.is_none_or(|peer| peer == tunnel.remote),
+            "relay peer ID differs from the tunnel peer ID"
+        );
+        let Some(folder) = selected else {
+            return self.serve_invitation(tunnel);
+        };
+        self.configure_tunnel(&mut tunnel);
+        self.sync_session(tunnel, folder, true)
+    }
+
+    fn schedule(self: Arc<Self>, interval: Duration) {
+        while !self.stopping.load(Ordering::Acquire) {
+            let generation = *self.changes.0.lock().unwrap();
+            self.apply_policy(&self.registered.lock().unwrap().persisted);
+            if !self.paused.load(Ordering::Acquire) {
+                self.tick();
+                self.schedule_advanced();
+                self.log(self.refresh_master());
+            }
+            self.log(self.check_jobs());
+            let guard = self.changes.0.lock().unwrap();
+            let _wait = self
+                .changes
+                .1
+                .wait_timeout_while(guard, interval, |observed| *observed == generation)
+                .unwrap();
+        }
+    }
+
+    fn wake_sync(&self) {
+        let mut generation = self.changes.0.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        self.changes.1.notify_one();
+    }
+
+    fn watch_network(self: Arc<Self>, interval: Duration) {
+        let mut routes = fs::read("/proc/net/route").ok();
+        while !self.stopping.load(Ordering::Acquire) {
+            thread::sleep(interval);
+            let snapshot = crate::lan::interfaces();
+            let current_routes = fs::read("/proc/net/route").ok();
+            let mut current = self.network.lock().unwrap();
+            if *current != snapshot || routes != current_routes {
+                *current = snapshot;
+                routes = current_routes;
+                self.network_reloads.fetch_add(1, Ordering::AcqRel);
+                self.wake_sync();
+            }
+        }
+    }
+
+    fn scan_folders(self: Arc<Self>, interval: Duration, notifications: bool) {
+        let mut cleanup = std::time::Instant::now();
+        let mut next = cleanup;
+        let mut roots = BTreeSet::new();
+        let mut changed = false;
+        let mut watcher = notifications.then(watch::Watch::new).flatten();
+        while !self.stopping.load(Ordering::Acquire) {
+            if !self.paused.load(Ordering::Acquire) {
+                let (mut folders, retention) = {
+                    let state = self.registered.lock().unwrap();
+                    (
+                        state.folders.values().cloned().collect::<Vec<_>>(),
+                        state
+                            .persisted
+                            .settings
+                            .as_ref()
+                            .expect("settings initialized")
+                            .archive_days,
+                    )
+                };
+                folders.extend(self.advanced.lock().unwrap().mounted());
+                folders.retain(|folder| folder.running());
+                let active: BTreeSet<_> =
+                    folders.iter().map(|folder| folder.root.clone()).collect();
+                if let Some(watcher) = &mut watcher {
+                    watcher.refresh(active.clone());
+                }
+                if changed || active != roots || std::time::Instant::now() >= next {
+                    let expire = std::time::Instant::now() >= cleanup;
+                    for folder in folders {
+                        self.log(folder.scan().and_then(|_| folder.finish_cached()));
+                        if expire {
+                            self.log(folder.expire_archive(retention));
+                        }
+                    }
+                    if changed || active != roots {
+                        self.wake_sync();
+                    }
+                    roots = active;
+                    next = std::time::Instant::now() + interval;
+                    if expire {
+                        cleanup = std::time::Instant::now() + Duration::from_secs(3600);
+                    }
+                }
+            }
+            let delay = next
+                .saturating_duration_since(std::time::Instant::now())
+                .clamp(Duration::from_millis(50), Duration::from_millis(500));
+            changed = if let Some(watcher) = &mut watcher {
+                let changed = watcher.wait(delay);
+                if changed {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                changed
+            } else {
+                thread::sleep(delay);
+                false
+            };
+        }
+    }
+
+    fn apply_policy(&self, state: &State) {
+        state
+            .settings
+            .as_ref()
+            .expect("settings initialized")
+            .apply_policy(self, state.paused);
+    }
+
+    fn pause_status(&self) -> Value {
+        let state = self.registered.lock().unwrap();
+        let state = &state.persisted;
+        let rates = state
+            .settings
+            .as_ref()
+            .expect("settings initialized")
+            .effective_rates();
+        let sources: Vec<_> = [(1, state.paused), (4, rates == (0, 0))]
+            .into_iter()
+            .filter_map(|(source, enabled)| enabled.then_some(source))
+            .collect();
+        json!({"paused": !sources.is_empty(), "sources": sources})
+    }
+
+    fn tick(self: &Arc<Self>) {
+        let state = self.registered.lock().unwrap();
+        let mut candidates = self.discovered_contacts(&state);
+        for (id, registration) in &state.persisted.folders {
+            let Some(folder) = state.folders.get(id).filter(|folder| folder.running()) else {
+                continue;
+            };
+            if !registration.prefs.usehosts {
+                continue;
+            }
+            for host in &registration.hosts {
+                candidates.push(Contact {
+                    id,
+                    host: host.clone(),
+                    folder,
+                    peer: None,
+                    utp_only: false,
+                    tracker_seen: None,
+                });
+            }
+        }
+        {
+            let mut attempts = self.contacts.lock().unwrap();
+            if attempts.started.len() >= 8192 {
+                attempts.started.retain(|key, started| {
+                    state.folders.contains_key(&key.0)
+                        && started.elapsed() < Duration::from_secs(600)
+                });
+            }
+            candidates.sort_by_cached_key(|contact| attempts.started.get(&contact.key()).copied());
+        }
+        for candidate in candidates {
+            self.start_contact_using(candidate);
+        }
+    }
+
+    fn lan_shares(&self) -> Vec<Vec<u8>> {
+        if self.paused.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let state = self.registered.lock().unwrap();
+        state
+            .persisted
+            .folders
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
+            })
+            .map(|(id, _)| state.folders[id].key.share.clone())
+            .chain(
+                self.advanced
+                    .lock()
+                    .unwrap()
+                    .discovery_shares(false)
+                    .into_iter()
+                    .map(|(id, _)| id),
+            )
+            .collect()
+    }
+
+    fn discovered(self: &Arc<Self>, share: &[u8], address: SocketAddr, remote: PeerId) {
+        if self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        self.advanced_discovered(share, address, remote, false);
+        let id = hex::encode(share);
+        let state = self.registered.lock().unwrap();
+        if state.persisted.folders.get(&id).is_some_and(|entry| {
+            !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
+        }) {
+            self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
+        }
+    }
+
+    fn start_contact(
+        self: &Arc<Self>,
+        id: &str,
+        host: KnownHost,
+        folder: &Arc<Folder>,
+        expected: Option<PeerId>,
+    ) {
+        self.start_contact_using(Contact {
+            id,
+            host,
+            folder,
+            peer: expected,
+            utp_only: false,
+            tracker_seen: None,
+        });
+    }
+
+    fn start_contact_using(self: &Arc<Self>, candidate: Contact<'_>) {
+        let key = candidate.key();
+        let (active, relaying, _) = self.contact_status(candidate.folder, candidate.peer);
+        let mut contacts = self.contacts.lock().unwrap();
+        if active
+            && (!relaying
+                || contacts
+                    .started
+                    .get(&key)
+                    .is_some_and(|started| started.elapsed() < self.direct_upgrade_interval))
+        {
+            return;
+        }
+        if contacts.active.len() >= MAX_CONNECTIONS
+            || contacts
+                .active
+                .iter()
+                .filter(|(id, _, _)| id == candidate.id)
+                .count()
+                >= self.max_parallel_peers
+            || !contacts.active.insert(key.clone())
+        {
+            return;
+        }
+        contacts.started.insert(key.clone(), Instant::now());
+        let folder = Arc::clone(candidate.folder);
+        let Contact {
+            host,
+            peer,
+            utp_only,
+            tracker_seen,
+            ..
+        } = candidate;
+        let node = Arc::clone(self);
+        thread::spawn(move || {
+            let result = node.connect(host, folder, peer, utp_only, tracker_seen);
+            node.contacts.lock().unwrap().active.remove(&key);
+            if let Err(error) = &result {
+                let user_share = node
+                    .registered
+                    .lock()
+                    .unwrap()
+                    .persisted
+                    .folders
+                    .get(&key.0)
+                    .is_some_and(|registration| {
+                        registration.user_share() && !registration.disconnected
+                    });
+                if user_share {
+                    node.diagnostics.observe_folder_error(key.0, Some(error));
+                }
+            }
+            node.log(result);
+        });
+    }
+
+    fn contact_status(
+        &self,
+        folder: &Folder,
+        peer: Option<PeerId>,
+    ) -> (bool, bool, Option<Instant>) {
+        peer.and_then(|peer| {
+            let history = self.peer_history.lock().unwrap();
+            let status = history.get(&(folder.key.share.clone(), peer))?;
+            Some((
+                status.sessions != 0,
+                status.transport == "relay",
+                status.last_direct,
+            ))
+        })
+        .unwrap_or_default()
+    }
+
+    fn connect(
+        &self,
+        host: KnownHost,
+        folder: Arc<Folder>,
+        expected: Option<PeerId>,
+        utp_only: bool,
+        tracker_seen: Option<Instant>,
+    ) -> Result<()> {
+        if self.tcp_enabled && !utp_only {
+            if let Ok(addresses) = host.addresses() {
+                for address in addresses {
+                    if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
+                    {
+                        match self.connect_tunnel(stream.into(), &folder, expected) {
+                            Ok(tunnel) => return self.sync_session(tunnel, folder, false),
+                            Err(error) => self.log(Err(error)),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(endpoint) = self
+            .utp
+            .as_ref()
+            .filter(|_| self.utp_tunnels && folder.key.advanced.is_none())
+        {
+            if let Ok(addresses) = host.addresses() {
+                for address in addresses {
+                    if let Ok(stream) = endpoint.connect(address) {
+                        match self.connect_tunnel(Stream::Utp(stream, address), &folder, expected) {
+                            Ok(tunnel) => return self.sync_session(tunnel, folder, false),
+                            Err(error) => self.log(Err(error)),
+                        }
+                    }
+                }
+            }
+        }
+        let (active, _, direct) = self.contact_status(&folder, expected);
+        if let Some(remote) = expected.filter(|_| {
+            !active
+                && self.relay_enabled
+                && folder.preferences().relay
+                && tracker_seen.is_some_and(|seen| seen.elapsed() >= self.relay_fallback_delay)
+                && direct.is_none_or(|last| {
+                    last.elapsed() >= self.relay_fallback_delay.max(3 * self.sync_interval)
+                })
+        }) {
+            let clients = self.relay_clients.lock().unwrap().clone();
+            for client in clients {
+                if let Ok(stream) = client.connect(remote) {
+                    let tunnel = self.connect_tunnel(stream, &folder, expected)?;
+                    return self.sync_session(tunnel, folder, false);
+                }
+            }
+        }
+        if expected.is_none() && !active {
+            let id = hex::encode(&folder.key.share);
+            let configured = self
+                .registered
+                .lock()
+                .unwrap()
+                .persisted
+                .folders
+                .get(&id)
+                .is_some_and(|entry| {
+                    entry.user_share()
+                        && !entry.disconnected
+                        && !entry.prefs.paused
+                        && entry.hosts.iter().any(|saved| saved.id() == host.id())
+                });
+            if configured {
+                let error = anyhow::anyhow!("Could not connect to known peer {}", host.id());
+                self.diagnostics.observe_folder_error(id, Some(&error));
+            }
+        }
+        Ok(())
+    }
+
+    fn connect_tunnel(
+        &self,
+        stream: Stream,
+        folder: &Folder,
+        expected: Option<PeerId>,
+    ) -> Result<Tunnel> {
+        let mut tunnel = if folder.key.advanced.is_some() {
+            let Stream::Tcp(socket) = stream else {
+                bail!("advanced shares require direct TCP")
+            };
+            self.connect_advanced(socket, folder)?
+        } else {
+            Tunnel::connect(stream, self.peer, &folder.key.share, folder.credential())?
+        };
+        self.configure_tunnel(&mut tunnel);
+        ensure!(
+            expected.is_none_or(|id| id == tunnel.remote),
+            "peer ID differs from the discovery announcement"
+        );
+        Ok(tunnel)
+    }
+
+    fn configure_tunnel(&self, tunnel: &mut Tunnel) {
+        if self.compression.enabled {
+            tunnel.compression(
+                self.compression.threshold,
+                Duration::from_micros(self.compression.delay_micros),
+            );
+        }
+    }
+
+    fn sync_session(&self, tunnel: Tunnel, folder: Arc<Folder>, incoming: bool) -> Result<()> {
+        let id = (tunnel.share.clone(), tunnel.remote);
+        {
+            let mut peers = self.peer_history.lock().unwrap();
+            if peers.len() >= 4096 {
+                let cutoff = crate::folder::now() - 300;
+                peers.retain(|_, status| status.sessions > 0 || status.last_seen >= cutoff);
+            }
+            if peers.len() < 4096 || peers.contains_key(&id) {
+                let status = peers.entry(id.clone()).or_insert(PeerStatus {
+                    sessions: 0,
+                    last_seen: 0,
+                    transport: tunnel.transport(),
+                    address: tunnel.address(),
+                    last_direct: None,
+                });
+                status.sessions += 1;
+                status.last_seen = crate::folder::now();
+                status.transport = tunnel.transport();
+                status.address = tunnel.address();
+                if status.transport != "relay" {
+                    status.last_direct = Some(Instant::now());
+                }
+            }
+        }
+        let device = self
+            .registered
+            .lock()
+            .unwrap()
+            .persisted
+            .settings
+            .as_ref()
+            .expect("settings initialized")
+            .name
+            .clone();
+        let folder_id = hex::encode(&folder.key.share);
+        let user_share = self
+            .registered
+            .lock()
+            .unwrap()
+            .persisted
+            .folders
+            .get(&folder_id)
+            .is_some_and(|registration| registration.user_share());
+        let inspect_files = user_share && folder.key.kind != b'F';
+        let mut session = Session::new(
+            tunnel,
+            folder,
+            Arc::clone(&self.paused),
+            Arc::clone(&self.rates),
+        );
+        session.policy(device, self.sync_max_time_diff);
+        if inspect_files {
+            let diagnostics = Arc::clone(&self.diagnostics);
+            let fid = folder_id.clone();
+            session.diagnostics(Box::new(move |message| {
+                diagnostics.record("file", message, Some(fid.clone()));
+            }));
+        }
+        let result = session.run(incoming);
+        let compressed_tx_bytes = session.compressed_tx_bytes();
+        drop(session);
+        self.diagnostics.count_completed(compressed_tx_bytes);
+        if user_share {
+            self.diagnostics
+                .observe_folder_error(folder_id, result.as_ref().err());
+        }
+        if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
+            status.sessions = status.sessions.saturating_sub(1);
+            status.last_seen = crate::folder::now();
+        }
+        result
+    }
+
+    fn peer_statuses(&self, share: &[u8]) -> Vec<Value> {
+        self.peer_history.lock().unwrap().iter().filter(|((id, _), _)| id == share).map(|((_, peer), data)| {
+            let online = data.sessions > 0 || (crate::folder::now() - data.last_seen) < 5;
+            json!({"id": hex::encode(peer), "online": online && !self.paused.load(Ordering::Acquire),
+                "transport": data.transport, "address": data.address.map(|addr| addr.to_string()), "lastseen": data.last_seen})
+        }).collect()
+    }
+
+    fn log(&self, result: Result<()>) {
+        if self.verbose {
+            if let Err(error) = result {
+                if !error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof)
+                {
+                    eprintln!("Peer session ended: {error:#}");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AddFolder {
+    path: PathBuf,
+    secret: Option<String>,
+    link: Option<String>,
+    #[serde(alias = "hosts")]
+    known_hosts: Option<Value>,
+    version: Option<u8>,
+    encrypted: Option<bool>,
+    name: Option<String>,
+    #[serde(rename = "selectivesync", alias = "selective_sync")]
+    selective: Option<bool>,
+    #[serde(flatten)]
+    prefs: Value,
+}
+
+fn key_view(key: &ShareKey) -> Value {
+    let mut data = json!({"secret": key.text, "rosecret": key.read_key(), "type": char::from(key.kind).to_string()});
+    if let Some(cipher) = key.cipher_key() {
+        data["encryptsecret"] = json!(cipher);
+    }
+    data
+}
+
+fn folder_view(
+    node: &Node,
+    key: &ShareKey,
+    registration: &Registration,
+    mounted: Option<&Arc<Folder>>,
+    expose_secret: bool,
+) -> Value {
+    let id = hex::encode(&key.share);
+    let mut view = if expose_secret {
+        key_view(key)
+    } else {
+        json!({})
+    };
+    view["id"] = json!(id);
+    view["folderid"] = json!(id);
+    view["name"] = json!(registration.name);
+    view["path"] = if registration.disconnected {
+        Value::Null
+    } else {
+        json!(registration.path)
+    };
+    view["secrettype"] = json!(char::from(key.kind).to_string());
+    view["encrypted"] = json!(key.encrypted());
+    view["has_key"] = json!(true);
+    view["paused"] = json!(registration.prefs.paused);
+    view["selectivesync"] = json!(registration.prefs.selective);
+    let paused = registration.prefs.paused || node.paused.load(Ordering::Acquire);
+    let now = crate::folder::now();
+    let online = if registration.disconnected || paused {
+        0
+    } else {
+        node.peer_history
+            .lock()
+            .unwrap()
+            .range((key.share.clone(), [0; 20])..=(key.share.clone(), [u8::MAX; 20]))
+            .filter(|(_, status)| status.sessions > 0 || now - status.last_seen < 5)
+            .count()
+    };
+    view["onlinepeerscount"] = json!(online);
+    view["lastsync"] = json!(mounted.map_or(0, |folder| folder.last_sync.load(Ordering::Relaxed)));
+    view["error"] = node.diagnostics.folder_error(&id);
+    view["iswritable"] = json!(key.signer.is_some());
+    view["synclevel"] = json!(if registration.disconnected {
+        0
+    } else if registration.prefs.selective {
+        1
+    } else {
+        2
+    });
+    view
+}
+
+fn loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host == "[::1]" {
+        return true;
+    }
+    if let Ok(address) = host.parse::<SocketAddr>() {
+        return address.ip().is_loopback();
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    host.rsplit_once(':').is_some_and(|(name, port)| {
+        name.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok()
+    })
+}
+
+fn reply(request: Request, status: u16, value: Value) {
+    let body = if status == 200 {
+        json!({"status": status, "data": value})
+    } else {
+        json!({"status": status, "error": value})
+    };
+    let response = Response::from_string(body.to_string())
+        .with_status_code(status)
+        .with_header(Header::from_bytes("Content-Type", "application/json").expect("valid header"))
+        .with_header(Header::from_bytes("Cache-Control", "no-store").expect("valid header"));
+    let _ = request.respond(response);
+}
+
+#[derive(Debug)]
+struct NotFound;
+
+#[derive(Debug)]
+struct Forbidden;
+#[derive(Debug)]
+struct RequestError(u16, &'static str);
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+impl std::error::Error for RequestError {}
+impl std::fmt::Display for Forbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("operation requires a writable share")
+    }
+}
+impl std::error::Error for Forbidden {}
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unknown API resource")
+    }
+}
+impl std::error::Error for NotFound {}
+
+fn handle(request: Request, node: &Node, auth: &Management) {
+    let Some(mut request) = auth.special(request, node) else {
+        return;
+    };
+    if !auth.authorized(&request) {
+        web::unauthorized(request);
+        return;
+    }
+    let mut body = Vec::new();
+    if request.body_length().unwrap_or_default() > 65536
+        || request
+            .as_reader()
+            .take(65537)
+            .read_to_end(&mut body)
+            .is_err()
+        || body.len() > 65536
+    {
+        reply(request, 400, json!("invalid request body"));
+        return;
+    }
+    if !body.is_empty()
+        && !auth.configured()
+        && !request.headers().iter().any(|header| {
+            header.field.equiv("Content-Type")
+                && header
+                    .value
+                    .as_str()
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        reply(request, 415, json!("expected application/json"));
+        return;
+    }
+    let parsed = if body.is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_slice::<Value>(&body)
+    };
+    let result = parsed.map_err(anyhow::Error::from).and_then(|body| {
+        let (url, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        let route = url.strip_prefix("/api/v2/").ok_or(NotFound)?;
+        route_request(
+            node,
+            request.method(),
+            &route.split('/').collect::<Vec<_>>(),
+            body,
+            query,
+        )
+    });
+    match result {
+        Ok(value) => reply(request, 200, value),
+        Err(error) if error.is::<NotFound>() => reply(request, 404, json!(error.to_string())),
+        Err(error) if error.is::<Forbidden>() => reply(request, 403, json!(error.to_string())),
+        Err(error) => {
+            let status = error
+                .downcast_ref::<RequestError>()
+                .map_or(400, |error| error.0);
+            reply(request, status, json!(error.to_string()))
+        }
+    }
+}
+
+fn route_request(
+    node: &Node,
+    method: &Method,
+    route: &[&str],
+    body: Value,
+    query: &str,
+) -> Result<Value> {
+    if matches!(
+        route,
+        ["events" | "alerts" | "notifications" | "debug", ..]
+            | ["client", "history" | "session" | "preferences", ..]
+    ) {
+        return node
+            .diagnostics
+            .route(node, method, route, &body, &web::parameters(query)?);
+    }
+    let result = route_request_internal(node, method, route, body, query)?;
+    let (folder, message) = match (method, route) {
+        (Method::Post, ["folders"]) => (result["id"].as_str(), "Folder added"),
+        (Method::Delete, ["folders", id]) => {
+            node.diagnostics.clear_folder(id);
+            (
+                Some(*id),
+                if result["removed"] == true {
+                    "Folder removed"
+                } else {
+                    "Folder disconnected"
+                },
+            )
+        }
+        (Method::Patch | Method::Put, ["folders", id]) => (Some(*id), "Folder updated"),
+        (Method::Post, ["folders", id, "rescan"]) => (Some(*id), "Folder rescan requested"),
+        (Method::Patch | Method::Put, ["client"] | ["client", "settings" | "schedule"]) => {
+            (None, "Client settings updated")
+        }
+        (Method::Post, ["advanced"]) => (result["id"].as_str(), "Advanced share created or joined"),
+        _ => return Ok(result),
+    };
+    node.diagnostics.record(
+        if folder.is_some() {
+            "folder"
+        } else {
+            "management"
+        },
+        message,
+        folder.map(str::to_owned),
+    );
+    Ok(result)
+}
+
+fn route_request_internal(
+    node: &Node,
+    method: &Method,
+    route: &[&str],
+    body: Value,
+    query: &str,
+) -> Result<Value> {
+    match (method, route) {
+        (Method::Post, ["client", "shutdown"]) => {
+            node.stopping.store(true, Ordering::Release);
+            Ok(json!({}))
+        }
+        (Method::Post, ["client", "suggestedfolderpath"]) => {
+            let state = node.registered.lock().unwrap();
+            let dir = &state
+                .persisted
+                .settings
+                .as_ref()
+                .expect("settings initialized")
+                .directory;
+            let name = Path::new(body["foldername"].as_str().context("missing folder name")?)
+                .file_name()
+                .context("invalid folder name")?;
+            Ok(json!({"path": dir.join(name)}))
+        }
+        (Method::Get | Method::Patch | Method::Put, ["client"]) => {
+            if method != &Method::Get {
+                if let Some(paused) = body.get("paused") {
+                    let paused = paused.as_bool().context("paused must be a boolean")?;
+                    let mut registered = node.registered.lock().unwrap();
+                    let mut next = registered.persisted.clone();
+                    next.paused = paused;
+                    node.persist(&next)?;
+                    registered.persisted = next;
+                    node.apply_policy(&registered.persisted);
+                    node.wake_sync();
+                }
+            }
+            Ok(
+                json!({"version": env!("CARGO_PKG_VERSION"), "peerid": hex::encode(node.peer),
+                "paused": node.paused.load(Ordering::Acquire),
+                "link_url": node.link_url.as_ref().map(|url| url.as_str()),
+                "link_domain": node.link_url.as_ref().map(|url| url.origin().ascii_serialization())}),
+            )
+        }
+        (Method::Get | Method::Patch | Method::Put, ["client", "settings"]) => {
+            let mut registered = node.registered.lock().unwrap();
+            if method == &Method::Get {
+                return Ok(registered
+                    .persisted
+                    .settings
+                    .as_ref()
+                    .expect("settings initialized")
+                    .view(node));
+            }
+            let mut next = registered.persisted.clone();
+            let settings = next.settings.as_mut().expect("settings initialized");
+            settings.update(node, &body)?;
+            let result = settings.view(node);
+            node.persist(&next)?;
+            registered.persisted = next;
+            node.apply_policy(&registered.persisted);
+            node.wake_sync();
+            Ok(result)
+        }
+        (Method::Get | Method::Patch | Method::Put, ["client", "schedule"]) => {
+            let mut registered = node.registered.lock().unwrap();
+            if method != &Method::Get {
+                let mut next = registered.persisted.clone();
+                let schedule: settings::Schedule = serde_json::from_value(body)?;
+                schedule.validate()?;
+                next.settings
+                    .as_mut()
+                    .expect("settings initialized")
+                    .schedule = schedule;
+                node.persist(&next)?;
+                registered.persisted = next;
+                node.apply_policy(&registered.persisted);
+                node.wake_sync();
+            }
+            Ok(serde_json::to_value(
+                &registered
+                    .persisted
+                    .settings
+                    .as_ref()
+                    .expect("settings initialized")
+                    .schedule,
+            )?)
+        }
+        (Method::Get, ["folders"] | ["folders", "activity"]) => {
+            let state = node.registered.lock().unwrap();
+            let mut active = Vec::new();
+            let mut disconnected = Vec::new();
+            for registration in state
+                .persisted
+                .folders
+                .values()
+                .filter(|entry| entry.user_share())
+            {
+                let key = ShareKey::parse(&registration.secret)?;
+                let id = hex::encode(&key.share);
+                let view = folder_view(node, &key, registration, state.folders.get(&id), false);
+                if registration.disconnected {
+                    disconnected.push(view);
+                } else {
+                    active.push(view);
+                }
+            }
+            if route.len() == 2 {
+                active.extend(disconnected);
+                Ok(json!({"activity": active}))
+            } else {
+                Ok(json!({"folders": active, "disconnectedfolders": disconnected}))
+            }
+        }
+        (Method::Post, ["folders"]) => {
+            let input = serde_json::from_value(body)?;
+            let folder = node.add(&input)?;
+            let state = node.registered.lock().unwrap();
+            let registration = &state.persisted.folders[&hex::encode(&folder.key.share)];
+            Ok(folder_view(
+                node,
+                &folder.key,
+                registration,
+                Some(&folder),
+                true,
+            ))
+        }
+        (Method::Post, ["secret"]) => {
+            #[derive(Deserialize)]
+            struct Settings {
+                version: Option<u8>,
+                encrypted: Option<bool>,
+                master: Option<bool>,
+            }
+            let settings: Settings = serde_json::from_value(body)?;
+            if settings.master == Some(true) {
+                ensure!(
+                    matches!(settings.version, None | Some(3)),
+                    "master shares require version 3"
+                );
+                return Ok(key_view(&ShareKey::generate_master()?));
+            }
+            Ok(key_view(&ShareKey::generate(
+                settings.version,
+                settings.encrypted,
+            )?))
+        }
+        (_, ["folders", id, tail @ ..]) => folder_request(node, method, id, tail, body, query),
+        (_, ["jobs", route @ ..]) => node.jobs(method, route, body),
+        (_, ["master", route @ ..]) => node.master(method, route, body),
+        (_, ["advanced", route @ ..]) => node.advanced_route(method, route, body),
+        _ => Err(NotFound.into()),
+    }
+}
+
+fn folder_request(
+    node: &Node,
+    method: &Method,
+    id: &str,
+    tail: &[&str],
+    body: Value,
+    query: &str,
+) -> Result<Value> {
+    let mut registered = node.registered.lock().unwrap();
+    let details = registered
+        .persisted
+        .folders
+        .get(id)
+        .filter(|entry| entry.user_share())
+        .ok_or(NotFound)?;
+    let key = ShareKey::parse(&details.secret)?;
+    if matches!((method, tail), (Method::Get, [])) {
+        return Ok(folder_view(
+            node,
+            &key,
+            details,
+            registered.folders.get(id),
+            true,
+        ));
+    }
+    if matches!((method, tail), (Method::Get, ["activity"])) {
+        return Ok(folder_view(
+            node,
+            &key,
+            details,
+            registered.folders.get(id),
+            false,
+        ));
+    }
+    if matches!((method, tail), (Method::Get, ["prefs"])) {
+        return Ok(serde_json::to_value(&details.prefs)?);
+    }
+    if matches!(
+        (method, tail),
+        (Method::Get | Method::Patch | Method::Put, ["knownhosts"])
+    ) {
+        if method != &Method::Get {
+            let hosts = master::known_hosts(body.get("hosts").context("missing known hosts")?)?;
+            ensure!(hosts.len() <= MAX_HOSTS, "too many known peers");
+            let mut next = registered.persisted.clone();
+            next.folders.get_mut(id).expect("registered folder").hosts = hosts;
+            node.persist(&next)?;
+            registered.persisted = next;
+            node.wake_sync();
+        }
+        return Ok(
+            json!({"knownhosts": registered.persisted.folders[id].hosts.iter().map(KnownHost::view).collect::<Vec<_>>()}),
+        );
+    }
+    if matches!(
+        (method, tail),
+        (Method::Patch | Method::Put, [] | ["prefs"])
+    ) {
+        let mut next = registered.persisted.clone();
+        let folder = next.folders.get_mut(id).expect("registered folder");
+        let mut prefs = details.prefs.update(&body)?;
+        prefs.ignore_symlinks = node.ignore_symlinks;
+        let mode = body
+            .get("synclevel")
+            .map(|level| {
+                level
+                    .as_u64()
+                    .filter(|mode| *mode <= 2)
+                    .context("invalid sync level")
+            })
+            .transpose()?;
+        if let Some(mode @ (1 | 2)) = mode {
+            prefs.selective = mode == 1;
+        }
+        ensure!(
+            !prefs.selective || key.kind != b'F',
+            "selective sync is unavailable for F shares"
+        );
+        if let Some(name) = body.get("name") {
+            folder.name = name
+                .as_str()
+                .context("folder name must be a string")?
+                .to_owned();
+        }
+        let path = body.get("path");
+        if mode == Some(0) || path.is_some_and(Value::is_null) {
+            folder.disconnected = true;
+        } else if let Some(path) = path {
+            let root =
+                Path::new(path.as_str().context("folder path must be a string")?).canonicalize()?;
+            ensure!(
+                root.is_dir()
+                    && root.starts_with(&node.directory)
+                    && !root.starts_with(&node.storage)
+                    && !node.storage.starts_with(&root),
+                "folder is outside the configured root"
+            );
+            ensure!(
+                !registered.folders.iter().any(|(other, folder)| other != id
+                    && (root.starts_with(&folder.root) || folder.root.starts_with(&root)))
+                    && !node.advanced.lock().unwrap().overlaps(&root),
+                "folder overlaps an existing share"
+            );
+            if folder.path != root {
+                folder.path = root;
+                folder.index = hex::encode(random::<16>());
+            }
+            folder.disconnected = false;
+        }
+        folder.prefs = prefs.clone();
+        let response = if tail.is_empty() {
+            folder_view(
+                node,
+                &key,
+                folder,
+                registered
+                    .folders
+                    .get(id)
+                    .filter(|_| !folder.disconnected && details.path == folder.path),
+                true,
+            )
+        } else {
+            serde_json::to_value(&prefs)?
+        };
+        let remount = !folder.disconnected && (details.disconnected || details.path != folder.path);
+        let replacement = if remount {
+            Some(Arc::new(Folder::new(
+                folder.path.clone(),
+                key,
+                node.storage.join("folders").join(&folder.index),
+                node.peer,
+                node.extended_attributes,
+                prefs.clone(),
+            )?))
+        } else {
+            None
+        };
+        let disconnected = folder.disconnected;
+        node.persist(&next)?;
+        registered.persisted = next;
+        let displaced = if let Some(replacement) = replacement {
+            registered.folders.insert(id.to_owned(), replacement)
+        } else if disconnected {
+            registered.folders.remove(id)
+        } else {
+            None
+        };
+        if let Some(folder) = &displaced {
+            folder.active.store(false, Ordering::Release);
+        }
+        let current = registered.folders.get(id).cloned();
+        if let Some(folder) = &current {
+            folder.set_preferences(prefs);
+        }
+        drop(registered);
+        if let Some(folder) = displaced {
+            folder.refresh_markers(true)?;
+        }
+        if let Some(folder) = current {
+            if body["clear"] == true && folder.preferences().selective {
+                for file in file_views(&folder)? {
+                    if let Some(id) = file["id"].as_str() {
+                        folder.select(id, false, false)?;
+                    }
+                }
+            }
+            folder.refresh_markers(false)?;
+        }
+        node.wake_sync();
+        return Ok(response);
+    }
+    if let (Method::Get, ["peers", peer @ ..]) = (method, tail) {
+        let statuses = node.peer_statuses(&key.share);
+        return match peer {
+            [] => Ok(json!({"peers": statuses})),
+            [id] => statuses
+                .into_iter()
+                .find(|status| status["id"] == *id)
+                .ok_or_else(|| NotFound.into()),
+            _ => Err(NotFound.into()),
+        };
+    }
+    if matches!((method, tail), (Method::Delete, [])) {
+        let flag = |name: &str| {
+            body[name] == true
+                || url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+                    key == name && matches!(value.as_ref(), "true" | "1" | "yes")
+                })
+        };
+        if flag("deletedirectory") {
+            return Err(RequestError(501, "Deleting the local directory is unavailable").into());
+        }
+        if flag("fromalldevices") {
+            return node.remove_linked_folder(&mut registered, id);
+        }
+    }
+    let folder = Arc::clone(registered.folders.get(id).ok_or(NotFound)?);
+    match (method, tail) {
+        (Method::Delete, []) => {
+            let mut next = registered.persisted.clone();
+            let details = next.folders.get_mut(id).expect("registered folder");
+            details.disconnected = true;
+            node.persist(&next)?;
+            registered.persisted = next;
+            folder.active.store(false, Ordering::Release);
+            registered.folders.remove(id);
+            drop(registered);
+            folder.refresh_markers(true)?;
+            Ok(json!({}))
+        }
+        (Method::Post, ["link"]) => {
+            let readonly = body.get("readonly").map_or(Ok(true), |flag| {
+                flag.as_bool().context("readonly must be a boolean")
+            })?;
+            if !readonly && key.signer.is_none() {
+                return Err(Forbidden.into());
+            }
+            ensure!(
+                key.kind != b'F',
+                "ciphertext-only shares cannot create links"
+            );
+            let key = if readonly { key.read_key() } else { key.text };
+            let hosts: Vec<String> = body
+                .get("hosts")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let hosts = links::valid_hosts(hosts)?.join(",");
+            let mut fields = vec![("s", key.as_str()), ("f", details.name.as_str())];
+            if !hosts.is_empty() {
+                fields.push(("h", hosts.as_str()));
+            }
+            let base = node
+                .link_url
+                .as_ref()
+                .context("configure link_url to create a browser link")?;
+            Ok(json!({"link": links::create(base, "folder", &fields)?}))
+        }
+        (Method::Post, ["knownhosts"]) => {
+            let host: KnownHost = serde_json::from_value(body)?;
+            ensure!(
+                host.port > 0
+                    && !host.host.is_empty()
+                    && host.host.len() <= 253
+                    && (host.host.parse::<IpAddr>().is_ok()
+                        || host
+                            .host
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))),
+                "invalid known peer address"
+            );
+            let mut next = registered.persisted.clone();
+            let hosts = &mut next.folders.get_mut(id).expect("registered folder").hosts;
+            if hosts.iter().all(|existing| existing.id() != host.id()) {
+                ensure!(hosts.len() < MAX_HOSTS, "too many known peers");
+                hosts.push(host.clone());
+                node.persist(&next)?;
+                registered.persisted = next;
+                node.wake_sync();
+            }
+            Ok(host.view())
+        }
+        (Method::Post, ["rescan"]) => {
+            drop(registered);
+            if !node.paused.load(Ordering::Acquire) {
+                folder.scan()?;
+                node.wake_sync();
+            }
+            Ok(json!({"folderid": id}))
+        }
+        (Method::Delete, ["knownhosts", tail @ ..]) if tail.len() <= 1 => {
+            let mut next = registered.persisted.clone();
+            let hosts = &mut next.folders.get_mut(id).expect("registered folder").hosts;
+            let before = hosts.len();
+            hosts.retain(|host| {
+                tail.first()
+                    .is_some_and(|requested| host.id() != *requested)
+            });
+            if !tail.is_empty() && before == hosts.len() {
+                return Err(NotFound.into());
+            }
+            let views: Vec<_> = hosts.iter().map(KnownHost::view).collect();
+            node.persist(&next)?;
+            registered.persisted = next;
+            Ok(json!({"knownhosts": views}))
+        }
+        (Method::Get | Method::Patch | Method::Put, ["files", file @ ..]) if file.len() <= 1 => {
+            drop(registered);
+            if !node.paused.load(Ordering::Acquire) {
+                folder.scan()?;
+            }
+            if method != &Method::Get {
+                let id = file.first().ok_or(NotFound)?;
+                let download = body
+                    .get("download")
+                    .and_then(Value::as_bool)
+                    .context("download must be a boolean")?;
+                if !folder.select(id, download, body["remove"] == true)? {
+                    return Err(NotFound.into());
+                }
+            }
+            let files = file_views(&folder)?;
+            if let Some(id) = file.first() {
+                return files
+                    .into_iter()
+                    .find(|row| row["id"].as_str() == Some(*id))
+                    .ok_or_else(|| NotFound.into());
+            }
+            Ok(json!({"files": files}))
+        }
+        (Method::Get, ["archive"]) => {
+            drop(registered);
+            let path = query
+                .split('&')
+                .find_map(|field| field.strip_prefix("path="))
+                .map(decode_query)
+                .transpose()?
+                .map(|path| {
+                    path.split(|&byte| byte == b'/')
+                        .map(<[u8]>::to_vec)
+                        .collect::<Vec<_>>()
+                });
+            if let Some(path) = &path {
+                ensure!(
+                    (1..=32).contains(&path.len()) && path.iter().all(|part| visible_name(part)),
+                    "invalid archive path"
+                );
+            }
+            Ok(json!({"versions": folder.archives(path.as_ref())?}))
+        }
+        (Method::Post, ["archive", version, "restore"]) => {
+            drop(registered);
+            let replace = body
+                .get("replace")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(json!({"id": version, "path": folder.restore(version, replace)?}))
+        }
+        _ => Err(NotFound.into()),
+    }
+}
+
+fn file_views(folder: &Folder) -> Result<Vec<Value>> {
+    let tree = folder.tree()?;
+    let mut files = BTreeMap::new();
+    for entry in tree.entries.values() {
+        let logical = folder.key.logical(entry.field("main")?)?;
+        if logical.num("state")? == 1 && matches!(logical.num("type")?, 1..=3) {
+            let progress = if entry.number_or("have", 0)? == logical.number_or("npieces", 0)? {
+                100
+            } else {
+                0
+            };
+            let (path, row) = file_view(folder, &logical, progress)?;
+            files.insert(path, row);
+        }
+    }
+    for (logical, progress) in folder.partial_progress()? {
+        let (path, row) = file_view(folder, &logical, progress)?;
+        files.insert(path, row);
+    }
+    Ok(files.into_values().collect())
+}
+
+fn file_view(
+    folder: &Folder,
+    logical: &crate::bencode::Value,
+    progress: usize,
+) -> Result<(String, Value)> {
+    let path = read_path(logical.field("path")?)?;
+    let id = hex::encode(sha1(&[&path.join(&b'/')]));
+    let name = String::from_utf8_lossy(path.last().context("file has no name")?).into_owned();
+    let selected = folder.selected(&path);
+    let path = display_path(path);
+    let mut row = json!({
+        "id": id, "path": path, "name": name, "size": logical.number_or("size", 0)?,
+        "type": logical.num("type")?, "progress": progress, "selectedfordownload": selected,
+    });
+    if let Some(link) = logical.get("link") {
+        row["link"] = json!(String::from_utf8_lossy(link.bytes()?));
+    }
+    Ok((path, row))
+}
+
+fn decode_query(value: &str) -> Result<Vec<u8>> {
+    let mut result = Vec::with_capacity(value.len());
+    let mut input = value.as_bytes().iter();
+    while let Some(&byte) = input.next() {
+        match byte {
+            b'+' => result.push(b' '),
+            b'%' => {
+                let pair = [
+                    *input.next().context("truncated URL escape")?,
+                    *input.next().context("truncated URL escape")?,
+                ];
+                let mut decoded = [0];
+                hex::decode_to_slice(pair, &mut decoded).context("invalid URL escape")?;
+                result.push(decoded[0]);
+            }
+            _ => result.push(byte),
+        }
+    }
+    Ok(result)
+}
+
+fn load_config(path: Option<&Path>) -> Result<Config> {
+    match path {
+        Some(path) => {
+            Ok(serde_json::from_value(read_config(path)?).context("invalid daemon config")?)
+        }
+        None => Ok(Config::default()),
+    }
+}
+
+fn read_config(path: &Path) -> Result<Value> {
+    let data = fs::read(path)?;
+    let mut decoded = Vec::with_capacity(data.len());
+    let mut position = 0;
+    let mut quoted = false;
+    while let Some(&byte) = data.get(position) {
+        let following = data.get(position + 1).copied();
+        match (quoted, byte, following) {
+            (true, b'\\', Some(next)) => {
+                decoded.extend([byte, next]);
+                position += 2;
+            }
+            (_, b'"', _) => {
+                quoted = !quoted;
+                decoded.push(byte);
+                position += 1;
+            }
+            (false, b'/', Some(b'/')) => {
+                position += data[position..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .unwrap_or(data.len() - position);
+                decoded.push(b' ');
+            }
+            (false, b'/', Some(b'*')) => {
+                let end = data[position + 2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .context("unterminated config comment")?;
+                position += end + 4;
+                decoded.push(b' ');
+            }
+            _ => {
+                decoded.push(byte);
+                position += 1;
+            }
+        }
+    }
+    Ok(serde_json::from_slice(&decoded).context("invalid startup JSON configuration")?)
+}
+
+/// Run the daemon until the process is stopped.
+pub fn serve(options: Options) -> Result<()> {
+    let config = load_config(options.config.as_deref())?;
+    let storage = options
+        .storage
+        .clone()
+        .or_else(|| config.storage_path.clone())
+        .unwrap_or_else(|| PathBuf::from(".rustle-sync"));
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&storage)?;
+    let storage = storage.canonicalize()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .write(true)
+        .open(storage.join("daemon.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
+    let settings = Settings::startup(&config)?;
+    let discovery = Discovery::new(&config)?;
+    let mapper = nat::PortMapper::new(&config)?;
+    let directory = config
+        .directory_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .canonicalize()?;
+    let address = options.listen.clone().unwrap_or_else(|| {
+        let host = config.listening_address.as_deref().unwrap_or("0.0.0.0");
+        let port = config.listening_port.unwrap_or(0);
+        match host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{host}:{port}"),
+        }
+    });
+    let peer = if config.enable_ipv6.unwrap_or(true) {
+        if let Ok(SocketAddr::V4(ip)) = address.parse::<SocketAddr>() {
+            if ip.ip().is_unspecified() {
+                TcpListener::bind((Ipv6Addr::UNSPECIFIED, ip.port()))
+                    .or_else(|_| TcpListener::bind(&address))
+            } else {
+                TcpListener::bind(&address)
+            }
+        } else {
+            TcpListener::bind(&address)
+        }
+    } else {
+        TcpListener::bind(&address)
+    }
+    .with_context(|| format!("cannot bind peer listener at {address}"))?;
+    let web = config.webui.clone().unwrap_or_default();
+    let address = options
+        .http
+        .clone()
+        .or_else(|| web.listen.clone())
+        .unwrap_or_else(|| "127.0.0.1:8888".to_owned());
+    let address = address
+        .to_socket_addrs()?
+        .next()
+        .context("HTTP listener has no address")?;
+    let auth = Arc::new(Management::new(web));
+    ensure!(
+        address.ip().is_loopback() || auth.configured(),
+        "a non-loopback HTTP listener requires credentials"
+    );
+    let server = if auth.config.force_https {
+        let certificate = fs::read(
+            auth.config
+                .ssl_certificate
+                .as_ref()
+                .context("HTTPS requires ssl_certificate")?,
+        )?;
+        let private_key = fs::read(
+            auth.config
+                .ssl_private_key
+                .as_ref()
+                .context("HTTPS requires ssl_private_key")?,
+        )?;
+        Server::https(
+            address,
+            tiny_http::SslConfig {
+                certificate,
+                private_key,
+            },
+        )
+    } else {
+        Server::http(address)
+    }
+    .map_err(|error| anyhow!("cannot bind management listener: {error}"))?;
+    let peer_endpoint = peer.local_addr()?;
+    let seconds = options
+        .interval
+        .or(config.folder_rescan_interval)
+        .unwrap_or(1.0);
+    ensure!(
+        (0.1..=86400.0).contains(&seconds),
+        "invalid folder_rescan_interval"
+    );
+    let interval = Duration::from_secs_f64(seconds);
+    let utp = if config.enable_utp.unwrap_or(true)
+        && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
+            || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
+    {
+        Some(
+            utp::Endpoint::bind(peer_endpoint)
+                .or_else(|_| utp::Endpoint::bind(SocketAddr::new(peer_endpoint.ip(), 0)))?,
+        )
+    } else {
+        None
+    };
+    let mut dht_bootstrap = config.dht_bootstrap_nodes.clone().unwrap_or_default();
+    dht_bootstrap.extend(
+        config
+            .folder_config
+            .dht_nodes
+            .iter()
+            .flatten()
+            .flat_map(tracker::Endpoint::addresses)
+            .map(str::to_owned),
+    );
+    let shared_udp = config.dht_port.is_none() && utp.is_some();
+    let mut dht = if config.enable_dht.unwrap_or(true) {
+        let seconds = config.dht_refresh_interval.unwrap_or(180.0);
+        let timeout = config.dht_query_timeout.unwrap_or(2.0);
+        ensure!(
+            (0.1..=86400.0).contains(&seconds),
+            "invalid DHT refresh interval"
+        );
+        ensure!(
+            timeout.is_finite() && timeout > 0.0 && timeout <= 86400.0,
+            "invalid DHT query timeout"
+        );
+        let socket = match utp.as_ref().filter(|_| shared_udp) {
+            Some(endpoint) => endpoint.socket()?,
+            None => UdpSocket::bind(SocketAddr::new(
+                peer_endpoint.ip(),
+                config.dht_port.unwrap_or(0),
+            ))?,
+        };
+        Some(
+            Dht::new(
+                socket,
+                random(),
+                &dht_bootstrap,
+                Duration::from_secs_f64(seconds),
+                Duration::from_secs(600),
+                Duration::from_secs_f64(timeout),
+            )?
+            .persistent(storage.join("dht.json"))?,
+        )
+    } else {
+        None
+    };
+    let node = Arc::new(Node::load(
+        storage,
+        directory,
+        config.sync_extended_attributes.unwrap_or(true),
+        settings,
+        peer.local_addr()?,
+        server
+            .server_addr()
+            .to_ip()
+            .context("unknown HTTP socket address")?,
+        &options,
+        &config,
+        dht.as_ref(),
+        dht_bootstrap,
+        interval,
+        utp,
+    )?);
+    node.configure_shares(&config)?;
+    // The handlers only set a lock-free flag. The main loop owns shutdown.
+    unsafe {
+        libc::signal(libc::SIGINT, stop_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            stop_signal as *const () as libc::sighandler_t,
+        );
+    }
+    let network_check = config.network_check_interval.unwrap_or(5.0);
+    ensure!(
+        (0.0..=86400.0).contains(&network_check),
+        "invalid network check interval"
+    );
+    let lan_mode = config
+        .lan_discovery_mode
+        .or(config.folder_defaults.lan_discovery_mode)
+        .unwrap_or(3);
+    ensure!(lan_mode <= 3, "invalid LAN discovery mode");
+    let mut lan = Vec::new();
+    let lan_bind = config
+        .bind_interface
+        .clone()
+        .or_else(|| (!peer_endpoint.ip().is_unspecified()).then(|| peer_endpoint.ip().to_string()));
+    if config.lan_discovery.unwrap_or(true) && lan_mode != 0 {
+        let interface = lan_bind.as_deref();
+        if peer_endpoint.is_ipv4() || peer_endpoint.ip().is_unspecified() {
+            lan.push((
+                false,
+                Some(Lan::open(
+                    lan_mode,
+                    config.lan_port,
+                    config.lan_group,
+                    interface,
+                )?),
+            ));
+        }
+        if config.enable_ipv6.unwrap_or(true) && peer_endpoint.is_ipv6() && lan_mode & 1 != 0 {
+            lan.push((
+                true,
+                Lan::open_v6(config.lan_port, config.lan_group6, interface)?,
+            ));
+        }
+    }
+    eprintln!(
+        "Rustle Sync listening for peers at {} and management requests at {}",
+        peer.local_addr()?,
+        server.server_addr()
+    );
+    let incoming = Arc::clone(&node);
+    thread::spawn(move || incoming.incoming(peer));
+    if let Some(udp) = node.utp.as_ref().cloned() {
+        let datagrams = dht.as_mut().filter(|_| shared_udp).map(Dht::share_socket);
+        let state = Arc::clone(&node);
+        eprintln!("Peer uTP UDP {}", udp.address()?);
+        thread::spawn(move || {
+            let weak = Arc::downgrade(&state);
+            let handler: crate::utp::Handler = Arc::new(move |stream, remote| {
+                if let Some(state) = weak.upgrade() {
+                    state.start_incoming(Stream::Utp(stream, remote), None);
+                }
+            });
+            let result = udp.run(state.utp_tunnels.then_some(handler), datagrams);
+            state.log(result);
+        });
+    }
+    let scheduler = Arc::clone(&node);
+    thread::spawn(move || scheduler.schedule(interval));
+    if network_check > 0.0 {
+        let state = Arc::clone(&node);
+        thread::spawn(move || state.watch_network(Duration::from_secs_f64(network_check.max(0.1))));
+    }
+    let scanner = Arc::clone(&node);
+    let notifications = config.enable_file_system_notifications.unwrap_or(true);
+    thread::spawn(move || scanner.scan_folders(interval, notifications));
+    for (ipv6, first) in lan {
+        let discovery = Arc::clone(&node);
+        let lan_bind = lan_bind.clone();
+        let (port, group, group6) = (config.lan_port, config.lan_group, config.lan_group6);
+        thread::spawn(move || {
+            let mut initial = Some(first);
+            while !discovery.stopping.load(Ordering::Acquire) {
+                let generation = discovery.network_reloads.load(Ordering::Acquire);
+                let service = if let Some(open) = initial.take() {
+                    Ok(open)
+                } else if ipv6 {
+                    Lan::open_v6(port, group6, lan_bind.as_deref())
+                } else {
+                    Lan::open(lan_mode, port, group, lan_bind.as_deref()).map(Some)
+                };
+                match service {
+                    Ok(Some(service)) => discovery.log(service.run(
+                        discovery.peer,
+                        peer_endpoint.port(),
+                        || discovery.lan_shares(),
+                        |share, address, peer| discovery.discovered(share, address, peer),
+                        || {
+                            !discovery.stopping.load(Ordering::Acquire)
+                                && discovery.network_reloads.load(Ordering::Acquire) == generation
+                        },
+                    )),
+                    Ok(None) => {}
+                    Err(error) => discovery.log(Err(error)),
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
+    if let Some(discovery) = discovery {
+        let state = Arc::clone(&node);
+        thread::spawn(move || discovery.run(state));
+    }
+    if let Some(dht) = dht {
+        let state = Arc::clone(&node);
+        thread::spawn(move || {
+            let result = dht.run(
+                || state.dht_announcement(shared_udp),
+                || state.dht_shares(),
+                || state.dht_configured.lock().unwrap().clone(),
+                |hash, address| state.dht_found(hash, address),
+            );
+            state.log(result);
+        });
+    }
+    let mapping = mapper.map(|mapper| {
+        let state = Arc::clone(&node);
+        thread::spawn(move || mapper.run(state))
+    });
+    node.diagnostics
+        .record("system", "Diagnostics started", None);
+    let sample_node = Arc::clone(&node);
+    let diagnostic_sampler = thread::spawn(move || {
+        while !sample_node.stopping.load(Ordering::Acquire) {
+            sample_node.diagnostics.sample(&sample_node.storage);
+            sample_node.diagnostics.flush();
+            for _ in 0..50 {
+                if sample_node.stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+    let diagnostic_waiters = Arc::new(AtomicUsize::new(0));
+    let result = loop {
+        if SIGNAL_STOP.load(Ordering::Acquire) || node.stopping.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        match server.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(request)) => {
+                let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+                let event_poll = path == "/api/v2/events"
+                    || path == "/gui/" && query.split('&').any(|field| field == "action=events");
+                if event_poll {
+                    if diagnostic_waiters.load(Ordering::Acquire) >= 8 {
+                        reply(request, 429, json!("too many event waiters"));
+                        continue;
+                    }
+                    diagnostic_waiters.fetch_add(1, Ordering::AcqRel);
+                    let workers = Arc::clone(&diagnostic_waiters);
+                    let state = Arc::clone(&node);
+                    let management = Arc::clone(&auth);
+                    thread::spawn(move || {
+                        handle(request, &state, &management);
+                        workers.fetch_sub(1, Ordering::AcqRel);
+                    });
+                } else {
+                    handle(request, &node, &auth);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => break Err(error.into()),
+        }
+    };
+    node.stopping.store(true, Ordering::Release);
+    node.paused.store(true, Ordering::Release);
+    let _ = diagnostic_sampler.join();
+    node.diagnostics.flush();
+    if let Some(mapping) = mapping {
+        let _ = mapping.join();
+    }
+    result
+}

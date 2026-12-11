@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use rustle_sync::daemon::{migrate_state, serve, Migration, Options};
+use rustle_sync::{cli, decrypt, hub};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run a one-shot command against a peer.
+    Cli(cli::Direct),
+    /// Host Tracker, relay, and configuration services.
+    Hub(hub::Hub),
+    /// Import a stopped client's signed share state.
+    Migrate(Migration),
+    /// Run a synchronization peer and its local management API.
+    Serve {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        storage: Option<PathBuf>,
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long, visible_alias = "webui.listen")]
+        http: Option<String>,
+        #[arg(long, visible_alias = "link-domain")]
+        link_url: Option<String>,
+        #[arg(long)]
+        interval: Option<f64>,
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Restore plaintext from a stopped ciphertext replica.
+    Decrypt {
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Daemon state directory, native state.json, or SQLite database.
+        database: PathBuf,
+        encrypted_folder: PathBuf,
+        output: PathBuf,
+    },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Cli(options) => cli::run(options),
+        Command::Hub(options) => hub::serve(options),
+        Command::Migrate(options) => {
+            println!("{}", serde_json::to_string(&migrate_state(options)?)?);
+            Ok(())
+        }
+        Command::Serve {
+            config,
+            storage,
+            listen,
+            http,
+            link_url,
+            interval,
+            verbose,
+        } => serve(Options {
+            config,
+            storage,
+            listen,
+            http,
+            link_url,
+            interval,
+            verbose,
+        }),
+        Command::Decrypt {
+            key_file,
+            database,
+            encrypted_folder,
+            output,
+        } => {
+            let report = decrypt::offline(&key_file, &database, &encrypted_folder, &output)?;
+            println!(
+                "Restored {} file(s), {} directory entries, and {} symbolic link(s).",
+                report.files, report.directories, report.symlinks
+            );
+            if report.skipped_xattrs > 0 {
+                println!("Skipped {} extended attribute(s).", report.skipped_xattrs);
+            }
+            Ok(())
+        }
+    }
+}

@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Long-running daemon workflows observable through management HTTP and files."""
+
+from hashlib import shake_256
+import time
+
+from client_adapters import LOOPBACK
+from contracts import bad_request
+from fixtures import DaemonTestCase
+from profiles import requires_version
+from sync_scenarios import wait_for, write
+
+
+class LifecycleTests(DaemonTestCase):
+    @requires_version("rustle")
+    def test_master_link_automatically_syncs_new_shares_to_linked_devices(self):
+        owner = self.start_node("master-owner")
+        follower = self.start_node("master-follower")
+        observer = self.start_node("master-observer")
+        identity = owner.http("POST", "master", {"name": "Device group", "searchlan": False})
+        self.assertTrue(identity["secret"].startswith("M"))
+        owner_address = f"{LOOPBACK}:{owner.peer_port}"
+        for node, level in ((follower, 2), (observer, 0)):
+            node.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": level,
+                                        "known_hosts": [owner_address], "searchlan": False})
+        wait_for("all three linked devices to appear", 20,
+                 lambda: len(owner.http("GET", "master/devices")["devices"]) == 3
+                 and follower.http("GET", "master")["identity_name"] == "Device group"
+                 and observer.http("GET", "master")["identity_name"] == "Device group")
+
+        def publish_share(name, folder, format_options):
+            folder.mkdir(exist_ok=True)
+            payload = f"Contents of {name}\n".encode()
+            (folder / "sample.txt").write_bytes(payload)
+            owner.http("POST", "folders", {"path": str(folder), "name": name, "force": True,
+                                          "searchlan": False, **format_options})
+            received = follower.root / name / "sample.txt"
+            wait_for(f"linked device to automatically sync {name}", 25,
+                     lambda: received.is_file() and received.read_bytes() == payload)
+            wait_for(f"disconnected device to list {name}", 20, lambda: any(
+                entry["name"] == name and entry["synclevel"] == 0
+                for entry in observer.http("GET", "folders")["disconnectedfolders"]
+            ))
+            self.assertFalse((observer.root / name).exists())
+
+        publish_share("documents", owner.share, {"version": 4})
+        follower.stop()
+        follower.start(10)
+        state = follower.http("GET", "master")
+        self.assertTrue(state["active"])
+        self.assertEqual(state["defaultsynclevel"], 2)
+        publish_share("vault", owner.root / "encrypted", {"encrypted": True})
+
+    @requires_version("rustle")
+    def test_one_time_job_can_be_received_after_sender_restart(self):
+        sender = self.start_node("job-source", share_file_ttl=120)
+        receiver = self.start_node("job-destination", command=self.peer_cli_command)
+        payload = shake_256(b"persistent one-time job").digest(2 * 1024 * 1024 + 19)
+        source = sender.root / "file.bin"
+        source.write_bytes(payload)
+        sent = sender.http("POST", "jobs/send", {
+            "paths": [str(source)], "searchlan": False,
+            "advertise_hosts": [f"{LOOPBACK}:{sender.peer_port}"],
+        })
+        expected_id = sent["id"]
+        self.assertEqual(sent["ttl"], 120)
+        updated_ttl = 31 * 86400
+        sender.http("PATCH", "client/settings", {"share_file_ttl": updated_ttl})
+        sender.stop()
+        sender.start(10)
+        self.assertEqual(sender.http("GET", "client/settings")["share_file_ttl"], updated_ttl)
+        restarted = sender.http("GET", f"jobs/{expected_id}")
+        self.assertEqual(restarted["state"], sent["state"])
+
+        received = receiver.http("POST", "jobs/receive", {
+            "link": sent["link"], "path": str(receiver.share), "searchlan": False,
+        })
+        file = receiver.share / source.name
+        wait_for("restarted sender to deliver the original job's file", 25,
+                 lambda: file.is_file() and file.read_bytes() == payload)
+        wait_for("received job to report completion", 10,
+                 lambda: receiver.http("GET", f"jobs/{received['id']}")["progress"] == 100)
+
+    @requires_version("rustle")
+    def test_expired_one_time_link_is_rejected_without_creating_receive_job(self):
+        sender = self.start_node("job-source")
+        receiver = self.start_node("job-destination", api_key="fixture-key")
+        source = sender.root / "expired.txt"
+        source.write_bytes(b"short-lived file")
+        sent = sender.http("POST", "jobs/send", {
+            "paths": [str(source)], "ttl": 2, "searchlan": False,
+            "advertise_hosts": [f"{LOOPBACK}:{sender.peer_port}"],
+        })
+        wait_for("receive API to recognize TTL expiration", 10,
+                 lambda: receiver.http("POST", "jobs/parse", {"link": sent["link"]})["expired"])
+        bad_request(receiver, "jobs/receive", 410, {"X-Api-Key": receiver.api_key},
+                    method="POST", payload={"link": sent["link"], "path": str(receiver.share), "searchlan": False})
+        self.assertEqual(receiver.http("GET", "jobs")["jobs"], [])
+        self.assertFalse((receiver.share / source.name).exists())
+
+    @requires_version("rustle")
+    def test_rate_limited_transfer_stops_when_paused_and_completes_after_resume(self):
+        sender = self.start_node("rate-source")
+        receiver = self.start_node("rate-recipient")
+        name = "limited.bin"
+        payload = shake_256(b"bandwidth and pause").digest(4 * 1024 * 1024)
+        limit = 512
+        owned = sender.add("ab")
+        joined = receiver.add("ab", owned["read_key"])
+        fid = joined["id"]
+        self.assertEqual(receiver.http("PATCH", "client/settings", {"dlrate": limit})["dlrate"], limit)
+        receiver.connect(fid, sender)
+
+        def progress():
+            files = receiver.http("GET", f"folders/{fid}/files")["files"]
+            return next((entry["progress"] for entry in files if entry["path"] == name), 0)
+
+        start = time.monotonic()
+        write(sender, name, payload)
+        wait_for("one quarter of the limited transfer", 20, lambda: progress() >= 25)
+        self.assertGreaterEqual(time.monotonic() - start, len(payload) / (4 * limit * 1024) - 0.25)
+        self.assertTrue(receiver.http("PATCH", "client", {"paused": True})["paused"])
+        checkpoint = progress()
+        self.assertLess(checkpoint, 100)
+        result = receiver.share / name
+        deadline = time.monotonic() + 1
+
+        def paused():
+            self.assertEqual(progress(), checkpoint)
+            self.assertFalse(result.exists())
+            return time.monotonic() >= deadline
+
+        wait_for("transfer to remain paused across sync cycles", 3, paused)
+        self.assertFalse(receiver.http("PATCH", "client", {"paused": False})["paused"])
+        wait_for("limited transfer to resume and deliver the original file", 25,
+                 lambda: result.is_file() and result.read_bytes() == payload)

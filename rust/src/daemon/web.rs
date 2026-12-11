@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{ensure, Context, Result};
+use data_encoding::BASE64;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tiny_http::{Header, Method, Request, Response};
+
+use crate::crypto::{random, ShareKey};
+
+use super::{decode_query, loopback_host, reply, route_request, Node, NotFound, WebUi};
+
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+pub(super) struct Management {
+    pub(super) config: WebUi,
+    cookie: String,
+    sessions: Mutex<BTreeMap<String, (String, Instant)>>,
+    diagnostic_cursors: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Management {
+    pub(super) fn new(config: WebUi) -> Self {
+        Self {
+            config,
+            cookie: format!("RUSTLE_GUID_{}", hex::encode(random::<8>())),
+            sessions: Mutex::new(BTreeMap::new()),
+            diagnostic_cursors: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn configured(&self) -> bool {
+        self.has_basic() || self.key().is_some()
+    }
+
+    pub(super) fn key(&self) -> Option<&str> {
+        self.config.api_key.as_deref().filter(|key| !key.is_empty())
+    }
+
+    fn has_basic(&self) -> bool {
+        self.config
+            .login
+            .as_ref()
+            .is_some_and(|name| !name.is_empty())
+            && (self
+                .config
+                .password
+                .as_ref()
+                .is_some_and(|password| !password.is_empty())
+                || self
+                    .config
+                    .password_hash
+                    .as_ref()
+                    .is_some_and(|digest| !digest.is_empty()))
+    }
+
+    fn basic(&self, request: &Request) -> bool {
+        if !self.has_basic() {
+            return self.key().is_none()
+                && header(request, "Host").is_some_and(loopback_host)
+                && request
+                    .remote_addr()
+                    .is_some_and(|address| address.ip().is_loopback());
+        }
+        let Some(encoded) =
+            header(request, "Authorization").and_then(|value| value.strip_prefix("Basic "))
+        else {
+            return false;
+        };
+        let Ok(fields) = BASE64.decode(encoded.as_bytes()) else {
+            return false;
+        };
+        let Some(offset) = fields.iter().position(|&byte| byte == b':') else {
+            return false;
+        };
+        let (user, password) = (&fields[..offset], &fields[offset + 1..]);
+        let expected = self.config.login.as_deref().unwrap_or_default().as_bytes();
+        if !bool::from(user.ct_eq(expected)) {
+            return false;
+        }
+        if let Some(hash) = &self.config.password_hash {
+            let mut digest = Sha256::new();
+            digest.update(self.config.password_salt.as_deref().unwrap_or_default());
+            digest.update(password);
+            return bool::from(
+                hex::encode(digest.finalize())
+                    .as_bytes()
+                    .ct_eq(hash.to_ascii_lowercase().as_bytes()),
+            );
+        }
+        bool::from(
+            password.ct_eq(
+                self.config
+                    .password
+                    .as_deref()
+                    .unwrap_or_default()
+                    .as_bytes(),
+            ),
+        )
+    }
+
+    pub(super) fn authorized(&self, request: &Request) -> bool {
+        if self.basic(request) {
+            return true;
+        }
+        let bearer =
+            header(request, "Authorization").and_then(|value| value.strip_prefix("Bearer "));
+        let supplied = header(request, "X-Api-Key").or(bearer);
+        if let Some((key, supplied)) = self.key().zip(supplied) {
+            if bool::from(supplied.as_bytes().ct_eq(key.as_bytes())) {
+                return true;
+            }
+        }
+        bearer.is_some_and(|token| self.valid_session(None, token))
+    }
+
+    fn valid_session(&self, cookie: Option<&str>, token: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        let now = Instant::now();
+        sessions.iter().any(|(id, (valid, expires))| {
+            cookie.is_none_or(|cookie| cookie == id)
+                && now < *expires
+                && bool::from(valid.as_bytes().ct_eq(token.as_bytes()))
+        })
+    }
+
+    pub(super) fn special(&self, request: Request, node: &Node) -> Option<Request> {
+        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        if let Some(origin) = header(&request, "Origin") {
+            let host = header(&request, "Host").unwrap_or_default();
+            if origin != format!("http://{host}") {
+                reply(request, 403, json!("cross-origin management request"));
+                return None;
+            }
+        }
+        let asset = match path {
+            "/" | "/gui" => {
+                if request.method() == &Method::Get {
+                    respond(
+                        request,
+                        302,
+                        "text/plain; charset=utf-8",
+                        b"".to_vec(),
+                        &[("Location", "/gui/")],
+                    );
+                } else {
+                    reply(request, 405, json!("unsupported method"));
+                }
+                return None;
+            }
+            "/gui/" if !query.split('&').any(|field| field.starts_with("action=")) => Some((
+                "text/html; charset=utf-8",
+                &include_bytes!("../../assets/index.html")[..],
+            )),
+            "/gui/app.css" => Some((
+                "text/css; charset=utf-8",
+                &include_bytes!("../../assets/app.css")[..],
+            )),
+            "/gui/app.js" => Some((
+                "application/javascript; charset=utf-8",
+                &include_bytes!("../../assets/app.js")[..],
+            )),
+            _ => None,
+        };
+        if let Some((format, asset)) = asset {
+            if request.method() != &Method::Get {
+                reply(request, 405, json!("unsupported method"));
+            } else if self.has_basic() && !self.basic(&request) {
+                unauthorized(request);
+            } else {
+                respond(
+                    request,
+                    200,
+                    format,
+                    asset.to_vec(),
+                    &[
+                        ("Content-Security-Policy", POLICY),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("X-Frame-Options", "DENY"),
+                        ("Referrer-Policy", "no-referrer"),
+                    ],
+                );
+            }
+            return None;
+        }
+        if matches!(request.method(), Method::Get | Method::Post)
+            && matches!(path, "/gui/token.html" | "/api/v2/token")
+        {
+            if self.basic(&request) || (path == "/api/v2/token" && self.authorized(&request)) {
+                let legacy = path == "/gui/token.html";
+                self.issue(request, legacy);
+            } else {
+                unauthorized(request);
+            }
+            return None;
+        }
+        if path == "/gui/" {
+            self.legacy(request, node);
+            return None;
+        }
+        Some(request)
+    }
+
+    fn issue(&self, request: Request, legacy: bool) {
+        let now = Instant::now();
+        let cookie = hex::encode(random::<24>());
+        let token = hex::encode(random::<24>());
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.retain(|_, item| item.1 > now);
+            if sessions.len() >= 256 {
+                sessions.pop_first();
+            }
+            sessions.insert(
+                cookie.clone(),
+                (token.clone(), now + Duration::from_secs(1800)),
+            );
+        }
+        let cookie = format!(
+            "{}={cookie}; Path=/; HttpOnly; SameSite=Strict{}",
+            self.cookie,
+            if self.config.force_https {
+                "; Secure"
+            } else {
+                ""
+            },
+        );
+        let (body, format) = if legacy {
+            (
+                format!("<!doctype html><div id='token' hidden>{token}</div>"),
+                "text/html; charset=utf-8",
+            )
+        } else {
+            (
+                json!({"status": 200, "data": {"token": token}}).to_string(),
+                "application/json",
+            )
+        };
+        respond(
+            request,
+            200,
+            format,
+            body.into_bytes(),
+            &[("Set-Cookie", &cookie)],
+        );
+    }
+
+    fn legacy_events(
+        &self,
+        node: &Node,
+        token: &str,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<Value> {
+        let mut query = fields.clone();
+        query.entry("timeout".into()).or_insert_with(|| "25".into());
+        if !query.contains_key("after") {
+            let previous = self.diagnostic_cursors.lock().unwrap().get(token).copied();
+            let cursor = if let Some(previous) = previous {
+                previous
+            } else {
+                node.diagnostics.route(
+                    node,
+                    &Method::Get,
+                    &["events"],
+                    &json!({}),
+                    &BTreeMap::new(),
+                )?["next"]
+                    .as_u64()
+                    .unwrap_or(0)
+            };
+            query.insert("after".into(), cursor.to_string());
+        }
+        let response =
+            node.diagnostics
+                .route(node, &Method::Get, &["events"], &json!({}), &query)?;
+        let mut cursors = self.diagnostic_cursors.lock().unwrap();
+        if cursors.len() >= 256 && !cursors.contains_key(token) {
+            cursors.pop_first();
+        }
+        cursors.insert(token.to_owned(), response["next"].as_u64().unwrap_or(0));
+        let events: Vec<_> = response["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|event| json!({"id": event["id"], "value": event}))
+            .collect();
+        Ok(json!({"status": 200, "value": events}))
+    }
+
+    fn legacy(&self, mut request: Request, node: &Node) {
+        if !self.basic(&request) {
+            unauthorized(request);
+            return;
+        }
+        let result = (|| {
+            let query = request.url().split_once('?').map_or("", |(_, query)| query);
+            let mut values = parameters(query)?;
+            if request.method() == &Method::Post && request.body_length() != Some(0) {
+                let mut body = String::new();
+                request.as_reader().take(65537).read_to_string(&mut body)?;
+                if !body.is_empty() {
+                    ensure!(
+                        body.len() <= 65536
+                            && header(&request, "Content-Type").is_some_and(|kind| {
+                                kind.split(';').next().is_some_and(|name| {
+                                    name.trim()
+                                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                                })
+                            }),
+                        "invalid legacy management form"
+                    );
+                    values.extend(parameters(&body)?);
+                }
+            }
+            let cookie = header(&request, "Cookie")
+                .and_then(|header| {
+                    header.split(';').find_map(|piece| {
+                        let (name, value) = piece.trim().split_once('=')?;
+                        (name == self.cookie).then_some(value)
+                    })
+                })
+                .context("missing management session")?;
+            let token = values.get("token").context("missing management token")?;
+            ensure!(
+                self.valid_session(Some(cookie), token),
+                "invalid management session"
+            );
+            if values
+                .get("action")
+                .is_some_and(|action| action == "events")
+            {
+                return self.legacy_events(node, token, &values);
+            }
+            legacy_action(node, request.method(), &values)
+        })();
+        match result {
+            Ok(data) => respond(
+                request,
+                200,
+                "application/json",
+                data.to_string().into_bytes(),
+                &[],
+            ),
+            Err(error) => reply(request, 400, json!(error.to_string())),
+        }
+    }
+}
+
+pub(super) fn unauthorized(request: Request) {
+    let body = json!({"status": 401, "error": "Authentication required"}).to_string();
+    respond(
+        request,
+        401,
+        "application/json",
+        body.into_bytes(),
+        &[("WWW-Authenticate", "Basic realm=\"Rustle Sync\"")],
+    );
+}
+
+fn header<'a>(request: &'a Request, field: &'static str) -> Option<&'a str> {
+    let mut headers = request
+        .headers()
+        .iter()
+        .filter(|header| header.field.equiv(field));
+    let value = headers.next()?.value.as_str();
+    headers.next().is_none().then_some(value)
+}
+
+fn respond(request: Request, status: u16, mime: &str, body: Vec<u8>, headers: &[(&str, &str)]) {
+    let mut response = Response::from_data(body).with_status_code(status);
+    for (name, value) in [("Content-Type", mime), ("Cache-Control", "no-store")]
+        .into_iter()
+        .chain(headers.iter().copied())
+    {
+        if let Ok(header) = Header::from_bytes(name, value) {
+            response.add_header(header);
+        }
+    }
+    let _ = request.respond(response);
+}
+
+pub(super) fn parameters(query: &str) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for pair in query.split('&').filter(|field| !field.is_empty()).take(129) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        values.insert(
+            String::from_utf8(decode_query(name)?)?,
+            String::from_utf8(decode_query(value)?)?,
+        );
+    }
+    ensure!(values.len() <= 128, "too many management parameters");
+    Ok(values)
+}
+
+fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>) -> Result<Value> {
+    let route = |method, path: &[&str], body| route_request(node, method, path, body, "");
+    let flag = |name: &str| {
+        fields
+            .get(name)
+            .is_some_and(|value| matches!(&*value.to_ascii_lowercase(), "1" | "true" | "yes"))
+    };
+    let action = fields.get("action").context("missing action")?.as_str();
+    let id = fields
+        .get("folderid")
+        .or_else(|| fields.get("id"))
+        .map_or("", String::as_str);
+    let write = method == &Method::Post;
+    let value = match action {
+        "history" => {
+            let mut query = fields.clone();
+            query.insert("limit".into(), fields.get("length").cloned().unwrap_or_else(|| "100".into()));
+            if let Some(start) = fields.get("startid") {
+                query.insert("after".into(), start.parse::<u64>()?.saturating_sub(1).to_string());
+            }
+            let mut result = node.diagnostics.route(node, &Method::Get, &["client", "history"], &json!({}), &query)?["history"].clone();
+            if let Some(rows) = result.as_array_mut() {
+                for row in rows {
+                    let kind = match (row["kind"].as_str(), row["level"].as_str()) {
+                        (Some("file"), _) => 3,
+                        (_, Some("warning")) => 1,
+                        (_, Some("error")) => 2,
+                        _ => 0,
+                    };
+                    row["type"] = json!(kind);
+                }
+            }
+            result
+        }
+        "getnotifications" => node.diagnostics.route(node, &Method::Get, &["notifications"], &json!({}), fields)?["notifications"].clone(),
+        "deletenotification" => node.diagnostics.route(node, &Method::Delete, &["notifications", id], &json!({}), fields)?,
+        "getlog" => {
+            let response = node.diagnostics.route(node, &Method::Get, &["debug", "log"], &json!({}), fields)?;
+            let lines: Vec<_> = response["lines"].as_array().into_iter().flatten()
+                .map(|event| &event["message"]).collect();
+            return Ok(json!({"status": 200, "lines": lines}));
+        }
+        "version" => json!(env!("CARGO_PKG_VERSION")),
+        "licenseagreed" => {
+            json!({"usertermsagreed": true, "licenseagreed": true, "iswebuicredentialsset": true})
+        }
+        "getsyncfolders" => {
+            ensure!(!write, "unsupported method");
+            let mut result = route(&Method::Get, &["folders"], json!({}))?;
+            if let Some(active) = result["folders"].as_array_mut() {
+                let disconnected =
+                    route(&Method::Get, &["folders"], json!({}))?["disconnectedfolders"].clone();
+                active.extend(disconnected.as_array().into_iter().flatten().cloned());
+            }
+            return Ok(json!({"status": 200, "folders": result["folders"]}));
+        }
+        "getdisconnectedfolders" => {
+            route(&Method::Get, &["folders"], json!({}))?["disconnectedfolders"].clone()
+        }
+        "folderpref" => route(&Method::Get, &["folders", id, "prefs"], json!({}))?,
+        "setfolderpref" => {
+            let lookup;
+            let id = if id.is_empty() {
+                let secret = fields.get("secret").ok_or(NotFound)?;
+                let name = fields.get("name").ok_or(NotFound)?;
+                let share = hex::encode(ShareKey::parse(secret)?.share);
+                let registered = node.registered.lock().unwrap();
+                let entry = registered.persisted.folders.get(&share).ok_or(NotFound)?;
+                ensure!(entry.user_share() && !entry.disconnected && entry.name == *name, NotFound);
+                lookup = share;
+                &lookup
+            } else {
+                id
+            };
+            let mut input = preferences(fields);
+            if let Some(priority) = fields.get("transferpriority") {
+                input["transferpriority"] = json!(priority.parse::<u8>()?);
+            }
+            route(&Method::Patch, &["folders", id, "prefs"], input)?
+        }
+        "settings" => route(&Method::Get, &["client", "settings"], json!({}))?,
+        "setsettings" => {
+            let mut update = serde_json::Map::new();
+            for name in ["devicename", "folders_storage_path", "files_default_path"] {
+                if let Some(value) = fields.get(name) { update.insert(name.into(), json!(value)); }
+            }
+            for name in ["dlrate", "ulrate", "sync_trash_ttl", "share_file_ttl", "defaultsynclevel"] {
+                if let Some(value) = fields.get(name) { update.insert(name.into(), json!(value.parse::<i64>()?)); }
+            }
+            route(&Method::Patch, &["client", "settings"], Value::Object(update))?
+        }
+        "getfoldersstoragepath" | "setfoldersstoragepath" | "getfoldersettings" => {
+            let settings = if action == "setfoldersstoragepath" {
+                route(&Method::Patch, &["client", "settings"], json!({"folders_storage_path": fields.get("path")}))?
+            } else { route(&Method::Get, &["client", "settings"], json!({}))? };
+            if action == "getfoldersettings" {
+                return Ok(json!({"status": 200, "folders": {"default": settings["folders_storage_path"]}}));
+            }
+            json!({"path": settings["folders_storage_path"]})
+        }
+        "getsuggestedpath" => {
+            let data = route(&Method::Post, &["client", "suggestedfolderpath"], json!({"foldername": fields.get("foldername")}))?;
+            return Ok(json!({"status": 200, "path": data["path"]}));
+        }
+        "getdir" | "adddir" | "getattr" => return directory_action(node, action, fields),
+        "getscheduler" | "setscheduler" => {
+            let schedule = if action == "setscheduler" {
+                let rules: Value = serde_json::from_str(fields.get("rules").context("missing schedule rules")?)?;
+                route(&Method::Patch, &["client", "schedule"], json!({"enabled": flag("enabled"), "rules": rules}))?
+            } else {
+                route(&Method::Get, &["client", "schedule"], json!({}))?
+            };
+            return Ok(json!({"status": 200, "enabled": schedule["enabled"], "value": {"rules": schedule["rules"]}}));
+        }
+        "getpause" => route(&Method::Get, &["client"], json!({}))?["paused"].clone(),
+        "pause" | "setpause" | "getstatuses" => {
+            if action == "setpause" {
+                route(&Method::Patch, &["client"], json!({"paused": flag("value")}))?;
+            }
+            let mut result = node.pause_status();
+            if action == "getstatuses" {
+                result["loading"] = json!(false);
+            }
+            result
+        }
+        "getmasterfolder" => route(&Method::Get, &["master"], json!({}))?,
+        "setmfsecret" => {
+            let mut input = preferences(fields);
+            for key in ["secret", "username", "name", "known_hosts"] {
+                if let Some(value) = fields.get(key) { input[key] = json!(value); }
+            }
+            if let Some(level) = fields.get("defaultsynclevel") { input["defaultsynclevel"] = json!(level.parse::<u8>()?); }
+            route(&Method::Post, &["master"], input)?
+        }
+        "renamedevice" => route(&Method::Patch, &["master", "devices", fields.get("peerid").context("missing device ID")?], json!({"name": fields.get("name")}))?,
+        "getmfdevices" => route(&Method::Get, &["master", "devices"], json!({}))?["devices"].clone(),
+        "disconnectmf" => route(&Method::Delete, &["master"], json!({}))?,
+        "defaultsynclevel" => route(&Method::Get, &["client", "settings"], json!({}))?["defaultsynclevel"].clone(),
+        "setdefaultsynclevel" => route(&Method::Patch, &["client", "settings"], json!({
+            "defaultsynclevel": fields.get("synclevel").context("missing sync level")?.parse::<u8>()?,
+        }))?["defaultsynclevel"].clone(),
+        "useridentity" | "setuseridentity" => {
+            if action == "setuseridentity" {
+                let active = route(&Method::Get, &["master"], json!({}))?["active"] == true;
+                route(if active { &Method::Patch } else { &Method::Post }, &["master"], json!({"name": fields.get("username")}))?;
+            }
+            let status = route(&Method::Get, &["master"], json!({}))?;
+            json!({"username": status["identity_name"].as_str().unwrap_or_default(), "active": status["active"]})
+        }
+        "addsyncfolder" => {
+            let mut body = preferences(fields);
+            for name in ["path", "secret", "link", "name", "known_hosts"] {
+                if let Some(value) = fields.get(name) {
+                    body[name] = json!(value);
+                }
+            }
+            route(&Method::Post, &["folders"], body)?
+        }
+        "filejobpath" => {
+            let data = route(&Method::Get, &["jobs"], json!({}))?;
+            json!({"path": data["path"], "show_always": data["show_always"]})
+        }
+        "setfilejobpath" => {
+            let mut input = json!({"files_default_path": fields.get("path")});
+            if fields.contains_key("show_always") {
+                input["files_default_show_always"] = json!(flag("show_always"));
+            }
+            let data = route(
+                &Method::Patch,
+                &["client", "settings"],
+                input,
+            )?;
+            json!({"path": data["files_default_path"], "show_always": data["files_default_show_always"]})
+        }
+        "addmasterjob" => {
+            let mut body = preferences(fields);
+            body["commit"] = json!(false);
+            route(&Method::Post, &["jobs", "send"], body)?
+        }
+        "addpathtojob" => route(
+            &Method::Post,
+            &["jobs", id, "paths"],
+            json!({"path": fields.get("path")}),
+        )?,
+        "commitmasterjob" => route(
+            &Method::Post,
+            &["jobs", id, "commit"],
+            json!({"hosts": fields.get("hosts")}),
+        )?,
+        "setjobttl" => route(
+            &Method::Patch,
+            &["jobs", id, "ttl"],
+            json!({"ttl": fields.get("ttl").context("missing job TTL")?.parse::<u64>()?}),
+        )?,
+        "createjoblink" => route(
+            &Method::Post,
+            &["jobs", id, "link"],
+            json!({"name": fields.get("name")}),
+        )?,
+        "parselink" => route(
+            &Method::Post,
+            &["jobs", "parse"],
+            json!({"link": fields.get("link")}),
+        )?,
+        "addslavejob" => {
+            let mut body = preferences(fields);
+            for name in ["link", "path", "known_hosts", "hosts"] {
+                if let Some(value) = fields.get(name).filter(|value| !value.is_empty()) { body[name] = json!(value); }
+            }
+            route(&Method::Post, &["jobs", "receive"], body)?
+        }
+        "getsharedfiles" => route(&Method::Get, &["jobs", id, "files"], json!({}))?,
+        "getjobpref" | "jobpref" => route(&Method::Get, &["jobs", id, "prefs"], json!({}))?,
+        "setjobpref" => {
+            let fields = ["usehosts", "searchlan", "searchdht", "usetracker", "relay"]
+                .into_iter()
+                .filter(|name| fields.contains_key(*name))
+                .map(|name| (name.to_owned(), json!(flag(name))))
+                .collect();
+            route(
+                &Method::Patch,
+                &["jobs", id, "prefs"],
+                Value::Object(fields),
+            )?
+        }
+        "getsyncjobs" => route(&Method::Get, &["jobs"], json!({}))?,
+        "removejob" => route(&Method::Delete, &["jobs", id], json!({}))?,
+        "knownhosts" => {
+            let kind = if fields.get("isfolder").is_none_or(|_| flag("isfolder")) { "folders" } else { "jobs" };
+            let hosts = route(&Method::Get, &[kind, id, "knownhosts"], json!({}))?;
+            legacy_hosts(&hosts)
+        }
+        "setknownhosts" if fields.get("isfolder").is_some_and(|_| !flag("isfolder")) => {
+            let hosts = fields.get("hosts").context("missing known hosts")?;
+            route(
+                &Method::Patch,
+                &["jobs", id, "knownhosts"],
+                json!({"hosts": hosts}),
+            )?;
+            let peers: Vec<_> = hosts
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(|peer| json!({"peer": peer}))
+                .collect();
+            json!(peers)
+        }
+        "setknownhosts" => {
+            let hosts = fields.get("hosts").context("missing known hosts")?;
+            legacy_hosts(&route(&Method::Patch, &["folders", id, "knownhosts"], json!({"hosts": hosts}))?)
+        }
+        "rescanfolder" | "removefolder" | "updatepath" | "adddisconnectedfolder" => {
+            match action {
+                "rescanfolder" => route(&Method::Post, &["folders", id, "rescan"], json!({}))?,
+                "removefolder" => {
+                    route(&Method::Delete, &["folders", id], json!({"fromalldevices": flag("fromalldevices")}))?
+                }
+                "updatepath" => route(&Method::Patch, &["folders", id], json!({"path": fields.get("newpath").context("missing folder path")?}))?,
+                _ => route(&Method::Patch, &["folders", id], json!({"path": fields.get("path").context("missing folder path")?, "selective": flag("selectivesync")}))?,
+            };
+            json!({"folderid": id})
+        }
+        "getpeers" => route(&Method::Get, &["folders", id, "peers"], json!({}))?["peers"].clone(),
+        "getarchivefilepath" => {
+            let hash = fields.get("hash").context("missing archive hash")?;
+            ensure!(matches!(BASE64.decode(hash.as_bytes())?.len(), 20 | 32), "invalid archive hash");
+            let versions = route(&Method::Get, &["folders", id, "archive"], json!({}))?;
+            json!(versions["versions"].as_array().into_iter().flatten().find(|item| item["hash"] == *hash)
+                .and_then(|item| item["archive_path"].as_str()).unwrap_or_default())
+        }
+        "getfileslist" | "setfilemode" => {
+            let result = route(&Method::Get, &["folders", id, "files"], json!({}))?;
+            let files = result["files"].as_array().context("missing file list")?;
+            let path = fields.get("path").map_or("", |path| path.trim_matches('/'));
+            if action == "setfilemode" {
+                let file = files.iter().find(|file| file["path"] == path).context("unknown file")?;
+                let file = file["id"].as_str().context("missing file ID")?;
+                route(&Method::Patch, &["folders", id, "files", file], json!({"download": flag("selected"), "remove": flag("removefromall")}))?;
+                json!({"folderid": id})
+            } else {
+                let files = files.iter().filter(|file| file["path"].as_str().is_some_and(|name| name.rsplit_once('/').map_or("", |(parent, _)| parent) == path)).collect::<Vec<_>>();
+                json!({"files": files, "totalsize": files.len(), "requestid": fields.get("requestid").map_or("", String::as_str)})
+            }
+        }
+        "setselectivesync" => {
+            route(&Method::Patch, &["folders", id], json!({"synclevel": if flag("selectivesync") { 1 } else { 2 }, "clear": flag("clearfoldercontents")}))?;
+            json!({"folderid": id})
+        }
+        "secret" => {
+            let version = match fields.get("type").map(String::as_str) {
+                None | Some("1") => 3,
+                Some("0") => 2,
+                Some("4") => 4,
+                _ => anyhow::bail!("invalid secret type"),
+            };
+            route(&Method::Post, &["secret"], json!({"version": version}))?
+        }
+        _ => anyhow::bail!("unsupported legacy management action"),
+    };
+    Ok(json!({"status": 200, "value": value}))
+}
+
+fn preferences(input: &BTreeMap<String, String>) -> Value {
+    let mut flags = serde_json::Map::new();
+    for (field, aliases) in [
+        ("searchlan", ["searchlan", "search_lan"]),
+        ("searchdht", ["searchdht", "use_dht"]),
+        ("usetracker", ["usetracker", "use_tracker"]),
+        ("relay", ["relay", "use_relay_server"]),
+        ("usehosts", ["usehosts", "use_known_hosts"]),
+        ("deletetotrash", ["deletetotrash", "use_sync_trash"]),
+        ("override", ["override", "overwrite_changes"]),
+        ("paused", ["paused", "paused"]),
+        ("placeholders", ["placeholders", "enable_placeholders"]),
+    ] {
+        if let Some(value) = aliases.into_iter().find_map(|name| input.get(name)) {
+            flags.insert(field.into(), json!(truth(value)));
+        }
+    }
+    Value::Object(flags)
+}
+
+fn truth(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
+fn legacy_hosts(value: &Value) -> Value {
+    let hosts = value["knownhosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|host| {
+            let name = host["host"].as_str()?;
+            let port = host["port"].as_u64()?.try_into().ok()?;
+            let entry = super::KnownHost {
+                host: name.into(),
+                port,
+            };
+            Some(json!({"peer": entry.format()}))
+        })
+        .collect::<Vec<_>>();
+    json!(hosts)
+}
+
+fn directory_action(node: &Node, action: &str, fields: &BTreeMap<String, String>) -> Result<Value> {
+    use rustix::fs::{access, statvfs, Access};
+
+    let raw = fields
+        .get("dir")
+        .or_else(|| fields.get("path"))
+        .map(|path| Path::new(path))
+        .unwrap_or(&node.directory);
+    ensure!(raw.is_absolute(), "an absolute server path is required");
+    let path = match raw.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && action != "getdir" => {
+            let name = raw.file_name().context("missing directory name")?;
+            raw.parent()
+                .context("missing parent directory")?
+                .canonicalize()?
+                .join(name)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        path.starts_with(&node.directory),
+        "directory is outside the configured root"
+    );
+    match action {
+        "adddir" => {
+            fs::create_dir(&path)?;
+            Ok(json!({"status": 200, "path": path}))
+        }
+        "getattr" => Ok(
+            json!({"status": 200, "read": access(&path, Access::READ_OK).is_ok(), "write": access(&path, Access::WRITE_OK).is_ok(),
+            "exec": access(&path, Access::EXEC_OK).is_ok(), "dir": path.is_dir(), "available_space": statvfs(&path).map_or(0, |info| info.f_bavail.saturating_mul(info.f_frsize))}),
+        ),
+        _ => {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&path)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<_>>()?;
+            entries.sort_unstable();
+            let files_requested = fields.get("files").is_some_and(|value| truth(value));
+            let mut folders = Vec::new();
+            let mut files = Vec::new();
+            for path in entries {
+                let value = json!({"name": path.file_name().unwrap_or_default().to_string_lossy(), "path": path.to_string_lossy()});
+                if path.is_dir() {
+                    folders.push(value);
+                } else if files_requested && path.is_file() {
+                    files.push(value);
+                }
+            }
+            Ok(json!({"status": 200, "folders": folders, "files": files}))
+        }
+    }
+}

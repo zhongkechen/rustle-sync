@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Local, bounded diagnostic history. Management payloads and share keys are never recorded.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tiny_http::Method;
+
+use super::{Node, NotFound};
+use crate::folder::{now, save};
+
+const RETENTION: i64 = 7 * 86400;
+const LIMIT: usize = 4096;
+
+#[derive(Deserialize, Serialize, Clone)]
+struct Event {
+    id: u64,
+    time: i64,
+    kind: String,
+    level: String,
+    folder: Option<String>,
+    message: String,
+    unread: bool,
+}
+
+#[derive(Serialize)]
+struct Alert {
+    id: String,
+    folder: String,
+    message: String,
+    first_seen: i64,
+    last_seen: i64,
+    acknowledged: bool,
+    severity: &'static str,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Journal {
+    sequence: u64,
+    events: VecDeque<Event>,
+    alerts: BTreeMap<String, AlertRecord>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+struct AlertRecord {
+    message: String,
+    first_seen: i64,
+    last_seen: i64,
+    acknowledged: bool,
+}
+
+#[derive(Default)]
+struct Data {
+    journal: Journal,
+    dirty: bool,
+    since: i64,
+    completed: u64,
+    compressed_tx_raw_bytes: u64,
+    compressed_tx_wire_bytes: u64,
+    samples: VecDeque<Value>,
+    previous: Option<(Instant, f64, Option<u64>, Option<u64>)>,
+}
+
+pub(super) struct Diagnostics {
+    file: PathBuf,
+    state: Mutex<Data>,
+    changed: Condvar,
+}
+
+impl Diagnostics {
+    pub(super) fn new(storage: &Path) -> Self {
+        let file = storage.join("diagnostics.json");
+        let journal = fs::read(&file)
+            .ok()
+            .filter(|bytes| bytes.len() <= 8 * 1024 * 1024)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            file,
+            state: Mutex::new(Data {
+                journal,
+                since: now(),
+                ..Data::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn trim(state: &mut Data) {
+        while state
+            .journal
+            .events
+            .front()
+            .is_some_and(|event| event.time < now() - RETENTION)
+            || state.journal.events.len() > LIMIT
+        {
+            state.journal.events.pop_front();
+            state.dirty = true;
+        }
+    }
+
+    fn insert(
+        state: &mut Data,
+        kind: &str,
+        event: &str,
+        folder: Option<String>,
+        level: &str,
+        unread: bool,
+    ) {
+        state.journal.sequence += 1;
+        let id = state.journal.sequence;
+        state.journal.events.push_back(Event {
+            id,
+            time: now(),
+            kind: kind.into(),
+            level: level.into(),
+            folder,
+            message: event.chars().take(512).collect(),
+            unread,
+        });
+        state.dirty = true;
+        Self::trim(state);
+    }
+
+    pub(super) fn record(&self, kind: &str, event: &str, folder: Option<String>) {
+        Self::insert(
+            &mut self.state.lock().unwrap(),
+            kind,
+            event,
+            folder,
+            "info",
+            false,
+        );
+        self.changed.notify_all();
+    }
+
+    pub(super) fn count_completed(&self, (raw, wire): (u64, u64)) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = state.completed.saturating_add(1);
+        state.compressed_tx_raw_bytes = state.compressed_tx_raw_bytes.saturating_add(raw);
+        state.compressed_tx_wire_bytes = state.compressed_tx_wire_bytes.saturating_add(wire);
+    }
+
+    pub(super) fn folder_error(&self, id: &str) -> Value {
+        self.state
+            .lock()
+            .unwrap()
+            .journal
+            .alerts
+            .get(id)
+            .map_or(json!(0), |alert| json!(alert.message))
+    }
+
+    pub(super) fn observe_folder_error(&self, folder: String, error: Option<&anyhow::Error>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = error {
+            // Clean disconnects are not actionable alerts.
+            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                )
+            }) {
+                return;
+            }
+            let message: String = error.to_string().chars().take(512).collect();
+            if let Some(current) = state.journal.alerts.get_mut(&folder) {
+                if current.message == message {
+                    current.last_seen = now();
+                    state.dirty = true;
+                    return;
+                }
+            }
+            if state.journal.alerts.len() >= 256 && !state.journal.alerts.contains_key(&folder) {
+                state.journal.alerts.pop_first();
+            }
+            state.journal.alerts.insert(
+                folder.clone(),
+                AlertRecord {
+                    message: message.clone(),
+                    first_seen: now(),
+                    last_seen: now(),
+                    acknowledged: false,
+                },
+            );
+            Self::insert(&mut state, "alert", &message, Some(folder), "error", true);
+        } else if state.journal.alerts.remove(&folder).is_some() {
+            Self::insert(
+                &mut state,
+                "alert",
+                "Folder alert cleared",
+                Some(folder),
+                "info",
+                true,
+            );
+        } else {
+            return;
+        }
+        self.changed.notify_all();
+    }
+
+    pub(super) fn clear_folder(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.journal.alerts.remove(id).is_some() {
+            state.dirty = true;
+        }
+    }
+
+    pub(super) fn flush(&self) {
+        let mut state = self.state.lock().unwrap();
+        Self::trim(&mut state);
+        if state.dirty
+            && serde_json::to_vec(&state.journal)
+                .ok()
+                .is_some_and(|bytes| save(&self.file, &bytes).is_ok())
+        {
+            state.dirty = false;
+        }
+    }
+
+    pub(super) fn sample(&self, storage: &Path) {
+        let mut state = self.state.lock().unwrap();
+        let stamp = Instant::now();
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        let cpu = if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+            Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+        } else {
+            None
+        };
+        let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
+        let disk = CString::new(storage.as_os_str().as_bytes())
+            .ok()
+            .and_then(|path| {
+                (unsafe { libc::statvfs(path.as_ptr(), &mut fs) } == 0).then(|| {
+                    (
+                        fs.f_blocks.saturating_sub(fs.f_bfree) * fs.f_frsize,
+                        fs.f_blocks * fs.f_frsize,
+                    )
+                })
+            });
+        let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
+        let read_io = |name: &str| -> Option<u64> {
+            io.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key == name).then(|| value.trim().parse().ok()).flatten()
+            })
+        };
+        let read = read_io("read_bytes");
+        let write = read_io("write_bytes");
+        let mut point = json!({
+            "time": now(), "cpu_percent": null, "disk_read_bps": null, "disk_write_bps": null,
+            "disk_used_bytes": disk.map(|pair| pair.0), "disk_total_bytes": disk.map(|pair| pair.1),
+        });
+        if let Some(cpu) = cpu {
+            if let Some((previous, old_cpu, old_read, old_write)) = state.previous {
+                let elapsed = stamp.duration_since(previous).as_secs_f64().max(0.001);
+                let speed = |new: Option<u64>, old: Option<u64>| {
+                    new.zip(old)
+                        .map(|(new, old)| new.saturating_sub(old) as f64 / elapsed)
+                };
+                point["cpu_percent"] = json!(100.0 * (cpu - old_cpu).max(0.0) / elapsed);
+                point["disk_read_bps"] = json!(speed(read, old_read));
+                point["disk_write_bps"] = json!(speed(write, old_write));
+            }
+            state.previous = Some((stamp, cpu, read, write));
+        }
+        if state.samples.len() >= 180 {
+            state.samples.pop_front();
+        }
+        state.samples.push_back(point);
+    }
+
+    fn events(&self, node: &Node, params: &BTreeMap<String, String>, mode: &str) -> Result<Value> {
+        let limit = number(params, "limit", 100, 1, 1000)? as usize;
+        let requested = number(params, "after", 0, 0, u64::MAX)?;
+        let timeout = if mode == "events" {
+            number(params, "timeout", 0, 0, 25)?
+        } else {
+            0
+        };
+        let since = number(params, "since", 0, 0, i64::MAX as u64)? as i64;
+        let until = number(
+            params,
+            "until",
+            i64::MAX as u64,
+            since as u64,
+            i64::MAX as u64,
+        )? as i64;
+        let kind = filter(params, "kind");
+        let level = filter(params, "level");
+        let folder = filter(params, "folder");
+        let search = filter(params, "q").unwrap_or("").to_lowercase();
+        ensure!(
+            search.chars().count() <= 128,
+            "search must be at most 128 characters"
+        );
+        ensure!(
+            kind.is_none_or(|k| matches!(k, "management" | "folder" | "file" | "alert" | "system")),
+            "unknown event kind"
+        );
+        ensure!(
+            level.is_none_or(|l| matches!(l, "info" | "warning" | "error")),
+            "unknown event level"
+        );
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        let mut state = self.state.lock().unwrap();
+        loop {
+            let latest = state.journal.sequence;
+            let after = if requested > latest { 0 } else { requested };
+            let floor = state
+                .journal
+                .events
+                .front()
+                .map_or(latest + 1, |event| event.id);
+            let mut matches: Vec<_> = state
+                .journal
+                .events
+                .iter()
+                .filter(|event| {
+                    event.id > after
+                        && (since..=until).contains(&event.time)
+                        && kind.is_none_or(|k| k == event.kind)
+                        && level.is_none_or(|l| l == event.level)
+                        && folder.is_none_or(|f| Some(f) == event.folder.as_deref())
+                        && (search.is_empty() || event.message.to_lowercase().contains(&search))
+                        && (mode != "notifications" || event.unread)
+                })
+                .collect();
+            let truncated =
+                requested > latest || requested != 0 && requested < floor.saturating_sub(1);
+            if !matches.is_empty()
+                || truncated
+                || Instant::now() >= deadline
+                || node.stopping.load(std::sync::atomic::Ordering::Acquire)
+            {
+                let more = matches.len() > limit;
+                if mode != "events" && filter(params, "order") != Some("1") {
+                    matches.reverse();
+                }
+                matches.truncate(limit);
+                if mode == "events" {
+                    let next = if more {
+                        matches.last().map_or(latest, |event| event.id)
+                    } else {
+                        latest
+                    };
+                    return Ok(
+                        json!({"events": matches, "next": next, "has_more": more, "truncated": truncated}),
+                    );
+                }
+                if mode == "notifications" {
+                    return Ok(json!({"notifications": matches, "has_more": more}));
+                }
+                return Ok(json!({"history": matches, "has_more": more}));
+            }
+            drop(matches);
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(400))
+                .unwrap()
+                .0;
+        }
+    }
+
+    pub(super) fn route(
+        &self,
+        node: &Node,
+        method: &Method,
+        path: &[&str],
+        body: &Value,
+        params: &BTreeMap<String, String>,
+    ) -> Result<Value> {
+        match (method, path) {
+            (Method::Get, ["events"]) => self.events(node, params, "events"),
+            (Method::Get, ["client", "history"]) => self.events(node, params, "history"),
+            (Method::Get, ["notifications"]) => self.events(node, params, "notifications"),
+            (Method::Delete, ["notifications", id]) => {
+                let id: u64 = id.parse()?;
+                let mut s = self.state.lock().unwrap();
+                s.journal
+                    .events
+                    .iter_mut()
+                    .find(|event| event.id == id)
+                    .ok_or(NotFound)?
+                    .unread = false;
+                s.dirty = true;
+                Ok(json!({"read": true}))
+            }
+            (Method::Get, ["alerts"]) => {
+                let state = self.state.lock().unwrap();
+                let alerts: Vec<_> = state
+                    .journal
+                    .alerts
+                    .iter()
+                    .map(|(id, raw)| alert(id, raw))
+                    .collect();
+                Ok(json!({"alerts": alerts}))
+            }
+            (Method::Get | Method::Patch, ["alerts", id]) => {
+                let mut s = self.state.lock().unwrap();
+                let current = s.journal.alerts.get_mut(*id).ok_or(NotFound)?;
+                if method == &Method::Patch {
+                    ensure!(body["acknowledged"] == true, "set acknowledged to true");
+                    current.acknowledged = true;
+                }
+                let value = alert(id, current);
+                if method == &Method::Patch {
+                    s.dirty = true;
+                }
+                Ok(json!(value))
+            }
+            (Method::Get, ["client", "session"]) => {
+                let state = self.state.lock().unwrap();
+                Ok(json!({
+                    "since": state.since,
+                    "completed_tunnels": state.completed,
+                    "compressed_tx_raw_bytes": state.compressed_tx_raw_bytes,
+                    "compressed_tx_wire_bytes": state.compressed_tx_wire_bytes,
+                }))
+            }
+            (Method::Post, ["client", "session", "reset"]) => {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.completed = 0;
+                    state.compressed_tx_raw_bytes = 0;
+                    state.compressed_tx_wire_bytes = 0;
+                    state.since = now();
+                }
+                self.record("management", "Session counters reset", None);
+                self.route(node, &Method::Get, &["client", "session"], body, params)
+            }
+            (Method::Get, ["debug", "metrics"]) => {
+                let state = self.state.lock().unwrap();
+                Ok(json!({"interval_seconds": 5, "samples": state.samples}))
+            }
+            (Method::Get, ["debug", "log" | "log.json"]) => {
+                Ok(json!({"lines": self.events(node, params, "history")?["history"]}))
+            }
+            (Method::Delete, ["debug", "log"]) => {
+                let before = number(params, "before", 0, 1, (now() + 1) as u64)? as i64;
+                let mut state = self.state.lock().unwrap();
+                let previous = state.journal.events.len();
+                state.journal.events.retain(|event| event.time >= before);
+                state.dirty = true;
+                self.changed.notify_all();
+                Ok(json!({"removed": previous - state.journal.events.len()}))
+            }
+            (Method::Get, ["client", "preferences"])
+            | (Method::Post, ["client", "preferences", "reset"]) => {
+                let options = [
+                    (
+                        "dlrate",
+                        "integer",
+                        -1,
+                        "Download limit in KiB/s; -1 is unlimited",
+                    ),
+                    (
+                        "ulrate",
+                        "integer",
+                        -1,
+                        "Upload limit in KiB/s; -1 is unlimited",
+                    ),
+                    (
+                        "sync_trash_ttl",
+                        "integer",
+                        30,
+                        "Days to retain folder archives",
+                    ),
+                    (
+                        "defaultsynclevel",
+                        "enum",
+                        0,
+                        "Default My Devices sync mode",
+                    ),
+                    (
+                        "share_file_ttl",
+                        "integer",
+                        259200,
+                        "Default one-time transfer expiry in seconds",
+                    ),
+                ];
+                let resetting = method == &Method::Post;
+                let selected = body["name"].as_str();
+                if resetting {
+                    let (name, _, default, _) = options
+                        .iter()
+                        .find(|item| Some(item.0) == selected)
+                        .ok_or(NotFound)?;
+                    let mut registered = node.registered.lock().unwrap();
+                    let mut next = registered.persisted.clone();
+                    next.settings
+                        .as_mut()
+                        .expect("settings initialized")
+                        .update(node, &json!({(*name): default}))?;
+                    node.persist(&next)?;
+                    registered.persisted = next;
+                    node.apply_policy(&registered.persisted);
+                    node.wake_sync();
+                    drop(registered);
+                    self.record("management", &format!("Preference reset: {name}"), None);
+                }
+                let current = node
+                    .registered
+                    .lock()
+                    .unwrap()
+                    .persisted
+                    .settings
+                    .as_ref()
+                    .expect("settings initialized")
+                    .view(node);
+                let q = filter(params, "q").unwrap_or("").to_lowercase();
+                let mut rows: Vec<_> = options.into_iter().filter(|item| {
+                    if resetting { Some(item.0) == selected } else { format!("{} {}", item.0, item.3).to_lowercase().contains(&q) }
+                }).map(|(name, kind, default, description)| {
+                    let mut row = json!({"name": name, "type": kind, "default": default, "value": current[name], "description": description});
+                    if kind == "enum" { row["choices"] = json!([0, 1, 2]); }
+                    row
+                }).collect();
+                if resetting {
+                    return rows.pop().ok_or_else(|| NotFound.into());
+                }
+                Ok(json!({"preferences": rows}))
+            }
+            _ => Err(NotFound.into()),
+        }
+    }
+}
+
+fn alert(id: &str, raw: &AlertRecord) -> Alert {
+    Alert {
+        id: id.into(),
+        folder: id.into(),
+        message: raw.message.clone(),
+        first_seen: raw.first_seen,
+        last_seen: raw.last_seen,
+        acknowledged: raw.acknowledged,
+        severity: "error",
+    }
+}
+
+fn filter<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn number(
+    params: &BTreeMap<String, String>,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64> {
+    let value = params
+        .get(key)
+        .map_or(Ok(default), |raw| raw.parse())
+        .with_context(|| format!("invalid {key}"))?;
+    ensure!(
+        (min..=max).contains(&value),
+        "{key} is outside the allowed range"
+    );
+    Ok(value)
+}

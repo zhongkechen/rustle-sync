@@ -1,0 +1,1078 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, ensure, Context, Result};
+
+use crate::bencode::{bytes, decode, dict, frame, int, Dict, Value, MAX_RECORD};
+use crate::crypto::{random, read_path, RelativePath};
+use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
+use crate::rate::Rates;
+use crate::transfer::{self, read_u32, Upload, V2, V3};
+use crate::wire::{inflate, ChannelId, MuxFrame, PeerId, Tunnel, VERSION};
+
+const MAX_CHANNELS: usize = 32;
+const FILE_PAGE: usize = 256;
+const MAX_PAGES: usize = 4096;
+const MAX_PENDING: usize = 8;
+
+type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
+
+pub(crate) struct Session {
+    tunnel: Tunnel,
+    folder: Arc<Folder>,
+    paused: Arc<AtomicBool>,
+    rates: Arc<Rates>,
+    published: Option<BTreeMap<RelativePath, Published>>,
+    strict: bool,
+    outbound: HashMap<ChannelId, Outbound>,
+    inbound: HashMap<ChannelId, Inbound>,
+    offered: VecDeque<Vec<Value>>,
+    served: HashSet<RelativePath>,
+    device_name: String,
+    time_limit: u64,
+    diagnostic: Option<DiagnosticCallback>,
+}
+
+pub(crate) struct Published {
+    pub(crate) entry: Value,
+    pub(crate) source: Option<(File, Stamp, Value)>,
+}
+
+#[derive(Default)]
+struct Outbound {
+    accepted: bool,
+    closed: bool,
+    buffer: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Inbound {
+    buffer: Vec<u8>,
+    state: Option<State>,
+    source: Option<Upload>,
+    served: Option<RelativePath>,
+}
+
+#[derive(Default)]
+struct State {
+    seen_identity: bool,
+    tree: Option<Tree>,
+    files: VecDeque<Value>,
+}
+
+impl Session {
+    pub(crate) fn new(
+        tunnel: Tunnel,
+        folder: Arc<Folder>,
+        paused: Arc<AtomicBool>,
+        rates: Arc<Rates>,
+    ) -> Self {
+        Self {
+            tunnel,
+            folder,
+            paused,
+            rates,
+            published: None,
+            strict: false,
+            outbound: HashMap::new(),
+            inbound: HashMap::new(),
+            offered: VecDeque::new(),
+            served: HashSet::new(),
+            device_name: "Rustle Sync".into(),
+            time_limit: 0,
+            diagnostic: None,
+        }
+    }
+
+    pub(crate) fn diagnostics(&mut self, diagnostic: DiagnosticCallback) {
+        self.diagnostic = Some(diagnostic);
+    }
+
+    pub(crate) fn policy(&mut self, name: String, max_time_diff: u64) {
+        self.device_name = name;
+        self.time_limit = max_time_diff;
+    }
+
+    fn clock_acceptable(&self, response: &Value) -> bool {
+        self.time_limit == 0
+            || response
+                .num("time")
+                .map_or(true, |time| time.abs_diff(now()) <= self.time_limit)
+    }
+
+    pub(crate) fn local_id(&self) -> PeerId {
+        self.tunnel.local
+    }
+
+    pub(crate) fn download_chunk_size(&self, max: usize) -> usize {
+        self.rates.download.chunk_size(max)
+    }
+
+    pub(crate) fn wait_download(&self, size: usize) -> Result<()> {
+        self.rates
+            .download
+            .wait(size, || self.check_active().is_ok())
+    }
+
+    fn upload_bytes(&mut self, channel: ChannelId, data: &[u8]) -> Result<()> {
+        for part in data.chunks(self.rates.upload.chunk_size(MAX_RECORD)) {
+            self.rates
+                .upload
+                .wait(part.len(), || self.check_active().is_ok())?;
+            self.send(channel, part)?;
+        }
+        Ok(())
+    }
+
+    fn check_active(&self) -> Result<()> {
+        ensure!(
+            self.folder.running() && !self.paused.load(Ordering::Acquire),
+            "folder is unavailable"
+        );
+        if let Some(advanced) = &self.folder.key.advanced {
+            ensure!(
+                self.tunnel
+                    .remote_user
+                    .is_some_and(|user| advanced.active(&user)),
+                "advanced peer access is revoked"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compressed_tx_bytes(&self) -> (u64, u64) {
+        self.tunnel.compressed_tx_bytes()
+    }
+
+    pub(crate) fn run(&mut self, incoming: bool) -> Result<()> {
+        if !incoming {
+            return self.reconcile();
+        }
+        let mut next_poll = Instant::now() + Duration::from_secs(1);
+        loop {
+            self.check_active()?;
+            let wait = next_poll.saturating_duration_since(Instant::now());
+            if !wait.is_zero() && self.tunnel.ready(wait)? {
+                self.dispatch()?;
+                self.apply_offers()?;
+            } else {
+                self.reconcile()?;
+                next_poll = Instant::now() + Duration::from_secs(3);
+            }
+        }
+    }
+
+    pub(crate) fn open(&mut self) -> Result<ChannelId> {
+        let id = loop {
+            let id = random::<4>();
+            if !self.outbound.contains_key(&id) && !self.inbound.contains_key(&id) {
+                break id;
+            }
+        };
+        ensure!(
+            self.outbound.len() < MAX_CHANNELS,
+            "too many outgoing channels"
+        );
+        self.outbound.insert(id, Outbound::default());
+        self.tunnel.mux(1, id, &[])?;
+        for _ in 0..256 {
+            let channel = self.outbound.get(&id).context("unknown substream")?;
+            ensure!(!channel.closed, "peer closed substream during open");
+            if channel.accepted {
+                return Ok(id);
+            }
+            self.dispatch()?;
+        }
+        bail!("peer did not accept substream")
+    }
+
+    pub(crate) fn close(&mut self, id: ChannelId) -> Result<()> {
+        self.outbound.remove(&id);
+        self.tunnel.mux(4, id, &[])
+    }
+
+    pub(crate) fn send(&mut self, id: ChannelId, payload: &[u8]) -> Result<()> {
+        self.tunnel.mux(3, id, payload)
+    }
+
+    pub(crate) fn read_channel(&mut self, id: ChannelId, size: usize) -> Result<Vec<u8>> {
+        ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
+        loop {
+            let channel = self.outbound.get_mut(&id).context("unknown substream")?;
+            if channel.buffer.len() >= size {
+                return Ok(channel.buffer.drain(..size).collect());
+            }
+            if channel.closed {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            self.dispatch()?;
+        }
+    }
+
+    pub(crate) fn packet(&mut self, id: ChannelId) -> Result<Vec<u8>> {
+        let length = read_u32(&self.read_channel(id, 4)?);
+        self.read_channel(id, length)
+    }
+
+    fn expect(&mut self, id: ChannelId, kind: &[u8]) -> Result<Value> {
+        for _ in 0..32 {
+            let msg = record(&self.packet(id)?)?;
+            let message = msg.data("m")?;
+            if message == kind {
+                return Ok(msg);
+            }
+            ensure!(message != b"error", "peer returned a state error");
+        }
+        bail!("expected state response did not arrive")
+    }
+
+    fn dispatch(&mut self) -> Result<()> {
+        self.check_active()?;
+        let MuxFrame {
+            op,
+            channel: id,
+            payload,
+        } = self.tunnel.receive()?;
+        if let Some(channel) = self.outbound.get_mut(&id) {
+            match op {
+                2 => channel.accepted = true,
+                3 => append(&mut channel.buffer, &payload)?,
+                4 => channel.closed = true,
+                _ => {}
+            }
+            return Ok(());
+        }
+        if op == 1 {
+            if self.inbound.len() >= MAX_CHANNELS || self.inbound.contains_key(&id) {
+                self.tunnel.mux(4, id, &[])?;
+            } else {
+                self.inbound.insert(id, Inbound::default());
+                self.tunnel.mux(2, id, &[])?;
+            }
+        } else if let Some(mut channel) = self.inbound.remove(&id) {
+            if op == 3 {
+                append(&mut channel.buffer, &payload)?;
+                if self.process(id, &mut channel)? {
+                    self.inbound.insert(id, channel);
+                }
+            } else if op == 4 {
+                if let Some(path) = channel.served {
+                    self.served.insert(path);
+                }
+            } else {
+                self.inbound.insert(id, channel);
+            }
+        }
+        Ok(())
+    }
+
+    fn process(&mut self, id: ChannelId, channel: &mut Inbound) -> Result<bool> {
+        if channel.state.is_none() && channel.source.is_none() && channel.served.is_none() {
+            if channel.buffer.first() == Some(&19) {
+                if channel.buffer.len() < V2.len() + 4 {
+                    return Ok(true);
+                }
+                let version = channel.buffer[..V2.len()].to_vec();
+                ensure!(
+                    version == V2 || version == V3,
+                    "unknown file substream protocol"
+                );
+                let size = read_u32(&channel.buffer[V2.len()..V2.len() + 4]);
+                ensure!((1..=4096).contains(&size), "invalid file login length");
+                let end = V2.len() + 4 + size;
+                if channel.buffer.len() < end {
+                    return Ok(true);
+                }
+                let login = decode(&channel.buffer[V2.len() + 4..end])?;
+                channel.buffer.drain(..end);
+                match self.upload(&login, &version) {
+                    Ok((path, upload)) => {
+                        channel.served = Some(path);
+                        if version == V3 {
+                            self.upload_bytes(id, &frame(&upload.v3_reply()?)?)?;
+                        } else {
+                            for payload in upload.v2_greeting(&login)? {
+                                self.send(id, &payload)?;
+                            }
+                            channel.source = Some(upload);
+                        }
+                    }
+                    Err(_) => {
+                        self.tunnel.mux(4, id, &[])?;
+                        return Ok(false);
+                    }
+                }
+            } else if !channel.buffer.is_empty() {
+                channel.state = Some(State::default());
+            }
+        }
+        while let Some(data) = pop_packet(&mut channel.buffer)? {
+            if let Some(state) = &mut channel.state {
+                self.state(id, state, record(&data)?)?;
+            } else if let Some(upload) = &mut channel.source {
+                if let Some(reply) = upload.handle(&data)? {
+                    if reply.get(4) == Some(&7) {
+                        self.upload_bytes(id, &reply)?;
+                    } else {
+                        self.send(id, &reply)?;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn upload(&self, login: &Value, version: &[u8]) -> Result<(RelativePath, Upload)> {
+        ensure!(
+            self.rates.upload.enabled(),
+            "uploads are paused by the weekly schedule"
+        );
+        let path: RelativePath = login
+            .data("f")?
+            .split(|&byte| byte == b'/')
+            .map(<[u8]>::to_vec)
+            .collect();
+        ensure!(
+            (1..=32).contains(&path.len()) && path.iter().all(|part| visible_name(part)),
+            "invalid upload path"
+        );
+        let tree = self.state_tree()?;
+        let entry = tree.entries.get(&path).context("unknown file version")?;
+        let mut expected = transfer::login(entry, &self.folder.key, self.tunnel.remote)?;
+        if version == V2 && login.get("p").is_none() && login.get("s").is_none() {
+            let Value::Dict(ref mut fields) = expected else {
+                unreachable!()
+            };
+            fields.remove(&b"p"[..]);
+            fields.remove(&b"s"[..]);
+        }
+        ensure!(
+            *login == expected,
+            "file login does not match the signed version"
+        );
+        let upload = if let Some(published) = &self.published {
+            let (file, snapshot, info) = published
+                .get(&path)
+                .and_then(|item| item.source.as_ref())
+                .context("publication has no such content")?;
+            Upload::new(
+                file.try_clone()?,
+                *snapshot,
+                info.clone(),
+                entry,
+                &self.folder.key,
+            )?
+        } else {
+            self.folder.upload(&path, entry.data("sig")?)?
+        };
+        Ok((path, upload))
+    }
+
+    fn identity(&self) -> Value {
+        let pk = self
+            .folder
+            .public()
+            .map(|key| key.to_bytes())
+            .unwrap_or([0; 32]);
+        dict([
+            ("m", bytes(b"id")),
+            ("name", bytes(&self.device_name)),
+            ("peer", bytes(self.tunnel.local)),
+            ("share", bytes(&self.tunnel.share)),
+            ("pk", bytes(pk)),
+            ("tags", Value::List(vec![])),
+            ("v", bytes(VERSION)),
+        ])
+    }
+
+    fn check_identity(&self, msg: &Value) -> Result<()> {
+        ensure!(
+            msg.data("peer")? == self.tunnel.remote && msg.data("share")? == self.tunnel.share,
+            "state identity differs from authenticated tunnel"
+        );
+        Ok(())
+    }
+
+    fn state(&mut self, id: ChannelId, state: &mut State, message: Value) -> Result<()> {
+        let kind = message.data("m")?;
+        let response = if kind == b"id" {
+            self.check_identity(&message)?;
+            self.folder.remember_public(message.data("pk")?)?;
+            state.seen_identity = true;
+            self.identity()
+        } else {
+            ensure!(state.seen_identity, "state request preceded peer identity");
+            match kind {
+                b"get_root" => {
+                    if !self.clock_acceptable(&message) {
+                        self.tunnel.message(
+                            id,
+                            &dict([
+                                ("m", bytes(b"error")),
+                                ("code", int(300)),
+                                ("message", bytes(b"Clock skew exceeds sync_max_time_diff")),
+                            ]),
+                        )?;
+                        bail!("peer clock skew exceeds sync_max_time_diff");
+                    }
+                    if !self.strict {
+                        self.folder.scan()?;
+                    }
+                    let tree = self.state_tree()?;
+                    let root = bytes(tree.root());
+                    state.tree = Some(tree);
+                    let mut response = dict([
+                        ("m", bytes(b"root")),
+                        ("hash", root),
+                        ("time", Value::Int(now())),
+                        ("your_time", Value::Int(message.number_or("time", 0)?)),
+                        ("extra", dict([])),
+                    ]);
+                    if let Some(key) = &self.folder.key.advanced {
+                        response.put("acl_hash", bytes(key.hash()));
+                    }
+                    response
+                }
+                b"get_acl_nodes" => {
+                    let key = self
+                        .folder
+                        .key
+                        .advanced
+                        .as_ref()
+                        .context("not an advanced share")?;
+                    let nodes = key
+                        .hashes()
+                        .into_iter()
+                        .map(|(id, hash)| dict([("id", bytes(id)), ("hash", bytes(hash))]))
+                        .collect();
+                    dict([("m", bytes(b"acl_nodes")), ("list", Value::List(nodes))])
+                }
+                b"get_acl_entries" => {
+                    let key = self
+                        .folder
+                        .key
+                        .advanced
+                        .as_ref()
+                        .context("not an advanced share")?;
+                    let ids = message.field("list")?.list()?;
+                    ensure!(ids.len() <= 4096, "too many requested ACL records");
+                    dict([
+                        ("m", bytes(b"acl_entries")),
+                        ("list", Value::List(key.entries(ids)?)),
+                    ])
+                }
+                b"acl_entries" => {
+                    self.folder
+                        .accept_acl(message.field("list")?.list()?, None)?;
+                    dict([("m", bytes(b"acl_entries_accepted"))])
+                }
+                b"get_nodes" => {
+                    let paths = message.field("paths")?.list()?;
+                    ensure!(
+                        !paths.is_empty() && paths.len() <= 1000,
+                        "invalid directory query count"
+                    );
+                    let tree = state
+                        .tree
+                        .as_ref()
+                        .context("directory request preceded root request")?;
+                    let mut nodes = Dict::new();
+                    for query in paths {
+                        let (path, offset) = if matches!(query, Value::Dict(_)) {
+                            (query.data("path")?, query.number_or("from", 0)?.try_into()?)
+                        } else {
+                            (query.bytes()?, 0)
+                        };
+                        ensure!(
+                            offset <= FILE_PAGE * MAX_PAGES,
+                            "directory offset exceeds limit"
+                        );
+                        nodes.insert(
+                            path.to_vec(),
+                            tree.node(&query_path(path), offset, 1000 / paths.len()),
+                        );
+                    }
+                    dict([("m", bytes(b"nodes")), ("nodes", Value::Dict(nodes))])
+                }
+                b"get_files" | b"get_files_next" => {
+                    if kind == b"get_files" {
+                        let paths = message.field("paths")?.list()?;
+                        ensure!(paths.len() <= 1000, "invalid manifest query count");
+                        let paths: Vec<_> = paths
+                            .iter()
+                            .map(|path| Ok(query_path(path.bytes()?)))
+                            .collect::<Result<_>>()?;
+                        let tree = state
+                            .tree
+                            .as_ref()
+                            .context("manifest request preceded root request")?;
+                        state.files = tree
+                            .entries
+                            .iter()
+                            .filter(|(path, _)| paths.iter().any(|prefix| path.starts_with(prefix)))
+                            .map(|(_, entry)| entry.clone())
+                            .collect();
+                    }
+                    let page = state.files.len().min(FILE_PAGE);
+                    let entries = state.files.drain(..page).collect();
+                    dict([
+                        ("m", bytes(b"files")),
+                        ("files", Value::List(entries)),
+                        ("more", int(state.files.len())),
+                    ])
+                }
+                b"get_have_pieces" => {
+                    let tree = state
+                        .tree
+                        .as_ref()
+                        .context("availability request preceded root request")?;
+                    let (hash, bits) = tree.availability(&self.folder.key)?;
+                    let previous = message
+                        .get("prev_hash")
+                        .cloned()
+                        .unwrap_or(bytes(vec![0; self.folder.key.digest_size()]));
+                    let mut result = dict([
+                        ("m", bytes(b"have_pieces")),
+                        ("hash", bytes(&hash)),
+                        ("prev_hash", previous.clone()),
+                    ]);
+                    if !bits.is_empty() && previous.bytes()? != hash {
+                        result.put("bitlist", bytes(bits));
+                    }
+                    result
+                }
+                b"files" => {
+                    let items = message.field("files")?.list()?;
+                    ensure!(
+                        items.len() <= FILE_PAGE * 2 && self.offered.len() < MAX_PENDING,
+                        "too many pending offers"
+                    );
+                    if !items.is_empty() {
+                        let public = self.folder.public();
+                        for entry in items {
+                            entry_path(entry, &self.folder.key)?;
+                            self.folder.key.verify_entry(public.as_ref(), entry)?;
+                        }
+                        self.offered.push_back(items.to_vec());
+                    }
+                    return Ok(());
+                }
+                _ => bail!("unsupported state request"),
+            }
+        };
+        self.tunnel.message(id, &response)
+    }
+
+    fn apply_offers(&mut self) -> Result<()> {
+        while let Some(entries) = self.offered.pop_front() {
+            self.apply(entries)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(&mut self, entries: impl IntoIterator<Item = Value>) -> Result<()> {
+        self.folder.scan()?;
+        let folder = Arc::clone(&self.folder);
+        let priority = folder.preferences().transferpriority;
+        let mut sorted = Vec::new();
+        for entry in entries {
+            let logical = folder.key.logical(entry.field("main")?)?;
+            let path = read_path(logical.field("path")?)?;
+            let kind = logical.num("type")?;
+            let state = logical.num("state")?;
+            let order = if state == 2 {
+                (if kind == 5 { 3 } else { 4 }, -(path.len() as i32))
+            } else if kind == 2 {
+                (0, path.len() as i32)
+            } else if kind == 5 {
+                (2, path.len() as i32)
+            } else {
+                (1, path.len() as i32)
+            };
+            let size = logical.number_or("size", 0)?;
+            let time = logical.num("time")?;
+            let order = (
+                order.0,
+                if order.0 == 1 {
+                    [0, size, -size, time, -time][priority as usize]
+                } else {
+                    0
+                },
+                order.1,
+            );
+            sorted.push((order, path, entry, logical));
+        }
+        sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut directories = Vec::new();
+        for (_, path, entry, logical) in sorted {
+            self.check_active()?;
+            let main = entry.field("main")?;
+            let deleted = logical.num("state")? == 2;
+            let kind = logical.num("type")?;
+            let size = logical.number_or("size", 0)?;
+            if kind == 1 && !deleted && folder.index_unselected(&entry)? {
+                continue;
+            }
+            if !deleted && size > 0 && !self.rates.download.enabled() {
+                continue;
+            }
+            if kind == 5 {
+                let Some(attribute) = folder.begin_attribute(&entry)? else {
+                    continue;
+                };
+                let payload = if deleted {
+                    None
+                } else if (1..=65536).contains(&size)
+                    && entry.number_or("have", 0)? == main.num("npieces")?
+                {
+                    let mut bytes = Vec::with_capacity(size as usize);
+                    let info = transfer::download(self, &entry, &folder.key, &mut bytes)?;
+                    Some((bytes, info))
+                } else {
+                    continue;
+                };
+                if let Err(error) = folder.finish_attribute(attribute, payload) {
+                    self.file_error(error)?;
+                }
+                continue;
+            }
+            let no_data = kind != 1 || size == 0;
+            if deleted || no_data {
+                match folder.apply_without_data(&entry) {
+                    Ok(()) if kind == 2 && !deleted && logical.get("mtime").is_some() => {
+                        directories.push(entry)
+                    }
+                    Ok(()) => {}
+                    // A local type conflict or a concurrent edit can block one
+                    // path without making the rest of this snapshot unusable.
+                    Err(error) => self.file_error(error)?,
+                }
+            } else if entry.number_or("have", 0)? > 0 {
+                let Some(incoming) = folder.begin(&entry)? else {
+                    continue;
+                };
+                let Some(cache) = folder.piece_store(&entry)? else {
+                    continue;
+                };
+                let Some(info) = transfer::download_cached(self, &entry, &folder.key, &cache)?
+                else {
+                    continue;
+                };
+                match folder.finish(incoming, info, &cache) {
+                    Ok(()) => {
+                        cache.clear()?;
+                        if let Some(diagnostic) = &self.diagnostic {
+                            diagnostic(&format!(
+                                "File received: {}",
+                                String::from_utf8_lossy(&path.join(&b'/'))
+                            ));
+                        }
+                    }
+                    Err(error) => self.file_error(error)?,
+                }
+            }
+        }
+        for directory in directories.iter().rev() {
+            if let Err(error) = folder.reset_directory_time(directory) {
+                self.file_error(error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile(&mut self) -> Result<()> {
+        let result = self.reconcile_inner();
+        if result.is_ok() {
+            self.folder.last_sync.store(now(), Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn reconcile_inner(&mut self) -> Result<()> {
+        self.check_active()?;
+        self.folder.scan()?;
+        let tree = self.state_tree()?;
+        let (channel, public, root) = self.open_state(tree.root())?;
+        if root == tree.root() {
+            let (hash, _) = tree.availability(&self.folder.key)?;
+            self.tunnel.message(
+                channel,
+                &dict([
+                    ("m", bytes(b"get_have_pieces")),
+                    ("prev_hash", bytes(&hash)),
+                ]),
+            )?;
+            if self.expect(channel, b"have_pieces")?.data("hash")? == hash {
+                self.close(channel)?;
+                return self.apply_offers();
+            }
+        }
+
+        let remote = self.fetch_tree(channel, public, &root)?;
+        self.apply(remote.entries.values().cloned())?;
+        self.apply_offers()?;
+        let local = self.state_tree()?;
+        self.served.clear();
+        let mut offers = Vec::new();
+        let mut pending = HashSet::new();
+        for (path, entry) in local.entries {
+            let previous = remote.entries.get(&path);
+            if let Some(previous) = previous {
+                let remote = previous.number_or("have", 0)?;
+                let local = entry.number_or("have", 0)?;
+                let count = entry.field("main")?.number_or("npieces", 0)?;
+                let gained_pieces = previous.data("sig")? == entry.data("sig")?
+                    && (remote < local || (0 < local && local < count && remote < count));
+                if !gained_pieces && !newer(&entry, previous, &self.folder.key)? {
+                    continue;
+                }
+            }
+            if entry.number_or("have", 0)? > 0 {
+                pending.insert(path);
+            }
+            offers.push(entry);
+        }
+        self.send_offers(channel, &offers, pending)
+    }
+
+    fn file_error(&self, error: anyhow::Error) -> Result<()> {
+        if self.strict {
+            return Err(error);
+        }
+        report_entry_error(&error);
+        Ok(())
+    }
+
+    fn state_tree(&self) -> Result<Tree> {
+        if let Some(published) = &self.published {
+            Tree::new(
+                published
+                    .iter()
+                    .map(|(path, file)| (path.clone(), file.entry.clone()))
+                    .collect(),
+                &self.folder.key,
+            )
+        } else if self.strict {
+            Tree::new(BTreeMap::new(), &self.folder.key)
+        } else {
+            let mut tree = self.folder.tree()?;
+            if self.rates.upload.enabled() {
+                return Ok(tree);
+            }
+            for entry in tree.entries.values_mut() {
+                entry.put("have", int(0));
+            }
+            Tree::new(tree.entries, &self.folder.key)
+        }
+    }
+
+    pub(crate) fn one_shot(&mut self) {
+        self.strict = true;
+    }
+
+    pub(crate) fn snapshot(&mut self) -> Result<Tree> {
+        let local_root = vec![0; self.folder.key.digest_size()];
+        let (channel, public, root) = self.open_state(&local_root)?;
+        let tree = self.fetch_tree(channel, public, &root)?;
+        self.close(channel)?;
+        Ok(tree)
+    }
+
+    pub(crate) fn publish(&mut self, entries: BTreeMap<RelativePath, Published>) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.published = Some(entries);
+        let tree = self.state_tree()?;
+        let (channel, _, _) = self.open_state(tree.root())?;
+        let pending = tree
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .get("have")
+                    .is_some_and(|have| have.int().unwrap_or(0) > 0)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let offers: Vec<_> = tree.entries.values().cloned().collect();
+        self.send_offers(channel, &offers, pending)?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let remote = self.snapshot()?;
+            let confirmed = tree.entries.iter().all(|(path, entry)| {
+                remote
+                    .entries
+                    .get(path)
+                    .is_some_and(|other| entry.get("sig") == other.get("sig"))
+            });
+            if confirmed {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "remote peer did not commit the signed changes"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn open_state(
+        &mut self,
+        local_root: &[u8],
+    ) -> Result<(ChannelId, Option<ed25519_dalek::VerifyingKey>, Vec<u8>)> {
+        let channel = self.open()?;
+        self.tunnel.message(channel, &self.identity())?;
+        let mut request = dict([
+            ("m", bytes(b"get_root")),
+            ("hash", bytes(local_root)),
+            ("force_full_merge", int(1)),
+            ("extra", dict([])),
+            ("time", Value::Int(now())),
+        ]);
+        if let Some(key) = &self.folder.key.advanced {
+            request.put("acl_hash", bytes(key.hash()));
+        }
+        self.tunnel.message(channel, &request)?;
+        let identity = self.expect(channel, b"id")?;
+        self.check_identity(&identity)?;
+        let public = self.folder.remember_public(identity.data("pk")?)?;
+        let mut root_response = self.expect(channel, b"root")?;
+        ensure!(
+            self.clock_acceptable(&root_response),
+            "peer clock skew exceeds sync_max_time_diff"
+        );
+        if let Some(key) = self.folder.key.advanced.clone() {
+            let announced = root_response.data("acl_hash")?;
+            if announced != key.hash() {
+                root_response = self.reconcile_acl(channel, request, &key, announced)?;
+            }
+        }
+        let root = root_response.data("hash")?.to_vec();
+        ensure!(
+            root.len() == self.folder.key.digest_size(),
+            "invalid remote root digest"
+        );
+        Ok((channel, public, root))
+    }
+
+    fn reconcile_acl(
+        &mut self,
+        channel: ChannelId,
+        mut get_root: Value,
+        key: &crate::advanced::Advanced,
+        announced: &[u8],
+    ) -> Result<Value> {
+        use crate::advanced::{entry_digest, entry_id};
+
+        self.tunnel
+            .message(channel, &dict([("m", bytes(b"get_acl_nodes"))]))?;
+        let snapshot = self.expect(channel, b"acl_nodes")?;
+        let rows = snapshot.field("list")?.list()?;
+        ensure!(rows.len() <= 4096, "oversized advanced ACL snapshot");
+        let mut remote = BTreeMap::new();
+        for row in rows {
+            let hash = <[u8; 20]>::try_from(row.data("hash")?)?;
+            ensure!(
+                remote.insert(row.data("id")?.to_vec(), hash).is_none(),
+                "duplicate remote ACL record"
+            );
+        }
+        let local = key.hashes();
+        if key.identity.user == key.owner {
+            let changed = local
+                .iter()
+                .filter(|(id, hash)| remote.get(*id) != Some(*hash))
+                .map(|(id, _)| bytes(id))
+                .collect::<Vec<_>>();
+            ensure!(
+                !changed.is_empty(),
+                "peer advertises an inconsistent advanced ACL"
+            );
+            self.tunnel.message(
+                channel,
+                &dict([
+                    ("m", bytes(b"acl_entries")),
+                    ("list", Value::List(key.entries(&changed)?)),
+                ]),
+            )?;
+            self.expect(channel, b"acl_entries_accepted")?;
+        } else {
+            let mut missing = remote
+                .iter()
+                .filter(|(id, hash)| local.get(*id) != Some(*hash))
+                .map(|(id, hash)| (id.clone(), *hash))
+                .collect::<BTreeMap<_, _>>();
+            let retained = remote
+                .keys()
+                .filter(|id| !missing.contains_key(*id))
+                .map(bytes)
+                .collect::<Vec<_>>();
+            let mut entries = key.entries(&retained)?;
+            if !missing.is_empty() {
+                let ids = missing.keys().map(bytes).collect();
+                self.tunnel.message(
+                    channel,
+                    &dict([("m", bytes(b"get_acl_entries")), ("list", Value::List(ids))]),
+                )?;
+                let response = self.expect(channel, b"acl_entries")?;
+                for entry in response.field("list")?.list()? {
+                    ensure!(
+                        missing.remove(&entry_id(entry)?) == Some(entry_digest(entry)?),
+                        "ACL entry differs from its advertised digest"
+                    );
+                    entries.push(entry.clone());
+                }
+                ensure!(missing.is_empty(), "peer omitted requested ACL entries");
+            }
+            self.folder.accept_acl(&entries, Some(announced))?;
+        }
+        self.check_active()?;
+        let expected = key.hash();
+        get_root.put("acl_hash", bytes(expected));
+        self.tunnel.message(channel, &get_root)?;
+        let root = self.expect(channel, b"root")?;
+        ensure!(
+            root.data("acl_hash")? == expected,
+            "advanced ACL changed during synchronization"
+        );
+        Ok(root)
+    }
+
+    fn send_offers(
+        &mut self,
+        channel: ChannelId,
+        offers: &[Value],
+        pending: HashSet<RelativePath>,
+    ) -> Result<()> {
+        for group in offers.chunks(128) {
+            self.tunnel.message(
+                channel,
+                &dict([
+                    ("m", bytes(b"files")),
+                    ("files", Value::List(group.to_vec())),
+                ]),
+            )?;
+        }
+        let mut deadline = Instant::now() + Duration::from_secs(2);
+        while pending.iter().any(|path| !self.served.contains(path)) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !self.tunnel.ready(remaining)? {
+                break;
+            }
+            self.dispatch()?;
+            if !self.strict {
+                self.apply_offers()?;
+            }
+            if self
+                .inbound
+                .values()
+                .any(|channel| channel.served.is_some())
+            {
+                deadline = Instant::now() + Duration::from_secs(2);
+            }
+        }
+        self.close(channel)
+    }
+
+    fn fetch_tree(
+        &mut self,
+        channel: ChannelId,
+        public: Option<ed25519_dalek::VerifyingKey>,
+        root: &[u8],
+    ) -> Result<Tree> {
+        let mut entries = BTreeMap::new();
+        if root.iter().any(|&byte| byte != 0) {
+            ensure!(
+                public.is_some() || self.folder.key.advanced.is_some(),
+                "the remote peer did not provide the share public key"
+            );
+            self.tunnel.message(
+                channel,
+                &dict([
+                    ("m", bytes(b"get_files")),
+                    ("paths", Value::List(vec![bytes(b"/")])),
+                ]),
+            )?;
+            for page in 0..MAX_PAGES {
+                let response = self.expect(channel, b"files")?;
+                let files = response.field("files")?.list()?;
+                ensure!(files.len() <= FILE_PAGE * 2, "oversized manifest page");
+                let more = response.number_or("more", 0)?;
+                ensure!(more >= 0, "invalid manifest page count");
+                for entry in files {
+                    let key = &self.folder.key;
+                    let path = entry_path(entry, key)?;
+                    key.verify_entry(public.as_ref(), entry)?;
+                    ensure!(
+                        entries.insert(path, entry.clone()).is_none(),
+                        "duplicate path in remote snapshot"
+                    );
+                }
+                if more == 0 {
+                    break;
+                }
+                ensure!(
+                    !files.is_empty() && page + 1 < MAX_PAGES,
+                    "manifest pagination did not complete"
+                );
+                self.tunnel
+                    .message(channel, &dict([("m", bytes(b"get_files_next"))]))?;
+            }
+        }
+        let tree = Tree::new(entries, &self.folder.key)?;
+        ensure!(
+            tree.root() == root,
+            "signed manifests differ from the advertised folder root"
+        );
+        Ok(tree)
+    }
+}
+
+fn record(data: &[u8]) -> Result<Value> {
+    if data.starts_with(b"x") {
+        decode(&inflate(data)?)
+    } else {
+        decode(data)
+    }
+}
+
+fn query_path(raw: &[u8]) -> RelativePath {
+    raw.split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn append(buffer: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+    ensure!(
+        buffer.len() + data.len() <= MAX_RECORD + 64,
+        "substream buffer exceeds wire limit"
+    );
+    buffer.extend(data);
+    Ok(())
+}
+
+fn pop_packet(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    if buffer.len() < 4 {
+        return Ok(None);
+    }
+    let size = read_u32(&buffer[..4]);
+    ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
+    if buffer.len() < size + 4 {
+        return Ok(None);
+    }
+    let packet = buffer[4..size + 4].to_vec();
+    buffer.drain(..size + 4);
+    Ok(Some(packet))
+}
+
+fn report_entry_error(error: &anyhow::Error) {
+    eprintln!("File update deferred: {error:#}");
+}

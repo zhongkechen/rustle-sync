@@ -1,0 +1,688 @@
+# SPDX-License-Identifier: MPL-2.0
+
+import base64
+from contextlib import ExitStack
+from datetime import datetime
+from hashlib import sha256, shake_256
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from rustle_sync.codec import encode, sha
+from rustle_sync.daemon import Node
+from rustle_sync.http_api import ManagementServer
+from rustle_sync.protocol import StandardKey
+from rustle_sync.publish import metadata
+from rustle_sync.resume import PieceStream
+from rustle_sync.store import Store
+
+
+AUTH = "Basic " + base64.b64encode(b"admin:fixture-password").decode()
+
+
+def request(base, path, method="GET", body=None, *, auth=AUTH, cookie=None):
+    headers = {"Content-Type": "application/json"}
+    if auth:
+        headers["Authorization"] = auth
+    if cookie:
+        headers["Cookie"] = cookie
+    query = Request(base + path, method=method, headers=headers,
+                    data=json.dumps(body).encode() if body is not None else None)
+    with urlopen(query, timeout=5) as reply:
+        return reply.read(), reply.headers
+
+
+def legacy_session(base):
+    page, headers = request(base, "/gui/token.html")
+    token = re.search(rb"<div id='token' .*>([\w-]+)</div>", page)[1].decode()
+    cookie = headers["Set-Cookie"].partition(";")[0]
+
+    def legacy(action, **fields):
+        path = "/gui/?" + urlencode({"action": action, "token": token, **fields})
+        return json.loads(request(base, path, cookie=cookie)[0])
+
+    return legacy
+
+
+class DaemonTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(TemporaryDirectory()))
+
+    def start_node(self, name, **config):
+        resources = self.stack.enter_context(ExitStack())
+        store = Store(self.root / name)
+        resources.callback(store.close)
+        try:
+            node = Node(store, {"listening_address": "127.0.0.1", "lan_discovery": False,
+                                "folder_rescan_interval": 0.2, "directory_root": str(self.root), **config})
+        except PermissionError:
+            self.skipTest("Loopback listeners are disabled in this environment")
+        resources.callback(node.close)
+        node.start()
+        return node, resources
+
+    def start_api(self, node, resources):
+        server = resources.enter_context(ManagementServer(("127.0.0.1", 0), node,
+                                                         {"login": "admin", "password": "fixture-password"}))
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            thread.join()
+
+        resources.callback(stop)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def eventually(self, predicate, *, seconds=18):
+        deadline = time.monotonic() + seconds
+        while not predicate():
+            self.assertLess(time.monotonic(), deadline, "Timed out waiting for background synchronization")
+            time.sleep(0.05)
+
+    def test_read_only_selective_folder_downloads_only_selected_data(self):
+        a, _ = self.start_node("owner")
+        b, _ = self.start_node("reader")
+        source, output = self.root / "source", self.root / "output"
+        source.mkdir()
+        output.mkdir()
+        key = StandardKey.generate(version=2)
+        a.add_folder(str(source), key, searchlan=False)
+        folder = b.add_folder(str(output), StandardKey(key.read_key), searchlan=False, selective=True,
+                              hosts=[f"127.0.0.1:{a.peer_port}"])
+        (source / "selected").write_bytes(b"original bytes")
+        (source / "other").write_bytes(b"other bytes")
+        self.eventually(lambda: (b"selected",) in folder.tree().entries)
+        self.assertFalse((output / "selected").exists())
+        b.select_file(folder.config.id, "selected", True)
+        self.eventually(lambda: (output / "selected").is_file())
+        self.assertEqual((output / "selected").read_bytes(), b"original bytes")
+        self.assertFalse((output / "other").exists())
+        (output / "selected").write_bytes(b"local changes")
+        b.update_folder(folder.config.id, override=True)
+        self.eventually(lambda: (output / "selected").read_bytes() == b"original bytes")
+        self.assertEqual((source / "selected").read_bytes(), b"original bytes")
+
+    def test_filesystem_notifications_detect_nested_changes_and_rule_updates(self):
+        node, resources = self.start_node("state", folder_rescan_interval=3600)
+        if node.watcher is None:
+            self.skipTest("inotify is unavailable")
+        root = self.root / "share"
+        root.mkdir()
+        folder = node.add_folder(str(root), StandardKey.generate(version=2), searchlan=False)
+        api = self.start_api(node, resources)
+        files_path = f"/api/v2/folders/{folder.config.id}/files"
+
+        def indexed():
+            return {entry["path"]: entry for entry in json.loads(request(api, files_path)[0])["data"]["files"]}
+
+        self.eventually(lambda: folder.present is not None)
+        moved = self.root / "moved"
+        (moved / "nested").mkdir(parents=True)
+        (moved / "nested" / "file").write_bytes(b"initial")
+        moved.rename(root / "moved")
+        relative = "moved/nested/file"
+        self.eventually(lambda: relative in indexed())
+        (root / relative).write_bytes(b"changed size")
+        self.eventually(lambda: indexed().get(relative, {}).get("size") == len(b"changed size"))
+        replacement = root / "moved" / "nested" / "renamed"
+        (root / relative).rename(replacement)
+        renamed = "moved/nested/renamed"
+        self.eventually(lambda: renamed in indexed() and relative not in indexed())
+
+        (root / ".sync").mkdir()
+        rules = root / ".sync" / "IgnoreList"
+        rules.write_bytes(b"/moved/**/renamed\n")
+        self.eventually(lambda: renamed not in indexed())
+        self.assertEqual(replacement.read_bytes(), b"changed size")
+        replacement.unlink()
+        (root / "scan-marker").touch()
+        self.eventually(lambda: "scan-marker" in indexed())
+        self.assertEqual(folder.records[(b"moved", b"nested", b"renamed")].entry[b"main"][b"state"], 1)
+        replacement.write_bytes(b"restored locally")
+        rules.write_bytes(b"# include everything again\n")
+        self.eventually(lambda: indexed().get(renamed, {}).get("size") == len(b"restored locally"))
+        replacement.unlink()
+        self.eventually(lambda: renamed not in indexed())
+        self.assertEqual(folder.records[(b"moved", b"nested", b"renamed")].entry[b"main"][b"state"], 2)
+
+    def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
+        a, _ = self.start_node("owner", enable_file_system_notifications=False)
+        b, _ = self.start_node("reader", enable_file_system_notifications=False)
+        self.assertIsNone(b.watcher)
+        source, output = self.root / "source", self.root / "output"
+        source.mkdir()
+        output.mkdir()
+        key = StandardKey.generate(version=2)
+        a.add_folder(str(source), key, searchlan=False)
+        folder = b.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
+                              hosts=[f"127.0.0.1:{a.peer_port}"], override=True)
+        remote_tree = source / "a-tree"
+        remote_tree.mkdir()
+        (remote_tree / "shared.txt").write_bytes(b"shared subtree")
+        (source / "protected.txt").write_bytes(b"initial contents")
+        protected = output / "protected.txt"
+        self.eventually(lambda: protected.is_file() and (b"protected.txt",) in folder.tree().entries)
+        self.eventually(lambda: (output / "a-tree" / "shared.txt").is_file())
+        (output / ".sync").mkdir(exist_ok=True)
+        (output / ".sync" / "IgnoreList").write_bytes(b"protected.txt\n*.drop\n")
+        self.eventually(lambda: (b"protected.txt",) not in folder.tree().entries)
+        retained = output / "a-tree" / "local.drop"
+        retained.write_bytes(b"keep in the deleted remote directory")
+
+        (source / "protected.txt").write_bytes(b"different remote version")
+        (source / "incoming.drop").write_bytes(b"should never be downloaded")
+        (source / "kept").write_bytes(b"ordinary update")
+        self.eventually(lambda: (output / "kept").is_file())
+        self.assertEqual(protected.read_bytes(), b"initial contents")
+        self.assertFalse((output / "incoming.drop").exists())
+
+        (source / "protected.txt").unlink()
+        (remote_tree / "shared.txt").unlink()
+        remote_tree.rmdir()
+        (source / "kept").unlink()
+        self.eventually(lambda: not (output / "kept").exists())
+        self.assertFalse((output / "a-tree" / "shared.txt").exists())
+        self.assertEqual(retained.read_bytes(), b"keep in the deleted remote directory")
+        self.assertEqual(protected.read_bytes(), b"initial contents")
+
+    def test_rate_settings_and_weekly_rules_survive_restart(self):
+        clock = [datetime(2026, 12, 7, 8)]
+        self.stack.enter_context(patch("rustle_sync.daemon.localtime", side_effect=lambda: clock[0].timetuple()))
+        node, resources = self.start_node("settings", download_limit=350, upload_limit=0)
+        api = self.start_api(node, resources)
+        legacy = legacy_session(api)
+        settings = legacy("settings")["value"]
+        self.assertEqual((settings["dlrate"], settings["ulrate"]), (350, -1))
+        legacy("setsettings", dlrate=720, ulrate=520)
+        request(api, "/api/v2/client/settings", "PATCH", {"ulrate": 480})
+        with self.assertRaises(HTTPError) as error:
+            request(api, "/api/v2/client/settings", "PATCH", {"dlrate": 100, "ulrate": 1.5})
+        self.assertEqual(error.exception.code, 400)
+        self.assertEqual((node.download.limit, node.upload.limit), (720, 480))
+
+        rule = {"day": 0, "start": 8, "end": 9, "down_limit": 120, "up_limit": -1}
+        overnight = {"day": 6, "start": 23, "end": 24, "down_limit": -1, "up_limit": 300}
+        expected = {"status": 200, "enabled": True, "value": {"rules": [rule, overnight]}}
+        self.assertEqual(legacy("setscheduler", enabled="true", rules=json.dumps([rule, overnight])), expected)
+        self.assertEqual((node.download.limit, node.upload.limit), (120, -1))
+        with self.assertRaises(HTTPError) as error:
+            legacy("setscheduler", enabled="true", rules=json.dumps([rule, {**rule, "end": 10}]))
+        self.assertEqual(error.exception.code, 400)
+        self.assertEqual(legacy("getscheduler"), expected)
+        clock[0] = datetime(2026, 12, 13, 23)
+        self.eventually(lambda: (node.download.limit, node.upload.limit) == (-1, 300))
+        clock[0] = datetime(2026, 12, 14, 0)
+        self.eventually(lambda: (node.download.limit, node.upload.limit) == (720, 480))
+        resources.close()
+
+        restarted, resources = self.start_node("settings", download_limit=5)
+        legacy = legacy_session(self.start_api(restarted, resources))
+        self.assertEqual(legacy("getscheduler"), expected)
+        settings = legacy("settings")["value"]
+        self.assertEqual((settings["dlrate"], settings["ulrate"]), (720, 480))
+
+    def test_bandwidth_limits_are_shared_by_concurrent_transfers(self):
+        sender, sending = self.start_node("sender")
+        receiver, receiving = self.start_node("receiver")
+        outbound = self.start_api(sender, sending)
+        inbound = self.start_api(receiver, receiving)
+        receiver.set_pause(True)
+        pairs = []
+        for index in range(2):
+            source, output = self.root / f"source{index}", self.root / f"output{index}"
+            source.mkdir()
+            output.mkdir()
+            key = StandardKey.generate(version=2)
+            folder = sender.add_folder(str(source), key, searchlan=False)
+            receiver.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
+                                hosts=[f"127.0.0.1:{sender.peer_port}"])
+            pairs.append((source / "payload", output / "payload", folder))
+
+        for name, up, down in (("upload", 512, -1), ("download", -1, 512)):
+            with self.subTest(direction=name):
+                request(outbound, "/api/v2/client/settings", "PATCH", {"ulrate": up})
+                request(inbound, "/api/v2/client/settings", "PATCH", {"dlrate": down})
+                content = shake_256(name.encode()).digest(1280 * 1024 + 31)
+                for source, _, folder in pairs:
+                    previous = folder.records.get((b"payload",))
+                    source.write_bytes(content)
+                    self.eventually(lambda: folder.records.get((b"payload",)) not in (None, previous))
+
+                start = time.monotonic()
+                receiver.set_pause(False)
+                self.eventually(lambda: len(receiver.sockets) >= 2)
+                self.eventually(lambda: all(out.is_file() and out.read_bytes() == content for _, out, _ in pairs))
+                elapsed = time.monotonic() - start
+                expected = len(content) * len(pairs) / (512 * 1024)
+                self.assertGreaterEqual(elapsed, expected * 0.9)
+                receiver.set_pause(True)
+
+    def test_schedule_pause_resumes_large_file_after_manual_pause_clears(self):
+        clock = [datetime(2026, 12, 7, 8)]
+        self.stack.enter_context(patch("rustle_sync.daemon.localtime", side_effect=lambda: clock[0].timetuple()))
+        sender, _ = self.start_node("sender")
+        receiver, resources = self.start_node("receiver", download_limit=256)
+        api = self.start_api(receiver, resources)
+        legacy = legacy_session(api)
+        rule = {"day": 0, "start": 9, "end": 10, "down_limit": 0, "up_limit": 0}
+        legacy("setscheduler", enabled="true", rules=json.dumps([rule]))
+        source, output = self.root / "source", self.root / "output"
+        source.mkdir()
+        output.mkdir()
+        content = shake_256(b"scheduled transfer").digest(3 * 1024 * 1024 + 53)
+        (source / "payload").write_bytes(content)
+        key = StandardKey.generate(version=2)
+        sender.add_folder(str(source), key, force=True, searchlan=False)
+        folder = receiver.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
+                                     hosts=[f"127.0.0.1:{sender.peer_port}"])
+        cache = receiver.store.directory / "pieces" / folder.config.id
+        self.eventually(lambda: any(cache.glob("*/0")))
+        self.assertFalse((output / "payload").exists())
+        clock[0] = datetime(2026, 12, 7, 9)
+        self.eventually(lambda: legacy("pause")["value"]["sources"] == [4] and not receiver.sockets)
+        self.assertTrue(any(cache.glob("*/0")))
+        legacy("setpause", value="true")
+        self.assertEqual(legacy("pause")["value"]["sources"], [1, 4])
+
+        clock[0] = datetime(2026, 12, 7, 10)
+        self.eventually(lambda: legacy("pause")["value"]["sources"] == [1])
+        self.assertFalse((output / "payload").exists())
+        self.assertEqual(receiver.download.limit, 256)
+        requested = set()
+        block = PieceStream.block
+
+        def count_block(stream, index, offset, size):
+            requested.add(index)
+            return block(stream, index, offset, size)
+
+        with patch.object(PieceStream, "block", count_block):
+            legacy("setpause", value="false")
+            self.eventually(lambda: bool(requested))
+            with receiver.lock:
+                connections = set(receiver.sockets)
+            self.assertTrue(connections)
+            request(api, "/api/v2/client/settings", "PATCH", {"dlrate": 2048})
+            with receiver.lock:
+                self.assertTrue(connections.intersection(receiver.sockets))
+            self.eventually(lambda: (output / "payload").is_file())
+        self.assertNotIn(0, requested)
+        self.assertEqual((output / "payload").read_bytes(), content)
+
+    def test_schedule_can_pause_only_one_direction(self):
+        self.stack.enter_context(patch("rustle_sync.daemon.localtime", return_value=datetime(2026, 12, 7, 8).timetuple()))
+        remote, _ = self.start_node("remote")
+        local, resources = self.start_node("local")
+        legacy = legacy_session(self.start_api(local, resources))
+        rule = {"day": 0, "start": 8, "end": 9, "down_limit": -1, "up_limit": 0}
+        legacy("setscheduler", enabled="true", rules=json.dumps([rule]))
+        left, right = self.root / "left", self.root / "right"
+        left.mkdir()
+        right.mkdir()
+        (left / "local.txt").write_bytes(b"upload when enabled")
+        (right / "remote.txt").write_bytes(b"download while upload is paused")
+        key = StandardKey.generate(version=2)
+        remote_folder = remote.add_folder(str(right), key, force=True, searchlan=False)
+        local.add_folder(str(left), key, force=True, searchlan=False, hosts=[f"127.0.0.1:{remote.peer_port}"])
+        self.eventually(lambda: (left / "remote.txt").is_file())
+        self.assertFalse((right / "local.txt").exists())
+        self.assertFalse(legacy("pause")["value"]["paused"])
+
+        legacy("setpause", value="true")
+        (right / "later.txt").write_bytes(b"download when enabled")
+        self.eventually(lambda: (b"later.txt",) in remote_folder.tree().entries)
+        legacy("setscheduler", enabled="true", rules=json.dumps([{**rule, "down_limit": 0, "up_limit": -1}]))
+        legacy("setpause", value="false")
+        self.eventually(lambda: (right / "local.txt").is_file())
+        self.assertFalse((left / "later.txt").exists())
+        legacy("setscheduler", enabled="false", rules=json.dumps([rule]))
+        self.eventually(lambda: (left / "later.txt").is_file())
+
+    def test_64_mib_transfer_switches_to_another_source_after_disconnect(self):
+        primary, first_resources = self.start_node("primary")
+        backup, _ = self.start_node("backup")
+        receiver, _ = self.start_node("receiver", download_limit=8192)
+        root, spare, output = (self.root / name for name in ("primary-files", "backup-files", "receiver-files"))
+        for path in (root, spare, output):
+            path.mkdir()
+        content = shake_256(b"large file failover fixture").digest(64 * 1024 * 1024)
+        wanted = sha256(content).digest()
+        (root / "payload").write_bytes(content)
+        del content
+        key = StandardKey.generate(version=2)
+        read_key = StandardKey(key.read_key)
+        name = (b"payload",)
+        source_folder = primary.add_folder(str(root), key, searchlan=False, force=True)
+        backup_folder = backup.add_folder(str(spare), read_key, searchlan=False,
+                                          hosts=[f"127.0.0.1:{primary.peer_port}"])
+        self.eventually(lambda: name in backup_folder.records and backup_folder.records[name].stamp, seconds=40)
+        signature = source_folder.records[name].entry[b"sig"]
+        self.assertEqual(backup_folder.records[name].entry[b"sig"], signature)
+        backup.update_folder(backup_folder.config.id, hosts=[])
+
+        requested = {peer: set() for peer in (primary.peer_id, backup.peer_id)}
+        block = PieceStream.block
+
+        def record_block(stream, index, offset, size):
+            peer = stream.tunnel.remote_peer
+            if stream.tunnel.peer == receiver.peer_id and peer in requested:
+                requested[peer].add(index)
+            return block(stream, index, offset, size)
+
+        with patch.object(PieceStream, "block", record_block):
+            folder = receiver.add_folder(str(output), read_key, searchlan=False, hosts=[
+                f"127.0.0.1:{primary.peer_port}", f"127.0.0.1:{backup.peer_port}",
+            ])
+
+            def halfway():
+                cached = folder.partials.get(name)
+                return cached is not None and len(cached.available()) >= cached.count // 2
+
+            self.eventually(halfway, seconds=30)
+            verified = folder.partials[name].available()
+            self.assertGreaterEqual(len(verified), 512)
+            self.assertFalse((output / "payload").exists())
+            self.assertTrue(verified <= requested[primary.peer_id])
+            first_resources.close()
+            self.eventually(lambda: name in folder.records and folder.records[name].stamp, seconds=35)
+
+        self.assertTrue(requested[backup.peer_id])
+        self.assertFalse(verified & requested[backup.peer_id])
+        self.assertEqual(folder.records[name].entry[b"sig"], signature)
+        self.assertEqual(sha256((output / "payload").read_bytes()).digest(), wanted)
+
+    def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
+        first, resources = self.start_node("first")
+        second, _ = self.start_node("second")
+        receiver, receiver_resources = self.start_node("receiver")
+        left, right, output = (self.root / name for name in ("first-files", "second-files", "receiver-files"))
+        for path in (left, right, output):
+            path.mkdir()
+        key = StandardKey.generate(version=2)
+        read_key = StandardKey(key.read_key)
+        data = shake_256(b"complementary piece fixture").digest(33 * 32768 + 17)
+        info = metadata(data)
+        name = (b"sparse",)
+        main = {b"path": list(name), b"state": 1, b"type": 1, b"size": len(data),
+                b"hash": sha(info[b"pieces"]), b"npieces": 34, b"perm": 0o644,
+                b"owner": first.peer_id, b"time": 100, b"otime": 1}
+        entry = {b"main": main, b"sig": key.signer.sign(sha(encode(main)))}
+        even, odd = frozenset(range(0, 34, 2)), frozenset(range(1, 34, 2))
+
+        for node, root, selected in ((first, left, even), (second, right, odd)):
+            folder = node.add_folder(str(root), read_key, searchlan=False)
+            folder.remember_public(key.public)
+            cached = folder.open_piece_cache(folder.config, entry, info)
+            for index in sorted(selected):
+                self.assertTrue(cached.save(index, data[index * cached.length:(index + 1) * cached.length]))
+            self.assertFalse((root / "sparse").exists())
+
+        first_id = next(iter(first.folders))
+        resources.close()
+        first, _ = self.start_node("first")
+        self.assertEqual(first.folder(first_id).tree().entries[name][b"have"], len(even))
+        folder = receiver.add_folder(str(output), read_key, searchlan=False,
+                                     hosts=[f"127.0.0.1:{first.peer_port}"])
+        fid = folder.config.id
+        self.eventually(lambda: name in folder.partials and folder.partials[name].available() == even)
+        self.assertFalse((output / "sparse").exists())
+        api = self.start_api(receiver, receiver_resources)
+        files = json.loads(request(api, f"/api/v2/folders/{fid}/files")[0])["data"]["files"]
+        self.assertEqual([(row["path"], row["progress"]) for row in files], [("sparse", 50)])
+
+        receiver_resources.close()
+        receiver, _ = self.start_node("receiver")
+        folder = receiver.folder(fid)
+        self.assertEqual(folder.partials[name].available(), even)
+        self.assertEqual(folder.tree().root, next(iter(second.folders.values())).tree().root)
+        self.assertNotEqual(folder.tree().availability()[0], next(iter(second.folders.values())).tree().availability()[0])
+
+        requested = set()
+        block = PieceStream.block
+
+        def record_block(stream, index, offset, size):
+            if stream.tunnel.peer == receiver.peer_id and stream.tunnel.remote_peer == second.peer_id:
+                requested.add(index)
+            return block(stream, index, offset, size)
+
+        with patch.object(PieceStream, "block", record_block):
+            receiver.update_folder(fid, hosts=[f"127.0.0.1:{second.peer_port}"])
+            self.eventually(lambda: name in folder.records and folder.records[name].stamp)
+        self.assertEqual(requested, odd)
+        self.assertEqual((output / "sparse").read_bytes(), data)
+        self.assertNotIn(name, folder.partials)
+
+    def test_applying_remote_xattr_preserves_parent_signature_on_rw_node(self):
+        left, right = self.root / "rw_left", self.root / "rw_right"
+        for root in (left, right):
+            (root / ".sync").mkdir(parents=True)
+            (root / ".sync" / "StreamsList").write_bytes(b"user.rsl_fixture\n")
+
+        source = left / "note.txt"
+        source.write_bytes(b"original payload")
+        os.setxattr(source, b"user.rsl_fixture", b"attr-v1", follow_symlinks=False)
+
+        sender, _ = self.start_node("rw-sender")
+        receiver, _ = self.start_node("rw-receiver")
+        key = StandardKey.generate(version=2)
+        sender_folder = sender.add_folder(str(left), key, force=True, searchlan=False)
+        receiver_folder = receiver.add_folder(
+            str(right), key, force=True, searchlan=False,
+            hosts=[f"127.0.0.1:{sender.peer_port}"],
+        )
+
+        self.eventually(lambda: (
+            (right / "note.txt").is_file()
+            and b"user.rsl_fixture" in {
+                os.fsencode(name) for name in os.listxattr(right / "note.txt", follow_symlinks=False)
+            }
+        ))
+        original_sig = sender_folder.records[(b"note.txt",)].entry[b"sig"]
+        receiver_folder.scan()
+        self.assertEqual(receiver_folder.records[(b"note.txt",)].entry[b"sig"], original_sig)
+        self.assertEqual(receiver_folder.records[(b"note.txt",)].entry[b"main"][b"owner"], sender.peer_id)
+
+        source.write_bytes(b"updated payload")
+        self.eventually(lambda: (right / "note.txt").read_bytes() == b"updated payload")
+
+    def test_ignore_symlinks_config_skips_symlinks(self):
+        left = self.root / "ignored_links"
+        left.mkdir()
+        (left / "real.txt").write_bytes(b"ok")
+        os.symlink(b"real.txt", left / "skip_me")
+        node, _ = self.start_node("no-links", ignore_symlinks=True)
+        key = StandardKey.generate(version=2)
+        folder = node.add_folder(str(left), key, force=True, searchlan=False)
+        self.eventually(lambda: (b"real.txt",) in folder.tree().entries)
+        self.assertNotIn((b"skip_me",), folder.tree().entries)
+
+    def test_parallel_multi_peer_swarm_downloads_complementary_sources_concurrently(self):
+        first, _ = self.start_node("swarm-a")
+        second, _ = self.start_node("swarm-b")
+        receiver, _ = self.start_node("swarm-rx", max_parallel_peers=2)
+        left, right, output = (self.root / n for n in ("swarm-left", "swarm-right", "swarm-out"))
+        for path in (left, right, output):
+            path.mkdir()
+
+        key = StandardKey.generate(version=2)
+        read_key = StandardKey(key.read_key)
+        data = shake_256(b"parallel swarm fixture").digest(40 * 32768 + 19)
+        info = metadata(data)
+        name = (b"swarm.bin",)
+        main = {
+            b"path": list(name), b"state": 1, b"type": 1, b"size": len(data),
+            b"hash": sha(info[b"pieces"]), b"npieces": 41, b"perm": 0o644,
+            b"owner": first.peer_id, b"time": 100, b"otime": 1,
+        }
+        entry = {b"main": main, b"sig": key.signer.sign(sha(encode(main)))}
+        even, odd = frozenset(range(0, 41, 2)), frozenset(range(1, 41, 2))
+        for node, root, selected in ((first, left, even), (second, right, odd)):
+            folder = node.add_folder(str(root), read_key, searchlan=False)
+            folder.remember_public(key.public)
+            cached = folder.open_piece_cache(folder.config, entry, info)
+            for idx in sorted(selected):
+                self.assertTrue(cached.save(idx, data[idx * cached.length:(idx + 1) * cached.length]))
+
+        folder = receiver.add_folder(
+            str(output), read_key, searchlan=False,
+            hosts=[f"127.0.0.1:{first.peer_port}", f"127.0.0.1:{second.peer_port}"],
+        )
+        def committed_download():
+            # The atomic rename can be observed before the index transaction and
+            # the version cache cleanup have finished.
+            with folder.lock:
+                record = folder.records.get(name)
+                return (record is not None and record.entry[b"sig"] == entry[b"sig"]
+                        and record.stamp is not None and name not in folder.partials
+                        and not (folder.cache_dir / entry[b"sig"].hex()).exists())
+
+        self.eventually(committed_download)
+        self.assertEqual((output / "swarm.bin").read_bytes(), data)
+
+    def test_clock_skew_rejects_out_of_sync_peer(self):
+        sender, _ = self.start_node("skew-sender", sync_max_time_diff=60)
+        left = self.root / "skew_left"
+        left.mkdir()
+        (left / "file.txt").write_bytes(b"guarded")
+        key = StandardKey.generate(version=2)
+        sender.add_folder(str(left), key, force=True, searchlan=False)
+
+        from rustle_sync.protocol import Tunnel, transport
+        from ipaddress import IPv4Address
+
+        with transport(IPv4Address("127.0.0.1"), sender.peer_port) as wire:
+            tunnel = Tunnel(wire, IPv4Address("127.0.0.1"), sender.peer_port, key.password, verbose=False)
+            ch = tunnel.open()
+            tunnel.message(ch, {
+                b"m": b"id", b"name": b"skew-probe", b"peer": tunnel.peer,
+                b"pk": key.public, b"share": tunnel.share, b"tags": [], b"v": b"3.1.3",
+            })
+            tunnel.message(ch, {
+                b"m": b"get_root", b"hash": bytes(20), b"force_full_merge": 1,
+                b"extra": {}, b"time": int(time.time()) - 600,
+            })
+            tunnel.expect(ch, b"id")
+            with self.assertRaisesRegex(ValueError, "code=300.*Clock skew"):
+                tunnel.expect(ch, b"root")
+
+    def test_archive_versions_survive_restart_restore_and_sync(self):
+        sender, _ = self.start_node("archive-sender")
+        receiver, resources = self.start_node("archive-receiver", sync_trash_ttl=0)
+        source, output = self.root / "source", self.root / "output"
+        source.mkdir()
+        output.mkdir()
+        key = StandardKey.generate(version=2)
+        sender.add_folder(str(source), key, searchlan=False)
+        folder = receiver.add_folder(str(output), key, searchlan=False, hosts=[f"127.0.0.1:{sender.peer_port}"])
+        fid = folder.config.id
+        (source / "nested").mkdir()
+        original = source / "nested" / "file.txt"
+        active = output / "nested" / "file.txt"
+        for content in (b"first contents", b"second contents", b"third contents"):
+            original.write_bytes(content)
+            self.eventually(lambda: active.is_file() and active.read_bytes() == content)
+        original.unlink()
+        (source / "nested").rmdir()
+        self.eventually(lambda: not (output / "nested").exists())
+        resources.close()
+
+        receiver, resources = self.start_node("archive-receiver", sync_trash_ttl=0)
+        api = self.start_api(receiver, resources)
+        folder = receiver.folder(fid)
+        url = f"/api/v2/folders/{fid}/archive"
+        listing = url + "?" + urlencode({"path": "nested/file.txt"})
+        entries = json.loads(request(api, listing)[0])["data"]["versions"]
+        self.assertEqual([item["reason"] for item in entries], ["delete", "replace", "replace"])
+        self.assertEqual([Path(item["archive_path"]).read_bytes() for item in entries],
+                         [b"third contents", b"second contents", b"first contents"])
+        self.assertEqual(len({item["id"] for item in entries}), 3)
+        self.assertEqual(entries[1]["hash"], base64.b64encode(sha(sha(b"second contents"))).decode())
+        legacy = legacy_session(api)
+        self.assertEqual(legacy("getarchivefilepath", folderid=fid, hash=entries[1]["hash"])["value"],
+                         entries[1]["archive_path"])
+        tombstone = folder.records[(b"nested", b"file.txt")].entry[b"main"][b"time"]
+        restore = url + "/" + entries[1]["id"] + "/restore"
+        with self.assertRaises(HTTPError) as error:
+            request(api, restore)
+        self.assertEqual(error.exception.code, 405)
+        request(api, restore, "POST")
+        self.eventually(lambda: original.is_file() and original.read_bytes() == b"second contents")
+        self.assertEqual(active.read_bytes(), b"second contents")
+        self.assertGreater(folder.records[(b"nested", b"file.txt")].entry[b"main"][b"time"], tombstone)
+
+        restore_first = url + "/" + entries[2]["id"] + "/restore"
+        with self.assertRaises(HTTPError) as error:
+            request(api, restore_first, "POST")
+        self.assertEqual(error.exception.code, 409)
+        request(api, restore_first, "POST", {"replace": True})
+        self.eventually(lambda: original.is_file() and original.read_bytes() == b"first contents")
+        entries_after = json.loads(request(api, listing)[0])["data"]["versions"]
+        self.assertEqual(entries_after[0]["reason"], "restore")
+        self.assertEqual(Path(entries_after[0]["archive_path"]).read_bytes(), b"second contents")
+
+        empty = source / "empty"
+        empty.touch()
+        self.eventually(lambda: (output / "empty").is_file())
+        empty.unlink()
+        self.eventually(lambda: not (output / "empty").exists())
+        empty_listing = url + "?" + urlencode({"path": "empty"})
+        empty_version = json.loads(request(api, empty_listing)[0])["data"]["versions"][0]["id"]
+        with self.assertRaises(HTTPError) as error:
+            request(api, url + "/" + empty_version + "/restore", "POST")
+        self.assertEqual(error.exception.code, 409)
+        self.assertFalse((output / "empty").exists())
+
+    def test_archive_retention_preserves_tombstones_and_legacy_files(self):
+        sender, _ = self.start_node("sender")
+        receiver, resources = self.start_node("receiver", sync_trash_ttl=0)
+        source, output = self.root / "source", self.root / "output"
+        source.mkdir()
+        output.mkdir()
+        key = StandardKey.generate(version=2)
+        sender.add_folder(str(source), key, searchlan=False)
+        folder = receiver.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
+                                     hosts=[f"127.0.0.1:{sender.peer_port}"])
+        fid = folder.config.id
+        api = self.start_api(receiver, resources)
+        path = (b"expired",)
+        (source / "expired").write_bytes(b"managed old copy")
+        self.eventually(lambda: path in folder.records and (output / "expired").is_file())
+        (source / "expired").unlink()
+        self.eventually(lambda: folder.records[path].entry[b"main"][b"state"] == 2)
+        tombstone = folder.records[path].entry[b"sig"]
+        archive_root = output / ".sync" / "Archive"
+        legacy_path = archive_root / "legacy.txt"
+        legacy_path.write_bytes(b"pre-upgrade copy")
+        (archive_root / "1790000000000000000-legacy.txt").write_bytes(b"older layout")
+        old = time.time() - 40 * 86400
+        os.utime(legacy_path, (old, old))
+        archive_url = f"/api/v2/folders/{fid}/archive"
+        entries = json.loads(request(api, archive_url)[0])["data"]["versions"]
+        self.assertEqual(len([item for item in entries if item["path"] == "legacy.txt"]), 2)
+        expired = next(item for item in entries if item["path"] == "expired")
+        with receiver.store.transaction() as db:
+            db.execute("UPDATE archives SET archived_at = 1 WHERE folder = ? AND id = ?", (fid, expired["id"]))
+        self.assertTrue(Path(expired["archive_path"]).is_file())
+        with self.assertRaises(HTTPError) as error:
+            request(api, archive_url + "/" + expired["id"] + "/restore", "POST")
+        self.assertEqual(error.exception.code, 403)
+        request(api, "/api/v2/client/settings", "PATCH", {"sync_trash_ttl": 1})
+        self.eventually(lambda: not Path(expired["archive_path"]).exists())
+        self.assertTrue(legacy_path.is_file())
+        self.assertEqual(folder.records[path].entry[b"sig"], tombstone)
+        self.assertEqual(folder.records[path].entry[b"main"][b"state"], 2)
+        self.assertFalse((output / "expired").exists())
+        resources.close()
+        receiver, _ = self.start_node("receiver", sync_trash_ttl=0)
+        self.assertEqual(receiver.sync_trash_ttl, 1)

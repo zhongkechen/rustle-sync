@@ -1,0 +1,1468 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, FileTimes, Metadata, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicI64, Ordering},
+    Mutex, RwLock,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{ensure, Context, Result};
+use ed25519_dalek::VerifyingKey;
+use rustix::fs::{self as unix, Mode, OFlags};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::bencode::{bytes, decode, dict, encode, int, Dict, Value};
+use crate::crypto::{
+    path_value, random, read_path, safe_component, safe_link, RelativePath, ShareKey,
+};
+use crate::transfer::{content_hash, make_info, Upload};
+use crate::wire::{Credential, PeerId};
+
+mod archive;
+mod partial;
+mod selective;
+mod streams;
+
+pub(crate) use partial::Pieces;
+pub(crate) use selective::Preferences;
+use streams::StreamRules;
+
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+pub(crate) fn save(path: &Path, value: &[u8]) -> Result<()> {
+    let parent = path.parent().context("state file has no parent")?;
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    temporary.write_all(value)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn visible_name(name: &[u8]) -> bool {
+    safe_component(name)
+        && !matches!(
+            name,
+            b".sync"
+                | b".SyncID"
+                | b".SyncIgnore"
+                | b".SyncArchive"
+                | b"transfer_job_commit"
+                | b"root_acl_entry"
+        )
+        && !name.starts_with(b".sync.")
+        && !name.starts_with(b".rustle-sync-")
+        && !name.ends_with(b".!sync")
+        && !name.ends_with(b".bts")
+}
+
+pub(crate) fn read_replica_entries(
+    index: &Path,
+    storage_key: &ShareKey,
+) -> Result<Vec<(Value, Option<Value>)>> {
+    Ok(Index::load(index, storage_key)?
+        .entries
+        .into_values()
+        .map(|record| (record.entry, record.info))
+        .collect())
+}
+
+pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
+    let (name, parents) = path.split_last().context("missing file name")?;
+    let mut directory = OpenDirectory::root(root)?;
+    for part in parents {
+        ensure!(crate::crypto::safe_component(part), "unsafe source path");
+        directory = directory.child(part, false)?;
+    }
+    ensure!(
+        crate::crypto::safe_component(name),
+        "unsafe source filename"
+    );
+    directory.open_file(name)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stamp {
+    pub(crate) size: u64,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+pub(crate) fn stamp(status: &Metadata) -> Stamp {
+    Stamp {
+        size: status.size(),
+        dev: status.dev(),
+        ino: status.ino(),
+        mode: status.mode(),
+        mtime: status.mtime(),
+        mtime_ns: status.mtime_nsec(),
+        ctime: status.ctime(),
+        ctime_ns: status.ctime_nsec(),
+    }
+}
+
+impl Stamp {
+    fn same_file_content(self, other: Self) -> bool {
+        (
+            self.dev,
+            self.ino,
+            self.size,
+            self.mode,
+            self.mtime,
+            self.mtime_ns,
+        ) == (
+            other.dev,
+            other.ino,
+            other.size,
+            other.mode,
+            other.mtime,
+            other.mtime_ns,
+        )
+    }
+
+    fn value(self) -> Value {
+        Value::List(
+            [
+                self.size as i64,
+                self.dev as i64,
+                self.ino as i64,
+                i64::from(self.mode),
+                self.mtime,
+                self.mtime_ns,
+                self.ctime,
+                self.ctime_ns,
+            ]
+            .map(Value::Int)
+            .to_vec(),
+        )
+    }
+
+    fn parse(data: &Value) -> Result<Self> {
+        let fields = data.list()?;
+        ensure!(fields.len() == 8, "malformed file stamp");
+        Ok(Self {
+            size: fields[0].int()? as u64,
+            dev: fields[1].int()? as u64,
+            ino: fields[2].int()? as u64,
+            mode: fields[3].int()?.try_into()?,
+            mtime: fields[4].int()?,
+            mtime_ns: fields[5].int()?,
+            ctime: fields[6].int()?,
+            ctime_ns: fields[7].int()?,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Record {
+    entry: Value,
+    stamp: Option<Stamp>,
+    info: Option<Value>,
+}
+
+#[derive(Clone)]
+struct Index {
+    public: Option<VerifyingKey>,
+    entries: BTreeMap<RelativePath, Record>,
+    selected: BTreeSet<RelativePath>,
+    excluded: BTreeSet<RelativePath>,
+    migration_baselines: BTreeMap<RelativePath, Stamp>,
+}
+
+impl Index {
+    fn save(&self, file: &Path) -> Result<()> {
+        let entries = self
+            .entries
+            .values()
+            .map(|record| {
+                let mut row = dict([("entry", record.entry.clone())]);
+                if let Some(stamp) = record.stamp {
+                    row.put("stamp", stamp.value());
+                }
+                if let Some(info) = &record.info {
+                    row.put("info", info.clone());
+                }
+                row
+            })
+            .collect();
+        let mut value = dict([
+            ("entries", Value::List(entries)),
+            (
+                "selected",
+                Value::List(self.selected.iter().map(path_value).collect()),
+            ),
+            (
+                "excluded",
+                Value::List(self.excluded.iter().map(path_value).collect()),
+            ),
+        ]);
+        if let Some(public) = self.public {
+            value.put("public", bytes(public.as_bytes()));
+        }
+        if !self.migration_baselines.is_empty() {
+            let baselines = self
+                .migration_baselines
+                .iter()
+                .map(|(path, stamp)| dict([("path", path_value(path)), ("stamp", stamp.value())]))
+                .collect();
+            value.put("migration_baselines", Value::List(baselines));
+        }
+        save(file, &encode(&value))
+    }
+
+    fn load(file: &Path, key: &ShareKey) -> Result<Self> {
+        let public = key.signer.as_ref().map(|signer| signer.verifying_key());
+        let data = match fs::read(file) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    public,
+                    entries: BTreeMap::new(),
+                    selected: BTreeSet::new(),
+                    excluded: BTreeSet::new(),
+                    migration_baselines: BTreeMap::new(),
+                })
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let value = decode(&data)?;
+        let public = value
+            .get("public")
+            .map(|value| {
+                key.verify_public(value.bytes()?)
+                    .context("invalid persisted share public key")
+            })
+            .transpose()?
+            .or(public);
+        let mut entries = BTreeMap::new();
+        for row in value.field("entries")?.list()? {
+            let entry = row.field("entry")?.clone();
+            if let Err(error) = key.verify_entry(public.as_ref(), &entry) {
+                if key.advanced.is_some() {
+                    continue;
+                }
+                return Err(error);
+            }
+            let path = entry_path(&entry, key)?;
+            let previous = entries.insert(
+                path,
+                Record {
+                    entry,
+                    stamp: row.get("stamp").map(Stamp::parse).transpose()?,
+                    info: row.get("info").cloned(),
+                },
+            );
+            ensure!(previous.is_none(), "duplicate persisted path");
+        }
+        let read_selection = |name: &str| -> Result<BTreeSet<_>> {
+            let items = value
+                .get(name)
+                .map(Value::list)
+                .transpose()?
+                .unwrap_or_default();
+            items.iter().map(read_path).collect()
+        };
+        Ok(Self {
+            public,
+            entries,
+            selected: read_selection("selected")?,
+            excluded: read_selection("excluded")?,
+            migration_baselines: value
+                .get("migration_baselines")
+                .map(Value::list)
+                .transpose()?
+                .unwrap_or_default()
+                .iter()
+                .map(|row| {
+                    Ok((
+                        read_path(row.field("path")?)?,
+                        Stamp::parse(row.field("stamp")?)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+pub(crate) fn entry_path(entry: &Value, key: &ShareKey) -> Result<RelativePath> {
+    let main = entry.field("main")?;
+    let path = read_path(main.field("path")?)?;
+    let state = main.num("state")?;
+    let kind = main.num("type")?;
+    ensure!(
+        matches!(state, 1 | 2)
+            && matches!(kind, 1 | 2 | 3 | 5)
+            && main.data("owner")?.len() == 20
+            && entry.data("sig")?.len() == 64,
+        "invalid signed manifest"
+    );
+    ensure!(
+        main.num("time")? >= 0
+            && main.number_or("otime", 0)? >= 0
+            && main.number_or("mtime", 0)? >= 0
+            && main.number_or("size", 0)? >= 0,
+        "invalid manifest times or size"
+    );
+    ensure!(
+        kind != 5 || path.len() >= 2,
+        "extended attribute has no parent path"
+    );
+    if matches!(kind, 1 | 5) && main.number_or("size", 0)? != 0 {
+        let count = main.num("npieces")?;
+        ensure!(
+            main.data("hash")?.len() == key.digest_size() && (1..=u32::MAX as i64).contains(&count),
+            "invalid piece metadata"
+        );
+    }
+    ensure!(
+        (0..=main.number_or("npieces", 0)?).contains(&entry.number_or("have", 0)?),
+        "invalid piece availability"
+    );
+    ensure!(
+        !key.encrypted() || !main.data("epart")?.is_empty(),
+        "encrypted manifest is missing epart"
+    );
+    Ok(path)
+}
+
+pub(crate) fn newer(left: &Value, right: &Value, key: &ShareKey) -> Result<bool> {
+    let a = left.field("main")?;
+    let b = right.field("main")?;
+    let a_counter = a.number_or("otime", 0)?;
+    let b_counter = b.number_or("otime", 0)?;
+    if a.data("owner")? == b.data("owner")? && a_counter != 0 && b_counter != 0 {
+        return Ok(a_counter > b_counter);
+    }
+    if a.data("owner")? != b.data("owner")?
+        && a.num("type")? == 1
+        && b.num("type")? == 1
+        && a.num("state")? != b.num("state")?
+        && a.get("size") == Some(&int(0))
+        && b.get("size") == Some(&int(0))
+        && a.get("perm") == b.get("perm")
+    {
+        return Ok(a.num("state")? == 2);
+    }
+    let rank = |value: &Value| -> Result<_> {
+        Ok((
+            value.num("time")?,
+            value
+                .get("hash")
+                .and_then(|hash| hash.bytes().ok())
+                .map_or(0, <[u8]>::len),
+            key.hash(&encode(value)),
+        ))
+    };
+    Ok(rank(a)? > rank(b)?)
+}
+
+#[derive(Default)]
+struct Node {
+    leaf: Option<Vec<u8>>,
+    children: BTreeMap<Vec<u8>, Node>,
+    hash: Vec<u8>,
+}
+
+impl Node {
+    fn compute(&mut self, key: &ShareKey) {
+        if self.children.is_empty() {
+            self.hash = self
+                .leaf
+                .clone()
+                .unwrap_or_else(|| vec![0; key.digest_size()]);
+            return;
+        }
+        let mut child_hashes = Vec::with_capacity(self.children.len() * key.digest_size());
+        for child in self.children.values_mut() {
+            child.compute(key);
+            child_hashes.extend(&child.hash);
+        }
+        let hash = key.hash(&child_hashes);
+        self.hash = match &self.leaf {
+            Some(leaf) => key.hash(&[&leaf[..], &hash].concat()),
+            None => hash,
+        };
+    }
+}
+
+pub(crate) struct Tree {
+    pub(crate) entries: BTreeMap<RelativePath, Value>,
+    root: Node,
+    digest_size: usize,
+    partials: BTreeMap<RelativePath, Vec<bool>>,
+}
+
+impl Tree {
+    pub(crate) fn new(entries: BTreeMap<RelativePath, Value>, key: &ShareKey) -> Result<Self> {
+        let mut root = Node::default();
+        for (path, entry) in &entries {
+            let mut node = &mut root;
+            for name in path {
+                node = node.children.entry(name.clone()).or_default();
+            }
+            node.leaf = Some(key.hash(&encode(entry.field("main")?)));
+        }
+        root.compute(key);
+        Ok(Self {
+            entries,
+            root,
+            digest_size: key.digest_size(),
+            partials: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn root(&self) -> &[u8] {
+        &self.root.hash
+    }
+
+    pub(crate) fn node(&self, path: &[Vec<u8>], offset: usize, limit: usize) -> Value {
+        let mut node = Some(&self.root);
+        for name in path {
+            node = node.and_then(|node| node.children.get(name));
+        }
+        let children: Dict = node
+            .into_iter()
+            .flat_map(|node| node.children.iter().skip(offset).take(limit))
+            .map(|(name, child)| (name.clone(), bytes(&child.hash)))
+            .collect();
+        let more = node.map_or(0, |node| {
+            node.children.len().saturating_sub(offset + children.len())
+        });
+        let file = node
+            .and_then(|node| node.leaf.clone())
+            .unwrap_or_else(|| vec![0; self.digest_size]);
+        dict([
+            ("offset", int(offset)),
+            ("children", Value::Dict(children)),
+            ("file", bytes(file)),
+            ("more", int(more)),
+        ])
+    }
+
+    pub(crate) fn availability(&self, key: &ShareKey) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut bits = Vec::with_capacity(self.entries.len());
+        for (path, entry) in &self.entries {
+            let main = entry.field("main")?;
+            let count = entry.number_or("have", 0)?;
+            let complete = main.num("state")? == 1 && count == main.number_or("npieces", 0)?;
+            if let Some(have) = self.partials.get(path).filter(|_| !complete && count > 0) {
+                let mut bitmap = vec![0; 4 * have.len().div_ceil(32)];
+                for (index, &present) in have.iter().enumerate() {
+                    if present {
+                        bitmap[index / 8] |= 1 << (index % 8);
+                    }
+                }
+                bits.push(4);
+                bits.extend(u32::try_from(count)?.to_le_bytes());
+                bits.extend(&key.hash(&bitmap)[..4]);
+            } else {
+                bits.push(if complete { 1 } else { 2 });
+            }
+        }
+        let digest = if bits.is_empty() {
+            key.hash(b"")
+        } else {
+            key.hash(&[self.root(), &bits].concat())
+        };
+        Ok((digest, bits))
+    }
+}
+
+pub(crate) struct Folder {
+    pub(crate) root: PathBuf,
+    pub(crate) key: ShareKey,
+    pub(crate) active: AtomicBool,
+    pub(crate) last_sync: AtomicI64,
+    extended_attributes: bool,
+    prefs: RwLock<Preferences>,
+    storage: PathBuf,
+    peer: PeerId,
+    index: Mutex<Index>,
+}
+
+struct ApplyPlan {
+    wire_path: RelativePath,
+    disk_path: RelativePath,
+    entry: Value,
+    logical: Value,
+    initial: Option<Stamp>,
+}
+
+pub(crate) struct Incoming(ApplyPlan);
+
+pub(crate) struct ImportedRecord {
+    pub(crate) entry: Value,
+    pub(crate) stamp: Option<Stamp>,
+    pub(crate) info: Option<Value>,
+}
+
+impl Folder {
+    pub(crate) fn new(
+        root: PathBuf,
+        key: ShareKey,
+        storage: PathBuf,
+        peer: PeerId,
+        extended_attributes: bool,
+        prefs: Preferences,
+    ) -> Result<Self> {
+        let index = Mutex::new(Index::load(&storage, &key)?);
+        OpenDirectory::root(&root)?;
+        Ok(Self {
+            root,
+            key,
+            active: AtomicBool::new(true),
+            last_sync: AtomicI64::new(0),
+            extended_attributes,
+            prefs: RwLock::new(prefs),
+            storage,
+            peer,
+            index,
+        })
+    }
+
+    pub(crate) fn preferences(&self) -> Preferences {
+        self.prefs.read().unwrap().clone()
+    }
+
+    pub(crate) fn import_index(
+        &self,
+        public: VerifyingKey,
+        records: Vec<ImportedRecord>,
+        baselines: BTreeMap<RelativePath, Stamp>,
+        selected: BTreeSet<RelativePath>,
+    ) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        let mut next = index.clone();
+        next.public = Some(public);
+        next.selected = selected;
+        next.migration_baselines = baselines;
+        for record in records {
+            let path = entry_path(&record.entry, &self.key)?;
+            next.entries.insert(
+                path,
+                Record {
+                    entry: record.entry,
+                    info: record.info,
+                    stamp: record.stamp,
+                },
+            );
+        }
+        self.update(&mut index, next)
+    }
+
+    pub(crate) fn inspect_import_path(
+        &self,
+        path: &RelativePath,
+    ) -> Result<Option<(Metadata, Option<Vec<u8>>)>> {
+        let (parent, name) = match self.parent(path, false) {
+            Ok(location) => location,
+            Err(error) if missing_parent(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        parent
+            .status(name)?
+            .map(|status| -> Result<_> {
+                let target = if status.is_symlink() {
+                    Some(
+                        fs::read_link(parent.path(name))?
+                            .into_os_string()
+                            .into_vec(),
+                    )
+                } else {
+                    None
+                };
+                Ok((status, target))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn set_preferences(&self, prefs: Preferences) {
+        *self.prefs.write().unwrap() = prefs;
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            && !self.prefs.read().unwrap().paused
+            && self
+                .key
+                .advanced
+                .as_ref()
+                .is_none_or(|key| key.role() != "revoked")
+    }
+
+    pub(crate) fn credential(&self) -> Credential {
+        Credential {
+            password: self.key.password.clone(),
+            encrypted: self.key.encrypted(),
+        }
+    }
+
+    pub(crate) fn public(&self) -> Option<VerifyingKey> {
+        self.index.lock().unwrap().public
+    }
+
+    pub(crate) fn remember_public(&self, remote: &[u8]) -> Result<Option<VerifyingKey>> {
+        let mut index = self.index.lock().unwrap();
+        if index.public.is_none() {
+            if let Some(public) = self.key.verify_public(remote) {
+                let mut next = index.clone();
+                next.public = Some(public);
+                self.update(&mut index, next)?;
+            }
+        }
+        Ok(index.public)
+    }
+
+    fn update(&self, index: &mut Index, next: Index) -> Result<()> {
+        ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
+        next.save(&self.storage)?;
+        *index = next;
+        Ok(())
+    }
+
+    pub(crate) fn scan(&self) -> Result<()> {
+        if !self.running() {
+            return Ok(());
+        }
+        let mut index = self.index.lock().unwrap();
+        if !self.key.can_write() {
+            return self.placeholders(&index, false);
+        }
+        let root = OpenDirectory::root(&self.root)?;
+        let rules = IgnoreRules::read(&root)?;
+        let streams = self.stream_rules(&root)?;
+        let mut scan = Scan {
+            rules: &rules,
+            streams: &streams,
+            folder: self,
+            index: &index,
+            present: BTreeSet::new(),
+            changes: BTreeMap::new(),
+        };
+        scan.walk(&root, &mut Vec::new())?;
+        for (wire, record) in &index.entries {
+            if scan.present.contains(wire) || record.stamp.is_none() {
+                continue;
+            }
+            let mut logical = self.key.logical(record.entry.field("main")?)?;
+            let path = read_path(logical.field("path")?)?;
+            let is_attribute = logical.num("type")? == 5;
+            if rules.excludes(&path)
+                || logical.num("state")? != 1
+                || (is_attribute
+                    && !streams.includes(path.last().context("attribute name is missing")?))
+            {
+                continue;
+            }
+            self.version(&mut logical, Some(record), now())?;
+            logical.put("state", int(2));
+            scan.changes.insert(
+                wire.clone(),
+                Record {
+                    entry: self.key.sign(logical)?,
+                    stamp: None,
+                    info: None,
+                },
+            );
+        }
+        if !scan.changes.is_empty() {
+            let mut next = index.clone();
+            next.entries.extend(scan.changes);
+            self.update(&mut index, next)?;
+        }
+        self.placeholders(&index, false)
+    }
+
+    fn version(&self, main: &mut Value, previous: Option<&Record>, initial: i64) -> Result<()> {
+        let old = previous
+            .map(|record| record.entry.field("main"))
+            .transpose()?;
+        let time = old.map_or(Ok(initial.max(1)), |entry| {
+            Ok::<_, anyhow::Error>(
+                now().max(
+                    entry
+                        .num("time")?
+                        .checked_add(1)
+                        .context("manifest time overflow")?,
+                ),
+            )
+        })?;
+        let counter = match old {
+            Some(entry) if entry.data("owner")? == self.peer => entry
+                .number_or("otime", 0)?
+                .checked_add(1)
+                .context("manifest sequence overflow")?,
+            _ => 1,
+        };
+        main.put("owner", bytes(self.peer));
+        let since = self
+            .key
+            .advanced
+            .as_ref()
+            .and_then(|key| key.write_since())
+            .unwrap_or_default();
+        main.put("time", Value::Int(time.max(since)));
+        main.put("otime", Value::Int(counter));
+        Ok(())
+    }
+
+    fn stream_rules(&self, root: &OpenDirectory) -> Result<StreamRules> {
+        if self.extended_attributes && self.key.kind != b'F' {
+            StreamRules::read(root)
+        } else {
+            Ok(StreamRules::default())
+        }
+    }
+
+    pub(crate) fn tree(&self) -> Result<Tree> {
+        let index = self.index.lock().unwrap();
+        let dir = OpenDirectory::root(&self.root)?;
+        let rules = if self.key.kind == b'F' {
+            IgnoreRules::default()
+        } else {
+            IgnoreRules::read(&dir)?
+        };
+        let streams = self.stream_rules(&dir)?;
+        let mut entries = BTreeMap::new();
+        for (path, item) in &index.entries {
+            if self
+                .key
+                .advanced
+                .as_ref()
+                .is_some_and(|key| key.verify(&item.entry).is_err())
+            {
+                continue;
+            }
+            let logical = self.key.logical(item.entry.field("main")?)?;
+            if logical.num("type")? == 3 && self.preferences().ignore_symlinks {
+                continue;
+            }
+            let disk_path = read_path(logical.field("path")?)?;
+            let is_attribute = logical.num("type")? == 5;
+            if !rules.excludes(&disk_path)
+                && (!is_attribute
+                    || streams.includes(disk_path.last().context("attribute name is missing")?))
+            {
+                let mut entry = item.entry.clone();
+                if is_attribute && entry.number_or("have", 0)? > 0 {
+                    if self.attribute_upload(&disk_path, item).is_err() {
+                        entry.put("have", int(0));
+                    }
+                } else if !self.key.can_write() && entry.number_or("have", 0)? > 0 {
+                    let actual = self
+                        .parent(&disk_path, false)
+                        .and_then(|(parent, name)| parent.status(name))
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .map(stamp);
+                    if actual != item.stamp {
+                        entry.put("have", int(0));
+                    }
+                }
+                entries.insert(path.clone(), entry);
+            }
+        }
+        let mut partials = BTreeMap::new();
+        for (path, source) in self.partial_sources(&index)? {
+            let logical = self.key.logical(source.entry.field("main")?)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            if rules.excludes(&disk_path) || !source.have.iter().any(|present| *present) {
+                continue;
+            }
+            if let Some(previous) = entries.get(&path) {
+                if !newer(&source.entry, previous, &self.key)? {
+                    continue;
+                }
+            }
+            partials.insert(path.clone(), source.have);
+            entries.insert(path, source.entry);
+        }
+        let mut tree = Tree::new(entries, &self.key)?;
+        tree.partials = partials;
+        Ok(tree)
+    }
+
+    pub(crate) fn upload(&self, path: &RelativePath, signature: &[u8]) -> Result<Upload> {
+        let index = self.index.lock().unwrap();
+        ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
+        let Some(record) = index
+            .entries
+            .get(path)
+            .filter(|record| record.entry.data("sig").ok() == Some(signature))
+        else {
+            let (_, source) = self
+                .partial_sources(&index)?
+                .into_iter()
+                .find(|(candidate, source)| {
+                    candidate == path && source.entry.data("sig").ok() == Some(signature)
+                })
+                .context("requested file version is unavailable")?;
+            return Upload::partial(
+                source.directory,
+                source.have,
+                source.info,
+                &source.entry,
+                &self.key,
+            );
+        };
+        let logical = self.key.logical(record.entry.field("main")?)?;
+        let path = read_path(logical.field("path")?)?;
+        if logical.num("type")? == 5 {
+            return self.attribute_upload(&path, record);
+        }
+        let expected = record.stamp.context("file version is unavailable")?;
+        let (parent, name) = self.parent(&path, false)?;
+        let file = parent.open_file(name)?;
+        ensure!(
+            stamp(&file.metadata()?) == expected,
+            "file changed before upload"
+        );
+        Upload::new(
+            file,
+            expected,
+            record.info.clone().context("missing piece metadata")?,
+            &record.entry,
+            &self.key,
+        )
+    }
+
+    fn parent<'a>(
+        &self,
+        path: &'a RelativePath,
+        create: bool,
+    ) -> Result<(OpenDirectory, &'a [u8])> {
+        let mut root = OpenDirectory::root(&self.root)?;
+        let (name, parents) = path.split_last().context("missing file path")?;
+        for part in parents {
+            root = root.child(part, create)?;
+        }
+        Ok((root, name))
+    }
+
+    fn plan(&self, entry: &Value, index: &Index) -> Result<Option<ApplyPlan>> {
+        if let Some(advanced) = &self.key.advanced {
+            advanced.verify(entry)?;
+        }
+        let main = entry.field("main")?;
+        let wire_path = entry_path(entry, &self.key)?;
+        let logical = self.key.logical(main)?;
+        let disk_path = read_path(logical.field("path")?)?;
+        if !self.running()
+            || !disk_path.iter().all(|part| visible_name(part))
+            || logical.num("type")? == 5
+            || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
+            || (logical.num("type")? == 3
+                && logical.num("state")? == 1
+                && !safe_link(logical.data("link")?))
+        {
+            return Ok(None);
+        }
+        let root = OpenDirectory::root(&self.root)?;
+        let rules = if self.key.kind == b'F' {
+            IgnoreRules::default()
+        } else {
+            IgnoreRules::read(&root)?
+        };
+        if rules.excludes(&disk_path) {
+            return Ok(None);
+        }
+        let previous = index.entries.get(&wire_path);
+        self.remove_owned_marker(&disk_path)?;
+        let status = match self.parent(&disk_path, false) {
+            Ok((parent, name)) => parent.status(name)?,
+            Err(error) if missing_parent(&error) => None,
+            Err(error) => return Err(error),
+        };
+        let initial = status.as_ref().map(stamp);
+        let baseline = index.migration_baselines.get(&wire_path).copied();
+        if baseline.is_some() && baseline != initial {
+            return Ok(None);
+        }
+        let read_only = !self.key.can_write();
+        if let Some(previous) = previous {
+            let restore = initial.is_none()
+                && (read_only || previous.stamp.is_none())
+                && logical.num("state")? == 1
+                && self.wanted(index, &disk_path)
+                && entry.data("sig")? == previous.entry.data("sig")?;
+            if !restore && !newer(entry, &previous.entry, &self.key)? {
+                return Ok(None);
+            }
+        }
+        if (!read_only || initial.is_some() && !self.preferences().overwrite)
+            && initial != previous.and_then(|record| record.stamp).or(baseline)
+            && !status.as_ref().is_some_and(Metadata::is_dir)
+        {
+            return Ok(None);
+        }
+        Ok(Some(ApplyPlan {
+            wire_path,
+            disk_path,
+            entry: entry.clone(),
+            logical,
+            initial,
+        }))
+    }
+
+    pub(crate) fn accept_acl(&self, entries: &[Value], hash: Option<&[u8]>) -> Result<()> {
+        let _index = self.index.lock().unwrap();
+        self.key
+            .advanced
+            .as_ref()
+            .context("not an advanced share")?
+            .accept(entries, hash)
+    }
+
+    pub(crate) fn update_advanced_member(
+        &self,
+        user: [u8; 32],
+        role: &str,
+        identity: Option<&Value>,
+    ) -> Result<Option<Vec<u8>>> {
+        let index = self.index.lock().unwrap();
+        let signed = index
+            .entries
+            .values()
+            .filter_map(|record| {
+                let author = record.entry.field("main").ok()?.data("user").ok()?;
+                (user == author)
+                    .then(|| record.entry.get("sig").cloned())
+                    .flatten()
+            })
+            .collect();
+        self.key
+            .advanced
+            .as_ref()
+            .context("not an advanced share")?
+            .update_member(self.peer, user, role, identity, signed)
+    }
+
+    pub(crate) fn materialized(&self, path: &RelativePath, signature: &[u8]) -> Result<bool> {
+        let index = self.index.lock().unwrap();
+        let Some(record) = index.entries.get(path) else {
+            return Ok(false);
+        };
+        if record.entry.data("sig")? != signature {
+            return Ok(false);
+        }
+        let disk = read_path(
+            self.key
+                .logical(record.entry.field("main")?)?
+                .field("path")?,
+        )?;
+        let (parent, name) = self.parent(&disk, false)?;
+        let actual = parent.status(name)?.as_ref().map(stamp);
+        Ok(actual.is_some() && actual == record.stamp)
+    }
+
+    pub(crate) fn begin(&self, entry: &Value) -> Result<Option<Incoming>> {
+        let index = self.index.lock().unwrap();
+        Ok(self.plan(entry, &index)?.map(Incoming))
+    }
+
+    pub(crate) fn finish(
+        &self,
+        Incoming(plan): Incoming,
+        info: Value,
+        cache: &Pieces,
+    ) -> Result<()> {
+        let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".rustle-sync-")
+            .tempfile_in(opened_parent.proc_path())?;
+        crate::transfer::assemble(
+            cache,
+            &plan.entry,
+            &info,
+            &self.key,
+            temporary.as_file_mut(),
+        )?;
+        metadata(temporary.as_file(), &plan.logical, false)?;
+        temporary.as_file().sync_all()?;
+        let mut index = self.index.lock().unwrap();
+        if !self.current(&plan, &index)? {
+            return Ok(());
+        }
+        let (parent, name) = self.parent(&plan.disk_path, false)?;
+        let opened = stamp(&opened_parent.0.metadata()?);
+        let current = stamp(&parent.0.metadata()?);
+        ensure!(
+            (opened.dev, opened.ino) == (current.dev, current.ino),
+            "destination parent changed"
+        );
+        if let Some(status) = parent.status(name)? {
+            self.archive_existing(&parent, &plan.disk_path, &status, "replace")?;
+            if status.is_dir() {
+                unix::unlinkat(&parent.0, OsStr::from_bytes(name), unix::AtFlags::REMOVEDIR)?;
+            }
+        }
+        if plan.initial.is_some() {
+            temporary.persist(parent.path(name))?;
+        } else {
+            temporary.persist_noclobber(parent.path(name))?;
+        }
+        let committed = parent.status(name)?.as_ref().map(stamp);
+        self.record(&mut index, plan, committed, Some(info))
+    }
+
+    fn current(&self, plan: &ApplyPlan, index: &Index) -> Result<bool> {
+        Ok(self
+            .plan(&plan.entry, index)?
+            .is_some_and(|current| current.initial == plan.initial))
+    }
+
+    fn record(
+        &self,
+        index: &mut Index,
+        plan: ApplyPlan,
+        stamp: Option<Stamp>,
+        info: Option<Value>,
+    ) -> Result<()> {
+        let mut next = index.clone();
+        next.migration_baselines.remove(&plan.wire_path);
+        next.entries.insert(
+            plan.wire_path,
+            Record {
+                entry: plan.entry,
+                stamp,
+                info,
+            },
+        );
+        self.update(index, next)
+    }
+
+    pub(crate) fn reset_directory_time(&self, entry: &Value) -> Result<()> {
+        let index = self.index.lock().unwrap();
+        let wire = entry_path(entry, &self.key)?;
+        let logical = self.key.logical(entry.field("main")?)?;
+        if let Some(record) = index.entries.get(&wire) {
+            if record.entry.data("sig")? == entry.data("sig")? {
+                let path = read_path(logical.field("path")?)?;
+                let (parent, name) = self.parent(&path, false)?;
+                let directory = parent.child(name, false)?;
+                let actual = stamp(&directory.0.metadata()?);
+                if record
+                    .stamp
+                    .is_some_and(|prior| (prior.dev, prior.ino) == (actual.dev, actual.ino))
+                {
+                    modification_time(&directory.0, &logical)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_without_data(&self, entry: &Value) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        let Some(plan) = self.plan(entry, &index)? else {
+            return Ok(());
+        };
+        let deleted = plan.logical.num("state")? == 2;
+        let kind = plan.logical.num("type")?;
+        let (parent, name) = match self.parent(&plan.disk_path, !deleted) {
+            Ok(location) => location,
+            Err(error) if deleted && missing_parent(&error) => {
+                return self.record(&mut index, plan, None, None)
+            }
+            Err(error) => return Err(error),
+        };
+        let status = parent.status(name)?;
+        let name_os = OsStr::from_bytes(name);
+        if let Some(status) = &status {
+            self.archive_existing(
+                &parent,
+                &plan.disk_path,
+                status,
+                if deleted { "delete" } else { "replace" },
+            )?;
+        }
+        if deleted {
+            if let Some(status) = status {
+                let flags = if status.is_dir() {
+                    unix::AtFlags::REMOVEDIR
+                } else {
+                    unix::AtFlags::empty()
+                };
+                unix::unlinkat(&parent.0, name_os, flags)?;
+            }
+        } else if kind == 2 {
+            if status.as_ref().is_some_and(|status| !status.is_dir()) {
+                unix::unlinkat(&parent.0, name_os, unix::AtFlags::empty())?;
+            }
+            let child = parent.child(name, true)?;
+            metadata(&child.0, &plan.logical, true)?;
+        } else {
+            if status.as_ref().is_some_and(Metadata::is_dir) {
+                unix::unlinkat(&parent.0, name_os, unix::AtFlags::REMOVEDIR)?;
+            }
+            if kind == 3 {
+                let staged = format!(".rustle-sync-{}.tmp", hex::encode(random::<12>()));
+                unix::symlinkat(
+                    OsStr::from_bytes(plan.logical.data("link")?),
+                    &parent.0,
+                    &staged,
+                )?;
+                if let Err(error) = unix::renameat(&parent.0, &staged, &parent.0, name_os) {
+                    let _ = unix::unlinkat(&parent.0, &staged, unix::AtFlags::empty());
+                    return Err(error.into());
+                }
+            } else {
+                let temporary = tempfile::Builder::new()
+                    .prefix(".rustle-sync-")
+                    .tempfile_in(parent.proc_path())?;
+                metadata(temporary.as_file(), &plan.logical, false)?;
+                temporary.as_file().sync_all()?;
+                if plan.initial.is_some() {
+                    temporary.persist(parent.path(name))?;
+                } else {
+                    temporary.persist_noclobber(parent.path(name))?;
+                }
+            }
+        }
+        let current = if deleted {
+            None
+        } else {
+            parent.status(name)?.as_ref().map(stamp)
+        };
+        self.record(&mut index, plan, current, None)?;
+        self.placeholders(&index, false)
+    }
+}
+
+fn missing_parent(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rustix::io::Errno>()
+        .is_some_and(|err| matches!(*err, rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR))
+}
+
+fn metadata(file: &File, logical: &Value, directory: bool) -> Result<()> {
+    let mode = logical.number_or("perm", if directory { 0o755 } else { 0o644 })? as u32 & 0o777;
+    file.set_permissions(Permissions::from_mode(if directory {
+        mode | 0o700
+    } else {
+        mode
+    }))?;
+    modification_time(file, logical)
+}
+
+fn modification_time(file: &File, logical: &Value) -> Result<()> {
+    if let Some(mtime) = logical.get("mtime") {
+        let time = UNIX_EPOCH
+            .checked_add(Duration::from_secs(mtime.int()?.try_into()?))
+            .context("file modification time is out of range")?;
+        file.set_times(FileTimes::new().set_modified(time))?;
+    }
+    Ok(())
+}
+
+pub(crate) struct OpenDirectory(File);
+
+impl OpenDirectory {
+    pub(crate) fn root(path: &Path) -> Result<Self> {
+        Ok(Self(
+            unix::open(
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+            .into(),
+        ))
+    }
+
+    pub(crate) fn child(&self, name: &[u8], create: bool) -> Result<Self> {
+        let name = OsStr::from_bytes(name);
+        if create {
+            match unix::mkdirat(&self.0, name, Mode::from_bits_truncate(0o755)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(Self(
+            unix::openat(
+                &self.0,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+            .into(),
+        ))
+    }
+
+    pub(crate) fn open_file(&self, name: &[u8]) -> Result<File> {
+        let file = File::from(unix::openat(
+            &self.0,
+            OsStr::from_bytes(name),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(file.metadata()?.is_file(), "expected a regular file");
+        Ok(file)
+    }
+
+    // The descriptor pins the directory while the caller inspects an entry
+    // or stages an atomic file replacement on the same filesystem.
+    pub(crate) fn proc_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+
+    pub(crate) fn path(&self, name: &[u8]) -> PathBuf {
+        self.proc_path().join(OsStr::from_bytes(name))
+    }
+
+    fn status(&self, name: &[u8]) -> Result<Option<Metadata>> {
+        match fs::symlink_metadata(self.path(name)) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+struct Scan<'a> {
+    streams: &'a StreamRules,
+    rules: &'a IgnoreRules,
+    folder: &'a Folder,
+    index: &'a Index,
+    present: BTreeSet<RelativePath>,
+    changes: BTreeMap<RelativePath, Record>,
+}
+
+impl Scan<'_> {
+    fn walk(&mut self, dir: &OpenDirectory, prefix: &mut RelativePath) -> Result<()> {
+        for item in fs::read_dir(dir.proc_path())? {
+            let name = item?.file_name().into_vec();
+            if !visible_name(&name) {
+                continue;
+            }
+            prefix.push(name.clone());
+            if !self.rules.excludes(prefix) {
+                self.observe(dir, prefix, &name)?;
+            }
+            prefix.pop();
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, dir: &OpenDirectory, path: &mut RelativePath, name: &[u8]) -> Result<()> {
+        let Some(status) = dir.status(name)? else {
+            return Ok(());
+        };
+        if status.is_file()
+            && (selective::read_marker(dir, name).is_some()
+                || (name.ends_with(b".rsls") && self.folder.preferences().legacy_placeholders))
+        {
+            return Ok(());
+        }
+        let wire = self.folder.key.wire_path(path);
+        self.present.insert(wire.clone());
+        if status.is_symlink() && self.folder.preferences().ignore_symlinks {
+            return Ok(());
+        }
+        if path.len() < 32 && status.is_dir() {
+            self.walk(&dir.child(name, false)?, path)?;
+        }
+        if status.is_file() {
+            self.attributes(dir, path, name)?;
+        }
+        let previous = self.index.entries.get(&wire);
+        let current = stamp(&status);
+        if self.index.migration_baselines.get(&wire) == Some(&current) {
+            return Ok(());
+        }
+        if let Some(prior) = previous.and_then(|item| item.stamp) {
+            if prior == current
+                || (status.is_dir()
+                    && prior.mode == current.mode
+                    && prior.dev == current.dev
+                    && prior.ino == current.ino)
+            {
+                return Ok(());
+            }
+        }
+        let mut main = dict([
+            ("path", path_value(path)),
+            ("state", int(1)),
+            ("write_times", int(1)),
+        ]);
+        self.folder.version(&mut main, previous, status.mtime())?;
+        let mut info = None;
+        if status.is_symlink() {
+            let target = fs::read_link(dir.path(name))?.into_os_string().into_vec();
+            if !safe_link(&target) {
+                return Ok(());
+            }
+            main.put("type", int(3));
+            main.put("link", bytes(target));
+        } else if status.is_dir() || status.is_file() {
+            main.put("type", int(if status.is_dir() { 2 } else { 1 }));
+            main.put("perm", int((status.mode() & 0o777) as usize));
+            main.put("mtime", Value::Int(status.mtime().max(0)));
+            if status.is_file() {
+                main.put("size", int(current.size.try_into()?));
+                if current.size != 0 {
+                    let file = dir.open_file(name)?;
+                    let value = make_info(&file, current, &self.folder.key)?;
+                    main.put("hash", bytes(content_hash(&value, &self.folder.key)?));
+                    main.put(
+                        "npieces",
+                        int(value.data("pieces")?.len() / self.folder.key.digest_size()),
+                    );
+                    info = Some(value);
+                }
+            }
+        } else {
+            return Ok(());
+        }
+        self.changes.insert(
+            wire,
+            Record {
+                entry: self.folder.key.sign(main)?,
+                stamp: Some(current),
+                info,
+            },
+        );
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct IgnoreRules(Vec<IgnoreRule>);
+
+struct IgnoreRule {
+    patterns: RelativePath,
+    anchored: bool,
+    include: bool,
+}
+
+impl IgnoreRules {
+    fn read(root: &OpenDirectory) -> Result<Self> {
+        let file = match root
+            .child(b".sync", false)
+            .and_then(|dir| dir.open_file(b"IgnoreList"))
+        {
+            Ok(file) => file,
+            Err(_) => return Ok(Self::default()),
+        };
+        let mut content = Vec::new();
+        file.take(65537).read_to_end(&mut content)?;
+        ensure!(content.len() <= 65536, "IgnoreList exceeds 64 KiB");
+        let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&content);
+        let content = content.split(|&byte| byte == 0).next().unwrap_or_default();
+        let mut rules = Vec::new();
+        for line in content.split(|&byte| matches!(byte, b'\n' | b'\r')) {
+            if line.starts_with(b"#") {
+                continue;
+            }
+            let mut pattern = line.trim_ascii();
+            let include = pattern.starts_with(b"!");
+            if include {
+                pattern = &pattern[1..];
+            }
+            let rooted = pattern.starts_with(b"/");
+            let pattern = pattern.trim_ascii_start();
+            let parts: RelativePath = pattern
+                .split(|&byte| byte == b'/')
+                .skip_while(|part| part.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            let count = parts
+                .iter()
+                .rposition(|part| !part.is_empty())
+                .map_or(0, |index| index + 1);
+            if count > 0 && parts[..count].iter().all(|part| !part.is_empty()) {
+                rules.push(IgnoreRule {
+                    patterns: parts[..count].to_vec(),
+                    anchored: rooted || count > 1,
+                    include,
+                });
+            }
+        }
+        rules.sort_by_key(|rule| std::cmp::Reverse((rule.patterns.len(), rule.include)));
+        Ok(Self(rules))
+    }
+
+    fn excludes(&self, path: &[Vec<u8>]) -> bool {
+        (1..=path.len()).any(|length| {
+            self.0
+                .iter()
+                .find(|rule| rule.matches(&path[..length]))
+                .is_some_and(|rule| !rule.include)
+        })
+    }
+}
+
+impl IgnoreRule {
+    fn matches(&self, path: &[Vec<u8>]) -> bool {
+        if !self.anchored {
+            return wildcard(path.last().unwrap(), &self.patterns[0]);
+        }
+        let mut reachable = vec![false; path.len() + 1];
+        reachable[0] = true;
+        for pattern in &self.patterns {
+            if pattern == b"**" {
+                let Some(first) = reachable.iter().position(|&position| position) else {
+                    return false;
+                };
+                reachable[first..].fill(true);
+            } else {
+                for index in (1..=path.len()).rev() {
+                    reachable[index] = reachable[index - 1] && wildcard(&path[index - 1], pattern);
+                }
+                reachable[0] = false;
+            }
+        }
+        reachable[path.len()]
+    }
+}
+
+fn wildcard(name: &[u8], pattern: &[u8]) -> bool {
+    let (mut i, mut j, mut retry, mut star) = (0, 0, 0, None);
+    while i < name.len() {
+        match pattern.get(j) {
+            Some(b'*') => {
+                star = Some(j);
+                j += 1;
+                retry = i;
+            }
+            Some(byte) if *byte == b'?' || *byte == name[i] => {
+                i += 1;
+                j += 1;
+            }
+            _ => match star {
+                Some(previous) => {
+                    retry += 1;
+                    i = retry;
+                    j = previous + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[j..].iter().all(|&byte| byte == b'*')
+}
+
+pub(crate) fn display_path(path: RelativePath) -> String {
+    OsString::from_vec(path.join(&b'/'))
+        .to_string_lossy()
+        .into_owned()
+}

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustle-sync"
+version = "0.5.0a1"
+description = "Rustle Sync: peer-to-peer file synchronization client and daemon"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MPL-2.0"
+license-files = ["LICENSE"]
+dependencies = ["cryptography>=40"]
+
+[project.scripts]
+rustle-sync = "rustle_sync.__main__:main"
+
+[tool.setuptools]
+packages = ["rustle_sync"]
+
+[tool.setuptools.package-data]
+rustle_sync = ["assets/*"]

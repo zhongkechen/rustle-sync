@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+/.venv/
+/.rustle-sync/
+/build/
+/dist/
+/python/.venv/
+/python/build/
+/python/dist/

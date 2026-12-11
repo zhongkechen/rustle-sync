@@ -1,0 +1,61 @@
+# Deploy the daemon
+
+English | [简体中文](rustle-sync-daemon.zh-CN.md)
+
+On Linux, install the Python daemon with `python3 -m pip install ./python` from the repository root. For a native build, see the [Rust daemon guide](../rust/README.md). Give each node its own state directory.
+
+```sh
+rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
+```
+
+`--listen` sets the address peers use for syncing. The example only accepts local connections; to sync across hosts, bind to an interface you control. `--http` sets the management API and Web UI address, which defaults to `127.0.0.1:8888`. Open `http://127.0.0.1:8888/gui/` to manage shares, view peers, and restore older versions. Keep the management interface on loopback rather than exposing it directly to the internet. Reuse the same `--storage` directory after a restart and restrict read and write access to the service account.
+
+## Startup configuration
+
+Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration. Replace the placeholder paths with directories you have permission to use:
+
+```json
+{
+  "storage_path": "/path/to/state/rustle-sync",
+  "directory_root": "/path/to/shares",
+  "listening_address": "127.0.0.1",
+  "listening_port": 36481,
+  "folder_rescan_interval": 3,
+  "download_limit": 0,
+  "upload_limit": 0,
+  "webui": {"listen": "127.0.0.1:8888"}
+}
+```
+
+Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
+
+## Choose how peers connect
+
+- **Same network:** Create a share on one node and join on the other with its key. Leave LAN discovery enabled, or add the reachable IP address and peer port under **Known hosts**. Do not enter the Web UI port as a peer port.
+- **Across networks:** If one peer is reachable, add its address directly. Otherwise, a [self-hosted Hub](rustle-sync-hub.md) can provide discovery and relay. Tracker and relay are opt-in; a Hub is not required for ordinary sync.
+- **Remote management:** Keep the Web UI on loopback. From your workstation, `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com` forwards the remote Web UI to your own `http://127.0.0.1:8888/gui/`.
+
+### Load a share at startup
+
+Use the Web UI for interactive setup. For an unattended node, add a `shared_folders` array to the JSON above. This example joins a test share through a known TCP peer; replace the sample address and key. Create the directories first and keep the config file readable only by the service account.
+
+~~~json
+{
+  "shared_folders": [
+    {
+      "dir": "/path/to/shares/incoming",
+      "secret": "PASTE_THE_READ_ONLY_TEST_KEY_HERE",
+      "known_hosts": ["192.0.2.10:36481"],
+      "search_lan": false
+    }
+  ]
+}
+~~~
+
+This is a JSON fragment to merge into the preceding config. Startup shares can enroll directories that already contain files. Begin with an empty directory, and check the key's permissions before using existing data. A share already saved in the state directory is not recreated on each restart; change existing settings in the Web UI or API instead of treating the JSON array as a live desired-state list.
+
+## Next steps
+
+Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For self-hosted discovery, relay, and link pages, see the separate [Hub guide](rustle-sync-hub.md).
+
+[Back to the documentation index](../README.md#more-documentation)

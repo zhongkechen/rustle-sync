@@ -1,0 +1,819 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Observe a folder, sign local changes and safely apply remote versions."""
+
+from contextlib import contextmanager
+import hashlib
+import logging
+import os
+from pathlib import Path
+import secrets
+import shutil
+import stat
+from threading import Lock, RLock
+import time
+
+from .advanced import AdvancedKey
+from .archive import ARCHIVE, Archive
+from .codec import encode, sha
+from .encrypted import (
+    EncryptedFileSource, decrypt_manifest_main, decrypt_path, encrypt_file_data,
+    encrypt_manifest_main, encrypt_path, encrypt_piece_metadata, encrypted_meta_hash,
+)
+from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
+from .filesystem import (
+    apply_metadata, destination, install_chunks, open_source, safe_symlink_target, write_symlink,
+)
+from .ignore import IgnoreRules
+from .pieces import PieceCache
+from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
+from .protocol import StandardKey
+from .store import FileRecord
+from .streams import StreamRules, list_xattrs, read_xattr, remove_xattr, write_xattr
+from .tree import Tree, is_sync_path, newer
+
+
+log = logging.getLogger(__name__)
+
+
+def disk_stamp(path):
+    try:
+        status = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISREG(status.st_mode):
+        return file_fingerprint(status)
+    if stat.S_ISDIR(status.st_mode):
+        return (status.st_dev, status.st_ino, status.st_mode)
+    if stat.S_ISLNK(status.st_mode):
+        try:
+            target = os.readlink(os.fsencode(path))
+        except OSError:
+            return ()
+        return (status.st_dev, status.st_ino, target) if safe_symlink_target(target) else ()
+    return ()
+
+
+def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None, legacy_placeholders=False, markers=None):
+    if not root.is_dir() or root.is_symlink():
+        raise OSError("Shared directory is unavailable")
+
+    def walk(base, prefix):
+        if watch is not None and prefix:
+            watch(base)
+        with os.scandir(base) as entries:
+            for entry in entries:
+                part = os.fsencode(entry.name)
+                path = (*prefix, part)
+                if not is_sync_path(path):
+                    continue
+                marker = read_marker(root, path)
+                if marker is not None:
+                    # Do not manage or remove markers from earlier versions.
+                    if markers is not None and part.endswith(SUFFIX):
+                        markers[path] = marker[0]
+                    continue
+                if rules.excludes_entry(path) or legacy_placeholders and part.endswith(SUFFIX):
+                    continue
+                try:
+                    status = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(status.st_mode):
+                    yield path, "dir", status, (status.st_dev, status.st_ino, status.st_mode), None
+                    try:
+                        yield from walk(Path(entry.path), path)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                elif stat.S_ISREG(status.st_mode):
+                    yield path, "file", status, file_fingerprint(status), None
+                    if stream_rules:
+                        for attr_name, attr_val in list_xattrs(Path(entry.path), stream_rules).items():
+                            attr_path = (*path, attr_name)
+                            if is_sync_path(attr_path):
+                                attr_stamp = (b"xattr", status.st_dev, status.st_ino, sha(attr_val))
+                                yield attr_path, "xattr", status, attr_stamp, attr_val
+                elif stat.S_ISLNK(status.st_mode) and not ignore_symlinks:
+                    try:
+                        target = os.readlink(os.fsencode(entry.path))
+                    except OSError:
+                        continue
+                    if safe_symlink_target(target):
+                        yield path, "symlink", status, (status.st_dev, status.st_ino, target), target
+
+    return {path: (kind, status, stamp, payload) for path, kind, status, stamp, payload in walk(root, ())}
+
+
+class Folder:
+    def __init__(
+        self, config, store, peer_id, *,
+        ignore_symlinks=False, sync_extended_attributes=True, key=None,
+    ):
+        self.config = config
+        self.store = store
+        self.peer_id = peer_id
+        self.marker_tag = hashlib.sha256(peer_id + b":" + config.id.encode()).hexdigest().encode()
+        self.ignore_symlinks = bool(ignore_symlinks)
+        self.sync_extended_attributes = bool(sync_extended_attributes)
+        self.key = StandardKey(config.key) if key is None else key
+        stored = store.setting(f"public:{config.id}")
+        self.public = self.key.public or (bytes.fromhex(stored) if stored else None)
+        self.records = store.files(config.id)
+        self.archive = Archive(store, config.id, hash_fn=self.key.hash_fn)
+        self.cache_dir = store.directory / "pieces" / config.id
+        self.partials = {}
+        for entry, info, baseline in store.partial_files(config.id):
+            path = tuple(entry[b"main"][b"path"])
+            try:
+                self.partials[path] = PieceCache(
+                    self.cache_dir / entry[b"sig"].hex(), entry, info,
+                    encrypted=self.key.encrypted,
+                    hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
+                )
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
+        self.present = None
+        if self.key.is_ciphertext_only:
+            self.ignore = IgnoreRules()
+            self.streams = StreamRules()
+        else:
+            try:
+                self.ignore = IgnoreRules.read(Path(config.path)) if config.path else IgnoreRules()
+            except (OSError, ValueError):
+                self.ignore = None  # The first scan will retry and report the error.
+            try:
+                self.streams = (
+                    StreamRules.read(Path(config.path))
+                    if config.path and self.sync_extended_attributes else StreamRules()
+                )
+            except (OSError, ValueError):
+                self.streams = StreamRules()
+        self.lock = RLock()
+        self.receive_lock = Lock()
+        self.error = ""
+        self.last_sync = 0
+        self.peers = {}
+
+    def configure(self, config):
+        with self.lock:
+            reset = config.path is not None and config.path != self.config.path
+            self.store.put_folder(config, reset_index=reset)
+            previous = self.config
+            self.config = config
+            if previous.path and previous.placeholders and (
+                previous.path != config.path or not config.selective or not config.placeholders
+            ):
+                root = Path(previous.path)
+                for path in self.records:
+                    self._remove_placeholder(root, path)
+            if reset:
+                for cached in self.partials.values():
+                    cached.discard()
+                self.partials = {}
+                self.records = {}
+                self.present = None
+                self.ignore = None
+                self.streams = StreamRules()
+
+    def disk_path(self, wire_path):
+        if self.key.enc_key is not None:
+            return decrypt_path(wire_path, self.key.enc_key)
+        return wire_path
+
+    def wire_path(self, disk_path):
+        if self.key.enc_key is not None:
+            return encrypt_path(disk_path, self.key.enc_key)
+        return disk_path
+
+    def logical_main(self, wire_main):
+        if self.key.enc_key is not None:
+            return decrypt_manifest_main(wire_main, self.key.enc_key)
+        return wire_main
+
+    def disk_paths(self):
+        return {self.disk_path(path) for path in self.records.keys() | self.partials.keys()}
+
+    def remember_public(self, public):
+        if self.key.verify_public(public):
+            with self.lock:
+                if self.public is None:
+                    self.store.set_setting(f"public:{self.config.id}", public.hex())
+                    self.public = public
+
+    def sign(self, main):
+        if isinstance(self.key, AdvancedKey):
+            main = {**main, b"user": self.key.user}
+        entry = {b"main": main, b"sig": self.key.sign_manifest(main)}
+        if main[b"state"] == 1 and main.get(b"npieces"):
+            entry[b"have"] = main[b"npieces"]
+        return entry
+
+    def local_version(self, path, status, previous, *, deletion=False, kind=None, payload=None):
+        old = self.logical_main(previous.entry[b"main"]) if previous else {}
+        now = int(time.time())
+        version = max(now, old.get(b"time", 0) + 1) if old else max(1, int(status.st_mtime))
+        if isinstance(self.key, AdvancedKey):
+            version = max(version, self.key.write_since or 0)
+        counter = old.get(b"otime", 0) + 1 if old.get(b"owner") == self.peer_id else 1
+        if deletion:
+            return {**old, b"state": 2, b"time": version, b"otime": counter, b"owner": self.peer_id}
+        if kind == "symlink":
+            return {
+                b"path": list(path), b"type": 3, b"state": 1, b"link": payload,
+                b"time": version, b"otime": counter, b"owner": self.peer_id, b"write_times": 1,
+            }
+        if kind == "xattr":
+            return {
+                b"path": list(path), b"type": 5, b"state": 1, b"size": len(payload),
+                b"time": version, b"otime": counter, b"owner": self.peer_id,
+            }
+        directory = kind == "dir" if kind is not None else stat.S_ISDIR(status.st_mode)
+        main = {b"path": list(path), b"type": 2 if directory else 1, b"state": 1,
+                b"perm": stat.S_IMODE(status.st_mode) & 0o777, b"mtime": int(status.st_mtime),
+                b"time": version, b"otime": counter, b"owner": self.peer_id, b"write_times": 1}
+        if not directory:
+            main[b"size"] = status.st_size
+        return main
+
+    def scan(self, watch=None):
+        with self.lock:
+            config, records, partials = self.config, self.records, self.partials
+        if config.path is None or config.paused:
+            return
+        root = Path(config.path)
+        if watch is not None:
+            watch(root)
+            if not self.key.is_ciphertext_only:
+                watch(root / ".sync", metadata=True)
+        if self.key.is_ciphertext_only:
+            rules = IgnoreRules()
+            stream_rules = StreamRules()
+        else:
+            try:
+                rules = IgnoreRules.read(root)
+            except (OSError, ValueError):
+                with self.lock:
+                    if self.config == config:
+                        self.ignore = None
+                raise
+            stream_rules = StreamRules.read(root) if self.sync_extended_attributes else StreamRules()
+        with self.lock:
+            if self.config != config:
+                return
+            self.ignore = rules
+            self.streams = stream_rules
+        markers = {}
+        present_disk = observe(
+            root, rules, watch,
+            ignore_symlinks=True if self.key.is_ciphertext_only else self.ignore_symlinks,
+            stream_rules=stream_rules, legacy_placeholders=config.legacy_placeholders, markers=markers,
+        )
+        changes = {}
+        enc_key = self.key.enc_key
+        hash_fn = self.key.hash_fn
+        digest_size = self.key.digest_size
+        if self.key.signer is not None:
+            for disk_p, (kind, status, stamp, payload) in present_disk.items():
+                wire_p = self.wire_path(disk_p)
+                previous = records.get(wire_p)
+                if previous and previous.stamp == stamp and self.entry_is_authorized(previous.entry):
+                    continue
+                cached = partials.get(wire_p)
+                # An imported, verified predecessor is not a new local edit.
+                if cached is not None and cached.baseline == stamp:
+                    continue
+                main = self.local_version(disk_p, status, partials.get(wire_p, previous), kind=kind, payload=payload)
+                info = None
+                if kind == "file" and main.get(b"size", 0):
+                    with open_source(root, disk_p) as file:
+                        src = FileSource(file, stamp)
+                        if enc_key is not None:
+                            info = encrypt_piece_metadata(src.read_at, src.size, piece_length(src.size), enc_key)
+                            content_hash = encrypted_meta_hash(info)
+                        else:
+                            info = src.metadata(hash_fn=hash_fn)
+                            content_hash = hash_fn(info[b"pieces"])
+                    main.update({b"hash": content_hash, b"npieces": len(info[b"pieces"]) // digest_size})
+                elif kind == "xattr" and payload:
+                    plen = piece_length(len(payload))
+                    if enc_key is not None:
+                        info = encrypt_piece_metadata(lambda o, s, p=payload: p[o:o + s], len(payload), plen, enc_key)
+                        content_hash = encrypted_meta_hash(info)
+                    else:
+                        info = piece_metadata(lambda o, s, p=payload: p[o:o + s], len(payload), plen, hash_fn=hash_fn)
+                        content_hash = hash_fn(info[b"pieces"])
+                    main.update({b"hash": content_hash, b"npieces": len(info[b"pieces"]) // digest_size})
+                wire_main = encrypt_manifest_main(main, enc_key) if enc_key is not None else main
+                changes[wire_p] = FileRecord(self.sign(wire_main), stamp, info)
+            for wire_p, previous in records.items():
+                old_main = self.logical_main(previous.entry[b"main"])
+                disk_p = tuple(old_main[b"path"])
+                old_type = old_main[b"type"]
+                if disk_p in present_disk or previous.stamp is None or old_main[b"state"] != 1:
+                    continue
+                if old_type == 3 and self.ignore_symlinks:
+                    continue
+                if old_type == 5:
+                    if (not self.sync_extended_attributes or not stream_rules.includes(disk_p[-1])
+                            or not self.visible_entry(disk_p, 5)):
+                        continue
+                    parent_target = destination(root, disk_p[:-1])
+                    if parent_target.is_file() and not parent_target.is_symlink():
+                        if read_xattr(parent_target, disk_p[-1]) is not None:
+                            continue
+                    main = self.local_version(disk_p, None, partials.get(wire_p, previous), deletion=True)
+                    wire_main = encrypt_manifest_main(main, enc_key) if enc_key is not None else main
+                    changes[wire_p] = FileRecord(self.sign(wire_main))
+                    continue
+                if not self.visible(disk_p):
+                    continue
+                parent_replaced = any(
+                    parent in present_disk and present_disk[parent][0] in ("file", "symlink")
+                    for parent in (disk_p[:depth] for depth in range(1, len(disk_p)))
+                )
+                if not parent_replaced and disk_stamp(destination(root, disk_p)) is not None:
+                    continue
+                main = self.local_version(disk_p, None, partials.get(wire_p, previous), deletion=True)
+                wire_main = encrypt_manifest_main(main, enc_key) if enc_key is not None else main
+                changes[wire_p] = FileRecord(self.sign(wire_main))
+        with self.lock:
+            if self.config == config and self.records is records and self.partials is partials:
+                self.present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                self.commit(changes)
+                if self._placeholders_enabled() or markers:
+                    desired = {}
+                    if self._placeholders_enabled():
+                        for wire_path, record in self.records.items():
+                            path = self._placeholder_for(root, wire_path, record)
+                            if path is not None:
+                                desired[path] = None
+                    for path, tag in markers.items():
+                        if tag == self.marker_tag and path not in desired:
+                            remove_marker(root, path, tag)
+                    for path in desired:
+                        if path not in markers:
+                            create_marker(root, path, self.marker_tag)
+
+    def _placeholders_enabled(self):
+        return (self.config.path is not None and self.config.selective and self.config.placeholders
+                and not self.key.is_ciphertext_only and not self.config.service)
+
+    def _remove_placeholder(self, root, wire_path):
+        remove_marker(root, marker_path(self.disk_path(wire_path)), self.marker_tag)
+
+    def _placeholder_for(self, root, wire_path, record):
+        main = self.logical_main(record.entry[b"main"])
+        if record.stamp is not None or main[b"state"] != 1 or main[b"type"] != 1:
+            return None
+        disk_path = tuple(main[b"path"])
+        path = marker_path(disk_path)
+        if not self.visible(disk_path) or not is_sync_path(path):
+            return None
+        real = self.records.get(self.wire_path(path))
+        if real is not None and real.entry[b"main"][b"state"] == 1:
+            return None
+        try:
+            if disk_stamp(destination(root, disk_path)) is None:
+                return path
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def commit(self, changes):
+        if changes:
+            finished = []
+            for path, record in changes.items():
+                cached = self.partials.get(path)
+                if cached is not None and (not self.entry_is_authorized(cached.entry) or
+                                           newer(record.entry, cached.entry, hash_fn=self.key.hash_fn) or
+                                           record.stamp is not None and record.entry[b"sig"] == cached.entry[b"sig"]):
+                    finished.append(path)
+            self.store.put_files(self.config.id, changes, finished=finished)
+            self.records = {**self.records, **changes}
+            for path in finished:
+                self.partials.pop(path).discard()
+            if self._placeholders_enabled():
+                root = Path(self.config.path)
+                for wire_path, record in changes.items():
+                    path = self._placeholder_for(root, wire_path, record)
+                    if path is not None:
+                        create_marker(root, path, self.marker_tag)
+                    else:
+                        self._remove_placeholder(root, wire_path)
+
+    def visible(self, path):
+        if self.config.legacy_placeholders and any(part.endswith(SUFFIX) for part in path):
+            return False
+        if self.key.is_ciphertext_only:
+            return is_sync_path(path)
+        rules = self.ignore
+        return rules is not None and is_sync_path(path) and not rules.excludes(path)
+
+    def visible_entry(self, path, entry_type=1):
+        if entry_type == 5:
+            return len(path) >= 2 and is_sync_path(path) and self.visible(path[:-1])
+        return self.visible(path)
+
+    def entry_is_authorized(self, entry):
+        return not isinstance(self.key, AdvancedKey) or (
+            not self.key.revoked and self.key.manifest_key(entry[b"sig"], entry[b"main"]) is not None
+        )
+
+    def tree(self, *, allow_upload=True):
+        with self.lock:
+            entries = {}
+            for wire_p, record in self.records.items():
+                if not self.entry_is_authorized(record.entry):
+                    continue
+                entry = dict(record.entry)
+                main = entry[b"main"]
+                logical = self.logical_main(main)
+                disk_p = tuple(logical[b"path"])
+                entry_type = logical[b"type"]
+                if not self.visible_entry(disk_p, entry_type):
+                    continue
+                if entry_type == 3 and not self.key.is_ciphertext_only and self.ignore_symlinks:
+                    continue
+                if entry_type == 5 and not self.key.is_ciphertext_only and (
+                    not self.sync_extended_attributes or not self.streams.includes(disk_p[-1])
+                ):
+                    continue
+                if main[b"state"] == 1 and main[b"type"] in (1, 5) and main.get(b"npieces"):
+                    available = allow_upload and record.stamp is not None and record.info is not None and (
+                        self.present is not None and self.present.get(wire_p) == record.stamp
+                    )
+                    entry[b"have"] = main[b"npieces"] if available else 0
+                entries[wire_p] = entry
+            partials = {}
+            for wire_p, cached in self.partials.items():
+                disk_p = self.disk_path(wire_p)
+                if not self.visible(disk_p) or not self.entry_is_authorized(cached.entry):
+                    continue
+                pieces = cached.available() if allow_upload and self.wanted(self.config, disk_p) else frozenset()
+                entries[wire_p] = {**cached.entry, b"have": len(pieces)}
+                if pieces:
+                    partials[wire_p] = pieces
+        return Tree(entries, partials, hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
+
+    def open_piece_cache(self, config, entry, info):
+        wire_p = tuple(entry[b"main"][b"path"])
+        disk_p = self.disk_path(wire_p)
+        with self.lock:
+            if (self.config != config or not self.visible(disk_p) or not self.wanted(config, disk_p)
+                    or not self.remote_wins(entry)):
+                raise OSError("Folder or file changed while opening the piece cache")
+            previous = self.partials.get(wire_p)
+            if previous is not None and previous.entry[b"sig"] == entry[b"sig"]:
+                previous.check_source(info)
+                return previous
+            baseline = previous.baseline if previous is not None else None
+            cached = PieceCache(
+                self.cache_dir / entry[b"sig"].hex(), entry, info,
+                encrypted=self.key.encrypted,
+                hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
+            )
+            # Earlier daemon caches used the content hash as the directory name.
+            legacy = self.cache_dir / entry[b"main"][b"hash"].hex()
+            cached.import_verified(legacy)
+            self.store.put_partial_file(config.id, entry, info, baseline=baseline)
+            self.partials = {**self.partials, wire_p: cached}
+            shutil.rmtree(legacy, ignore_errors=True)
+            if previous is not None:
+                previous.discard()
+            return cached
+
+    def finish_cached(self):
+        with self.lock:
+            pending = tuple(self.partials.values())
+        for cached in pending:
+            if not self.entry_is_authorized(cached.entry) or len(cached.available()) != cached.count:
+                continue
+            logical = self.logical_main(cached.entry[b"main"])
+            disk_p = tuple(logical[b"path"])
+
+            def install(root, check_install, c=cached, dp=disk_p, lm=logical):
+                c.install(
+                    root, before_replace=check_install,
+                    enc_key=self.key.enc_key, disk_path=dp, logical_main=lm,
+                )
+                return c.info
+
+            if self.apply({**cached.entry, b"have": cached.count}, install):
+                with self.lock:
+                    self.last_sync = int(time.time())
+
+    @contextmanager
+    def source(self, path, signature):
+        with self.lock:
+            config = self.config
+            record = self.records.get(path)
+            logical = self.logical_main(record.entry[b"main"]) if record is not None else None
+            disk_p = tuple(logical[b"path"]) if logical is not None else self.disk_path(path)
+            entry_type = logical[b"type"] if logical is not None else 1
+            if config.path is None or config.paused or not self.visible_entry(disk_p, entry_type):
+                raise ValueError("Requested signed file is unavailable")
+            cached = self.partials.get(path)
+            if cached is not None and cached.entry[b"sig"] == signature and self.wanted(config, disk_p):
+                pieces = cached.available()
+            else:
+                pieces = frozenset()
+            streams = self.streams
+        if pieces:
+            yield cached, cached.info, pieces if len(pieces) < cached.count else None
+            return
+        if record is None or record.entry[b"sig"] != signature or record.stamp is None or record.info is None:
+            raise ValueError("Requested signed file is unavailable")
+        if entry_type == 5:
+            if not self.sync_extended_attributes or not streams.includes(disk_p[-1]):
+                raise ValueError("Extended attribute is not enabled for upload")
+            parent_target = destination(Path(config.path), disk_p[:-1])
+            if parent_target.is_symlink() or not parent_target.is_file():
+                raise ValueError("Extended attribute parent file is unavailable")
+            data = read_xattr(parent_target, disk_p[-1])
+            if data is None or sha(data) != record.stamp[3]:
+                raise OSError("Extended attribute changed before transfer")
+            if self.key.enc_key is not None:
+                data = encrypt_file_data(data, record.info, self.key.enc_key)
+            yield data, record.info, None
+            return
+        with open_source(Path(config.path), disk_p) as file:
+            src = FileSource(file, record.stamp)
+            if self.key.enc_key is not None:
+                src = EncryptedFileSource(src, self.key.enc_key, record.info)
+            yield src, record.info, None
+
+    @staticmethod
+    def wanted(config, path):
+        if not config.selective:
+            return True
+        decoded = os.fsdecode(b"/".join(path))
+        includes = any(decoded == name or decoded.startswith(name + "/") for name in config.selected)
+        excludes = any(decoded == name or decoded.startswith(name + "/") for name in config.excluded)
+        return includes and not excludes
+
+    def remote_wins(self, entry):
+        path = tuple(entry[b"main"][b"path"])
+        disk_p = self.disk_path(path)
+        with self.lock:
+            if not self.entry_is_authorized(entry):
+                return False
+            cached = self.partials.get(path)
+            if (cached is not None and self.entry_is_authorized(cached.entry)
+                    and cached.entry[b"sig"] != entry[b"sig"]
+                    and not newer(entry, cached.entry, hash_fn=self.key.hash_fn)):
+                return False
+            record = self.records.get(path)
+            if record is None or not self.entry_is_authorized(record.entry):
+                return True
+            if record.entry[b"sig"] == entry[b"sig"]:
+                return entry[b"main"][b"state"] == 1 and (
+                    self.present is not None and self.present.get(path) != record.stamp
+                    or record.stamp is None and self.wanted(self.config, disk_p)
+                )
+            return newer(entry, record.entry, hash_fn=self.key.hash_fn)
+
+    def can_download(self, entry):
+        """Return `(config, root)` if a live regular file entry is eligible for v2 downloading."""
+        main = entry[b"main"]
+        wire_p = tuple(main[b"path"])
+        logical = self.logical_main(main)
+        disk_p = tuple(logical[b"path"])
+        if logical[b"state"] != 1 or logical[b"type"] != 1 or logical.get(b"size", 0) <= 0:
+            return None
+        with self.lock:
+            config = self.config
+            if (config.path is None or config.paused or not self.visible(disk_p)
+                    or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
+                return None
+            previous = self.records.get(wire_p)
+            root = Path(config.path)
+            target = destination(root, disk_p)
+            if logical[b"state"] == 1:
+                remove_marker(root, disk_p, self.marker_tag)
+            expected = disk_stamp(target)
+            if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
+                return None
+            is_reg_or_link = target.is_symlink() or target.is_file()
+            imported = self.partials.get(wire_p)
+            baseline = imported.baseline if imported is not None else None
+            if baseline is not None and expected != baseline:
+                return None
+            if expected == () or self.key.signer is None and not config.override and expected is not None and (
+                previous is None and is_reg_or_link and baseline is None
+                or previous is not None and previous.stamp != expected
+            ):
+                return None
+            if not target.is_symlink() and target.is_dir() and any(target.iterdir()):
+                return None
+            return config, root
+
+    def archive_file(self, root, path, expected, reason):
+        previous = self.records.get(self.wire_path(path))
+        info = previous.info if previous is not None and previous.stamp == expected else None
+        return self.archive.add(root, path, expected, reason, info)
+
+    def restore_archive(self, root, item, expected):
+        @contextmanager
+        def check_install(out):
+            if not self.visible(item.path) or disk_stamp(out) != expected:
+                raise OSError("Destination changed during archive restore")
+            if expected is not None:
+                self.archive_file(root, item.path, expected, "restore")
+                if disk_stamp(out) != expected:
+                    raise OSError("Destination changed while archiving its current version")
+            yield
+
+        with open_source(root, (*ARCHIVE, *item.stored)) as file:
+            source = FileSource(file, item.stamp)
+            chunk_size = 256 * 1024
+            chunks = (source.read_at(offset, min(chunk_size, source.size - offset))
+                      for offset in range(0, source.size, chunk_size))
+            install_chunks(root, item.path, chunks, before_replace=check_install, mode=item.mode)
+
+    def _apply_xattr(self, entry, fetch):
+        if self.key.is_ciphertext_only:
+            return False
+        main = entry[b"main"]
+        wire_p = tuple(main[b"path"])
+        logical = self.logical_main(main)
+        disk_p = tuple(logical[b"path"])
+        parent_disk, attr_name = disk_p[:-1], disk_p[-1]
+        parent_wire = wire_p[:-1]
+        with self.lock:
+            config = self.config
+            if (config.path is None or config.paused or not self.sync_extended_attributes
+                    or not self.streams.includes(attr_name) or not self.visible_entry(disk_p, 5)
+                    or not self.remote_wins(entry)):
+                return False
+            root = Path(config.path)
+            parent_target = destination(root, parent_disk)
+            try:
+                parent_status = parent_target.lstat()
+            except OSError:
+                return False
+            if not stat.S_ISREG(parent_status.st_mode):
+                return False
+            parent_before = file_fingerprint(parent_status)
+
+        info = None
+        stamp = None
+        if logical[b"state"] == 2:
+            remove_xattr(parent_target, attr_name)
+        elif entry.get(b"have", 0) > 0 and logical.get(b"size", 0) > 0:
+            result = fetch(root, None)
+            if result is None:
+                return False
+            data, info = result
+            if not write_xattr(parent_target, attr_name, data):
+                return False
+            stamp = (b"xattr", parent_status.st_dev, parent_status.st_ino, sha(data))
+        else:
+            return False
+
+        with self.lock:
+            if self.config != config:
+                return False
+            changes = {wire_p: FileRecord(entry, stamp, info)}
+            parent_record = self.records.get(parent_wire)
+            parent_after = disk_stamp(parent_target)
+            if (
+                parent_record is not None
+                and parent_record.stamp == parent_before
+                and parent_after is not None
+                and len(parent_after) == 5
+                and parent_after[:4] == parent_before[:4]
+                and parent_after != parent_before
+            ):
+                changes[parent_wire] = FileRecord(parent_record.entry, parent_after, parent_record.info)
+            self.commit(changes)
+            if self.present is None:
+                self.present = {}
+            if parent_wire in changes:
+                self.present[parent_wire] = parent_after
+            if stamp is None:
+                self.present.pop(wire_p, None)
+            else:
+                self.present[wire_p] = stamp
+        return True
+
+    def apply(self, entry, fetch):
+        """Apply one verified remote entry, guarding against edits during transfer."""
+        main = entry[b"main"]
+        wire_p = tuple(main[b"path"])
+        logical = self.logical_main(main)
+        disk_p = tuple(logical[b"path"])
+        entry_type = logical[b"type"]
+        if entry_type == 5:
+            return self._apply_xattr(entry, fetch)
+        if entry_type not in (1, 2, 3):
+            return False
+        if entry_type == 3 and self.ignore_symlinks:
+            return False
+        if entry_type == 3 and logical[b"state"] == 1 and not safe_symlink_target(logical.get(b"link")):
+            return False
+        with self.lock:
+            config = self.config
+            if config.path is None or config.paused or not self.visible(disk_p) or not self.remote_wins(entry):
+                return False
+            previous = self.records.get(wire_p)
+            root = Path(config.path)
+            target = destination(root, disk_p)
+            if logical[b"state"] == 1:
+                remove_marker(root, disk_p, self.marker_tag)
+            expected = disk_stamp(target)
+            if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
+                return False
+            is_reg_or_link = target.is_symlink() or target.is_file()
+            imported = self.partials.get(wire_p)
+            baseline = imported.baseline if imported is not None else None
+            if baseline is not None and expected != baseline:
+                return False
+            if expected == () or self.key.signer is None and not config.override and expected is not None and (
+                previous is None and is_reg_or_link and baseline is None
+                or previous is not None and previous.stamp != expected
+            ):
+                return False
+            if logical[b"state"] == 1 and entry_type == 1 and not self.wanted(config, disk_p):
+                self.commit({wire_p: FileRecord(entry)})
+                return True
+            if (logical[b"state"] == 2 or entry_type in (1, 3)) and not target.is_symlink() and target.is_dir() and any(target.iterdir()):
+                return False
+
+        @contextmanager
+        def check_install(out):
+            with self.lock:
+                if (self.config != config or not self.visible(disk_p) or not self.remote_wins(entry)
+                        or disk_stamp(out) != expected):
+                    raise OSError("Folder or file changed during transfer")
+                out_is_link = out.is_symlink()
+                out_is_dir = not out_is_link and out.is_dir()
+                out_is_reg = not out_is_link and out.is_file()
+                if expected is not None and out_is_reg and config.deletetotrash:
+                    self.archive_file(root, disk_p, expected, "delete" if logical[b"state"] == 2 else "replace")
+                    if disk_stamp(out) != expected:
+                        raise OSError("File changed while archiving its current version")
+                change_type = logical[b"state"] == 1 and expected is not None and (
+                    (entry_type in (1, 3) and out_is_dir)
+                    or (entry_type == 2 and (out_is_reg or out_is_link))
+                )
+                if not change_type:
+                    yield
+                    return
+                backup = out.with_name(f".rustle-sync-{secrets.token_hex(12)}.previous")
+                out.rename(backup)
+                try:
+                    yield
+                except BaseException:
+                    backup.rename(out)
+                    raise
+                if not backup.is_symlink() and backup.is_dir():
+                    backup.rmdir()
+                else:
+                    backup.unlink()
+
+        info = None
+        if logical[b"state"] == 2:
+            with check_install(target):
+                if not target.is_symlink() and target.is_dir():
+                    target.rmdir()
+                else:
+                    target.unlink(missing_ok=True)
+        elif entry_type == 2:
+            with check_install(target):
+                destination(root, disk_p, create=True).mkdir(exist_ok=True)
+        elif entry_type == 3:
+            write_symlink(root, disk_p, logical[b"link"], before_replace=check_install)
+        elif logical[b"size"] == 0:
+            install_chunks(root, disk_p, (), before_replace=check_install)
+        elif entry.get(b"have", 0) > 0:
+            info = fetch(root, check_install)
+            if info is None:
+                return False
+        else:
+            return False
+
+        with self.lock:
+            if self.config != config:
+                return False
+            stamp = None
+            if logical[b"state"] == 1:
+                if entry_type == 1:
+                    target.chmod(logical.get(b"perm", 0o644) & 0o777)
+                    if b"mtime" in logical:
+                        os.utime(target, (logical[b"mtime"], logical[b"mtime"]), follow_symlinks=False)
+                elif entry_type == 2:
+                    apply_metadata(target, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"), is_dir=True)
+                stamp = disk_stamp(target)
+            self.commit({wire_p: FileRecord(entry, stamp, info)})
+            if self.present is None:
+                self.present = {}
+            if stamp is None:
+                self.present.pop(wire_p, None)
+            else:
+                self.present[wire_p] = stamp
+        diagnostic = getattr(self.store, "diagnostic_event", None)
+        if diagnostic is not None and not config.service and entry_type == 1 and not self.key.is_ciphertext_only:
+            path = b"/".join(disk_p).decode("utf-8", "replace")
+            action = "File removed by sync" if logical[b"state"] == 2 else "File received"
+            diagnostic("file", f"{action}: {path}", folder=config.id)
+        return True

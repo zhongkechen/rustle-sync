@@ -1,0 +1,88 @@
+name: Python CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Implementation suite (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.14']
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Rustle Sync
+        run: python -m pip install ./python
+
+      - name: Run every test and fail on unexpected skips
+        shell: bash
+        run: |
+          python - <<'PY'
+          import unittest
+
+          for start_dir in ("python/tests", "e2e/tests"):
+              suite = unittest.TestLoader().discover(start_dir)
+              if not suite.countTestCases():
+                  raise SystemExit(f"No tests were discovered in {start_dir}")
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.wasSuccessful():
+                  raise SystemExit(1)
+              if result.skipped:
+                  raise SystemExit("CI requires the full suite; see skipped tests above")
+          PY
+
+  compatibility:
+    name: Black-box compatibility (installed wheel)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build and install the wheel in a fresh environment
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
+          python -m venv "$RUNNER_TEMP/rustle-venv"
+          "$RUNNER_TEMP/rustle-venv/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+      - name: Check browser and JavaScript prerequisites
+        shell: bash
+        run: |
+          node --version
+          if command -v chromium >/dev/null; then
+            chromium --version
+          else
+            browser="$(command -v google-chrome)"
+            "$browser" --version
+            mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
+            ln -s "$browser" "$RUNNER_TEMP/rustle-ci-bin/chromium"
+            printf '%s\n' "$RUNNER_TEMP/rustle-ci-bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Run all E2E profiles against the installed wheel
+        shell: bash
+        run: |
+          cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
+          python e2e/run.py --profile all --target "$cli" --peer "$cli"

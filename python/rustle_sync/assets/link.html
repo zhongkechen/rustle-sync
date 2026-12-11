@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Open a Sync link</title>
+<style>html{color-scheme:light dark}body{font:1rem/1.6 system-ui,sans-serif;margin:0}
+main{max-width:40rem;padding:2rem;margin:10vh auto}
+button,a{font:inherit;margin-right:1rem} [hidden]{display:none}
+</style>
+<main><h1>Open a Sync link</h1>
+<p id="instructions">Open a complete sharing link to continue. This hub does not store shared files or invitations.</p>
+<button id="copy" type="button" hidden>Copy link</button>
+<a id="open-client" hidden>Open in installed Sync app</a>
+<p id="copy-status" role="status"></p>
+<noscript>Copy the complete address into the receiving Sync client. JavaScript is needed for the app button.</noscript>
+</main><script>'use strict';
+const fragment = window.location.hash;
+if (fragment.length > 1 && window.location.href.length <= 8192) {
+  const fields = new URLSearchParams(fragment.slice(1));
+  const kind = fields.get('r');
+  const instructions = document.getElementById('instructions');
+  const copy = document.getElementById('copy');
+  const openClient = document.getElementById('open-client');
+  if (kind === 'folder') {
+    instructions.textContent = 'In the receiving Rustle Sync Web UI, choose Add folder, then Join, and paste this link.';
+  } else if (kind === 'job') {
+    instructions.textContent = 'In the receiving Rustle Sync Web UI, choose Receive files and paste this link.';
+  } else {
+    instructions.textContent = 'Open this link in the installed Sync client, or copy it into the client manually.';
+    openClient.href = 'btsync://' + window.location.host + window.location.pathname + fragment;
+    openClient.hidden = false;
+  }
+  copy.hidden = false;
+  copy.addEventListener('click', async () => {
+    const status = document.getElementById('copy-status');
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      status.textContent = 'Link copied.';
+    } catch (_) {
+      status.textContent = 'Copy the complete address from your browser address bar.';
+    }
+  });
+}
+</script></html>

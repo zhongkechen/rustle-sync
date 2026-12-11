@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: MPL-2.0
+
+import base64
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+from cryptography.x509.oid import NameOID
+
+from rustle_sync.advanced import (
+    AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, reconcile_acl, verify_denial,
+)
+from rustle_sync.advanced_acl import (
+    certificate_name_id, entry_digest, verify_direct_access_certificate,
+    verify_direct_member_manifest, verify_document, verify_manifest_signature,
+)
+from rustle_sync.codec import encode, sha
+from rustle_sync.encrypted import keccak256
+from rustle_sync.index import Folder
+from rustle_sync.store import FolderConfig, Store
+
+
+OWNER = bytes(range(32))
+MEMBER = bytes(reversed(range(32)))
+
+
+def subject(user, ident):
+    return x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, base64.b32encode(user).decode().rstrip("=")),
+        x509.NameAttribute(NameOID.SERIAL_NUMBER, str(ident)),
+    ])
+
+
+def issue(user, serial, public, key, issuer, *, ca):
+    now = datetime.now(timezone.utc)
+    return (x509.CertificateBuilder().subject_name(subject(user, serial)).issuer_name(issuer)
+            .serial_number(123).public_key(public).not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER))
+
+
+def entry(private, fields):
+    main = {b"owner": b"p" * 20, b"time": 0, b"otime": 1, b"state": 1, **fields}
+    signature = private.sign(encode(main),
+                             padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=20),
+                             hashes.SHA256())
+    item = {b"main": main, b"signature": {b"issuer": OWNER + (9).to_bytes(8, "big"), b"value": signature}}
+    item[b"hash"] = entry_digest(item)
+    return item
+
+
+def document(entries):
+    for item in entries:
+        item[b"hash"] = entry_digest(item)
+    return {b"entries": entries, b"hash": sha(b"".join(item[b"hash"] for item in entries))}
+
+
+class AdvancedACLTests(unittest.TestCase):
+    def test_signed_denial_binds_owner_invitation_and_applicant(self):
+        owner = Identity.generate(b"owner")
+        applicant = Identity.generate(b"applicant")
+        _, enrollment = DirectAuthority.create(owner, b"o" * 20)
+        share = keccak256(enrollment.root)
+        invite = Invitation(share, b"a" * 20)
+        other_invite = Invitation(share, b"b" * 20)
+        authority = DirectAuthority(enrollment.root, owner, b"o" * 20)
+        response = authority.denial(share, sha(invite.secret), applicant.user)
+        verify_denial(response, invite, applicant)
+        for invitation, identity in ((other_invite, applicant), (invite, owner)):
+            with self.assertRaises(InvalidSignature):
+                verify_denial(response, invitation, identity)
+        with self.assertRaises(ValueError):
+            verify_denial(response, Invitation(b"x" * 32, invite.secret), applicant)
+
+
+    @classmethod
+    def setUpClass(cls):
+        cls.authority = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.member = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.signer = ed25519.Ed25519PrivateKey.generate()
+        cls.root = issue(OWNER, 9, cls.authority.public_key(), cls.authority, subject(OWNER, 9), ca=True)
+        cls.cert = issue(MEMBER, 17, cls.member.public_key(), cls.authority, subject(OWNER, 9), ca=False)
+        pub = cls.member.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.PKCS1)
+        file_key = cls.signer.public_key().public_bytes_raw()
+        cls.acl = document([
+            entry(cls.authority, {b"type": 3, b"cert": cls.root}),
+            entry(cls.authority, {b"type": 1, b"name": b"member",
+                                  b"public_keys": {b"access": pub, b"authority": pub, b"file": file_key}}),
+            entry(cls.authority, {b"type": 2, b"id": b"M" * 8, b"user": MEMBER,
+                                  b"state": 2, b"valid_signatures": [b"x" * 64, b"y" * 64]}),
+        ])
+
+    def test_direct_certificate_and_acl(self):
+        self.assertEqual(certificate_name_id(subject(OWNER, 9)), OWNER + (9).to_bytes(8, "big"))
+        self.assertEqual(verify_direct_access_certificate(self.cert, self.root), MEMBER + (17).to_bytes(8, "big"))
+        entries = verify_document(self.acl, self.root)
+        self.assertEqual([item[b"main"][b"type"] for item in entries], [3, 1, 2])
+        self.assertEqual(entries[-1][b"main"][b"valid_signatures"], [b"x" * 64, b"y" * 64])
+
+    def test_reordered_or_modified_document_is_rejected(self):
+        changed = deepcopy(self.acl)
+        changed[b"entries"].reverse()
+        with self.assertRaisesRegex(ValueError, "document digest"):
+            verify_document(changed, self.root)
+        changed = deepcopy(self.acl)
+        changed[b"entries"][2][b"main"][b"valid_signatures"].reverse()
+        with self.assertRaisesRegex(ValueError, "ACL signature"):
+            verify_document(document(changed[b"entries"]), self.root)
+
+    def test_untrusted_issuance_is_rejected(self):
+        unrelated = issue(OWNER, 9, self.member.public_key(), self.member, subject(OWNER, 9), ca=True)
+        from cryptography.exceptions import InvalidSignature
+        with self.assertRaises(InvalidSignature):
+            verify_direct_access_certificate(self.cert, unrelated)
+        with self.assertRaisesRegex(ValueError, "ACL signature"):
+            verify_document(self.acl, unrelated)
+        with self.assertRaisesRegex(ValueError, "CA certificate"):
+            verify_document(self.acl, self.cert)
+
+    def test_manifest_signature_and_authorized_member(self):
+        main = {b"path": [b"file"], b"user": MEMBER, b"type": 1}
+        sig = self.signer.sign(encode(main))
+        key = self.signer.public_key().public_bytes_raw()
+        verify_manifest_signature(main, sig, {MEMBER: key})
+        with self.assertRaisesRegex(ValueError, "not authorized"):
+            verify_manifest_signature(main, sig, {})
+        with self.assertRaisesRegex(ValueError, "manifest signature"):
+            verify_manifest_signature({**main, b"path": [b"other"]}, sig, {MEMBER: key})
+
+
+    def test_direct_member_write_grant_and_demotion(self):
+        root, member, revoked = deepcopy(self.acl[b"entries"])
+        active = entry(self.authority, {b"type": 2, b"id": b"M" * 8, b"user": MEMBER})
+        main = {b"path": [b"file"], b"user": MEMBER, b"type": 1}
+        sig = self.signer.sign(encode(main))
+        current = document([root, member, active])
+        verify_direct_member_manifest(main, sig, self.cert, current, self.root)
+        for snapshot in (
+            document([root, member]),
+            document([root, member, revoked]),
+            document([root, member, active, revoked]),
+        ):
+            with self.assertRaisesRegex(ValueError, "active write grant"):
+                verify_direct_member_manifest(main, sig, self.cert, snapshot, self.root)
+        withdrawn = entry(self.authority, {**member[b"main"], b"state": 2})
+        for snapshot in (document([root, withdrawn, active]), document([root, member, member, active])):
+            with self.assertRaisesRegex(ValueError, "active identity"):
+                verify_direct_member_manifest(main, sig, self.cert, snapshot, self.root)
+
+    def test_direct_member_manifest_uses_certificate_identity_and_file_key(self):
+        root, member, _ = deepcopy(self.acl[b"entries"])
+        active = entry(self.authority, {b"type": 2, b"id": b"M" * 8, b"user": MEMBER})
+        current = document([root, member, active])
+        claims_other = {b"path": [b"file"], b"user": OWNER, b"type": 1}
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            verify_direct_member_manifest(
+                claims_other, self.signer.sign(encode(claims_other)), self.cert, current, self.root,
+            )
+        main = {**claims_other, b"user": MEMBER}
+        with self.assertRaisesRegex(ValueError, "manifest signature"):
+            verify_direct_member_manifest(main, b"z" * 64, self.cert, current, self.root)
+        other_cert = issue(MEMBER, 17, self.authority.public_key(), self.authority, subject(OWNER, 9), ca=False)
+        with self.assertRaisesRegex(ValueError, "active identity"):
+            verify_direct_member_manifest(
+                main, self.signer.sign(encode(main)), other_cert, current, self.root,
+            )
+
+
+class AdvancedMembershipTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.owner = Identity.generate(b"owner")
+        cls.member = Identity.generate(b"member")
+        cls.authority, cls.enrollment = DirectAuthority.create(cls.owner, b"o" * 20)
+        cls.owner_key = AdvancedKey(cls.enrollment, cls.owner)
+        cls.member_certificate = cls.authority.access_cert(cls.member.user, cls.member.public_keys())
+        cls.granted = cls.authority.update_member(
+            cls.owner_key, cls.member.user, "write", [],
+            identity={b"name": cls.member.name, b"public_keys": cls.member.public_keys()},
+        )
+
+    def member_key(self):
+        return AdvancedKey(Enrollment(self.enrollment.root, self.member_certificate, self.granted), self.member)
+
+    def test_demotion_keeps_only_accepted_member_versions_in_the_tree(self):
+        key = self.member_key()
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "share"
+            root.mkdir()
+            store = Store(Path(directory) / "state")
+            self.addCleanup(store.close)
+            config = FolderConfig("member", "", root.name, str(root))
+            store.put_folder(config)
+            folder = Folder(config, store, b"m" * 20, key=key)
+            (root / "accepted").write_bytes(b"already synced")
+            (root / "unaccepted").write_bytes(b"only present locally")
+            folder.scan()
+            accepted = folder.records[(b"accepted",)].entry
+            unaccepted = folder.records[(b"unaccepted",)].entry
+            self.assertEqual(set(folder.tree().entries), {(b"accepted",), (b"unaccepted",)})
+
+            demoted = self.authority.update_member(key, key.user, "read", [accepted])
+            key.accept_acl(demoted)
+            self.assertEqual(set(folder.tree().entries), {(b"accepted",)})
+            self.assertFalse(folder.remote_wins(unaccepted))
+            self.assertEqual((root / "unaccepted").read_bytes(), b"only present locally")
+            with self.assertRaisesRegex(ValueError, "stale|revoked"):
+                key.accept_acl(self.granted)
+
+    def test_owner_updates_a_member_when_connecting_to_its_stale_acl(self):
+        member = self.member_key()
+        owner = AdvancedKey(Enrollment(self.enrollment.root, self.enrollment.access, self.granted), self.owner)
+        owner.accept_acl(self.authority.update_member(owner, member.user, "read", []))
+        nodes = [{b"id": ident, b"hash": entry[b"hash"]} for ident, entry in member.entries().items()]
+        remote_root = {b"acl_hash": member.acl[b"hash"]}
+
+        def deliver(channel, message):
+            if message[b"m"] == b"acl_entries":
+                member.accept_entries(message[b"list"])
+
+        tunnel = Mock()
+        tunnel.message.side_effect = deliver
+        tunnel.expect.side_effect = [{b"list": nodes}, {}, {b"acl_hash": owner.acl[b"hash"]}]
+        root = reconcile_acl(tunnel, b"test", owner, {b"m": b"get_root"}, remote_root)
+        self.assertEqual(root[b"acl_hash"], member.acl[b"hash"])
+        self.assertEqual(owner.acl, member.acl)
+        self.assertIsNone(member.signer)
+
+    def test_enrollment_accepts_signed_revocation_before_first_sync(self):
+        key = self.member_key()
+        revoked = self.authority.update_member(key, key.user, "revoked", [])
+        invitation = Invitation(key.share, b"i" * 20)
+        reply = {b"root_cert": self.enrollment.root, b"access_cert": self.member_certificate,
+                 b"acl": revoked[b"entries"]}
+        enrolled = AdvancedKey(Enrollment.approved(reply, invitation, self.member), self.member)
+        self.assertFalse(enrolled.active(enrolled.user))
+        self.assertIsNone(enrolled.signer)

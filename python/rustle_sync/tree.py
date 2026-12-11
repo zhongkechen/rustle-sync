@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Signed folder tree, path queries and version selection."""
+
+from collections import defaultdict
+from struct import pack
+
+from .codec import encode, sha
+from .filesystem import safe_name
+from .ignore import internal_name
+from .pieces import piece_bitmap
+
+
+EMPTY_ROOT = bytes(20)
+
+
+def is_sync_path(path):
+    return 1 <= len(path) <= 32 and all(safe_name(part) and not internal_name(part) for part in path)
+
+
+def newer(left, right, *, hash_fn=sha):
+    """Compare two signed versions according to the standard-share merge order."""
+    a, b = left[b"main"], right[b"main"]
+    if a[b"owner"] == b[b"owner"] and a.get(b"otime", 0) and b.get(b"otime", 0):
+        return a[b"otime"] > b[b"otime"]
+    if a[b"owner"] != b[b"owner"] and a[b"type"] == b[b"type"] == 1 and a[b"state"] != b[b"state"]:
+        if a.get(b"size") == b.get(b"size") == 0 and a.get(b"perm") == b.get(b"perm"):
+            return a[b"state"] == 2
+    return (a[b"time"], len(a.get(b"hash", b"")), hash_fn(encode(a))) > (
+        b[b"time"], len(b.get(b"hash", b"")), hash_fn(encode(b)),
+    )
+
+
+class Tree:
+    def __init__(self, entries, partials=None, *, hash_fn=sha, digest_size=20):
+        self.entries = entries
+        self.partials = partials or {}
+        self.hash_fn = hash_fn
+        self.digest_size = digest_size
+        self.empty_root = bytes(digest_size)
+        self.leaves = {path: hash_fn(encode(entry[b"main"])) for path, entry in entries.items()}
+        children = defaultdict(set)
+        for path in self.leaves:
+            for depth, part in enumerate(path):
+                children[path[:depth]].add(part)
+        nodes = set(self.leaves) | set(children)
+        hashes = {}
+        self.children = {}
+        for path in sorted(nodes, key=len, reverse=True):
+            leaf = self.leaves.get(path, b"")
+            descendants = {name: hashes[path + (name,)] for name in sorted(children.get(path, ()))}
+            self.children[path] = descendants
+            hashes[path] = hash_fn(leaf + hash_fn(b"".join(descendants.values()))) if descendants and leaf else (
+                hash_fn(b"".join(descendants.values())) if descendants else leaf
+            )
+        self.root = hashes.get((), self.empty_root)
+
+    def verify(self, verifier, root, *, sign_raw=False):
+        if self.root != root:
+            raise ValueError("Manifest differs from the advertised folder root")
+        for path, entry in self.entries.items():
+            payload = encode(entry[b"main"]) if sign_raw else self.leaves[path]
+            verifier.verify(entry[b"sig"], payload)
+
+    def availability(self):
+        bits = bytearray()
+        for path, entry in sorted(self.entries.items()):
+            main = entry[b"main"]
+            available = main[b"state"] == 1 and entry.get(b"have", 0) == main.get(b"npieces", 0)
+            partial = self.partials.get(path)
+            if partial and not available:
+                bits.append(4)
+                bits.extend(pack("<I", len(partial)))
+                bits.extend(self.hash_fn(piece_bitmap(main[b"npieces"], partial, padded=True))[:4])
+            else:
+                bits.append(1 if available else 2)
+        return (self.hash_fn(self.root + bits) if bits else self.hash_fn(b"")), bytes(bits)
+
+    def node(self, path, offset, limit):
+        children = self.children.get(path, {})
+        page = dict(list(children.items())[offset:offset + limit])
+        return {b"offset": offset, b"children": page, b"file": self.leaves.get(path, self.empty_root),
+                b"more": max(0, len(children) - offset - len(page))}
+
+    def query(self, paths):
+        requested = [tuple(value.strip(b"/").split(b"/")) if value.strip(b"/") else () for value in paths]
+        return [entry for path, entry in sorted(self.entries.items())
+                if any(path[:len(prefix)] == prefix for prefix in requested)]

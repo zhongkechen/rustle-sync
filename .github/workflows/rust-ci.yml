@@ -1,0 +1,45 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-compatibility:
+    name: Rust daemon with a Python peer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build and test Rust
+        working-directory: rust
+        run: |
+          cargo +stable fmt --check
+          cargo +stable test --locked
+          cargo +stable build --locked
+      - name: Install the Python peer and run mixed E2E cases
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
+          python -m venv "$RUNNER_TEMP/rustle-peer"
+          "$RUNNER_TEMP/rustle-peer/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+          if ! command -v chromium >/dev/null; then
+            browser="$(command -v google-chrome)"
+            mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
+            ln -s "$browser" "$RUNNER_TEMP/rustle-ci-bin/chromium"
+            export PATH="$RUNNER_TEMP/rustle-ci-bin:$PATH"
+          fi
+          python e2e/run.py --profile all \
+            --target "$PWD/rust/target/debug/rustle-sync" --peer "$RUNNER_TEMP/rustle-peer/bin/rustle-sync"

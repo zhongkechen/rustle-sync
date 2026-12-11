@@ -1,0 +1,2866 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Run and manage a persistent standard-share node."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import asdict, replace
+from ipaddress import IPv4Address, IPv6Address, ip_address
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import socketserver
+from threading import BoundedSemaphore, Event, RLock, Thread
+import time
+from time import localtime
+
+from cryptography.exceptions import InvalidSignature
+
+from .advanced import AdvancedKey
+from .advanced_service import AdvancedShares
+from .archive import DEFAULT_TTL, DAY_NS, retention_days
+from .bandwidth import RateLimiter, TransferInterrupted
+from .codec import decode, uint
+from .dht import (
+    DEFAULT_REFRESH_INTERVAL as DHT_REFRESH_INTERVAL,
+    DhtNode, dht_info_hash, expand_bootstrap_nodes,
+)
+from .filesystem import destination
+from .diagnostics import Diagnostics
+from .index import Folder, disk_stamp
+from .jobs import (
+    DEFAULT_SHARE_FILE_TTL, JOB_STATE_ERROR, JOB_STATE_EXPIRED, JOB_STATE_FINISHED,
+    JOB_STATE_SEEDING, JOB_STATE_VERSION, JOB_STATE_WAITING_COMMIT, JOB_STATE_WORKING,
+    JOB_TYPE_MASTER_SHARE_FILES, JOB_TYPE_SLAVE_SHARE_FILES, MAX_SHARE_FILE_TTL,
+    TransferJobRecord, deliver_received_files, encode_job_link, is_job_folder_id,
+    job_folder_id, job_id_from_folder_id, parse_job_link as parse_transfer_link,
+    source_files_modified, stage_source_paths, verify_downloaded_file,
+)
+from .lan import (
+    MODE_BOTH, PORT as LAN_PORT, discover, local_ipv4_addresses, local_ipv6_addresses,
+    network_snapshot, resolve_bind_interface, resolve_bind_interface6, validate_bind_interface,
+)
+from .master import (
+    MASTER_FOLDER_ID, build_device_info, build_folder_advertisement,
+    generate_identity, peer_id_base32, peer_id_from_base32,
+    read_bencode_file, read_master_directory, write_bencode_atomic,
+)
+from .nat import DEFAULT_LEASE_DURATION, NATPMP_PORT, PortMapper, SSDP_MULTICAST
+from .peer import accept_peer, sync_peer, sync_peer_connection
+from .protocol import (
+    DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
+    SocketWire, StandardKey,
+)
+from .relay import RelayPool
+from .schedule import rate, schedule_rules
+from .share_links import encode_folder_link, normalize_link_url
+from .store import FolderConfig, FileRecord, Store
+from .tracker import (
+    DEFAULT_CONFIG_REFRESH, DEFAULT_REFRESH_INTERVAL, TrackerClient,
+    format_host_port, normalize_endpoints, parse_host_port, serialize_endpoints,
+)
+from .tree import is_sync_path
+from .utp import UtpEndpoint
+from .watch import DirectoryWatcher
+
+
+log = logging.getLogger(__name__)
+CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
+
+
+class ManagementError(ValueError):
+    def __init__(self, message, *, status=400, code=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def endpoint(value, *, allow_zero=False):
+    text = value.strip()
+    if text.startswith("["):
+        host, separator, raw = text[1:].partition("]:")
+        if not separator or not host or not raw.isascii() or not raw.isdecimal():
+            raise ValueError("Expected an IPv4 address, [IPv6], or hostname and a port")
+        try:
+            IPv6Address(host.split("%", 1)[0])
+        except ValueError:
+            raise ValueError("Expected a valid IPv6 address in brackets") from None
+    else:
+        host, separator, raw = text.rpartition(":")
+        if not separator or not re.fullmatch(r"[a-zA-Z0-9._-]{1,253}", host) or not raw.isascii() or not raw.isdecimal():
+            raise ValueError("Expected an IPv4 address, [IPv6], or hostname and a port")
+    port = int(raw)
+    if not int(not allow_zero) <= port <= 65535:
+        raise ValueError("Port is out of range")
+    return host, port
+
+
+def host_list(hosts):
+    if isinstance(hosts, str):
+        hosts = hosts.split(",") if hosts else []
+    return tuple(dict.fromkeys(format_host_port(address, port) for address, port in map(endpoint, hosts)))
+
+
+class PeerHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        node = self.server.node
+        options = {"max_time_diff": node.sync_max_time_diff,
+                   "on_authenticated": node._on_incoming_authenticated, "on_closed": node._on_incoming_closed,
+                   **node._tunnel_compression_kwargs()}
+        try:
+            with node.track_socket(self.request, timeout=30) as wire:
+                prefix = wire.read(4)
+                if prefix == b"RESS":
+                    wire.prefix = prefix
+                    accept_peer(wire, node.get_share, node.peer_id, node.name.encode(),
+                                invitations=node.advanced, **options)
+                    return
+                if uint(prefix) != 44:
+                    raise ValueError("Invalid advanced TLS opening length")
+                hello = decode(wire.read(44))
+                folder = node.get_share(hello[b"share"]) if isinstance(hello, dict) else None
+                if folder is None or not isinstance(folder.key, AdvancedKey):
+                    raise ValueError("Unknown advanced share")
+            with folder.key.wrap_tls(self.request, server_side=True) as connection:
+                with node.track_socket(connection, timeout=30) as wire:
+                    accept_peer(wire, node.get_share, node.peer_id, node.name.encode(),
+                                secure_share=folder.key.share,
+                                reject_revoked=folder.key.revoked or not folder.key.active(connection.advanced_user),
+                                **options)
+        except (EOFError, OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature) as error:
+            log.debug("Closed incoming peer connection: %s", error)
+
+
+class PeerServer(socketserver.ThreadingTCPServer):
+    daemon_threads = False
+    allow_reuse_address = True
+
+    def __init__(self, address, node):
+        self.node = node
+        self._incoming = BoundedSemaphore(64)
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, PeerHandler)
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6 and self.server_address[0] in ("::", ""):
+            with suppress(OSError):
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+    def process_request(self, request, address):
+        if self._incoming.acquire(blocking=False):
+            try:
+                super().process_request(request, address)
+            except Exception:
+                self._incoming.release()
+                raise
+        else:
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self._incoming.release()
+
+
+def _parse_protocols(value, default):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        items = [part.strip().lower() for part in value.replace(",", ";").split(";") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = [str(part).strip().lower() for part in value if str(part).strip()]
+    else:
+        raise ValueError("Protocol list must be a semicolon-separated string or list")
+    return tuple(dict.fromkeys(items))
+
+
+class Node:
+    def __init__(self, store, config, *, network_snapshot_provider=None, utp_socket=None):
+        self.store = store
+        self.config = config
+        self.link_url = normalize_link_url(config.get("link_url", config.get("link_domain")))
+        self.lock = RLock()
+        self.stopping = Event()
+        self.changed = Event()
+        self.lan_wakeup = Event()
+        self.lan_reload = Event()
+        self.sockets = {}
+        self._active_incoming = {}
+        self.network_reloads = 0
+        self._network_snapshot_provider = network_snapshot_provider
+        self.peer_id = bytes.fromhex(store.setting("peer_id", secrets.token_hex(20)))
+        store.set_setting("peer_id", self.peer_id.hex())
+        self.name = store.setting("device_name", config.get("device_name", socket.gethostname()))
+        self.manual_paused = store.setting("paused", False)
+        self.paused = self.manual_paused
+        self.schedule_paused = False
+        self.download = RateLimiter()
+        self.upload = RateLimiter()
+        saved_rates = store.setting("transfer_rates", {})
+        self.rates = {field: rate(saved_rates.get(field, config.get(setting, 0))) or -1
+                      for field, setting in (("dlrate", "download_limit"), ("ulrate", "upload_limit"))}
+        schedule = store.setting("weekly_schedule", {"enabled": False, "rules": []})
+        self.schedule_enabled = schedule["enabled"]
+        self.rules = schedule_rules(schedule["rules"])
+        self.default_path = store.setting("folders_storage_path", config.get("folders_storage_path", str(Path.cwd())))
+        self.files_default_path = store.setting(
+            "files_default_path", config.get("files_default_path", self.default_path),
+        )
+        self.files_default_show_always = bool(store.setting("files_default_show_always", True))
+        self.share_file_ttl = int(store.setting("share_file_ttl", config.get("share_file_ttl", DEFAULT_SHARE_FILE_TTL)))
+        if self.share_file_ttl < 0 or self.share_file_ttl > MAX_SHARE_FILE_TTL:
+            raise ValueError(f"share_file_ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+        self.transfer_job_verify_downloaded_files = bool(config.get("transfer_job_verify_downloaded_files", True))
+        self.sync_trash_ttl = retention_days(store.setting("sync_trash_ttl", config.get("sync_trash_ttl", DEFAULT_TTL)))
+        self.archive_job = None
+        self.next_archive_cleanup = 0
+        self.interval = float(config.get("folder_rescan_interval", 3))
+        if not 0.1 <= self.interval <= 86400:
+            raise ValueError("folder_rescan_interval must be between 0.1 and 86400 seconds")
+        use_watcher = config.get("enable_file_system_notifications", True)
+        if not isinstance(use_watcher, bool):
+            raise ValueError("enable_file_system_notifications must be a boolean")
+        self.ignore_symlinks = config.get("ignore_symlinks", False)
+        if not isinstance(self.ignore_symlinks, bool):
+            raise ValueError("ignore_symlinks must be a boolean")
+        self.sync_extended_attributes = config.get("sync_extended_attributes", True)
+        if not isinstance(self.sync_extended_attributes, bool):
+            raise ValueError("sync_extended_attributes must be a boolean")
+        folder_defaults = config.get("folder_defaults", {})
+        if not isinstance(folder_defaults, dict):
+            raise ValueError("folder_defaults must be a JSON object")
+        self.lan_discovery_mode = config.get(
+            "lan_discovery_mode", folder_defaults.get("lan_discovery_mode", MODE_BOTH),
+        )
+        if type(self.lan_discovery_mode) is not int or not 0 <= self.lan_discovery_mode <= 3:
+            raise ValueError("lan_discovery_mode must be an integer from 0 to 3")
+        self.lan_port = config.get("lan_port", LAN_PORT)
+        if type(self.lan_port) is not int or not 1 <= self.lan_port <= 65535:
+            raise ValueError("lan_port must be a UDP port from 1 to 65535")
+        self.bind_interface = config.get("bind_interface")
+        if self.bind_interface is not None:
+            if not isinstance(self.bind_interface, str) or not self.bind_interface.strip():
+                raise ValueError("bind_interface must be a non-empty string")
+            self.bind_interface = self.bind_interface.strip()
+            validate_bind_interface(self.bind_interface)
+        self.max_parallel_peers = config.get("max_parallel_peers", 1)
+        if type(self.max_parallel_peers) is not int or not 1 <= self.max_parallel_peers <= 16:
+            raise ValueError("max_parallel_peers must be an integer from 1 to 16")
+        self.sync_max_time_diff = config.get("sync_max_time_diff", 0)
+        if type(self.sync_max_time_diff) is not int or self.sync_max_time_diff < 0:
+            raise ValueError("sync_max_time_diff must be a nonnegative integer")
+        self.default_use_tracker = bool(folder_defaults.get("use_tracker", False))
+        self.default_use_relay = bool(folder_defaults.get("use_relay", False))
+        self.default_use_dht = bool(folder_defaults.get("use_dht", config.get("use_dht", False)))
+        self.enable_dht = bool(config.get("enable_dht", True))
+        raw_dht_port = config.get("dht_port")
+        if raw_dht_port is not None:
+            if type(raw_dht_port) is not int or not 0 <= raw_dht_port <= 65535:
+                raise ValueError("dht_port must be a UDP port from 0 to 65535")
+        self._configured_dht_port = raw_dht_port
+        self.dht_refresh_interval = float(config.get("dht_refresh_interval", DHT_REFRESH_INTERVAL))
+        if self.dht_refresh_interval <= 0:
+            raise ValueError("dht_refresh_interval must be positive")
+        self.dht_query_timeout = float(config.get("dht_query_timeout", 2.0))
+        if self.dht_query_timeout <= 0:
+            raise ValueError("dht_query_timeout must be positive")
+        self.tracker_mode = config.get("tracker_mode", "lb")
+        if self.tracker_mode not in ("lb", "ha"):
+            raise ValueError("tracker_mode must be 'lb' or 'ha'")
+        self.tunnel_protocols = _parse_protocols(config.get("tunnel_protocols"), ("tcp", "utp", "relay"))
+        self.tracker_protocols = _parse_protocols(config.get("tracker_protocols"), ("utp", "tcp"))
+        self.tunnel_compress_stream = bool(config.get("tunnel_compress_stream", False))
+        self.tunnel_compress_delay_size = int(config.get("tunnel_compress_delay_size", DEFAULT_COMPRESS_DELAY_SIZE))
+        if self.tunnel_compress_delay_size < 1:
+            raise ValueError("tunnel_compress_delay_size must be positive")
+        self.tunnel_compress_delay_time = int(config.get("tunnel_compress_delay_time", DEFAULT_COMPRESS_DELAY_TIME))
+        if self.tunnel_compress_delay_time < 0:
+            raise ValueError("tunnel_compress_delay_time must be nonnegative")
+        self.compression_stats = {
+            "tx_frames": 0,
+            "rx_frames": 0,
+            "tx_raw_bytes": 0,
+            "tx_wire_bytes": 0,
+        }
+        self.enable_utp = bool(config.get("enable_utp", True)) and (
+            "utp" in self.tunnel_protocols or "utp" in self.tracker_protocols
+        )
+        self.sync_conf_url = config.get("sync_conf_url", config.get("config_url"))
+        if self.sync_conf_url is not None and (not isinstance(self.sync_conf_url, str) or not self.sync_conf_url.strip()):
+            raise ValueError("sync_conf_url must be a non-empty string")
+        self.config_refresh_interval = float(config.get("config_refresh_interval", DEFAULT_CONFIG_REFRESH))
+        if self.config_refresh_interval < 0:
+            raise ValueError("config_refresh_interval must be nonnegative")
+        self.tracker_refresh_interval = float(config.get("tracker_refresh_interval", DEFAULT_REFRESH_INTERVAL))
+        if self.tracker_refresh_interval <= 0:
+            raise ValueError("tracker_refresh_interval must be positive")
+        self.relay_fallback_delay = float(config.get("relay_fallback_delay", 5.0))
+        if self.relay_fallback_delay < 0:
+            raise ValueError("relay_fallback_delay must be nonnegative")
+        self.direct_upgrade_interval = float(config.get("direct_upgrade_interval", 10.0))
+        if self.direct_upgrade_interval < 0:
+            raise ValueError("direct_upgrade_interval must be nonnegative")
+        self.use_upnp = bool(config.get("use_upnp", False))
+        self.external_port = int(config.get("external_port", 0))
+        if not 0 <= self.external_port <= 65535:
+            raise ValueError("external_port must be a TCP port from 0 to 65535")
+        self.upnp_lease_duration = int(config.get("upnp_lease_duration", DEFAULT_LEASE_DURATION))
+        if self.upnp_lease_duration <= 0:
+            raise ValueError("upnp_lease_duration must be positive")
+        self.network_check_interval = float(config.get("network_check_interval", 5.0))
+        if self.network_check_interval < 0:
+            raise ValueError("network_check_interval must be nonnegative")
+        self._network_snapshot = self._read_network_snapshot()
+        self._next_network_check = (
+            time.monotonic() + self.network_check_interval if self.network_check_interval > 0 else 0.0
+        )
+        folder_config = config.get("folder_config", {})
+        if not isinstance(folder_config, dict):
+            raise ValueError("folder_config must be a JSON object")
+        trackers = normalize_endpoints(config.get("trackers", folder_config.get("trackers", ())))
+        relays = normalize_endpoints(config.get("relays", folder_config.get("relays", ())))
+        dht_conf_nodes = normalize_endpoints(folder_config.get("dht_nodes", ()))
+        if self.sync_conf_url:
+            cached_conf = self._load_sync_conf_cache(self.sync_conf_url)
+            if not trackers and cached_conf.get("trackers"):
+                trackers = cached_conf["trackers"]
+            if not relays and cached_conf.get("relays"):
+                relays = cached_conf["relays"]
+            if not dht_conf_nodes and cached_conf.get("dht_nodes"):
+                dht_conf_nodes = cached_conf["dht_nodes"]
+            if "config_refresh_interval" not in config and cached_conf.get("refresh", 0) > 0:
+                self.config_refresh_interval = float(cached_conf["refresh"])
+        self._sync_conf_trackers = trackers
+        self._sync_conf_relays = relays
+        self._sync_conf_dht_nodes = dht_conf_nodes
+        raw_dht_bootstrap = list(config.get("dht_bootstrap_nodes", ()))
+        raw_dht_bootstrap.extend(target for ep in dht_conf_nodes for target in ep.targets())
+        self._dht_bootstrap_nodes = expand_bootstrap_nodes(raw_dht_bootstrap)
+        self.dht_node_id = bytes.fromhex(store.setting("dht_node_id", secrets.token_hex(20)))
+        store.set_setting("dht_node_id", self.dht_node_id.hex())
+        self.folders = {}
+        self.advanced = AdvancedShares(self)
+        self.master_folder = None
+        self.transfer_jobs = {}
+        self.job_folders = {}
+        self.default_sync_level = int(store.setting("default_sync_level", 0))
+        if self.default_sync_level not in (0, 1, 2):
+            self.default_sync_level = 0
+        for raw_job in store.jobs():
+            try:
+                rec = TransferJobRecord.from_dict(raw_job)
+                self.transfer_jobs[rec.id] = rec
+            except (TypeError, KeyError, ValueError):
+                log.warning("Skipping corrupt transfer job record")
+        for folder_cfg in store.folders():
+            if not folder_cfg.key:
+                folder_obj = self.advanced.load(folder_cfg)
+                if folder_obj is not None:
+                    self.folders[folder_cfg.id] = folder_obj
+                continue
+            folder_obj = Folder(
+                folder_cfg, store, self.peer_id,
+                ignore_symlinks=self.ignore_symlinks,
+                sync_extended_attributes=self.sync_extended_attributes,
+            )
+            if folder_cfg.service and folder_cfg.id == MASTER_FOLDER_ID:
+                self.master_folder = folder_obj
+            elif folder_cfg.service and is_job_folder_id(folder_cfg.id):
+                jid = job_id_from_folder_id(folder_cfg.id)
+                if jid in self.transfer_jobs and self.transfer_jobs[jid].state in (JOB_STATE_WORKING, JOB_STATE_SEEDING):
+                    self.job_folders[jid] = folder_obj
+                else:
+                    store.remove_folder(folder_cfg.id)
+            else:
+                self.folders[folder_cfg.id] = folder_obj
+        self.discoveries = {}
+        self.tracker_peers = {}
+        self.dht_peers = {}
+        self.next_scan = {}
+        self.jobs = {}
+        self.directory_root = Path(config.get("directory_root", "/")).resolve()
+        self.peer_server = None
+        self.utp = None
+        self.udp_port = 0
+        self.dht = None
+        self.dht_port = 0
+        self.tracker = None
+        self.relay_pool = None
+        self.port_mapper = None
+        self.threads = []
+        self.diagnostics = Diagnostics(self)
+        self.store.diagnostic_event = self.diagnostics.safe_record
+        self._refresh_transfer_policy()
+        removed = set()
+        if self.master_folder is not None and self.master_folder.config.path:
+            _, _, ads = read_master_directory(Path(self.master_folder.config.path))
+            removed = self._removed_master_shares(ads)
+            self._apply_master_removals(removed)
+        for share in config.get("shared_folders", []):
+            material = StandardKey(share["secret"])
+            if material.share.hex() in removed:
+                continue
+            if not any(folder.key.share == material.share for folder in self.folders.values()):
+                self.add_folder(share["dir"], material, hosts=share.get("known_hosts", []),
+                                searchlan=share.get("search_lan", True),
+                                searchdht=share.get("use_dht", share.get("search_dht", self.default_use_dht)),
+                                usetracker=share.get("use_tracker", self.default_use_tracker),
+                                relay=share.get("use_relay_server", self.default_use_relay),
+                                override=share.get("overwrite_changes", material.is_ciphertext_only),
+                                deletetotrash=share.get("use_sync_trash", True),
+                                selective=share.get("selective_sync", False),
+                                placeholders=share.get("enable_placeholders", False), force=True)
+        if self.master_folder is None and (config.get("master_secret") or config.get("identity")):
+            self.init_master_folder(
+                secret=config.get("master_secret"),
+                identity_name=config.get("identity"),
+                hosts=config.get("master_hosts", ()),
+                searchlan=config.get("master_search_lan", True),
+                searchdht=config.get("master_use_dht", self.default_use_dht),
+                usetracker=config.get("master_use_tracker", self.default_use_tracker),
+                relay=config.get("master_use_relay", self.default_use_relay),
+            )
+        elif self.master_folder is not None:
+            self._publish_local_master_records()
+        listen_host = config.get("listening_address", "0.0.0.0")
+        listen_port = int(config.get("listening_port", 0))
+        if listen_host == "0.0.0.0" and config.get("enable_ipv6", True) and socket.has_ipv6:
+            try:
+                self.peer_server = PeerServer(("::", listen_port), self)
+            except OSError:
+                self.peer_server = PeerServer((listen_host, listen_port), self)
+        else:
+            self.peer_server = PeerServer((listen_host, listen_port), self)
+        self.peer_port = self.peer_server.server_address[1]
+        self.advertised_port = self.external_port or self.peer_port
+        if self.enable_utp:
+            utp_host = self.peer_server.server_address[0]
+            try:
+                self.utp = UtpEndpoint(
+                    (utp_host, self.peer_port),
+                    on_incoming=self.handle_utp_peer,
+                    enable_ipv6=self.peer_server.address_family == socket.AF_INET6,
+                    udp_socket=utp_socket,
+                )
+            except OSError:
+                try:
+                    self.utp = UtpEndpoint(
+                        (utp_host, 0),
+                        on_incoming=self.handle_utp_peer,
+                        enable_ipv6=self.peer_server.address_family == socket.AF_INET6,
+                        udp_socket=utp_socket,
+                    )
+                except OSError as exc:
+                    log.warning("uTP UDP listener unavailable: %s", exc)
+            if self.utp is not None:
+                self.udp_port = self.utp.port
+        if self.enable_dht:
+            saved_dht_nodes = store.setting("dht_nodes", [])
+            dht_kwargs = dict(
+                node_id=self.dht_node_id,
+                bootstrap_nodes=self._dht_bootstrap_nodes,
+                shares_provider=self.dht_shares,
+                on_peers=self.dht_discovered,
+                announce_port_provider=self._dht_announce_port,
+                implied_port="tcp" not in self.tunnel_protocols,
+                refresh_interval=self.dht_refresh_interval,
+                query_timeout=self.dht_query_timeout,
+                initial_nodes=saved_dht_nodes if isinstance(saved_dht_nodes, list) else (),
+            )
+            if self.utp is not None and self._configured_dht_port is None:
+                self.dht = DhtNode(utp_endpoint=self.utp, **dht_kwargs)
+            else:
+                dht_host = self.peer_server.server_address[0]
+                dht_bind_port = 0 if self._configured_dht_port is None else self._configured_dht_port
+                try:
+                    self.dht = DhtNode(bind_address=(dht_host, dht_bind_port), **dht_kwargs)
+                except OSError as exc:
+                    log.warning("DHT UDP listener unavailable: %s", exc)
+            if self.dht is not None:
+                self.dht_port = self.dht.port
+        self.relay_pool = RelayPool(self.peer_id, relays, on_incoming=self.handle_relayed_peer)
+        if trackers or self.sync_conf_url:
+            self.tracker = TrackerClient(
+                self.peer_id, self.advertised_port,
+                shares_provider=self.tracker_shares,
+                on_peers=self.tracker_discovered,
+                trackers=trackers,
+                mode=self.tracker_mode,
+                sync_conf_url=self.sync_conf_url,
+                config_refresh_interval=self.config_refresh_interval,
+                on_config_update=self._on_sync_conf_update,
+                refresh_interval=self.tracker_refresh_interval,
+                local_addr_provider=self._local_tracker_addr,
+                local_addrs_provider=self._local_tracker_addrs,
+                udp_port=self.udp_port,
+                utp_endpoint=self.utp if "utp" in self.tracker_protocols else None,
+                protocols=self.tracker_protocols,
+            )
+        if self.use_upnp:
+            ssdp_cfg = config.get("upnp_ssdp_address", SSDP_MULTICAST)
+            ssdp_addr = endpoint(ssdp_cfg) if isinstance(ssdp_cfg, str) else tuple(ssdp_cfg)
+            self.port_mapper = PortMapper(
+                self.peer_port,
+                external_port=self.external_port,
+                lease_duration=self.upnp_lease_duration,
+                local_ip_provider=self._local_nat_ipv4,
+                on_mapping_change=self._on_nat_mapping_change,
+                ssdp_addr=ssdp_addr,
+                natpmp_gateway=config.get("natpmp_gateway"),
+                natpmp_port=int(config.get("natpmp_port", NATPMP_PORT)),
+                timeout=float(config.get("upnp_timeout", 2.0)),
+            )
+        self.workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rustle-sync-sync")
+        self.watcher = None
+        if use_watcher:
+            try:
+                self.watcher = DirectoryWatcher()
+            except (AttributeError, OSError) as error:
+                log.warning("File notifications are unavailable; using periodic scans: %s", error)
+
+    def start(self):
+        self.threads = [
+            Thread(target=self.diagnostics.run, name="rustle-sync-diagnostics", daemon=True),
+            Thread(target=self.peer_server.serve_forever, name="rustle-sync-peer", daemon=True),
+            Thread(target=self.schedule, name="rustle-sync-scheduler", daemon=True),
+        ]
+        if self.config.get("lan_discovery", True):
+            self.threads.append(Thread(target=discover, args=(self,), name="rustle-sync-lan", daemon=True))
+        if self.tracker is not None:
+            self.threads.append(Thread(target=self.tracker.run, name="rustle-sync-tracker", daemon=True))
+        if self.dht is not None:
+            self.dht.start()
+        if self._has_relay_folder() and self.relay_pool.endpoints():
+            self.relay_pool.register_all()
+        if self.port_mapper is not None:
+            self.port_mapper.start()
+        if self.watcher is not None:
+            self.threads.append(Thread(target=self.watcher.run, args=(self.stopping, self.files_changed),
+                                       name="rustle-sync-files", daemon=True))
+        for thread in self.threads:
+            thread.start()
+
+    def close(self):
+        with self.advanced.approvals:
+            self.stopping.set()
+            self.advanced.approvals.notify_all()
+        self.changed.set()
+        if self.port_mapper is not None:
+            self.port_mapper.close()
+        if self.tracker is not None:
+            self.tracker.stop()
+        if self.dht is not None:
+            with suppress(Exception):
+                self.store.set_setting("dht_nodes", self.dht.routing.export_nodes())
+            self.dht.stop()
+        if self.relay_pool is not None:
+            self.relay_pool.close()
+        if self.threads:
+            self.peer_server.shutdown()
+        self.interrupt_peers()
+        self.peer_server.server_close()
+        for thread in self.threads:
+            thread.join()
+        self.workers.shutdown(wait=True, cancel_futures=True)
+        if self.utp is not None:
+            self.utp.close()
+        if self.watcher is not None:
+            self.watcher.close()
+
+    @contextmanager
+    def track_socket(self, connection, *, timeout=15):
+        cancelled = Event()
+        with self.lock:
+            if self.stopping.is_set() or self.paused:
+                raise TransferInterrupted("Synchronization is paused or stopping")
+            self.sockets[connection] = cancelled
+        try:
+            yield SocketWire(connection, timeout, download=self.download, upload=self.upload, cancelled=cancelled)
+        except (OSError, EOFError):
+            if cancelled.is_set():
+                raise TransferInterrupted("Peer transfer interrupted") from None
+            raise
+        finally:
+            with self.lock:
+                self.sockets.pop(connection)
+
+    def interrupt_peers(self):
+        with self.lock:
+            for connection, cancelled in self.sockets.items():
+                cancelled.set()
+                with suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
+            self.download.wake()
+            self.upload.wake()
+
+    def _all_folders(self):
+        items = list(self.folders.values())
+        if self.master_folder is not None:
+            items.append(self.master_folder)
+        items.extend(self.job_folders.values())
+        return items
+
+    def get_share(self, share):
+        with self.lock:
+            if self.paused:
+                return None
+            now_ts = time.time()
+            for folder in self._all_folders():
+                if not folder.config.path or folder.config.paused or folder.key.share != share:
+                    continue
+                if folder.config.service and is_job_folder_id(folder.config.id):
+                    job = self.transfer_jobs.get(job_id_from_folder_id(folder.config.id))
+                    if job is None or job.state not in (JOB_STATE_WORKING, JOB_STATE_SEEDING):
+                        continue
+                    if job.expiration > 0 and now_ts > job.expiration:
+                        continue
+                return folder
+            return None
+
+    def lan_shares(self):
+        with self.lock:
+            if self.paused:
+                return []
+            return [folder.key.share for folder in self._all_folders()
+                    if folder.config.path and folder.config.searchlan and not folder.config.paused
+                    and not getattr(folder.key, "revoked", False)] + self.advanced.discovery_shares(tracker=False)
+
+    def tracker_shares(self):
+        with self.lock:
+            if self.paused:
+                return []
+            return [folder.key.share for folder in self._all_folders()
+                    if folder.config.path and folder.config.usetracker and not folder.config.paused
+                    and not getattr(folder.key, "revoked", False)] + self.advanced.discovery_shares(tracker=True)
+
+    def dht_shares(self):
+        with self.lock:
+            if self.paused:
+                return []
+            return [folder.key.share for folder in self._all_folders()
+                    if folder.config.path and folder.config.searchdht and not folder.config.paused]
+
+    def _dht_announce_port(self):
+        if "tcp" in self.tunnel_protocols:
+            return self.advertised_port
+        return self.udp_port or self.advertised_port
+
+    def _is_self_endpoint(self, address):
+        with suppress(ValueError):
+            host, port = parse_host_port(address)
+            own_ports = {p for p in (self.peer_port, self.advertised_port, self.udp_port) if p > 0}
+            if port not in own_ports:
+                return False
+            ip_obj = ip_address(host.split("%", 1)[0])
+            ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+            if ip_obj.is_loopback:
+                return True
+            if str(ip_obj) in local_ipv4_addresses() or str(ip_obj) in local_ipv6_addresses():
+                return True
+        return False
+
+    def dht_discovered(self, info_hash, addresses):
+        if not addresses:
+            return
+        with self.lock:
+            if self.paused:
+                return
+            matching = [
+                folder for folder in self._all_folders()
+                if folder.config.path and folder.config.searchdht and not folder.config.paused
+                and dht_info_hash(folder.key.share) == info_hash
+            ]
+        if not matching:
+            return
+        filtered = [addr for addr in dict.fromkeys(addresses) if not self._is_self_endpoint(addr)]
+        if not filtered:
+            return
+        now = time.monotonic()
+        for folder in matching:
+            should_rescan = False
+            with self.lock:
+                peers = self.dht_peers.setdefault(folder.config.id, {})
+                peers = {host: seen for host, seen in peers.items() if now - seen < 1800}
+                self.dht_peers[folder.config.id] = peers
+                for addr in filtered:
+                    prev = peers.get(addr, 0.0)
+                    if len(peers) < 256 or addr in peers:
+                        peers[addr] = now
+                        if prev == 0.0 or now - prev >= 30:
+                            should_rescan = True
+            if self._reset_host_backoff(folder, filtered):
+                should_rescan = True
+            if self.utp is not None and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols:
+                for addr in filtered:
+                    with suppress(ValueError):
+                        u_host, u_port = parse_host_port(addr)
+                        self.utp.punch(u_host, u_port)
+            if should_rescan:
+                self.rescan(folder.config.id)
+
+    def _has_relay_folder(self):
+        with self.lock:
+            return any(
+                folder.config.path and folder.config.relay and not folder.config.paused
+                for folder in self._all_folders()
+            )
+
+    def _local_nat_ipv4(self):
+        if self.bind_interface:
+            with suppress(ValueError):
+                ip = resolve_bind_interface(self.bind_interface)
+                if ip:
+                    return str(IPv4Address(ip))
+        listen_ip = self.config.get("listening_address", "0.0.0.0")
+        try:
+            addr = ip_address(listen_ip)
+            if addr.version == 4 and not addr.is_unspecified:
+                return str(addr)
+        except ValueError:
+            pass
+        return None
+
+    def _on_nat_mapping_change(self, mapping):
+        with self.lock:
+            self.advertised_port = mapping.external_port if mapping is not None else (self.external_port or self.peer_port)
+            adv_port = self.advertised_port
+        if self.tracker is not None:
+            self.tracker.listen_port = adv_port
+            self.tracker.reload_network()
+        if self.dht is not None:
+            self.dht.reload_network()
+
+    def _local_tracker_addr(self):
+        port = self.advertised_port
+        if self.bind_interface:
+            with suppress(ValueError):
+                ip = resolve_bind_interface(self.bind_interface)
+                if ip:
+                    return str(IPv4Address(ip)), port
+            with suppress(ValueError):
+                ip6 = resolve_bind_interface6(self.bind_interface)
+                if ip6 is not None:
+                    return ip6[0], port
+        listen_ip = self.config.get("listening_address", "0.0.0.0")
+        try:
+            addr = ip_address(listen_ip.split("%", 1)[0])
+            if not addr.is_unspecified:
+                return str(addr), port
+        except ValueError:
+            pass
+        return None
+
+    def _local_tracker_addrs(self):
+        extras = []
+        mapping = self.port_mapper.mapping if self.port_mapper is not None else None
+        if mapping is not None:
+            extras.append((mapping.external_ip, mapping.external_port))
+        if self._local_tracker_addr() is not None:
+            return tuple(dict.fromkeys(extras))
+        port = self.advertised_port
+        addrs = [(ip, port) for ip in local_ipv4_addresses()]
+        addrs.extend((ip6, port) for ip6 in local_ipv6_addresses())
+        addrs.extend(extras)
+        return tuple(dict.fromkeys(addrs))
+
+    def _read_network_snapshot(self):
+        try:
+            if self._network_snapshot_provider is not None:
+                return tuple(self._network_snapshot_provider())
+            return network_snapshot(bind_interface=self.bind_interface)
+        except Exception:
+            log.debug("Could not inspect local network interfaces", exc_info=True)
+            return ()
+
+    def reload_network(self):
+        """Reload LAN sockets, Tracker/Relay connections, and peer retry timers after a network change."""
+        snapshot = self._read_network_snapshot()
+        with self.lock:
+            self._network_snapshot = snapshot
+            self.network_reloads += 1
+            folders = list(self.folders.values())
+        for folder in folders:
+            with folder.lock:
+                for peer in folder.peers.values():
+                    peer.pop("retry_at", None)
+                    peer.pop("failures", None)
+        self.lan_reload.set()
+        self.lan_wakeup.set()
+        if self.tracker is not None:
+            self.tracker.reload_network()
+        if self.dht is not None:
+            self.dht.reload_network()
+        if self.relay_pool is not None:
+            self.relay_pool.reload_network(register=self._has_relay_folder())
+        if self.port_mapper is not None:
+            self.port_mapper.reload_network()
+        self.rescan()
+        log.info("Reloaded network discovery state (interfaces=%d)", len(snapshot))
+
+    def _load_sync_conf_cache(self, url):
+        cache = self.store.setting("sync_conf_cache", {})
+        if not isinstance(cache, dict):
+            return {}
+        entry = cache.get(url)
+        if not isinstance(entry, dict):
+            return {}
+        result = {}
+        try:
+            if "trackers" in entry:
+                result["trackers"] = normalize_endpoints(entry["trackers"])
+            if "relays" in entry:
+                result["relays"] = normalize_endpoints(entry["relays"])
+            if "dht_nodes" in entry:
+                result["dht_nodes"] = normalize_endpoints(entry["dht_nodes"])
+            if "refresh" in entry and isinstance(entry["refresh"], (int, float)) and entry["refresh"] > 0:
+                result["refresh"] = int(entry["refresh"])
+        except ValueError:
+            return {}
+        return result
+
+    def _save_sync_conf_cache(self, url, trackers, relays, refresh=None, dht_nodes=()):
+        with self.lock:
+            cache = self.store.setting("sync_conf_cache", {})
+            if not isinstance(cache, dict):
+                cache = {}
+            record = {
+                "trackers": serialize_endpoints(trackers),
+                "relays": serialize_endpoints(relays),
+                "updated_at": int(time.time()),
+            }
+            if dht_nodes:
+                record["dht_nodes"] = serialize_endpoints(dht_nodes)
+            if refresh is not None and refresh > 0:
+                record["refresh"] = int(refresh)
+            cache = {**cache, url: record}
+            self.store.set_setting("sync_conf_cache", cache)
+
+    def _on_sync_conf_update(self, parsed):
+        with self.lock:
+            if "trackers" in parsed and parsed["trackers"]:
+                self._sync_conf_trackers = parsed["trackers"]
+            if "relays" in parsed and parsed["relays"]:
+                self._sync_conf_relays = parsed["relays"]
+            if "dht_nodes" in parsed and parsed["dht_nodes"]:
+                self._sync_conf_dht_nodes = parsed["dht_nodes"]
+            trackers = self._sync_conf_trackers
+            relays = self._sync_conf_relays
+            dht_nodes = self._sync_conf_dht_nodes
+            refresh = parsed.get("refresh")
+        if "relays" in parsed and self.relay_pool is not None:
+            self.relay_pool.set_endpoints(relays, register=self._has_relay_folder())
+        if "dht_nodes" in parsed and dht_nodes and self.dht is not None:
+            targets = [target for ep in dht_nodes for target in ep.targets()]
+            self.dht.add_bootstrap_nodes(targets)
+        if self.sync_conf_url:
+            self._save_sync_conf_cache(self.sync_conf_url, trackers, relays, refresh=refresh, dht_nodes=dht_nodes)
+        self.rescan()
+
+    def _close_tracked_sockets(self, sockets):
+        for sock in sockets:
+            with self.lock:
+                cancelled = self.sockets.get(sock)
+            if cancelled is not None:
+                cancelled.set()
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                sock.close()
+
+    def _on_incoming_authenticated(self, folder, pid_hex, transport, sock):
+        key = (folder.config.id, pid_hex)
+        to_close = []
+        now = time.monotonic()
+        is_direct = transport in ("tcp", "utp")
+        with self.lock:
+            entries = self._active_incoming.setdefault(key, [])
+            if not is_direct:
+                if any(kind in ("tcp", "utp") for kind, _ in entries):
+                    return False
+                entries.append((transport, sock))
+            else:
+                remaining = []
+                for kind, existing in entries:
+                    if kind == "relay":
+                        to_close.append(existing)
+                    else:
+                        remaining.append((kind, existing))
+                remaining.append((transport, sock))
+                self._active_incoming[key] = remaining
+                bucket = self.tracker_peers.get(folder.config.id, {})
+                with suppress(ValueError):
+                    pid_bytes = bytes.fromhex(pid_hex)
+                    if pid_bytes in bucket:
+                        bucket[pid_bytes]["direct_ok_at"] = now
+        if is_direct:
+            with folder.lock:
+                relay_entry = folder.peers.get(f"relay:{pid_hex}")
+                if relay_entry and relay_entry.get("online"):
+                    relay_entry["online"] = False
+                    relay_entry["upgraded"] = True
+                    relay_entry["lastseen"] = int(time.time())
+            if to_close:
+                self._close_tracked_sockets(to_close)
+        return True
+
+    def _on_incoming_closed(self, folder, pid_hex, transport, sock):
+        key = (folder.config.id, pid_hex)
+        now = time.monotonic()
+        with self.lock:
+            entries = self._active_incoming.get(key)
+            if entries:
+                remaining = [(kind, existing) for kind, existing in entries if existing is not sock]
+                if remaining:
+                    self._active_incoming[key] = remaining
+                else:
+                    self._active_incoming.pop(key, None)
+            if transport in ("tcp", "utp"):
+                bucket = self.tracker_peers.get(folder.config.id, {})
+                with suppress(ValueError):
+                    pid_bytes = bytes.fromhex(pid_hex)
+                    if pid_bytes in bucket:
+                        bucket[pid_bytes]["direct_ok_at"] = now
+
+    def _retire_relayed_peer(self, folder, pid_hex, *, direct_host=None):
+        """Close active relayed sessions for a peer once direct TCP succeeds."""
+        key = (folder.config.id, pid_hex)
+        to_close = []
+        with self.lock:
+            entries = self._active_incoming.get(key)
+            if entries:
+                remaining = []
+                for kind, existing in entries:
+                    if kind == "relay":
+                        to_close.append(existing)
+                    else:
+                        remaining.append((kind, existing))
+                if remaining:
+                    self._active_incoming[key] = remaining
+                else:
+                    self._active_incoming.pop(key, None)
+        with folder.lock:
+            relay_entry = folder.peers.get(f"relay:{pid_hex}")
+            if relay_entry and relay_entry.get("online"):
+                relay_entry["online"] = False
+                relay_entry["upgraded"] = True
+                if direct_host:
+                    relay_entry["upgraded_to"] = direct_host
+                relay_entry["lastseen"] = int(time.time())
+        if to_close:
+            log.info("Upgraded peer %s on folder %s from relay to direct TCP", pid_hex, folder.config.id)
+            self._close_tracked_sockets(to_close)
+
+    def _reset_host_backoff(self, folder, hosts):
+        cleared = False
+        with folder.lock:
+            for host in hosts:
+                entry = folder.peers.get(host)
+                if entry and (entry.get("retry_at", 0) > 0 or entry.get("failures", 0) > 0):
+                    entry.pop("retry_at", None)
+                    entry.pop("failures", None)
+                    cleared = True
+        return cleared
+
+    def tracker_discovered(self, share, peers, external_addr=None):
+        self.advanced.record_discovery(share, tuple(
+            address for item in peers if item.peer_id != self.peer_id for address in item.candidate_hosts
+        ), tracker=True)
+        folder = self.get_share(share)
+        if folder is None or not folder.config.usetracker:
+            return
+        now = time.monotonic()
+        should_rescan = False
+        reset_hosts = []
+        punch_targets = []
+        with self.lock:
+            bucket = self.tracker_peers.setdefault(folder.config.id, {})
+            bucket = {pid: info for pid, info in bucket.items() if now - info["seen"] < 600}
+            self.tracker_peers[folder.config.id] = bucket
+            for item in peers:
+                if item.peer_id == self.peer_id:
+                    continue
+                hosts = item.candidate_hosts
+                utp_hosts = item.utp_addresses
+                existing = bucket.get(item.peer_id)
+                if existing is None:
+                    bucket[item.peer_id] = {
+                        "hosts": hosts,
+                        "utp_hosts": utp_hosts,
+                        "seen": now,
+                        "first_seen": now,
+                        "direct_ok_at": 0.0,
+                    }
+                    reset_hosts.extend(hosts)
+                    reset_hosts.extend(f"utp:{u}" for u in utp_hosts)
+                    punch_targets.extend(utp_hosts)
+                    should_rescan = True
+                else:
+                    merged = tuple(dict.fromkeys((*hosts, *existing["hosts"])))
+                    merged_utp = tuple(dict.fromkeys((*utp_hosts, *existing.get("utp_hosts", ()))))
+                    if merged != existing["hosts"] or merged_utp != existing.get("utp_hosts", ()):
+                        should_rescan = True
+                    existing["hosts"] = merged
+                    existing["utp_hosts"] = merged_utp
+                    existing["seen"] = now
+                    reset_hosts.extend(hosts)
+                    reset_hosts.extend(f"utp:{u}" for u in utp_hosts)
+                    punch_targets.extend(utp_hosts)
+        if punch_targets and self.utp is not None and "utp" in self.tunnel_protocols:
+            for target in dict.fromkeys(punch_targets):
+                with suppress(ValueError):
+                    u_host, u_port = parse_host_port(target)
+                    self.utp.punch(u_host, u_port)
+        if reset_hosts and self._reset_host_backoff(folder, reset_hosts):
+            should_rescan = True
+        if should_rescan:
+            self.rescan(folder.config.id)
+
+    def _tunnel_compression_kwargs(self):
+        return {
+            "compress_stream": self.tunnel_compress_stream,
+            "compress_delay_size": self.tunnel_compress_delay_size,
+            "compress_delay_time": self.tunnel_compress_delay_time,
+            "on_tunnel_stats": self._record_tunnel_stats,
+        }
+
+    def _record_tunnel_stats(self, tunnel):
+        self.diagnostics.tunnel_completed(tunnel)
+        with self.lock:
+            self.compression_stats["tx_frames"] += tunnel.compressed_tx_frames
+            self.compression_stats["rx_frames"] += tunnel.compressed_rx_frames
+            self.compression_stats["tx_raw_bytes"] += tunnel.compressed_tx_raw_bytes
+            self.compression_stats["tx_wire_bytes"] += tunnel.compressed_tx_wire_bytes
+
+    def handle_utp_peer(self, sock, peer_addr):
+        if self.stopping.is_set() or not self.peer_server._incoming.acquire(blocking=False):
+            with suppress(OSError):
+                sock.close()
+            return
+
+        def worker():
+            try:
+                with sock, self.track_socket(sock, timeout=30) as wire:
+                    accept_peer(
+                        wire, self.get_share, self.peer_id, self.name.encode(),
+                        max_time_diff=self.sync_max_time_diff,
+                        peer_address=format_host_port(peer_addr[0], peer_addr[1]),
+                        ifp=100,
+                        transport="utp",
+                        on_authenticated=self._on_incoming_authenticated,
+                        on_closed=self._on_incoming_closed,
+                        **self._tunnel_compression_kwargs(),
+                    )
+            except (EOFError, OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature) as error:
+                log.debug("Closed incoming uTP peer %s:%d: %s", peer_addr[0], peer_addr[1], error)
+            finally:
+                self.peer_server._incoming.release()
+
+        Thread(target=worker, name=f"rustle-sync-utp-peer-{peer_addr[0]}:{peer_addr[1]}", daemon=True).start()
+
+    def handle_relayed_peer(self, sock, remote_peer_id, relay_endpoint):
+        if self.stopping.is_set() or not self.peer_server._incoming.acquire(blocking=False):
+            with suppress(OSError):
+                sock.close()
+            return
+
+        def worker():
+            try:
+                with sock, self.track_socket(sock, timeout=30) as wire:
+                    accept_peer(
+                        wire, self.get_share, self.peer_id, self.name.encode(),
+                        max_time_diff=self.sync_max_time_diff,
+                        peer_address=f"relay:{relay_endpoint.key}",
+                        ifp=10000,
+                        on_authenticated=self._on_incoming_authenticated,
+                        on_closed=self._on_incoming_closed,
+                        **self._tunnel_compression_kwargs(),
+                    )
+            except (EOFError, OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature) as error:
+                log.debug("Closed incoming relayed peer %s: %s", remote_peer_id.hex(), error)
+            finally:
+                self.peer_server._incoming.release()
+
+        Thread(target=worker, name=f"rustle-sync-relayed-{remote_peer_id.hex()[:8]}", daemon=True).start()
+
+    def discovered(self, share, address, *, peer_id=None):
+        self.advanced.record_discovery(share, (address,), tracker=False)
+        folder = self.get_share(share)
+        if folder is not None and folder.config.searchlan:
+            with self.lock:
+                peers = self.discoveries.setdefault(folder.config.id, {})
+                now = time.monotonic()
+                previous = peers.get(address, 0)
+                self.discoveries[folder.config.id] = {key: seen for key, seen in peers.items() if now - seen < 30}
+                if len(self.discoveries[folder.config.id]) < 128 or address in peers:
+                    self.discoveries[folder.config.id][address] = now
+            cleared = self._reset_host_backoff(folder, (address,))
+            if now - previous >= 30 or cleared:
+                self.rescan(folder.config.id)
+
+    def schedule(self):
+        while not self.stopping.is_set():
+            self.changed.clear()
+            now = time.monotonic()
+            wait = min(1, self.interval)
+            should_reload_network = False
+            if self.network_check_interval > 0:
+                if now >= self._next_network_check:
+                    self._next_network_check = now + self.network_check_interval
+                    current_snapshot = self._read_network_snapshot()
+                    with self.lock:
+                        if current_snapshot != self._network_snapshot:
+                            should_reload_network = True
+                wait = min(wait, max(0.05, self._next_network_check - now))
+            if should_reload_network:
+                self.reload_network()
+                continue
+            with self.lock:
+                self._refresh_transfer_policy()
+                if (self.sync_trash_ttl and now >= self.next_archive_cleanup
+                        and (self.archive_job is None or self.archive_job.done())):
+                    self.next_archive_cleanup = now + 3600
+                    self.archive_job = self.workers.submit(self.expire_archives)
+                for fid, job in list(self.jobs.items()):
+                    if job.done():
+                        self.jobs.pop(fid)
+                        if job.exception() is not None:
+                            log.error("Folder worker failed", exc_info=job.exception())
+                if not self.paused:
+                    for fid in self.advanced.configs.keys() - self.folders.keys() - self.jobs.keys():
+                        if self.advanced.state[fid].get(b"invite") and now >= self.next_scan.get(fid, 0):
+                            self.next_scan[fid] = now + self.interval
+                            self.jobs[fid] = self.workers.submit(self.advanced.poll, fid)
+                    active_pairs = list(self.folders.items())
+                    if self.master_folder is not None:
+                        active_pairs.append((MASTER_FOLDER_ID, self.master_folder))
+                    for jfolder in self.job_folders.values():
+                        active_pairs.append((jfolder.config.id, jfolder))
+                    for fid, folder in active_pairs:
+                        if not folder.config.path or folder.config.paused or fid in self.jobs:
+                            continue
+                        remaining = self.next_scan.get(fid, 0) - now
+                        if remaining > 0:
+                            wait = min(wait, remaining)
+                            continue
+                        self.next_scan[fid] = now + self.interval
+                        self.jobs[fid] = self.workers.submit(self.sync_folder, folder)
+                if self.job_folders:
+                    wait = min(wait, 0.5)
+            self._check_transfer_jobs()
+            self.changed.wait(wait)
+
+    def sync_folder(self, folder):
+        advanced = isinstance(folder.key, AdvancedKey)
+        if advanced and (folder.key.revoked or not folder.key.active(folder.key.user)):
+            return
+        try:
+            with folder.receive_lock:
+                config = folder.config
+                if not config.path or config.paused or self.paused or self.stopping.is_set():
+                    return
+                watcher = self.watcher
+                try:
+                    with watcher.scan(config.id) if watcher is not None else nullcontext() as watch:
+                        folder.scan(watch)
+                    if not self.paused and self.download.limit != 0:
+                        folder.finish_cached()
+                finally:
+                    if watcher is not None and (folder.config.path != config.path or folder.config.paused):
+                        watcher.forget(config.id)
+        except (OSError, ValueError) as error:
+            with folder.lock:
+                folder.error = str(error)
+            return
+        with self.lock:
+            addresses = dict.fromkeys(config.hosts if config.usehosts else ())
+            now = time.monotonic()
+            if config.searchlan:
+                addresses.update(dict.fromkeys(host for host, seen in self.discoveries.get(config.id, {}).items()
+                                               if now - seen < 30))
+            if config.searchdht:
+                addresses.update(dict.fromkeys(host for host, seen in self.dht_peers.get(config.id, {}).items()
+                                               if now - seen < 1800))
+            tracker_snapshot = {}
+            host_owner = {}
+            if config.usetracker:
+                for pid, info in self.tracker_peers.get(config.id, {}).items():
+                    if now - info["seen"] < 600:
+                        tracker_snapshot[pid] = dict(info)
+                        pid_hex = pid.hex()
+                        for h in info["hosts"]:
+                            host_owner.setdefault(h, pid_hex)
+                        addresses.update(dict.fromkeys(info["hosts"]))
+        eligible = []
+        now = time.monotonic()
+        allow_tcp = "tcp" in self.tunnel_protocols
+        allow_utp = not advanced and "utp" in self.tunnel_protocols and self.utp is not None
+        with folder.lock:
+            has_relayed_peer = any(
+                peer.get("online") and peer.get("transport") == "relay"
+                for peer in folder.peers.values()
+            )
+            if allow_tcp:
+                for host in addresses:
+                    previous = folder.peers.get(host, {})
+                    retry_at = previous.get("retry_at", 0)
+                    if has_relayed_peer and self.direct_upgrade_interval > 0 and retry_at > now + self.direct_upgrade_interval:
+                        retry_at = now + self.direct_upgrade_interval
+                        previous["retry_at"] = retry_at
+                    if retry_at <= now:
+                        eligible.append(host)
+
+        direct_peer_ids = set()
+        tcp_failed_hosts = []
+
+        def sync_one(host):
+            if self.stopping.is_set() or self.paused or config != folder.config:
+                return False, "", None
+            address, port = endpoint(host)
+            with folder.lock:
+                previous = folder.peers.get(host, {})
+            try:
+                peer = sync_peer(
+                    folder, address, port, self.name.encode(),
+                    track=self.track_socket, max_time_diff=self.sync_max_time_diff,
+                    **self._tunnel_compression_kwargs(),
+                )
+            except TransferInterrupted:
+                return False, None, None
+            except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
+                err = str(exc) or type(exc).__name__
+                count = previous.get("failures", 0) + 1
+                backoff = min(60, 2 ** min(count, 6))
+                if has_relayed_peer and self.direct_upgrade_interval > 0:
+                    backoff = min(backoff, self.direct_upgrade_interval)
+                with folder.lock:
+                    folder.peers[host] = {**previous, "online": False, "error": err, "failures": count,
+                                          "retry_at": time.monotonic() + backoff}
+                log.debug("Peer %s: %s", host, err)
+                return False, err, None
+            with folder.lock:
+                folder.peers[host] = {"id": peer, "online": True, "lastseen": int(time.time()), "transport": "tcp"}
+                folder.last_sync = int(time.time())
+            self._retire_relayed_peer(folder, peer, direct_host=host)
+            return True, "", peer
+
+        error = ""
+        connected = False
+        if self.max_parallel_peers > 1 and len(eligible) > 1:
+            workers = min(self.max_parallel_peers, len(eligible))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rustle-sync-peer-sync") as pool:
+                futures = [pool.submit(sync_one, host) for host in eligible]
+                for future in futures:
+                    ok, err, pid_hex = future.result()
+                    if ok:
+                        connected = True
+                        if pid_hex:
+                            direct_peer_ids.add(pid_hex)
+                    elif err:
+                        error = err
+                for host, future in zip(eligible, futures):
+                    if not future.result()[0]:
+                        tcp_failed_hosts.append(host)
+        else:
+            for host in eligible:
+                if self.stopping.is_set() or self.paused or config != folder.config:
+                    break
+                owner_pid = host_owner.get(host)
+                if owner_pid and owner_pid in direct_peer_ids:
+                    continue
+                ok, err, pid_hex = sync_one(host)
+                if err is None:
+                    break
+                if ok:
+                    connected = True
+                    if pid_hex:
+                        direct_peer_ids.add(pid_hex)
+                else:
+                    tcp_failed_hosts.append(host)
+                    if err:
+                        error = err
+
+        # Try direct uTP v1 (including Tracker utp_list NAT hole punching) for peers not yet synced via TCP.
+        if (
+            allow_utp
+            and not self.stopping.is_set()
+            and not self.paused
+            and config == folder.config
+        ):
+            utp_candidates = []
+            utp_owner = {}
+            for pid_bytes, info in tracker_snapshot.items():
+                pid_hex = pid_bytes.hex()
+                if pid_hex in direct_peer_ids:
+                    continue
+                with folder.lock:
+                    inc = folder.peers.get(f"incoming:{pid_hex}", {})
+                    inc_direct = bool(inc.get("online") and inc.get("transport") in ("tcp", "utp"))
+                if inc_direct:
+                    connected = True
+                    direct_peer_ids.add(pid_hex)
+                    continue
+                for u_host in info.get("utp_hosts", ()):
+                    utp_candidates.append(u_host)
+                    utp_owner.setdefault(u_host, pid_hex)
+            extra_utp = addresses if not allow_tcp else tcp_failed_hosts
+            for host in extra_utp:
+                owner_pid = host_owner.get(host)
+                if owner_pid and owner_pid in direct_peer_ids:
+                    continue
+                utp_candidates.append(host)
+                if owner_pid:
+                    utp_owner.setdefault(host, owner_pid)
+            now = time.monotonic()
+            for target in dict.fromkeys(utp_candidates):
+                if self.stopping.is_set() or self.paused or config != folder.config:
+                    break
+                owner_pid = utp_owner.get(target)
+                if owner_pid and owner_pid in direct_peer_ids:
+                    continue
+                utp_key = f"utp:{target}"
+                with folder.lock:
+                    previous = folder.peers.get(utp_key, {})
+                    retry_at = previous.get("retry_at", 0)
+                    if has_relayed_peer and self.direct_upgrade_interval > 0 and retry_at > now + self.direct_upgrade_interval:
+                        retry_at = now + self.direct_upgrade_interval
+                        previous["retry_at"] = retry_at
+                if retry_at > now:
+                    continue
+                try:
+                    u_host, u_port = parse_host_port(target)
+                    utp_sock = self.utp.connect(u_host, u_port, timeout=3.0)
+                    try:
+                        u_addr = ip_address(u_host.split("%", 1)[0])
+                    except ValueError:
+                        infos = socket.getaddrinfo(u_host, u_port, type=socket.SOCK_DGRAM)
+                        u_addr = ip_address(infos[0][4][0].split("%", 1)[0])
+                    u_addr = getattr(u_addr, "ipv4_mapped", None) or u_addr
+                    peer = sync_peer_connection(
+                        folder, utp_sock, u_addr, u_port, self.name.encode(),
+                        track=self.track_socket, max_time_diff=self.sync_max_time_diff,
+                        ifp=100,
+                        **self._tunnel_compression_kwargs(),
+                    )
+                except TransferInterrupted:
+                    break
+                except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
+                    err = str(exc) or type(exc).__name__
+                    count = previous.get("failures", 0) + 1
+                    backoff = min(60, 2 ** min(count, 6))
+                    if has_relayed_peer and self.direct_upgrade_interval > 0:
+                        backoff = min(backoff, self.direct_upgrade_interval)
+                    with folder.lock:
+                        folder.peers[utp_key] = {
+                            **previous, "online": False, "error": err, "failures": count,
+                            "retry_at": time.monotonic() + backoff, "transport": "utp",
+                        }
+                    log.debug("uTP peer %s: %s", target, err)
+                    error = err
+                    continue
+                with folder.lock:
+                    folder.peers[utp_key] = {
+                        "id": peer, "online": True, "lastseen": int(time.time()), "transport": "utp",
+                    }
+                    folder.last_sync = int(time.time())
+                self._retire_relayed_peer(folder, peer, direct_host=utp_key)
+                direct_peer_ids.add(peer)
+                connected = True
+
+        now = time.monotonic()
+        if direct_peer_ids:
+            with self.lock:
+                bucket = self.tracker_peers.get(config.id, {})
+                for pid_hex in direct_peer_ids:
+                    pid_bytes = bytes.fromhex(pid_hex)
+                    if pid_bytes in bucket:
+                        bucket[pid_bytes]["direct_ok_at"] = now
+
+        if (
+            not advanced
+            and "relay" in self.tunnel_protocols
+            and config.relay
+            and self.relay_pool is not None
+            and self.relay_pool.endpoints()
+            and not self.stopping.is_set()
+            and not self.paused
+            and config == folder.config
+        ):
+            for pid_bytes, info in tracker_snapshot.items():
+                if self.stopping.is_set() or self.paused or config != folder.config:
+                    break
+                pid_hex = pid_bytes.hex()
+                if pid_hex in direct_peer_ids:
+                    continue
+                with folder.lock:
+                    incoming_active = bool(folder.peers.get(f"incoming:{pid_hex}", {}).get("online"))
+                if incoming_active:
+                    connected = True
+                    continue
+                with self.lock:
+                    live_info = self.tracker_peers.get(config.id, {}).get(pid_bytes, info)
+                    first_seen = live_info["first_seen"]
+                    direct_ok_at = live_info["direct_ok_at"]
+                if direct_ok_at > 0:
+                    direct_grace = max(self.relay_fallback_delay, self.interval * 3)
+                    if now - direct_ok_at < direct_grace:
+                        continue
+                elif now - first_seen < self.relay_fallback_delay:
+                    continue
+                relay_key = f"relay:{pid_hex}"
+                with folder.lock:
+                    previous = folder.peers.get(relay_key, {})
+                if previous.get("retry_at", 0) > now:
+                    continue
+                try:
+                    relayed_sock, relay_ep = self.relay_pool.connect(pid_bytes, timeout=10.0)
+                    r_host, r_port = parse_host_port(relay_ep.key)
+                    try:
+                        r_addr = ip_address(r_host.split("%", 1)[0])
+                    except ValueError:
+                        infos = socket.getaddrinfo(r_host, r_port, type=socket.SOCK_STREAM)
+                        r_addr = ip_address(infos[0][4][0].split("%", 1)[0])
+                    r_addr = getattr(r_addr, "ipv4_mapped", None) or r_addr
+                    peer = sync_peer_connection(
+                        folder, relayed_sock, r_addr, r_port, self.name.encode(),
+                        track=self.track_socket, max_time_diff=self.sync_max_time_diff,
+                        ifp=10000,
+                        **self._tunnel_compression_kwargs(),
+                    )
+                except TransferInterrupted:
+                    break
+                except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
+                    err = str(exc) or type(exc).__name__
+                    count = previous.get("failures", 0) + 1
+                    with folder.lock:
+                        folder.peers[relay_key] = {
+                            **previous, "online": False, "error": err, "failures": count,
+                            "retry_at": time.monotonic() + min(60, 2 ** min(count, 6)),
+                        }
+                    log.debug("Relayed peer %s: %s", pid_hex, err)
+                    error = err
+                    continue
+                with folder.lock:
+                    folder.peers[relay_key] = {
+                        "id": peer, "online": True, "lastseen": int(time.time()),
+                        "via": relay_ep.key, "transport": "relay",
+                    }
+                    folder.last_sync = int(time.time())
+                connected = True
+
+        with folder.lock:
+            if connected or (not addresses and not tracker_snapshot):
+                folder.error = ""
+            elif error:
+                folder.error = error
+        if config.service and config.id == MASTER_FOLDER_ID:
+            self._reconcile_master_state()
+        elif config.service and is_job_folder_id(config.id):
+            self._reconcile_job_folder(job_id_from_folder_id(config.id))
+
+    def folder(self, fid):
+        with self.lock:
+            if fid not in self.folders:
+                raise ManagementError("Unknown folder", status=404)
+            return self.folders[fid]
+
+    def set_archive_retention(self, days):
+        with self.lock:
+            self.store.set_setting("sync_trash_ttl", days)
+            self.sync_trash_ttl = days
+            self.next_archive_cleanup = 0
+            self.changed.set()
+
+    def expire_archives(self):
+        with self.lock:
+            folders = list(self.folders.values())
+        for folder in folders:
+            if self.stopping.is_set() or not self.sync_trash_ttl:
+                return
+            with folder.lock:
+                days = self.sync_trash_ttl
+                if not folder.config.path or not days:
+                    continue
+                before = time.time_ns() - days * DAY_NS
+                if before < 0:
+                    continue
+                try:
+                    folder.archive.expire(Path(folder.config.path), before)
+                except OSError as error:
+                    log.warning("Could not expire archives for %s: %s", folder.config.id, error)
+
+    def archives(self, folder, **filters):
+        with folder.lock:
+            if folder.config.path is None:
+                raise ManagementError("The folder is disconnected", status=409)
+            root = Path(folder.config.path)
+            folder.archive.import_existing(root, folder.disk_paths())
+            return root, list(folder.archive.list(root, **filters))
+
+    def restore_archive(self, folder, version, *, replace=False):
+        with folder.receive_lock, folder.lock:
+            if folder.key.signer is None:
+                raise ManagementError("Restoring requires the read/write key", status=403)
+            root, items = self.archives(folder, identifier=version)
+            if not items:
+                raise ManagementError("Archive version not found", status=404)
+            item = items[0]
+            if not folder.visible(item.path):
+                raise ManagementError("The destination is excluded from synchronization", status=409)
+            previous = folder.records.get(folder.wire_path(item.path))
+            main = folder.logical_main(previous.entry[b"main"]) if previous is not None else {}
+            if (main.get(b"state") == 2 and main.get(b"owner") != folder.peer_id
+                    and main.get(b"size") == item.stamp[2] == 0 and main.get(b"perm") == item.mode):
+                raise ManagementError("The remote deletion marker takes precedence for this empty file", status=409)
+            target = destination(root, item.path)
+            expected = disk_stamp(target)
+            if expected is not None and (len(expected) != 5 or not replace):
+                raise ManagementError("The destination already exists", status=409)
+            folder.restore_archive(root, item, expected)
+        self.rescan(folder.config.id)
+        return target
+
+    def path(self, raw, *, existing=False):
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise ManagementError("Expected an absolute server path", code=100)
+        path = path.resolve()
+        if not path.is_relative_to(self.directory_root):
+            raise ManagementError("Path is outside the configured directory root", status=403)
+        if existing and not path.is_dir():
+            raise ManagementError("Directory does not exist", code=100)
+        return path
+
+    def folder_path(self, raw, current=None):
+        path = self.path(raw, existing=True)
+        if path.is_relative_to(self.store.directory) or self.store.directory.is_relative_to(path):
+            raise ManagementError("The shared folder overlaps daemon storage", code=202)
+        configs = {**self.advanced.configs, **{fid: folder.config for fid, folder in self.folders.items()}}
+        for config in configs.values():
+            if not config.path or config.id == current:
+                continue
+            other = Path(config.path)
+            if path.is_relative_to(other) or other.is_relative_to(path):
+                raise ManagementError("Shared directories overlap", code=202)
+        return path
+
+    def add_folder(self, raw, key, *, name=None, hosts=(), force=False, **settings):
+        with self.lock:
+            if key.is_ciphertext_only:
+                if settings.get("selective"):
+                    raise ManagementError("Selective sync is unavailable for ciphertext-only F shares", status=400)
+                settings.setdefault("override", True)
+            path = self.folder_path(raw)
+            if self._master_share_removed(key):
+                raise ManagementError("This share was removed from My Devices; use a new share key", status=409)
+            if any(folder.key.share == key.share for folder in self.folders.values()):
+                raise ManagementError("The share already exists", code=200)
+            if not force and any(path.iterdir()):
+                raise ManagementError("The shared directory is not empty", code=105 if key.signer else 106)
+            fid = str(secrets.randbits(63))
+            while fid in self.folders:
+                fid = str(secrets.randbits(63))
+            config = FolderConfig(fid, key.key.decode("ascii"), name or path.name, str(path), host_list(hosts), **settings)
+            self.store.put_folder(config)
+            folder = Folder(
+                config, self.store, self.peer_id,
+                ignore_symlinks=self.ignore_symlinks,
+                sync_extended_attributes=self.sync_extended_attributes,
+            )
+            self.folders[fid] = folder
+            if config.searchlan:
+                self.lan_wakeup.set()
+            if config.searchdht and self.dht is not None:
+                self.dht.wakeup.set()
+            if config.usetracker and self.tracker is not None:
+                self.tracker.wakeup.set()
+            if config.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+                self.relay_pool.register_all()
+            self.rescan(fid)
+            if self.master_folder is not None:
+                self._publish_local_master_records()
+                self.rescan(MASTER_FOLDER_ID)
+            return folder
+
+    def update_folder(self, fid, **settings):
+        with self.lock:
+            folder = self.folder(fid)
+            if folder.key.is_ciphertext_only and settings.get("selective"):
+                raise ManagementError("Selective sync is unavailable for ciphertext-only F shares", status=400)
+            if settings.get("path") is not None:
+                settings["path"] = str(self.folder_path(settings["path"], fid))
+            if "hosts" in settings:
+                settings["hosts"] = host_list(settings["hosts"])
+            previous = folder.config
+            config = replace(previous, **settings)
+            folder.configure(config)
+            if self.watcher is not None and (config.path != previous.path or config.paused):
+                self.watcher.forget(fid)
+            if config.searchlan and not config.paused:
+                self.lan_wakeup.set()
+            if config.searchdht and not config.paused and self.dht is not None:
+                self.dht.wakeup.set()
+            if config.usetracker and not config.paused and self.tracker is not None:
+                self.tracker.wakeup.set()
+            if config.relay and not config.paused and self.relay_pool is not None and self.relay_pool.endpoints():
+                self.relay_pool.register_all()
+            self.rescan(fid)
+            if self.master_folder is not None and (config.name != previous.name or config.path != previous.path):
+                self._publish_local_master_records()
+                self.rescan(MASTER_FOLDER_ID)
+            return folder
+
+    def set_default_sync_level(self, level):
+        level = int(level)
+        if level not in (0, 1, 2):
+            raise ValueError("defaultsynclevel must be 0 (disconnected), 1 (selective), or 2 (synced)")
+        with self.lock:
+            self.default_sync_level = level
+            self.store.set_setting("default_sync_level", level)
+            if self.master_folder is not None:
+                self._publish_local_master_records()
+                self.rescan(MASTER_FOLDER_ID)
+        return level
+
+    def _add_disconnected_folder(self, key, *, name, hosts=(), searchlan=True, searchdht=None, usetracker=None, relay=None):
+        with self.lock:
+            if any(folder.key.share == key.share for folder in self.folders.values()):
+                return None
+            if self._master_share_removed(key):
+                return None
+            fid = str(secrets.randbits(63))
+            while fid in self.folders:
+                fid = str(secrets.randbits(63))
+            config = FolderConfig(
+                fid, key.key.decode("ascii"), name, None, host_list(hosts),
+                searchlan=bool(searchlan),
+                searchdht=self.default_use_dht if searchdht is None else bool(searchdht),
+                usetracker=self.default_use_tracker if usetracker is None else bool(usetracker),
+                relay=self.default_use_relay if relay is None else bool(relay),
+                override=key.is_ciphertext_only,
+            )
+            self.store.put_folder(config)
+            folder = Folder(
+                config, self.store, self.peer_id,
+                ignore_symlinks=self.ignore_symlinks,
+                sync_extended_attributes=self.sync_extended_attributes,
+            )
+            self.folders[fid] = folder
+            return folder
+
+    def _publish_local_master_records(self):
+        with self.lock:
+            master = self.master_folder
+            if master is None or not master.config.path:
+                return False
+            root = Path(master.config.path)
+            self_b32 = peer_id_base32(self.peer_id)
+            dev_dir = root / "devices" / self_b32
+            folders_dir = dev_dir / "folders"
+            folders_dir.mkdir(parents=True, exist_ok=True)
+            user_folders = list(self.folders.values())
+            dev_name = self.name
+            def_mode = self.default_sync_level
+            storage_path = self.default_path
+        changed = False
+        used_bytes = 0
+        for uf in user_folders:
+            with uf.lock:
+                for rec in uf.records.values():
+                    main = rec.entry[b"main"]
+                    if main.get(b"state") == 1 and main.get(b"type") == 1:
+                        used_bytes += main.get(b"size", 0)
+        info = build_device_info(
+            self.peer_id, dev_name, def_mode=def_mode,
+            storage_path=storage_path, used_by_sync=used_bytes,
+        )
+        if write_bencode_atomic(
+            dev_dir / "info.dat", info,
+            ignore_keys=(b"last_seen", b"free_space", b"total_space", b"used_by_sync"),
+        ):
+            changed = True
+        with self.lock:
+            if self.master_folder is not master:
+                return changed
+            for uf in self.folders.values():
+                cfg = uf.config
+                if not cfg.path or not cfg.key or uf.key.is_master:
+                    continue
+                path = folders_dir / f"{uf.key.share.hex()}.dat"
+                previous = read_bencode_file(path)
+                if previous and previous.get(b"deleted") == 1:
+                    continue
+                ad = build_folder_advertisement(cfg.name, cfg.key)
+                if write_bencode_atomic(path, ad, ignore_keys=(b"time",)):
+                    changed = True
+        return changed
+
+    @staticmethod
+    def _removed_master_shares(folder_ads):
+        removed = set()
+        for share_hex, ads in folder_ads.items():
+            for _, ad in ads:
+                if ad.get(b"deleted") != 1:
+                    continue
+                try:
+                    key = StandardKey(ad[b"secret"])
+                except (ValueError, TypeError):
+                    continue
+                if not key.is_master and key.share.hex() == share_hex:
+                    removed.add(share_hex)
+                    break
+        return removed
+
+    def _master_share_removed(self, key):
+        master = self.master_folder
+        if master is None or not master.config.path:
+            return False
+        _, _, ads = read_master_directory(Path(master.config.path))
+        return key.share.hex() in self._removed_master_shares(ads)
+
+    def _apply_master_removals(self, removed):
+        for folder in list(self.folders.values()):
+            if folder.config.key and folder.key.share.hex() in removed:
+                self._forget_master_shared_folder(folder)
+
+    def _forget_master_shared_folder(self, folder):
+        """Stop and forget a folder without deleting its local data."""
+        fid = folder.config.id
+        folder.configure(replace(folder.config, path=None, paused=True))
+        if self.watcher is not None:
+            self.watcher.forget(fid)
+        self.store.remove_folder(fid)
+        self.folders.pop(fid, None)
+        for mapping in (self.next_scan, self.discoveries, self.tracker_peers, self.dht_peers):
+            mapping.pop(fid, None)
+
+    def remove_folder_from_master(self, fid):
+        with self.lock:
+            master = self.master_folder
+            if master is None or not master.config.path:
+                raise ManagementError("My Devices is not linked", status=409)
+            folder = self.folder(fid)
+            if not folder.config.key or folder.key.is_master:
+                raise ManagementError("Only ordinary shares can be removed from My Devices", status=400)
+            # Keep a durable advertisement that wins over stale live records
+            # from devices that were offline when the folder was removed.
+            path = (Path(master.config.path) / "devices" / peer_id_base32(self.peer_id)
+                    / "folders" / f"{folder.key.share.hex()}.dat")
+            write_bencode_atomic(path, build_folder_advertisement(
+                folder.config.name, folder.config.key, deleted=True,
+            ), ignore_keys=(b"time",))
+            self._forget_master_shared_folder(folder)
+            self.rescan(MASTER_FOLDER_ID)
+            return {"id": fid, "removed": True}
+
+    def _reconcile_master_state(self):
+        with self.lock:
+            master = self.master_folder
+            if master is None or not master.config.path:
+                return
+            root = Path(master.config.path)
+            master_cfg = master.config
+            self_b32 = peer_id_base32(self.peer_id)
+        try:
+            _, _, folder_ads = read_master_directory(root)
+            removed = self._removed_master_shares(folder_ads)
+            with self.lock:
+                if self.master_folder is not master:
+                    return
+                self._apply_master_removals(removed)
+                self._publish_local_master_records()
+        except OSError as exc:
+            log.debug("Master folder reconciliation skipped: %s", exc)
+            return
+        for share_hex, entries in folder_ads.items():
+            if share_hex in removed:
+                continue
+            remote_entries = [(dev, rec) for dev, rec in entries if dev != self_b32]
+            if not remote_entries:
+                continue
+            remote_entries.sort(key=lambda item: int(item[1].get(b"time", 0)), reverse=True)
+            _, latest = remote_entries[0]
+            if latest.get(b"deleted"):
+                continue
+            try:
+                key = StandardKey(latest[b"secret"])
+            except (ValueError, TypeError):
+                continue
+            if key.is_master or key.share.hex() != share_hex:
+                continue
+            raw_name = latest.get(b"name", b"")
+            folder_name = raw_name.decode("utf-8", "replace").strip() if isinstance(raw_name, bytes) else ""
+            folder_name = Path(folder_name).name if folder_name else share_hex[:12]
+            with self.lock:
+                if any(f.key.share == key.share for f in self.folders.values()):
+                    continue
+                mode = self.default_sync_level
+                default_base = Path(self.default_path)
+            if mode == 0:
+                self._add_disconnected_folder(
+                    key, name=folder_name, hosts=master_cfg.hosts,
+                    searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
+                    usetracker=master_cfg.usetracker, relay=master_cfg.relay,
+                )
+            else:
+                target = default_base / folder_name
+                suffix = 1
+                while target.exists() and any(
+                    f.config.path and Path(f.config.path).resolve() == target.resolve()
+                    for f in self.folders.values()
+                ):
+                    target = default_base / f"{folder_name}-{suffix}"
+                    suffix += 1
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                    selective = (mode == 1) and not key.is_ciphertext_only
+                    self.add_folder(
+                        str(target), key, name=folder_name, hosts=master_cfg.hosts,
+                        force=True, selective=selective,
+                        searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
+                        usetracker=master_cfg.usetracker, relay=master_cfg.relay,
+                    )
+                except (ManagementError, OSError, ValueError) as exc:
+                    log.warning("Could not auto-add linked share %s: %s", folder_name, exc)
+
+    def init_master_folder(
+        self, secret=None, *, identity_name=None, hosts=(), searchlan=True,
+        searchdht=None, usetracker=None, relay=None, defaultsynclevel=None,
+    ):
+        with self.lock:
+            if defaultsynclevel is not None:
+                self.set_default_sync_level(defaultsynclevel)
+            if secret:
+                key = StandardKey(secret)
+                if not key.is_master:
+                    raise ValueError("Master identity linking requires an M share key")
+                joining = True
+            else:
+                key = StandardKey.generate(master=True)
+                joining = False
+            if self.master_folder is not None:
+                if self.master_folder.key.share == key.share:
+                    return self.master_status()
+                self.disconnect_master_folder()
+            master_dir = self.store.directory / f".SyncUser{int(time.time())}"
+            if master_dir.exists():
+                master_dir = self.store.directory / f".SyncUser{int(time.time())}_{secrets.token_hex(4)}"
+            master_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not joining:
+                ident = generate_identity(identity_name or self.name)
+                write_bencode_atomic(master_dir / "identity.dat", ident)
+            config = FolderConfig(
+                MASTER_FOLDER_ID, key.key.decode("ascii"),
+                (identity_name or self.name).strip() or "Identity",
+                str(master_dir), host_list(hosts),
+                deletetotrash=False,
+                searchlan=bool(searchlan),
+                searchdht=self.default_use_dht if searchdht is None else bool(searchdht),
+                usetracker=self.default_use_tracker if usetracker is None else bool(usetracker),
+                relay=self.default_use_relay if relay is None else bool(relay),
+                service=True,
+            )
+            self.store.put_folder(config, reset_index=True)
+            self.master_folder = Folder(
+                config, self.store, self.peer_id,
+                ignore_symlinks=True, sync_extended_attributes=False,
+            )
+            self._publish_local_master_records()
+            if config.searchlan:
+                self.lan_wakeup.set()
+            if config.searchdht and self.dht is not None:
+                self.dht.wakeup.set()
+            if config.usetracker and self.tracker is not None:
+                self.tracker.wakeup.set()
+            if config.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+                self.relay_pool.register_all()
+            self.rescan(MASTER_FOLDER_ID)
+            return self.master_status()
+
+    def update_master_folder(
+        self, *, hosts=None, searchlan=None, searchdht=None, usetracker=None, relay=None,
+        defaultsynclevel=None, identity_name=None,
+    ):
+        with self.lock:
+            if defaultsynclevel is not None:
+                self.set_default_sync_level(defaultsynclevel)
+            master = self.master_folder
+            if master is None:
+                raise ManagementError("Master identity folder is not configured", status=404)
+            updates = {}
+            if hosts is not None:
+                updates["hosts"] = host_list(hosts)
+            if searchlan is not None:
+                updates["searchlan"] = bool(searchlan)
+            if searchdht is not None:
+                updates["searchdht"] = bool(searchdht)
+            if usetracker is not None:
+                updates["usetracker"] = bool(usetracker)
+            if relay is not None:
+                updates["relay"] = bool(relay)
+            if identity_name is not None:
+                clean = identity_name.strip()
+                if not 1 <= len(clean) <= 255:
+                    raise ValueError("Invalid identity name")
+                updates["name"] = clean
+                if master.config.path:
+                    id_path = Path(master.config.path) / "identity.dat"
+                    ident = read_bencode_file(id_path)
+                    if ident is not None:
+                        ident[b"name"] = clean.encode("utf-8")
+                        write_bencode_atomic(id_path, ident)
+            if updates:
+                new_cfg = replace(master.config, **updates)
+                master.configure(new_cfg)
+                if new_cfg.searchlan:
+                    self.lan_wakeup.set()
+                if new_cfg.searchdht and self.dht is not None:
+                    self.dht.wakeup.set()
+                if new_cfg.usetracker and self.tracker is not None:
+                    self.tracker.wakeup.set()
+                if new_cfg.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+                    self.relay_pool.register_all()
+            self.rescan(MASTER_FOLDER_ID)
+            return self.master_status()
+
+    def disconnect_master_folder(self):
+        with self.lock:
+            master = self.master_folder
+            if master is None:
+                return {"active": False, "status": -1, "defaultsynclevel": self.default_sync_level}
+            if self.watcher is not None:
+                self.watcher.forget(MASTER_FOLDER_ID)
+            self.master_folder = None
+            self.next_scan.pop(MASTER_FOLDER_ID, None)
+            self.discoveries.pop(MASTER_FOLDER_ID, None)
+            self.tracker_peers.pop(MASTER_FOLDER_ID, None)
+            self.dht_peers.pop(MASTER_FOLDER_ID, None)
+            self.store.remove_folder(MASTER_FOLDER_ID)
+            return {"active": False, "status": -1, "defaultsynclevel": self.default_sync_level}
+
+    def master_status(self):
+        with self.lock:
+            master = self.master_folder
+            def_level = self.default_sync_level
+            if master is None:
+                return {
+                    "active": False, "status": -1, "isconnectedmodeinitialized": False,
+                    "defaultsynclevel": def_level, "devices_count": 0, "peers_online": 0,
+                }
+            cfg = master.config
+            key = master.key
+            with master.lock:
+                online_peers = sum(bool(p.get("online")) for p in master.peers.values())
+                err = master.error or 0
+        root = Path(cfg.path) if cfg.path else None
+        identity, devices, _ = read_master_directory(root) if root and root.is_dir() else (None, {}, {})
+        identity_name = ""
+        if identity is not None and isinstance(identity.get(b"name"), bytes):
+            identity_name = identity[b"name"].decode("utf-8", "replace")
+        connected = identity is not None
+        return {
+            "active": True,
+            "status": 2 if connected else 0,
+            "isconnectedmodeinitialized": connected,
+            "identity_name": identity_name,
+            "secret": key.key.decode("ascii"),
+            "rosecret": key.read_key,
+            "encryptsecret": key.encrypt_key,
+            "type": key.kind,
+            "defaultsynclevel": def_level,
+            "path": cfg.path or "",
+            "known_hosts": list(cfg.hosts),
+            "searchlan": cfg.searchlan,
+            "searchdht": cfg.searchdht,
+            "usetracker": cfg.usetracker,
+            "relay": cfg.relay,
+            "peers_online": online_peers,
+            "devices_count": len(devices),
+            "error": err,
+        }
+
+    def master_devices(self):
+        with self.lock:
+            master = self.master_folder
+            if master is None or not master.config.path:
+                return []
+            root = Path(master.config.path)
+            self_b32 = peer_id_base32(self.peer_id)
+            with master.lock:
+                online_b32 = set()
+                for peer in master.peers.values():
+                    if peer.get("online") and peer.get("id"):
+                        with suppress(ValueError):
+                            online_b32.add(peer_id_base32(bytes.fromhex(peer["id"])))
+        _, devices, _ = read_master_directory(root)
+        result = []
+        for pid_b32, info in sorted(devices.items()):
+            is_self = pid_b32 == self_b32
+            name = info.get(b"name", b"").decode("utf-8", "replace") if isinstance(info.get(b"name"), bytes) else pid_b32
+            result.append({
+                "id": pid_b32,
+                "name": name,
+                "defaultsynclevel": int(info.get(b"def_mode", 0)),
+                "devicetype": int(info.get(b"type", 2)),
+                "syncversion": int(info.get(b"cur_version", 0)),
+                "self": is_self,
+                "online": is_self or (pid_b32 in online_b32),
+                "lastseen": int(info.get(b"last_seen", 0)),
+                "totalspace": int(info.get(b"total_space", 0)),
+                "freespace": int(info.get(b"free_space", 0)),
+                "usedbysync": int(info.get(b"used_by_sync", 0)),
+                "disconnected": bool(info.get(b"disconnected", 0)),
+            })
+        return result
+
+    def rename_master_device(self, peer_b32, new_name):
+        peer_id_from_base32(peer_b32)
+        clean = new_name.strip()
+        if not 1 <= len(clean) <= 255:
+            raise ValueError("Invalid device name")
+        target_b32 = peer_b32.strip().upper()
+        with self.lock:
+            master = self.master_folder
+            if master is None or not master.config.path:
+                raise ManagementError("Master identity folder is not configured", status=404)
+            root = Path(master.config.path)
+            self_b32 = peer_id_base32(self.peer_id)
+            if target_b32 == self_b32:
+                self.store.set_setting("device_name", clean)
+                self.name = clean
+                self._publish_local_master_records()
+            else:
+                info_path = root / "devices" / target_b32 / "info.dat"
+                info = read_bencode_file(info_path)
+                if info is None:
+                    raise ManagementError("Unknown linked device", status=404)
+                info[b"name"] = clean.encode("utf-8")
+                write_bencode_atomic(info_path, info)
+            self.rescan(MASTER_FOLDER_ID)
+        return next((d for d in self.master_devices() if d["id"] == target_b32), None)
+
+    def _save_job(self, job):
+        self.transfer_jobs[job.id] = job
+        self.store.put_job(job.id, job.to_dict())
+        return job
+
+    def _get_job_record(self, job_id):
+        with self.lock:
+            job = self.transfer_jobs.get(str(job_id))
+            if job is None:
+                raise ManagementError("Unknown transfer job", status=404)
+            return job
+
+    def _detach_job_folder(self, job_id, *, cleanup_staging=False):
+        jfid = job_folder_id(job_id)
+        with self.lock:
+            folder = self.job_folders.pop(job_id, None)
+            job = self.transfer_jobs.get(job_id)
+            if self.watcher is not None:
+                self.watcher.forget(jfid)
+            self.next_scan.pop(jfid, None)
+            self.discoveries.pop(jfid, None)
+            self.tracker_peers.pop(jfid, None)
+            self.dht_peers.pop(jfid, None)
+        if folder is not None:
+            with folder.receive_lock:
+                with folder.lock:
+                    folder.config = replace(folder.config, path=None, paused=True)
+                self.store.remove_folder(jfid)
+        else:
+            self.store.remove_folder(jfid)
+        if cleanup_staging and job is not None and job.staging_path:
+            staging = Path(job.staging_path)
+            if staging.exists():
+                with suppress(OSError):
+                    shutil.rmtree(staging)
+        return folder
+
+    def _expire_job(self, job_id, reason=""):
+        with self.lock:
+            job = self.transfer_jobs.get(job_id)
+            if job is None or job.state in (JOB_STATE_FINISHED, JOB_STATE_EXPIRED):
+                return
+            updated = replace(job, state=JOB_STATE_EXPIRED, error=reason or job.error)
+            self._save_job(updated)
+        self._detach_job_folder(job_id, cleanup_staging=True)
+
+    def _reconcile_job_folder(self, job_id):
+        with self.lock:
+            job = self.transfer_jobs.get(job_id)
+            folder = self.job_folders.get(job_id)
+        if job is None or folder is None:
+            return
+        now_ts = time.time()
+        if job.expiration > 0 and now_ts > job.expiration:
+            self._expire_job(job_id, "Transfer link expired")
+            return
+        if job.master:
+            reason = source_files_modified(job.sources)
+            if reason:
+                self._expire_job(job_id, reason)
+            return
+        if job.state != JOB_STATE_WORKING:
+            return
+        finished_now = False
+        errored_now = False
+        with folder.receive_lock:
+            with self.lock:
+                cur = self.transfer_jobs.get(job_id)
+                if cur is None or cur.state != JOB_STATE_WORKING or job_id not in self.job_folders:
+                    return
+                job = cur
+            with folder.lock:
+                if not folder.config.path:
+                    return
+                live_files = []
+                all_ready = True
+                for wire_p, rec in folder.records.items():
+                    logical = folder.logical_main(rec.entry[b"main"])
+                    if logical.get(b"state") != 1 or logical.get(b"type") != 1:
+                        continue
+                    disk_p = tuple(logical[b"path"])
+                    size = int(logical.get(b"size", 0))
+                    expected_hash = logical.get(b"hash")
+                    if rec.stamp is None or wire_p in folder.partials:
+                        all_ready = False
+                        break
+                    live_files.append((disk_p, size, expected_hash))
+                recv_root = Path(folder.config.path)
+            if not live_files or not all_ready:
+                return
+            if job.total_files > 0 and len(live_files) < job.total_files:
+                return
+            if self.transfer_job_verify_downloaded_files:
+                for disk_p, size, expected_hash in live_files:
+                    if size > 0 and not verify_downloaded_file(recv_root, disk_p, expected_hash, folder.key):
+                        log.warning("Transfer job %s verification failed for %s", job_id, disk_p)
+                        return
+            try:
+                delivered = deliver_received_files(
+                    recv_root,
+                    Path(job.dest_path),
+                    [(disk_p, size) for disk_p, size, _ in live_files],
+                )
+            except OSError as exc:
+                with self.lock:
+                    cur = self.transfer_jobs.get(job_id)
+                    if cur is not None:
+                        self._save_job(replace(cur, state=JOB_STATE_ERROR, error=str(exc)))
+                errored_now = True
+            else:
+                with self.lock:
+                    cur = self.transfer_jobs.get(job_id)
+                    if cur is not None:
+                        total_bytes = sum(item["size"] for item in delivered)
+                        updated = replace(
+                            cur,
+                            state=JOB_STATE_FINISHED,
+                            finish_time=int(time.time()),
+                            total_size=total_bytes or cur.total_size,
+                            total_files=len(delivered) or cur.total_files,
+                            delivered_files=delivered,
+                            error="",
+                        )
+                        self._save_job(updated)
+                finished_now = True
+        if finished_now:
+            self._detach_job_folder(job_id, cleanup_staging=True)
+        elif errored_now:
+            self._detach_job_folder(job_id, cleanup_staging=False)
+
+    def _check_transfer_jobs(self):
+        with self.lock:
+            active_ids = [
+                jid for jid, job in self.transfer_jobs.items()
+                if job.state in (JOB_STATE_WORKING, JOB_STATE_SEEDING)
+            ]
+        for jid in active_ids:
+            self._reconcile_job_folder(jid)
+
+    def _job_view(self, job):
+        with self.lock:
+            folder = self.job_folders.get(job.id)
+        peers_online = 0
+        progress = 100 if job.state == JOB_STATE_FINISHED else 0
+        downloaded_bytes = job.total_size if job.state == JOB_STATE_FINISHED else 0
+        error = job.error
+        if folder is not None:
+            with folder.lock:
+                peers_online = sum(bool(p.get("online")) for p in folder.peers.values())
+                if not error and folder.error:
+                    error = folder.error
+                if not job.master:
+                    live_total = 0
+                    live_done = 0
+                    for wire_p, rec in folder.records.items():
+                        logical = folder.logical_main(rec.entry[b"main"])
+                        if logical.get(b"state") != 1 or logical.get(b"type") != 1:
+                            continue
+                        sz = int(logical.get(b"size", 0))
+                        live_total += sz
+                        if rec.stamp is not None and wire_p not in folder.partials:
+                            live_done += sz
+                    denom = live_total or job.total_size
+                    downloaded_bytes = live_done
+                    if denom > 0:
+                        progress = min(99, int(live_done * 100 // denom))
+                elif job.state == JOB_STATE_SEEDING:
+                    progress = 100
+        return {
+            "id": job.id,
+            "name": job.name,
+            "master": job.master,
+            "type": job.job_type,
+            "state": job.state,
+            "state_version": JOB_STATE_VERSION,
+            "path": job.dest_path,
+            "ttl": job.ttl,
+            "expiration": job.expiration,
+            "expired": job.state == JOB_STATE_EXPIRED or (job.expiration > 0 and time.time() > job.expiration),
+            "created_at": job.created_at,
+            "finish_time": job.finish_time,
+            "size": job.total_size,
+            "downloaded": downloaded_bytes,
+            "files_count": job.total_files,
+            "progress": progress,
+            "tree_hash": job.tree_hash,
+            "link": job.link,
+            "peers_online": peers_online,
+            "known_hosts": list(job.hosts),
+            "usehosts": job.usehosts,
+            "searchlan": job.searchlan,
+            "searchdht": job.searchdht,
+            "usetracker": job.usetracker,
+            "relay": job.relay,
+            "delivered_files": list(job.delivered_files),
+            "error": error or 0,
+        }
+
+    def file_job_path(self):
+        with self.lock:
+            return {"path": self.files_default_path, "show_always": self.files_default_show_always}
+
+    def set_file_job_path(self, raw_path, *, show_always=None):
+        directory = str(self.path(raw_path, existing=True))
+        with self.lock:
+            self.files_default_path = directory
+            self.store.set_setting("files_default_path", directory)
+            if show_always is not None:
+                self.files_default_show_always = bool(show_always)
+                self.store.set_setting("files_default_show_always", self.files_default_show_always)
+            return self.file_job_path()
+
+    def set_share_file_ttl(self, ttl):
+        ttl = int(ttl)
+        if ttl < 0 or ttl > MAX_SHARE_FILE_TTL:
+            raise ValueError(f"share_file_ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+        with self.lock:
+            self.share_file_ttl = ttl
+            self.store.set_setting("share_file_ttl", ttl)
+            return ttl
+
+    def add_master_job(
+        self, *, name=None, hosts=(), searchlan=True, searchdht=None,
+        usetracker=None, relay=None, ttl=None, version=4,
+    ):
+        ttl_val = self.share_file_ttl if ttl is None else int(ttl)
+        if ttl_val < 0 or ttl_val > MAX_SHARE_FILE_TTL:
+            raise ValueError(f"ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+        key = StandardKey.generate(version=version)
+        with self.lock:
+            jid = str(secrets.randbits(63))
+            while jid in self.transfer_jobs:
+                jid = str(secrets.randbits(63))
+            staging = str(self.store.directory / ".TransferJobs" / jid / "staging")
+            now_ts = int(time.time())
+            job = TransferJobRecord(
+                id=jid,
+                master=True,
+                job_type=JOB_TYPE_MASTER_SHARE_FILES,
+                state=JOB_STATE_WAITING_COMMIT,
+                name=(name or "").strip(),
+                key=key.key.decode("ascii"),
+                dest_path="",
+                staging_path=staging,
+                created_at=now_ts,
+                ttl=ttl_val,
+                expiration=(now_ts + ttl_val) if ttl_val > 0 else 0,
+                hosts=host_list(hosts),
+                searchlan=bool(searchlan),
+                searchdht=self.default_use_dht if searchdht is None else bool(searchdht),
+                usetracker=self.default_use_tracker if usetracker is None else bool(usetracker),
+                relay=self.default_use_relay if relay is None else bool(relay),
+            )
+            self._save_job(job)
+            return self._job_view(job)
+
+    def add_path_to_job(self, job_id, raw_path):
+        target = self.path(raw_path)
+        if not target.exists():
+            raise ManagementError("Source file or directory does not exist", status=404)
+        if target.is_relative_to(self.store.directory) or self.store.directory.is_relative_to(target):
+            raise ManagementError("Source path overlaps daemon storage", code=202)
+        with self.lock:
+            job = self._get_job_record(job_id)
+            if not job.master:
+                raise ManagementError("Only sender jobs can attach source files", status=400)
+            if job.state != JOB_STATE_WAITING_COMMIT:
+                raise ManagementError("Cannot add paths after the transfer job has been committed", status=409)
+            src_str = str(target)
+            if any(item["src_path"] == src_str for item in job.sources):
+                return {"id": job.id, "result": True, "path": src_str, "files_count": len(job.sources)}
+            size = target.stat().st_size if target.is_file() else 0
+            entry = {
+                "src_path": src_str,
+                "tree_path": target.name,
+                "is_dir": target.is_dir(),
+                "size": size,
+                "files": [],
+            }
+            sources = (*job.sources, entry)
+            job_name = job.name
+            if not job_name:
+                job_name = target.name
+            elif len(sources) > 1 and job_name == job.sources[0]["tree_path"]:
+                job_name = f"{job.sources[0]['tree_path']} (+{len(sources) - 1})"
+            dest_path = job.dest_path or str(target.parent)
+            updated = replace(job, sources=sources, name=job_name, dest_path=dest_path)
+            self._save_job(updated)
+            return {"id": updated.id, "result": True, "path": src_str, "files_count": len(sources)}
+
+    def commit_master_job(self, job_id, *, way="app-menu", bulk=None, hosts=None):
+        with self.lock:
+            job = self._get_job_record(job_id)
+            if not job.master:
+                raise ManagementError("Only sender jobs can be committed", status=400)
+            if job.state == JOB_STATE_SEEDING and job.link:
+                return self._job_view(job)
+            if job.state != JOB_STATE_WAITING_COMMIT:
+                raise ManagementError("Transfer job is not awaiting commit", status=409)
+            sources = job.sources
+            staging_dir = Path(job.staging_path)
+        updated_sources, total_size, total_files, tree_hash = stage_source_paths(sources, staging_dir)
+        key = StandardKey(job.key)
+        now_ts = int(time.time())
+        expiration = (now_ts + job.ttl) if job.ttl > 0 else 0
+        link_hosts = host_list(hosts) if hosts is not None else job.hosts
+        name = job.name or (updated_sources[0]["tree_path"] if len(updated_sources) == 1 else f"{len(updated_sources)} files")
+        link = encode_job_link(
+            name=name,
+            secret=key.read_key,
+            job_id=job.id,
+            size=total_size,
+            expiration=expiration,
+            files_count=total_files,
+            hosts=link_hosts,
+            job_type=job.job_type,
+            link_domain=self.link_url,
+        )
+        jfid = job_folder_id(job.id)
+        fcfg = FolderConfig(
+            jfid,
+            job.key,
+            name,
+            str(staging_dir),
+            job.hosts,
+            usehosts=job.usehosts,
+            deletetotrash=False,
+            searchlan=job.searchlan,
+            searchdht=job.searchdht,
+            usetracker=job.usetracker,
+            relay=job.relay,
+            service=True,
+        )
+        with self.lock:
+            self.store.put_folder(fcfg, reset_index=True)
+            jfolder = Folder(
+                fcfg, self.store, self.peer_id,
+                ignore_symlinks=True, sync_extended_attributes=False,
+            )
+            jfolder.scan()
+            self.job_folders[job.id] = jfolder
+            updated = replace(
+                job,
+                state=JOB_STATE_SEEDING,
+                name=name,
+                expiration=expiration,
+                total_size=total_size,
+                total_files=total_files,
+                tree_hash=tree_hash,
+                sources=updated_sources,
+                link=link,
+                error="",
+            )
+            self._save_job(updated)
+            if fcfg.searchlan:
+                self.lan_wakeup.set()
+            if fcfg.searchdht and self.dht is not None:
+                self.dht.wakeup.set()
+            if fcfg.usetracker and self.tracker is not None:
+                self.tracker.wakeup.set()
+            if fcfg.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+                self.relay_pool.register_all()
+            self.rescan(jfid)
+            return self._job_view(updated)
+
+    def set_job_ttl(self, job_id, ttl):
+        ttl_val = int(ttl)
+        if ttl_val < 0 or ttl_val > MAX_SHARE_FILE_TTL:
+            raise ValueError(f"ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+        with self.lock:
+            job = self._get_job_record(job_id)
+            if not job.master:
+                raise ManagementError("Only sender jobs can change TTL", status=400)
+            if job.state in (JOB_STATE_EXPIRED, JOB_STATE_FINISHED):
+                raise ManagementError("Cannot update TTL on a finished or expired job", status=409)
+            now_ts = int(time.time())
+            expiration = (now_ts + ttl_val) if ttl_val > 0 else 0
+            link = job.link
+            if job.state == JOB_STATE_SEEDING:
+                key = StandardKey(job.key)
+                link_hosts = parse_transfer_link(job.link)["hosts"] if job.link else job.hosts
+                link = encode_job_link(
+                    name=job.name,
+                    secret=key.read_key,
+                    job_id=job.id,
+                    size=job.total_size,
+                    expiration=expiration,
+                    files_count=job.total_files,
+                    hosts=link_hosts,
+                    job_type=job.job_type,
+                    link_domain=self.link_url,
+                )
+            updated = replace(job, ttl=ttl_val, expiration=expiration, link=link)
+            self._save_job(updated)
+            return self._job_view(updated)
+
+    def create_folder_link(self, fid, *, readonly=True, hosts=()):
+        if fid in self.advanced.configs:
+            if not readonly or hosts:
+                raise ManagementError("Advanced links require owner approval and do not carry addresses", status=400)
+            return {"link": self.advanced.invite(fid)["invite"], "readonly": True}
+        if not self.link_url:
+            raise ManagementError("Configure link_url to create a browser link", status=409)
+        folder = self.folder(fid)
+        with folder.lock:
+            if not folder.config.path or folder.key.is_master or folder.key.is_ciphertext_only:
+                raise ManagementError("This folder cannot be shared by link", status=400)
+            if not readonly and folder.key.signer is None:
+                raise ManagementError("Only a write key can create a read/write link", status=403)
+            key = folder.key.read_key if readonly else folder.key.key.decode("ascii")
+            return {"link": encode_folder_link(self.link_url, folder.config.name, key, hosts=host_list(hosts)),
+                    "readonly": readonly}
+
+    def create_job_link(self, job_id, *, name=None, hosts=None):
+        with self.lock:
+            job = self._get_job_record(job_id)
+            if not job.master:
+                raise ManagementError("Only sender jobs can generate share links", status=400)
+            if job.state != JOB_STATE_SEEDING:
+                raise ManagementError("Transfer job must be committed and active to generate a link", status=409)
+            if job.expiration > 0 and time.time() > job.expiration:
+                self._expire_job(job.id, "Transfer link expired")
+                raise ManagementError("Transfer job has expired", status=410)
+            key = StandardKey(job.key)
+            final_name = (name or job.name).strip() or job.name
+            if hosts is not None:
+                link_hosts = host_list(hosts)
+            elif job.link:
+                link_hosts = parse_transfer_link(job.link)["hosts"]
+            else:
+                link_hosts = job.hosts
+            link = encode_job_link(
+                name=final_name,
+                secret=key.read_key,
+                job_id=job.id,
+                size=job.total_size,
+                expiration=job.expiration,
+                files_count=job.total_files,
+                hosts=link_hosts,
+                job_type=job.job_type,
+                link_domain=self.link_url,
+            )
+            updated = replace(job, name=final_name, link=link)
+            self._save_job(updated)
+            return {"id": updated.id, "name": final_name, "link": link, "ttl": updated.ttl, "expiration": updated.expiration}
+
+    def parse_job_link(self, raw_link):
+        info = parse_transfer_link(raw_link)
+        with self.lock:
+            default_path = self.files_default_path
+            show_always = self.files_default_show_always
+        return {
+            **info,
+            "hosts": list(info["hosts"]),
+            "default_path": default_path,
+            "show_always": show_always,
+        }
+
+    def add_slave_job(
+        self, raw_link, dest_path=None, *, hosts=(), searchlan=True,
+        searchdht=None, usetracker=None, relay=None,
+    ):
+        info = parse_transfer_link(raw_link)
+        if info["expired"]:
+            raise ManagementError("Transfer link has expired", status=410)
+        target_dir = self.path(dest_path or self.files_default_path)
+        if target_dir.is_relative_to(self.store.directory) or self.store.directory.is_relative_to(target_dir):
+            raise ManagementError("Destination path overlaps daemon storage", code=202)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        merged_hosts = host_list((*info["hosts"], *host_list(hosts)))
+        with self.lock:
+            jid = str(secrets.randbits(63))
+            while jid in self.transfer_jobs:
+                jid = str(secrets.randbits(63))
+            recv_dir = self.store.directory / ".TransferJobs" / jid / "recv"
+            recv_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            now_ts = int(time.time())
+            ttl = max(0, info["expiration"] - now_ts) if info["expiration"] > 0 else 0
+            jfid = job_folder_id(jid)
+            fcfg = FolderConfig(
+                jfid,
+                info["secret"],
+                info["name"],
+                str(recv_dir),
+                merged_hosts,
+                usehosts=True,
+                deletetotrash=False,
+                override=True,
+                searchlan=bool(searchlan),
+                searchdht=self.default_use_dht if searchdht is None else bool(searchdht),
+                usetracker=self.default_use_tracker if usetracker is None else bool(usetracker),
+                relay=self.default_use_relay if relay is None else bool(relay),
+                service=True,
+            )
+            self.store.put_folder(fcfg, reset_index=True)
+            jfolder = Folder(
+                fcfg, self.store, self.peer_id,
+                ignore_symlinks=True, sync_extended_attributes=False,
+            )
+            self.job_folders[jid] = jfolder
+            job = TransferJobRecord(
+                id=jid,
+                master=False,
+                job_type=JOB_TYPE_SLAVE_SHARE_FILES,
+                state=JOB_STATE_WORKING,
+                name=info["name"],
+                key=info["secret"],
+                dest_path=str(target_dir),
+                staging_path=str(recv_dir),
+                created_at=now_ts,
+                ttl=ttl,
+                expiration=info["expiration"],
+                total_size=info["size"],
+                total_files=info["files_count"],
+                hosts=merged_hosts,
+                searchlan=fcfg.searchlan,
+                searchdht=fcfg.searchdht,
+                usetracker=fcfg.usetracker,
+                relay=fcfg.relay,
+                link=raw_link.strip(),
+            )
+            self._save_job(job)
+            if fcfg.searchlan:
+                self.lan_wakeup.set()
+            if fcfg.searchdht and self.dht is not None:
+                self.dht.wakeup.set()
+            if fcfg.usetracker and self.tracker is not None:
+                self.tracker.wakeup.set()
+            if fcfg.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+                self.relay_pool.register_all()
+            self.rescan(jfid)
+            return self._job_view(job)
+
+    def list_jobs(self):
+        self._check_transfer_jobs()
+        with self.lock:
+            records = sorted(self.transfer_jobs.values(), key=lambda j: j.created_at, reverse=True)
+        return [self._job_view(job) for job in records]
+
+    def get_job(self, job_id):
+        self._check_transfer_jobs()
+        return self._job_view(self._get_job_record(job_id))
+
+    def job_files(self, job_id):
+        job = self._get_job_record(job_id)
+        if job.master:
+            return [
+                {"path": item["src_path"], "name": item["tree_path"], "size": item["size"], "is_dir": item["is_dir"]}
+                for item in job.sources
+            ]
+        if job.delivered_files:
+            return [
+                {"path": item["dest_path"], "name": item["tree_path"], "size": item["size"], "is_dir": False}
+                for item in job.delivered_files
+            ]
+        with self.lock:
+            folder = self.job_folders.get(job.id)
+        if folder is None:
+            return []
+        result = []
+        with folder.lock:
+            for rec in folder.records.values():
+                logical = folder.logical_main(rec.entry[b"main"])
+                if logical.get(b"state") != 1 or logical.get(b"type") != 1:
+                    continue
+                rel = "/".join(os.fsdecode(p) for p in logical[b"path"])
+                result.append({"path": rel, "name": rel, "size": int(logical.get(b"size", 0)), "is_dir": False})
+        return result
+
+    def job_prefs(self, job_id):
+        job = self._get_job_record(job_id)
+        return {
+            "relay": job.relay,
+            "usetracker": job.usetracker,
+            "searchlan": job.searchlan,
+            "searchdht": job.searchdht,
+            "usehosts": job.usehosts,
+        }
+
+    def set_job_prefs(self, job_id, **settings):
+        allowed = {"relay", "usetracker", "searchlan", "searchdht", "usehosts"}
+        updates = {k: bool(v) for k, v in settings.items() if k in allowed}
+        with self.lock:
+            job = self._get_job_record(job_id)
+            updated = replace(job, **updates)
+            self._save_job(updated)
+            folder = self.job_folders.get(job_id)
+            if folder is not None and updates:
+                new_cfg = replace(folder.config, **updates)
+                folder.configure(new_cfg)
+                if new_cfg.searchlan:
+                    self.lan_wakeup.set()
+                if new_cfg.searchdht and self.dht is not None:
+                    self.dht.wakeup.set()
+                if new_cfg.usetracker and self.tracker is not None:
+                    self.tracker.wakeup.set()
+                if new_cfg.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+                    self.relay_pool.register_all()
+                self.rescan(new_cfg.id)
+        return self.job_prefs(job_id)
+
+    def job_known_hosts(self, job_id):
+        return list(self._get_job_record(job_id).hosts)
+
+    def set_job_known_hosts(self, job_id, hosts):
+        cleaned = host_list(hosts)
+        with self.lock:
+            job = self._get_job_record(job_id)
+            updated = replace(job, hosts=cleaned)
+            self._save_job(updated)
+            folder = self.job_folders.get(job_id)
+            if folder is not None:
+                folder.configure(replace(folder.config, hosts=cleaned))
+                self.rescan(folder.config.id)
+        return list(cleaned)
+
+    def remove_job(self, job_id):
+        with self.lock:
+            job = self._get_job_record(job_id)
+            self.transfer_jobs.pop(job.id, None)
+            self.store.remove_job(job.id)
+        self._detach_job_folder(job.id, cleanup_staging=False)
+        job_root = self.store.directory / ".TransferJobs" / job.id
+        if job_root.exists():
+            with suppress(OSError):
+                shutil.rmtree(job_root)
+        return {"id": job.id}
+
+    def rescan(self, fid=None):
+        with self.lock:
+            if fid is None:
+                for folder_id in self.folders:
+                    self.next_scan[folder_id] = 0
+                if self.master_folder is not None:
+                    self.next_scan[MASTER_FOLDER_ID] = 0
+                for jfolder in self.job_folders.values():
+                    self.next_scan[jfolder.config.id] = 0
+            else:
+                self.next_scan[fid] = 0
+            self.changed.set()
+
+    def files_changed(self, folders):
+        with self.lock:
+            deadline = time.monotonic() + 0.25
+            for fid in folders:
+                self.next_scan[fid] = min(self.next_scan.get(fid, 0), deadline)
+            self.changed.set()
+
+    def set_pause(self, paused):
+        with self.lock:
+            self.store.set_setting("paused", paused)
+            self.manual_paused = paused
+            self._refresh_transfer_policy()
+            if not self.paused:
+                self.next_scan.clear()
+            self.changed.set()
+
+    def pause_status(self):
+        with self.lock:
+            sources = [number for number, active in ((1, self.manual_paused), (4, self.schedule_paused)) if active]
+            return {"paused": self.paused, "sources": sources}
+
+    def set_rates(self, **rates):
+        with self.lock:
+            updated = {**self.rates, **rates}
+            self.store.set_setting("transfer_rates", updated)
+            self.rates = updated
+            self._refresh_transfer_policy()
+
+    def weekly_schedule(self):
+        with self.lock:
+            return self.schedule_enabled, [asdict(rule) for rule in self.rules]
+
+    def set_weekly_schedule(self, enabled, values):
+        rules = schedule_rules(values)
+        with self.lock:
+            self.store.set_setting("weekly_schedule", {"enabled": enabled, "rules": [asdict(rule) for rule in rules]})
+            self.schedule_enabled = enabled
+            self.rules = rules
+            self._refresh_transfer_policy()
+
+    def _refresh_transfer_policy(self):
+        download, upload = self.rates["dlrate"], self.rates["ulrate"]
+        if self.schedule_enabled and self.rules:
+            now = localtime()
+            for rule in self.rules:
+                if rule.day == now.tm_wday and rule.start <= now.tm_hour < rule.end:
+                    download, upload = rule.down_limit, rule.up_limit
+                    break
+        self.schedule_paused = download == upload == 0
+        paused = self.manual_paused or self.schedule_paused
+        directions_changed = (download == 0, upload == 0) != (self.download.limit == 0, self.upload.limit == 0)
+        if not self.paused and (paused or directions_changed):
+            self.interrupt_peers()
+        if not paused and (self.paused or directions_changed):
+            self.next_scan.clear()
+            self.changed.set()
+        self.paused = paused
+        self.download.set_limit(download)
+        self.upload.set_limit(upload)
+
+    def select_file(self, fid, raw, selected, *, remove=False):
+        folder = self.folder(fid)
+        if folder.key.is_ciphertext_only:
+            raise ManagementError("Selective sync is unavailable for ciphertext-only F shares", status=400)
+        name = raw.strip("/")
+        relative = tuple(os.fsencode(part) for part in name.split("/"))
+        if not is_sync_path(relative):
+            raise ValueError("Invalid path in share")
+        with folder.lock:
+            config = folder.config
+            if config.path is None or not config.selective:
+                raise ManagementError("File selection requires a connected selective folder")
+            include = set(config.selected)
+            exclude = set(config.excluded)
+            if selected:
+                include.add(name)
+                exclude.discard(name)
+            else:
+                include = {item for item in include if item != name and not item.startswith(name + "/")}
+                exclude.add(name)
+                if remove and folder.key.signer is None:
+                    raise ManagementError("Deleting for all peers requires the read/write key", status=403)
+                self.evict(folder, relative, propagate=remove)
+            folder.configure(replace(config, selected=tuple(sorted(include)), excluded=tuple(sorted(exclude))))
+        self.rescan(fid)
+
+    def evict(self, folder, prefix=(), *, propagate=False):
+        config = folder.config
+        root = Path(config.path)
+        changes = {}
+        for wire_p, record in folder.records.items():
+            logical = folder.logical_main(record.entry[b"main"])
+            disk_p = tuple(logical[b"path"])
+            if (disk_p[:len(prefix)] != prefix or record.stamp is None or logical[b"type"] != 1
+                    or not folder.visible(disk_p)):
+                continue
+            target = destination(root, disk_p)
+            if disk_stamp(target) != record.stamp:
+                continue
+            if config.deletetotrash:
+                folder.archive_file(root, disk_p, record.stamp, "delete" if propagate else "evict")
+                if disk_stamp(target) != record.stamp:
+                    raise OSError("File changed while archiving its current version")
+            target.unlink()
+            if not propagate:
+                changes[wire_p] = FileRecord(record.entry)
+        folder.commit(changes)
+
+    def set_selective(self, fid, enabled, *, clear=False):
+        folder = self.folder(fid)
+        if enabled and folder.key.is_ciphertext_only:
+            raise ManagementError("Selective sync is unavailable for ciphertext-only F shares", status=400)
+        with folder.lock:
+            config = folder.config
+            if config.path is None:
+                raise ManagementError("The folder is disconnected")
+            selected = config.selected
+            if enabled and clear:
+                self.evict(folder)
+                selected = ()
+            elif enabled and not config.selective:
+                selected_paths = []
+                for record in folder.records.values():
+                    if record.stamp is None:
+                        continue
+                    logical = folder.logical_main(record.entry[b"main"])
+                    disk_p = tuple(logical[b"path"])
+                    if logical[b"type"] == 1 and folder.visible(disk_p):
+                        selected_paths.append(os.fsdecode(b"/".join(disk_p)))
+                selected = tuple(sorted(selected_paths))
+            folder.configure(replace(config, selective=enabled, selected=selected))
+        self.rescan(fid)
+
+
+def serve_main(args):
+    from .http_api import ManagementServer
+
+    config = {}
+    if args.config:
+        content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
+        config = json.loads(content)
+        if not isinstance(config, dict):
+            raise ValueError("Expected a JSON configuration object")
+    web = dict(config.get("webui", {}))
+    if args.http is not None:
+        web["listen"] = args.http
+    if args.listen is not None:
+        config["listening_address"], config["listening_port"] = endpoint(args.listen, allow_zero=True)
+    if args.interval is not None:
+        config["folder_rescan_interval"] = args.interval
+    if args.link_url is not None:
+        config["link_url"] = args.link_url
+    elif args.link_domain is not None:
+        config["link_url"] = args.link_domain
+    store = Store(args.storage or config.get("storage_path", ".rustle-sync"))
+    node = None
+    try:
+        node = Node(store, config)
+        with ManagementServer(endpoint(web.get("listen", "127.0.0.1:8888"), allow_zero=True), node, web) as http:
+            def stopped(*_):
+                node.stopping.set()
+
+            signal.signal(signal.SIGINT, stopped)
+            signal.signal(signal.SIGTERM, stopped)
+            node.start()
+            worker = Thread(target=http.serve_forever, name="rustle-sync-http", daemon=True)
+            worker.start()
+            print(f"Management HTTP {format_host_port(http.server_address[0], http.server_address[1])}", flush=True)
+            print(f"Peer TCP {format_host_port(node.peer_server.server_address[0], node.peer_port)}", flush=True)
+            node.stopping.wait()
+            http.shutdown()
+            worker.join()
+    finally:
+        if node is not None:
+            node.close()
+        store.close()

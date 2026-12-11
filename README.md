@@ -1,0 +1,79 @@
+# Rustle Sync (`rustle-sync`)
+
+English | [简体中文](README.zh-CN.md)
+
+## Project Overview
+
+Rustle Sync is an open-source, peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface for setting up and managing sync.
+
+- **Join with a single share key.** Paste the key and choose a local folder. The key grants read-only or read-write access; there's no separate device-pairing step.
+- **Send files once.** Create an expiring link without setting up a permanent share.
+- **Resume interrupted transfers.** Pick up where you left off, even from another peer that has the same file version.
+- **Choose what each device keeps.** Sync only the files you need, keep a ciphertext-only replica, or restore older versions when archiving is enabled.
+- **Connect across networks.** Discover peers on your local network or host your own discovery and relay service when direct connections aren't possible.
+- **Interoperate with some Resilio Sync standard shares.** Connect directly to a known peer to pull or publish files.
+
+### Design comparison
+
+All three sync files between peers without requiring central cloud storage. They differ in how peers are admitted, how they connect, and what they keep locally.
+
+| Design area | Rustle Sync | Resilio Sync | Syncthing |
+| --- | --- | --- | --- |
+| Open source | Yes. [MPL-2.0](LICENSE). | No. Distributed under a [proprietary license](https://help.resilio.com/hc/en-us/articles/31116248751123-Licensing-in-Resilio-Sync-3-0). | Yes. [MPL-2.0](https://github.com/syncthing/syncthing/blob/main/LICENSE). |
+| Maintenance status (2026-12) | **Actively developing** new features and the Rust implementation. | **Infrequent maintenance releases (Personal desktop).** The [official changelog](https://help.resilio.com/hc/en-us/articles/31386579044755-Resilio-Sync-3-0-change-log) lists over a year between 3.1.2 and 3.1.3, with the latter focused on compatibility and fixes. | **Actively maintained.** [v2.2.0](https://github.com/syncthing/syncthing/releases/tag/v2.2.0) shipped on 2026-12-08 with a security fix. |
+| Implementation language | Two implementations: Python for validating features, and [Rust](rust/README.md) for production deployments. | Not confirmed in public documentation. | [Go](https://github.com/syncthing/syncthing/blob/main/go.mod) for the core. |
+| Joining a folder | Paste a folder key or a link containing it; no device pairing required. | Standard folders use keys; links and QR codes are also available. | Add peers by [Device ID](https://docs.syncthing.net/intro/getting-started.html), then choose which folders each device can sync. |
+| Permissions | The key grants read-only or read-write access. No per-member approval or revocation for key-based shares. | [Advanced folders](https://help.resilio.com/hc/en-us/articles/204754679-What-s-the-difference-between-Standard-and-Advanced-folders) support member roles, approval, and revocation. | Device access and [local folder modes](https://docs.syncthing.net/users/foldertypes.html) are separate. Send Only and Receive Only control the local node, not a role granted to a remote member. |
+| Discovery and relay | Use known addresses or LAN discovery, or [self-host a single Hub](docs/rustle-sync-hub.md) for tracker, relay, and share-link landing pages. | Uses direct peer connections where possible, with [vendor-provided relay fallback](https://help.resilio.com/hc/en-us/articles/204754779-What-is-a-Relay-Server). | Offers public services and separately self-hostable [discovery](https://docs.syncthing.net/users/stdiscosrv.html) and [relay](https://docs.syncthing.net/users/strelaysrv.html) servers. |
+| Vendor-operated servers for folder sync | **Not required.** Peers can sync over the LAN or use known addresses. Tracker and relay are off by default and can be self-hosted. | **Optional for standard folder sync.** Default settings enable Resilio's tracker and relay. With both disabled, reachable peers can sync directly using LAN discovery or known addresses. [Network behavior](https://help.resilio.com/hc/en-us/articles/204754759-What-ports-and-protocols-are-used-by-Sync) | **Not required.** Public global discovery and relays are enabled by default. With both disabled, peers can use LAN discovery or static addresses. [Configuration](https://docs.syncthing.net/users/config.html#config-option-options.globalannounceenabled) |
+| Direct transports | TCP and [uTP v1 (BEP 29)](https://www.bittorrent.org/beps/bep_0029.html); no uTP2 or uTP3. | TCP and uTP, including [uTP2 for WAN optimization](https://help.resilio.com/hc/en-us/articles/360001331930-Performance-overview) in Sync. [uTP3 (ZGT)](https://docs.resilio.com/content/jobs/agent_connectivity_map_in_a_job/) is documented for enterprise agents; use in personal Sync was not verified. | [TCP and QUIC](https://docs.syncthing.net/users/firewall.html), not uTP. |
+| Selective downloads | Choose files in the Web UI. Optional Linux placeholders show what is missing; start the download in the Web UI. | [Selective Sync](https://help.resilio.com/hc/en-us/articles/205458095-Selective-Sync) integrates placeholders or on-demand downloads into supported desktop and mobile clients. | [Ignore rules](https://docs.syncthing.net/users/ignoring.html) exclude paths from sync rather than offering placeholder-based downloads. |
+| Encrypted replicas | An F key lets a peer store and forward ciphertext without decrypting it. | [Encrypted nodes](https://help.resilio.com/hc/en-us/articles/207370466-Encrypted-folders) also use an F key for ciphertext storage. | [Receive Encrypted](https://docs.syncthing.net/users/untrusted.html) keeps ciphertext on an untrusted device, with a per-folder password configured on the trusted side. |
+| One-time transfers | Send files using an expiring link without creating a permanent share. | Supports [one-time file sharing](https://help.resilio.com/hc/en-us/articles/115000401010-Sharing-single-file) through links separate from ongoing folder sync. | The core workflow is continuing folder sync, not one-time file delivery by link. |
+| Post-quantum cryptography | **Planned.** Add [post-quantum cryptography](https://www.nist.gov/pqc) to protect sync connections from future quantum attacks on public-key cryptography, and review the design as AI-assisted cryptanalysis advances. | No migration roadmap in the [published Sync security guidance](https://help.resilio.com/hc/en-us/sections/201054299-Security-Architecture). | [New device certificates use Ed25519](https://docs.syncthing.net/dev/device-ids.html); post-quantum key exchange is not assessed here. |
+
+> **Disclaimer**
+>
+> **Rustle Sync** is an independent project and is not affiliated with or endorsed by Resilio Sync’s publisher. The product name is used only to identify the product for comparison and to describe interoperability. This repository does not distribute proprietary source code, binaries, or license material from that product.
+
+## Quick Start
+
+### Installation
+
+Requires Python 3.10 or newer. From the repository root:
+
+```sh
+python3 -m pip install ./python
+```
+
+### Daemon Mode
+
+Start a persistent sync node, then open the [Web UI](http://127.0.0.1:8888/gui/):
+
+```sh
+rustle-sync serve --storage ./.rustle-sync --listen 0.0.0.0:36481 --http 127.0.0.1:8888
+```
+
+To load a JSON configuration, run `rustle-sync serve --config /path/to/config.json`.
+
+### Hub Mode
+
+For self-hosted discovery and relay, start a separate hub with Tracker, Relay, `/sync.conf`, and optional DHT bootstrap:
+
+```sh
+rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:8080 --dht 0.0.0.0:6881
+```
+
+### More Documentation
+
+- [Python command-line usage](python/docs/cli.md): list, pull, resume, publish, and delete files.
+- [Python API](python/docs/python-api.md): use Rustle Sync from Python.
+- [Deploy the daemon](docs/rustle-sync-daemon.md): configure a sync node, listeners, state, and management authentication.
+- [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync with two local nodes.
+- [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing) covers invitations, approvals, and per-member permissions.
+- [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
+- [Development and tests](docs/development.md): set up a local checkout and run the test suite.
+
+## License
+
+The current source is licensed under the [Mozilla Public License 2.0](LICENSE). 
