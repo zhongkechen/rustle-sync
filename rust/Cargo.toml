@@ -22,7 +22,7 @@ libc = "0.2"
 num-bigint = "0.4"
 openssl = "0.10"
 rand = "0.8"
-roxmltree = "0.20"
+roxmltree = "0.21"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
