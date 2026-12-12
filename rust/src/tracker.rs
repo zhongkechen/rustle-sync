@@ -95,16 +95,24 @@ impl SyncConf {
     pub(crate) fn fetch(source: &str) -> Result<Self> {
         let mut raw = Vec::new();
         if source.starts_with("http://") || source.starts_with("https://") {
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(5))
-                .redirects(4)
-                .try_proxy_from_env(false)
-                .build();
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .max_redirects(4)
+                .proxy(None)
+                .tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .provider(ureq::tls::TlsProvider::NativeTls)
+                        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                        .build(),
+                )
+                .build()
+                .into();
             let reply = agent
                 .get(source)
-                .set("Accept-Encoding", "identity")
+                .header("Accept-Encoding", "identity")
                 .call()?;
             reply
+                .into_body()
                 .into_reader()
                 .take((MAX_PACKET + 1) as u64)
                 .read_to_end(&mut raw)?;

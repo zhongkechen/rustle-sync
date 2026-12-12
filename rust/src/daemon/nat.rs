@@ -81,11 +81,18 @@ impl PortMapper {
             .natpmp_gateway
             .or_else(default_gateway)
             .map(|gateway| SocketAddr::from((gateway, config.natpmp_port.unwrap_or(5351))));
-        let agent = ureq::AgentBuilder::new()
-            .timeout(timeout)
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .max_redirects(0)
+            .proxy(None)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .into();
         Ok(Some(Self {
             ssdp,
             natpmp,
@@ -348,9 +355,9 @@ impl PortMapper {
         read(
             self.agent
                 .post(url.as_str())
-                .set("Content-Type", "text/xml; charset=\"utf-8\"")
-                .set("SOAPAction", &format!("\"{service}#{action}\""))
-                .send_string(&body)?,
+                .header_raw("Content-Type", b"text/xml; charset=\"utf-8\"")
+                .header_raw("SOAPAction", format!("\"{service}#{action}\"").as_bytes())
+                .send(body.as_str())?,
             65536,
         )
     }
@@ -399,9 +406,10 @@ impl PortMapper {
     }
 }
 
-fn read(response: ureq::Response, limit: usize) -> Result<String> {
+fn read(response: ureq::http::Response<ureq::Body>, limit: usize) -> Result<String> {
     let mut text = String::new();
     response
+        .into_body()
         .into_reader()
         .take((limit + 1) as u64)
         .read_to_string(&mut text)?;
