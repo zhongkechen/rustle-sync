@@ -167,6 +167,7 @@ impl Stamp {
 struct Record {
     entry: Value,
     stamp: Option<Stamp>,
+    attribute_stamp: Option<streams::AttributeStamp>,
     info: Option<Value>,
 }
 
@@ -184,17 +185,20 @@ impl Index {
         let entries = self
             .entries
             .values()
-            .map(|record| {
+            .map(|record| -> Result<_> {
                 let mut row = dict([("entry", record.entry.clone())]);
                 if let Some(stamp) = record.stamp {
                     row.put("stamp", stamp.value());
                 }
+                if let Some(stamp) = record.attribute_stamp {
+                    row.put("attribute_stamp", stamp.value()?);
+                }
                 if let Some(info) = &record.info {
                     row.put("info", info.clone());
                 }
-                row
+                Ok(row)
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let mut value = dict([
             ("entries", Value::List(entries)),
             (
@@ -259,6 +263,10 @@ impl Index {
                 Record {
                     entry,
                     stamp: row.get("stamp").map(Stamp::parse).transpose()?,
+                    attribute_stamp: row
+                        .get("attribute_stamp")
+                        .map(streams::AttributeStamp::parse)
+                        .transpose()?,
                     info: row.get("info").cloned(),
                 },
             );
@@ -586,6 +594,7 @@ impl Folder {
                     entry: record.entry,
                     info: record.info,
                     stamp: record.stamp,
+                    attribute_stamp: None,
                 },
             );
         }
@@ -691,7 +700,9 @@ impl Folder {
         };
         scan.walk(&root, &mut Vec::new())?;
         for (wire, record) in &index.entries {
-            if scan.present.contains(wire) || record.stamp.is_none() {
+            if scan.present.contains(wire)
+                || (record.stamp.is_none() && record.attribute_stamp.is_none())
+            {
                 continue;
             }
             let mut logical = self.key.logical(record.entry.field("main")?)?;
@@ -700,7 +711,8 @@ impl Folder {
             if rules.excludes(&path)
                 || logical.num("state")? != 1
                 || (is_attribute
-                    && !streams.includes(path.last().context("attribute name is missing")?))
+                    && (!streams.includes(path.last().context("attribute name is missing")?)
+                        || rules.excludes(&path[..path.len() - 1])))
             {
                 continue;
             }
@@ -711,6 +723,7 @@ impl Folder {
                 Record {
                     entry: self.key.sign(logical)?,
                     stamp: None,
+                    attribute_stamp: None,
                     info: None,
                 },
             );
@@ -1077,6 +1090,7 @@ impl Folder {
             Record {
                 entry: plan.entry,
                 stamp,
+                attribute_stamp: None,
                 info,
             },
         );
@@ -1370,6 +1384,7 @@ impl Scan<'_> {
             Record {
                 entry: self.folder.key.sign(main)?,
                 stamp: Some(current),
+                attribute_stamp: None,
                 info,
             },
         );

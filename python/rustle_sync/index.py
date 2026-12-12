@@ -303,6 +303,14 @@ class Folder:
                         info = piece_metadata(lambda o, s, p=payload: p[o:o + s], len(payload), plen, hash_fn=hash_fn)
                         content_hash = hash_fn(info[b"pieces"])
                     main.update({b"hash": content_hash, b"npieces": len(info[b"pieces"]) // digest_size})
+                    if previous and self.entry_is_authorized(previous.entry):
+                        old = self.logical_main(previous.entry[b"main"])
+                        if (old.get(b"type"), old.get(b"state"), old.get(b"size"), old.get(b"hash")) == (
+                            5, 1, len(payload), content_hash
+                        ):
+                            # Normalize legacy fingerprints without signing an unchanged value again.
+                            changes[wire_p] = FileRecord(previous.entry, stamp, previous.info)
+                            continue
                 wire_main = encrypt_manifest_main(main, enc_key) if enc_key is not None else main
                 changes[wire_p] = FileRecord(self.sign(wire_main), stamp, info)
             for wire_p, previous in records.items():
@@ -314,8 +322,8 @@ class Folder:
                 if old_type == 3 and self.ignore_symlinks:
                     continue
                 if old_type == 5:
-                    if (not self.sync_extended_attributes or not stream_rules.includes(disk_p[-1])
-                            or not self.visible_entry(disk_p, 5)):
+                    if (previous.stamp[:1] != (b"xattr",) or not self.sync_extended_attributes
+                            or not stream_rules.includes(disk_p[-1]) or not self.visible_entry(disk_p, 5)):
                         continue
                     parent_target = destination(root, disk_p[:-1])
                     if parent_target.is_file() and not parent_target.is_symlink():

@@ -63,3 +63,9 @@ jobs:
           "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_feature_handoff.py \
             --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
             --rust "$PWD/rust/target/debug/rustle-sync"
+      - name: Verify same-volume extended attribute fingerprints
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_xattr_handoff.py \
+            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
+            --rust "$PWD/rust/target/debug/rustle-sync"

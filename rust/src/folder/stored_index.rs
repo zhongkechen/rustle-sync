@@ -8,7 +8,7 @@ use crate::bencode::{bytes, decode, encode, Value};
 use crate::crypto::ShareKey;
 use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
-use super::{entry_path, open_share_file, Index, Record, Stamp};
+use super::{entry_path, open_share_file, streams::AttributeStamp, Index, Record, Stamp};
 
 #[derive(Clone)]
 pub(crate) struct StoredIndex {
@@ -102,10 +102,36 @@ impl StoredIndex {
                     })
                 })
                 .transpose()?;
+            let attribute_stamp = if kind == 5 {
+                row.stamp
+                    .as_deref()
+                    .map(|raw| -> Result<_> {
+                        let value = decode(raw)?;
+                        if value.list()?.len() == 5 {
+                            // Early Rust writers used the parent file fingerprint. Do not
+                            // infer deletion from it; the next observation will normalize it.
+                            StoredFingerprint::decode(raw)?;
+                            return Ok(None);
+                        }
+                        Ok(Some(AttributeStamp::parse(&value)?))
+                    })
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
             let info = row.info.as_deref().map(decode).transpose()?;
             ensure!(
                 entries
-                    .insert(path, Record { entry, stamp, info })
+                    .insert(
+                        path,
+                        Record {
+                            entry,
+                            stamp,
+                            attribute_stamp,
+                            info
+                        }
+                    )
                     .is_none(),
                 "duplicate Python index path"
             );
@@ -187,7 +213,10 @@ impl StoredIndex {
                 Ok(FileRow {
                     path: path.join(&b'/'),
                     entry: encode(&record.entry),
-                    stamp,
+                    stamp: match record.attribute_stamp {
+                        Some(observation) => Some(encode(&observation.value()?)),
+                        None => stamp,
+                    },
                     info: record.info.as_ref().map(encode),
                 })
             })
