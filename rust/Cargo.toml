@@ -33,5 +33,5 @@ sha3 = "0.10"
 subtle = "2"
 tempfile = "3"
 tiny_http = { version = "0.12", features = ["ssl-openssl"] }
-ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 url = "2"
