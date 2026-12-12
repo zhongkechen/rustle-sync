@@ -172,12 +172,17 @@ A fingerprint is a bencoded list used to detect local changes.
 | Regular file | `[device, inode, size, mtime_ns, ctime_ns]` |
 | Directory | `[device, inode, mode]` |
 | Symlink | `[device, inode, target_bytes]` |
-| Extended attribute | May use `[b"xattr", device, inode, SHA-1(value)]` |
+| Extended attribute | Uses `[b"xattr", device, inode, SHA-1(value)]` |
 
 Device, inode and size are nonnegative integers. Both times are signed
 nanoseconds since the Unix epoch. A missing or changed fingerprint calls
 for revalidation. It does not invalidate a signed version, justify a
 tombstone or authorize publication of a previously remote file.
+
+Legacy Rust xattr rows that store a parent-file fingerprint must not
+be used to infer deletion. Refresh that fingerprint only after observing
+the attribute. If the filesystem cannot read an attribute, keep the signed
+entry; do not treat the failed read as confirmed absence.
 
 ### Partial downloads
 

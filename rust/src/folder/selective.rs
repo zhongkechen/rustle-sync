@@ -291,6 +291,7 @@ impl Folder {
                         Record {
                             entry,
                             stamp: None,
+                            attribute_stamp: None,
                             info: None,
                         },
                     );

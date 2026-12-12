@@ -91,9 +91,13 @@ SQLite 之外的私有文件使用 [AES-256-GCM](https://www.rfc-editor.org/rfc/
 | 普通文件 | `[device, inode, size, mtime_ns, ctime_ns]` |
 | 目录 | `[device, inode, mode]` |
 | 符号链接 | `[device, inode, target_bytes]` |
-| 扩展属性 | 可使用 `[b"xattr", device, inode, SHA-1(value)]` |
+| 扩展属性 | 使用 `[b"xattr", device, inode, SHA-1(value)]` |
 
 设备号、inode 号和大小均为非负整数。两个时间字段均使用自 Unix 纪元起算的有符号纳秒数。指纹缺失或变化时需要重新校验。不能仅凭这一点判定已签名版本失效、生成删除记录，或将原先仅存在于远端的文件作为本地变更发布。
+
+旧 Rust 版本在扩展属性行中存储的是父文件指纹，不能据此推断属性已删除。
+仅在成功读取属性后刷新该指纹。如果文件系统无法读取属性，应保留签名条目，
+不能把读取失败视为已确认不存在。
 
 ### 未完成的下载
 

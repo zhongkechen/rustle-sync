@@ -8,8 +8,8 @@ use anyhow::{ensure, Context, Result};
 use rustix::fs::{self as unix, MemfdFlags, XattrFlags};
 use rustix::io::Errno;
 
-use crate::bencode::{dict, int, Value};
-use crate::crypto::{path_value, read_path, RelativePath};
+use crate::bencode::{bytes, dict, int, Value};
+use crate::crypto::{path_value, read_path, sha1, RelativePath};
 use crate::transfer::{content_hash, make_info, Upload};
 
 use super::{
@@ -18,6 +18,45 @@ use super::{
 };
 
 const MAX_XATTR: usize = 65536;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct AttributeStamp {
+    dev: u64,
+    ino: u64,
+    digest: [u8; 20],
+}
+
+impl AttributeStamp {
+    fn observed(parent: Stamp, value: &[u8]) -> Self {
+        Self {
+            dev: parent.dev,
+            ino: parent.ino,
+            digest: sha1(&[value]),
+        }
+    }
+
+    pub(super) fn value(self) -> Result<Value> {
+        Ok(Value::List(vec![
+            bytes(b"xattr"),
+            Value::Int(self.dev.try_into()?),
+            Value::Int(self.ino.try_into()?),
+            bytes(self.digest),
+        ]))
+    }
+
+    pub(super) fn parse(value: &Value) -> Result<Self> {
+        let fields = value.list()?;
+        ensure!(
+            fields.len() == 4 && fields[0].bytes()? == b"xattr",
+            "invalid xattr fingerprint"
+        );
+        Ok(Self {
+            dev: fields[1].int()?.try_into()?,
+            ino: fields[2].int()?.try_into()?,
+            digest: fields[3].bytes()?.try_into()?,
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct StreamRules(Vec<(Vec<u8>, bool)>);
@@ -94,6 +133,39 @@ fn attribute(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Enumeration may omit names or fail on a mount that cannot currently expose xattrs.
+pub(super) fn confirms_attribute_absence(
+    root: &OpenDirectory,
+    path: &RelativePath,
+    query: &impl Fn(&File, &std::ffi::OsStr) -> rustix::io::Result<usize>,
+) -> Result<bool> {
+    let (attribute, parents) = path.split_last().context("missing attribute name")?;
+    let (file_name, ancestors) = parents.split_last().context("missing attribute parent")?;
+    let mut directory = None;
+    for part in ancestors {
+        match directory.as_ref().unwrap_or(root).child(part, false) {
+            Ok(child) => directory = Some(child),
+            Err(error) if super::missing_parent(&error) => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    let directory = directory.as_ref().unwrap_or(root);
+    if !directory
+        .status(file_name)?
+        .is_some_and(|status| status.is_file())
+    {
+        return Ok(true);
+    }
+    // A failed open (including a race with removal) is not a successful observation.
+    let Ok(file) = directory.open_file(file_name) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        query(&file, std::ffi::OsStr::from_bytes(attribute)),
+        Ok(0) | Err(Errno::NODATA)
+    ))
+}
+
 fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>> {
     let count = match unix::flistxattr_query(file) {
         Ok(count) if count > 0 => count,
@@ -141,18 +213,33 @@ impl Scan<'_> {
             let wire = self.folder.key.wire_path(&disk_path);
             self.present.insert(wire.clone());
             let previous = self.index.entries.get(&wire);
-            let (source, data_stamp) = data_file(&value)?;
             let key = &self.folder.key;
+            let authorized = previous.filter(|record| {
+                key.advanced
+                    .as_ref()
+                    .is_none_or(|advanced| advanced.verify(&record.entry).is_ok())
+            });
+            let parent_stamp = stamp(&file.metadata()?);
+            let observation = AttributeStamp::observed(parent_stamp, &value);
+            if authorized.is_some_and(|record| record.attribute_stamp == Some(observation)) {
+                continue;
+            }
+            let (source, data_stamp) = data_file(&value)?;
             let info = make_info(&source, data_stamp, key)?;
             let hash = content_hash(&info, key)?;
-            if previous.is_some_and(|record| {
-                record.entry.field("main").is_ok_and(|main| {
-                    main.num("type").ok() == Some(5)
-                        && main.num("state").ok() == Some(1)
-                        && main.data("hash").ok() == Some(hash.as_slice())
-                })
-            }) {
-                continue;
+            if let Some(record) = authorized {
+                let main = key.logical(record.entry.field("main")?)?;
+                if main.num("type")? == 5
+                    && main.num("state")? == 1
+                    && main.num("size")? == value.len() as i64
+                    && main.data("hash")? == hash.as_slice()
+                {
+                    // Refresh the local observation without replacing valid signed history.
+                    let mut next = record.clone();
+                    next.attribute_stamp = Some(observation);
+                    self.changes.insert(wire, next);
+                    continue;
+                }
             }
             let mut main = dict([
                 ("path", path_value(&disk_path)),
@@ -166,12 +253,13 @@ impl Scan<'_> {
                 ),
             ]);
             self.folder
-                .version(&mut main, previous, stamp(&file.metadata()?).mtime)?;
+                .version(&mut main, previous, parent_stamp.mtime)?;
             self.changes.insert(
                 wire,
                 Record {
                     entry: key.sign(main)?,
-                    stamp: Some(stamp(&file.metadata()?)),
+                    stamp: None,
+                    attribute_stamp: Some(observation),
                     info: Some(info),
                 },
             );
@@ -261,19 +349,22 @@ impl Folder {
             return Ok(());
         }
         let name = std::ffi::OsStr::from_bytes(&current.name);
-        let info = if let Some((bytes, info)) = payload {
+        let (info, attribute_stamp) = if let Some((bytes, info)) = payload {
             ensure!(
                 !bytes.is_empty() && bytes.len() <= MAX_XATTR,
                 "invalid extended attribute length"
             );
             match unix::fsetxattr(&current.parent, name, &bytes, XattrFlags::empty()) {
-                Ok(()) => Some(info),
+                Ok(()) => (
+                    Some(info),
+                    Some(AttributeStamp::observed(current.before, &bytes)),
+                ),
                 Err(error) if unavailable(error) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }
         } else {
             match unix::fremovexattr(&current.parent, name) {
-                Ok(()) | Err(Errno::NODATA) => None,
+                Ok(()) | Err(Errno::NODATA) => (None, None),
                 Err(error) if unavailable(error) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }
@@ -292,7 +383,8 @@ impl Folder {
             current.wire,
             Record {
                 entry: current.entry,
-                stamp: info.as_ref().map(|_| after),
+                stamp: None,
+                attribute_stamp,
                 info,
             },
         );
@@ -315,3 +407,78 @@ impl Folder {
 }
 
 use std::os::unix::ffi::OsStrExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ShareKey;
+    use crate::folder::Preferences;
+    use std::ffi::OsStr;
+    use std::fs;
+
+    #[test]
+    fn failed_attribute_probe_does_not_publish_deletion() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("share");
+        fs::create_dir_all(root.join(".sync"))?;
+        fs::write(root.join(".sync/StreamsList"), b"user.fixture\n")?;
+        fs::write(root.join("note"), b"unchanged")?;
+        let file = File::open(root.join("note"))?;
+        let name = OsStr::new("user.fixture");
+        unix::fsetxattr(&file, name, b"metadata", XattrFlags::empty())?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let index = tmp.path().join("index");
+        let make_folder = || {
+            Folder::new(
+                root.clone(),
+                ShareKey::parse(&key.text)?,
+                index.clone(),
+                [42; 20],
+                true,
+                Preferences::default(),
+            )
+        };
+        let folder = make_folder()?;
+        folder.scan()?;
+        let path = vec![b"note".to_vec(), b"user.fixture".to_vec()];
+        let original = folder.index.lock().unwrap().entries[&path].entry.clone();
+        drop(folder);
+        let folder = make_folder()?;
+
+        // Simulate an enumeration that omits an attribute and a direct probe
+        // that cannot establish absence. The subsequent real probe sees ENODATA.
+        unix::fremovexattr(&file, name)?;
+        fs::write(root.join("new-file"), b"alive")?;
+        for observed in [
+            Err(Errno::PERM),
+            Err(Errno::OPNOTSUPP),
+            Err(Errno::IO),
+            Ok(8),
+        ] {
+            let queried = std::cell::Cell::new(false);
+            folder.scan_with_attribute_query(|_, name| {
+                assert_eq!(name, OsStr::new("user.fixture"));
+                // The closure must be observed even if all test data is cached.
+                queried.set(true);
+                observed
+            })?;
+            assert!(queried.get());
+            assert!(folder.index.lock().unwrap().entries[&path].entry == original);
+        }
+        assert!(folder
+            .index
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&vec![b"new-file".to_vec()]));
+        folder.scan()?;
+        assert_eq!(
+            folder.index.lock().unwrap().entries[&path]
+                .entry
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+}
