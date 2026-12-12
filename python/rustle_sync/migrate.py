@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+from secrets import token_bytes
 import stat
 from tempfile import TemporaryDirectory
 
@@ -382,8 +383,9 @@ def migrate_state(source, output, *, maps=(), configuration=None, dry_run=False)
         try:
             store.set_setting("paused", True)
             peer = settings.get(b"peer_id")
-            if isinstance(peer, bytes) and len(peer) == 20:
-                store.set_setting("peer_id", peer.hex())
+            if not isinstance(peer, bytes) or len(peer) != 20:
+                peer = token_bytes(20)
+            store.set_setting("peer_id", peer.hex())
             device = state.get(b"device") or boot.get("device_name")
             if isinstance(device, (str, bytes)):
                 store.set_setting("device_name", os.fsdecode(device))

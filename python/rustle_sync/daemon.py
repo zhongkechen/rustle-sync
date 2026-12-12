@@ -197,8 +197,8 @@ class Node:
         self._active_incoming = {}
         self.network_reloads = 0
         self._network_snapshot_provider = network_snapshot_provider
-        self.peer_id = bytes.fromhex(store.setting("peer_id", secrets.token_hex(20)))
-        store.set_setting("peer_id", self.peer_id.hex())
+        saved_peer = store.peer_id()
+        self.peer_id = saved_peer if saved_peer is not None else secrets.token_bytes(20)
         self.name = store.setting("device_name", config.get("device_name", socket.gethostname()))
         self.manual_paused = store.setting("paused", False)
         self.paused = self.manual_paused
@@ -346,7 +346,6 @@ class Node:
         raw_dht_bootstrap.extend(target for ep in dht_conf_nodes for target in ep.targets())
         self._dht_bootstrap_nodes = expand_bootstrap_nodes(raw_dht_bootstrap)
         self.dht_node_id = bytes.fromhex(store.setting("dht_node_id", secrets.token_hex(20)))
-        store.set_setting("dht_node_id", self.dht_node_id.hex())
         self.folders = {}
         self.advanced = AdvancedShares(self)
         self.master_folder = None
@@ -361,6 +360,7 @@ class Node:
                 self.transfer_jobs[rec.id] = rec
             except (TypeError, KeyError, ValueError):
                 log.warning("Skipping corrupt transfer job record")
+        stale_job_folders = []
         for folder_cfg in store.folders():
             if not folder_cfg.key:
                 folder_obj = self.advanced.load(folder_cfg)
@@ -379,9 +379,15 @@ class Node:
                 if jid in self.transfer_jobs and self.transfer_jobs[jid].state in (JOB_STATE_WORKING, JOB_STATE_SEEDING):
                     self.job_folders[jid] = folder_obj
                 else:
-                    store.remove_folder(folder_cfg.id)
+                    stale_job_folders.append(folder_cfg.id)
             else:
                 self.folders[folder_cfg.id] = folder_obj
+        # Do not mutate persisted state before validating the registered indexes.
+        if saved_peer is None:
+            store.set_setting("peer_id", self.peer_id.hex())
+        store.set_setting("dht_node_id", self.dht_node_id.hex())
+        for fid in stale_job_folders:
+            store.remove_folder(fid)
         self.discoveries = {}
         self.tracker_peers = {}
         self.dht_peers = {}

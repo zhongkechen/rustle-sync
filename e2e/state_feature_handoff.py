@@ -264,6 +264,85 @@ def exercise_advanced(first, second):
 
 
 
+def exercise_disconnected_advanced(python, rust):
+    with TemporaryDirectory(prefix="rustle-disconnected-advanced-") as tmp:
+        root = Path(tmp)
+        node = RustleAdapter(python, "owner", root / "owner", *allocate_ports(2))
+        peer = RustleAdapter(python, "reader", root / "reader", *allocate_ports(2))
+        try:
+            node.start(10)
+            peer.start(10)
+            identity = node.http("GET", "client")["peerid"]
+            ordinary = node.add("ab")
+            reader = peer.add("ab", ordinary["read_key"])
+            peer.connect(reader["id"], node)
+            advanced_path = node.root / "advanced"
+            advanced_path.mkdir()
+            advanced_id = node.http("POST", "advanced", {
+                "path": str(advanced_path), "searchlan": False,
+            })["id"]
+            invitation = node.control("advanced_invite", id=advanced_id)["invite"]
+            member_path = peer.root / "advanced"
+            member_path.mkdir()
+            member_id = peer.http("POST", "advanced", {
+                "path": str(member_path), "invite": invitation,
+                "address": f"{LOOPBACK}:{node.peer_port}",
+            })["id"]
+            wait_for("advanced join request", 20,
+                     lambda: node.control("advanced_pending", id=advanced_id)["requests"])
+            [request] = node.control("advanced_pending", id=advanced_id)["requests"]
+            node.control("advanced_set_member", id=advanced_id, member=request["id"],
+                         action="approve", role="read")
+            wait_for("advanced reader approval", 20,
+                     lambda: peer.control("advanced_state", id=member_id)["role"] == "read")
+            node.http("PATCH", f"folders/{advanced_id}", {"synclevel": 0})
+            assert node.http("GET", f"folders/{advanced_id}")["synclevel"] == 0
+            node.stop()
+            query = "SELECT config,data FROM folders JOIN advanced_shares ON id=folder WHERE id=?"
+            saved = data(node, query, (advanced_id,))
+            assert json.loads(saved[0][0])["path"] is None
+            state = decode(saved[0][1])
+            assert state[b"invites"]
+            assert verify_document(state[b"acl"], state[b"root"])
+            assert state[b"members"][bytes.fromhex(request["id"])][b"access_cert"]
+            (advanced_path / "reattached.txt").write_bytes(b"advanced share after reconnect")
+            received = member_path / "reattached.txt"
+
+            node.command = rust
+            node.start(10)
+            assert node.http("GET", "client")["peerid"] == identity
+            shares = node.http("GET", "advanced")["shares"]
+            assert shares == [
+                {"id": advanced_id, "role": "owner", "name": "advanced", "path": None}
+            ]
+            assert node.http("GET", f"folders/{ordinary['id']}")["path"] == str(node.share)
+            payload = b"ordinary share remains available"
+            (node.share / "still-active.txt").write_bytes(payload)
+            wait_for("unrelated share is still syncing", 20,
+                     lambda: (peer.share / "still-active.txt").is_file()
+                     and (peer.share / "still-active.txt").read_bytes() == payload)
+            assert not received.exists(), "disconnected advanced share still served files"
+            node.stop()
+            assert data(node, query, (advanced_id,)) == saved
+
+            node.command = python
+            node.start(10)
+            assert node.http("GET", "client")["peerid"] == identity
+            assert node.http("GET", f"advanced/{advanced_id}")["role"] == "owner"
+            node.http("PATCH", f"folders/{advanced_id}", {
+                "path": str(advanced_path), "synclevel": 2,
+            })
+            assert node.http("GET", f"folders/{advanced_id}")["path"] == str(advanced_path)
+            members = node.http("GET", f"advanced/{advanced_id}/members")["members"]
+            assert [(item["id"], item["role"]) for item in members] == [(request["id"], "read")]
+            wait_for("previously approved reader can still sync", 20,
+                     lambda: received.is_file() and received.read_bytes()
+                     == b"advanced share after reconnect")
+        finally:
+            peer.stop()
+            node.stop()
+
+
 def exercise_diagnostics(first, second):
     with TemporaryDirectory(prefix="rustle-diagnostics-handoff-") as tmp:
         node = RustleAdapter(first, "diagnostics", Path(tmp) / "node", *allocate_ports(2),
@@ -295,10 +374,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True)
     parser.add_argument("--rust", required=True)
-    parser.add_argument("--feature", choices=("F", "master", "jobs", "advanced", "diagnostics"), action="append")
+    features = ("F", "master", "jobs", "advanced", "disconnected-advanced", "diagnostics")
+    parser.add_argument("--feature", choices=features, action="append")
     args = parser.parse_args()
     py, rs = command_prefix(args.python), command_prefix(args.rust)
-    for feature in args.feature or ("F", "master", "jobs", "advanced", "diagnostics"):
+    for feature in args.feature or features:
+        if feature == "disconnected-advanced":
+            exercise_disconnected_advanced(py, rs)
+            print("disconnected advanced Python→Rust→Python: disk and handoff checks passed", flush=True)
+            continue
         for label, first, second in (("Python→Rust→Python", py, rs), ("Rust→Python→Rust", rs, py)):
             if feature == "jobs":
                 exercise_jobs(first, second)

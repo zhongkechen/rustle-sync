@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Reject inconsistent v1 volumes without repairing or rewriting them."""
+
+from contextlib import closing
+import sqlite3
+import subprocess
+
+from fixtures import DaemonTestCase
+from profiles import requires_version
+from sync_scenarios import wait_for, write
+
+
+class InvalidVolumeTests(DaemonTestCase):
+    def check_volume(self, sql, match):
+        peer_command = self.peer_cli_command or self.command
+        directions = [("target-writes", self.command, peer_command)]
+        if peer_command != self.command:
+            directions.append(("peer-writes", peer_command, self.command))
+
+        for label, writer, reader in directions:
+            with self.subTest(direction=label):
+                node = self.make_node(label, command=writer)
+                db_path = node.state / "rustle-sync.sqlite3"
+                payload = b"this version must remain unchanged"
+                try:
+                    node.start(10)
+                    owner = node.add("ab")
+                    write(node, "one", payload)
+                    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                        wait_for("signed file index", 10, lambda: db.execute(
+                            "SELECT 1 FROM files WHERE folder=? AND path=?", (owner["id"], b"one")
+                        ).fetchone() is not None)
+                finally:
+                    node.stop()
+
+                # Corrupt one field on a stopped volume with a valid signed file.
+                with closing(sqlite3.connect(db_path)) as db, db:
+                    self.assertEqual(db.execute(sql).rowcount, 1)
+                before = db_path.read_bytes()
+                node.command = reader
+                try:
+                    refused = subprocess.run(
+                        node.launch_command(), cwd=node.root, capture_output=True, text=True, timeout=8,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail("daemon stayed running with inconsistent data")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(match, refused.stderr.lower())
+                self.assertEqual(db_path.read_bytes(), before, "refusal rewrote the database")
+                self.assertEqual((node.share / "one").read_bytes(), payload)
+
+    @requires_version("rustle")
+    def test_refuses_populated_v1_volume_without_peer_id(self):
+        self.check_volume(
+            "DELETE FROM settings WHERE name='peer_id'", "missing peer id",
+        )
+
+    @requires_version("rustle")
+    def test_refuses_v1_index_path_that_differs_from_signed_path(self):
+        self.check_volume(
+            "UPDATE files SET path=x'6f74686572' WHERE path=x'6f6e65'",
+            "file index path mismatch",
+        )
