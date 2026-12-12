@@ -37,6 +37,8 @@ def stopped_share_fixture(original, share):
 
 
 class CLIWorkflowTests(DaemonTestCase):
+    port_pairs = 4  # Two importer directions, each with and without a source ID.
+
     def run_cli(self, *args):
         result = subprocess.run([*self.command, *map(str, args)], cwd=self.root,
                                 capture_output=True, text=True, timeout=40)
@@ -111,6 +113,53 @@ class CLIWorkflowTests(DaemonTestCase):
                 self.assertFalse((node.state / "folders").exists())
                 if old_format == "rust-json":
                     self.assertFalse(v1.exists())
+
+    @requires_version("rustle")
+    def test_migration_persists_device_identity_before_cross_daemon_start(self):
+        peer_command = self.peer_cli_command or self.command
+        directions = [("target", self.command, peer_command)]
+        if peer_command != self.command:
+            directions.append(("peer", peer_command, self.command))
+        source_id = bytes(range(20))
+        for label, importer, first_daemon in directions:
+            for expected in (None, source_id):
+                with self.subTest(importer=label, source_has_id=expected is not None):
+                    tag = f"{label}-{'preserved' if expected is not None else 'generated'}"
+                    node = self.make_node(tag, command=first_daemon)
+                    original = node.root / "old"
+                    stopped_share_fixture(original, node.share)
+                    if expected is not None:
+                        records = b"7:peer_id20:" + expected + b"e"
+                        digest = sha1(b"d" + records).hexdigest().encode()
+                        (original / "settings.dat").write_bytes(b"d10:.fileguard40:" + digest + records)
+
+                    result = subprocess.run(
+                        [*importer, "migrate", str(original), str(node.state),
+                         "--map", f"/old-share={node.share}"], cwd=node.root,
+                        capture_output=True, text=True, timeout=40,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["folders"], 1)
+                    db_uri = (node.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(db_uri, uri=True)) as db:
+                        row = db.execute("SELECT value FROM settings WHERE name = 'peer_id'").fetchone()
+                    self.assertIsNotNone(row, "migration returned before persisting the device ID")
+                    peer_id = json.loads(row[0])
+                    self.assertRegex(peer_id, r"^[0-9a-f]{40}$")
+                    if expected is not None:
+                        self.assertEqual(peer_id, expected.hex())
+
+                    for daemon in (first_daemon, importer, first_daemon):
+                        node.command = daemon
+                        try:
+                            node.start(10)
+                            client = node.http("GET", "client")
+                            self.assertEqual(client["peerid"], peer_id)
+                            self.assertTrue(client["paused"])
+                            folder, = node.http("GET", "folders")["folders"]
+                            self.assertEqual(folder["path"], str(node.share))
+                        finally:
+                            node.stop()
 
     @requires_version("rustle")
     def test_migrate_stopped_share_then_serve_and_sync_both_directions(self):

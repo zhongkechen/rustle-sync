@@ -66,8 +66,9 @@ The output's parent must exist, and the output must be new or empty. Optional
 `--map /old/share=/snapshot/share` remaps a share to its snapshot location;
 it can be repeated. Optional `--config ./original.json` reads supported settings
 such as known hosts and transfer limits from the original startup JSON.
-Use the management interface to inspect the new state and unpause explicitly
-when ready.
+Both implementations preserve a valid source device ID or generate one if it is
+missing or invalid, and save it before making the new state available. Use the
+management interface to inspect the new state and unpause explicitly when ready.
 
 The importer handles compatible standard and encrypted shares, verifies signed
 index records, and rehashes partial bytes before retaining any complete piece.
