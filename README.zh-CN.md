@@ -64,6 +64,35 @@ rustle-sync serve --storage ./.rustle-sync --listen 0.0.0.0:36481 --http 127.0.0
 rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:8080 --dht 0.0.0.0:6881
 ```
 
+### 容器镜像
+
+Python 和 Rust 由独立的 workflow 构建并运行冒烟测试，再将 Linux AMD64 镜像发布到 GHCR：
+`ghcr.io/zhongkechen/rustle-sync-python:master` 和
+`ghcr.io/zhongkechen/rustle-sync-rust:master`。要固定构建版本，可用
+`sha-<完整提交 SHA>` 标签替代 `master`。若镜像是私有的，请先登录 GHCR。
+
+先设置管理界面的登录凭据。配置文件须能被容器内的 UID 10001 读取，
+同时将宿主机上的配置目录设为私有。下面的命令会生成随机密码；打开 Web 界面时使用用户名 `admin` 和配置文件中的密码。
+
+```sh
+install -d -m 700 rustle-config
+password=$(openssl rand -hex 24)
+printf '{"webui":{"login":"admin","password":"%s"}}\n' "$password" > rustle-config/rustle-sync.json
+chmod 0644 rustle-config/rustle-sync.json
+```
+
+```sh
+docker run -d --name rustle-sync \
+  -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
+  -v rustle-sync-data:/data \
+  --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
+  ghcr.io/zhongkechen/rustle-sync-rust:master
+```
+
+打开 <http://127.0.0.1:8888/gui/>。管理端口应保持绑定在宿主机的回环地址。
+两版的状态格式不同，请各自使用独立的数据卷。需要同步的目录可另行挂载，
+并给容器的 UID 10001 写权限。两个镜像都可以传入 `hub`、`cli` 等子命令。
+
 ### 更多详细文档
 
 - [Python 命令行用法](python/docs/cli.zh-CN.md)：列举、拉取、续传、发布与删除文件。

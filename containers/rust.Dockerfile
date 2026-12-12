@@ -1,0 +1,24 @@
+FROM rust:1-bookworm AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/rust
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/src/ ./src/
+COPY assets/ ./assets/
+RUN cargo build --locked --release --bin rustle-sync
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/rust/target/release/rustle-sync /usr/local/bin/rustle-sync
+RUN useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /usr/sbin/nologin rustle \
+    && install -d -o rustle -g rustle -m 0750 /data
+ENV HOME=/data
+WORKDIR /data
+USER 10001:10001
+VOLUME ["/data"]
+EXPOSE 36481/tcp 36481/udp 8888/tcp
+ENTRYPOINT ["/usr/local/bin/rustle-sync"]
+CMD ["serve", "--config", "/config/rustle-sync.json", "--storage", "/data", "--listen", "0.0.0.0:36481", "--http", "0.0.0.0:8888"]
