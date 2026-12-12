@@ -57,7 +57,7 @@ Once selected, **any failure closes the connection**. A timeout, reset, invalid 
 
 ## Consequences and alternatives
 
-- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. Migrating signing keys, certificates, ACLs and stored versions needs a separate decision.
+- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. [ADR 0002](0002-encrypted-shares-and-ciphertext-replicas.md) proposes hybrid signatures and ciphertext-only replicas for a new share format. Migrating existing signing keys, certificates, ACLs and stored versions needs a separate decision.
 - Requiring hybrid TLS for everyone immediately would disconnect existing peers. Upgrading only mutual TLS would leave key-based shares and invitations unchanged. Adding a raw KEM output to the legacy stream cipher would require designing and reviewing a new record protocol.
 - SRP gains a TLS handshake. The hybrid key shares alone take 1216 client bytes and 1120 server bytes. Handle fragmentation below the tunnel, retain timeouts and cancellation, and bound pending handshakes and buffers. Rust's current TLS stream wraps TCP. Both implementations need a TLS adapter over the existing byte streams, including uTP and relay, with the original transport still visible to scheduling and diagnostics.
 
