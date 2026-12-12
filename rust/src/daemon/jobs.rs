@@ -272,6 +272,7 @@ impl Node {
         state.folders.insert(
             id.clone(),
             Registration {
+                local_id: None,
                 path,
                 index,
                 secret: job.key.clone(),

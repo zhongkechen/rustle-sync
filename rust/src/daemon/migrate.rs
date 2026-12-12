@@ -227,6 +227,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
         next.folders.insert(
             share_id,
             Registration {
+                local_id: None,
                 path: root.clone(),
                 secret: secret.to_owned(),
                 index,
@@ -665,7 +666,9 @@ fn import_pieces(
     (size, length): (usize, usize),
     report: &mut Report,
 ) -> Result<()> {
-    let cache = folder.piece_store(entry)?.context("import cache in use")?;
+    let cache = folder
+        .piece_store(entry, None)?
+        .context("import cache in use")?;
     cache.metadata(entry, info)?;
     let parts = path
         .iter()

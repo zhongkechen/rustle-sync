@@ -9,6 +9,7 @@ use anyhow::{ensure, Context, Result};
 
 use crate::bencode::{decode, dict, encode, Value, MAX_RECORD};
 use crate::crypto::ShareKey;
+use crate::daemon::python_store::{FileRow, PythonFingerprint, PythonStore};
 use crate::transfer::validate_info;
 
 use super::{entry_path, save, Folder, Index};
@@ -19,6 +20,7 @@ const LOCK: &str = "active.lock";
 pub(crate) struct Pieces {
     directory: PathBuf,
     _lease: File,
+    python: Option<(super::PythonIndex, Option<super::Stamp>)>,
 }
 
 pub(super) struct Partial {
@@ -30,6 +32,17 @@ pub(super) struct Partial {
 
 impl Pieces {
     pub(crate) fn metadata(&self, entry: &Value, info: &Value) -> Result<()> {
+        if let Some((python, baseline)) = &self.python {
+            let row = FileRow {
+                path: crate::crypto::read_path(entry.field("main")?.field("path")?)?.join(&b'/'),
+                entry: encode(entry),
+                info: Some(encode(info)),
+                stamp: baseline
+                    .map(super::python_index::encode_stamp)
+                    .transpose()?,
+            };
+            return PythonStore::open(&python.state)?.put_partial(&python.id, &row);
+        }
         let record = encode(&dict([("entry", entry.clone()), ("info", info.clone())]));
         let path = self.directory.join(RECORD);
         if fs::read(&path).ok().as_deref() != Some(&record) {
@@ -39,7 +52,11 @@ impl Pieces {
     }
 
     fn path(&self, index: usize) -> PathBuf {
-        self.directory.join(format!("{index:08x}"))
+        self.directory.join(if self.python.is_some() {
+            index.to_string()
+        } else {
+            format!("{index:08x}")
+        })
     }
 
     pub(crate) fn get(
@@ -71,7 +88,7 @@ impl Pieces {
     }
 
     fn partial(&self, index: usize) -> PathBuf {
-        self.directory.join(format!("{index:08x}.partial"))
+        self.path(index).with_extension("partial")
     }
 
     pub(crate) fn prefix(&self, index: usize, limit: usize) -> Result<Vec<u8>> {
@@ -95,6 +112,7 @@ impl Pieces {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
             .open(self.partial(index))?;
         ensure!(
@@ -147,6 +165,9 @@ impl Pieces {
 
 impl Folder {
     fn partial_root(&self) -> Result<PathBuf> {
+        if let Some(portable) = &self.python {
+            return Ok(portable.state.join("pieces").join(&portable.id));
+        }
         let stem = self
             .storage
             .file_name()
@@ -156,8 +177,19 @@ impl Folder {
         Ok(self.storage.with_file_name(name))
     }
 
-    pub(crate) fn piece_store(&self, entry: &Value) -> Result<Option<Pieces>> {
+    pub(crate) fn piece_store(
+        &self,
+        entry: &Value,
+        initial: Option<super::Stamp>,
+    ) -> Result<Option<Pieces>> {
         let directory = self.partial_root()?.join(hex::encode(entry.data("sig")?));
+        if self.python.is_some() {
+            for path in [self.partial_root()?, directory.clone()] {
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    ensure!(meta.is_dir(), "incompatible shared piece directory");
+                }
+            }
+        }
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -172,6 +204,7 @@ impl Folder {
             Ok(()) => Ok(Some(Pieces {
                 directory,
                 _lease: lease,
+                python: self.python.clone().map(|db| (db, initial)),
             })),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error.into()),
@@ -204,7 +237,7 @@ impl Folder {
             let Some(plan) = self.begin(&source.entry)? else {
                 continue;
             };
-            let Some(cache) = self.piece_store(&source.entry)? else {
+            let Some(cache) = self.piece_store(&source.entry, plan.baseline())? else {
                 continue;
             };
             self.finish(plan, source.info, &cache)?;
@@ -217,6 +250,64 @@ impl Folder {
         &self,
         index: &Index,
     ) -> Result<Vec<(crate::crypto::RelativePath, Partial)>> {
+        if let Some(portable) = &self.python {
+            let mut sources = Vec::new();
+            let db = PythonStore::open(&portable.state)?;
+            if index.public.is_none() {
+                return Ok(sources);
+            }
+            for row in db.partials(&portable.id)? {
+                let mut entry = decode(&row.entry)?;
+                self.key.verify_entry(index.public.as_ref(), &entry)?;
+                let path = entry_path(&entry, &self.key)?;
+                ensure!(path.join(&b'/') == row.path, "Python partial path mismatch");
+                if let Some(record) = index.entries.get(&path) {
+                    if !super::newer(&entry, &record.entry, &self.key)? {
+                        continue;
+                    }
+                }
+                if let Some(bytes) = row.stamp {
+                    let expected = PythonFingerprint::decode(&bytes)?;
+                    let current = super::open_share_file(&self.root, &path)
+                        .ok()
+                        .and_then(|file| file.metadata().ok())
+                        .map(|meta| super::stamp(&meta))
+                        .map(super::python_index::encode_stamp)
+                        .transpose()?
+                        .as_deref()
+                        .map(PythonFingerprint::decode)
+                        .transpose()?;
+                    if current != Some(expected) {
+                        continue;
+                    }
+                }
+                let info = decode(
+                    row.info
+                        .as_deref()
+                        .context("missing Python partial metadata")?,
+                )?;
+                let (size, length) = validate_info(&info, &entry, &self.key)?;
+                let directory = self.partial_root()?.join(hex::encode(entry.data("sig")?));
+                let have = find_parts(&directory, size, length, 10)?;
+                if have.is_empty() {
+                    continue;
+                }
+                entry.put(
+                    "have",
+                    crate::bencode::int(have.iter().filter(|&&p| p).count()),
+                );
+                sources.push((
+                    path,
+                    Partial {
+                        entry,
+                        info,
+                        directory,
+                        have,
+                    },
+                ));
+            }
+            return Ok(sources);
+        }
         let slots = match fs::read_dir(self.partial_root()?) {
             Ok(slots) => slots,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -258,7 +349,7 @@ impl Folder {
             let count = size.div_ceil(length);
             ensure!(count != 0, "empty partial index");
             let directory = slot.path();
-            let have = find_parts(&directory, size, length)?;
+            let have = find_parts(&directory, size, length, 16)?;
             entry.put(
                 "have",
                 crate::bencode::int(have.iter().filter(|&&present| present).count()),
@@ -277,7 +368,7 @@ impl Folder {
     }
 }
 
-fn find_parts(directory: &Path, size: usize, length: usize) -> Result<Vec<bool>> {
+fn find_parts(directory: &Path, size: usize, length: usize, radix: u32) -> Result<Vec<bool>> {
     let mut verified = vec![false; size.div_ceil(length)];
     let contents = match fs::read_dir(directory) {
         Ok(contents) => contents,
@@ -289,7 +380,7 @@ fn find_parts(directory: &Path, size: usize, length: usize) -> Result<Vec<bool>>
         let name = part.file_name();
         let Some(number) = name
             .to_str()
-            .and_then(|name| usize::from_str_radix(name, 16).ok())
+            .and_then(|name| usize::from_str_radix(name, radix).ok())
         else {
             continue;
         };

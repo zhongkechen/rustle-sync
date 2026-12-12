@@ -37,8 +37,7 @@ mod jobs;
 mod master;
 mod migrate;
 mod nat;
-#[cfg(test)]
-mod python_store;
+pub(crate) mod python_store;
 mod settings;
 mod watch;
 mod web;
@@ -264,6 +263,8 @@ struct Registration {
     path: PathBuf,
     secret: String,
     index: String,
+    #[serde(default)]
+    local_id: Option<String>,
     hosts: Vec<KnownHost>,
     #[serde(default)]
     name: String,
@@ -320,7 +321,36 @@ struct Registered {
     folders: BTreeMap<String, Arc<Folder>>,
 }
 
+fn open_registration(
+    storage: &Path,
+    registration: &Registration,
+    key: ShareKey,
+    peer: PeerId,
+    extended: bool,
+    prefs: Preferences,
+) -> Result<Folder> {
+    let index = storage.join("folders").join(&registration.index);
+    let root = registration.path.clone();
+    if let Some(id) = &registration.local_id {
+        Folder::new_python(
+            root,
+            key,
+            index,
+            peer,
+            extended,
+            prefs,
+            crate::folder::PythonIndex {
+                state: storage.to_path_buf(),
+                id: id.clone(),
+            },
+        )
+    } else {
+        Folder::new(root, key, index, peer, extended, prefs)
+    }
+}
+
 struct Node {
+    portable: bool,
     storage: PathBuf,
     directory: PathBuf,
     peer_endpoint: SocketAddr,
@@ -435,21 +465,31 @@ impl Node {
             .mode(0o700)
             .create(index_path)?;
         let path = storage.join("state.json");
-        let mut persisted: State = match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data).context("invalid Rust daemon state")?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let state = State {
-                    peer: random(),
-                    paused: false,
-                    settings: Some(settings.clone()),
-                    folders: BTreeMap::new(),
-                    jobs: BTreeMap::new(),
-                    master: None,
-                };
-                save(&path, &serde_json::to_vec(&state)?)?;
-                state
+        let portable = std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_PYTHON_STATE").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let mut persisted: State = if portable {
+            ensure!(
+                !path.exists(),
+                "legacy Rust volume needs migration before using shared state"
+            );
+            python_store::PythonStore::initialize(&storage)?.load_preview(settings.clone())?
+        } else {
+            match fs::read(&path) {
+                Ok(data) => serde_json::from_slice(&data).context("invalid Rust daemon state")?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let state = State {
+                        peer: random(),
+                        paused: false,
+                        settings: Some(settings.clone()),
+                        folders: BTreeMap::new(),
+                        jobs: BTreeMap::new(),
+                        master: None,
+                    };
+                    save(&path, &serde_json::to_vec(&state)?)?;
+                    state
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
         };
         let mut folders = BTreeMap::new();
         for (id, registration) in &persisted.folders {
@@ -465,16 +505,17 @@ impl Node {
             if registration.disconnected {
                 continue;
             }
-            let folder = Folder::new(
-                registration.path.clone(),
+            let prefs = Preferences {
+                ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
+                ..registration.prefs.clone()
+            };
+            let folder = open_registration(
+                &storage,
+                registration,
                 key,
-                storage.join("folders").join(&registration.index),
                 persisted.peer,
                 extended_attributes,
-                Preferences {
-                    ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
-                    ..registration.prefs.clone()
-                },
+                prefs,
             )?;
             folders.insert(id.clone(), Arc::new(folder));
         }
@@ -498,7 +539,11 @@ impl Node {
             (0.0..=86400.0).contains(&relay_fallback) && (0.0..=86400.0).contains(&direct_upgrade),
             "invalid relay fallback or direct upgrade interval"
         );
+        if portable {
+            python_store::PythonStore::open(&storage)?.save_preview(&persisted)?;
+        }
         Ok(Self {
+            portable,
             diagnostics: Arc::new(diagnostics::Diagnostics::new(&storage)),
             storage,
             directory,
@@ -568,6 +613,9 @@ impl Node {
     }
 
     fn persist(&self, state: &State) -> Result<()> {
+        if self.portable {
+            return python_store::PythonStore::open(&self.storage)?.save_preview(state);
+        }
         save(
             &self.storage.join("state.json"),
             &serde_json::to_vec(state)?,
@@ -657,7 +705,22 @@ impl Node {
                 .to_string_lossy()
                 .into_owned()
         });
+        if self.portable {
+            ensure!(
+                matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E'),
+                "unsupported share in shared storage preview"
+            );
+        }
         let entry = Registration {
+            local_id: if self.portable {
+                Some(
+                    previous
+                        .and_then(|old| old.local_id.clone())
+                        .unwrap_or_else(|| (u64::from_le_bytes(random()) >> 1).to_string()),
+                )
+            } else {
+                None
+            },
             path: root.clone(),
             secret: key.text.clone(),
             name,
@@ -679,10 +742,10 @@ impl Node {
             master: false,
             prefs: prefs.clone(),
         };
-        let folder = Arc::new(Folder::new(
-            root,
+        let folder = Arc::new(open_registration(
+            &self.storage,
+            &entry,
             key,
-            self.storage.join("folders").join(&entry.index),
             self.peer,
             self.extended_attributes,
             prefs,
@@ -1347,8 +1410,8 @@ fn folder_view(
     } else {
         json!({})
     };
-    view["id"] = json!(id);
-    view["folderid"] = json!(id);
+    view["id"] = json!(registration.local_id.as_deref().unwrap_or(&id));
+    view["folderid"] = view["id"].clone();
     view["name"] = json!(registration.name);
     view["path"] = if registration.disconnected {
         Value::Null
@@ -1703,9 +1766,9 @@ fn route_request_internal(
             )?))
         }
         (_, ["folders", id, tail @ ..]) => folder_request(node, method, id, tail, body, query),
-        (_, ["jobs", route @ ..]) => node.jobs(method, route, body),
-        (_, ["master", route @ ..]) => node.master(method, route, body),
-        (_, ["advanced", route @ ..]) => node.advanced_route(method, route, body),
+        (_, ["jobs", route @ ..]) if !node.portable => node.jobs(method, route, body),
+        (_, ["master", route @ ..]) if !node.portable => node.master(method, route, body),
+        (_, ["advanced", route @ ..]) if !node.portable => node.advanced_route(method, route, body),
         _ => Err(NotFound.into()),
     }
 }
@@ -1719,6 +1782,14 @@ fn folder_request(
     query: &str,
 ) -> Result<Value> {
     let mut registered = node.registered.lock().unwrap();
+    let network_id = registered
+        .persisted
+        .folders
+        .iter()
+        .find_map(|(network, entry)| {
+            (entry.local_id.as_deref() == Some(id)).then(|| network.clone())
+        });
+    let id = network_id.as_deref().unwrap_or(id);
     let details = registered
         .persisted
         .folders
@@ -1836,10 +1907,10 @@ fn folder_request(
         };
         let remount = !folder.disconnected && (details.disconnected || details.path != folder.path);
         let replacement = if remount {
-            Some(Arc::new(Folder::new(
-                folder.path.clone(),
+            Some(Arc::new(open_registration(
+                &node.storage,
+                folder,
                 key,
-                node.storage.join("folders").join(&folder.index),
                 node.peer,
                 node.extended_attributes,
                 prefs.clone(),
@@ -2186,12 +2257,16 @@ pub fn serve(options: Options) -> Result<()> {
         .write(true)
         .open(storage.join("daemon.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
-    match fs::symlink_metadata(storage.join("rustle-sync.sqlite3")) {
-        Ok(_) => {
-            bail!("Found legacy Python state in this directory; refusing to open it as Rust state")
+    if std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_PYTHON_STATE").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        match fs::symlink_metadata(storage.join("rustle-sync.sqlite3")) {
+            Ok(_) => {
+                bail!("Found legacy Python state in this directory; refusing to open it as Rust state")
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("checking daemon state format"),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("checking daemon state format"),
     }
     let settings = Settings::startup(&config)?;
     let discovery = Discovery::new(&config)?;

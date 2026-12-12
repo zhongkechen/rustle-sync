@@ -8,6 +8,7 @@ implementations take turns owning exactly the same persisted node.
 """
 
 import argparse
+from hashlib import shake_256
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def handoff(first, second, initial):
+def handoff(first, second, initial, fmt="ab"):
     with tempfile.TemporaryDirectory(prefix="rustle-state-handoff-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
@@ -32,9 +33,9 @@ def handoff(first, second, initial):
             node.start(10)
             follower.start(10)
             identity = node.http("GET", "client")["peerid"]
-            owner = node.add("ab")
+            owner = node.add(fmt)
             key = owner["id"]
-            joined = follower.add("ab", owner["read_key"])
+            joined = follower.add(fmt, owner["read_key"])
             follower.connect(joined["id"], node)
             source = node.share / "handoff.txt"
             target = follower.share / source.name
@@ -57,6 +58,9 @@ def handoff(first, second, initial):
             node.command = second
             node.start(10)
             client = node.http("GET", "client")
+            require((node.state / "rustle-sync.sqlite3").is_file()
+                    and not (node.state / "state.json").exists(),
+                    f"{initial}: handoff did not use just the Python state database")
             require(client["peerid"] == identity,
                     f"{initial}: first handoff allocated a different device ID")
             require(client["paused"], f"{initial}: first handoff lost paused state")
@@ -82,14 +86,106 @@ def handoff(first, second, initial):
             follower.stop()
 
 
+def receiving_handoff(first, second, initial):
+    with tempfile.TemporaryDirectory(prefix="rustle-receiver-handoff-") as folder:
+        root = Path(folder)
+        a_peer, a_http, b_peer, b_http = allocate_ports(4)
+        publisher = RustleAdapter(first, "publisher", root / "publisher", a_peer, a_http)
+        receiver = RustleAdapter(first, initial, root / "handoff", b_peer, b_http)
+        try:
+            publisher.start(10)
+            receiver.start(10)
+            identity = receiver.http("GET", "client")["peerid"]
+            owner = publisher.add("ab")
+            share = receiver.add("ab", owner["read_key"])
+            receiver.connect(share["id"], publisher)
+            archive = f"folders/{share['id']}/archive"
+            source = publisher.share / "receive.bin"
+            target = receiver.share / source.name
+            for content in (b"version one" * 8192, b"version two" * 8192):
+                source.write_bytes(content)
+                wait_for("receive before switching", 20,
+                         lambda: target.is_file() and target.read_bytes() == content)
+            versions = receiver.http("GET", archive)["versions"]
+            require(len(versions) == 1, f"{initial}: initial archive was not recorded")
+            first_archive = versions[0]["id"]
+            receiver.stop()
+            receiver.command = second
+            receiver.start(10)
+            require(receiver.http("GET", "client")["peerid"] == identity, "receive identity changed")
+            require([v["id"] for v in receiver.http("GET", archive)["versions"]] == [first_archive],
+                    f"{initial}: initial archive not visible to the replacement")
+            content = b"version three" * 8192
+            source.write_bytes(content)
+            wait_for("receive after switching", 20,
+                     lambda: target.is_file() and target.read_bytes() == content)
+            ids = {v["id"] for v in receiver.http("GET", archive)["versions"]}
+            require(len(ids) == 2 and first_archive in ids, "replacement archive was not recorded")
+            receiver.stop()
+            receiver.command = first
+            receiver.start(10)
+            require({v["id"] for v in receiver.http("GET", archive)["versions"]} == ids,
+                    f"{initial}: replacement archive not visible after switching back")
+        finally:
+            receiver.stop()
+            publisher.stop()
+
+
+def resume_handoff(first, second, initial):
+    with tempfile.TemporaryDirectory(prefix="rustle-resume-handoff-") as folder:
+        root = Path(folder)
+        a_peer, a_http, b_peer, b_http = allocate_ports(4)
+        sender = RustleAdapter(first, "sender", root / "sender", a_peer, a_http)
+        receiver = RustleAdapter(first, initial, root / "handoff", b_peer, b_http)
+        try:
+            sender.start(10)
+            receiver.start(10)
+            receiver.http("PATCH", "client/settings", {"dlrate": 512})
+            owned = sender.add("ab")
+            followed = receiver.add("ab", owned["read_key"])
+            name = "resume.bin"
+            payload = shake_256(b"shared-volume resume").digest(4 * 1024 * 1024)
+            (sender.share / name).write_bytes(payload)
+            receiver.connect(followed["id"], sender)
+            route = f"folders/{followed['id']}/files"
+
+            def progress():
+                files = receiver.http("GET", route)["files"]
+                return next((entry["progress"] for entry in files if entry["path"] == name), 0)
+
+            wait_for("partially downloaded file", 20, lambda: progress() >= 25)
+            before = progress()
+            require(before < 100, "fixture completed before stopping the receiver")
+            sender.stop()
+            receiver.stop()
+            receiver.command = second
+            receiver.start(10)
+            after = progress()
+            require(before <= after < 100, f"{initial}: lost verified pieces ({before}% to {after}%)")
+            target = receiver.share / name
+            require(not target.exists(), "incomplete file was installed")
+            receiver.http("PATCH", "client/settings", {"dlrate": 0})
+            sender.start(10)
+            wait_for("complete file from the original publisher", 25,
+                     lambda: target.is_file() and target.read_bytes() == payload)
+        finally:
+            receiver.stop()
+            sender.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True, help="Python implementation command")
     parser.add_argument("--rust", required=True, help="Rust implementation command")
     args = parser.parse_args()
     commands = list(map(command_prefix, (args.python, args.rust)))
-    handoff(*commands, initial="Python")
-    handoff(*reversed(commands), initial="Rust")
+    for fmt in ("ab", "gh", "def"):
+        handoff(*commands, initial=f"Python {fmt}", fmt=fmt)
+        handoff(*reversed(commands), initial=f"Rust {fmt}", fmt=fmt)
+    receiving_handoff(*commands, initial="Python receiver")
+    receiving_handoff(*reversed(commands), initial="Rust receiver")
+    resume_handoff(*commands, initial="Python resume")
+    resume_handoff(*reversed(commands), initial="Rust resume")
 
 
 if __name__ == "__main__":

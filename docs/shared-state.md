@@ -4,9 +4,14 @@ This describes the target format. It is not a promise that existing releases
 can open each other's state. The acceptance command is:
 
 ```sh
-python e2e/state_handoff.py --python /path/to/python-venv/bin/rustle-sync \
+RUSTLE_SYNC_EXPERIMENTAL_PYTHON_STATE=1 python e2e/state_handoff.py --python /path/to/python-venv/bin/rustle-sync \
   --rust /path/to/rust/target/debug/rustle-sync
 ```
+
+The draft preview must only be used with disposable test volumes. It is opt-in
+on Rust and currently supports standard shares; advanced shares, linked
+devices, transfer jobs and existing native Rust volumes still need explicit
+support. This flag is not a migration command.
 
 ## Goal
 

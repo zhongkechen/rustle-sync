@@ -171,6 +171,7 @@ impl Node {
         next.folders.insert(
             id.clone(),
             Registration {
+                local_id: None,
                 path,
                 index,
                 name,
@@ -412,6 +413,7 @@ impl Node {
             next.folders.insert(
                 share,
                 Registration {
+                    local_id: None,
                     path,
                     index,
                     name,

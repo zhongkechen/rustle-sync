@@ -29,6 +29,8 @@ use crate::wire::{Credential, PeerId};
 
 mod archive;
 mod partial;
+mod python_index;
+pub(crate) use python_index::PythonIndex;
 mod selective;
 mod streams;
 
@@ -172,7 +174,7 @@ impl Stamp {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Record {
     entry: Value,
     stamp: Option<Stamp>,
@@ -497,6 +499,7 @@ pub(crate) struct Folder {
     storage: PathBuf,
     peer: PeerId,
     index: Mutex<Index>,
+    python: Option<PythonIndex>,
 }
 
 struct ApplyPlan {
@@ -508,6 +511,12 @@ struct ApplyPlan {
 }
 
 pub(crate) struct Incoming(ApplyPlan);
+
+impl Incoming {
+    pub(crate) fn baseline(&self) -> Option<Stamp> {
+        self.0.initial
+    }
+}
 
 pub(crate) struct ImportedRecord {
     pub(crate) entry: Value,
@@ -536,7 +545,24 @@ impl Folder {
             storage,
             peer,
             index,
+            python: None,
         })
+    }
+
+    pub(crate) fn new_python(
+        root: PathBuf,
+        key: ShareKey,
+        storage: PathBuf,
+        peer: PeerId,
+        extended_attributes: bool,
+        prefs: Preferences,
+        python: PythonIndex,
+    ) -> Result<Self> {
+        let index = python.load(&root, &key)?;
+        let mut folder = Self::new(root, key, storage, peer, extended_attributes, prefs)?;
+        folder.index = Mutex::new(index);
+        folder.python = Some(python);
+        Ok(folder)
     }
 
     pub(crate) fn preferences(&self) -> Preferences {
@@ -634,7 +660,11 @@ impl Folder {
 
     fn update(&self, index: &mut Index, next: Index) -> Result<()> {
         ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
-        next.save(&self.storage)?;
+        if let Some(python) = &self.python {
+            python.save(index, &next)?;
+        } else {
+            next.save(&self.storage)?;
+        }
         *index = next;
         Ok(())
     }
@@ -820,6 +850,7 @@ impl Folder {
             return Upload::partial(
                 source.directory,
                 source.have,
+                self.python.is_some(),
                 source.info,
                 &source.entry,
                 &self.key,

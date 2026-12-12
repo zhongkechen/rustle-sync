@@ -13,6 +13,7 @@ use serde_json::{json, Value as Json};
 
 use crate::bencode::{bytes, decode, dict, encode, Value};
 use crate::crypto::{path_value, random, read_path, RelativePath};
+use crate::daemon::python_store::{ArchiveRow, PythonStore};
 
 use super::{
     display_path, missing_parent, now, save, stamp, visible_name, Folder, OpenDirectory, Stamp,
@@ -107,6 +108,75 @@ fn subdirectory(mut dir: OpenDirectory, parts: &[Vec<u8>], create: bool) -> Resu
 }
 
 impl Folder {
+    fn python_items(&self) -> Result<Vec<Item>> {
+        let p = self
+            .python
+            .as_ref()
+            .context("missing Python archive backend")?;
+        let db = PythonStore::open(&p.state)?;
+        let mut items = Vec::new();
+        for row in db.archives(&p.id, self.root.as_os_str().as_bytes())? {
+            let path = read_path(&path_value(
+                &row.path.split(|&b| b == b'/').map(<[u8]>::to_vec).collect(),
+            ))?;
+            let stored = read_path(&path_value(
+                &row.stored
+                    .split(|&b| b == b'/')
+                    .map(<[u8]>::to_vec)
+                    .collect(),
+            ))?;
+            ensure!(
+                path.iter().all(|name| visible_name(name)),
+                "invalid archived path"
+            );
+            let (name, parents) = stored.split_last().context("missing archived filename")?;
+            let file = archive_root(&self.root, false)
+                .and_then(|root| subdirectory(root, parents, false))
+                .and_then(|dir| dir.open_file(name));
+            let status = match file {
+                Ok(file) => stamp(&file.metadata()?),
+                Err(error) if missing_parent(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if super::python_index::encode_stamp(status)? != row.stamp {
+                continue;
+            }
+            items.push(Item {
+                id: row.id,
+                path,
+                stored,
+                stamp: status,
+                original: Stamp {
+                    mode: row.mode,
+                    ..status
+                },
+                at: row.archived_at.div_euclid(1_000_000_000),
+                reason: row.reason,
+                hash: Some(row.hash),
+            });
+        }
+        Ok(items)
+    }
+
+    fn put_python_archive(&self, file: &Item) -> Result<()> {
+        let p = self
+            .python
+            .as_ref()
+            .context("missing Python archive backend")?;
+        let at = UNIX_EPOCH.elapsed()?.as_nanos().try_into()?;
+        let row = ArchiveRow {
+            id: file.id.clone(),
+            path: file.path.join(&b'/'),
+            stored: file.stored.join(&b'/'),
+            hash: file.hash.clone().context("missing archive digest")?,
+            archived_at: at,
+            mode: file.original.mode & 0o777,
+            reason: file.reason.clone(),
+            stamp: super::python_index::encode_stamp(file.stamp)?,
+        };
+        PythonStore::open(&p.state)?.put_archive(&p.id, self.root.as_os_str().as_bytes(), &row)
+    }
+
     pub(super) fn archive_existing(
         &self,
         parent: &OpenDirectory,
@@ -168,7 +238,12 @@ impl Folder {
             reason: reason.to_owned(),
             hash: Some(hash),
         };
-        if let Err(error) = item.save(&index) {
+        let persisted = if self.python.is_some() {
+            self.put_python_archive(&item)
+        } else {
+            item.save(&index)
+        };
+        if let Err(error) = persisted {
             if let Some(name) = item.stored.last() {
                 let _ = fs::remove_file(target.path(name));
             }
@@ -197,21 +272,27 @@ impl Folder {
     }
 
     pub(crate) fn archives(&self, filter: Option<&RelativePath>) -> Result<Vec<Json>> {
-        let archive = match archive_root(&self.root, false) {
-            Ok(archive) => archive,
-            Err(error) if missing_parent(&error) => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let index = archive.child(INDEX, true)?;
-        self.import_legacy_archive(&archive, &index)?;
-        let mut items = Vec::new();
-        for entry in fs::read_dir(index.proc_path())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".meta")) else {
-                continue;
+        let records = if self.python.is_some() {
+            self.python_items()?
+        } else {
+            let archive = match archive_root(&self.root, false) {
+                Ok(archive) => archive,
+                Err(error) if missing_parent(&error) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
             };
-            let item = Item::load(&index, id)?;
+            let index = archive.child(INDEX, true)?;
+            self.import_legacy_archive(&archive, &index)?;
+            let mut records = Vec::new();
+            for entry in fs::read_dir(index.proc_path())? {
+                let name = entry?.file_name();
+                if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".meta")) {
+                    records.push(Item::load(&index, id)?);
+                }
+            }
+            records
+        };
+        let mut items = Vec::new();
+        for item in records {
             if filter.is_some_and(|filter| *filter != item.path) {
                 continue;
             }
@@ -341,6 +422,25 @@ impl Folder {
             return Ok(());
         }
         let _guard = self.index.lock().unwrap();
+        if let Some(p) = &self.python {
+            let db = PythonStore::open(&p.state)?;
+            for item in self
+                .python_items()?
+                .into_iter()
+                .filter(|item| item.at < cutoff)
+            {
+                let (file, parents) = item
+                    .stored
+                    .split_last()
+                    .context("missing archived filename")?;
+                let dir = subdirectory(archive_root(&self.root, false)?, parents, false)?;
+                if dir.status(file)?.as_ref().map(stamp) == Some(item.stamp) {
+                    fs::remove_file(dir.path(file))?;
+                    db.delete_archive(&p.id, self.root.as_os_str().as_bytes(), &item.id)?;
+                }
+            }
+            return Ok(());
+        }
         let archive = match archive_root(&self.root, false) {
             Ok(archive) => archive,
             Err(error) if missing_parent(&error) => return Ok(()),
@@ -388,8 +488,14 @@ impl Folder {
         );
         let index_lock = self.index.lock().unwrap();
         let archive = archive_root(&self.root, false)?;
-        let index = archive.child(INDEX, false)?;
-        let item = Item::load(&index, id)?;
+        let item = if self.python.is_some() {
+            self.python_items()?
+                .into_iter()
+                .find(|item| item.id == id)
+                .context("archive version not found")?
+        } else {
+            Item::load(&archive.child(INDEX, false)?, id)?
+        };
         let (file, parents) = item
             .stored
             .split_last()

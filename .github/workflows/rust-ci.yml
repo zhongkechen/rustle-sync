@@ -15,7 +15,7 @@ jobs:
   rust-compatibility:
     name: Rust daemon with a Python peer
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,3 +43,11 @@ jobs:
           fi
           python e2e/run.py --profile all \
             --target "$PWD/rust/target/debug/rustle-sync" --peer "$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+      - name: Verify same-volume handoff for the standard-share preview
+        shell: bash
+        env:
+          RUSTLE_SYNC_EXPERIMENTAL_PYTHON_STATE: '1'
+        run: |
+          python e2e/state_handoff.py \
+            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
+            --rust "$PWD/rust/target/debug/rustle-sync"

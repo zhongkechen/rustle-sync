@@ -10,7 +10,9 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
-use super::{settings::Settings, PeerId};
+use super::{settings::Settings, KnownHost, PeerId, Registration, State};
+use crate::crypto::{random, ShareKey};
+use crate::folder::Preferences;
 
 fn parse_rate(value: &Value) -> Result<u64> {
     let n = value
@@ -27,16 +29,16 @@ fn parse_rate(value: &Value) -> Result<u64> {
 /// Python's filedata.file_fingerprint layout, in this exact field order.
 /// It is a local change detector, not a signed version or an archive mode.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct PythonFingerprint {
-    pub(super) dev: u64,
-    pub(super) ino: u64,
-    pub(super) size: u64,
-    pub(super) mtime_ns: i64,
-    pub(super) ctime_ns: i64,
+pub(crate) struct PythonFingerprint {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) ctime_ns: i64,
 }
 
 impl PythonFingerprint {
-    pub(super) fn decode(data: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(data: &[u8]) -> Result<Self> {
         let value = crate::bencode::decode(data)?;
         let values = value.list()?;
         ensure!(values.len() == 5, "invalid Python file fingerprint");
@@ -49,7 +51,7 @@ impl PythonFingerprint {
         })
     }
 
-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         use crate::bencode::{encode, Value};
         Ok(encode(&Value::List(
             [
@@ -67,21 +69,181 @@ impl PythonFingerprint {
 
 /// Signed records are opaque here. The sync engine owns signature validation.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct FileRow {
-    pub(super) path: Vec<u8>,
-    pub(super) entry: Vec<u8>,
-    pub(super) stamp: Option<Vec<u8>>,
-    pub(super) info: Option<Vec<u8>>,
+pub(crate) struct FileRow {
+    pub(crate) path: Vec<u8>,
+    pub(crate) entry: Vec<u8>,
+    pub(crate) stamp: Option<Vec<u8>>,
+    pub(crate) info: Option<Vec<u8>>,
 }
 
-pub(super) struct PythonStore {
+pub(crate) struct ArchiveRow {
+    pub(crate) id: String,
+    pub(crate) path: Vec<u8>,
+    pub(crate) stored: Vec<u8>,
+    pub(crate) hash: Vec<u8>,
+    pub(crate) archived_at: i64,
+    pub(crate) mode: u32,
+    pub(crate) reason: String,
+    pub(crate) stamp: Vec<u8>,
+}
+
+pub(crate) struct PythonStore {
     db: Connection,
 }
 
 impl PythonStore {
+    pub(super) fn initialize(storage: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = storage.join("rustle-sync.sqlite3");
+        if !path.exists() {
+            let _file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            let db = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.execute_batch(include_str!("python_schema.sql"))?;
+        }
+        Self::open(storage)
+    }
+
+    pub(super) fn load_preview(&self, defaults: Settings) -> Result<State> {
+        for table in ["advanced_shares", "transfer_jobs"] {
+            let query = format!("SELECT EXISTS(SELECT 1 FROM {table})");
+            ensure!(
+                !self.db.query_row(&query, [], |row| row.get::<_, bool>(0))?,
+                "shared storage preview does not support {table}"
+            );
+        }
+        let mut folders = std::collections::BTreeMap::new();
+        for (local_id, data) in self.folders::<Value>()? {
+            let key = ShareKey::parse(data["key"].as_str().context("missing Python share key")?)?;
+            ensure!(
+                matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E')
+                    && data["service"] != true
+                    && data["id"].as_str() == Some(&local_id)
+                    && local_id.parse::<u64>().is_ok()
+                    && local_id.as_bytes().iter().all(u8::is_ascii_digit),
+                "unsupported Python share in shared storage preview"
+            );
+            let remote_id = hex::encode(&key.share);
+            let prefs: Preferences = serde_json::from_value(data.clone())?;
+            let root = data["path"].as_str();
+            let hosts = data.get("hosts").cloned().unwrap_or_else(|| json!([]));
+            let hosts = serde_json::from_value::<Vec<String>>(hosts)?
+                .iter()
+                .map(|host| KnownHost::parse(host))
+                .collect::<Result<_>>()?;
+            let entry = Registration {
+                path: root.unwrap_or_default().into(),
+                index: hex::encode(random::<16>()),
+                local_id: Some(local_id),
+                secret: key.text,
+                name: data["name"].as_str().unwrap_or_default().into(),
+                hosts,
+                disconnected: root.is_none(),
+                job: None,
+                master: false,
+                prefs,
+            };
+            ensure!(
+                folders.insert(remote_id, entry).is_none(),
+                "duplicate Python share"
+            );
+        }
+        let (paused, settings) = self.read_settings(defaults)?;
+        Ok(State {
+            peer: match self.peer_id()? {
+                Some(id) => id,
+                None => {
+                    ensure!(
+                        folders.is_empty(),
+                        "missing peer ID in existing Python volume"
+                    );
+                    random()
+                }
+            },
+            paused,
+            folders,
+            settings: Some(settings),
+            jobs: Default::default(),
+            master: None,
+        })
+    }
+
+    pub(super) fn save_preview(&mut self, state: &State) -> Result<()> {
+        ensure!(
+            state.jobs.is_empty() && state.master.is_none(),
+            "unsupported shared storage preview feature"
+        );
+        let tx = self.db.transaction()?;
+        for entry in state.folders.values() {
+            let id = entry
+                .local_id
+                .as_deref()
+                .context("missing local registration ID")?;
+            let existing: Option<String> = tx
+                .query_row("SELECT config FROM folders WHERE id=?1", [id], |r| r.get(0))
+                .optional()?;
+            let mut data: serde_json::Map<String, Value> = existing
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
+            let prefs = serde_json::to_value(&entry.prefs)?;
+            for (key, value) in prefs.as_object().context("invalid share preferences")? {
+                if key != "ignore_symlinks" {
+                    data.insert(key.clone(), value.clone());
+                }
+            }
+            data.entry("deletetotrash").or_insert(json!(true));
+            for (key, value) in [
+                ("id", json!(id)),
+                ("name", json!(entry.name)),
+                ("key", json!(entry.secret)),
+                (
+                    "path",
+                    if entry.disconnected {
+                        Value::Null
+                    } else {
+                        json!(entry.path)
+                    },
+                ),
+                (
+                    "hosts",
+                    json!(entry
+                        .hosts
+                        .iter()
+                        .map(KnownHost::format)
+                        .collect::<Vec<_>>()),
+                ),
+            ] {
+                data.insert(key.to_owned(), value);
+            }
+            tx.execute(
+                "INSERT INTO folders(id,config) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET config=excluded.config",
+                params![id, serde_json::to_string(&data)?],
+            )?;
+        }
+        Self::write_settings_to(
+            &tx,
+            state.peer,
+            state.paused,
+            state
+                .settings
+                .as_ref()
+                .context("missing portable settings")?,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Called only under the daemon's existing exclusive volume lock.
     /// Never silently creates a second or empty volume at this path.
-    pub(super) fn open(storage: &Path) -> Result<Self> {
+    pub(crate) fn open(storage: &Path) -> Result<Self> {
         let path = storage.join("rustle-sync.sqlite3");
         let metadata = fs::symlink_metadata(&path).context("opening Python state database")?;
         ensure!(
@@ -111,7 +273,7 @@ impl PythonStore {
         Ok(Self { db })
     }
 
-    pub(super) fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+    pub(crate) fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         let value: Option<String> = self
             .db
             .query_row(
@@ -126,7 +288,7 @@ impl PythonStore {
             .context("invalid JSON in Python state")
     }
 
-    pub(super) fn put_settings<T: Serialize>(&mut self, values: &[(&str, T)]) -> Result<()> {
+    pub(crate) fn put_settings<T: Serialize>(&mut self, values: &[(&str, T)]) -> Result<()> {
         let tx = self.db.transaction()?;
         for (name, value) in values {
             tx.execute(
@@ -139,7 +301,7 @@ impl PythonStore {
         Ok(())
     }
 
-    pub(super) fn peer_id(&self) -> Result<Option<PeerId>> {
+    pub(crate) fn peer_id(&self) -> Result<Option<PeerId>> {
         self.setting::<String>("peer_id")?
             .map(|text| {
                 hex::decode(text)?
@@ -188,14 +350,14 @@ impl PythonStore {
         Ok((paused, defaults))
     }
 
-    pub(super) fn write_settings(
-        &mut self,
+    fn write_settings_to(
+        db: &Connection,
         peer: PeerId,
         paused: bool,
         data: &Settings,
     ) -> Result<()> {
         let rate = |n: u64| if n == 0 { -1 } else { n as i64 };
-        self.put_settings(&[
+        let values = [
             ("peer_id", json!(hex::encode(peer))),
             ("paused", json!(paused)),
             ("device_name", json!(data.name)),
@@ -210,10 +372,27 @@ impl PythonStore {
                 "transfer_rates",
                 json!({"dlrate": rate(data.download), "ulrate": rate(data.upload)}),
             ),
-        ])
+        ];
+        for (name, value) in values {
+            db.execute(
+                "INSERT INTO settings(name,value) VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                params![name, serde_json::to_string(&value)?],
+            )?;
+        }
+        Ok(())
     }
 
-    pub(super) fn folders<T: DeserializeOwned>(&self) -> Result<Vec<(String, T)>> {
+    pub(crate) fn folder_config(&self, id: &str) -> Result<Option<Value>> {
+        let raw: Option<String> = self
+            .db
+            .query_row("SELECT config FROM folders WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+    }
+
+    pub(crate) fn folders<T: DeserializeOwned>(&self) -> Result<Vec<(String, T)>> {
         let mut stmt = self
             .db
             .prepare("SELECT id, config FROM folders ORDER BY id")?;
@@ -230,7 +409,8 @@ impl PythonStore {
 
     /// Patch a folder's existing JSON instead of replacing it with a Rust struct.
     /// Keep keys such as service flags and selections that the caller didn't touch.
-    pub(super) fn update_folder(
+    #[cfg(test)]
+    pub(crate) fn update_folder(
         &mut self,
         id: &str,
         patch: &serde_json::Map<String, Value>,
@@ -258,7 +438,7 @@ impl PythonStore {
         Ok(())
     }
 
-    pub(super) fn files(&self, folder: &str) -> Result<Vec<FileRow>> {
+    pub(crate) fn files(&self, folder: &str) -> Result<Vec<FileRow>> {
         let mut stmt = self.db.prepare(
             "SELECT path, entry, stamp, info FROM files WHERE folder = ?1 ORDER BY path",
         )?;
@@ -273,13 +453,84 @@ impl PythonStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn archives(&self, folder: &str, root: &[u8]) -> Result<Vec<ArchiveRow>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,path,stored,hash,archived_at,mode,reason,stamp FROM archives WHERE folder=?1 AND root=?2 ORDER BY archived_at DESC,id DESC",
+        )?;
+        let rows = stmt.query_map(params![folder, root], |r| {
+            Ok(ArchiveRow {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                stored: r.get(2)?,
+                hash: r.get(3)?,
+                archived_at: r.get(4)?,
+                mode: r.get(5)?,
+                reason: r.get(6)?,
+                stamp: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn put_archive(&self, folder: &str, root: &[u8], row: &ArchiveRow) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO archives(folder,root,id,path,stored,hash,archived_at,mode,reason,stamp) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![folder,root,row.id,row.path,row.stored,row.hash,row.archived_at,row.mode,row.reason,row.stamp],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_archive(&self, folder: &str, root: &[u8], id: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM archives WHERE folder=?1 AND root=?2 AND id=?3",
+            params![folder, root, id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn partials(&self, folder: &str) -> Result<Vec<FileRow>> {
+        let mut stmt = self.db.prepare(
+            "SELECT path, entry, baseline, info FROM partial_files WHERE folder = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([folder], |row| {
+            Ok(FileRow {
+                path: row.get(0)?,
+                entry: row.get(1)?,
+                stamp: row.get(2)?,
+                info: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn put_partial(&self, folder: &str, row: &FileRow) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO partial_files(folder,path,entry,info,baseline) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(folder,path) DO UPDATE SET entry=excluded.entry,info=excluded.info,baseline=excluded.baseline",
+            params![folder,row.path,row.entry,row.info,row.stamp],
+        )?;
+        Ok(())
+    }
+
     /// Preserve all rows not explicitly updated, including tombstones. Clear
     /// download bookkeeping in the same SQL transaction as the signed write.
-    pub(super) fn put_files(
+    #[cfg(test)]
+    pub(crate) fn put_files(
+        &mut self,
+        folder: &str,
+        rows: &[FileRow],
+        finished: &[Vec<u8>],
+    ) -> Result<()> {
+        self.put_index(folder, rows, finished, None, None)
+    }
+
+    pub(crate) fn put_index(
         &mut self,
         folder: &str,
         records: &[FileRow],
         finished: &[Vec<u8>],
+        public: Option<&[u8]>,
+        selection: Option<(&[String], &[String])>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
         for row in records {
@@ -294,6 +545,25 @@ impl PythonStore {
             tx.execute(
                 "DELETE FROM partial_files WHERE folder = ?1 AND path = ?2",
                 params![folder, path],
+            )?;
+        }
+        if let Some(public) = public {
+            tx.execute(
+                "INSERT INTO settings(name,value) VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                params![format!("public:{folder}"), serde_json::to_string(&hex::encode(public))?],
+            )?;
+        }
+        if let Some((included, excluded)) = selection {
+            let raw: String =
+                tx.query_row("SELECT config FROM folders WHERE id=?1", [folder], |row| {
+                    row.get(0)
+                })?;
+            let mut config: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+            config.insert("selected".into(), json!(included));
+            config.insert("excluded".into(), json!(excluded));
+            tx.execute(
+                "UPDATE folders SET config=?2 WHERE id=?1",
+                params![folder, serde_json::to_string(&config)?],
             )?;
         }
         tx.commit()?;
@@ -352,7 +622,7 @@ mod tests {
             (200, 0, 15)
         );
         assert_eq!(data.name, "handoff");
-        store.write_settings([9; 20], paused, &data)?;
+        PythonStore::write_settings_to(&store.db, [9; 20], paused, &data)?;
         assert_eq!(store.peer_id()?, Some([9; 20]));
         assert_eq!(
             store.setting::<Value>("transfer_rates")?,
