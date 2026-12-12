@@ -25,7 +25,7 @@ unlock credential. Both implementations read and write v1 directly without
 invoking the other runtime, exporting state, copying payloads or rejoining
 shares.
 
-The [shared SQLite schema](../spec/storage-v1.sql) defines the tables,
+The [shared SQLite schema](../../resources/sql/storage-v1.sql) defines the tables,
 indexes, constraints and header. This ADR defines the meaning and encoding
 of the records and their associated files. SQLite transactions keep related
 metadata together. Large payloads stay on the filesystem so a handoff can

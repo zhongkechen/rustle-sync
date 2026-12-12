@@ -13,7 +13,7 @@ python3 -m pip install -e ./python
 cargo build --locked --manifest-path rust/Cargo.toml
 ```
 
-Edit shared Web UI assets in the repository-root [`assets/`](../assets/) directory. Both implementations link to it from their source trees and bundle the assets in their distributions. For development on Windows, clone with Git symlink support enabled.
+Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
 | Area | Source |
 | --- | --- |

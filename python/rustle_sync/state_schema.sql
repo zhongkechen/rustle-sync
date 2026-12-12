@@ -1,1 +1,1 @@
-../../docs/spec/storage-v1.sql
+../../resources/sql/storage-v1.sql

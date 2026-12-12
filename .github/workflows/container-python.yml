@@ -5,8 +5,7 @@ on:
     branches: [master]
     paths:
       - 'python/**'
-      - 'assets/**'
-      - 'docs/spec/storage-v1.sql'
+      - 'resources/**'
       - '.dockerignore'
       - 'containers/python.Dockerfile'
       - 'containers/smoke.sh'
@@ -16,8 +15,7 @@ on:
     branches: [master]
     paths:
       - 'python/**'
-      - 'assets/**'
-      - 'docs/spec/storage-v1.sql'
+      - 'resources/**'
       - '.dockerignore'
       - 'containers/python.Dockerfile'
       - 'containers/smoke.sh'

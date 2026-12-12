@@ -5,8 +5,7 @@ on:
     branches: [master]
     paths:
       - 'rust/**'
-      - 'assets/**'
-      - 'docs/spec/storage-v1.sql'
+      - 'resources/**'
       - '.dockerignore'
       - 'containers/rust.Dockerfile'
       - 'containers/smoke.sh'
@@ -16,8 +15,7 @@ on:
     branches: [master]
     paths:
       - 'rust/**'
-      - 'assets/**'
-      - 'docs/spec/storage-v1.sql'
+      - 'resources/**'
       - '.dockerignore'
       - 'containers/rust.Dockerfile'
       - 'containers/smoke.sh'
