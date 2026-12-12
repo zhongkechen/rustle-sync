@@ -266,7 +266,8 @@ def exercise_advanced(first, second):
 
 def exercise_diagnostics(first, second):
     with TemporaryDirectory(prefix="rustle-diagnostics-handoff-") as tmp:
-        node = RustleAdapter(first, "diagnostics", Path(tmp) / "node", *allocate_ports(2))
+        node = RustleAdapter(first, "diagnostics", Path(tmp) / "node", *allocate_ports(2),
+                            config={"enable_dht": True, "dht_bootstrap_nodes": ["127.0.0.1:1"]})
         try:
             node.start(10)
             node.http("PATCH", "client", {"paused": True})
@@ -276,11 +277,15 @@ def exercise_diagnostics(first, second):
             node.process.wait(timeout=10)
             saved = data(node, "SELECT id, folder, message FROM diagnostic_events ORDER BY id")
             assert any(row[1:] == (folder, "Folder rescan requested") for row in saved)
-            assert not (node.state / "diagnostics.json").exists()
+            for legacy in ("diagnostics.json", "dht.json", "trackers.json"):
+                assert not (node.state / legacy).exists()
+            dht_id = data(node, "SELECT value FROM settings WHERE name='dht_node_id'")
+            assert len(json.loads(dht_id[0][0])) == 40
             node.command = second
             node.start(10)
             history = node.http("GET", f"client/history?kind=folder&folder={folder}")["history"]
             assert any(event["message"] == "Folder rescan requested" for event in history)
+            assert data(node, "SELECT value FROM settings WHERE name='dht_node_id'") == dht_id
         finally:
             node.stop()
 

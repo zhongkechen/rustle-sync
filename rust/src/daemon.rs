@@ -436,8 +436,7 @@ impl Node {
             compression.threshold > 0,
             "tunnel_compress_delay_size must be positive"
         );
-        let mut persisted =
-            sqlite_store::SqliteStore::initialize(&storage)?.load_v1(settings.clone())?;
+        let mut persisted = sqlite_store::SqliteStore::open(&storage)?.load_v1(settings.clone())?;
         let mut folders = BTreeMap::new();
         for (id, registration) in &persisted.folders {
             let key = ShareKey::parse(&registration.secret)?;
@@ -2289,6 +2288,7 @@ pub fn serve(options: Options) -> Result<()> {
             .map(str::to_owned),
     );
     let shared_udp = config.dht_port.is_none() && utp.is_some();
+    sqlite_store::SqliteStore::initialize(&storage)?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
         let seconds = config.dht_refresh_interval.unwrap_or(180.0);
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
@@ -2316,7 +2316,7 @@ pub fn serve(options: Options) -> Result<()> {
                 Duration::from_secs(600),
                 Duration::from_secs_f64(timeout),
             )?
-            .persistent(storage.join("dht.json"))?,
+            .persistent(storage.clone())?,
         )
     } else {
         None

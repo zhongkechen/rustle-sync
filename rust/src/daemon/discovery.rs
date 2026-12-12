@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{atomic::Ordering, Arc};
 use std::thread;
@@ -10,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::folder::save;
+use super::sqlite_store::SqliteStore;
 use crate::relay::Client;
 use crate::tracker::{self, Endpoint, SyncConf};
 use crate::wire::PeerId;
@@ -98,14 +97,14 @@ impl Discovery {
     }
 
     pub(super) fn run(self, node: Arc<Node>) {
-        let file = node.storage.join("trackers.json");
         let mut endpoints = self.initial;
         let mut relays = self.relays;
         let mut connections = BTreeMap::new();
         if let Some(source) = &self.source {
-            if let Some(saved) = fs::read(&file)
+            if let Some(saved) = SqliteStore::open(&node.storage)
+                .and_then(|store| store.setting::<Cached>("discovery.tracker_cache"))
                 .ok()
-                .and_then(|data| serde_json::from_slice::<Cached>(&data).ok())
+                .flatten()
             {
                 if saved.source == *source {
                     node.refresh_dht_seeds(saved.conf.dht_nodes.as_deref());
@@ -137,11 +136,14 @@ impl Discovery {
                             .map(|seconds| Duration::from_secs(seconds.clamp(1, 86400 * 365)))
                             .unwrap_or(self.refresh.max(Duration::from_secs(1)));
                         reload = Instant::now() + refresh;
-                        if let Ok(data) = serde_json::to_vec(&Cached {
-                            source: source.to_owned(),
-                            conf: conf.clone(),
-                        }) {
-                            let _ = save(&file, &data);
+                        if let Ok(mut store) = SqliteStore::open(&node.storage) {
+                            let _ = store.put_settings(&[(
+                                "discovery.tracker_cache",
+                                Cached {
+                                    source: source.to_owned(),
+                                    conf: conf.clone(),
+                                },
+                            )]);
                         }
                         if let Some(trackers) = conf.trackers {
                             endpoints = trackers;

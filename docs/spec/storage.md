@@ -46,6 +46,15 @@ are booleans. Missing arrays default to empty; priority defaults to zero;
 See the [rollout and verification checklist](../shared-state.md). Readers
 must reject unsupported or invalid persisted records without overwriting them.
 
+## Discovery state
+
+`settings.dht_node_id` is a 40-digit hexadecimal JSON string, separate from
+the peer ID. `discovery.dht_routing` and `discovery.tracker_cache` are
+optional rebuildable caches. The routing object maps socket-address strings
+to 20-byte JSON arrays, and the tracker cache contains `source` and
+`conf` (a fetched configuration object). An implementation may ignore a
+cache it cannot use, but must preserve the DHT ID on handoff.
+
 ## Diagnostic history
 
 `diagnostic_events` and `diagnostic_alerts` store the bounded management

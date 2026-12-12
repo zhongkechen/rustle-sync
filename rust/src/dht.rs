@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
@@ -11,12 +10,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{ensure, Context, Result};
 use subtle::ConstantTimeEq;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value};
 use crate::crypto::{random, sha1};
+use crate::daemon::sqlite_store::SqliteStore;
 use crate::tracker::{canonical_address, compact, expand};
 use crate::utp::DatagramHandler;
 use crate::wire::PeerId;
@@ -48,14 +47,8 @@ pub(crate) struct Dht {
     persistence: Option<Persistence>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Snapshot {
-    node: PeerId,
-    routing: BTreeMap<SocketAddr, PeerId>,
-}
-
 struct Persistence {
-    file: PathBuf,
+    volume: PathBuf,
     saved: BTreeMap<SocketAddr, PeerId>,
     next: Instant,
 }
@@ -112,36 +105,33 @@ impl Dht {
         })
     }
 
-    pub(crate) fn persistent(mut self, file: PathBuf) -> Result<Self> {
-        let cache = fs::read(&file)
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Snapshot>(&data).ok());
-        let now = Instant::now();
-        let routing = if let Some(cache) = cache {
-            self.node = cache.node;
-            cache
-                .routing
-                .into_iter()
-                .filter(|(address, id)| supported(self.address, *address) && *id != self.node)
-                .take(MAX_NODES)
-                .collect()
+    pub(crate) fn persistent(mut self, volume: PathBuf) -> Result<Self> {
+        let mut store = SqliteStore::open(&volume)?;
+        if let Some(id) = store.setting::<String>("dht_node_id")? {
+            self.node = hex::decode(id)?
+                .try_into()
+                .ok()
+                .context("invalid stored DHT node ID")?;
         } else {
-            crate::folder::save(
-                &file,
-                &serde_json::to_vec(&Snapshot {
-                    node: self.node,
-                    routing: BTreeMap::new(),
-                })?,
-            )?;
-            BTreeMap::new()
-        };
+            store.put_settings(&[("dht_node_id", hex::encode(self.node))])?;
+        }
+        let now = Instant::now();
+        let routing: BTreeMap<_, _> = store
+            .setting::<BTreeMap<SocketAddr, PeerId>>("discovery.dht_routing")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(address, id)| supported(self.address, *address) && *id != self.node)
+            .take(MAX_NODES)
+            .collect();
         self.routing = routing
             .iter()
             .map(|(&address, &peer)| (address, (peer, now)))
             .collect();
         self.count.store(routing.len(), Ordering::Relaxed);
         self.persistence = Some(Persistence {
-            file,
+            volume,
             saved: routing,
             next: now,
         });
@@ -251,16 +241,13 @@ impl Dht {
             .map(|(&address, &(peer, _))| (address, peer))
             .collect();
         if persistence.saved != routing {
-            let snapshot = Snapshot {
-                node: self.node,
-                routing,
-            };
-            if serde_json::to_vec(&snapshot)
-                .is_ok_and(|data| crate::folder::save(&persistence.file, &data).is_ok())
+            if SqliteStore::open(&persistence.volume)
+                .and_then(|mut store| store.put_settings(&[("discovery.dht_routing", &routing)]))
+                .is_ok()
             {
-                persistence.saved = snapshot.routing;
-                persistence.next = Instant::now() + Duration::from_secs(10);
+                persistence.saved = routing;
             }
+            persistence.next = Instant::now() + Duration::from_secs(10);
         }
     }
 
