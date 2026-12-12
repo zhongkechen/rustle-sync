@@ -66,10 +66,10 @@ rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:808
 
 ### 容器镜像
 
-Python 和 Rust 由独立的 workflow 构建并运行冒烟测试，再将 Linux AMD64 镜像发布到 GHCR：
+Python 和 Rust 由独立的 workflow 构建并运行冒烟测试，再将 Linux AMD64 和 ARM64 镜像发布到 GHCR：
 `ghcr.io/zhongkechen/rustle-sync-python:master` 和
 `ghcr.io/zhongkechen/rustle-sync-rust:master`。要固定构建版本，可用
-`sha-<完整提交 SHA>` 标签替代 `master`。若镜像是私有的，请先登录 GHCR。
+`sha-<完整提交 SHA>` 标签替代 `master`。Docker 会自动选用对应架构。若镜像是私有的，请先登录 GHCR。
 
 先设置管理界面的登录凭据。配置文件须能被容器内的 UID 10001 读取，
 同时将宿主机上的配置目录设为私有。下面的命令会生成随机密码；打开 Web 界面时使用用户名 `admin` 和配置文件中的密码。

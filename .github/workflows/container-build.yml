@@ -1,0 +1,106 @@
+name: Build a multi-platform container
+
+on:
+  workflow_call:
+    inputs:
+      implementation:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test linux/${{ matrix.arch }}
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test the native image
+        shell: bash
+        env:
+          IMPLEMENTATION: ${{ inputs.implementation }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$IMPLEMENTATION" in python|rust) ;; *) exit 1 ;; esac
+          image="rustle-sync-local:$ARCH"
+          docker build --pull --platform "linux/$ARCH" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$image" \
+            --file "containers/$IMPLEMENTATION.Dockerfile" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          bash containers/smoke.sh "$image"
+      - name: Export the tested image
+        if: github.ref == 'refs/heads/master'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: docker save "rustle-sync-local:$ARCH" | gzip -1 > "$RUNNER_TEMP/image.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/master'
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish the multi-platform image to GHCR
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e4b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+      - name: Push the tested images and verify both platforms
+        shell: bash
+        env:
+          IMPLEMENTATION: ${{ inputs.implementation }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          case "$IMPLEMENTATION" in python|rust) ;; *) exit 1 ;; esac
+          repo="${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/${repo}-$IMPLEMENTATION"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+
+          images=()
+          for arch in amd64 arm64; do
+            docker load -i "$RUNNER_TEMP/images/image-$arch/image.tar.gz"
+            local_image="rustle-sync-local:$arch"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_image")" = "linux/$arch"
+            ref="$image:sha-$GITHUB_SHA-$arch"
+            docker tag "$local_image" "$ref"
+            docker push "$ref"
+            images+=("$ref")
+          done
+
+          docker buildx imagetools create --tag "$image:sha-$GITHUB_SHA" "${images[@]}"
+          verify_platforms() {
+            docker buildx imagetools inspect --raw "$1" |
+              jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
+          }
+          verify_platforms "$image:sha-$GITHUB_SHA"
+          docker buildx imagetools create --tag "$image:master" "$image:sha-$GITHUB_SHA"
+          verify_platforms "$image:master"
