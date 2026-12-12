@@ -102,6 +102,7 @@ docker run -d --name rustle-sync \
 - [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)介绍邀请、审批和逐成员授权。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
 - [本地开发与测试](docs/development.zh-CN.md)：配置开发环境并运行测试。
+- [贡献指南](CONTRIBUTING.zh-CN.md)介绍 Rust 与 Python 的一致性要求、数据保护和验证方法。
 
 ## 许可证
 
