@@ -357,20 +357,23 @@ impl SqliteStore {
                     [format!("public:{id}")],
                 )?;
             }
+            let path = if entry.disconnected {
+                Value::Null
+            } else {
+                json!(entry.path)
+            };
+            if !path.is_null() && data.get("path").is_some_and(|old| old != &path) {
+                // Only the signed history belongs to the share rather than its root.
+                tx.execute("UPDATE files SET stamp=NULL WHERE folder=?1", [id])?;
+                tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+            }
             write_disk_preferences(&mut data, &entry.prefs);
             for (key, value) in [
                 ("id", json!(id)),
                 ("name", json!(entry.name)),
                 ("service", json!(entry.master || entry.job.is_some())),
                 ("key", json!(entry.secret)),
-                (
-                    "path",
-                    if entry.disconnected {
-                        Value::Null
-                    } else {
-                        json!(entry.path)
-                    },
-                ),
+                ("path", path),
                 (
                     "hosts",
                     json!(entry

@@ -141,7 +141,8 @@ class Store:
         with self.transaction() as db:
             self._put_folder(db, config)
             if reset_index:
-                db.execute("DELETE FROM files WHERE folder = ?", (config.id,))
+                # A new root invalidates local observations, not signed history.
+                db.execute("UPDATE files SET stamp = NULL WHERE folder = ?", (config.id,))
                 db.execute("DELETE FROM partial_files WHERE folder = ?", (config.id,))
 
     def advanced_share(self, folder_id):

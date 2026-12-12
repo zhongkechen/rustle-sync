@@ -562,6 +562,20 @@ impl Folder {
         })
     }
 
+    pub(crate) fn reset_local_observations(&self) {
+        let mut index = self.index.lock().unwrap();
+        for record in index.entries.values_mut() {
+            record.stamp = None;
+        }
+        index.migration_baselines.clear();
+    }
+
+    pub(crate) fn deactivate(&self) {
+        // Wait for any current index write before changing the registered root.
+        let _index = self.index.lock().unwrap();
+        self.active.store(false, Ordering::Release);
+    }
+
     pub(crate) fn preferences(&self) -> Preferences {
         self.prefs.read().unwrap().clone()
     }

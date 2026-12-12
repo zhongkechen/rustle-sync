@@ -1829,20 +1829,39 @@ fn folder_request(
             serde_json::to_value(&prefs)?
         };
         let remount = !folder.disconnected && (details.disconnected || details.path != folder.path);
-        let replacement = if remount {
-            Some(Arc::new(open_registration(
-                &node.storage,
-                folder,
-                key,
-                node.peer,
-                node.extended_attributes,
-                prefs.clone(),
-            )?))
-        } else {
-            None
-        };
         let disconnected = folder.disconnected;
-        node.persist(&next)?;
+        let old = registered
+            .folders
+            .get(id)
+            .filter(|_| remount || disconnected);
+        if let Some(old) = old {
+            old.deactivate();
+        }
+        let folder = &next.folders[id];
+        let prepared = (|| -> Result<_> {
+            let replacement = if remount {
+                let mounted = open_registration(
+                    &node.storage,
+                    folder,
+                    key,
+                    node.peer,
+                    node.extended_attributes,
+                    prefs.clone(),
+                )?;
+                mounted.reset_local_observations();
+                Some(Arc::new(mounted))
+            } else {
+                None
+            };
+            node.persist(&next)?;
+            Ok(replacement)
+        })();
+        if prepared.is_err() {
+            if let Some(old) = old {
+                old.active.store(true, Ordering::Release);
+            }
+        }
+        let replacement = prepared?;
         registered.persisted = next;
         let displaced = if let Some(replacement) = replacement {
             registered.folders.insert(id.to_owned(), replacement)

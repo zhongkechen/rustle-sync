@@ -170,7 +170,10 @@ class Folder:
                 for cached in self.partials.values():
                     cached.discard()
                 self.partials = {}
-                self.records = {}
+                self.records = {
+                    path: FileRecord(record.entry, None, record.info)
+                    for path, record in self.records.items()
+                }
                 self.present = None
                 self.ignore = None
                 self.streams = StreamRules()
