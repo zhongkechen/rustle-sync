@@ -34,7 +34,7 @@ All routes below are under `/api/v2` and require the daemon’s management authe
 | List requests | `GET /advanced/{id}/requests` | Returns request IDs in `requests` |
 | Approve, deny, or change membership | `POST /advanced/{id}/members` | `member` ID, `action` of `approve`, `deny`, `role`, or `revoke`, and `role` of `read` or `write` for approval and role changes |
 
-When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address as a known host on the other. If that client still shows pending after approval, restart it without clearing its state so it can retrieve the access certificate. The daemon persists the share identity and grants. See the [E2E adapter guide](../e2e/README.md#advanced-membership-actions-v3-and-rustle).
+When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address as a known host on the other. If that client still shows pending after approval, restart it without clearing its state so it can retrieve the access certificate. The daemon persists the share identity and grants. See the [E2E adapter guide](development.md#advanced-membership-actions).
 
 Advanced shares use a root certificate, an access certificate for each approved identity, and a signed access control list (ACL). The invitation grants permission to request access. Once the owner approves the request, the member checks that the root matches the invitation and that the access certificate matches the member's keys. The peers use mutual TLS for file transfers and reconcile their signed ACLs before processing manifests. A manifest requires a valid signature and a matching write grant.
 

@@ -92,8 +92,9 @@ docker run -d --name rustle-sync \
 ```
 
 Open <http://127.0.0.1:8888/gui/>. Keep the management port bound to host loopback.
-Use a separate volume for each implementation; the Python and Rust state formats
-are different. Mount directories to sync at additional paths writable by UID 10001.
+Use separate volumes until you [verify both handoff directions](docs/development.md#verify-local-storage)
+for the builds you deploy. Only one daemon may own a volume at a time.
+Mount directories to sync at additional paths writable by UID 10001.
 Either image also accepts `hub`, `cli`, or other Rustle Sync subcommands.
 
 ### More Documentation
@@ -104,7 +105,8 @@ Either image also accepts `hub`, `cli`, or other Rustle Sync subcommands.
 - [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync with two local nodes.
 - [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing) covers invitations, approvals, and per-member permissions.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
-- [Development and tests](docs/development.md): set up a local checkout and run the test suite.
+- [Development and tests](docs/development.md) covers local setup, end-to-end tests and storage checks.
+- [ADR 0001](docs/adr/0001-local-storage-format.md) describes the shared v1 storage draft. Local encryption and key protection are planned. Current volumes and backups may contain readable keys.
 - [Contributing](CONTRIBUTING.md) covers Rust and Python parity, data safety and verification.
 
 ## License

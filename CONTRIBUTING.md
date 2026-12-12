@@ -2,7 +2,7 @@
 
 English | [简体中文](CONTRIBUTING.zh-CN.md)
 
-This guide applies to all contributors, including AI assistants. See the [development guide](docs/development.md) for setup and test commands and the [E2E guide](e2e/README.md) for cross-implementation tests.
+This guide applies to all contributors, including AI assistants. See the [development guide](docs/development.md) for setup and test commands and [end-to-end tests](docs/development.md#end-to-end-tests) for cross-implementation coverage.
 
 ## Keep Rust and Python behavior identical
 

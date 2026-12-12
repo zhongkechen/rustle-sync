@@ -34,7 +34,7 @@
 | 列出待审批请求 | `GET /advanced/{id}/requests` | 在 `requests` 中返回请求 ID |
 | 批准、拒绝或调整成员权限 | `POST /advanced/{id}/members` | `member` 为成员 ID。`action` 取 `approve`、`deny`、`role` 或 `revoke`。审批和改权需给出 `role`，取 `read` 或 `write` |
 
-与 Resilio Sync 3.1.3 互操作时，在两端将对方的 TCP 同步地址加入已知主机。如果对方获批后仍显示待审批，保留现有状态并重启客户端，让它重新连接并取得访问证书。共享身份和授权保存在守护进程状态中。参见 [E2E 适配指南](../e2e/README.md#advanced-membership-actions-v3-and-rustle)。
+与 Resilio Sync 3.1.3 互操作时，在两端将对方的 TCP 同步地址加入已知主机。如果对方获批后仍显示待审批，保留现有状态并重启客户端，让它重新连接并取得访问证书。共享身份和授权保存在守护进程状态中。参见 [E2E 适配指南](development.zh-CN.md#高级共享成员操作)。
 
 高级共享使用根证书、每位获批成员的访问证书和签名访问控制表（ACL）。持有邀请的成员可以向所有者申请访问。获批后，成员校验根证书是否与邀请匹配，并核对访问证书是否绑定本机身份密钥。对端通过双向 TLS 传输文件，并在处理文件清单前对账签名 ACL。文件清单需要有效的签名和对应的写授权。
 

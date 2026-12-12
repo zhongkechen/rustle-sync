@@ -90,7 +90,8 @@ docker run -d --name rustle-sync \
 ```
 
 打开 <http://127.0.0.1:8888/gui/>。管理端口应保持绑定在宿主机的回环地址。
-两版的状态格式不同，请各自使用独立的数据卷。需要同步的目录可另行挂载，
+部署的两个版本通过[双向切换验证](docs/development.zh-CN.md#验证本地存储)前，请各自使用独立的数据卷。
+同一数据卷一次只能由一个守护进程使用。需要同步的目录可另行挂载，
 并给容器的 UID 10001 写权限。两个镜像都可以传入 `hub`、`cli` 等子命令。
 
 ### 更多详细文档
@@ -101,7 +102,8 @@ docker run -d --name rustle-sync \
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件和双节点验证。
 - [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)介绍邀请、审批和逐成员授权。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
-- [本地开发与测试](docs/development.zh-CN.md)：配置开发环境并运行测试。
+- [本地开发与测试](docs/development.zh-CN.md)介绍开发环境、端到端测试和存储验证。
+- [ADR 0001](docs/adr/0001-local-storage-format.zh-CN.md) 描述 Python 与 Rust 共用的本地存储格式 v1 草案。本地加密和密钥保护尚在规划中，当前数据卷和备份可能包含可直接读取的密钥。
 - [贡献指南](CONTRIBUTING.zh-CN.md)介绍 Rust 与 Python 的一致性要求、数据保护和验证方法。
 
 ## 许可证
