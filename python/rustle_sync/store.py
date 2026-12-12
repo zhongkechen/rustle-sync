@@ -71,6 +71,10 @@ class Store:
             raise RuntimeError("The storage directory is already in use") from None
         path = self.directory / "rustle-sync.sqlite3"
         try:
+            if os.path.lexists(self.directory / "state.json"):
+                raise RuntimeError(
+                    "Found legacy Rust state in this directory; refusing to open it as Python state"
+                )
             fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             os.close(fd)
             path.chmod(0o600)

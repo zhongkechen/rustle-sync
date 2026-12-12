@@ -2184,6 +2184,13 @@ pub fn serve(options: Options) -> Result<()> {
         .write(true)
         .open(storage.join("daemon.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
+    match fs::symlink_metadata(storage.join("rustle-sync.sqlite3")) {
+        Ok(_) => {
+            bail!("Found legacy Python state in this directory; refusing to open it as Rust state")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("checking daemon state format"),
+    }
     let settings = Settings::startup(&config)?;
     let discovery = Discovery::new(&config)?;
     let mapper = nat::PortMapper::new(&config)?;
