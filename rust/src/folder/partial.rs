@@ -269,7 +269,9 @@ impl Folder {
                 }
                 if let Some(bytes) = row.stamp {
                     let expected = StoredFingerprint::decode(&bytes)?;
-                    let current = super::open_share_file(&self.root, &path)
+                    let logical = self.key.logical(entry.field("main")?)?;
+                    let disk_path = crate::crypto::read_path(logical.field("path")?)?;
+                    let current = super::open_share_file(&self.root, &disk_path)
                         .ok()
                         .and_then(|file| file.metadata().ok())
                         .map(|meta| super::stamp(&meta))

@@ -55,6 +55,7 @@ impl StoredIndex {
             );
             let logical = key.logical(entry.field("main")?)?;
             let kind = logical.num("type")?;
+            let disk_path = crate::crypto::read_path(logical.field("path")?)?;
             let stamp = row
                 .stamp
                 .as_deref()
@@ -85,7 +86,7 @@ impl StoredIndex {
                         });
                     }
                     let f = StoredFingerprint::decode(raw)?;
-                    let mode = open_share_file(root, &path)
+                    let mode = open_share_file(root, &disk_path)
                         .ok()
                         .and_then(|file| file.metadata().ok())
                         .map_or(0, |meta| std::os::unix::fs::MetadataExt::mode(&meta));
