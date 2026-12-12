@@ -75,6 +75,16 @@ overwrite archive bytes or resurrect deleted files.
 
 ## Verification
 
+Run the independent on-disk contract for each implementation (no process
+handoff). The tests read SQLite in read-only mode and verify the byte paths,
+archive fingerprints and hash-checked pieces against the fixture payloads.
+
+```sh
+RUSTLE_SYNC_EXPERIMENTAL_PYTHON_STATE=1 python e2e/state_files.py \
+  --python /path/to/python-venv/bin/rustle-sync \
+  --rust /path/to/rust/target/debug/rustle-sync
+```
+
 - Both Python → Rust → Python and Rust → Python → Rust on newly created
   volumes. Assert equal device IDs and registration IDs, preserved state,
   and continued sync with a separate peer (including delete and recreate).
