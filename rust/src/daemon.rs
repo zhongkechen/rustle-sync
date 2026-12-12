@@ -37,6 +37,8 @@ mod jobs;
 mod master;
 mod migrate;
 mod nat;
+#[cfg(test)]
+mod python_store;
 mod settings;
 mod watch;
 mod web;
