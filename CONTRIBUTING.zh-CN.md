@@ -2,7 +2,7 @@
 
 [English](CONTRIBUTING.md) | 简体中文
 
-本指南适用于所有贡献者，包括 AI 助手。环境配置和测试命令见[开发指南](docs/development.zh-CN.md)，跨实现测试见[端到端测试指南](e2e/README.md)。
+本指南适用于所有贡献者，包括 AI 助手。环境配置和测试命令见[开发指南](docs/development.zh-CN.md)，跨实现测试见[端到端测试](docs/development.zh-CN.md#端到端测试)。
 
 ## Rust 与 Python 严格一致
 

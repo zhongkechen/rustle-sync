@@ -160,7 +160,7 @@ class Folder:
     def configure(self, config):
         with self.lock:
             reset = config.path is not None and config.path != self.config.path
-            self.store.put_folder(config, reset_index=reset)
+            self.store.put_folder(config, reset_observations=reset)
             previous = self.config
             self.config = config
             if previous.path and previous.placeholders and (
@@ -173,7 +173,10 @@ class Folder:
                 for cached in self.partials.values():
                     cached.discard()
                 self.partials = {}
-                self.records = {}
+                self.records = {
+                    path: FileRecord(record.entry, None, record.info)
+                    for path, record in self.records.items()
+                }
                 self.present = None
                 self.ignore = None
                 self.streams = StreamRules()
