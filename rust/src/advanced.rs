@@ -169,6 +169,36 @@ impl Identity {
         )
     }
 
+    #[cfg(test)]
+    fn load_python(data: &Value) -> Result<Self> {
+        let file = PKey::private_key_from_pem(data.data("file")?)?;
+        ensure!(
+            file.id() == openssl::pkey::Id::ED25519,
+            "invalid Python signing key"
+        );
+        Self::new(
+            data.data("name")?,
+            PKey::private_key_from_pem(data.data("access")?)?.rsa()?,
+            PKey::private_key_from_pem(data.data("authority")?)?.rsa()?,
+            file.raw_private_key()?.as_slice().try_into()?,
+        )
+    }
+
+    #[cfg(test)]
+    fn private_python(&self) -> Result<Value> {
+        let file =
+            PKey::private_key_from_raw_bytes(&self.file.to_bytes(), openssl::pkey::Id::ED25519)?;
+        Ok(dict([
+            ("name", bytes(&self.name)),
+            ("access", bytes(self.access.private_key_to_pem_pkcs8()?)),
+            (
+                "authority",
+                bytes(self.authority.private_key_to_pem_pkcs8()?),
+            ),
+            ("file", bytes(file.private_key_to_pem_pkcs8()?)),
+        ]))
+    }
+
     fn new(
         name: &[u8],
         access: Rsa<Private>,
@@ -585,5 +615,40 @@ impl Advanced {
             "advanced TLS identity is unauthorized"
         );
         Ok((stream, user))
+    }
+}
+
+#[cfg(test)]
+mod python_identity_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "run via e2e/python_state_db.py"]
+    fn python_key_fixture() -> Result<()> {
+        let folder = std::path::PathBuf::from(
+            std::env::var_os("RUSTLE_SYNC_PYTHON_STATE_FIXTURE")
+                .context("missing Python identity fixture")?,
+        );
+        let identity = Identity::load_python(&decode(&fs::read(folder.join("identity-python"))?)?)?;
+        assert_eq!(
+            hex::encode(identity.user),
+            fs::read_to_string(folder.join("identity-user"))?
+        );
+        fs::write(
+            folder.join("identity-rust"),
+            encode(&identity.private_python()?),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn python_pkcs8_identity_preserves_authority_and_file_signing_key() -> Result<()> {
+        let identity = Identity::create(b"shared storage fixture")?;
+        let pem = identity.private_python()?;
+        let loaded = Identity::load_python(&pem)?;
+        assert_eq!(identity.user, loaded.user);
+        assert_eq!(identity.public(), loaded.public());
+        assert_eq!(identity.private()?, loaded.private()?);
+        Ok(())
     }
 }

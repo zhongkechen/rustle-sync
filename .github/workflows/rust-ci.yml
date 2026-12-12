@@ -43,6 +43,8 @@ jobs:
           fi
           python e2e/run.py --profile all \
             --target "$PWD/rust/target/debug/rustle-sync" --peer "$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+      - name: Verify Python SQLite and private-key format interoperability
+        run: '"$RUNNER_TEMP/rustle-peer/bin/python" e2e/python_state_db.py'
       - name: Verify same-volume handoff for the standard-share preview
         shell: bash
         env:

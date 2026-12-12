@@ -8,12 +8,18 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+from rustle_sync.advanced import Identity
+from rustle_sync.codec import decode, encode
 from rustle_sync.store import FileRecord, FolderConfig, Store
 
 
 def main():
     root = Path(__file__).resolve().parents[1]
     with TemporaryDirectory(prefix="rustle-python-state-") as folder:
+        path = Path(folder)
+        identity = Identity.generate(b"shared state fixture")
+        (path / "identity-python").write_bytes(encode(identity.private_data()))
+        (path / "identity-user").write_text(identity.user.hex(), encoding="ascii")
         with closing(Store(folder)) as db:
             db.set_setting("peer_id", "31" * 20)
             db.set_setting("future_field", {"one": 2})
@@ -27,6 +33,15 @@ def main():
             env={**os.environ, "RUSTLE_SYNC_PYTHON_STATE_FIXTURE": folder},
             check=True,
         )
+        subprocess.run(
+            ["cargo", "test", "--locked", "--manifest-path", str(root / "rust/Cargo.toml"),
+             "advanced::python_identity_tests::python_key_fixture", "--", "--exact", "--ignored"],
+            env={**os.environ, "RUSTLE_SYNC_PYTHON_STATE_FIXTURE": folder},
+            check=True,
+        )
+        restored = Identity.from_private_data(decode((path / "identity-rust").read_bytes()))
+        assert restored.user == identity.user
+        assert restored.public_keys() == identity.public_keys()
         with closing(Store(folder)) as db:
             assert db.setting("peer_id") == "31" * 20
             assert db.setting("paused") is True
