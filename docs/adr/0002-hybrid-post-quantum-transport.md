@@ -22,7 +22,7 @@ The boundaries are in [Rust wire](../../rust/src/wire.rs) and [Python protocol](
 
 ## Compatibility policy
 
-Use one policy per process. Both daemons would read `pq_transport` from startup JSON. Expose the same values through `--pq-transport` on `serve` and `cli` and through the Python client. Reject conflicting settings, unknown values and opt-in modes the local provider cannot enforce before opening connections. Apply the policy in both directions, including enrollment, retries and alternate sources. Keep existing invocations and API responses valid. This transport policy leaves [local storage v1 in ADR 0001](https://github.com/zhongkechen/rustle-sync/blob/4d64ccbb1cb6bc15a664e6e0ebf57654f53bd25d/docs/adr/0001-local-storage-format.md) unchanged and never uses the volume unlock key.
+Use one policy per process. Both daemons would read `pq_transport` from startup JSON. Expose the same values through `--pq-transport` on `serve` and `cli` and through the Python client. Reject conflicting settings, unknown values and opt-in modes the local provider cannot enforce before opening connections. Apply the policy in both directions, including enrollment, retries and alternate sources. Keep existing invocations and API responses valid. This transport policy leaves [local storage v1 in ADR 0001](0001-local-storage-format.md) unchanged and never uses the volume unlock key.
 
 | Mode | SRP path | Enrolled advanced path |
 | --- | --- | --- |

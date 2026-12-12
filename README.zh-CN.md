@@ -104,6 +104,7 @@ docker run -d --name rustle-sync \
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
 - [本地开发与测试](docs/development.zh-CN.md)介绍开发环境、端到端测试和存储验证。
 - [ADR 0001](docs/adr/0001-local-storage-format.zh-CN.md) 描述 Python 与 Rust 共用的本地存储格式 v1 草案。本地加密和密钥保护尚在规划中，当前数据卷和备份可能包含可直接读取的密钥。
+- [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md) 提议用签名快照的父节点和持久化检查点防止旧版本及删除记录被重放。
 - [贡献指南](CONTRIBUTING.zh-CN.md)介绍 Rust 与 Python 的一致性要求、数据保护和验证方法。
 
 ## 许可证

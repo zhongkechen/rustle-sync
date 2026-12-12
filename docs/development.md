@@ -281,6 +281,13 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
 - [ ] Stop all daemons. Restore a complete ciphertext replica with a read
       key and no volume credential. With only the replica key or its volume
       credential, verify that recovery produces no plaintext.
+- [ ] Replay the [ADR 0004 history](adr/0004-snapshot-replay-and-rollback-protection.md#shared-decision-vectors)
+      after a handoff. An old deletion must leave a recreated file intact.
+      Retain both concurrent heads until a signed merge covers them.
+- [ ] Restore an older volume with a newer independent checkpoint. Block live
+      changes until reconciliation. Interrupt the checkpoint update and file
+      installation separately, then resume with the other daemon. A historical
+      export must leave the live checkpoint and files untouched.
 
 ## Publish to PyPI
 

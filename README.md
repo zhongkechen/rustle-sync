@@ -107,6 +107,7 @@ Either image also accepts `hub`, `cli`, or other Rustle Sync subcommands.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
 - [Development and tests](docs/development.md) covers local setup, end-to-end tests and storage checks.
 - [ADR 0001](docs/adr/0001-local-storage-format.md) describes the shared v1 storage draft. Local encryption and key protection are planned. Current volumes and backups may contain readable keys.
+- [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.md) proposes signed parent references and durable checkpoints to prevent replay of old snapshots and deletions.
 - [Contributing](CONTRIBUTING.md) covers Rust and Python parity, data safety and verification.
 
 ## License

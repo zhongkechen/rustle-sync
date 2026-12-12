@@ -50,8 +50,9 @@ disclosure and undetected modification. A running, unlocked daemon can
 access its own state. The protection does not hide sizes or timing, prevent
 rollback of a complete valid backup or encrypt the user's working tree and
 restored output. Use filesystem protection for those plaintext locations.
-Transport and encrypted shares have separate keys and lifetimes (see
-[ADRs 0002 and 0003 in PR #17](https://github.com/zhongkechen/rustle-sync/pull/17)).
+[Transport](0002-hybrid-post-quantum-transport.md) and
+[encrypted shares](0003-encrypted-shares-and-ciphertext-replicas.md)
+have separate keys and lifetimes.
 
 ### Unlock and recovery
 
@@ -108,6 +109,11 @@ inventory and blocks before installing any output. Neither a replica key
 nor a volume unlock credential grants share decryption rights on a replica.
 Never sync this local recovery directory as user files.
 
+For ADR 0003 snapshots include the signed parent headers needed to verify
+ancestry offline. A recovery index can be replayed along with its payloads.
+Keep the live checkpoint in protected state. An explicit historical export
+must leave that checkpoint and the live working tree untouched.
+
 ## Opening a volume
 
 1. Acquire the exclusive `daemon.lock` in the volume root before opening
@@ -154,6 +160,40 @@ JSON `null` when disconnected. Apply these defaults to absent options.
 | `override`, `paused`, `searchlan`, `searchdht`, `usetracker`, `relay`, `selective`, `service`, `legacy_placeholders`, `placeholders` | Boolean | `false` |
 
 ## Signed history and local files
+
+### Snapshot checkpoints
+
+For [ADR 0004](0004-snapshot-replay-and-rollback-protection.md), extend the
+v1 draft with the following logical records in protected SQLite. Key history
+by the pinned share ID so that changing a local folder ID or path cannot
+reset it. These records are still absent from the current SQL script.
+
+| Scope | Durable state |
+| --- | --- |
+| Per share | The set of verified head IDs, the signed headers and parent links needed to prove ancestry, and any required external checkpoint reference. Store IDs as 32-byte BLOBs. |
+| Per snapshot | The inventory root, signed deletion records, verified pages and block availability. Keep each branch until a verified successor covers it. |
+| Per local registration | Last complete snapshot, applied snapshot, and any pending install with its target ID, destination fingerprints and per-path progress. Track selective materialization separately from completeness. |
+
+1. Serialize decisions per share. In one transaction compare the previous
+   heads, store verified history and tombstones, update the heads and mark
+   pending work. A partial payload must never erase the last complete copy.
+2. If an external checkpoint is required, persist the pending update locally,
+   then advance the independent record conditionally against its previous
+   value. Reconcile any mismatch before publishing or applying changes.
+   A crash between stores must be recoverable from either daemon.
+3. Stage and verify data. Under the same serialization rule, recheck the
+   heads and destination before each replacement or deletion. Record
+   durable progress so restart can recognize a completed operation without
+   repeating it against a recreated file. Commit the resulting index and
+   applied ID together. On ambiguity, preserve local edits and stop.
+
+On restart, import or handoff, validate the checkpoint and recover pending
+operations before scanning or advertising changes. Never reset history on
+eviction, interrupted download, cache cleanup or reattachment. Prune old
+payloads only when unused. Retain ancestry and deletion evidence needed
+for replay checks. Missing or corrupt history on an established share blocks
+live changes. A backup of this same volume cannot serve as the independent
+checkpoint for detecting rollback of the whole volume.
 
 ### Index and fingerprints
 

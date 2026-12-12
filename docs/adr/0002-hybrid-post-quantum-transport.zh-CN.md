@@ -22,7 +22,7 @@
 
 ## 兼容策略
 
-每个进程采用一套策略。提议让两种实现的守护进程从启动 JSON 读取 `pq_transport`，在 `serve` 和 `cli` 提供 `--pq-transport`，Python 客户端接受相同取值。配置冲突、取值未知或本地密码库无法执行所选升级策略时，在建立连接前报错。策略覆盖入站、出站、邀请入组、重试和换源。保留原有调用方式和 API 响应。此传输策略不改变 [ADR 0001 中的本地存储格式 v1](https://github.com/zhongkechen/rustle-sync/blob/4d64ccbb1cb6bc15a664e6e0ebf57654f53bd25d/docs/adr/0001-local-storage-format.zh-CN.md)，也不依赖卷解锁密钥。
+每个进程采用一套策略。提议让两种实现的守护进程从启动 JSON 读取 `pq_transport`，在 `serve` 和 `cli` 提供 `--pq-transport`，Python 客户端接受相同取值。配置冲突、取值未知或本地密码库无法执行所选升级策略时，在建立连接前报错。策略覆盖入站、出站、邀请入组、重试和换源。保留原有调用方式和 API 响应。此传输策略不改变 [ADR 0001 中的本地存储格式 v1](0001-local-storage-format.zh-CN.md)，也不依赖卷解锁密钥。
 
 | 模式 | SRP 路径 | 已入组的高级共享 |
 | --- | --- | --- |
