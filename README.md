@@ -68,8 +68,9 @@ rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:808
 
 Two independent workflows build and smoke-test Linux AMD64 and ARM64 images and push them
 to GitHub Container Registry: `ghcr.io/zhongkechen/rustle-sync-python:master` and
-`ghcr.io/zhongkechen/rustle-sync-rust:master`. Use `sha-<full-commit-sha>` to pin a
-build instead of following `master`. Docker selects the architecture automatically. Sign in to GHCR first if the packages are private.
+`ghcr.io/zhongkechen/rustle-sync-rust:master`. The `master` tag follows the main branch. Publishing a GitHub Release (including
+pre-releases) builds the release commit and uses its version tag, such as
+`v0.5.0-alpha.1`, without updating `master`. Docker selects the architecture automatically. Sign in to GHCR first if the packages are private.
 
 Create the management login first. The file must be readable by the container's
 UID 10001; keep its host directory private. The command below generates a random
