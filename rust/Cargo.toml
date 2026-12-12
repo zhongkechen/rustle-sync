@@ -9,7 +9,7 @@ readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets/**"]
 
 [dependencies]
-aes = "0.8"
+aes = "0.9"
 anyhow = "1"
 cbc = { version = "0.1", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
