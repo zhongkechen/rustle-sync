@@ -1,6 +1,8 @@
-name: Publish Rust bootstrap crate
+name: Publish to crates.io
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -8,21 +10,20 @@ permissions:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/master'
+    if: github.event_name == 'release' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Check out the verified scaffold
+      - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: d0602a27336232f354d917a1cfabf64f62f8251f
           persist-credentials: false
       - name: Test and verify the crate
         working-directory: rust
         run: |
           cargo +stable test --locked
-          cargo +stable publish --locked --dry-run
-      - name: Publish rustle-sync 0.1.0-alpha.0
+          cargo +stable publish --locked --registry crates-io --dry-run
+      - name: Publish rustle-sync
         working-directory: rust
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
