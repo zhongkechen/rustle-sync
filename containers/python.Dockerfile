@@ -1,0 +1,20 @@
+FROM python:3.12-slim-bookworm AS build
+WORKDIR /src/python
+COPY python/pyproject.toml python/README.md python/LICENSE ./
+COPY python/rustle_sync/ ./rustle_sync/
+COPY assets/ ./rustle_sync/assets/
+RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels .
+
+FROM python:3.12-slim-bookworm
+ENV PYTHONUNBUFFERED=1
+RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
+    python -m pip install --no-cache-dir --no-index --find-links=/wheels rustle-sync
+RUN useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /usr/sbin/nologin rustle \
+    && install -d -o rustle -g rustle -m 0750 /data
+ENV HOME=/data
+WORKDIR /data
+USER 10001:10001
+VOLUME ["/data"]
+EXPOSE 36481/tcp 36481/udp 8888/tcp
+ENTRYPOINT ["/usr/local/bin/rustle-sync"]
+CMD ["serve", "--config", "/config/rustle-sync.json", "--storage", "/data", "--listen", "0.0.0.0:36481", "--http", "0.0.0.0:8888"]
