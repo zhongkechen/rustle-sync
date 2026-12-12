@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Opt-in acceptance test for a single data volume shared by two daemons.
+"""Acceptance test for a single data volume shared by two daemons.
 
 Run with a Python daemon and a Rust daemon executable (shell-style commands).
 This is separate from the peer protocol compatibility suite: the two

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 use std::thread;
@@ -18,9 +18,9 @@ use crate::advanced::{
     entry_digest, entry_id, validate_identity, verify_denial, AclStorage, Advanced, Identity,
     Invitation,
 };
-use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value};
+use crate::bencode::{bytes, dict, frame, int, Dict, Value};
 use crate::crypto::{random, sha1, ShareKey};
-use crate::folder::{save, Folder, Preferences};
+use crate::folder::{Folder, Preferences};
 use crate::wire::{AccessRevoked, Credential, PeerId, Stream, Tunnel};
 
 use super::{
@@ -85,98 +85,15 @@ impl Share {
 }
 
 pub(super) struct Shares {
-    storage: PathBuf,
-    volume: Option<PathBuf>,
+    volume: PathBuf,
     shares: BTreeMap<String, Share>,
     pending: BTreeSet<String>,
 }
 
 impl Shares {
-    pub(super) fn load(
-        storage: &Path,
-        peer: crate::wire::PeerId,
-        extended: bool,
-        portable: bool,
-    ) -> Result<Self> {
-        if portable {
-            return Self::load_disk(storage, peer, extended);
-        }
-        let storage = storage.join("advanced");
-        DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&storage)?;
-        let mut shares = BTreeMap::new();
-        for entry in fs::read_dir(&storage)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if path.extension().is_none_or(|ext| ext != "state")
-                || id.len() != 32
-                || hex::decode(id).is_err()
-            {
-                continue;
-            }
-            let data = decode(&fs::read(&path)?)?;
-            let share_path = PathBuf::from(std::ffi::OsStr::from_bytes(data.data("path")?));
-            let address = data
-                .get("host")
-                .map(|value| KnownHost::parse(std::str::from_utf8(value.bytes()?)?))
-                .transpose()?;
-            let identity = Arc::new(Identity::load(data.field("identity")?)?);
-            let folder = data
-                .get("enrollment")
-                .map(|enrollment| -> Result<_> {
-                    let pinned = data
-                        .get("share")
-                        .map(|value| Ok::<[u8; 32], anyhow::Error>(value.bytes()?.try_into()?))
-                        .transpose()?;
-                    let key = Arc::new(Advanced::load(
-                        Arc::clone(&identity),
-                        enrollment,
-                        pinned,
-                        AclStorage::Legacy(storage.join(format!("{id}.acl"))),
-                        None,
-                    )?);
-                    Ok(Arc::new(Folder::new(
-                        share_path.clone(),
-                        ShareKey::advanced(key),
-                        storage.join(format!("{id}.index")),
-                        peer,
-                        extended,
-                        advanced_preferences(),
-                    )?))
-                })
-                .transpose()?;
-            shares.insert(
-                id.to_owned(),
-                Share {
-                    data,
-                    path: share_path,
-                    address,
-                    identity,
-                    folder,
-                    candidates: VecDeque::new(),
-                },
-            );
-        }
-        Ok(Self {
-            storage,
-            volume: None,
-            shares,
-            pending: BTreeSet::new(),
-        })
-    }
-
-    fn load_disk(storage: &Path, peer: PeerId, extended: bool) -> Result<Self> {
+    pub(super) fn load(storage: &Path, peer: PeerId, extended: bool) -> Result<Self> {
         let mut result = Self {
-            storage: storage.join("advanced"),
-            volume: Some(storage.to_path_buf()),
+            volume: storage.to_path_buf(),
             shares: BTreeMap::new(),
             pending: BTreeSet::new(),
         };
@@ -281,13 +198,9 @@ impl Shares {
     }
 
     fn acl_storage(&self, id: &str) -> AclStorage {
-        if let Some(volume) = &self.volume {
-            AclStorage::Sqlite {
-                volume: volume.clone(),
-                folder: id.to_owned(),
-            }
-        } else {
-            AclStorage::Legacy(self.storage.join(format!("{id}.acl")))
+        AclStorage {
+            volume: self.volume.clone(),
+            folder: id.to_owned(),
         }
     }
 
@@ -300,24 +213,17 @@ impl Shares {
         extended: bool,
         prefs: Preferences,
     ) -> Result<Folder> {
-        let index = self.storage.join(format!("{id}.index"));
-        let key = ShareKey::advanced(advanced);
-        if let Some(volume) = &self.volume {
-            Folder::new_stored(
-                path,
-                key,
-                index,
-                peer,
-                extended,
-                prefs,
-                crate::folder::StoredIndex {
-                    state: volume.clone(),
-                    id: id.to_owned(),
-                },
-            )
-        } else {
-            Folder::new(path, key, index, peer, extended, prefs)
-        }
+        Folder::new_stored(
+            path,
+            ShareKey::advanced(advanced),
+            peer,
+            extended,
+            prefs,
+            crate::folder::StoredIndex {
+                state: self.volume.clone(),
+                id: id.to_owned(),
+            },
+        )
     }
 
     pub(super) fn overlaps(&self, path: &Path) -> bool {
@@ -354,60 +260,57 @@ impl Shares {
     }
 
     fn persist(&self, id: &str, state: &Value) -> Result<()> {
-        if let Some(volume) = &self.volume {
-            let identity = Identity::load(state.field("identity")?)?;
-            let path = std::str::from_utf8(state.data("path")?)?;
-            let host = state
-                .get("host")
-                .map(|value| -> Result<_> { Ok(std::str::from_utf8(value.bytes()?)?) })
-                .transpose()?;
-            let config = json!({"id": id, "key": "", "path": path,
-                "name": Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                "hosts": host.into_iter().collect::<Vec<_>>(), "service": false,
-                "searchlan": state.number_or("searchlan", 1)? == 1,
-                "usetracker": state.number_or("usetracker", 0)? == 1,
-            });
-            let mut data = dict([
-                ("identity", identity.private_pkcs8()?),
-                ("owner", state.field("owner")?.clone()),
-            ]);
-            for (memory, disk) in [
-                ("secret", "invite"),
-                ("share", "share"),
-                ("denied", "denied"),
-                ("invites", "invites"),
-                ("members", "members"),
-            ] {
-                if let Some(value) = state.get(memory) {
-                    data.put(disk, value.clone());
-                }
+        let identity = Identity::load(state.field("identity")?)?;
+        let path = std::str::from_utf8(state.data("path")?)?;
+        let host = state
+            .get("host")
+            .map(|value| -> Result<_> { Ok(std::str::from_utf8(value.bytes()?)?) })
+            .transpose()?;
+        let config = json!({"id": id, "key": "", "path": path,
+            "name": Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            "hosts": host.into_iter().collect::<Vec<_>>(), "service": false,
+            "searchlan": state.number_or("searchlan", 1)? == 1,
+            "usetracker": state.number_or("usetracker", 0)? == 1,
+        });
+        let mut data = dict([
+            ("identity", identity.private_pkcs8()?),
+            ("owner", state.field("owner")?.clone()),
+        ]);
+        for (memory, disk) in [
+            ("secret", "invite"),
+            ("share", "share"),
+            ("denied", "denied"),
+            ("invites", "invites"),
+            ("members", "members"),
+        ] {
+            if let Some(value) = state.get(memory) {
+                data.put(disk, value.clone());
             }
-            if let Some(enrollment) = state.get("enrollment") {
-                data.put("root", enrollment.field("root_cert")?.clone());
-                data.put("access", enrollment.field("access_cert")?.clone());
-                let ordered = enrollment
-                    .field("acl")?
-                    .list()?
-                    .iter()
-                    .map(|entry| Ok((entry_id(entry)?, entry.clone())))
-                    .collect::<Result<BTreeMap<_, _>>>()?;
-                let entries: Vec<_> = ordered.into_values().collect();
-                let hashes = entries
-                    .iter()
-                    .map(entry_digest)
-                    .collect::<Result<Vec<_>>>()?
-                    .concat();
-                data.put(
-                    "acl",
-                    dict([
-                        ("entries", Value::List(entries)),
-                        ("hash", bytes(sha1(&[&hashes]))),
-                    ]),
-                );
-            }
-            return SqliteStore::open(volume)?.put_advanced_record(id, config, data);
         }
-        save(&self.storage.join(format!("{id}.state")), &encode(state))
+        if let Some(enrollment) = state.get("enrollment") {
+            data.put("root", enrollment.field("root_cert")?.clone());
+            data.put("access", enrollment.field("access_cert")?.clone());
+            let ordered = enrollment
+                .field("acl")?
+                .list()?
+                .iter()
+                .map(|entry| Ok((entry_id(entry)?, entry.clone())))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let entries: Vec<_> = ordered.into_values().collect();
+            let hashes = entries
+                .iter()
+                .map(entry_digest)
+                .collect::<Result<Vec<_>>>()?
+                .concat();
+            data.put(
+                "acl",
+                dict([
+                    ("entries", Value::List(entries)),
+                    ("hash", bytes(sha1(&[&hashes]))),
+                ]),
+            );
+        }
+        SqliteStore::open(&self.volume)?.put_advanced_record(id, config, data)
     }
 
     fn invite(&self, share: &[u8]) -> Option<(&str, &[u8])> {
@@ -610,9 +513,6 @@ impl Node {
                     record.put("access_cert", bytes(access));
                     let mut next = share.data.clone();
                     next.put("members", Value::Dict(members));
-                    if shares.volume.is_none() {
-                        shares.persist(id, &next)?;
-                    }
                     shares.shares.get_mut(id).expect("registered share").data = next;
                 }
                 Ok(json!({"member": member}))

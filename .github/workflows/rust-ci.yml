@@ -47,24 +47,18 @@ jobs:
         run: '"$RUNNER_TEMP/rustle-peer/bin/python" e2e/python_state_db.py'
       - name: Assert the on-disk state format directly
         shell: bash
-        env:
-          RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE: '1'
         run: |
           "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_files.py \
             --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
             --rust "$PWD/rust/target/debug/rustle-sync"
-      - name: Verify same-volume handoff for the standard-share preview
+      - name: Verify same-volume v1 handoff for standard shares
         shell: bash
-        env:
-          RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE: '1'
         run: |
           python e2e/state_handoff.py \
             --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
             --rust "$PWD/rust/target/debug/rustle-sync"
-      - name: Verify advanced feature v1 handoff
+      - name: Verify advanced feature v1 handoff without opt-in
         shell: bash
-        env:
-          RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE: '1'
         run: |
           "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_feature_handoff.py \
             --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \

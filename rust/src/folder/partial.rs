@@ -168,13 +168,14 @@ impl Folder {
         if let Some(portable) = &self.stored {
             return Ok(portable.state.join("pieces").join(&portable.id));
         }
-        let stem = self
-            .storage
-            .file_name()
-            .context("missing folder index name")?;
+        let storage = self
+            .cli_cache
+            .as_deref()
+            .context("missing one-shot index path")?;
+        let stem = storage.file_name().context("missing folder index name")?;
         let mut name = stem.to_os_string();
         name.push(".pieces");
-        Ok(self.storage.with_file_name(name))
+        Ok(storage.with_file_name(name))
     }
 
     pub(crate) fn piece_store(

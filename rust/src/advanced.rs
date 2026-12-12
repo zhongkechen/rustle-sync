@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
-use std::io;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -18,9 +18,10 @@ use openssl::ssl::{Ssl, SslContextBuilder, SslMethod, SslStream, SslVerifyMode, 
 use openssl::x509::X509;
 use sha3::{Digest, Keccak256};
 
-use crate::bencode::{bytes, decode, dict, encode, int, Value};
+#[cfg(test)]
+use crate::bencode::decode;
+use crate::bencode::{bytes, dict, encode, Value};
 use crate::crypto::{random, sha1};
-use crate::folder::save;
 use crate::wire::PeerId;
 
 mod acl;
@@ -320,9 +321,9 @@ pub(crate) struct Advanced {
     state: RwLock<(Acl, bool)>,
 }
 
-pub(crate) enum AclStorage {
-    Legacy(PathBuf),
-    Sqlite { volume: PathBuf, folder: String },
+pub(crate) struct AclStorage {
+    pub(crate) volume: PathBuf,
+    pub(crate) folder: String,
 }
 
 impl Advanced {
@@ -352,30 +353,16 @@ impl Advanced {
             original.member(&identity.user).is_some(),
             "advanced enrollment omits the local identity"
         );
-        let state = match &storage {
-            AclStorage::Legacy(file) => match fs::read(file) {
-                Ok(data) => {
-                    let value = decode(&data)?;
-                    let acl = Acl::verified(value.field("acl")?.list()?, &root)?;
-                    original.check_update(&acl)?;
-                    (acl, value.number_or("revoked", 0)? != 0)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (original, false),
-                Err(error) => return Err(error.into()),
-            },
-            AclStorage::Sqlite { .. } => {
-                let revoked = if let Some((hash, revoked)) = persisted {
-                    ensure!(
-                        original.hash == hash,
-                        "stored advanced ACL hash differs from its entries"
-                    );
-                    revoked
-                } else {
-                    false
-                };
-                (original, revoked)
-            }
+        let revoked = if let Some((hash, revoked)) = persisted {
+            ensure!(
+                original.hash == hash,
+                "stored advanced ACL hash differs from its entries"
+            );
+            revoked
+        } else {
+            false
         };
+        let state = (original, revoked);
         Ok(Self {
             share,
             identity,
@@ -388,24 +375,13 @@ impl Advanced {
     }
 
     fn save(&self, acl: &Acl, revoked: bool, approval: Option<(UserId, &[u8])>) -> Result<()> {
-        match &self.storage {
-            AclStorage::Legacy(file) => save(
-                file,
-                &encode(&dict([
-                    ("acl", Value::List(acl.records())),
-                    ("revoked", int(revoked as usize)),
-                ])),
-            ),
-            AclStorage::Sqlite { volume, folder } => {
-                crate::daemon::sqlite_store::SqliteStore::open(volume)?.put_advanced_acl(
-                    folder,
-                    Value::List(acl.records()),
-                    &acl.hash,
-                    revoked,
-                    approval,
-                )
-            }
-        }
+        crate::daemon::sqlite_store::SqliteStore::open(&self.storage.volume)?.put_advanced_acl(
+            &self.storage.folder,
+            Value::List(acl.records()),
+            &acl.hash,
+            revoked,
+            approval,
+        )
     }
 
     pub(crate) fn role(&self) -> &'static str {

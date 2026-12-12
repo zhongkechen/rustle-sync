@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::crypto::{random, read_path, sha1, ShareKey};
-use crate::folder::{display_path, save, visible_name, Folder, Preferences};
+use crate::folder::{display_path, visible_name, Folder, Preferences};
 use crate::lan::Lan;
 use crate::peer::Session;
 use crate::rate::Rates;
@@ -262,7 +262,6 @@ impl From<SocketAddr> for KnownHost {
 struct Registration {
     path: PathBuf,
     secret: String,
-    index: String,
     #[serde(default)]
     local_id: Option<String>,
     hosts: Vec<KnownHost>,
@@ -297,25 +296,6 @@ struct State {
     master: Option<String>,
 }
 
-pub(crate) fn replica_index(state: &Path, key: &ShareKey) -> Result<(PathBuf, ShareKey)> {
-    let root = state.parent().context("missing daemon state directory")?;
-    let persisted: State = serde_json::from_slice(&fs::read(state)?)?;
-    let folder = persisted
-        .folders
-        .get(&hex::encode(&key.share))
-        .context("database has no ciphertext replica for this key")?;
-    let storage_key = ShareKey::parse(&folder.secret)?;
-    ensure!(
-        storage_key.share == key.share && storage_key.kind == b'F',
-        "database has no matching F replica"
-    );
-    ensure!(
-        folder.index.len() == 32 && hex::decode(&folder.index).is_ok(),
-        "invalid replica index ID"
-    );
-    Ok((root.join("folders").join(&folder.index), storage_key))
-}
-
 struct Registered {
     persisted: State,
     folders: BTreeMap<String, Arc<Folder>>,
@@ -329,28 +309,25 @@ fn open_registration(
     extended: bool,
     prefs: Preferences,
 ) -> Result<Folder> {
-    let index = storage.join("folders").join(&registration.index);
     let root = registration.path.clone();
-    if let Some(id) = &registration.local_id {
-        Folder::new_stored(
-            root,
-            key,
-            index,
-            peer,
-            extended,
-            prefs,
-            crate::folder::StoredIndex {
-                state: storage.to_path_buf(),
-                id: id.clone(),
-            },
-        )
-    } else {
-        Folder::new(root, key, index, peer, extended, prefs)
-    }
+    let id = registration
+        .local_id
+        .as_ref()
+        .context("missing v1 folder ID")?;
+    Folder::new_stored(
+        root,
+        key,
+        peer,
+        extended,
+        prefs,
+        crate::folder::StoredIndex {
+            state: storage.to_path_buf(),
+            id: id.clone(),
+        },
+    )
 }
 
 struct Node {
-    portable: bool,
     storage: PathBuf,
     directory: PathBuf,
     peer_endpoint: SocketAddr,
@@ -459,48 +436,14 @@ impl Node {
             compression.threshold > 0,
             "tunnel_compress_delay_size must be positive"
         );
-        let index_path = storage.join("folders");
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(index_path)?;
-        let path = storage.join("state.json");
-        let portable = std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
-        let mut persisted: State = if portable {
-            ensure!(
-                !path.exists(),
-                "legacy Rust volume needs migration before using shared state"
-            );
-            sqlite_store::SqliteStore::initialize(&storage)?.load_preview(settings.clone())?
-        } else {
-            match fs::read(&path) {
-                Ok(data) => serde_json::from_slice(&data).context("invalid Rust daemon state")?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let state = State {
-                        peer: random(),
-                        paused: false,
-                        settings: Some(settings.clone()),
-                        folders: BTreeMap::new(),
-                        jobs: BTreeMap::new(),
-                        master: None,
-                    };
-                    save(&path, &serde_json::to_vec(&state)?)?;
-                    state
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
+        let mut persisted =
+            sqlite_store::SqliteStore::initialize(&storage)?.load_v1(settings.clone())?;
         let mut folders = BTreeMap::new();
         for (id, registration) in &persisted.folders {
             let key = ShareKey::parse(&registration.secret)?;
             ensure!(
                 hex::encode(&key.share) == *id,
                 "invalid persisted folder ID"
-            );
-            ensure!(
-                registration.index.len() == 32 && hex::decode(&registration.index).is_ok(),
-                "invalid persisted index ID"
             );
             if registration.disconnected {
                 continue;
@@ -525,8 +468,7 @@ impl Node {
             "invalid transfer lifetime"
         );
         let rates = Rates::new(effective.download, effective.upload)?;
-        let advanced =
-            advanced::Shares::load(&storage, persisted.peer, extended_attributes, portable)?;
+        let advanced = advanced::Shares::load(&storage, persisted.peer, extended_attributes)?;
         let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
         let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
         let max_parallel_peers = config.max_parallel_peers.unwrap_or(1);
@@ -540,11 +482,8 @@ impl Node {
             (0.0..=86400.0).contains(&relay_fallback) && (0.0..=86400.0).contains(&direct_upgrade),
             "invalid relay fallback or direct upgrade interval"
         );
-        if portable {
-            sqlite_store::SqliteStore::open(&storage)?.save_preview(&persisted)?;
-        }
+        sqlite_store::SqliteStore::open(&storage)?.save_v1(&persisted)?;
         Ok(Self {
-            portable,
             diagnostics: Arc::new(diagnostics::Diagnostics::new(&storage)),
             storage,
             directory,
@@ -614,13 +553,7 @@ impl Node {
     }
 
     fn persist(&self, state: &State) -> Result<()> {
-        if self.portable {
-            return sqlite_store::SqliteStore::open(&self.storage)?.save_preview(state);
-        }
-        save(
-            &self.storage.join("state.json"),
-            &serde_json::to_vec(state)?,
-        )
+        sqlite_store::SqliteStore::open(&self.storage)?.save_v1(state)
     }
 
     fn add(&self, input: &AddFolder) -> Result<Arc<Folder>> {
@@ -706,28 +639,19 @@ impl Node {
                 .to_string_lossy()
                 .into_owned()
         });
-        if self.portable {
-            ensure!(
-                matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E' | b'F'),
-                "unsupported share in shared storage preview"
-            );
-        }
+        ensure!(
+            matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E' | b'F'),
+            "unsupported standard share key"
+        );
         let entry = Registration {
-            local_id: if self.portable {
-                Some(
-                    previous
-                        .and_then(|old| old.local_id.clone())
-                        .unwrap_or_else(|| (u64::from_le_bytes(random()) >> 1).to_string()),
-                )
-            } else {
-                None
-            },
+            local_id: Some(
+                previous
+                    .and_then(|old| old.local_id.clone())
+                    .unwrap_or_else(|| (u64::from_le_bytes(random()) >> 1).to_string()),
+            ),
             path: root.clone(),
             secret: key.text.clone(),
             name,
-            index: previous
-                .map(|old| old.index.clone())
-                .unwrap_or_else(|| hex::encode(random::<16>())),
             hosts: if let Some(hosts) = &input.known_hosts {
                 master::known_hosts(hosts)?
             } else if link_hosts.is_empty() {
@@ -1885,10 +1809,7 @@ fn folder_request(
                     && !node.advanced.lock().unwrap().overlaps(&root),
                 "folder overlaps an existing share"
             );
-            if folder.path != root {
-                folder.path = root;
-                folder.index = hex::encode(random::<16>());
-            }
+            folder.path = root;
             folder.disconnected = false;
         }
         folder.prefs = prefs.clone();
@@ -2046,12 +1967,13 @@ fn folder_request(
             Ok(host.view())
         }
         (Method::Post, ["rescan"]) => {
+            let folder_id = details.local_id.clone().context("missing v1 folder ID")?;
             drop(registered);
             if !node.paused.load(Ordering::Acquire) {
                 folder.scan()?;
                 node.wake_sync();
             }
-            Ok(json!({"folderid": id}))
+            Ok(json!({"folderid": folder_id}))
         }
         (Method::Delete, ["knownhosts", tail @ ..]) if tail.len() <= 1 => {
             let mut next = registered.persisted.clone();
@@ -2258,16 +2180,10 @@ pub fn serve(options: Options) -> Result<()> {
         .write(true)
         .open(storage.join("daemon.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
-    if std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE").as_deref()
-        != Some(std::ffi::OsStr::new("1"))
-    {
-        match fs::symlink_metadata(storage.join("rustle-sync.sqlite3")) {
-            Ok(_) => {
-                bail!("Found a shared SQLite volume; enable shared state support rather than opening it as legacy Rust state")
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("checking daemon state format"),
-        }
+    match fs::symlink_metadata(storage.join("state.json")) {
+        Ok(_) => bail!("Legacy Rust volume is not supported; v1 requires a separate volume"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("checking daemon state format"),
     }
     let settings = Settings::startup(&config)?;
     let discovery = Discovery::new(&config)?;

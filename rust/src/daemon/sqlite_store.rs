@@ -16,6 +16,9 @@ use crate::crypto::{random, ShareKey};
 use crate::folder::Preferences;
 
 // A local registration ID is also a directory component in the piece cache.
+pub(crate) const APPLICATION_ID: i64 = 0x52534c53;
+pub(crate) const SCHEMA_VERSION: i64 = 1;
+
 pub(super) const MASTER_ID: &str = "__master__";
 
 pub(super) fn valid_folder_id(id: &str) -> bool {
@@ -169,7 +172,7 @@ impl SqliteStore {
         Self::open(storage)
     }
 
-    pub(super) fn load_preview(&self, defaults: Settings) -> Result<State> {
+    pub(super) fn load_v1(&self, defaults: Settings) -> Result<State> {
         let advanced_ids: std::collections::BTreeSet<_> = self
             .advanced_rows()?
             .into_iter()
@@ -221,7 +224,7 @@ impl SqliteStore {
                             && local_id != MASTER_ID
                             && !service
                     },
-                "unsupported stored share in shared storage preview"
+                "unsupported registration in v1 storage"
             );
             let prefs = read_disk_preferences(&data)?;
             let root = match data.get("path") {
@@ -256,7 +259,6 @@ impl SqliteStore {
                 .collect::<Result<_>>()?;
             let entry = Registration {
                 path: root.unwrap_or_default().into(),
-                index: hex::encode(random::<16>()),
                 local_id: Some(local_id.clone()),
                 secret: key.text,
                 name: data["name"].as_str().unwrap_or_default().into(),
@@ -299,7 +301,7 @@ impl SqliteStore {
         })
     }
 
-    pub(super) fn save_preview(&mut self, state: &State) -> Result<()> {
+    pub(super) fn save_v1(&mut self, state: &State) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -420,10 +422,7 @@ impl SqliteStore {
             &tx,
             state.peer,
             state.paused,
-            state
-                .settings
-                .as_ref()
-                .context("missing portable settings")?,
+            state.settings.as_ref().context("missing v1 settings")?,
         )?;
         tx.commit()?;
         Ok(())
@@ -570,7 +569,7 @@ impl SqliteStore {
         let id: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
-            id == 0x52534c53 && version == 1,
+            id == APPLICATION_ID && version == SCHEMA_VERSION,
             "unsupported shared state format (application_id={id}, version={version})"
         );
         for query in [

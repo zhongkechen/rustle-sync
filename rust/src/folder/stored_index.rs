@@ -127,12 +127,33 @@ impl StoredIndex {
                 })
                 .collect()
         };
+        // A verified predecessor may be kept while its newer version is
+        // incomplete (including an imported transfer). It is not a local edit.
+        let mut migration_baselines = std::collections::BTreeMap::new();
+        for row in store.partials(&self.id)? {
+            let Some(expected) = row.stamp.as_deref() else {
+                continue;
+            };
+            let expected = StoredFingerprint::decode(expected)?;
+            let entry = decode(&row.entry)?;
+            key.verify_entry(public.as_ref(), &entry)?;
+            let wire = entry_path(&entry, key)?;
+            ensure!(wire.join(&b'/') == row.path, "v1 partial path mismatch");
+            let logical = key.logical(entry.field("main")?)?;
+            let path = crate::crypto::read_path(logical.field("path")?)?;
+            if let Ok(file) = open_share_file(root, &path) {
+                let observed = super::stamp(&file.metadata()?);
+                if StoredFingerprint::decode(&encode_stamp(observed)?)? == expected {
+                    migration_baselines.insert(wire, observed);
+                }
+            }
+        }
         Ok(Index {
             public,
             entries,
             selected: select("selected")?,
             excluded: select("excluded")?,
-            migration_baselines: Default::default(),
+            migration_baselines,
         })
     }
 

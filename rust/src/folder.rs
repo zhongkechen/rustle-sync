@@ -72,17 +72,6 @@ pub(crate) fn visible_name(name: &[u8]) -> bool {
         && !name.ends_with(b".bts")
 }
 
-pub(crate) fn read_replica_entries(
-    index: &Path,
-    storage_key: &ShareKey,
-) -> Result<Vec<(Value, Option<Value>)>> {
-    Ok(Index::load(index, storage_key)?
-        .entries
-        .into_values()
-        .map(|record| (record.entry, record.info))
-        .collect())
-}
-
 pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
     let (name, parents) = path.split_last().context("missing file name")?;
     let mut directory = OpenDirectory::root(root)?;
@@ -496,7 +485,7 @@ pub(crate) struct Folder {
     pub(crate) last_sync: AtomicI64,
     extended_attributes: bool,
     prefs: RwLock<Preferences>,
-    storage: PathBuf,
+    cli_cache: Option<PathBuf>,
     peer: PeerId,
     index: Mutex<Index>,
     stored: Option<StoredIndex>,
@@ -542,7 +531,7 @@ impl Folder {
             last_sync: AtomicI64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
-            storage,
+            cli_cache: Some(storage),
             peer,
             index,
             stored: None,
@@ -552,17 +541,25 @@ impl Folder {
     pub(crate) fn new_stored(
         root: PathBuf,
         key: ShareKey,
-        storage: PathBuf,
         peer: PeerId,
         extended_attributes: bool,
         prefs: Preferences,
         stored: StoredIndex,
     ) -> Result<Self> {
-        let index = stored.load(&root, &key)?;
-        let mut folder = Self::new(root, key, storage, peer, extended_attributes, prefs)?;
-        folder.index = Mutex::new(index);
-        folder.stored = Some(stored);
-        Ok(folder)
+        let index = Mutex::new(stored.load(&root, &key)?);
+        OpenDirectory::root(&root)?;
+        Ok(Self {
+            root,
+            key,
+            active: AtomicBool::new(true),
+            last_sync: AtomicI64::new(0),
+            extended_attributes,
+            prefs: RwLock::new(prefs),
+            cli_cache: None,
+            peer,
+            index,
+            stored: Some(stored),
+        })
     }
 
     pub(crate) fn preferences(&self) -> Preferences {
@@ -663,7 +660,11 @@ impl Folder {
         if let Some(stored) = &self.stored {
             stored.save(&self.key, index, &next)?;
         } else {
-            next.save(&self.storage)?;
+            next.save(
+                self.cli_cache
+                    .as_deref()
+                    .context("missing one-shot index path")?,
+            )?;
         }
         *index = next;
         Ok(())

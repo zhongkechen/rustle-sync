@@ -4,14 +4,14 @@ This checklist tracks rollout of the [v1 disk format](spec/storage.md).
 It is not a promise that existing releases can open each other's state. The acceptance command is:
 
 ```sh
-RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE=1 python e2e/state_handoff.py --python /path/to/python-venv/bin/rustle-sync \
+python e2e/state_handoff.py --python /path/to/python-venv/bin/rustle-sync \
   --rust /path/to/rust/target/debug/rustle-sync
 ```
 
-The draft preview must only be used with disposable test volumes. It is opt-in
-on Rust and supports standard shares, advanced shares, linked devices,
-one-time transfer jobs and ciphertext-only F replicas. It is not a migration
-command for development volumes.
+Both daemon implementations always use v1 for new volumes and require it on
+restart. No environment variable or storage mode is needed. V1 covers standard
+and advanced shares, linked devices, one-time jobs and ciphertext-only F
+replicas.
 
 ## Goal
 
@@ -61,11 +61,11 @@ before using records; never re-sign imported entries to make them parse.
 
 ## Versioning and first upgrade
 
-V1 does not support existing unversioned Python or legacy Rust development
-volumes. Reject them without overwriting their data. Full migration, if added
-later, must validate the source under the lock, preserve the original and
-activate the new storage atomically. Normal handoffs between implementations
-using v1 must never require migrations or a second authoritative state store.
+The daemon rejects unversioned Python and legacy Rust development volumes
+without overwriting them. A v1 handoff never needs a second database or an
+export/import step. The separate Rust `migrate` command still imports a
+supported stopped external client into a new v1 volume; it does not migrate
+legacy Rust or Python development volumes.
 
 ## Verification
 
@@ -74,7 +74,7 @@ handoff). The tests read SQLite in read-only mode and verify the byte paths,
 archive fingerprints and hash-checked pieces against the fixture payloads.
 
 ```sh
-RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE=1 python e2e/state_files.py \
+python e2e/state_files.py \
   --python /path/to/python-venv/bin/rustle-sync \
   --rust /path/to/rust/target/debug/rustle-sync
 ```
@@ -83,7 +83,7 @@ Run feature-specific direct SQLite and file checks combined with two-way
 restarts on advanced access, device linking, jobs, and F replicas:
 
 ```sh
-RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE=1 /path/to/python-venv/bin/python e2e/state_feature_handoff.py \
+/path/to/python-venv/bin/python e2e/state_feature_handoff.py \
   --python /path/to/python-venv/bin/rustle-sync \
   --rust /path/to/rust/target/debug/rustle-sync
 ```

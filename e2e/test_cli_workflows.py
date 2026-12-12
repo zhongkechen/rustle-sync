@@ -83,6 +83,35 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertFalse((pulled / uploaded).exists())
         self.assertEqual((pulled / name).read_bytes(), fixture)
 
+
+    @requires_version("rustle")
+    def test_old_daemon_formats_are_rejected_without_rewriting(self):
+        for old_format in ("rust-json", "unversioned-sqlite", "future-sqlite"):
+            with self.subTest(old_format=old_format):
+                node = self.make_node(old_format)
+                v1 = node.state / "rustle-sync.sqlite3"
+                if old_format == "rust-json":
+                    old = node.state / "state.json"
+                    old.write_bytes(b'{"peer":[1,2,3]}')
+                    expected = "legacy rust"
+                else:
+                    old = v1
+                    with closing(sqlite3.connect(old)) as db:
+                        db.execute("CREATE TABLE marker (val TEXT)")
+                        if old_format == "future-sqlite":
+                            db.execute("PRAGMA application_id = 1381190739")
+                            db.execute("PRAGMA user_version = 99")
+                    expected = "unsupported shared state format"
+                before = old.read_bytes()
+                r = subprocess.run(node.launch_command(), cwd=node.root, capture_output=True,
+                                   text=True, timeout=8)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(expected, r.stderr.lower())
+                self.assertEqual(old.read_bytes(), before)
+                self.assertFalse((node.state / "folders").exists())
+                if old_format == "rust-json":
+                    self.assertFalse(v1.exists())
+
     @requires_version("rustle")
     def test_migrate_stopped_share_then_serve_and_sync_both_directions(self):
         migrated = self.make_node("migrated")
@@ -92,6 +121,11 @@ class CLIWorkflowTests(DaemonTestCase):
         write(migrated, "retained.txt", b"local file from the stopped share")
         imported = self.run_cli("migrate", original, migrated.state, "--map", f"/old-share={migrated.share}")
         self.assertEqual(json.loads(imported)["folders"], 1)
+        with closing(sqlite3.connect((migrated.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("PRAGMA application_id").fetchone(), (1381190739,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT id FROM folders").fetchone(), ("11",))
+        self.assertFalse((migrated.state / "state.json").exists())
 
         migrated.start(10)
         self.assertTrue(migrated.http("GET", "client")["paused"])

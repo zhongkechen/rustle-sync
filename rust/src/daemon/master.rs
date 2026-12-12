@@ -144,7 +144,6 @@ impl Node {
                 &[],
             )?;
         }
-        let index = hex::encode(random::<16>());
         let prefs = Preferences {
             deletetotrash: false,
             ..self.folder_defaults.clone()
@@ -161,9 +160,8 @@ impl Node {
             .transpose()?
             .unwrap_or_default();
         let entry = Registration {
-            local_id: self.portable.then(|| super::sqlite_store::MASTER_ID.into()),
+            local_id: Some(super::sqlite_store::MASTER_ID.into()),
             path,
-            index,
             name,
             secret: key.text.clone(),
             hosts,
@@ -314,13 +312,17 @@ impl Node {
             &folder_advertisement(registration, true),
             &["time"],
         )?;
+        let local_id = registration
+            .local_id
+            .clone()
+            .context("missing v1 folder ID")?;
         let mut next = registered.persisted.clone();
         next.folders.remove(id);
         self.persist(&next)?;
         registered.persisted = next;
         self.stop_removed_folder(registered, id);
         self.wake_sync();
-        Ok(json!({"id": id, "removed": true}))
+        Ok(json!({"id": local_id, "removed": true}))
     }
 
     fn stop_removed_folder(&self, registered: &mut Registered, id: &str) {
@@ -394,13 +396,9 @@ impl Node {
             let mut prefs = master.prefs.clone();
             prefs.selective = settings.default_sync == 1 && key.kind != b'F';
             prefs.deletetotrash = true;
-            let index = hex::encode(random::<16>());
             let entry = Registration {
-                local_id: self
-                    .portable
-                    .then(|| (u64::from_le_bytes(random()) >> 1).to_string()),
+                local_id: Some((u64::from_le_bytes(random()) >> 1).to_string()),
                 path,
-                index,
                 name,
                 secret: key.text.clone(),
                 hosts: master.hosts.clone(),
