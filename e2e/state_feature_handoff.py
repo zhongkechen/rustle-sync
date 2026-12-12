@@ -264,19 +264,43 @@ def exercise_advanced(first, second):
 
 
 
+def exercise_diagnostics(first, second):
+    with TemporaryDirectory(prefix="rustle-diagnostics-handoff-") as tmp:
+        node = RustleAdapter(first, "diagnostics", Path(tmp) / "node", *allocate_ports(2))
+        try:
+            node.start(10)
+            node.http("PATCH", "client", {"paused": True})
+            folder = node.add("ab")["id"]
+            node.http("POST", f"folders/{folder}/rescan")
+            node.http("POST", "client/shutdown")
+            node.process.wait(timeout=10)
+            saved = data(node, "SELECT id, folder, message FROM diagnostic_events ORDER BY id")
+            assert any(row[1:] == (folder, "Folder rescan requested") for row in saved)
+            assert not (node.state / "diagnostics.json").exists()
+            node.command = second
+            node.start(10)
+            history = node.http("GET", f"client/history?kind=folder&folder={folder}")["history"]
+            assert any(event["message"] == "Folder rescan requested" for event in history)
+        finally:
+            node.stop()
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True)
     parser.add_argument("--rust", required=True)
-    parser.add_argument("--feature", choices=("F", "master", "jobs", "advanced"), action="append")
+    parser.add_argument("--feature", choices=("F", "master", "jobs", "advanced", "diagnostics"), action="append")
     args = parser.parse_args()
     py, rs = command_prefix(args.python), command_prefix(args.rust)
-    for feature in args.feature or ("F", "master", "jobs", "advanced"):
+    for feature in args.feature or ("F", "master", "jobs", "advanced", "diagnostics"):
         for label, first, second in (("Python→Rust→Python", py, rs), ("Rust→Python→Rust", rs, py)):
             if feature == "jobs":
                 exercise_jobs(first, second)
             elif feature == "advanced":
                 exercise_advanced(first, second)
+            elif feature == "diagnostics":
+                exercise_diagnostics(first, second)
             else:
                 exercise(first, second, feature)
             print(f"{feature} {label}: disk and handoff checks passed", flush=True)

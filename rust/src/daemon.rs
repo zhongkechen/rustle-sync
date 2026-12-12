@@ -484,7 +484,7 @@ impl Node {
         );
         sqlite_store::SqliteStore::open(&storage)?.save_v1(&persisted)?;
         Ok(Self {
-            diagnostics: Arc::new(diagnostics::Diagnostics::new(&storage)),
+            diagnostics: Arc::new(diagnostics::Diagnostics::new(&storage)?),
             storage,
             directory,
             peer_endpoint,
@@ -1058,18 +1058,17 @@ impl Node {
             let result = node.connect(host, folder, peer, utp_only, tracker_seen);
             node.contacts.lock().unwrap().active.remove(&key);
             if let Err(error) = &result {
-                let user_share = node
+                let local = node
                     .registered
                     .lock()
                     .unwrap()
                     .persisted
                     .folders
                     .get(&key.0)
-                    .is_some_and(|registration| {
-                        registration.user_share() && !registration.disconnected
-                    });
-                if user_share {
-                    node.diagnostics.observe_folder_error(key.0, Some(error));
+                    .filter(|entry| entry.user_share() && !entry.disconnected)
+                    .and_then(|entry| entry.local_id.clone());
+                if let Some(id) = local {
+                    node.diagnostics.observe_folder_error(id, Some(error));
                 }
             }
             node.log(result);
@@ -1150,20 +1149,21 @@ impl Node {
         }
         if expected.is_none() && !active {
             let id = hex::encode(&folder.key.share);
-            let configured = self
+            let local = self
                 .registered
                 .lock()
                 .unwrap()
                 .persisted
                 .folders
                 .get(&id)
-                .is_some_and(|entry| {
+                .filter(|entry| {
                     entry.user_share()
                         && !entry.disconnected
                         && !entry.prefs.paused
                         && entry.hosts.iter().any(|saved| saved.id() == host.id())
-                });
-            if configured {
+                })
+                .and_then(|entry| entry.local_id.clone());
+            if let Some(id) = local {
                 let error = anyhow::anyhow!("Could not connect to known peer {}", host.id());
                 self.diagnostics.observe_folder_error(id, Some(&error));
             }
@@ -1237,16 +1237,16 @@ impl Node {
             .expect("settings initialized")
             .name
             .clone();
-        let folder_id = hex::encode(&folder.key.share);
-        let user_share = self
+        let local_id = self
             .registered
             .lock()
             .unwrap()
             .persisted
             .folders
-            .get(&folder_id)
-            .is_some_and(|registration| registration.user_share());
-        let inspect_files = user_share && folder.key.kind != b'F';
+            .get(&hex::encode(&folder.key.share))
+            .filter(|entry| entry.user_share())
+            .and_then(|entry| entry.local_id.clone());
+        let inspect_files = local_id.is_some() && folder.key.kind != b'F';
         let mut session = Session::new(
             tunnel,
             folder,
@@ -1256,7 +1256,7 @@ impl Node {
         session.policy(device, self.sync_max_time_diff);
         if inspect_files {
             let diagnostics = Arc::clone(&self.diagnostics);
-            let fid = folder_id.clone();
+            let fid = local_id.clone().expect("a user share has a local ID");
             session.diagnostics(Box::new(move |message| {
                 diagnostics.record("file", message, Some(fid.clone()));
             }));
@@ -1265,9 +1265,9 @@ impl Node {
         let compressed_tx_bytes = session.compressed_tx_bytes();
         drop(session);
         self.diagnostics.count_completed(compressed_tx_bytes);
-        if user_share {
+        if let Some(id) = local_id {
             self.diagnostics
-                .observe_folder_error(folder_id, result.as_ref().err());
+                .observe_folder_error(id, result.as_ref().err());
         }
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
             status.sessions = status.sessions.saturating_sub(1);
@@ -1362,7 +1362,9 @@ fn folder_view(
     };
     view["onlinepeerscount"] = json!(online);
     view["lastsync"] = json!(mounted.map_or(0, |folder| folder.last_sync.load(Ordering::Relaxed)));
-    view["error"] = node.diagnostics.folder_error(&id);
+    view["error"] = node
+        .diagnostics
+        .folder_error(registration.local_id.as_deref().unwrap_or(&id));
     view["iswritable"] = json!(key.signer.is_some());
     view["synclevel"] = json!(if registration.disconnected {
         0

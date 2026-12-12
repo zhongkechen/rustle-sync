@@ -46,6 +46,17 @@ are booleans. Missing arrays default to empty; priority defaults to zero;
 See the [rollout and verification checklist](../shared-state.md). Readers
 must reject unsupported or invalid persisted records without overwriting them.
 
+## Diagnostic history
+
+`diagnostic_events` and `diagnostic_alerts` store the bounded management
+history. Event IDs increase across daemon switches, UTC times are whole Unix
+seconds, and boolean columns use 0 or 1. A folder reference is the opaque
+local registration ID, never the protocol share ID. Historical events may
+refer to a removed folder. Counters and sampling buffers are in memory;
+request bodies, credentials and share keys do not belong in the journal.
+The tables are additive: initialize them from the same SQL on a v1 volume
+that was created before diagnostics became shared.
+
 ## Service records and ciphertext replicas
 
 ### Local registration namespace

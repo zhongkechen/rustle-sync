@@ -16,6 +16,8 @@ use crate::crypto::{random, ShareKey};
 use crate::folder::Preferences;
 
 // A local registration ID is also a directory component in the piece cache.
+pub(super) const SCHEMA: &str = include_str!("storage_schema.sql");
+
 pub(crate) const APPLICATION_ID: i64 = 0x52534c53;
 pub(crate) const SCHEMA_VERSION: i64 = 1;
 
@@ -167,7 +169,7 @@ impl SqliteStore {
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
-            db.execute_batch(include_str!("storage_schema.sql"))?;
+            db.execute_batch(SCHEMA)?;
         }
         Self::open(storage)
     }
@@ -551,6 +553,10 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(super) fn diagnostics_connection(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+
     /// Called only under the daemon's existing exclusive volume lock.
     /// Never silently creates a second or empty volume at this path.
     pub(crate) fn open(storage: &Path) -> Result<Self> {
@@ -893,7 +899,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("rustle-sync.sqlite3");
         let db = Connection::open(&path)?;
-        db.execute_batch(include_str!("storage_schema.sql"))?;
+        db.execute_batch(SCHEMA)?;
         db.execute_batch(
             "INSERT INTO settings VALUES ('peer_id', '\"112233\"'), ('dht_nodes', '[1,2]');
              INSERT INTO folders VALUES ('123', '{\"id\":\"123\",\"key\":\"existing\"}');
