@@ -21,6 +21,8 @@ on:
       - 'containers/smoke.sh'
       - '.github/workflows/container-rust.yml'
       - '.github/workflows/container-build.yml'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
