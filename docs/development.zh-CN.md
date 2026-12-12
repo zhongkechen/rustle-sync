@@ -131,7 +131,7 @@ python3 e2e/run.py --profile all --target "$rs" --peer "$py"
 
 ## 验证本地存储
 
-[ADR 0001](adr/0001-local-storage-format.md) 定义 Python 与 Rust 共享的 v1 格式，涵盖 SQLite 记录、签名历史、分片、归档、授权和服务状态。待部署的两个构建版本通过[双向切换验收清单](#双向切换验收清单)前，请分别使用独立的数据卷。
+[ADR 0001](adr/0001-local-storage-format.zh-CN.md) 定义 Python 与 Rust 共享的 v1 格式，涵盖 SQLite 记录、签名历史、分片、归档、授权和服务状态。待部署的两个构建版本通过[双向切换验收清单](#双向切换验收清单)前，请分别使用独立的数据卷。
 
 > **数据丢失风险。** [Issue #9](https://github.com/zhongkechen/rustle-sync/issues/9) 记录了一起将可写共享重新连接到空目录后，删除操作传播至其他设备的案例。请只使用可丢弃的测试数据，并将测试卷和对端都与真实环境隔离。
 

@@ -1,5 +1,7 @@
 # ADR 0001 — Share one local storage format across Python and Rust
 
+English | [简体中文](0001-local-storage-format.zh-CN.md)
+
 **Status** Accepted · **Format** v1 · **Implementation** [#7](https://github.com/zhongkechen/rustle-sync/pull/7)
 
 ## Context
