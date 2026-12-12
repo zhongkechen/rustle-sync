@@ -14,7 +14,7 @@ This guide applies to all contributors, including AI assistants. See the [develo
 | Network protocol | Match versions, handshakes, message encoding, encryption, signatures, discovery, relay, transfers, retries and error handling. Both implementations must accept or reject the same messages under the same conditions in either peer role. |
 | HTTP API | Match routes, methods, authentication, authorization, parameters, response fields and types, status codes, error formats and side effects. Clients must be able to switch backends without changing request or response handling. |
 | CLI | Match `rustle-sync` subcommands, positional arguments, options, aliases, defaults, precedence, validation, help text, stdout, stderr and exit codes. The same scripts must work with both executables. |
-| Web UI | Maintain one set of frontend resources in the root [`assets/`](assets/) directory. Match pages, layout, copy, controls, workflows, permissions and error messages. Never hide features based on the backend language. |
+| Web UI | Maintain one set of frontend resources in the shared [`resources/assets/`](resources/assets/) directory. Match pages, layout, copy, controls, workflows, permissions and error messages. Never hide features based on the backend language. |
 | Configuration | Match JSON fields, types, defaults, validation, precedence relative to CLI options, when settings take effect, live reload support and behavior after restart. |
 
 > **Use separate volumes until round-trip compatibility is verified for the versions you deploy.** Follow the [README](README.md) for your release. Use only disposable test data to exercise switching.

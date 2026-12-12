@@ -13,7 +13,7 @@ python3 -m pip install -e ./python
 cargo build --locked --manifest-path rust/Cargo.toml
 ```
 
-Web 界面共用资源统一在仓库根目录的 [`assets/`](../assets/) 中维护。Python 和 Rust 的源码目录都通过符号链接引用它，发布包则各自包含所需资源。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
+共用打包资源统一在仓库根目录的 [`resources/`](../resources/) 中维护：[`assets/`](../resources/assets/) 保存 Web 界面资源，[`sql/`](../resources/sql/) 保存唯一的 SQLite 建表脚本。Python 和 Rust 的源码目录通过符号链接引用这些资源，发布包各自包含所需文件；容器构建直接从该目录复制。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
 
 | 功能 | 入口 |
 | --- | --- |
