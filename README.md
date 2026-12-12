@@ -64,6 +64,38 @@ For self-hosted discovery and relay, start a separate hub with Tracker, Relay, `
 rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:8080 --dht 0.0.0.0:6881
 ```
 
+### Container Images
+
+Two independent workflows build and smoke-test Linux AMD64 and ARM64 images and push them
+to GitHub Container Registry: `ghcr.io/zhongkechen/rustle-sync-python:master` and
+`ghcr.io/zhongkechen/rustle-sync-rust:master`. The `master` tag follows the main branch. Publishing a GitHub Release (including
+pre-releases) builds the release commit and uses its version tag, such as
+`v0.5.0-alpha.1`, without updating `master`. Docker selects the architecture automatically. Sign in to GHCR first if the packages are private.
+
+Create the management login first. The file must be readable by the container's
+UID 10001; keep its host directory private. The command below generates a random
+password. Read it from the config file and use it with the username `admin` when opening the Web UI.
+
+```sh
+install -d -m 700 rustle-config
+password=$(openssl rand -hex 24)
+printf '{"webui":{"login":"admin","password":"%s"}}\n' "$password" > rustle-config/rustle-sync.json
+chmod 0644 rustle-config/rustle-sync.json
+```
+
+```sh
+docker run -d --name rustle-sync \
+  -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
+  -v rustle-sync-data:/data \
+  --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
+  ghcr.io/zhongkechen/rustle-sync-rust:master
+```
+
+Open <http://127.0.0.1:8888/gui/>. Keep the management port bound to host loopback.
+Use a separate volume for each implementation; the Python and Rust state formats
+are different. Mount directories to sync at additional paths writable by UID 10001.
+Either image also accepts `hub`, `cli`, or other Rustle Sync subcommands.
+
 ### More Documentation
 
 - [Python command-line usage](python/docs/cli.md): list, pull, resume, publish, and delete files.

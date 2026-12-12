@@ -6,6 +6,8 @@
 
 在仓库根目录运行 `python3 -m pip install -e ./python` 可使用可编辑安装。
 
+Web 界面共用资源统一在仓库根目录的 [`assets/`](../assets/) 中维护。Python 和 Rust 的源码目录都通过符号链接引用它，发布包则各自包含所需资源。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
+
 | 功能 | 入口 |
 | --- | --- |
 | 目录清单、下载和续传 | [manifest.py](../python/rustle_sync/manifest.py)、[download.py](../python/rustle_sync/download.py)、[resume.py](../python/rustle_sync/resume.py) |
