@@ -81,6 +81,48 @@ def exercise(first, second, fmt):
             node.stop()
 
 
+def exercise_remount(command):
+    with TemporaryDirectory(prefix="rustle-xattr-remount-") as tmp:
+        node = RustleAdapter(command, "xattr", Path(tmp) / "node", *allocate_ports(2))
+        name = "user.rustle-handoff"
+        try:
+            node.start(10)
+            folder_id = node.add("ab")["id"]
+            route = f"folders/{folder_id}"
+            (node.share / ".sync").mkdir(exist_ok=True)
+            (node.share / ".sync" / "StreamsList").write_text(name + "\n")
+            parent = node.share / "parent"
+            parent.write_bytes(b"original file")
+            os.setxattr(parent, name, b"original attribute")
+            attribute_path = b"parent/" + name.encode()
+
+            def stored_attribute():
+                return next((row for row in records(node, folder_id) if row[0] == attribute_path), None)
+
+            wait_for("attribute on original root", 15, stored_attribute)
+            _, signed_entry, stamp = stored_attribute()
+            assert stamp is not None
+
+            node.http("PATCH", route, {"synclevel": 0})
+            new_root = node.root / "empty"
+            (new_root / ".sync").mkdir(parents=True)
+            # Keep xattr sync enabled; disabling streams would mask a false deletion.
+            (new_root / ".sync" / "StreamsList").write_text(name + "\n")
+            node.http("PATCH", route, {"path": str(new_root), "synclevel": 2})
+            probe = new_root / "probe"
+            probe.write_bytes(b"proves the new root was scanned")
+            node.http("POST", route + "/rescan")
+            wait_for("scan of new root", 15, lambda: any(
+                row[0] == b"probe" for row in records(node, folder_id)
+            ))
+            assert stored_attribute() == (attribute_path, signed_entry, None), (
+                "remount inferred a deletion from the old root's attribute fingerprint"
+            )
+            assert os.getxattr(parent, name) == b"original attribute"
+        finally:
+            node.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True)
@@ -91,6 +133,9 @@ def main():
         for first, second, direction in ((python, rust, "Python → Rust"), (rust, python, "Rust → Python")):
             exercise(first, second, fmt)
             print(f"{fmt} {direction}: unchanged entry and persisted deletion verified", flush=True)
+    for label, command in (("Python", python), ("Rust", rust)):
+        exercise_remount(command)
+        print(f"{label}: remount retained signed xattr history without a false deletion", flush=True)
 
 
 if __name__ == "__main__":

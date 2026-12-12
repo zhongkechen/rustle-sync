@@ -10,6 +10,7 @@ implementations take turns owning exactly the same persisted node.
 import argparse
 from hashlib import shake_256
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 
@@ -81,6 +82,69 @@ def handoff(first, second, initial, fmt="ab"):
             source.write_bytes(b"after returning")
             wait_for("new version after return handoff", 15,
                      lambda: target.is_file() and target.read_bytes() == b"after returning")
+        finally:
+            node.stop()
+            follower.stop()
+
+
+def reconnect_handoff(first, second, initial):
+    with tempfile.TemporaryDirectory(prefix="rustle-reconnect-handoff-") as directory:
+        root = Path(directory)
+        a_peer, a_http, b_peer, b_http = allocate_ports(4)
+        node = RustleAdapter(first, initial, root / "handoff", a_peer, a_http)
+        follower = RustleAdapter(first, "follower", root / "follower", b_peer, b_http)
+        try:
+            node.start(10)
+            follower.start(10)
+            owner = node.add("ab")
+            folder_id = owner["id"]
+            route = f"folders/{folder_id}"
+            joined = follower.add("ab", owner["read_key"])
+            follower.connect(joined["id"], node)
+            source = node.share / "original"
+            target = follower.share / source.name
+            source.write_bytes(b"keep this file")
+            wait_for("original received", 15, lambda: target.is_file() and target.read_bytes() == source.read_bytes())
+
+            def index_record():
+                with sqlite3.connect(node.state / "rustle-sync.sqlite3") as db:
+                    return db.execute(
+                        "SELECT entry, stamp FROM files WHERE folder = ? AND path = ?",
+                        (folder_id, b"original"),
+                    ).fetchone()
+
+            original, stamp = index_record()
+            require(stamp is not None, "original was not indexed as materialized")
+            follower.stop()
+            node.http("PATCH", route, {"synclevel": 0})
+            node.stop()
+            node.command = second
+            node.start(10)
+            new_root = node.root / "new-root"
+            new_root.mkdir()
+            node.http("PATCH", route, {"path": str(new_root), "synclevel": 2})
+            require(node.http("GET", route)["path"] == str(new_root), "lost the registered folder ID")
+            require(index_record() == (original, None),
+                    f"{initial}: reattaching must preserve signed history and clear its old fingerprint")
+            follower.start(10)
+            (new_root / "new-file").write_bytes(b"the new root is active")
+            new_file = follower.share / "new-file"
+            wait_for("new root published", 15,
+                     lambda: new_file.is_file() and new_file.read_bytes() == b"the new root is active")
+            require(index_record()[0] == original,
+                    f"{initial}: the live peer exchanged a different signed entry")
+            require(source.read_bytes() == target.read_bytes() == b"keep this file",
+                    f"{initial}: reattaching deleted the original or its peer copy")
+
+            node.stop()
+            node.command = first
+            node.start(10)
+            (new_root / "after-restart").write_bytes(b"the replacement root persists")
+            after_restart = follower.share / "after-restart"
+            wait_for("round-trip published", 15,
+                     lambda: after_restart.is_file() and after_restart.read_bytes() == b"the replacement root persists")
+            require(index_record()[0] == original and target.read_bytes() == b"keep this file",
+                    f"{initial}: the round trip lost signed history or deleted the peer copy")
         finally:
             node.stop()
             follower.stop()
@@ -177,8 +241,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True, help="Python implementation command")
     parser.add_argument("--rust", required=True, help="Rust implementation command")
+    parser.add_argument("--reconnect-only", action="store_true")
     args = parser.parse_args()
     commands = list(map(command_prefix, (args.python, args.rust)))
+    reconnect_handoff(*commands, initial="Python to Rust")
+    reconnect_handoff(*reversed(commands), initial="Rust to Python")
+    if args.reconnect_only:
+        return
     for fmt in ("ab", "gh", "def"):
         handoff(*commands, initial=f"Python {fmt}", fmt=fmt)
         handoff(*reversed(commands), initial=f"Rust {fmt}", fmt=fmt)

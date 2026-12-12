@@ -137,11 +137,15 @@ class Store:
             (config.id, json.dumps(row)),
         )
 
-    def put_folder(self, config, *, reset_index=False):
+    def put_folder(self, config, *, reset_index=False, reset_observations=False):
         with self.transaction() as db:
             self._put_folder(db, config)
             if reset_index:
                 db.execute("DELETE FROM files WHERE folder = ?", (config.id,))
+            elif reset_observations:
+                # A new root invalidates local observations, not signed history.
+                db.execute("UPDATE files SET stamp = NULL WHERE folder = ?", (config.id,))
+            if reset_index or reset_observations:
                 db.execute("DELETE FROM partial_files WHERE folder = ?", (config.id,))
 
     def advanced_share(self, folder_id):
