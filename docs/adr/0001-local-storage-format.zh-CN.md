@@ -95,18 +95,6 @@ SQLite 之外的私有文件使用 [AES-256-GCM](https://www.rfc-editor.org/rfc/
 
 设备号、inode 号和大小均为非负整数。两个时间字段均使用自 Unix 纪元起算的有符号纳秒数。指纹缺失或变化时需要重新校验。不能仅凭这一点判定已签名版本失效、生成删除记录，或将原先仅存在于远端的文件作为本地变更发布。
 
-### 选择性同步占位符
-
-Rustle 管理的 `.rsls` 占位符包含以下三行 ASCII 文本，每行以一个 LF 结尾：
-
-```text
-Rustle Sync placeholder v1
-The file is not on this device. Use Download in the Rustle Sync Web UI.
-<64 位小写十六进制标签>
-```
-
-标签是对 20 字节设备 ID 原值、一个 ASCII 冒号和 UTF-8 本地注册 ID 按顺序计算的 SHA-256。它把清理权限绑定到该注册，切换守护进程时保持不变。旧版 Rust 使用小写十六进制网络共享 ID 代替本地注册 ID；读取端也可清理内容未改动、标签匹配的旧占位符。不要覆盖已有文件，也不要移除外部、已修改或 `.rustlelink` 文件。
-
 ### 未完成的下载
 
 `partial_files` 的每一行保存已签名的条目、用 bencode 编码的分片元数据，以及可选的前一版本文件指纹 `baseline`。现有共享类型的分片相对于卷根目录按以下布局存放。
@@ -119,6 +107,18 @@ pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>.partial
 分片编号从 0 开始，使用无前导零的十进制表示。第一种路径存放已校验的分片，第二种存放尚未接收完整的分片前缀。数据持久化后才能发布对它的引用。复用分片或向对端提供分片前，须按已签名版本中的摘要重新校验。
 
 对于 ADR 0003 提议的新加密共享，单独记录共享描述信息、已签名的快照根、清单页、对象引用和完成状态，与旧格式逐路径签名分开。续传分片按文件夹、规范快照消息的定长摘要、对象 ID 和分片编号定位。一份快照可包含多个对象。不得把组合签名用作文件名，也不得根据缺块推断删除。
+
+### 选择性同步占位符
+
+Rustle 管理的 `.rsls` 占位符包含以下三行 ASCII 文本，每行以一个 LF 结尾：
+
+```text
+Rustle Sync placeholder v1
+The file is not on this device. Use Download in the Rustle Sync Web UI.
+<64 位小写十六进制标签>
+```
+
+标签是对 20 字节设备 ID 原值、一个 ASCII 冒号和 UTF-8 本地注册 ID 按顺序计算的 SHA-256。它把清理权限绑定到该注册，切换守护进程时保持不变。旧版 Rust 使用小写十六进制网络共享 ID 代替本地注册 ID；读取端也可清理内容未改动、标签匹配的旧占位符。不要覆盖已有文件，也不要移除外部、已修改或 `.rustlelink` 文件。
 
 ### 归档
 
