@@ -9,9 +9,9 @@ RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE=1 python e2e/state_handoff.py --python /pa
 ```
 
 The draft preview must only be used with disposable test volumes. It is opt-in
-on Rust and currently supports standard shares; advanced shares, linked
-devices, transfer jobs and existing native Rust volumes still need explicit
-support. This flag is not a migration command.
+on Rust and supports standard shares, advanced shares, linked devices,
+one-time transfer jobs and ciphertext-only F replicas. It is not a migration
+command for development volumes.
 
 ## Goal
 
@@ -34,13 +34,12 @@ before using records; never re-sign imported entries to make them parse.
 
 - Persist one logical device ID, settings, pause state, and stable local
   registration IDs. A local registration ID is not the network share ID.
-  Keep both: Python currently uses an opaque local numeric ID, while Rust
-  uses a hex-encoded protocol share ID for standard shares. Do not change
+  Keep both: the local ID is opaque and the protocol share ID is derived
+  from the key. Do not change
   IDs at handoff or use the share secret as an ID.
 - Persist signed versions, deleted versions (tombstones), selection and
   exclusions, and observed filesystem fingerprints. A fingerprint is local
-  cache information, not a version. Version the record; Python's five-item
-  tuple and Rust's eight-item tuple are not interchangeable. A missing or
+  cache information, not a version. Use the fingerprint encoding defined in the v1 spec. A missing or
   changed fingerprint permits safe revalidation, not recreation of a
   tombstone or publication of a formerly remote file.
 - Persist an advanced share's authority, signed ACL, invitation/denial and
@@ -76,6 +75,15 @@ archive fingerprints and hash-checked pieces against the fixture payloads.
 
 ```sh
 RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE=1 python e2e/state_files.py \
+  --python /path/to/python-venv/bin/rustle-sync \
+  --rust /path/to/rust/target/debug/rustle-sync
+```
+
+Run feature-specific direct SQLite and file checks combined with two-way
+restarts on advanced access, device linking, jobs, and F replicas:
+
+```sh
+RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE=1 /path/to/python-venv/bin/python e2e/state_feature_handoff.py \
   --python /path/to/python-venv/bin/rustle-sync \
   --rust /path/to/rust/target/debug/rustle-sync
 ```

@@ -169,12 +169,11 @@ impl Identity {
         )
     }
 
-    #[cfg(test)]
-    fn load_python(data: &Value) -> Result<Self> {
+    pub(crate) fn load_pkcs8(data: &Value) -> Result<Self> {
         let file = PKey::private_key_from_pem(data.data("file")?)?;
         ensure!(
             file.id() == openssl::pkey::Id::ED25519,
-            "invalid Python signing key"
+            "invalid stored Ed25519 signing key"
         );
         Self::new(
             data.data("name")?,
@@ -184,8 +183,7 @@ impl Identity {
         )
     }
 
-    #[cfg(test)]
-    fn private_python(&self) -> Result<Value> {
+    pub(crate) fn private_pkcs8(&self) -> Result<Value> {
         let file =
             PKey::private_key_from_raw_bytes(&self.file.to_bytes(), openssl::pkey::Id::ED25519)?;
         Ok(dict([
@@ -318,8 +316,13 @@ pub(crate) struct Advanced {
     pub(crate) owner: UserId,
     root: X509,
     access: X509,
-    file: PathBuf,
+    storage: AclStorage,
     state: RwLock<(Acl, bool)>,
+}
+
+pub(crate) enum AclStorage {
+    Legacy(PathBuf),
+    Sqlite { volume: PathBuf, folder: String },
 }
 
 impl Advanced {
@@ -327,7 +330,8 @@ impl Advanced {
         identity: std::sync::Arc<Identity>,
         enrollment: &Value,
         pinned: Option<UserId>,
-        file: PathBuf,
+        storage: AclStorage,
+        persisted: Option<(&[u8], bool)>,
     ) -> Result<Self> {
         let root_der = enrollment.data("root_cert")?;
         let share = keccak(root_der);
@@ -348,15 +352,29 @@ impl Advanced {
             original.member(&identity.user).is_some(),
             "advanced enrollment omits the local identity"
         );
-        let state = match fs::read(&file) {
-            Ok(data) => {
-                let value = decode(&data)?;
-                let acl = Acl::verified(value.field("acl")?.list()?, &root)?;
-                original.check_update(&acl)?;
-                (acl, value.number_or("revoked", 0)? != 0)
+        let state = match &storage {
+            AclStorage::Legacy(file) => match fs::read(file) {
+                Ok(data) => {
+                    let value = decode(&data)?;
+                    let acl = Acl::verified(value.field("acl")?.list()?, &root)?;
+                    original.check_update(&acl)?;
+                    (acl, value.number_or("revoked", 0)? != 0)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (original, false),
+                Err(error) => return Err(error.into()),
+            },
+            AclStorage::Sqlite { .. } => {
+                let revoked = if let Some((hash, revoked)) = persisted {
+                    ensure!(
+                        original.hash == hash,
+                        "stored advanced ACL hash differs from its entries"
+                    );
+                    revoked
+                } else {
+                    false
+                };
+                (original, revoked)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (original, false),
-            Err(error) => return Err(error.into()),
         };
         Ok(Self {
             share,
@@ -364,19 +382,30 @@ impl Advanced {
             owner,
             root,
             access,
-            file,
+            storage,
             state: RwLock::new(state),
         })
     }
 
-    fn save(&self, acl: &Acl, revoked: bool) -> Result<()> {
-        save(
-            &self.file,
-            &encode(&dict([
-                ("acl", Value::List(acl.records())),
-                ("revoked", int(revoked as usize)),
-            ])),
-        )
+    fn save(&self, acl: &Acl, revoked: bool, approval: Option<(UserId, &[u8])>) -> Result<()> {
+        match &self.storage {
+            AclStorage::Legacy(file) => save(
+                file,
+                &encode(&dict([
+                    ("acl", Value::List(acl.records())),
+                    ("revoked", int(revoked as usize)),
+                ])),
+            ),
+            AclStorage::Sqlite { volume, folder } => {
+                crate::daemon::sqlite_store::SqliteStore::open(volume)?.put_advanced_acl(
+                    folder,
+                    Value::List(acl.records()),
+                    &acl.hash,
+                    revoked,
+                    approval,
+                )
+            }
+        }
     }
 
     pub(crate) fn role(&self) -> &'static str {
@@ -398,7 +427,7 @@ impl Advanced {
 
     pub(crate) fn mark_revoked(&self) -> Result<()> {
         let mut state = self.state.write().unwrap();
-        self.save(&state.0, true)?;
+        self.save(&state.0, true, None)?;
         state.1 = true;
         Ok(())
     }
@@ -471,7 +500,7 @@ impl Advanced {
         };
         if new.hash != state.0.hash {
             state.0.check_update(&new)?;
-            self.save(&new, state.1)?;
+            self.save(&new, state.1, None)?;
             state.0 = new;
         }
         Ok(())
@@ -576,7 +605,7 @@ impl Advanced {
             .transpose()?;
         let next = state.0.merged(&records, &self.root)?;
         state.0.check_update(&next)?;
-        self.save(&next, state.1)?;
+        self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
         state.0 = next;
         Ok(access)
     }
@@ -629,14 +658,14 @@ mod python_identity_tests {
             std::env::var_os("RUSTLE_SYNC_PYTHON_STATE_FIXTURE")
                 .context("missing Python identity fixture")?,
         );
-        let identity = Identity::load_python(&decode(&fs::read(folder.join("identity-python"))?)?)?;
+        let identity = Identity::load_pkcs8(&decode(&fs::read(folder.join("identity-python"))?)?)?;
         assert_eq!(
             hex::encode(identity.user),
             fs::read_to_string(folder.join("identity-user"))?
         );
         fs::write(
             folder.join("identity-rust"),
-            encode(&identity.private_python()?),
+            encode(&identity.private_pkcs8()?),
         )?;
         Ok(())
     }
@@ -644,8 +673,8 @@ mod python_identity_tests {
     #[test]
     fn python_pkcs8_identity_preserves_authority_and_file_signing_key() -> Result<()> {
         let identity = Identity::create(b"shared storage fixture")?;
-        let pem = identity.private_python()?;
-        let loaded = Identity::load_python(&pem)?;
+        let pem = identity.private_pkcs8()?;
+        let loaded = Identity::load_pkcs8(&pem)?;
         assert_eq!(identity.user, loaded.user);
         assert_eq!(identity.public(), loaded.public());
         assert_eq!(identity.private()?, loaded.private()?);

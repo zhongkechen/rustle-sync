@@ -14,7 +14,7 @@ from threading import RLock
 
 from .codec import decode, encode
 from .state_contract import (
-    APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, read_record, write_record,
+    APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, read_record, valid_folder_id, write_record,
 )
 
 _FOLDER_ARRAYS = ("hosts", "selected", "excluded")
@@ -121,12 +121,14 @@ class Store:
             rows = db.execute("SELECT id, config FROM folders ORDER BY id").fetchall()
         for folder_id, raw in rows:
             values = read_record(json.loads(raw), FOLDER_FIELDS, FOLDER_REQUIRED, arrays=_FOLDER_ARRAYS)
-            if values["id"] != folder_id:
+            if not valid_folder_id(folder_id) or values["id"] != folder_id:
                 raise ValueError("Persisted folder ID does not match its row")
             yield FolderConfig(**values)
 
     @staticmethod
     def _put_folder(db, config):
+        if not valid_folder_id(config.id):
+            raise ValueError("Invalid persisted folder ID")
         saved = db.execute("SELECT config FROM folders WHERE id = ?", (config.id,)).fetchone()
         row = json.loads(saved[0]) if saved else {}
         row.update(write_record(config, FOLDER_FIELDS, arrays=_FOLDER_ARRAYS))
@@ -234,10 +236,16 @@ class Store:
                 raise ValueError("Persisted transfer job ID does not match its row")
             yield data
 
-    def put_job(self, job_id, data):
-        if data.get("id") != job_id:
-            raise ValueError("Transfer job ID does not match its row")
+    def put_job(self, job_id, data, *, folder=None):
+        if (data.get("id") != job_id or not valid_folder_id(job_id) or len(job_id) > 120):
+            raise ValueError("Invalid transfer job ID")
+        if folder is not None and (not folder.service or folder.id != "__job_" + job_id
+                                   or folder.path != data["staging_path"]
+                                   or folder.key != data["key"]):
+            raise ValueError("Transfer job registration does not match its record")
         with self.transaction() as db:
+            if folder is not None:
+                self._put_folder(db, folder)
             previous = db.execute("SELECT data FROM transfer_jobs WHERE id = ?", (job_id,)).fetchone()
             row = json.loads(previous[0]) if previous else {}
             row.update(data)
@@ -249,6 +257,7 @@ class Store:
     def remove_job(self, job_id):
         with self.transaction() as db:
             db.execute("DELETE FROM transfer_jobs WHERE id = ?", (job_id,))
+            db.execute("DELETE FROM folders WHERE id = ?", ("__job_" + job_id,))
 
     def close(self):
         with self._lock:

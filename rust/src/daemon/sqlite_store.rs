@@ -3,16 +3,28 @@
 //! Storage boundary for the versioned, implementation-neutral SQLite volume.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
-use super::{settings::Settings, KnownHost, PeerId, Registration, State};
+use super::{jobs::Job, settings::Settings, KnownHost, PeerId, Registration, State};
+use crate::bencode::{bytes, decode, dict, encode, int, Value as BValue};
 use crate::crypto::{random, ShareKey};
 use crate::folder::Preferences;
+
+// A local registration ID is also a directory component in the piece cache.
+pub(super) const MASTER_ID: &str = "__master__";
+
+pub(super) fn valid_folder_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+}
 
 fn parse_rate(value: &Value) -> Result<u64> {
     let n = value
@@ -45,7 +57,7 @@ macro_rules! disk_preferences {
     };
 }
 
-fn read_disk_preferences(data: &Value) -> Result<Preferences> {
+pub(super) fn read_disk_preferences(data: &Value) -> Result<Preferences> {
     let mut prefs = Preferences::default();
     macro_rules! read {
         ($field:ident, $key:literal) => {
@@ -135,6 +147,7 @@ pub(crate) struct ArchiveRow {
 
 pub(crate) struct SqliteStore {
     db: Connection,
+    storage: PathBuf,
 }
 
 impl SqliteStore {
@@ -157,31 +170,85 @@ impl SqliteStore {
     }
 
     pub(super) fn load_preview(&self, defaults: Settings) -> Result<State> {
-        for table in ["advanced_shares", "transfer_jobs"] {
-            let query = format!("SELECT EXISTS(SELECT 1 FROM {table})");
-            ensure!(
-                !self.db.query_row(&query, [], |row| row.get::<_, bool>(0))?,
-                "shared storage preview does not support {table}"
-            );
+        let advanced_ids: std::collections::BTreeSet<_> = self
+            .advanced_rows()?
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let mut jobs = std::collections::BTreeMap::new();
+        let mut query = self.db.prepare("SELECT id,data FROM transfer_jobs")?;
+        for result in query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (id, raw) = result?;
+            let job = Job::from_disk_state(&self.storage, &id, &serde_json::from_str(&raw)?)?;
+            jobs.insert(id, job);
         }
         let mut folders = std::collections::BTreeMap::new();
+        let mut master = None;
         for (local_id, data) in self.folders::<Value>()? {
+            if advanced_ids.contains(&local_id) {
+                ensure!(
+                    valid_folder_id(&local_id)
+                        && local_id != MASTER_ID
+                        && !local_id.starts_with("__job_")
+                        && data["id"].as_str() == Some(&local_id)
+                        && data["key"].as_str() == Some("")
+                        && data["service"] != true,
+                    "invalid advanced folder registration"
+                );
+                continue;
+            }
             let key = ShareKey::parse(data["key"].as_str().context("missing stored share key")?)?;
+            let is_master = key.kind == b'M';
+            let service = data["service"].as_bool().unwrap_or(false);
+            let remote_id = hex::encode(&key.share);
+            let job_id = local_id.strip_prefix("__job_");
+            let job = job_id
+                .map(|id| jobs.get(id).context("missing persisted transfer job"))
+                .transpose()?;
             ensure!(
-                matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E')
-                    && data["service"] != true
-                    && data["id"].as_str() == Some(&local_id)
-                    && local_id.parse::<u64>().is_ok()
-                    && local_id.as_bytes().iter().all(u8::is_ascii_digit),
+                data["id"].as_str() == Some(&local_id)
+                    && valid_folder_id(&local_id)
+                    && if is_master {
+                        local_id == MASTER_ID
+                            && service
+                            && master.replace(remote_id.clone()).is_none()
+                    } else if let Some(job) = job {
+                        service && job.identifier()? == remote_id
+                    } else {
+                        matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E' | b'F')
+                            && local_id != MASTER_ID
+                            && !service
+                    },
                 "unsupported stored share in shared storage preview"
             );
-            let remote_id = hex::encode(&key.share);
             let prefs = read_disk_preferences(&data)?;
             let root = match data.get("path") {
                 Some(Value::Null) => None,
                 Some(Value::String(path)) => Some(path.as_str()),
                 _ => anyhow::bail!("invalid stored folder path"),
             };
+            if let Some(job) = job {
+                if !job.active_on_disk() {
+                    continue;
+                }
+                ensure!(
+                    root.map(Path::new).as_ref() == Some(&job.disk_stage(&self.storage).as_path()),
+                    "stored job folder path mismatch"
+                );
+            }
+            if is_master {
+                let path = Path::new(root.context("missing device-link directory")?);
+                ensure!(
+                    path.parent() == Some(self.storage.as_path())
+                        && path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(".SyncUser")),
+                    "invalid device-link directory"
+                );
+            }
             let hosts = data.get("hosts").cloned().unwrap_or_else(|| json!([]));
             let hosts = serde_json::from_value::<Vec<String>>(hosts)?
                 .iter()
@@ -190,18 +257,26 @@ impl SqliteStore {
             let entry = Registration {
                 path: root.unwrap_or_default().into(),
                 index: hex::encode(random::<16>()),
-                local_id: Some(local_id),
+                local_id: Some(local_id.clone()),
                 secret: key.text,
                 name: data["name"].as_str().unwrap_or_default().into(),
                 hosts,
                 disconnected: root.is_none(),
-                job: None,
-                master: false,
+                job: job_id.map(str::to_owned),
+                master: is_master,
                 prefs,
             };
             ensure!(
                 folders.insert(remote_id, entry).is_none(),
                 "duplicate stored share"
+            );
+        }
+        for job in jobs.values().filter(|job| job.active_on_disk()) {
+            ensure!(
+                folders
+                    .get(&job.identifier()?)
+                    .is_some_and(|entry| entry.job.is_some()),
+                "active transfer job has no service registration"
             );
         }
         let (paused, settings) = self.read_settings(defaults)?;
@@ -210,7 +285,7 @@ impl SqliteStore {
                 Some(id) => id,
                 None => {
                     ensure!(
-                        folders.is_empty(),
+                        folders.is_empty() && jobs.is_empty() && advanced_ids.is_empty(),
                         "missing peer ID in existing shared volume"
                     );
                     random()
@@ -219,17 +294,39 @@ impl SqliteStore {
             paused,
             folders,
             settings: Some(settings),
-            jobs: Default::default(),
-            master: None,
+            jobs,
+            master,
         })
     }
 
     pub(super) fn save_preview(&mut self, state: &State) -> Result<()> {
-        ensure!(
-            state.jobs.is_empty() && state.master.is_none(),
-            "unsupported shared storage preview feature"
-        );
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: std::collections::BTreeSet<_> = state
+            .folders
+            .values()
+            .filter_map(|entry| entry.local_id.as_deref())
+            .collect();
+        let existing_ids = {
+            let mut query = tx.prepare(
+                "SELECT id FROM folders WHERE id NOT IN (SELECT folder FROM advanced_shares)",
+            )?;
+            let rows = query
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for id in existing_ids
+            .into_iter()
+            .filter(|id| !ids.contains(id.as_str()))
+        {
+            tx.execute("DELETE FROM folders WHERE id=?1", [&id])?;
+            tx.execute(
+                "DELETE FROM settings WHERE name=?1",
+                [format!("public:{id}")],
+            )?;
+        }
         for entry in state.folders.values() {
             let id = entry
                 .local_id
@@ -243,10 +340,24 @@ impl SqliteStore {
                 .map(serde_json::from_str)
                 .transpose()?
                 .unwrap_or_default();
+            if entry.master
+                && data
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| key != entry.secret)
+            {
+                tx.execute("DELETE FROM files WHERE folder=?1", [id])?;
+                tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+                tx.execute(
+                    "DELETE FROM settings WHERE name=?1",
+                    [format!("public:{id}")],
+                )?;
+            }
             write_disk_preferences(&mut data, &entry.prefs);
             for (key, value) in [
                 ("id", json!(id)),
                 ("name", json!(entry.name)),
+                ("service", json!(entry.master || entry.job.is_some())),
                 ("key", json!(entry.secret)),
                 (
                     "path",
@@ -272,6 +383,39 @@ impl SqliteStore {
                 params![id, serde_json::to_string(&data)?],
             )?;
         }
+        let stored_jobs = {
+            let mut statement = tx.prepare("SELECT id,data FROM transfer_jobs")?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+            rows
+        };
+        for id in stored_jobs
+            .keys()
+            .filter(|id| !state.jobs.contains_key(*id))
+        {
+            tx.execute("DELETE FROM transfer_jobs WHERE id=?1", [id])?;
+        }
+        for (id, job) in &state.jobs {
+            let mut row: serde_json::Map<String, Value> = stored_jobs
+                .get(id)
+                .map(|value| serde_json::from_str(value))
+                .transpose()?
+                .unwrap_or_default();
+            let current = job.to_disk_state(&self.storage)?;
+            row.extend(
+                current
+                    .as_object()
+                    .context("invalid transfer job record")?
+                    .clone(),
+            );
+            tx.execute(
+                "INSERT INTO transfer_jobs VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                params![id, serde_json::to_string(&row)?],
+            )?;
+        }
         Self::write_settings_to(
             &tx,
             state.peer,
@@ -280,6 +424,129 @@ impl SqliteStore {
                 .settings
                 .as_ref()
                 .context("missing portable settings")?,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn advanced_rows(&self) -> Result<Vec<(String, Value, BValue)>> {
+        let mut query = self.db.prepare(
+            "SELECT a.folder,f.config,a.data FROM advanced_shares a LEFT JOIN folders f ON f.id=a.folder"
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, config, data) = row?;
+            Ok((id, serde_json::from_str(&config)?, decode(&data)?))
+        })
+        .collect()
+    }
+
+    pub(super) fn put_advanced_record(
+        &mut self,
+        id: &str,
+        config: Value,
+        mut data: BValue,
+    ) -> Result<()> {
+        ensure!(
+            valid_folder_id(id) && id != MASTER_ID && !id.starts_with("__job_"),
+            "invalid advanced registration ID"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT data FROM advanced_shares WHERE folder=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(prior) = prior.as_deref() {
+            let saved = decode(prior)?;
+            let mut merged = saved.map()?.clone();
+            merged.extend(data.map()?.clone());
+            if let Some(acl) = saved.get("acl") {
+                ensure!(
+                    saved.data("root")? == data.data("root")?,
+                    "advanced trust root changed"
+                );
+                merged.insert(b"acl".to_vec(), acl.clone());
+            }
+            if saved.number_or("revoked", 0)? == 1 {
+                merged.insert(b"revoked".to_vec(), int(1));
+            }
+            data = BValue::Dict(merged);
+        }
+        let prior_config: Option<String> = tx
+            .query_row("SELECT config FROM folders WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let mut saved: serde_json::Map<String, Value> = prior_config
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(
+            prior_config.is_none() || prior.is_some(),
+            "advanced registration ID collision"
+        );
+        saved.extend(
+            config
+                .as_object()
+                .context("invalid advanced folder config")?
+                .clone(),
+        );
+        tx.execute("INSERT INTO folders VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET config=excluded.config",
+                   params![id, serde_json::to_string(&saved)?])?;
+        tx.execute("INSERT INTO advanced_shares VALUES (?1,?2) ON CONFLICT(folder) DO UPDATE SET data=excluded.data",
+                   params![id, encode(&data)])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn put_advanced_acl(
+        &mut self,
+        id: &str,
+        entries: BValue,
+        hash: &[u8],
+        revoked: bool,
+        approval: Option<([u8; 32], &[u8])>,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Vec<u8> = tx.query_row(
+            "SELECT data FROM advanced_shares WHERE folder=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let mut saved = decode(&raw)?;
+        saved.put("acl", dict([("entries", entries), ("hash", bytes(hash))]));
+        if revoked {
+            saved.put("revoked", int(1));
+        }
+        if let Some((member, cert)) = approval {
+            let mut members = saved.field("members")?.map()?.clone();
+            let entry = members
+                .get_mut(member.as_slice())
+                .context("persisted member is missing")?;
+            ensure!(
+                entry.number_or("denied", 0)? != 1,
+                "cannot approve a denied member"
+            );
+            entry.put("access_cert", bytes(cert));
+            saved.put("members", BValue::Dict(members));
+        }
+        tx.execute(
+            "UPDATE advanced_shares SET data=?2 WHERE folder=?1",
+            params![id, encode(&saved)],
         )?;
         tx.commit()?;
         Ok(())
@@ -314,7 +581,10 @@ impl SqliteStore {
             db.prepare(query)
                 .context("invalid shared state database schema")?;
         }
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            storage: storage.to_path_buf(),
+        })
     }
 
     pub(crate) fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {

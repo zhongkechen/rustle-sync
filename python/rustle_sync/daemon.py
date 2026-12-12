@@ -2047,9 +2047,9 @@ class Node:
             self.rescan(MASTER_FOLDER_ID)
         return next((d for d in self.master_devices() if d["id"] == target_b32), None)
 
-    def _save_job(self, job):
+    def _save_job(self, job, *, folder=None):
+        self.store.put_job(job.id, job.to_dict(), folder=folder)
         self.transfer_jobs[job.id] = job
-        self.store.put_job(job.id, job.to_dict())
         return job
 
     def _get_job_record(self, job_id):
@@ -2381,13 +2381,6 @@ class Node:
             service=True,
         )
         with self.lock:
-            self.store.put_folder(fcfg, reset_index=True)
-            jfolder = Folder(
-                fcfg, self.store, self.peer_id,
-                ignore_symlinks=True, sync_extended_attributes=False,
-            )
-            jfolder.scan()
-            self.job_folders[job.id] = jfolder
             updated = replace(
                 job,
                 state=JOB_STATE_SEEDING,
@@ -2400,7 +2393,13 @@ class Node:
                 link=link,
                 error="",
             )
-            self._save_job(updated)
+            self._save_job(updated, folder=fcfg)
+            jfolder = Folder(
+                fcfg, self.store, self.peer_id,
+                ignore_symlinks=True, sync_extended_attributes=False,
+            )
+            jfolder.scan()
+            self.job_folders[job.id] = jfolder
             if fcfg.searchlan:
                 self.lan_wakeup.set()
             if fcfg.searchdht and self.dht is not None:
@@ -2541,12 +2540,6 @@ class Node:
                 relay=self.default_use_relay if relay is None else bool(relay),
                 service=True,
             )
-            self.store.put_folder(fcfg, reset_index=True)
-            jfolder = Folder(
-                fcfg, self.store, self.peer_id,
-                ignore_symlinks=True, sync_extended_attributes=False,
-            )
-            self.job_folders[jid] = jfolder
             job = TransferJobRecord(
                 id=jid,
                 master=False,
@@ -2568,7 +2561,12 @@ class Node:
                 relay=fcfg.relay,
                 link=raw_link.strip(),
             )
-            self._save_job(job)
+            self._save_job(job, folder=fcfg)
+            jfolder = Folder(
+                fcfg, self.store, self.peer_id,
+                ignore_symlinks=True, sync_extended_attributes=False,
+            )
+            self.job_folders[jid] = jfolder
             if fcfg.searchlan:
                 self.lan_wakeup.set()
             if fcfg.searchdht and self.dht is not None:

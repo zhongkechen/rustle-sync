@@ -37,3 +37,9 @@ def write_record(obj, fields, *, arrays=()):
     for field in arrays:
         result[field] = list(result[field])
     return result
+
+
+def valid_folder_id(value):
+    """A portable, opaque identifier that is safe as a cache directory name."""
+    return (isinstance(value, str) and 1 <= len(value) <= 128 and value.isascii()
+            and all(char.isalnum() or char in "_-" for char in value))

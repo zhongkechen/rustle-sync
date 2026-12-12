@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
-use crate::bencode::{decode, encode};
+use crate::bencode::{bytes, decode, encode, Value};
 use crate::crypto::ShareKey;
 use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
@@ -53,11 +53,38 @@ impl StoredIndex {
                 path.join(&b'/') == row.path,
                 "Python file index path mismatch"
             );
+            let logical = key.logical(entry.field("main")?)?;
+            let kind = logical.num("type")?;
             let stamp = row
                 .stamp
                 .as_deref()
-                .map(|bytes| -> Result<_> {
-                    let f = StoredFingerprint::decode(bytes)?;
+                .filter(|_| kind != 5)
+                .map(|raw| -> Result<_> {
+                    if kind == 2 || kind == 3 {
+                        let value = decode(raw)?;
+                        let parts = value.list()?;
+                        ensure!(parts.len() == 3, "invalid directory or symlink fingerprint");
+                        let mode = if kind == 2 {
+                            parts[2].int()?.try_into()?
+                        } else {
+                            ensure!(
+                                parts[2].bytes()? == logical.data("link")?,
+                                "symlink fingerprint differs from manifest"
+                            );
+                            0o120777
+                        };
+                        return Ok(Stamp {
+                            dev: parts[0].int()?.try_into()?,
+                            ino: parts[1].int()?.try_into()?,
+                            size: 0,
+                            mode,
+                            mtime: 0,
+                            mtime_ns: 0,
+                            ctime: 0,
+                            ctime_ns: 0,
+                        });
+                    }
+                    let f = StoredFingerprint::decode(raw)?;
                     let mode = open_share_file(root, &path)
                         .ok()
                         .and_then(|file| file.metadata().ok())
@@ -109,13 +136,32 @@ impl StoredIndex {
         })
     }
 
-    pub(super) fn save(&self, prior: &Index, index: &Index) -> Result<()> {
+    pub(super) fn save(&self, key: &ShareKey, prior: &Index, index: &Index) -> Result<()> {
         let records = index
             .entries
             .iter()
             .filter(|(path, record)| prior.entries.get(*path) != Some(*record))
             .map(|(path, record)| -> Result<_> {
-                let stamp = record.stamp.map(encode_stamp).transpose()?;
+                let logical = key.logical(record.entry.field("main")?)?;
+                let stamp = record
+                    .stamp
+                    .map(|s| -> Result<_> {
+                        let kind = logical.num("type")?;
+                        if kind == 2 || kind == 3 {
+                            let third = if kind == 2 {
+                                Value::Int(s.mode.into())
+                            } else {
+                                bytes(logical.data("link")?)
+                            };
+                            return Ok(encode(&Value::List(vec![
+                                Value::Int(s.dev.try_into()?),
+                                Value::Int(s.ino.try_into()?),
+                                third,
+                            ])));
+                        }
+                        encode_stamp(s)
+                    })
+                    .transpose()?;
                 Ok(FileRow {
                     path: path.join(&b'/'),
                     entry: encode(&record.entry),

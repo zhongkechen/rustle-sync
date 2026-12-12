@@ -55,3 +55,26 @@ class DiskContractTests(unittest.TestCase):
         self.assertEqual(job.to_dict()["hosts"], ["127.0.0.1:1000"])
         self.assertEqual(job.to_dict()["created_at"], 42)
         self.assertNotIn("extension", job.to_dict())
+
+
+    def test_working_job_registration_and_record_are_persisted_together(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            try:
+                stage = str(Path(tmp) / ".TransferJobs" / "fixture-a" / "recv")
+                job = {"id": "fixture-a", "key": "fixture", "staging_path": stage}
+                wrong = FolderConfig("__job_fixture-a", "fixture", "fixture", "/wrong", service=True)
+                with self.assertRaisesRegex(ValueError, "registration does not match"):
+                    store.put_job("fixture-a", job, folder=wrong)
+                self.assertEqual(list(store.jobs()), [])
+                self.assertEqual(list(store.folders()), [])
+
+                config = FolderConfig("__job_fixture-a", "fixture", "fixture", stage, service=True)
+                store.put_job("fixture-a", job, folder=config)
+                self.assertEqual(list(store.jobs()), [job])
+                self.assertEqual([f.id for f in store.folders()], [config.id])
+                store.remove_job("fixture-a")
+                self.assertEqual(list(store.jobs()), [])
+                self.assertEqual(list(store.folders()), [])
+            finally:
+                store.close()

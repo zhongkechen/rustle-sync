@@ -514,7 +514,7 @@ impl Node {
                 registration,
                 key,
                 persisted.peer,
-                extended_attributes,
+                extended_attributes && registration.user_share(),
                 prefs,
             )?;
             folders.insert(id.clone(), Arc::new(folder));
@@ -525,7 +525,8 @@ impl Node {
             "invalid transfer lifetime"
         );
         let rates = Rates::new(effective.download, effective.upload)?;
-        let advanced = advanced::Shares::load(&storage, persisted.peer, extended_attributes)?;
+        let advanced =
+            advanced::Shares::load(&storage, persisted.peer, extended_attributes, portable)?;
         let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
         let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
         let max_parallel_peers = config.max_parallel_peers.unwrap_or(1);
@@ -707,7 +708,7 @@ impl Node {
         });
         if self.portable {
             ensure!(
-                matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E'),
+                matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E' | b'F'),
                 "unsupported share in shared storage preview"
             );
         }
@@ -1766,9 +1767,9 @@ fn route_request_internal(
             )?))
         }
         (_, ["folders", id, tail @ ..]) => folder_request(node, method, id, tail, body, query),
-        (_, ["jobs", route @ ..]) if !node.portable => node.jobs(method, route, body),
-        (_, ["master", route @ ..]) if !node.portable => node.master(method, route, body),
-        (_, ["advanced", route @ ..]) if !node.portable => node.advanced_route(method, route, body),
+        (_, ["jobs", route @ ..]) => node.jobs(method, route, body),
+        (_, ["master", route @ ..]) => node.master(method, route, body),
+        (_, ["advanced", route @ ..]) => node.advanced_route(method, route, body),
         _ => Err(NotFound.into()),
     }
 }

@@ -661,7 +661,7 @@ impl Folder {
     fn update(&self, index: &mut Index, next: Index) -> Result<()> {
         ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
         if let Some(stored) = &self.stored {
-            stored.save(index, &next)?;
+            stored.save(&self.key, index, &next)?;
         } else {
             next.save(&self.storage)?;
         }

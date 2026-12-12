@@ -12,6 +12,7 @@ use std::sync::{atomic::Ordering, Arc};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tiny_http::Method;
 use url::form_urlencoded;
 
@@ -39,6 +40,25 @@ struct Source {
     snapshot: Stamp,
 }
 #[derive(Clone, Serialize, Deserialize)]
+struct StoredSource {
+    src_path: PathBuf,
+    tree_path: String,
+    is_dir: bool,
+    size: u64,
+    files: Vec<StoredSourceFile>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredSourceFile {
+    path: PathBuf,
+    tree_path: String,
+    size: u64,
+    mtime_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ino: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Job {
     id: String,
     key: String,
@@ -60,6 +80,10 @@ pub(super) struct Job {
     finished: i64,
     error: String,
     delivered: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stored_sources: Vec<StoredSource>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tree_hash: String,
 }
 
 impl Job {
@@ -82,8 +106,149 @@ impl Job {
         self.state == EXPIRED || self.expiration > 0 && now() > self.expiration
     }
 
-    fn identifier(&self) -> Result<String> {
+    pub(super) fn identifier(&self) -> Result<String> {
         Ok(hex::encode(ShareKey::parse(&self.key)?.share))
+    }
+
+    pub(super) fn active_on_disk(&self) -> bool {
+        matches!(self.state, WORKING | SEEDING)
+    }
+
+    pub(super) fn disk_stage(&self, storage: &Path) -> PathBuf {
+        storage
+            .join(".TransferJobs")
+            .join(&self.id)
+            .join(if self.master { "staging" } else { "recv" })
+    }
+
+    pub(super) fn from_disk_state(storage: &Path, id: &str, raw: &Value) -> Result<Self> {
+        ensure!(
+            super::sqlite_store::valid_folder_id(id) && id.len() <= 120,
+            "invalid transfer job identifier"
+        );
+        ensure!(
+            raw["id"].as_str() == Some(id),
+            "stored transfer job ID mismatch"
+        );
+        let mut job = Self::new(&Preferences::default());
+        job.id = id.to_owned();
+        job.master = raw["master"]
+            .as_bool()
+            .context("missing transfer job direction")?;
+        ensure!(
+            raw["job_type"].as_u64() == Some(if job.master { 4 } else { 5 }),
+            "unsupported transfer job type"
+        );
+        job.state = raw["state"]
+            .as_u64()
+            .context("missing transfer state")?
+            .try_into()?;
+        ensure!(
+            matches!(
+                (job.master, job.state),
+                (true, DRAFT | SEEDING | EXPIRED | ERROR)
+                    | (false, WORKING | FINISHED | EXPIRED | ERROR)
+            ),
+            "unsupported transfer job state"
+        );
+        job.key = ShareKey::parse(raw["key"].as_str().context("missing transfer share key")?)?.text;
+        ensure!(
+            Path::new(
+                raw["staging_path"]
+                    .as_str()
+                    .context("missing transfer stage")?
+            ) == job.disk_stage(storage),
+            "unexpected transfer staging directory"
+        );
+        job.name = raw["name"]
+            .as_str()
+            .context("missing transfer job name")?
+            .to_owned();
+        job.destination = raw["dest_path"]
+            .as_str()
+            .context("missing transfer destination")?
+            .into();
+        ensure!(
+            job.master || job.destination.is_absolute(),
+            "invalid transfer destination"
+        );
+        job.created = raw["created_at"]
+            .as_i64()
+            .context("missing transfer creation timestamp")?;
+        job.finished = raw["finish_time"].as_i64().unwrap_or_default();
+        job.expiration = raw["expiration"].as_i64().unwrap_or_default();
+        job.ttl = raw["ttl"].as_u64().unwrap_or_default();
+        job.size = raw["total_size"].as_u64().unwrap_or_default();
+        job.files = raw["total_files"].as_u64().unwrap_or_default().try_into()?;
+        job.link = raw["link"].as_str().unwrap_or_default().to_owned();
+        job.error = raw["error"].as_str().unwrap_or_default().to_owned();
+        job.tree_hash = raw["tree_hash"].as_str().unwrap_or_default().to_owned();
+        job.hosts = raw
+            .get("hosts")
+            .map(host_list)
+            .transpose()?
+            .unwrap_or_default();
+        job.advertised = if job.link.is_empty() {
+            Vec::new()
+        } else {
+            Invitation::parse(&job.link)?.hosts
+        };
+        job.prefs.usehosts = raw["usehosts"].as_bool().unwrap_or(true);
+        job.prefs.searchlan = raw["searchlan"].as_bool().unwrap_or(true);
+        job.prefs.searchdht = raw["searchdht"].as_bool().unwrap_or(false);
+        job.prefs.usetracker = raw["usetracker"].as_bool().unwrap_or(false);
+        job.prefs.relay = raw["relay"].as_bool().unwrap_or(false);
+        job.stored_sources = raw
+            .get("sources")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        job.from = job
+            .stored_sources
+            .iter()
+            .map(|entry| entry.src_path.clone())
+            .collect();
+        job.delivered = raw.get("delivered_files").cloned().map(serde_json::from_value::<Vec<Value>>).transpose()?.unwrap_or_default()
+            .into_iter().map(|entry| json!({"name":entry["tree_path"], "path":entry["dest_path"], "size":entry["size"]})).collect();
+        Ok(job)
+    }
+
+    pub(super) fn to_disk_state(&self, storage: &Path) -> Result<Value> {
+        let sources = if self.state == DRAFT {
+            self.from
+                .iter()
+                .map(|path| -> Result<_> {
+                    let file = fs::symlink_metadata(path).ok();
+                    Ok(StoredSource {
+                        src_path: path.clone(),
+                        tree_path: path
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .context("transfer source name is not UTF-8")?
+                            .to_owned(),
+                        is_dir: file.as_ref().is_some_and(|m| m.is_dir()),
+                        size: file.filter(|m| m.is_file()).map_or(0, |m| m.len()),
+                        files: Vec::new(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            self.stored_sources.clone()
+        };
+        let delivered = self.delivered.iter().map(|file|
+            json!({"tree_path": file["name"], "dest_path": file["path"], "size": file["size"]})
+        ).collect::<Vec<_>>();
+        Ok(json!({
+            "id": self.id, "master": self.master, "job_type": if self.master { 4 } else { 5 },
+            "state": self.state, "name": self.name, "key": self.key,
+            "dest_path": self.destination, "staging_path": self.disk_stage(storage), "created_at": self.created,
+            "ttl": self.ttl, "expiration": self.expiration, "finish_time": self.finished,
+            "total_size": self.size, "total_files": self.files, "tree_hash": self.tree_hash,
+            "sources": sources, "delivered_files": delivered, "hosts": self.hosts,
+            "usehosts": self.prefs.usehosts, "searchlan": self.prefs.searchlan, "searchdht": self.prefs.searchdht,
+            "usetracker": self.prefs.usetracker, "relay": self.prefs.relay, "link": self.link, "error": self.error,
+        }))
     }
 
     fn set_ttl(&mut self, ttl: u64) -> Result<()> {
@@ -155,6 +320,8 @@ impl Job {
             finished: 0,
             error: String::new(),
             delivered: Vec::new(),
+            stored_sources: Vec::new(),
+            tree_hash: String::new(),
         }
     }
 }
@@ -245,6 +412,9 @@ impl Invitation {
 
 impl Node {
     fn job_stage(&self, job: &Job) -> PathBuf {
+        if self.portable {
+            return job.disk_stage(&self.storage);
+        }
         self.storage
             .join(".TransferJobs")
             .join(&job.id)
@@ -261,33 +431,31 @@ impl Node {
         let path = self.job_stage(job);
         fs::create_dir_all(&path)?;
         let index = hex::encode(random::<16>());
-        let folder = Arc::new(Folder::new(
-            path.clone(),
+        let entry = Registration {
+            local_id: self.portable.then(|| format!("__job_{}", job.id)),
+            path,
+            index,
+            secret: job.key.clone(),
+            name: job.name.clone(),
+            disconnected: false,
+            prefs: job.prefs.clone(),
+            job: Some(job.id.clone()),
+            master: false,
+            hosts: job
+                .hosts
+                .iter()
+                .map(|host| KnownHost::parse(host))
+                .collect::<Result<_>>()?,
+        };
+        let folder = Arc::new(super::open_registration(
+            &self.storage,
+            &entry,
             key,
-            self.storage.join("folders").join(&index),
             self.peer,
             false,
             job.prefs.clone(),
         )?);
-        state.folders.insert(
-            id.clone(),
-            Registration {
-                local_id: None,
-                path,
-                index,
-                secret: job.key.clone(),
-                name: job.name.clone(),
-                disconnected: false,
-                prefs: job.prefs.clone(),
-                job: Some(job.id.clone()),
-                master: false,
-                hosts: job
-                    .hosts
-                    .iter()
-                    .map(|host| KnownHost::parse(host))
-                    .collect::<Result<_>>()?,
-            },
-        );
+        state.folders.insert(id.clone(), entry);
         Ok((id, folder))
     }
 
@@ -310,8 +478,50 @@ impl Node {
         let mut seen = BTreeSet::new();
         for path in &job.from {
             let name = path.file_name().context("source path has no name")?;
-            let target = scratch.path().join(unique_name(&mut seen, name));
-            stage_path(path, &target, &mut job.snapshots)?;
+            let top_name = unique_name(&mut seen, name);
+            let target = scratch.path().join(&top_name);
+            let mut files = Vec::new();
+            stage_path(
+                path,
+                &target,
+                &mut job.snapshots,
+                self.portable.then_some(scratch.path()),
+                &mut files,
+            )?;
+            if self.portable {
+                let tree_path = top_name
+                    .to_str()
+                    .context("transfer source name is not UTF-8")?
+                    .to_owned();
+                let size = files.iter().map(|file| file.size).sum();
+                job.stored_sources.push(StoredSource {
+                    src_path: path.clone(),
+                    tree_path,
+                    is_dir: path.is_dir(),
+                    size,
+                    files,
+                });
+            }
+        }
+        if self.portable {
+            let mut hash = Sha256::new();
+            for source in &mut job.stored_sources {
+                source.files.sort_by(|a, b| {
+                    let split = |file: &str| {
+                        file.rsplit_once('/')
+                            .map(|(parent, _)| parent.to_owned())
+                            .unwrap_or_default()
+                    };
+                    (split(&a.tree_path), &a.tree_path).cmp(&(split(&b.tree_path), &b.tree_path))
+                });
+                for file in &source.files {
+                    hash.update(format!(
+                        "F:{}:{}:{}\n",
+                        file.tree_path, file.size, file.mtime_ns
+                    ));
+                }
+            }
+            job.tree_hash = data_encoding::BASE32_NOPAD.encode(&hash.finalize()[..20]);
         }
         job.files = job.snapshots.len();
         ensure!(job.files > 0, "transfer has no regular files");
@@ -327,11 +537,16 @@ impl Node {
         job.link = job.link(self.link_url.as_ref(), None, &job.advertised)?;
         let mut next = registered.persisted.clone();
         let (id, folder) = self.mount_job(&mut next, job)?;
-        folder.scan()?;
+        if !self.portable {
+            folder.scan()?;
+        }
         next.jobs.insert(job.id.clone(), job.clone());
         self.persist(&next)?;
         registered.persisted = next;
-        registered.folders.insert(id, folder);
+        registered.folders.insert(id, Arc::clone(&folder));
+        if self.portable {
+            folder.scan()?;
+        }
         Ok(())
     }
 
@@ -652,10 +867,29 @@ impl Node {
             }
             if job.expired()
                 || job.master
-                    && job.snapshots.iter().any(|source| {
-                        fs::symlink_metadata(&source.path).ok().as_ref().map(stamp)
-                            != Some(source.snapshot)
-                    })
+                    && if self.portable {
+                        job.stored_sources
+                            .iter()
+                            .flat_map(|source| &source.files)
+                            .any(|source| {
+                                fs::symlink_metadata(&source.path)
+                                    .ok()
+                                    .filter(|m| m.is_file())
+                                    .is_none_or(|m| {
+                                        m.len() != source.size
+                                            || m.mtime()
+                                                .saturating_mul(1_000_000_000)
+                                                .saturating_add(m.mtime_nsec())
+                                                != source.mtime_ns
+                                            || source.ino.is_some_and(|ino| ino != m.ino())
+                                    })
+                            })
+                    } else {
+                        job.snapshots.iter().any(|source| {
+                            fs::symlink_metadata(&source.path).ok().as_ref().map(stamp)
+                                != Some(source.snapshot)
+                        })
+                    }
             {
                 job.state = EXPIRED;
                 job.error = "Transfer expired or a source file changed".to_owned();
@@ -824,7 +1058,13 @@ fn unique_name(names: &mut BTreeSet<OsString>, name: &OsStr) -> OsString {
     candidate
 }
 
-fn stage_path(source: &Path, target: &Path, snapshots: &mut Vec<Source>) -> Result<()> {
+fn stage_path(
+    source: &Path,
+    target: &Path,
+    snapshots: &mut Vec<Source>,
+    root: Option<&Path>,
+    files: &mut Vec<StoredSourceFile>,
+) -> Result<()> {
     let status = fs::symlink_metadata(source)?;
     if status.is_dir() {
         fs::create_dir(target)?;
@@ -832,7 +1072,7 @@ fn stage_path(source: &Path, target: &Path, snapshots: &mut Vec<Source>) -> Resu
             let child = child?;
             let name = child.file_name();
             if visible_name(name.as_bytes()) {
-                stage_path(&child.path(), &target.join(name), snapshots)?;
+                stage_path(&child.path(), &target.join(name), snapshots, root, files)?;
             }
         }
     } else if status.is_file() {
@@ -859,6 +1099,23 @@ fn stage_path(source: &Path, target: &Path, snapshots: &mut Vec<Source>) -> Resu
             "source changed during staging"
         );
         output.sync_all()?;
+        if let Some(root) = root {
+            let tree_path = target
+                .strip_prefix(root)?
+                .to_str()
+                .context("transfer file name is not UTF-8")?;
+            files.push(StoredSourceFile {
+                path: source.to_owned(),
+                tree_path: tree_path.to_owned(),
+                size: before.size,
+                mtime_ns: status
+                    .mtime()
+                    .checked_mul(1_000_000_000)
+                    .and_then(|n| n.checked_add(status.mtime_nsec()))
+                    .context("transfer source timestamp overflow")?,
+                ino: Some(status.ino()),
+            });
+        }
         snapshots.push(Source {
             path: source.to_owned(),
             snapshot: before,

@@ -14,13 +14,19 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
 use tiny_http::Method;
 
-use crate::advanced::{validate_identity, verify_denial, Advanced, Identity, Invitation};
+use crate::advanced::{
+    entry_digest, entry_id, validate_identity, verify_denial, AclStorage, Advanced, Identity,
+    Invitation,
+};
 use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value};
 use crate::crypto::{random, sha1, ShareKey};
 use crate::folder::{save, Folder, Preferences};
 use crate::wire::{AccessRevoked, Credential, PeerId, Stream, Tunnel};
 
-use super::{KnownHost, Node, NotFound};
+use super::{
+    sqlite_store::{read_disk_preferences, SqliteStore},
+    KnownHost, Node, NotFound,
+};
 
 struct Share {
     data: Value,
@@ -80,12 +86,21 @@ impl Share {
 
 pub(super) struct Shares {
     storage: PathBuf,
+    volume: Option<PathBuf>,
     shares: BTreeMap<String, Share>,
     pending: BTreeSet<String>,
 }
 
 impl Shares {
-    pub(super) fn load(storage: &Path, peer: crate::wire::PeerId, extended: bool) -> Result<Self> {
+    pub(super) fn load(
+        storage: &Path,
+        peer: crate::wire::PeerId,
+        extended: bool,
+        portable: bool,
+    ) -> Result<Self> {
+        if portable {
+            return Self::load_disk(storage, peer, extended);
+        }
         let storage = storage.join("advanced");
         DirBuilder::new()
             .mode(0o700)
@@ -125,7 +140,8 @@ impl Shares {
                         Arc::clone(&identity),
                         enrollment,
                         pinned,
-                        storage.join(format!("{id}.acl")),
+                        AclStorage::Legacy(storage.join(format!("{id}.acl"))),
+                        None,
                     )?);
                     Ok(Arc::new(Folder::new(
                         share_path.clone(),
@@ -151,9 +167,157 @@ impl Shares {
         }
         Ok(Self {
             storage,
+            volume: None,
             shares,
             pending: BTreeSet::new(),
         })
+    }
+
+    fn load_disk(storage: &Path, peer: PeerId, extended: bool) -> Result<Self> {
+        let mut result = Self {
+            storage: storage.join("advanced"),
+            volume: Some(storage.to_path_buf()),
+            shares: BTreeMap::new(),
+            pending: BTreeSet::new(),
+        };
+        for (id, cfg, row) in SqliteStore::open(storage)?.advanced_rows()? {
+            let path = PathBuf::from(
+                cfg["path"]
+                    .as_str()
+                    .context("missing advanced folder path")?,
+            );
+            ensure!(
+                path.is_absolute() && !result.overlaps(&path),
+                "invalid advanced folder path"
+            );
+            let hosts = cfg
+                .get("hosts")
+                .cloned()
+                .map(serde_json::from_value::<Vec<String>>)
+                .transpose()?
+                .unwrap_or_default();
+            let address = hosts
+                .first()
+                .map(|host| KnownHost::parse(host))
+                .transpose()?;
+            let identity = Arc::new(Identity::load_pkcs8(row.field("identity")?)?);
+            let owner = row.num("owner")?;
+            ensure!(matches!(owner, 0 | 1), "invalid advanced owner flag");
+            let mut data = dict([
+                ("path", bytes(path.as_os_str().as_bytes())),
+                ("identity", identity.private()?),
+                ("owner", int(owner as usize)),
+                (
+                    "searchlan",
+                    int(cfg["searchlan"].as_bool().unwrap_or(true) as usize),
+                ),
+                (
+                    "usetracker",
+                    int(cfg["usetracker"].as_bool().unwrap_or(false) as usize),
+                ),
+            ]);
+            if let Some(address) = &address {
+                data.put("host", bytes(address.format()));
+            }
+            for (disk, memory) in [
+                ("invite", "secret"),
+                ("share", "share"),
+                ("denied", "denied"),
+                ("members", "members"),
+                ("invites", "invites"),
+            ] {
+                if let Some(field) = row.get(disk) {
+                    data.put(memory, field.clone());
+                }
+            }
+            let mut folder = None;
+            if row.get("root").is_some() {
+                let acl = row.field("acl")?;
+                let enrollment = dict([
+                    ("root_cert", row.field("root")?.clone()),
+                    ("access_cert", row.field("access")?.clone()),
+                    ("acl", acl.field("entries")?.clone()),
+                ]);
+                let pinned = row
+                    .get("share")
+                    .map(|v| Ok::<[u8; 32], anyhow::Error>(v.bytes()?.try_into()?))
+                    .transpose()?;
+                let advanced = Arc::new(Advanced::load(
+                    Arc::clone(&identity),
+                    &enrollment,
+                    pinned,
+                    result.acl_storage(&id),
+                    Some((acl.data("hash")?, row.number_or("revoked", 0)? == 1)),
+                )?);
+                ensure!(
+                    (advanced.owner == identity.user) == (owner == 1),
+                    "stored advanced owner flag differs from authority"
+                );
+                folder = Some(Arc::new(result.open_folder(
+                    &id,
+                    path.clone(),
+                    advanced,
+                    peer,
+                    extended,
+                    read_disk_preferences(&cfg)?,
+                )?));
+                data.put("enrollment", enrollment);
+            } else {
+                ensure!(owner == 0, "stored advanced owner has no enrollment");
+            }
+            result.shares.insert(
+                id,
+                Share {
+                    data,
+                    path,
+                    address,
+                    identity,
+                    folder,
+                    candidates: VecDeque::new(),
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    fn acl_storage(&self, id: &str) -> AclStorage {
+        if let Some(volume) = &self.volume {
+            AclStorage::Sqlite {
+                volume: volume.clone(),
+                folder: id.to_owned(),
+            }
+        } else {
+            AclStorage::Legacy(self.storage.join(format!("{id}.acl")))
+        }
+    }
+
+    fn open_folder(
+        &self,
+        id: &str,
+        path: PathBuf,
+        advanced: Arc<Advanced>,
+        peer: PeerId,
+        extended: bool,
+        prefs: Preferences,
+    ) -> Result<Folder> {
+        let index = self.storage.join(format!("{id}.index"));
+        let key = ShareKey::advanced(advanced);
+        if let Some(volume) = &self.volume {
+            Folder::new_stored(
+                path,
+                key,
+                index,
+                peer,
+                extended,
+                prefs,
+                crate::folder::StoredIndex {
+                    state: volume.clone(),
+                    id: id.to_owned(),
+                },
+            )
+        } else {
+            Folder::new(path, key, index, peer, extended, prefs)
+        }
     }
 
     pub(super) fn overlaps(&self, path: &Path) -> bool {
@@ -190,6 +354,59 @@ impl Shares {
     }
 
     fn persist(&self, id: &str, state: &Value) -> Result<()> {
+        if let Some(volume) = &self.volume {
+            let identity = Identity::load(state.field("identity")?)?;
+            let path = std::str::from_utf8(state.data("path")?)?;
+            let host = state
+                .get("host")
+                .map(|value| -> Result<_> { Ok(std::str::from_utf8(value.bytes()?)?) })
+                .transpose()?;
+            let config = json!({"id": id, "key": "", "path": path,
+                "name": Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                "hosts": host.into_iter().collect::<Vec<_>>(), "service": false,
+                "searchlan": state.number_or("searchlan", 1)? == 1,
+                "usetracker": state.number_or("usetracker", 0)? == 1,
+            });
+            let mut data = dict([
+                ("identity", identity.private_pkcs8()?),
+                ("owner", state.field("owner")?.clone()),
+            ]);
+            for (memory, disk) in [
+                ("secret", "invite"),
+                ("share", "share"),
+                ("denied", "denied"),
+                ("invites", "invites"),
+                ("members", "members"),
+            ] {
+                if let Some(value) = state.get(memory) {
+                    data.put(disk, value.clone());
+                }
+            }
+            if let Some(enrollment) = state.get("enrollment") {
+                data.put("root", enrollment.field("root_cert")?.clone());
+                data.put("access", enrollment.field("access_cert")?.clone());
+                let ordered = enrollment
+                    .field("acl")?
+                    .list()?
+                    .iter()
+                    .map(|entry| Ok((entry_id(entry)?, entry.clone())))
+                    .collect::<Result<BTreeMap<_, _>>>()?;
+                let entries: Vec<_> = ordered.into_values().collect();
+                let hashes = entries
+                    .iter()
+                    .map(entry_digest)
+                    .collect::<Result<Vec<_>>>()?
+                    .concat();
+                data.put(
+                    "acl",
+                    dict([
+                        ("entries", Value::List(entries)),
+                        ("hash", bytes(sha1(&[&hashes]))),
+                    ]),
+                );
+            }
+            return SqliteStore::open(volume)?.put_advanced_record(id, config, data);
+        }
         save(&self.storage.join(format!("{id}.state")), &encode(state))
     }
 
@@ -393,7 +610,9 @@ impl Node {
                     record.put("access_cert", bytes(access));
                     let mut next = share.data.clone();
                     next.put("members", Value::Dict(members));
-                    shares.persist(id, &next)?;
+                    if shares.volume.is_none() {
+                        shares.persist(id, &next)?;
+                    }
                     shares.shares.get_mut(id).expect("registered share").data = next;
                 }
                 Ok(json!({"member": member}))
@@ -499,15 +718,16 @@ impl Node {
                 Arc::clone(&identity),
                 &enrollment,
                 None,
-                shares.storage.join(format!("{id}.acl")),
+                shares.acl_storage(&id),
+                None,
             )?);
             data.put("enrollment", enrollment);
             data.put("invites", Value::Dict(Dict::new()));
             data.put("members", Value::Dict(Dict::new()));
-            Some(Arc::new(Folder::new(
+            Some(Arc::new(shares.open_folder(
+                &id,
                 path.clone(),
-                ShareKey::advanced(key),
-                shares.storage.join(format!("{id}.index")),
+                key,
                 self.peer,
                 self.extended_attributes,
                 advanced_preferences(),
@@ -590,7 +810,12 @@ impl Node {
             } else {
                 if !members.contains_key(user.as_slice()) {
                     ensure!(members.len() < 4096, "advanced member limit reached");
-                    members.insert(user.to_vec(), identity.clone());
+                    let mut member = identity.clone();
+                    member.put(
+                        "tunnel_revocation",
+                        int((request.number_or("tunnel_revocation", 0)? == 1) as usize),
+                    );
+                    members.insert(user.to_vec(), member);
                     let mut next = share.data.clone();
                     next.put("members", Value::Dict(members));
                     shares.persist(&id, &next)?;
@@ -783,12 +1008,13 @@ impl Node {
             identity,
             &enrollment,
             Some(pinned),
-            shares.storage.join(format!("{id}.acl")),
+            shares.acl_storage(id),
+            None,
         )?);
-        let folder = Arc::new(Folder::new(
+        let folder = Arc::new(shares.open_folder(
+            id,
             registration.path.clone(),
-            ShareKey::advanced(key),
-            shares.storage.join(format!("{id}.index")),
+            key,
             self.peer,
             self.extended_attributes,
             advanced_preferences(),
