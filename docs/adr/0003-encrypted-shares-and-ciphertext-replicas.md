@@ -1,6 +1,6 @@
-# ADR 0002 — Encrypted shares with a ciphertext-only replica key
+# ADR 0003 — Encrypted shares with a ciphertext-only replica key
 
-English | [简体中文](0002-encrypted-shares-and-ciphertext-replicas.zh-CN.md)
+English | [简体中文](0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md)
 
 **Proposed · 2026-12-12** · Rust and Python. This document uses `v5` as a working name for a new share format. It is not available in either implementation.
 
@@ -8,9 +8,11 @@ English | [简体中文](0002-encrypted-shares-and-ciphertext-replicas.zh-CN.md)
 
 A user can give an untrusted storage host **one replica key**. The host can verify, store and serve encrypted data. Once it holds a complete snapshot, a reader can recover the files from that host alone, even if every writer is permanently offline. The reader keeps the decryption key on a trusted device throughout recovery.
 
-This preserves the useful behavior of an [F replica](../spec/storage.md#ciphertext-only-f-replicas). **The new format has no D/E/F compatibility requirement.** It has its own keys, share identity, messages, signatures and stored objects. Existing shares continue to work under their current rules. There is no automatic conversion, key reuse, fallback to D/E/F or requirement that an old F node understand the new format.
+This preserves the useful behavior of an [F replica](https://github.com/zhongkechen/rustle-sync/blob/4d64ccbb1cb6bc15a664e6e0ebf57654f53bd25d/docs/adr/0001-local-storage-format.md#ciphertext-only-f-replicas). **The new format has no D/E/F compatibility requirement.** It has its own keys, share identity, messages, signatures and stored objects. Existing shares continue to work under their current rules. There is no automatic conversion, key reuse, fallback to D/E/F or requirement that an old F node understand the new format.
 
-[ADR 0001](0001-hybrid-post-quantum-transport.md) protects a connection. A storage host is an endpoint and sees everything inside its tunnel. Here, encryption happens **before** transmission and persists across storage, restarts and forwarding. Even a peer claiming to be a writer receives only ciphertext and public verification data on the sync protocol.
+[ADR 0002](0002-hybrid-post-quantum-transport.md) protects a connection. A storage host is an endpoint and sees everything inside its tunnel. Here, encryption happens **before** transmission and persists across storage, restarts and forwarding. Even a peer claiming to be a writer receives only ciphertext and public verification data on the sync protocol.
+
+[ADR 0001](https://github.com/zhongkechen/rustle-sync/blob/4d64ccbb1cb6bc15a664e6e0ebf57654f53bd25d/docs/adr/0001-local-storage-format.md#portable-ciphertext-recovery) protects private node state in the local storage v1 draft. `v5` identifies only the share format. Replicas keep the public descriptor, signed encrypted inventory and ciphertext references in `.sync/Recovery/`. A trusted device can restore offline with the appropriate share key and a complete replica without the host’s volume key. Unlocking a replica volume grants no read or signing authority for the share.
 
 ## Three keys for one share
 
@@ -50,13 +52,13 @@ The proposed signature suite uses ML-DSA-65 and Ed25519 together. Require **both
 ## Limits and implementation impact
 
 - A replica can observe sizes, timing, repeated blocks and availability. It can withhold data or present an older, valid snapshot. A valid signature proves that a holder of the shared signing key authorized a snapshot. It cannot identify an individual writer. A fresh reader needs an independently trusted checkpoint to establish freshness. Keep that separate from recovery of a selected snapshot.
-- [Rust](../../rust/src/folder.rs) and [Python](../../python/rustle_sync/peer.py) currently expect 64-byte manifest signatures. [Disk format v1](../spec/storage.md) uses signature hex in partial download paths. A 3,373-byte composite signature makes that layout impractical. Version the new records and bound parser sizes. Keep legacy checks intact and make unsupported formats fail without rewriting state.
+- [Rust](../../rust/src/folder.rs) and [Python](../../python/rustle_sync/peer.py) currently expect 64-byte manifest signatures. Existing shares use signature hex in partial download paths. A 3,373-byte composite signature makes that layout impractical. Within storage v1, new shares locate resumable data by folder, snapshot message digest, object ID and piece index. Tag records with the share format and bound parser sizes. Keep legacy checks intact and make unsupported formats fail without rewriting state.
 - Specify identical key parsing, canonical bytes, key derivation, nonce allocation, limits and storage layout for both implementations before release. Review the signature construction and multi-writer crash recovery. Measure inventory overhead, memory and disk I/O on large shares.
 
 ## Acceptance criteria
 
 Extend the [recovery](../../e2e/test_recovery.py) and [state handoff](../../e2e/state_feature_handoff.py) tests with separate new-format fixtures. Run all four Rust/Python peer pairings and both directions of stopped-volume handoff.
 
-- Publish nested, empty and multi-piece files. Stop all writers, restart the replica and recover with a fresh reader using only that replica. Then stop all peers and recover independently using the reader key and then the writer key. Compare paths and bytes. Verify reuse of checked pieces after interruption and source changes.
+- Publish nested, empty and multi-piece files. Stop all writers, restart the replica and recover with a fresh reader using only that replica. Then stop all peers and recover independently using the reader key and then the writer key, without replica volume credentials. Compare paths and bytes. Verify reuse of checked pieces after interruption and source changes.
 - Check that replica files, indexes, caches, logs and management responses expose no plaintext names, file contents, read secrets or signing credentials. Reject replica-only decryption and reader or replica attempts to publish, replace or delete files across CLI, API and peer paths.
 - Reject changed role tags that attempt escalation, substituted descriptors, single signatures, cross-share blocks, reordered or missing pieces and altered tags. Exercise a valid signed deletion and a crash before commit. Confirm old D/E/F fixtures still pass separately and no mixed-format connection silently downgrades.

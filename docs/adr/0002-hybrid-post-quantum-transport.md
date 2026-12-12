@@ -1,6 +1,6 @@
-# ADR 0001 — Hybrid post-quantum key exchange for sync connections
+# ADR 0002 — Hybrid post-quantum key exchange for sync connections
 
-English | [简体中文](0001-hybrid-post-quantum-transport.zh-CN.md)
+English | [简体中文](0002-hybrid-post-quantum-transport.zh-CN.md)
 
 **Proposed · 2026-12-12** · Applies to Rust and Python. The extension and settings below are unimplemented.
 
@@ -22,7 +22,7 @@ The boundaries are in [Rust wire](../../rust/src/wire.rs) and [Python protocol](
 
 ## Compatibility policy
 
-Use one policy per process. Both daemons would read `pq_transport` from startup JSON. Expose the same values through `--pq-transport` on `serve` and `cli` and through the Python client. Reject conflicting settings, unknown values and opt-in modes the local provider cannot enforce before opening connections. Apply the policy in both directions, including enrollment, retries and alternate sources. Keep existing invocations, API responses and [disk format v1](../spec/storage.md) valid.
+Use one policy per process. Both daemons would read `pq_transport` from startup JSON. Expose the same values through `--pq-transport` on `serve` and `cli` and through the Python client. Reject conflicting settings, unknown values and opt-in modes the local provider cannot enforce before opening connections. Apply the policy in both directions, including enrollment, retries and alternate sources. Keep existing invocations and API responses valid. This transport policy leaves [local storage v1 in ADR 0001](https://github.com/zhongkechen/rustle-sync/blob/4d64ccbb1cb6bc15a664e6e0ebf57654f53bd25d/docs/adr/0001-local-storage-format.md) unchanged and never uses the volume unlock key.
 
 | Mode | SRP path | Enrolled advanced path |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ Once selected, **any failure closes the connection**. A timeout, reset, invalid 
 
 ## Consequences and alternatives
 
-- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. [ADR 0002](0002-encrypted-shares-and-ciphertext-replicas.md) proposes hybrid signatures and ciphertext-only replicas for a new share format. Migrating existing signing keys, certificates, ACLs and stored versions needs a separate decision.
+- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. [ADR 0003](0003-encrypted-shares-and-ciphertext-replicas.md) proposes hybrid signatures and ciphertext-only replicas for a new share format. Migrating existing signing keys, certificates, ACLs and stored versions needs a separate decision.
 - Requiring hybrid TLS for everyone immediately would disconnect existing peers. Upgrading only mutual TLS would leave key-based shares and invitations unchanged. Adding a raw KEM output to the legacy stream cipher would require designing and reviewing a new record protocol.
 - SRP gains a TLS handshake. The hybrid key shares alone take 1216 client bytes and 1120 server bytes. Handle fragmentation below the tunnel, retain timeouts and cancellation, and bound pending handshakes and buffers. Rust's current TLS stream wraps TCP. Both implementations need a TLS adapter over the existing byte streams, including uTP and relay, with the original transport still visible to scheduling and diagnostics.
 
@@ -75,6 +75,6 @@ On Linux at Rustle Sync `0f055ae`, the Python responder did not echo `rs_pq=1` w
    invite  a9f74ee2946c41b306994f12d1af65c91ed200cdd75be9dffa0157907be09334e41fb8328f77e6c909538f17d8af8230
    ```
 
-3. Extend [E2E coverage](../../e2e/README.md) across all four Rust/Python pairings, both roles, every mode pairing and each supported path in isolation. Verify the selected group and route, read-only and F restrictions, enrollment, revocation, compressed transfers and verified piece reuse after a source change. Compare handshake bytes, latency and peak memory. Test earlier stable peers and supported Resilio clients in both directions. Record versions, platform, share type and results before claiming compatibility.
+3. Extend [E2E coverage](../../e2e/run.py) across all four Rust/Python pairings, both roles, every mode pairing and each supported path in isolation. Verify the selected group and route, read-only and F restrictions, enrollment, revocation, compressed transfers and verified piece reuse after a source change. Compare handshake bytes, latency and peak memory. Test supported Resilio clients in both directions. Include earlier stable peers once available. Record versions, platform, share type and results before claiming compatibility.
 4. Upgrade both ends in `legacy`. Trial `prefer` on tested deployments. Record mode, negotiated protection, route and sanitized failure category without keys, transcripts or links. Require hybrid protection only after checking every source and enrollment path. Repeat Rust → Python → Rust and the reverse with the same stopped volume and startup policy.
-5. To roll back, stop the node and explicitly restore `legacy` before using the previous compatible binary. No reindex or key rotation is needed. Older binaries may ignore new settings. Where `required` is mandatory, block such a rollback and keep the node offline.
+5. To roll back, stop the node and explicitly restore `legacy`. Switch binaries only if the previous build supports the volume format and its protection settings. No reindex or key rotation is needed. Older binaries may ignore new settings. Where `required` is mandatory, block such a rollback and keep the node offline.
