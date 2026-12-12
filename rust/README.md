@@ -77,6 +77,6 @@ The suite starts separate daemon processes and drives their public APIs. It
 exercises both ownership directions for standard and certificate-based shares,
 device linking, discovery and transport, the Web UI, and recovery across
 process restarts. Install Chromium and Node.js for the browser and link tests.
-See the [E2E guide](../e2e/README.md) for the full test catalog.
+See [end-to-end tests](../docs/development.md#end-to-end-tests) for profiles and case selection.
 
 The current crate is licensed under [MPL-2.0](LICENSE).
