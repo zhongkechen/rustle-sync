@@ -1,0 +1,68 @@
+# Contributing to Rustle Sync
+
+English | [简体中文](CONTRIBUTING.zh-CN.md)
+
+This guide applies to all contributors, including AI assistants. See the [development guide](docs/development.md) for setup and test commands and the [E2E guide](e2e/README.md) for cross-implementation tests.
+
+## Keep Rust and Python behavior identical
+
+`rust/` and `python/` implement the same product. When adding, changing, fixing or removing a feature, check both implementations and update all affected code, tests and documentation in the same change. Document the impact of existing differences and fix those in scope. Never reduce functionality in one implementation to make the other easier to maintain.
+
+| Area | Required parity |
+| --- | --- |
+| Storage | Match the `--storage` directory layout, filenames, formats, field types, defaults, versions, migrations and shared-folder `.sync/` metadata. After one implementation stops, the other must be able to read and write the same state and switch back without manual conversion or reinitialization. |
+| Network protocol | Match versions, handshakes, message encoding, encryption, signatures, discovery, relay, transfers, retries and error handling. Both implementations must accept or reject the same messages under the same conditions in either peer role. |
+| HTTP API | Match routes, methods, authentication, authorization, parameters, response fields and types, status codes, error formats and side effects. Clients must be able to switch backends without changing request or response handling. |
+| CLI | Match `rustle-sync` subcommands, positional arguments, options, aliases, defaults, precedence, validation, help text, stdout, stderr and exit codes. The same scripts must work with both executables. |
+| Web UI | Maintain one set of frontend resources in the root [`assets/`](assets/) directory. Match pages, layout, copy, controls, workflows, permissions and error messages. Never hide features based on the backend language. |
+| Configuration | Match JSON fields, types, defaults, validation, precedence relative to CLI options, when settings take effect, live reload support and behavior after restart. |
+
+> **Use separate volumes until round-trip compatibility is verified for the versions you deploy.** Follow the [README](README.md) for your release. Use only disposable test data to exercise switching.
+
+## Protect files and access rights
+
+- Protect existing files against interrupted downloads, failed verification, full disks and process crashes. Replace a file only after verifying the complete new version. Recheck the destination before replacement to avoid overwriting concurrent local edits.
+- Distinguish user deletions, unlinking a share, evicting a local copy, ignoring files and temporary loss of directory access. Unlinking must preserve local files. Selective eviction must never propagate a deletion. Never infer deletions from a failed scan or a missing mount.
+- Enforce permissions at every entry point. Read-only peers cannot publish changes or deletions. F-key replicas can only store and forward ciphertext. Enforce advanced share approvals, role changes and revocation across reconnects and restarts.
+- Keep real keys, passwords, tokens and complete share links out of logs, errors, test reports, issues and commits. Keep share keys in URL fragments so the landing page server never receives them.
+
+## Preserve compatibility with earlier releases and third-party clients
+
+- Preserve storage, wire protocol, configuration, HTTP API and CLI compatibility with supported releases. For breaking changes, document the impact, upgrade order and migration procedure. Verify the migrated data.
+- Preserve interoperability with supported Resilio Sync versions and share types. Record the exact client version, platform, share type, direction and result tested. Distinguish observations from assumptions. Negotiate capabilities for protocol extensions and preserve behavior that older peers can use.
+- Provide shared test vectors for protocol changes, including valid and invalid inputs. Keep proprietary third-party source code, binaries, license files, real user state databases and raw packet captures out of the repository.
+
+## Handle large files and bound resource use
+
+- Transfer files in pieces and verify data as it streams. Support resuming interrupted downloads, fetching from multiple peers and reusing verified blocks. Avoid loading large files into memory, redundant hashing, unnecessary directory scans and whole-file copies.
+- Prefer a temporary file in the destination directory. Write verified pieces at their offsets and track progress with a bitmap. Check which data can be reused after a restart, then atomically replace the destination on the same filesystem when complete. Reuse unchanged blocks for partial updates where possible. Preserve necessary integrity and conflict checks.
+- Bound concurrent connections, caches, queues and retries. Network operations need timeouts, cancellation and recovery. Measure disk I/O, peak space and memory when evaluating performance. Preserve data integrity and protocol compatibility.
+
+## Verify changes
+
+For bug fixes, add a regression test that reproduces the failure before the fix. Prefer shared [`e2e/`](e2e/) tests with identical inputs and expectations for normal, boundary and failure cases. Use isolated temporary directories, test keys and separate ports.
+
+For core synchronization changes, run the affected cases with `python3 e2e/run.py` using the following `--target` and `--peer` pairs. Use `--profile all --list` to discover cases and `--case` to select them. Supply absolute executable paths.
+
+| Target | Peer | Coverage |
+| --- | --- | --- |
+| Python | Python | Python peers |
+| Rust | Rust | Rust peers |
+| Python | Rust | Python as the implementation under test |
+| Rust | Python | Rust as the implementation under test |
+| New version | Supported older version | Cross-version interoperability, recording the exact versions |
+
+Add the checks relevant to the change.
+
+- **Storage** — Exercise Rust → Python → Rust and Python → Rust → Python with the same disposable state within each sequence. Stop the running process before each switch. Read and write at each step and check identity, keys, shares, permissions, indexes and transfer progress. Syncing two nodes alone cannot establish state compatibility.
+- **Resume** — Interrupt and resume a multi-piece transfer. Verify the result and show that previously verified pieces were reused. A successful download alone cannot rule out a full re-download.
+- **Networking** — When testing LAN discovery, Tracker, DHT, Relay or uTP, isolate other paths or record the mechanism actually used so fallback cannot mask failure.
+- **Web UI** — Exercise the affected browser workflows against both backends. Verify visible results and underlying state changes.
+
+Never use stubs, simulated success or hardcoded results to pass tests. Do not hide failures by deleting or skipping tests, weakening assertions, lowering expectations for one implementation or increasing timeouts without evidence.
+
+## Submit and release
+
+- Keep each PR focused on one problem and avoid unrelated refactoring. Prefer existing dependencies and explain why any new ones are needed. Update affected English and Simplified Chinese documentation together.
+- Review the diff and run relevant format checks and tests before committing. Report results, omitted checks and reasons, known differences and possible regressions. Claim support only for implemented and verified behavior.
+- Keep Rust and Python package versions, container images and release tags aligned for the same release, using each ecosystem's version syntax. Publishing releases and deploying to production require explicit authorization.
