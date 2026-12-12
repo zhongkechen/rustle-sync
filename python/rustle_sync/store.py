@@ -2,6 +2,7 @@
 
 """Persistent daemon configuration and signed file index."""
 
+from binascii import unhexlify
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
@@ -116,6 +117,23 @@ class Store:
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (name, json.dumps(value)))
 
+    def peer_id(self):
+        with self.transaction() as db:
+            row = db.execute("SELECT value FROM settings WHERE name = 'peer_id'").fetchone()
+            if row is None:
+                if db.execute("SELECT EXISTS(SELECT 1 FROM folders) OR "
+                              "EXISTS(SELECT 1 FROM transfer_jobs) OR "
+                              "EXISTS(SELECT 1 FROM advanced_shares)").fetchone()[0]:
+                    raise ValueError("Missing peer ID in existing shared volume")
+                return None
+        text = json.loads(row[0])
+        if not isinstance(text, str) or len(text) != 40:
+            raise ValueError("Invalid persisted peer ID")
+        try:
+            return unhexlify(text)
+        except ValueError:
+            raise ValueError("Invalid persisted peer ID") from None
+
     def folders(self):
         with self.transaction() as db:
             rows = db.execute("SELECT id, config FROM folders ORDER BY id").fetchall()
@@ -161,11 +179,14 @@ class Store:
 
     def files(self, folder):
         with self.transaction() as db:
-            rows = db.execute("SELECT entry, stamp, info FROM files WHERE folder = ?", (folder,)).fetchall()
+            rows = db.execute("SELECT path, entry, stamp, info FROM files WHERE folder = ?", (folder,)).fetchall()
         files = {}
-        for raw, stamp, info in rows:
+        for stored_path, raw, stamp, info in rows:
             entry = decode(raw)
-            files[tuple(entry[b"main"][b"path"])] = FileRecord(
+            path = tuple(entry[b"main"][b"path"])
+            if b"/".join(path) != stored_path:
+                raise ValueError("Persisted file index path mismatch")
+            files[path] = FileRecord(
                 entry, tuple(decode(stamp)) if stamp else None, decode(info) if info else None,
             )
         return files
