@@ -30,7 +30,9 @@ use super::{
 
 struct Share {
     data: Value,
-    path: PathBuf,
+    path: Option<PathBuf>,
+    detached_name: String,
+    detached_key: Option<Arc<Advanced>>,
     address: Option<KnownHost>,
     identity: Arc<Identity>,
     folder: Option<Arc<Folder>>,
@@ -49,10 +51,21 @@ impl Share {
         self.folder
             .as_ref()
             .and_then(|folder| folder.key.advanced.as_ref())
+            .or(self.detached_key.as_ref())
             .map_or("pending", |key| key.role())
     }
 
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        match &self.path {
+            Some(path) => path.file_name().unwrap_or_default().to_string_lossy(),
+            None => self.detached_name.as_str().into(),
+        }
+    }
+
     fn discovery_enabled(&self, tracker: bool) -> bool {
+        if self.path.is_none() {
+            return false;
+        }
         let (option, fallback) = if tracker {
             ("usetracker", 0)
         } else {
@@ -67,7 +80,7 @@ impl Share {
             .data("secret")
             .ok()
             .filter(|secret| !secret.is_empty())?;
-        self.folder.is_none().then(|| sha1(&[secret]))
+        (self.path.is_some() && self.folder.is_none()).then(|| sha1(&[secret]))
     }
 
     fn discovered_hosts(&mut self) -> Vec<KnownHost> {
@@ -98,15 +111,19 @@ impl Shares {
             pending: BTreeSet::new(),
         };
         for (id, cfg, row) in SqliteStore::open(storage)?.advanced_rows()? {
-            let path = PathBuf::from(
-                cfg["path"]
-                    .as_str()
-                    .context("missing advanced folder path")?,
-            );
-            ensure!(
-                path.is_absolute() && !result.overlaps(&path),
-                "invalid advanced folder path"
-            );
+            let path = match cfg.get("path") {
+                Some(Json::Null) => None,
+                Some(Json::String(value)) => {
+                    let path = PathBuf::from(value);
+                    ensure!(
+                        path.is_absolute() && !result.overlaps(&path),
+                        "invalid advanced folder path"
+                    );
+                    Some(path)
+                }
+                _ => bail!("invalid advanced folder path"),
+            };
+            let detached_name = cfg["name"].as_str().unwrap_or_default().to_owned();
             let hosts = cfg
                 .get("hosts")
                 .cloned()
@@ -121,7 +138,6 @@ impl Shares {
             let owner = row.num("owner")?;
             ensure!(matches!(owner, 0 | 1), "invalid advanced owner flag");
             let mut data = dict([
-                ("path", bytes(path.as_os_str().as_bytes())),
                 ("identity", identity.private()?),
                 ("owner", int(owner as usize)),
                 (
@@ -133,6 +149,9 @@ impl Shares {
                     int(cfg["usetracker"].as_bool().unwrap_or(false) as usize),
                 ),
             ]);
+            if let Some(path) = &path {
+                data.put("path", bytes(path.as_os_str().as_bytes()));
+            }
             if let Some(address) = &address {
                 data.put("host", bytes(address.format()));
             }
@@ -148,6 +167,7 @@ impl Shares {
                 }
             }
             let mut folder = None;
+            let mut detached_key = None;
             if row.get("root").is_some() {
                 let acl = row.field("acl")?;
                 let enrollment = dict([
@@ -170,14 +190,19 @@ impl Shares {
                     (advanced.owner == identity.user) == (owner == 1),
                     "stored advanced owner flag differs from authority"
                 );
-                folder = Some(Arc::new(result.open_folder(
-                    &id,
-                    path.clone(),
-                    advanced,
-                    peer,
-                    extended,
-                    read_disk_preferences(&cfg)?,
-                )?));
+                if let Some(path) = &path {
+                    folder = Some(Arc::new(result.open_folder(
+                        &id,
+                        path.clone(),
+                        advanced,
+                        peer,
+                        extended,
+                        read_disk_preferences(&cfg)?,
+                    )?));
+                } else {
+                    // Keep the verified ACL and role without creating a live Folder.
+                    detached_key = Some(advanced);
+                }
                 data.put("enrollment", enrollment);
             } else {
                 ensure!(owner == 0, "stored advanced owner has no enrollment");
@@ -187,6 +212,8 @@ impl Shares {
                 Share {
                     data,
                     path,
+                    detached_name,
+                    detached_key,
                     address,
                     identity,
                     folder,
@@ -229,7 +256,8 @@ impl Shares {
     pub(super) fn overlaps(&self, path: &Path) -> bool {
         self.shares
             .values()
-            .any(|share| share.path.starts_with(path) || path.starts_with(&share.path))
+            .filter_map(|share| share.path.as_ref())
+            .any(|root| root.starts_with(path) || path.starts_with(root))
     }
 
     pub(super) fn mounted(&self) -> impl Iterator<Item = Arc<Folder>> + '_ {
@@ -315,6 +343,7 @@ impl Shares {
 
     fn invite(&self, share: &[u8]) -> Option<(&str, &[u8])> {
         self.shares.iter().find_map(|(id, registration)| {
+            registration.path.as_ref()?;
             let secret = registration
                 .data
                 .get("invites")?
@@ -393,7 +422,7 @@ impl Node {
                     json!({
                         "id": id,
                         "role": share.role(),
-                        "name": share.path.file_name().unwrap_or_default().to_string_lossy(),
+                        "name": share.name(),
                         "path": share.path,
                     })
                 })
@@ -638,7 +667,9 @@ impl Node {
             id.clone(),
             Share {
                 data,
-                path,
+                path: Some(path),
+                detached_name: String::new(),
+                detached_key: None,
                 address,
                 identity,
                 folder,
@@ -797,6 +828,7 @@ impl Node {
                     self.start_contact(id, host.clone(), folder, None);
                 }
             } else if !share.denied()
+                && share.path.is_some()
                 && pending.len() < super::MAX_CONNECTIONS
                 && !pending.contains(id)
             {
@@ -911,9 +943,13 @@ impl Node {
             shares.acl_storage(id),
             None,
         )?);
+        let path = registration
+            .path
+            .clone()
+            .context("advanced share disconnected")?;
         let folder = Arc::new(shares.open_folder(
             id,
-            registration.path.clone(),
+            path,
             key,
             self.peer,
             self.extended_attributes,
