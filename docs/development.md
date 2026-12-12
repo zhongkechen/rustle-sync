@@ -191,7 +191,8 @@ reuse the [scenario assertions](../e2e/sync_scenarios.py).
 
 ## Verify local storage
 
-Use [ADR 0001](adr/0001-local-storage-format.md) to check the v1 format.
+Use [ADR 0001](adr/0001-local-storage-format.md) to check the v1 draft.
+The scripts below inspect the current unencrypted development layout.
 Keep deployments on separate volumes until the specific Python and Rust
 builds pass the [handoff checklist](#handoff-checklist) in both directions.
 
@@ -262,6 +263,24 @@ The automated scripts cover only part of this checklist.
 For each failure, record the switch direction, first divergent step,
 expected and observed result, and a minimal reproduction with synthetic
 data. Keep keys, complete links and real state databases out of reports.
+
+### Local protection checks
+
+These are acceptance requirements for the v1 draft. The current scripts
+do not exercise them. Repeat both handoff sequences with synthetic data.
+
+- [ ] Open the same protected volume from both daemons, including unattended
+      startup. Inspect raw storage, journals, temporary files, caches,
+      archives, backups and logs for known plaintext markers and test keys.
+- [ ] Reject missing or wrong keys, swapped headers, corrupted pages,
+      reordered or truncated chunks and unknown suites. Preserve the source
+      and existing output. Never open a plaintext development copy as protected.
+- [ ] Interrupt an offline import, key rotation and snapshot commit separately.
+      Verify recovery of the last complete state and reuse of verified pieces.
+      Restore a backup with the offline recovery key on a fresh host.
+- [ ] Stop all daemons. Restore a complete ciphertext replica with a read
+      key and no volume credential. With only the replica key or its volume
+      credential, verify that recovery produces no plaintext.
 
 ## Publish to PyPI
 

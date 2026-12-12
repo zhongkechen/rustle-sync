@@ -2,7 +2,12 @@
 
 English | [简体中文](0001-local-storage-format.zh-CN.md)
 
-**Status** Accepted · **Format** v1 · **Implementation** [#7](https://github.com/zhongkechen/rustle-sync/pull/7)
+**Status** Draft · **Format** v1 · **Current implementation** [#7](https://github.com/zhongkechen/rustle-sync/pull/7)
+
+The shared SQLite layout exists in both daemons. **Local encryption and key
+protection below are proposed requirements for v1.** Current builds can
+store share keys and private keys in recoverable form. Treat the volume and
+its backups as credentials. No stable release has frozen v1.
 
 ## Context
 
@@ -15,16 +20,19 @@ directory scan could publish an unintended change or lose an access decision.
 
 Both daemons use one versioned format under `--storage`. Stop the current
 daemon before starting the other with the same volume and mounted share
-paths. Each implementation reads and writes v1 directly, without invoking
-the other runtime, exporting state, copying payloads or rejoining shares.
-There is no storage mode or opt-in flag.
+paths. For a protected volume, give both daemons access to the same local
+unlock credential. Both implementations read and write v1 directly without
+invoking the other runtime, exporting state, copying payloads or rejoining
+shares.
 
 The [shared SQLite schema](../spec/storage-v1.sql) defines the tables,
 indexes, constraints and header. This ADR defines the meaning and encoding
 of the records and their associated files. SQLite transactions keep related
 metadata together. Large payloads stay on the filesystem so a handoff can
 reuse them in place. Persist explicit fields independently of Python classes,
-tuples, Rust structs and enum layouts.
+tuples, Rust structs and enum layouts. The field encodings and paths below
+describe the logical view after unlocking. The SQL script alone provides
+no encryption.
 
 ### Alternatives
 
@@ -35,13 +43,82 @@ but requires coordinated format changes. Keeping all payloads in SQLite
 would also put large transfers and archives on the metadata write path.
 With separate files, writers must order payload and metadata updates carefully.
 
+## Local protection in v1
+
+Protect a stopped volume, daemon-managed files and backups against offline
+disclosure and undetected modification. A running, unlocked daemon can
+access its own state. The protection does not hide sizes or timing, prevent
+rollback of a complete valid backup or encrypt the user's working tree and
+restored output. Use filesystem protection for those plaintext locations.
+Transport and encrypted shares have separate keys and lifetimes (see
+[ADRs 0002 and 0003 in PR #17](https://github.com/zhongkechen/rustle-sync/pull/17)).
+
+### Unlock and recovery
+
+- Generate a random 256-bit volume key for each new volume. Keep only an
+  authenticated, wrapped copy in a small `volume.key` header next to the
+  database. Bind the format, random volume ID, algorithm suite and key slot
+  to the wrapping operation. Bound all fields before processing the header.
+  Never store the unwrapping key in the volume, its backups or a share.
+- Obtain that key from the OS credential store or a separately provisioned
+  secret for unattended services. Use a protected descriptor or secret
+  mount outside the volume. Exclude raw keys from arguments, logs, ordinary
+  configuration and diagnostics. Both daemons must support the same portable
+  unlock path. Derive independent database and file keys from the volume
+  key with [HKDF-SHA-384](https://www.rfc-editor.org/rfc/rfc5869.html),
+  the volume ID as salt and distinct purpose labels.
+- Allow a second slot for an independently held offline recovery key.
+  Back up the header with the encrypted state and test recovery on a clean
+  host. Losing all unlock credentials makes private state unrecoverable.
+  To rotate an unlock key, verify and durably replace the wrapped header
+  before retiring the old slot. Old backups retain their old credentials.
+  If the volume key leaks, re-encrypt under a fresh key and rotate any
+  credentials the leak may have exposed.
+
+### What must be protected
+
+| Data | Requirement |
+| --- | --- |
+| SQLite and [auxiliary files](https://www.sqlite.org/tempfiles.html) | Use a maintained authenticated page encryption implementation shared by both daemons. Protect database pages in the main file, WAL and rollback journals. Keep sensitive temporary tables and sort files in memory or encrypted. Never export an unprotected database as a backup. |
+| Keys and metadata | Cover `folders.config.key`, advanced private keys and invitations, device-link secrets, transfer job keys and links, private paths, indexes and diagnostics. Apply the same protection to copies outside SQLite. Never persist a higher-privilege credential on a replica. |
+| Files managed by the daemon | Protect piece caches and partial prefixes, archive payloads, device-link files, transfer staging and temporary copies. Use opaque physical names for private paths. Keep plaintext installation files inside the trusted destination with restricted permissions. |
+
+For private files outside SQLite, use bounded, independently authenticated
+chunks with [AES-256-GCM](https://www.rfc-editor.org/rfc/rfc5116.html#section-5.2).
+Use a fresh object key per immutable generation, unique nonces per key and
+authenticate the volume, purpose, object, generation, position and length.
+Authenticate the expected extent to detect truncation. On restart, reuse
+verified ciphertext and allocate a new generation if nonce state is uncertain.
+Verify before serving or installing. Make data durable before committing
+references and retain the previous complete generation until commit.
+
+### Portable ciphertext recovery
+
+Keep a self-contained recovery index beside the replica ciphertext under
+`.sync/Recovery/`. Include only public verification material, signed encrypted
+manifests and references to ciphertext blocks. Exclude local credentials,
+plaintext paths, private settings and local unlock keys. Preserve the original
+share ciphertext independently of the local volume key. Publish a complete
+index atomically after its blocks are durable. Keep incomplete work private.
+
+With every daemon stopped, a trusted device must be able to restore from
+this index and the payloads using D or E for an F replica, or a writer or
+reader key for the new share format. Verify the share binding, signatures,
+inventory and blocks before installing any output. Neither a replica key
+nor a volume unlock credential grants share decryption rights on a replica.
+Never sync this local recovery directory as user files.
+
 ## Opening a volume
 
 1. Acquire the exclusive `daemon.lock` in the volume root before opening
    or modifying state. Only one daemon may own a volume at a time.
-2. Open `rustle-sync.sqlite3` in that root and enable foreign keys. Initialize
-   a database from the shared SQL only on a new volume. Restrict private
-   state to the service account.
+2. For a new, empty volume, initialize protection before the first database
+   write. For an existing volume, authenticate `volume.key` and unlock
+   `rustle-sync.sqlite3` before reading records or running migrations.
+   Reject missing credentials, a bad tag or an unknown suite without
+   creating replacement state or falling back to plaintext.
+   Enable foreign keys. Run the shared initialization SQL only on a new
+   volume. Restrict private state to the service account.
 3. Check both `application_id = 0x52534c53` (1381190739) and
    `user_version = 1`. Reject unknown formats and invalid or unsupported
    records without replacing or rewriting them.
@@ -106,7 +183,8 @@ tombstone or authorize publication of a previously remote file.
 
 Each `partial_files` row carries the signed entry, bencoded piece metadata
 and an optional `baseline` fingerprint for the predecessor file. Store
-verified pieces relative to the volume root using this layout.
+verified pieces for current share families relative to the volume root
+using this layout.
 
 ```text
 pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>
@@ -117,6 +195,13 @@ Indices start at zero without leading zeros. The second form holds an
 incomplete prefix. Make payloads durable before publishing references
 to them. Recheck pieces against the signed version's digests before
 reuse or serving.
+
+For the proposed encrypted shares in ADR 0003, keep the descriptor,
+signed snapshot root, inventory pages, object references and completion
+state separately from legacy per-path signatures. Address resumable pieces
+by folder, a fixed-length digest of the canonical snapshot message, object
+ID and piece index. A snapshot can cover many objects. Never use the
+composite signature as a filename or infer a deletion from a missing block.
 
 ### Archives
 
@@ -232,8 +317,18 @@ tables from the shared SQL on earlier v1 volumes as an additive change.
 
 ## Consequences and compatibility
 
-- The format binds both implementations. An incompatible interpretation
-  requires a new version even if the SQL layout stays the same.
+- Define protection directly in v1. Keep `user_version = 1`. An existing
+  plaintext development database may have the same version number.
+  Allow only an explicit offline copy into a new protected volume, preserving
+  the source. Verify keys, identity, signed history, archives and resumable
+  pieces before switching. Never silently initialize, downgrade or overwrite
+  an existing volume. After v1 is finalized, incompatible changes to field
+  meaning require a new version even if the SQL layout stays the same.
+- Before freezing v1, specify the header bytes and wrapping suite, database
+  codec and parameters, file framing, derivation labels, limits and shared
+  positive and negative test vectors. Both builds must pass the
+  [protection checks](../development.md#local-protection-checks) in both
+  handoff directions. Current builds do not implement this layout or import.
 - Reject unversioned Python and legacy Rust development volumes without
   rewriting them. The separate `migrate` command imports a supported,
   stopped external client into a new v1 volume. It does not upgrade these
