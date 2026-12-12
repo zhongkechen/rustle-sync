@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: MPL-2.0
+
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+
+from rustle_sync.jobs import TransferJobRecord
+from rustle_sync.store import FolderConfig, Store
+
+
+class DiskContractTests(unittest.TestCase):
+    def test_folder_update_keeps_extension_fields(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            try:
+                store.put_folder(FolderConfig("42", "fixture", "before", None))
+                with store.transaction() as db:
+                    [(raw,)] = db.execute("SELECT config FROM folders WHERE id = '42'").fetchall()
+                    data = json.loads(raw)
+                    data["future_extension"] = {"kept": True}
+                    db.execute("UPDATE folders SET config = ? WHERE id = '42'", (json.dumps(data),))
+                [saved] = store.folders()
+                self.assertIsNone(saved.path)
+                store.put_folder(FolderConfig("42", "fixture", "after", None))
+                with store.transaction() as db:
+                    [(raw,)] = db.execute("SELECT config FROM folders WHERE id = '42'").fetchall()
+                self.assertEqual(json.loads(raw)["future_extension"], {"kept": True})
+                self.assertEqual(json.loads(raw)["name"], "after")
+            finally:
+                store.close()
+
+    def test_unknown_format_is_not_rewritten(self):
+        for app, version in ((0, 0), (0x52534C53, 99)):
+            with self.subTest(app=app, version=version), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "rustle-sync.sqlite3"
+                with sqlite3.connect(path) as db:
+                    db.executescript(
+                        f"PRAGMA application_id = {app}; PRAGMA user_version = {version}; "
+                        "CREATE TABLE marker (v TEXT); INSERT INTO marker VALUES ('unchanged');"
+                    )
+                db.close()
+                old = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "Unsupported shared state format"):
+                    Store(tmp)
+                self.assertEqual(path.read_bytes(), old)
+
+    def test_job_contract_does_not_depend_on_dataclass_export(self):
+        row = {"id": "fixture", "master": True, "job_type": 4, "state": 1,
+               "name": "job", "key": "test", "dest_path": "/test", "staging_path": "",
+               "created_at": 42, "hosts": ["127.0.0.1:1000"], "extension": True}
+        job = TransferJobRecord.from_dict(row)
+        self.assertEqual(job.hosts, ("127.0.0.1:1000",))
+        self.assertEqual(job.to_dict()["hosts"], ["127.0.0.1:1000"])
+        self.assertEqual(job.to_dict()["created_at"], 42)
+        self.assertNotIn("extension", job.to_dict())

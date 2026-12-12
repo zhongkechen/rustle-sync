@@ -29,7 +29,7 @@ def main():
             db.put_partial_file("87", record, {b"length": 42})
         subprocess.run(
             ["cargo", "test", "--locked", "--manifest-path", str(root / "rust/Cargo.toml"),
-             "daemon::python_store::tests::python_process_fixture", "--", "--exact"],
+             "daemon::sqlite_store::tests::python_process_fixture", "--", "--exact"],
             env={**os.environ, "RUSTLE_SYNC_PYTHON_STATE_FIXTURE": folder},
             check=True,
         )

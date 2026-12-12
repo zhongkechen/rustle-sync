@@ -37,8 +37,8 @@ mod jobs;
 mod master;
 mod migrate;
 mod nat;
-pub(crate) mod python_store;
 mod settings;
+pub(crate) mod sqlite_store;
 mod watch;
 mod web;
 
@@ -332,14 +332,14 @@ fn open_registration(
     let index = storage.join("folders").join(&registration.index);
     let root = registration.path.clone();
     if let Some(id) = &registration.local_id {
-        Folder::new_python(
+        Folder::new_stored(
             root,
             key,
             index,
             peer,
             extended,
             prefs,
-            crate::folder::PythonIndex {
+            crate::folder::StoredIndex {
                 state: storage.to_path_buf(),
                 id: id.clone(),
             },
@@ -465,14 +465,14 @@ impl Node {
             .mode(0o700)
             .create(index_path)?;
         let path = storage.join("state.json");
-        let portable = std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_PYTHON_STATE").as_deref()
+        let portable = std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE").as_deref()
             == Some(std::ffi::OsStr::new("1"));
         let mut persisted: State = if portable {
             ensure!(
                 !path.exists(),
                 "legacy Rust volume needs migration before using shared state"
             );
-            python_store::PythonStore::initialize(&storage)?.load_preview(settings.clone())?
+            sqlite_store::SqliteStore::initialize(&storage)?.load_preview(settings.clone())?
         } else {
             match fs::read(&path) {
                 Ok(data) => serde_json::from_slice(&data).context("invalid Rust daemon state")?,
@@ -540,7 +540,7 @@ impl Node {
             "invalid relay fallback or direct upgrade interval"
         );
         if portable {
-            python_store::PythonStore::open(&storage)?.save_preview(&persisted)?;
+            sqlite_store::SqliteStore::open(&storage)?.save_preview(&persisted)?;
         }
         Ok(Self {
             portable,
@@ -614,7 +614,7 @@ impl Node {
 
     fn persist(&self, state: &State) -> Result<()> {
         if self.portable {
-            return python_store::PythonStore::open(&self.storage)?.save_preview(state);
+            return sqlite_store::SqliteStore::open(&self.storage)?.save_preview(state);
         }
         save(
             &self.storage.join("state.json"),
@@ -2257,12 +2257,12 @@ pub fn serve(options: Options) -> Result<()> {
         .write(true)
         .open(storage.join("daemon.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
-    if std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_PYTHON_STATE").as_deref()
+    if std::env::var_os("RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE").as_deref()
         != Some(std::ffi::OsStr::new("1"))
     {
         match fs::symlink_metadata(storage.join("rustle-sync.sqlite3")) {
             Ok(_) => {
-                bail!("Found legacy Python state in this directory; refusing to open it as Rust state")
+                bail!("Found a shared SQLite volume; enable shared state support rather than opening it as legacy Rust state")
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("checking daemon state format"),

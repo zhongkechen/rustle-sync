@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Storage boundary for the existing Python daemon database.
+//! Storage boundary for the versioned, implementation-neutral SQLite volume.
 
 use std::fs;
 use std::path::Path;
@@ -26,10 +26,56 @@ fn parse_rate(value: &Value) -> Result<u64> {
     Ok(n.max(0) as u64)
 }
 
-/// Python's filedata.file_fingerprint layout, in this exact field order.
+// Explicit field names of the v1 volume format. This mapping must not
+// change automatically when the in-memory Preferences struct changes.
+macro_rules! disk_preferences {
+    ($visit:ident) => {
+        $visit!(selective, "selective");
+        $visit!(placeholders, "placeholders");
+        $visit!(legacy_placeholders, "legacy_placeholders");
+        $visit!(searchlan, "searchlan");
+        $visit!(searchdht, "searchdht");
+        $visit!(usetracker, "usetracker");
+        $visit!(relay, "relay");
+        $visit!(usehosts, "usehosts");
+        $visit!(deletetotrash, "deletetotrash");
+        $visit!(overwrite, "override");
+        $visit!(paused, "paused");
+        $visit!(transferpriority, "transferpriority");
+    };
+}
+
+fn read_disk_preferences(data: &Value) -> Result<Preferences> {
+    let mut prefs = Preferences::default();
+    macro_rules! read {
+        ($field:ident, $key:literal) => {
+            if let Some(value) = data.get($key) {
+                prefs.$field = serde_json::from_value(value.clone())
+                    .with_context(|| concat!("invalid stored folder field: ", $key))?;
+            }
+        };
+    }
+    disk_preferences!(read);
+    ensure!(
+        prefs.transferpriority < 5,
+        "invalid stored transfer priority"
+    );
+    Ok(prefs)
+}
+
+fn write_disk_preferences(data: &mut serde_json::Map<String, Value>, prefs: &Preferences) {
+    macro_rules! write {
+        ($field:ident, $key:literal) => {
+            data.insert($key.to_owned(), json!(prefs.$field));
+        };
+    }
+    disk_preferences!(write);
+}
+
+/// Disk contract v1 fingerprint, in the specified field order.
 /// It is a local change detector, not a signed version or an archive mode.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PythonFingerprint {
+pub(crate) struct StoredFingerprint {
     pub(crate) dev: u64,
     pub(crate) ino: u64,
     pub(crate) size: u64,
@@ -37,7 +83,7 @@ pub(crate) struct PythonFingerprint {
     pub(crate) ctime_ns: i64,
 }
 
-impl PythonFingerprint {
+impl StoredFingerprint {
     pub(crate) fn decode(data: &[u8]) -> Result<Self> {
         let value = crate::bencode::decode(data)?;
         let values = value.list()?;
@@ -87,11 +133,11 @@ pub(crate) struct ArchiveRow {
     pub(crate) stamp: Vec<u8>,
 }
 
-pub(crate) struct PythonStore {
+pub(crate) struct SqliteStore {
     db: Connection,
 }
 
-impl PythonStore {
+impl SqliteStore {
     pub(super) fn initialize(storage: &Path) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let path = storage.join("rustle-sync.sqlite3");
@@ -105,7 +151,7 @@ impl PythonStore {
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
-            db.execute_batch(include_str!("python_schema.sql"))?;
+            db.execute_batch(include_str!("storage_schema.sql"))?;
         }
         Self::open(storage)
     }
@@ -120,18 +166,22 @@ impl PythonStore {
         }
         let mut folders = std::collections::BTreeMap::new();
         for (local_id, data) in self.folders::<Value>()? {
-            let key = ShareKey::parse(data["key"].as_str().context("missing Python share key")?)?;
+            let key = ShareKey::parse(data["key"].as_str().context("missing stored share key")?)?;
             ensure!(
                 matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E')
                     && data["service"] != true
                     && data["id"].as_str() == Some(&local_id)
                     && local_id.parse::<u64>().is_ok()
                     && local_id.as_bytes().iter().all(u8::is_ascii_digit),
-                "unsupported Python share in shared storage preview"
+                "unsupported stored share in shared storage preview"
             );
             let remote_id = hex::encode(&key.share);
-            let prefs: Preferences = serde_json::from_value(data.clone())?;
-            let root = data["path"].as_str();
+            let prefs = read_disk_preferences(&data)?;
+            let root = match data.get("path") {
+                Some(Value::Null) => None,
+                Some(Value::String(path)) => Some(path.as_str()),
+                _ => anyhow::bail!("invalid stored folder path"),
+            };
             let hosts = data.get("hosts").cloned().unwrap_or_else(|| json!([]));
             let hosts = serde_json::from_value::<Vec<String>>(hosts)?
                 .iter()
@@ -151,7 +201,7 @@ impl PythonStore {
             };
             ensure!(
                 folders.insert(remote_id, entry).is_none(),
-                "duplicate Python share"
+                "duplicate stored share"
             );
         }
         let (paused, settings) = self.read_settings(defaults)?;
@@ -161,7 +211,7 @@ impl PythonStore {
                 None => {
                     ensure!(
                         folders.is_empty(),
-                        "missing peer ID in existing Python volume"
+                        "missing peer ID in existing shared volume"
                     );
                     random()
                 }
@@ -193,13 +243,7 @@ impl PythonStore {
                 .map(serde_json::from_str)
                 .transpose()?
                 .unwrap_or_default();
-            let prefs = serde_json::to_value(&entry.prefs)?;
-            for (key, value) in prefs.as_object().context("invalid share preferences")? {
-                if key != "ignore_symlinks" {
-                    data.insert(key.clone(), value.clone());
-                }
-            }
-            data.entry("deletetotrash").or_insert(json!(true));
+            write_disk_preferences(&mut data, &entry.prefs);
             for (key, value) in [
                 ("id", json!(id)),
                 ("name", json!(entry.name)),
@@ -245,10 +289,10 @@ impl PythonStore {
     /// Never silently creates a second or empty volume at this path.
     pub(crate) fn open(storage: &Path) -> Result<Self> {
         let path = storage.join("rustle-sync.sqlite3");
-        let metadata = fs::symlink_metadata(&path).context("opening Python state database")?;
+        let metadata = fs::symlink_metadata(&path).context("opening shared state database")?;
         ensure!(
             metadata.is_file(),
-            "Python state database is not a regular file"
+            "shared state database is not a regular file"
         );
         let db = Connection::open_with_flags(
             &path,
@@ -256,11 +300,11 @@ impl PythonStore {
         )?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
-        // Reading an unknown schema as an empty node is unsafe.
+        let id: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
-            version == 0,
-            "unsupported Python state schema version {version}"
+            id == 0x52534c53 && version == 1,
+            "unsupported shared state format (application_id={id}, version={version})"
         );
         for query in [
             "SELECT name, value FROM settings LIMIT 0",
@@ -268,7 +312,7 @@ impl PythonStore {
             "SELECT folder, path, entry, stamp, info FROM files LIMIT 0",
         ] {
             db.prepare(query)
-                .context("invalid Python state database schema")?;
+                .context("invalid shared state database schema")?;
         }
         Ok(Self { db })
     }
@@ -285,7 +329,7 @@ impl PythonStore {
         value
             .map(|raw| serde_json::from_str(&raw))
             .transpose()
-            .context("invalid JSON in Python state")
+            .context("invalid JSON in shared state")
     }
 
     pub(crate) fn put_settings<T: Serialize>(&mut self, values: &[(&str, T)]) -> Result<()> {
@@ -580,19 +624,15 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("rustle-sync.sqlite3");
         let db = Connection::open(&path)?;
+        db.execute_batch(include_str!("storage_schema.sql"))?;
         db.execute_batch(
-            "CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE folders(id TEXT PRIMARY KEY, config TEXT NOT NULL);
-             CREATE TABLE files(folder TEXT REFERENCES folders(id), path BLOB, entry BLOB NOT NULL,
-                                stamp BLOB, info BLOB, PRIMARY KEY(folder,path));
-             CREATE TABLE partial_files(folder TEXT, path BLOB, PRIMARY KEY(folder,path));
-             INSERT INTO settings VALUES ('peer_id', '\"112233\"'), ('dht_nodes', '[1,2]');
+            "INSERT INTO settings VALUES ('peer_id', '\"112233\"'), ('dht_nodes', '[1,2]');
              INSERT INTO folders VALUES ('123', '{\"id\":\"123\",\"key\":\"existing\"}');
              INSERT INTO files VALUES ('123', x'ff', x'64313a7869326565', NULL, NULL);
-             INSERT INTO partial_files VALUES ('123', x'ff');",
+             INSERT INTO partial_files(folder,path,entry,info) VALUES ('123', x'ff', x'00', x'00');",
         )?;
         drop(db);
-        let mut store = PythonStore::open(tmp.path())?;
+        let mut store = SqliteStore::open(tmp.path())?;
         assert_eq!(
             store.setting::<String>("peer_id")?.as_deref(),
             Some("112233")
@@ -622,7 +662,7 @@ mod tests {
             (200, 0, 15)
         );
         assert_eq!(data.name, "handoff");
-        PythonStore::write_settings_to(&store.db, [9; 20], paused, &data)?;
+        SqliteStore::write_settings_to(&store.db, [9; 20], paused, &data)?;
         assert_eq!(store.peer_id()?, Some([9; 20]));
         assert_eq!(
             store.setting::<Value>("transfer_rates")?,
@@ -653,7 +693,7 @@ mod tests {
         let Some(folder) = std::env::var_os("RUSTLE_SYNC_PYTHON_STATE_FIXTURE") else {
             return Ok(());
         };
-        let mut store = PythonStore::open(Path::new(&folder))?;
+        let mut store = SqliteStore::open(Path::new(&folder))?;
         assert_eq!(store.peer_id()?, Some([0x31; 20]));
         assert_eq!(store.folders::<Value>()?[0].0, "87");
         let rows = store.files("87")?;
@@ -666,7 +706,7 @@ mod tests {
 
     #[test]
     fn python_fingerprints_use_full_epoch_nanoseconds() -> Result<()> {
-        let row = PythonFingerprint {
+        let row = StoredFingerprint {
             dev: 33,
             ino: 100,
             size: 42,
@@ -674,9 +714,28 @@ mod tests {
             ctime_ns: 1700000000123456789,
         };
         let bytes = b"li33ei100ei42ei-1ei1700000000123456789ee";
-        assert_eq!(PythonFingerprint::decode(bytes)?, row);
+        assert_eq!(StoredFingerprint::decode(bytes)?, row);
         assert_eq!(row.encode()?, bytes);
-        assert!(PythonFingerprint::decode(b"li33ei100ei42ei-1ee").is_err());
+        assert!(StoredFingerprint::decode(b"li33ei100ei42ei-1ee").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_schema_is_not_rewritten() -> Result<()> {
+        for (id, version) in [(0, 0), (0x52534c53, 99)] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("rustle-sync.sqlite3");
+            let db = Connection::open(&path)?;
+            db.pragma_update(None, "application_id", id)?;
+            db.pragma_update(None, "user_version", version)?;
+            db.execute_batch(
+                "CREATE TABLE marker(v TEXT); INSERT INTO marker VALUES ('unchanged');",
+            )?;
+            drop(db);
+            let old = fs::read(&path)?;
+            assert!(SqliteStore::initialize(tmp.path()).is_err());
+            assert_eq!(fs::read(&path)?, old);
+        }
         Ok(())
     }
 
@@ -684,10 +743,10 @@ mod tests {
     fn never_creates_a_database_or_opens_a_symlink() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("rustle-sync.sqlite3");
-        assert!(PythonStore::open(tmp.path()).is_err());
+        assert!(SqliteStore::open(tmp.path()).is_err());
         assert!(!path.exists());
         std::os::unix::fs::symlink("missing", &path)?;
-        assert!(PythonStore::open(tmp.path()).is_err());
+        assert!(SqliteStore::open(tmp.path()).is_err());
         Ok(())
     }
 }

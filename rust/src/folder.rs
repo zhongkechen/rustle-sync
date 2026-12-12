@@ -29,8 +29,8 @@ use crate::wire::{Credential, PeerId};
 
 mod archive;
 mod partial;
-mod python_index;
-pub(crate) use python_index::PythonIndex;
+mod stored_index;
+pub(crate) use stored_index::StoredIndex;
 mod selective;
 mod streams;
 
@@ -499,7 +499,7 @@ pub(crate) struct Folder {
     storage: PathBuf,
     peer: PeerId,
     index: Mutex<Index>,
-    python: Option<PythonIndex>,
+    stored: Option<StoredIndex>,
 }
 
 struct ApplyPlan {
@@ -545,23 +545,23 @@ impl Folder {
             storage,
             peer,
             index,
-            python: None,
+            stored: None,
         })
     }
 
-    pub(crate) fn new_python(
+    pub(crate) fn new_stored(
         root: PathBuf,
         key: ShareKey,
         storage: PathBuf,
         peer: PeerId,
         extended_attributes: bool,
         prefs: Preferences,
-        python: PythonIndex,
+        stored: StoredIndex,
     ) -> Result<Self> {
-        let index = python.load(&root, &key)?;
+        let index = stored.load(&root, &key)?;
         let mut folder = Self::new(root, key, storage, peer, extended_attributes, prefs)?;
         folder.index = Mutex::new(index);
-        folder.python = Some(python);
+        folder.stored = Some(stored);
         Ok(folder)
     }
 
@@ -660,8 +660,8 @@ impl Folder {
 
     fn update(&self, index: &mut Index, next: Index) -> Result<()> {
         ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
-        if let Some(python) = &self.python {
-            python.save(index, &next)?;
+        if let Some(stored) = &self.stored {
+            stored.save(index, &next)?;
         } else {
             next.save(&self.storage)?;
         }
@@ -850,7 +850,7 @@ impl Folder {
             return Upload::partial(
                 source.directory,
                 source.have,
-                self.python.is_some(),
+                self.stored.is_some(),
                 source.info,
                 &source.entry,
                 &self.key,

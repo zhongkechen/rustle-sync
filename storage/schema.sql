@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
--- Canonical table layout mirrors rustle_sync.store.Store.
+-- Rustle Sync volume format v1. The format is independent of daemon implementation.
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS folders (id TEXT PRIMARY KEY, config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS advanced_shares (
@@ -28,3 +29,6 @@ CREATE TABLE IF NOT EXISTS transfer_jobs (
     id TEXT PRIMARY KEY,
     data TEXT NOT NULL
 );
+PRAGMA application_id = 1381190739; -- ASCII RSLS
+PRAGMA user_version = 1;
+COMMIT;

@@ -13,7 +13,7 @@ use serde_json::{json, Value as Json};
 
 use crate::bencode::{bytes, decode, dict, encode, Value};
 use crate::crypto::{path_value, random, read_path, RelativePath};
-use crate::daemon::python_store::{ArchiveRow, PythonStore};
+use crate::daemon::sqlite_store::{ArchiveRow, SqliteStore};
 
 use super::{
     display_path, missing_parent, now, save, stamp, visible_name, Folder, OpenDirectory, Stamp,
@@ -108,12 +108,12 @@ fn subdirectory(mut dir: OpenDirectory, parts: &[Vec<u8>], create: bool) -> Resu
 }
 
 impl Folder {
-    fn python_items(&self) -> Result<Vec<Item>> {
+    fn stored_items(&self) -> Result<Vec<Item>> {
         let p = self
-            .python
+            .stored
             .as_ref()
-            .context("missing Python archive backend")?;
-        let db = PythonStore::open(&p.state)?;
+            .context("missing shared archive backend")?;
+        let db = SqliteStore::open(&p.state)?;
         let mut items = Vec::new();
         for row in db.archives(&p.id, self.root.as_os_str().as_bytes())? {
             let path = read_path(&path_value(
@@ -138,7 +138,7 @@ impl Folder {
                 Err(error) if missing_parent(&error) => continue,
                 Err(error) => return Err(error),
             };
-            if super::python_index::encode_stamp(status)? != row.stamp {
+            if super::stored_index::encode_stamp(status)? != row.stamp {
                 continue;
             }
             items.push(Item {
@@ -158,11 +158,11 @@ impl Folder {
         Ok(items)
     }
 
-    fn put_python_archive(&self, file: &Item) -> Result<()> {
+    fn put_stored_archive(&self, file: &Item) -> Result<()> {
         let p = self
-            .python
+            .stored
             .as_ref()
-            .context("missing Python archive backend")?;
+            .context("missing shared archive backend")?;
         let at = UNIX_EPOCH.elapsed()?.as_nanos().try_into()?;
         let row = ArchiveRow {
             id: file.id.clone(),
@@ -172,9 +172,9 @@ impl Folder {
             archived_at: at,
             mode: file.original.mode & 0o777,
             reason: file.reason.clone(),
-            stamp: super::python_index::encode_stamp(file.stamp)?,
+            stamp: super::stored_index::encode_stamp(file.stamp)?,
         };
-        PythonStore::open(&p.state)?.put_archive(&p.id, self.root.as_os_str().as_bytes(), &row)
+        SqliteStore::open(&p.state)?.put_archive(&p.id, self.root.as_os_str().as_bytes(), &row)
     }
 
     pub(super) fn archive_existing(
@@ -238,8 +238,8 @@ impl Folder {
             reason: reason.to_owned(),
             hash: Some(hash),
         };
-        let persisted = if self.python.is_some() {
-            self.put_python_archive(&item)
+        let persisted = if self.stored.is_some() {
+            self.put_stored_archive(&item)
         } else {
             item.save(&index)
         };
@@ -272,8 +272,8 @@ impl Folder {
     }
 
     pub(crate) fn archives(&self, filter: Option<&RelativePath>) -> Result<Vec<Json>> {
-        let records = if self.python.is_some() {
-            self.python_items()?
+        let records = if self.stored.is_some() {
+            self.stored_items()?
         } else {
             let archive = match archive_root(&self.root, false) {
                 Ok(archive) => archive,
@@ -422,10 +422,10 @@ impl Folder {
             return Ok(());
         }
         let _guard = self.index.lock().unwrap();
-        if let Some(p) = &self.python {
-            let db = PythonStore::open(&p.state)?;
+        if let Some(p) = &self.stored {
+            let db = SqliteStore::open(&p.state)?;
             for item in self
-                .python_items()?
+                .stored_items()?
                 .into_iter()
                 .filter(|item| item.at < cutoff)
             {
@@ -488,8 +488,8 @@ impl Folder {
         );
         let index_lock = self.index.lock().unwrap();
         let archive = archive_root(&self.root, false)?;
-        let item = if self.python.is_some() {
-            self.python_items()?
+        let item = if self.stored.is_some() {
+            self.stored_items()?
                 .into_iter()
                 .find(|item| item.id == id)
                 .context("archive version not found")?

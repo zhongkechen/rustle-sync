@@ -87,6 +87,8 @@ def verify_state(receiver, fid, identity):
     database = state / "rustle-sync.sqlite3"
     require(database.is_file() and not (state / "state.json").exists(), "expected only the canonical SQLite database")
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        require(db.execute("PRAGMA application_id").fetchone() == (0x52534C53,), "incorrect disk contract identifier")
+        require(db.execute("PRAGMA user_version").fetchone() == (1,), "incorrect disk contract version")
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
         require(not db.execute("PRAGMA foreign_key_check").fetchall(), "orphaned SQLite rows")
         [(peer_id,)] = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchall()

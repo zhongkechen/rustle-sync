@@ -6,6 +6,7 @@ on:
     paths:
       - 'rust/**'
       - 'assets/**'
+      - 'storage/**'
       - '.dockerignore'
       - 'containers/rust.Dockerfile'
       - 'containers/smoke.sh'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'rust/**'
       - 'assets/**'
+      - 'storage/**'
       - '.dockerignore'
       - 'containers/rust.Dockerfile'
       - 'containers/smoke.sh'

@@ -6,12 +6,12 @@ use anyhow::{ensure, Context, Result};
 
 use crate::bencode::{decode, encode};
 use crate::crypto::ShareKey;
-use crate::daemon::python_store::{FileRow, PythonFingerprint, PythonStore};
+use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
 use super::{entry_path, open_share_file, Index, Record, Stamp};
 
 #[derive(Clone)]
-pub(crate) struct PythonIndex {
+pub(crate) struct StoredIndex {
     pub(crate) state: PathBuf,
     pub(crate) id: String,
 }
@@ -23,7 +23,7 @@ pub(super) fn encode_stamp(s: Stamp) -> Result<Vec<u8>> {
             .and_then(|n| n.checked_add(remainder))
             .context("file timestamp overflow")
     };
-    PythonFingerprint {
+    StoredFingerprint {
         dev: s.dev,
         ino: s.ino,
         size: s.size,
@@ -33,9 +33,9 @@ pub(super) fn encode_stamp(s: Stamp) -> Result<Vec<u8>> {
     .encode()
 }
 
-impl PythonIndex {
+impl StoredIndex {
     pub(super) fn load(&self, root: &Path, key: &ShareKey) -> Result<Index> {
-        let store = PythonStore::open(&self.state)?;
+        let store = SqliteStore::open(&self.state)?;
         let public = store
             .setting::<String>(&format!("public:{}", self.id))?
             .map(|text| {
@@ -57,7 +57,7 @@ impl PythonIndex {
                 .stamp
                 .as_deref()
                 .map(|bytes| -> Result<_> {
-                    let f = PythonFingerprint::decode(bytes)?;
+                    let f = StoredFingerprint::decode(bytes)?;
                     let mode = open_share_file(root, &path)
                         .ok()
                         .and_then(|file| file.metadata().ok())
@@ -124,7 +124,7 @@ impl PythonIndex {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut db = PythonStore::open(&self.state)?;
+        let mut db = SqliteStore::open(&self.state)?;
         if let Some(public) = index.public {
             db.put_settings(&[(
                 &format!("public:{}", self.id),

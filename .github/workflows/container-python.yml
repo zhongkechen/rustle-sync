@@ -6,6 +6,7 @@ on:
     paths:
       - 'python/**'
       - 'assets/**'
+      - 'storage/**'
       - '.dockerignore'
       - 'containers/python.Dockerfile'
       - 'containers/smoke.sh'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'python/**'
       - 'assets/**'
+      - 'storage/**'
       - '.dockerignore'
       - 'containers/python.Dockerfile'
       - 'containers/smoke.sh'

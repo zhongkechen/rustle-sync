@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 
 use crate::bencode::{decode, dict, encode, Value, MAX_RECORD};
 use crate::crypto::ShareKey;
-use crate::daemon::python_store::{FileRow, PythonFingerprint, PythonStore};
+use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 use crate::transfer::validate_info;
 
 use super::{entry_path, save, Folder, Index};
@@ -20,7 +20,7 @@ const LOCK: &str = "active.lock";
 pub(crate) struct Pieces {
     directory: PathBuf,
     _lease: File,
-    python: Option<(super::PythonIndex, Option<super::Stamp>)>,
+    stored: Option<(super::StoredIndex, Option<super::Stamp>)>,
 }
 
 pub(super) struct Partial {
@@ -32,16 +32,16 @@ pub(super) struct Partial {
 
 impl Pieces {
     pub(crate) fn metadata(&self, entry: &Value, info: &Value) -> Result<()> {
-        if let Some((python, baseline)) = &self.python {
+        if let Some((stored, baseline)) = &self.stored {
             let row = FileRow {
                 path: crate::crypto::read_path(entry.field("main")?.field("path")?)?.join(&b'/'),
                 entry: encode(entry),
                 info: Some(encode(info)),
                 stamp: baseline
-                    .map(super::python_index::encode_stamp)
+                    .map(super::stored_index::encode_stamp)
                     .transpose()?,
             };
-            return PythonStore::open(&python.state)?.put_partial(&python.id, &row);
+            return SqliteStore::open(&stored.state)?.put_partial(&stored.id, &row);
         }
         let record = encode(&dict([("entry", entry.clone()), ("info", info.clone())]));
         let path = self.directory.join(RECORD);
@@ -52,7 +52,7 @@ impl Pieces {
     }
 
     fn path(&self, index: usize) -> PathBuf {
-        self.directory.join(if self.python.is_some() {
+        self.directory.join(if self.stored.is_some() {
             index.to_string()
         } else {
             format!("{index:08x}")
@@ -165,7 +165,7 @@ impl Pieces {
 
 impl Folder {
     fn partial_root(&self) -> Result<PathBuf> {
-        if let Some(portable) = &self.python {
+        if let Some(portable) = &self.stored {
             return Ok(portable.state.join("pieces").join(&portable.id));
         }
         let stem = self
@@ -183,7 +183,7 @@ impl Folder {
         initial: Option<super::Stamp>,
     ) -> Result<Option<Pieces>> {
         let directory = self.partial_root()?.join(hex::encode(entry.data("sig")?));
-        if self.python.is_some() {
+        if self.stored.is_some() {
             for path in [self.partial_root()?, directory.clone()] {
                 if let Ok(meta) = fs::symlink_metadata(path) {
                     ensure!(meta.is_dir(), "incompatible shared piece directory");
@@ -204,7 +204,7 @@ impl Folder {
             Ok(()) => Ok(Some(Pieces {
                 directory,
                 _lease: lease,
-                python: self.python.clone().map(|db| (db, initial)),
+                stored: self.stored.clone().map(|db| (db, initial)),
             })),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error.into()),
@@ -250,9 +250,9 @@ impl Folder {
         &self,
         index: &Index,
     ) -> Result<Vec<(crate::crypto::RelativePath, Partial)>> {
-        if let Some(portable) = &self.python {
+        if let Some(portable) = &self.stored {
             let mut sources = Vec::new();
-            let db = PythonStore::open(&portable.state)?;
+            let db = SqliteStore::open(&portable.state)?;
             if index.public.is_none() {
                 return Ok(sources);
             }
@@ -260,22 +260,22 @@ impl Folder {
                 let mut entry = decode(&row.entry)?;
                 self.key.verify_entry(index.public.as_ref(), &entry)?;
                 let path = entry_path(&entry, &self.key)?;
-                ensure!(path.join(&b'/') == row.path, "Python partial path mismatch");
+                ensure!(path.join(&b'/') == row.path, "stored partial path mismatch");
                 if let Some(record) = index.entries.get(&path) {
                     if !super::newer(&entry, &record.entry, &self.key)? {
                         continue;
                     }
                 }
                 if let Some(bytes) = row.stamp {
-                    let expected = PythonFingerprint::decode(&bytes)?;
+                    let expected = StoredFingerprint::decode(&bytes)?;
                     let current = super::open_share_file(&self.root, &path)
                         .ok()
                         .and_then(|file| file.metadata().ok())
                         .map(|meta| super::stamp(&meta))
-                        .map(super::python_index::encode_stamp)
+                        .map(super::stored_index::encode_stamp)
                         .transpose()?
                         .as_deref()
-                        .map(PythonFingerprint::decode)
+                        .map(StoredFingerprint::decode)
                         .transpose()?;
                     if current != Some(expected) {
                         continue;
@@ -284,7 +284,7 @@ impl Folder {
                 let info = decode(
                     row.info
                         .as_deref()
-                        .context("missing Python partial metadata")?,
+                        .context("missing shared partial metadata")?,
                 )?;
                 let (size, length) = validate_info(&info, &entry, &self.key)?;
                 let directory = self.partial_root()?.join(hex::encode(entry.data("sig")?));
