@@ -6,6 +6,8 @@ English | [简体中文](development.zh-CN.md)
 
 Run `python3 -m pip install -e ./python` from the repository root to install in editable mode.
 
+Edit shared Web UI assets in the repository-root [`assets/`](../assets/) directory. Both implementations link to it from their source trees and bundle the assets in their distributions. For development on Windows, clone with Git symlink support enabled.
+
 | Area | Source |
 | --- | --- |
 | Manifests, downloads, and resuming transfers | [manifest.py](../python/rustle_sync/manifest.py), [download.py](../python/rustle_sync/download.py), [resume.py](../python/rustle_sync/resume.py) |
