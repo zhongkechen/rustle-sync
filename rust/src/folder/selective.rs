@@ -119,15 +119,22 @@ fn marker_name(path: &RelativePath) -> RelativePath {
 }
 
 impl Folder {
-    fn marker_tag(&self) -> [u8; 64] {
+    fn marker_tag_for(&self, id: &str) -> [u8; 64] {
         let mut digest = Sha256::new();
         digest.update(self.peer);
         digest.update(b":");
-        digest.update(hex::encode(&self.key.share));
+        digest.update(id.as_bytes());
         hex::encode(digest.finalize())
             .into_bytes()
             .try_into()
             .unwrap()
+    }
+
+    fn marker_tag(&self) -> [u8; 64] {
+        match &self.stored {
+            Some(stored) => self.marker_tag_for(&stored.id),
+            None => self.marker_tag_for(&hex::encode(&self.key.share)),
+        }
     }
 
     pub(super) fn remove_owned_marker(&self, path: &RelativePath) -> Result<()> {
@@ -139,7 +146,8 @@ impl Folder {
             Err(_) => return Ok(()),
         };
         if let Some((tag, expected)) = read_marker(&parent, name) {
-            if tag == self.marker_tag()
+            if (tag == self.marker_tag()
+                || tag == self.marker_tag_for(&hex::encode(&self.key.share)))
                 && parent.status(name)?.as_ref().map(stamp) == Some(expected)
             {
                 match unix::unlinkat(&parent.0, OsStr::from_bytes(name), unix::AtFlags::empty()) {

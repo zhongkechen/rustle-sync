@@ -2,6 +2,7 @@
 """Direct v1 disk checks plus bidirectional daemon handoff for service features."""
 
 import argparse
+from hashlib import sha256
 import json
 import sqlite3
 from pathlib import Path
@@ -9,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from rustle_sync.advanced_acl import verify_document
 from rustle_sync.codec import decode
+from rustle_sync.protocol import StandardKey
 
 from advanced import absent_through
 from client_adapters import LOOPBACK, RustleAdapter
@@ -291,14 +293,82 @@ def exercise_diagnostics(first, second):
 
 
 
+
+def exercise_placeholders(first, second):
+    with TemporaryDirectory(prefix="rustle-marker-handoff-") as tmp:
+        root = Path(tmp)
+        receiver = RustleAdapter(first, "receiver", root / "receiver", *allocate_ports(2))
+        owner = RustleAdapter(first, "owner", root / "owner", *allocate_ports(2))
+        names = ("ordinary", "legacy-rust", "edited", "foreign")
+        try:
+            owner.start(10)
+            receiver.start(10)
+            pid = receiver.http("GET", "client")["peerid"]
+            share = owner.add("ab")
+            folder = receiver.http("POST", "folders", {
+                "path": str(receiver.share), "secret": share["read_key"],
+                "selectivesync": True, "searchlan": False, "searchdht": False,
+                "usetracker": False, "relay": False,
+            })
+            fid = folder["id"]
+            route = f"folders/{fid}/prefs"
+            receiver.http("PATCH", route, {"placeholders": True})
+            receiver.connect(fid, owner)
+            for name in names:
+                (owner.share / name).write_bytes(b"selective file not kept locally")
+            markers = {name: receiver.share / (name + ".rsls") for name in names}
+            wait_for("placeholders before restart", 15,
+                     lambda: all(marker.is_file() for marker in markers.values()))
+            receiver.stop()
+
+            tag = sha256(bytes.fromhex(pid) + b":" + fid.encode("utf-8")).hexdigest().encode()
+            share_id = StandardKey(share["read_key"]).share
+            old_tag = sha256(bytes.fromhex(pid) + b":" + share_id.hex().encode()).hexdigest().encode()
+            marker_bytes = markers["ordinary"].read_bytes()
+            # Simulate an unchanged marker written by a pre-fix Rust daemon.
+            markers["legacy-rust"].write_bytes(marker_bytes[:-65] + old_tag + b"\n")
+            preserved = {
+                "edited": marker_bytes + b"user contents\n",
+                "foreign": marker_bytes[:-65] + b"f" * 64 + b"\n",
+            }
+            for name, payload in preserved.items():
+                markers[name].write_bytes(payload)
+            older_suffix = receiver.share / "legacy-rust.rustlelink"
+            older_suffix.write_bytes(marker_bytes)
+
+            receiver.command = second
+            receiver.start(10)
+            assert receiver.http("GET", route)["placeholders"]
+            receiver.http("PATCH", route, {"placeholders": False})
+            assert not receiver.http("GET", route)["placeholders"]
+            wait_for("unchanged owned placeholders to be removed", 10,
+                     lambda: not markers["ordinary"].exists() and not markers["legacy-rust"].exists())
+            assert marker_bytes.endswith(tag + b"\n"), "writer used a non-v1 ownership tag"
+            for name, payload in preserved.items():
+                assert markers[name].read_bytes() == payload
+            assert older_suffix.read_bytes() == marker_bytes
+
+            receiver.stop()
+            receiver.command = first
+            receiver.start(10)
+            assert receiver.http("GET", "client")["peerid"] == pid
+            assert not receiver.http("GET", route)["placeholders"]
+            assert not markers["ordinary"].exists() and not markers["legacy-rust"].exists()
+            for name, payload in preserved.items():
+                assert markers[name].read_bytes() == payload
+        finally:
+            receiver.stop()
+            owner.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True)
     parser.add_argument("--rust", required=True)
-    parser.add_argument("--feature", choices=("F", "master", "jobs", "advanced", "diagnostics"), action="append")
+    parser.add_argument("--feature", choices=("F", "master", "jobs", "advanced", "diagnostics", "placeholders"), action="append")
     args = parser.parse_args()
     py, rs = command_prefix(args.python), command_prefix(args.rust)
-    for feature in args.feature or ("F", "master", "jobs", "advanced", "diagnostics"):
+    for feature in args.feature or ("F", "master", "jobs", "advanced", "diagnostics", "placeholders"):
         for label, first, second in (("Python→Rust→Python", py, rs), ("Rust→Python→Rust", rs, py)):
             if feature == "jobs":
                 exercise_jobs(first, second)
@@ -306,6 +376,8 @@ def main():
                 exercise_advanced(first, second)
             elif feature == "diagnostics":
                 exercise_diagnostics(first, second)
+            elif feature == "placeholders":
+                exercise_placeholders(first, second)
             else:
                 exercise(first, second, feature)
             print(f"{feature} {label}: disk and handoff checks passed", flush=True)

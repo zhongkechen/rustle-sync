@@ -27,6 +27,8 @@ def read_marker(root, path):
             if status.st_size != expected:
                 return None
             data = file.read(expected + 1)
+            if os.fstat(file.fileno()).st_ctime_ns != status.st_ctime_ns:
+                return None
     except (OSError, ValueError):
         return None
     tag = data[len(HEADER):-1]
@@ -61,12 +63,12 @@ def create_marker(root, path, tag):
         pass
 
 
-def remove_marker(root, path, tag):
+def remove_marker(root, path, *tags):
     """Remove only an unchanged marker owned by this folder."""
     if not path[-1].endswith(SUFFIX):
         return False
     marker = read_marker(root, path)
-    if marker is None or marker[0] != tag:
+    if marker is None or marker[0] not in tags:
         return False
     with suppress(OSError):
         with open_directory(root, path[:-1]) as directory:
