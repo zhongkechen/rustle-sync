@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Invitation creation must leave unrelated shared-volume settings alone."""
+
+from contextlib import closing
+import json
+import sqlite3
+
+from client_adapters import LOOPBACK
+from compat import allocate_ports
+from fixtures import DaemonTestCase
+from profiles import requires_version
+
+
+class AdvancedInviteConfigTests(DaemonTestCase):
+    @requires_version("rustle")
+    def test_advanced_invite_preserves_folder_config_through_handoff(self):
+        first = self.peer_cli_command or self.command
+        node = self.start_node("invite-owner", command=first)
+        identity = node.http("GET", "client")["peerid"]
+        fid = node.control("advanced_create")["id"]
+        node.http("PATCH", f"folders/{fid}", {"name": "Custom owner display name"})
+        ports = allocate_ports(2)
+        for port in ports:
+            node.http("POST", f"folders/{fid}/knownhosts", {"host": LOOPBACK, "port": port})
+
+        db_uri = (node.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro"
+
+        def folder_config():
+            with closing(sqlite3.connect(db_uri, uri=True)) as db:
+                [(raw,)] = db.execute("SELECT config FROM folders WHERE id=?", (fid,))
+                return json.loads(raw)
+
+        original = folder_config()
+        self.assertEqual(original["name"], "Custom owner display name")
+        self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])
+
+        for command in (self.command, first):
+            node.stop()
+            node.command = command
+            node.start(10)
+            self.assertEqual(node.http("GET", "client")["peerid"], identity)
+            self.assertTrue(node.control("advanced_invite", id=fid)["invite"])
+            self.assertEqual(folder_config(), original, "invitation rewrote folder configuration")
+
+        self.assertEqual(node.http("GET", f"folders/{fid}")["name"], original["name"])

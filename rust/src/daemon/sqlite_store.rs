@@ -453,6 +453,7 @@ impl SqliteStore {
         id: &str,
         config: Value,
         mut data: BValue,
+        authenticated_owner: Option<&str>,
     ) -> Result<()> {
         ensure!(
             valid_folder_id(id) && id != MASTER_ID && !id.starts_with("__job_"),
@@ -489,23 +490,37 @@ impl SqliteStore {
                 row.get(0)
             })
             .optional()?;
-        let mut saved: serde_json::Map<String, Value> = prior_config
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-            .unwrap_or_default();
-        ensure!(
-            prior_config.is_none() || prior.is_some(),
-            "advanced registration ID collision"
-        );
-        saved.extend(
-            config
-                .as_object()
-                .context("invalid advanced folder config")?
-                .clone(),
-        );
-        tx.execute("INSERT INTO folders VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET config=excluded.config",
-                   params![id, serde_json::to_string(&saved)?])?;
+        match prior_config {
+            None => {
+                tx.execute(
+                    "INSERT INTO folders VALUES (?1,?2)",
+                    params![id, serde_json::to_string(&config)?],
+                )?;
+            }
+            Some(prior_config) => {
+                ensure!(prior.is_some(), "advanced registration ID collision");
+                // Invitations and membership updates do not own the general
+                // folder configuration. Change hosts only on successful
+                // enrollment, retaining all existing fallbacks in order.
+                if let Some(owner) = authenticated_owner {
+                    let mut saved: serde_json::Map<String, Value> =
+                        serde_json::from_str(&prior_config)?;
+                    let mut hosts: Vec<String> = saved
+                        .get("hosts")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_default();
+                    hosts.retain(|host| host != owner);
+                    hosts.insert(0, owner.to_owned());
+                    saved.insert("hosts".to_owned(), serde_json::to_value(hosts)?);
+                    tx.execute(
+                        "UPDATE folders SET config=?2 WHERE id=?1",
+                        params![id, serde_json::to_string(&saved)?],
+                    )?;
+                }
+            }
+        }
         tx.execute("INSERT INTO advanced_shares VALUES (?1,?2) ON CONFLICT(folder) DO UPDATE SET data=excluded.data",
                    params![id, encode(&data)])?;
         tx.commit()?;
