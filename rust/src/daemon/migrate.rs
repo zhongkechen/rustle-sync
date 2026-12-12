@@ -22,12 +22,11 @@ use crate::decrypt::database::{
     ensure_stopped, fields, has_table, number, open, value_bytes, Field,
 };
 use crate::folder::{
-    entry_path, open_share_file, save, stamp, visible_name, Folder, ImportedRecord, Preferences,
-    Stamp,
+    entry_path, open_share_file, stamp, visible_name, Folder, ImportedRecord, Preferences, Stamp,
 };
 use crate::transfer::{content_hash, validate_info};
 
-use super::{Config, Registration, Settings, State};
+use super::{sqlite_store::SqliteStore, Config, Registration, Settings, State};
 
 type Report = BTreeMap<&'static str, usize>;
 type IndexFields<'a> = BTreeMap<u8, Field<'a>>;
@@ -107,7 +106,8 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(work.join("folders"))?;
+        .create(&work)?;
+    let mut store = SqliteStore::initialize(&work)?;
     let mut old_paths = BTreeSet::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut folder_ids = BTreeSet::new();
@@ -188,7 +188,6 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
             count(&mut report, "selective_folders_need_review");
         }
         let database = index_location(&source, &root, folder, &key, source_id)?;
-        let index = hex::encode(random::<16>());
         let hosts = startup
             .get("known_hosts")
             .map(super::master::known_hosts)
@@ -211,33 +210,32 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                     .and_then(|fields| fields.data("pub_key").ok())
                     .and_then(|value| key.verify_public(value))
             });
+        let registration = Registration {
+            local_id: Some(source_id.to_string()),
+            path: root.clone(),
+            secret: secret.to_owned(),
+            hosts,
+            name,
+            disconnected: false,
+            job: None,
+            master: false,
+            prefs,
+        };
+        next.folders.insert(share_id, registration.clone());
+        store.save_v1(&next)?;
         if let Some(public) = public {
-            let folder = Folder::new(
-                root.clone(),
+            let folder = super::open_registration(
+                &work,
+                &registration,
                 key,
-                work.join("folders").join(&index),
                 peer,
                 false,
-                prefs.clone(),
+                registration.prefs.clone(),
             )?;
             import_index(&folder, &database, public, &mut report)?;
         } else {
             count(&mut report, "folders_without_verification_key");
         }
-        next.folders.insert(
-            share_id,
-            Registration {
-                path: root.clone(),
-                secret: secret.to_owned(),
-                index,
-                hosts,
-                name,
-                disconnected: false,
-                job: None,
-                master: false,
-                prefs,
-            },
-        );
         roots.push(root);
         count(&mut report, "folders");
     }
@@ -249,7 +247,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
         mappings.keys().all(|source| old_paths.contains(source)),
         "a --map source path is not present in the stopped state"
     );
-    save(&work.join("state.json"), &serde_json::to_vec(&next)?)?;
+    drop(store);
     if !options.dry_run {
         check_output(&output)?;
         fs::rename(&work, &output)?;
@@ -588,7 +586,16 @@ fn import_entry(
             "existing file differs from the indexed predecessor"
         );
     }
-    import_pieces(folder, path, row, &entry, &info, (size, length), report)?;
+    import_pieces(
+        folder,
+        path,
+        row,
+        &entry,
+        &info,
+        (size, length),
+        before,
+        report,
+    )?;
     count(report, "partial_files");
     Ok((None, before, number(row, 0x0e, Some(0))? != 0))
 }
@@ -663,9 +670,12 @@ fn import_pieces(
     entry: &Value,
     info: &Value,
     (size, length): (usize, usize),
+    predecessor: Option<Stamp>,
     report: &mut Report,
 ) -> Result<()> {
-    let cache = folder.piece_store(entry)?.context("import cache in use")?;
+    let cache = folder
+        .piece_store(entry, predecessor)?
+        .context("import cache in use")?;
     cache.metadata(entry, info)?;
     let parts = path
         .iter()

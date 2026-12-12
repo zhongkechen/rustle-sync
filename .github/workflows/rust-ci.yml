@@ -15,7 +15,7 @@ jobs:
   rust-compatibility:
     name: Rust daemon with a Python peer
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,3 +43,23 @@ jobs:
           fi
           python e2e/run.py --profile all \
             --target "$PWD/rust/target/debug/rustle-sync" --peer "$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+      - name: Verify Python SQLite and private-key format interoperability
+        run: '"$RUNNER_TEMP/rustle-peer/bin/python" e2e/python_state_db.py'
+      - name: Assert the on-disk state format directly
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_files.py \
+            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
+            --rust "$PWD/rust/target/debug/rustle-sync"
+      - name: Verify same-volume v1 handoff for standard shares
+        shell: bash
+        run: |
+          python e2e/state_handoff.py \
+            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
+            --rust "$PWD/rust/target/debug/rustle-sync"
+      - name: Verify advanced feature v1 handoff without opt-in
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_feature_handoff.py \
+            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
+            --rust "$PWD/rust/target/debug/rustle-sync"

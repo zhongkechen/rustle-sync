@@ -657,7 +657,7 @@ impl Session {
                 let Some(incoming) = folder.begin(&entry)? else {
                     continue;
                 };
-                let Some(cache) = folder.piece_store(&entry)? else {
+                let Some(cache) = folder.piece_store(&entry, incoming.baseline())? else {
                     continue;
                 };
                 let Some(info) = transfer::download_cached(self, &entry, &folder.key, &cache)?

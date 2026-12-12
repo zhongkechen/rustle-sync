@@ -29,6 +29,8 @@ use crate::wire::{Credential, PeerId};
 
 mod archive;
 mod partial;
+mod stored_index;
+pub(crate) use stored_index::StoredIndex;
 mod selective;
 mod streams;
 
@@ -68,17 +70,6 @@ pub(crate) fn visible_name(name: &[u8]) -> bool {
         && !name.starts_with(b".rustle-sync-")
         && !name.ends_with(b".!sync")
         && !name.ends_with(b".bts")
-}
-
-pub(crate) fn read_replica_entries(
-    index: &Path,
-    storage_key: &ShareKey,
-) -> Result<Vec<(Value, Option<Value>)>> {
-    Ok(Index::load(index, storage_key)?
-        .entries
-        .into_values()
-        .map(|record| (record.entry, record.info))
-        .collect())
 }
 
 pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
@@ -172,7 +163,7 @@ impl Stamp {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Record {
     entry: Value,
     stamp: Option<Stamp>,
@@ -494,9 +485,10 @@ pub(crate) struct Folder {
     pub(crate) last_sync: AtomicI64,
     extended_attributes: bool,
     prefs: RwLock<Preferences>,
-    storage: PathBuf,
+    cli_cache: Option<PathBuf>,
     peer: PeerId,
     index: Mutex<Index>,
+    stored: Option<StoredIndex>,
 }
 
 struct ApplyPlan {
@@ -508,6 +500,12 @@ struct ApplyPlan {
 }
 
 pub(crate) struct Incoming(ApplyPlan);
+
+impl Incoming {
+    pub(crate) fn baseline(&self) -> Option<Stamp> {
+        self.0.initial
+    }
+}
 
 pub(crate) struct ImportedRecord {
     pub(crate) entry: Value,
@@ -533,9 +531,34 @@ impl Folder {
             last_sync: AtomicI64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
-            storage,
+            cli_cache: Some(storage),
             peer,
             index,
+            stored: None,
+        })
+    }
+
+    pub(crate) fn new_stored(
+        root: PathBuf,
+        key: ShareKey,
+        peer: PeerId,
+        extended_attributes: bool,
+        prefs: Preferences,
+        stored: StoredIndex,
+    ) -> Result<Self> {
+        let index = Mutex::new(stored.load(&root, &key)?);
+        OpenDirectory::root(&root)?;
+        Ok(Self {
+            root,
+            key,
+            active: AtomicBool::new(true),
+            last_sync: AtomicI64::new(0),
+            extended_attributes,
+            prefs: RwLock::new(prefs),
+            cli_cache: None,
+            peer,
+            index,
+            stored: Some(stored),
         })
     }
 
@@ -634,7 +657,15 @@ impl Folder {
 
     fn update(&self, index: &mut Index, next: Index) -> Result<()> {
         ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
-        next.save(&self.storage)?;
+        if let Some(stored) = &self.stored {
+            stored.save(&self.key, index, &next)?;
+        } else {
+            next.save(
+                self.cli_cache
+                    .as_deref()
+                    .context("missing one-shot index path")?,
+            )?;
+        }
         *index = next;
         Ok(())
     }
@@ -820,6 +851,7 @@ impl Folder {
             return Upload::partial(
                 source.directory,
                 source.have,
+                self.stored.is_some(),
                 source.info,
                 &source.entry,
                 &self.key,

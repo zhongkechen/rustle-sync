@@ -1,0 +1,1 @@
+../../docs/spec/storage-v1.sql

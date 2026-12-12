@@ -6,6 +6,7 @@ WORKDIR /src/rust
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/src/ ./src/
 COPY assets/ ./assets/
+COPY docs/spec/storage-v1.sql ./src/daemon/storage_schema.sql
 RUN cargo build --locked --release --bin rustle-sync
 
 FROM debian:bookworm-slim

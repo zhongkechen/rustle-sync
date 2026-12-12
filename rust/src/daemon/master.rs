@@ -15,7 +15,7 @@ use tiny_http::Method;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value};
 use crate::crypto::{random, ShareKey};
-use crate::folder::{now, visible_name, Folder, OpenDirectory, Preferences};
+use crate::folder::{now, visible_name, OpenDirectory, Preferences};
 
 use super::{folder_view, KnownHost, Node, NotFound, Registered, Registration, RequestError};
 
@@ -144,20 +144,11 @@ impl Node {
                 &[],
             )?;
         }
-        let index = hex::encode(random::<16>());
         let prefs = Preferences {
             deletetotrash: false,
             ..self.folder_defaults.clone()
         }
         .update(body)?;
-        let folder = Arc::new(Folder::new(
-            path.clone(),
-            key,
-            self.storage.join("folders").join(&index),
-            self.peer,
-            false,
-            prefs.clone(),
-        )?);
         let old = next.master.replace(id.clone());
         if let Some(previous) = &old {
             next.folders.remove(previous);
@@ -168,21 +159,27 @@ impl Node {
             .map(known_hosts)
             .transpose()?
             .unwrap_or_default();
-        next.folders.insert(
-            id.clone(),
-            Registration {
-                path,
-                index,
-                name,
-                secret: folder.key.text.clone(),
-                hosts,
-                prefs,
-                disconnected: false,
-                job: None,
-                master: true,
-            },
-        );
+        let entry = Registration {
+            local_id: Some(super::sqlite_store::MASTER_ID.into()),
+            path,
+            name,
+            secret: key.text.clone(),
+            hosts,
+            prefs: prefs.clone(),
+            disconnected: false,
+            job: None,
+            master: true,
+        };
+        next.folders.insert(id.clone(), entry.clone());
         self.persist(&next)?;
+        let folder = Arc::new(super::open_registration(
+            &self.storage,
+            &entry,
+            key,
+            self.peer,
+            false,
+            prefs,
+        )?);
         registered.persisted = next;
         if let Some(previous) = old {
             if let Some(folder) = registered.folders.remove(&previous) {
@@ -315,13 +312,17 @@ impl Node {
             &folder_advertisement(registration, true),
             &["time"],
         )?;
+        let local_id = registration
+            .local_id
+            .clone()
+            .context("missing v1 folder ID")?;
         let mut next = registered.persisted.clone();
         next.folders.remove(id);
         self.persist(&next)?;
         registered.persisted = next;
         self.stop_removed_folder(registered, id);
         self.wake_sync();
-        Ok(json!({"id": id, "removed": true}))
+        Ok(json!({"id": local_id, "removed": true}))
     }
 
     fn stop_removed_folder(&self, registered: &mut Registered, id: &str) {
@@ -395,34 +396,30 @@ impl Node {
             let mut prefs = master.prefs.clone();
             prefs.selective = settings.default_sync == 1 && key.kind != b'F';
             prefs.deletetotrash = true;
-            let index = hex::encode(random::<16>());
-            let secret = key.text.clone();
+            let entry = Registration {
+                local_id: Some((u64::from_le_bytes(random()) >> 1).to_string()),
+                path,
+                name,
+                secret: key.text.clone(),
+                hosts: master.hosts.clone(),
+                prefs: prefs.clone(),
+                disconnected,
+                job: None,
+                master: false,
+            };
             if !disconnected {
-                fs::create_dir_all(&path)?;
-                let folder = Folder::new(
-                    path.clone(),
+                fs::create_dir_all(&entry.path)?;
+                let folder = super::open_registration(
+                    &self.storage,
+                    &entry,
                     key,
-                    self.storage.join("folders").join(&index),
                     self.peer,
                     self.extended_attributes,
-                    prefs.clone(),
+                    prefs,
                 )?;
                 new_folders.insert(share.clone(), Arc::new(folder));
             }
-            next.folders.insert(
-                share,
-                Registration {
-                    path,
-                    index,
-                    name,
-                    secret,
-                    hosts: master.hosts.clone(),
-                    prefs,
-                    disconnected,
-                    job: None,
-                    master: false,
-                },
-            );
+            next.folders.insert(share, entry);
         }
         if next.folders.keys().ne(registered.persisted.folders.keys()) {
             let stopped: Vec<_> = registered
