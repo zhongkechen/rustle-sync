@@ -102,6 +102,21 @@ def read_xattr(target, attr_name):
     return value if value else None
 
 
+def confirms_xattr_absence(root, parent, attr_name):
+    """Confirm an attribute is absent, not just unavailable for inspection."""
+    if not hasattr(os, "getxattr") or not safe_name(attr_name):
+        return False
+    try:
+        with open_source(root, parent) as file:
+            try:
+                return not os.getxattr(file.fileno(), attr_name)
+            except OSError as error:
+                return error.errno == errno.ENODATA
+    except (OSError, ValueError):
+        # The file may have changed since the scan, or may not be readable.
+        return False
+
+
 def write_xattr(target, attr_name, value):
     """Set a non-empty xattr on `target` without following symlinks. Returns False if unsupported."""
     if not hasattr(os, "setxattr") or not safe_name(attr_name) or not value:

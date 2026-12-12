@@ -133,6 +133,39 @@ fn attribute(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Enumeration may omit names or fail on a mount that cannot currently expose xattrs.
+pub(super) fn confirms_attribute_absence(
+    root: &OpenDirectory,
+    path: &RelativePath,
+    query: &impl Fn(&File, &std::ffi::OsStr) -> rustix::io::Result<usize>,
+) -> Result<bool> {
+    let (attribute, parents) = path.split_last().context("missing attribute name")?;
+    let (file_name, ancestors) = parents.split_last().context("missing attribute parent")?;
+    let mut directory = None;
+    for part in ancestors {
+        match directory.as_ref().unwrap_or(root).child(part, false) {
+            Ok(child) => directory = Some(child),
+            Err(error) if super::missing_parent(&error) => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    let directory = directory.as_ref().unwrap_or(root);
+    if !directory
+        .status(file_name)?
+        .is_some_and(|status| status.is_file())
+    {
+        return Ok(true);
+    }
+    // A failed open (including a race with removal) is not a successful observation.
+    let Ok(file) = directory.open_file(file_name) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        query(&file, std::ffi::OsStr::from_bytes(attribute)),
+        Ok(0) | Err(Errno::NODATA)
+    ))
+}
+
 fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>> {
     let count = match unix::flistxattr_query(file) {
         Ok(count) if count > 0 => count,
@@ -374,3 +407,78 @@ impl Folder {
 }
 
 use std::os::unix::ffi::OsStrExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ShareKey;
+    use crate::folder::Preferences;
+    use std::ffi::OsStr;
+    use std::fs;
+
+    #[test]
+    fn failed_attribute_probe_does_not_publish_deletion() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("share");
+        fs::create_dir_all(root.join(".sync"))?;
+        fs::write(root.join(".sync/StreamsList"), b"user.fixture\n")?;
+        fs::write(root.join("note"), b"unchanged")?;
+        let file = File::open(root.join("note"))?;
+        let name = OsStr::new("user.fixture");
+        unix::fsetxattr(&file, name, b"metadata", XattrFlags::empty())?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let index = tmp.path().join("index");
+        let make_folder = || {
+            Folder::new(
+                root.clone(),
+                ShareKey::parse(&key.text)?,
+                index.clone(),
+                [42; 20],
+                true,
+                Preferences::default(),
+            )
+        };
+        let folder = make_folder()?;
+        folder.scan()?;
+        let path = vec![b"note".to_vec(), b"user.fixture".to_vec()];
+        let original = folder.index.lock().unwrap().entries[&path].entry.clone();
+        drop(folder);
+        let folder = make_folder()?;
+
+        // Simulate an enumeration that omits an attribute and a direct probe
+        // that cannot establish absence. The subsequent real probe sees ENODATA.
+        unix::fremovexattr(&file, name)?;
+        fs::write(root.join("new-file"), b"alive")?;
+        for observed in [
+            Err(Errno::PERM),
+            Err(Errno::OPNOTSUPP),
+            Err(Errno::IO),
+            Ok(8),
+        ] {
+            let queried = std::cell::Cell::new(false);
+            folder.scan_with_attribute_query(|_, name| {
+                assert_eq!(name, OsStr::new("user.fixture"));
+                // The closure must be observed even if all test data is cached.
+                queried.set(true);
+                observed
+            })?;
+            assert!(queried.get());
+            assert!(folder.index.lock().unwrap().entries[&path].entry == original);
+        }
+        assert!(folder
+            .index
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&vec![b"new-file".to_vec()]));
+        folder.scan()?;
+        assert_eq!(
+            folder.index.lock().unwrap().entries[&path]
+                .entry
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+}

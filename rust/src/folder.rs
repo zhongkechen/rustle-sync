@@ -695,6 +695,13 @@ impl Folder {
     }
 
     pub(crate) fn scan(&self) -> Result<()> {
+        self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
+    }
+
+    fn scan_with_attribute_query(
+        &self,
+        query: impl Fn(&File, &OsStr) -> rustix::io::Result<usize>,
+    ) -> Result<()> {
         if !self.running() {
             return Ok(());
         }
@@ -727,7 +734,8 @@ impl Folder {
                 || logical.num("state")? != 1
                 || (is_attribute
                     && (!streams.includes(path.last().context("attribute name is missing")?)
-                        || rules.excludes(&path[..path.len() - 1])))
+                        || rules.excludes(&path[..path.len() - 1])
+                        || !streams::confirms_attribute_absence(&root, &path, &query)?))
             {
                 continue;
             }

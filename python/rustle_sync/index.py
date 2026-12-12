@@ -29,7 +29,7 @@ from .pieces import PieceCache
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .protocol import StandardKey
 from .store import FileRecord
-from .streams import StreamRules, list_xattrs, read_xattr, remove_xattr, write_xattr
+from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
 from .tree import Tree, is_sync_path, newer
 
 
@@ -329,8 +329,14 @@ class Folder:
                             or not stream_rules.includes(disk_p[-1]) or not self.visible_entry(disk_p, 5)):
                         continue
                     parent_target = destination(root, disk_p[:-1])
-                    if parent_target.is_file() and not parent_target.is_symlink():
-                        if read_xattr(parent_target, disk_p[-1]) is not None:
+                    try:
+                        parent_status = parent_target.lstat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        pass
+                    else:
+                        if stat.S_ISREG(parent_status.st_mode) and not confirms_xattr_absence(
+                            root, disk_p[:-1], disk_p[-1]
+                        ):
                             continue
                     main = self.local_version(disk_p, None, partials.get(wire_p, previous), deletion=True)
                     wire_main = encrypt_manifest_main(main, enc_key) if enc_key is not None else main
