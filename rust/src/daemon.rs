@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::crypto::{random, read_path, sha1, ShareKey};
-use crate::folder::{display_path, save, visible_name, Folder, Preferences};
+use crate::folder::{display_path, visible_name, Folder, Preferences};
 use crate::lan::Lan;
 use crate::peer::Session;
 use crate::rate::Rates;
@@ -38,6 +38,7 @@ mod master;
 mod migrate;
 mod nat;
 mod settings;
+pub(crate) mod sqlite_store;
 mod watch;
 mod web;
 
@@ -261,7 +262,8 @@ impl From<SocketAddr> for KnownHost {
 struct Registration {
     path: PathBuf,
     secret: String,
-    index: String,
+    #[serde(default)]
+    local_id: Option<String>,
     hosts: Vec<KnownHost>,
     #[serde(default)]
     name: String,
@@ -294,28 +296,35 @@ struct State {
     master: Option<String>,
 }
 
-pub(crate) fn replica_index(state: &Path, key: &ShareKey) -> Result<(PathBuf, ShareKey)> {
-    let root = state.parent().context("missing daemon state directory")?;
-    let persisted: State = serde_json::from_slice(&fs::read(state)?)?;
-    let folder = persisted
-        .folders
-        .get(&hex::encode(&key.share))
-        .context("database has no ciphertext replica for this key")?;
-    let storage_key = ShareKey::parse(&folder.secret)?;
-    ensure!(
-        storage_key.share == key.share && storage_key.kind == b'F',
-        "database has no matching F replica"
-    );
-    ensure!(
-        folder.index.len() == 32 && hex::decode(&folder.index).is_ok(),
-        "invalid replica index ID"
-    );
-    Ok((root.join("folders").join(&folder.index), storage_key))
-}
-
 struct Registered {
     persisted: State,
     folders: BTreeMap<String, Arc<Folder>>,
+}
+
+fn open_registration(
+    storage: &Path,
+    registration: &Registration,
+    key: ShareKey,
+    peer: PeerId,
+    extended: bool,
+    prefs: Preferences,
+) -> Result<Folder> {
+    let root = registration.path.clone();
+    let id = registration
+        .local_id
+        .as_ref()
+        .context("missing v1 folder ID")?;
+    Folder::new_stored(
+        root,
+        key,
+        peer,
+        extended,
+        prefs,
+        crate::folder::StoredIndex {
+            state: storage.to_path_buf(),
+            id: id.clone(),
+        },
+    )
 }
 
 struct Node {
@@ -427,28 +436,7 @@ impl Node {
             compression.threshold > 0,
             "tunnel_compress_delay_size must be positive"
         );
-        let index_path = storage.join("folders");
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(index_path)?;
-        let path = storage.join("state.json");
-        let mut persisted: State = match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data).context("invalid Rust daemon state")?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let state = State {
-                    peer: random(),
-                    paused: false,
-                    settings: Some(settings.clone()),
-                    folders: BTreeMap::new(),
-                    jobs: BTreeMap::new(),
-                    master: None,
-                };
-                save(&path, &serde_json::to_vec(&state)?)?;
-                state
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let mut persisted = sqlite_store::SqliteStore::open(&storage)?.load_v1(settings.clone())?;
         let mut folders = BTreeMap::new();
         for (id, registration) in &persisted.folders {
             let key = ShareKey::parse(&registration.secret)?;
@@ -456,23 +444,20 @@ impl Node {
                 hex::encode(&key.share) == *id,
                 "invalid persisted folder ID"
             );
-            ensure!(
-                registration.index.len() == 32 && hex::decode(&registration.index).is_ok(),
-                "invalid persisted index ID"
-            );
             if registration.disconnected {
                 continue;
             }
-            let folder = Folder::new(
-                registration.path.clone(),
+            let prefs = Preferences {
+                ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
+                ..registration.prefs.clone()
+            };
+            let folder = open_registration(
+                &storage,
+                registration,
                 key,
-                storage.join("folders").join(&registration.index),
                 persisted.peer,
-                extended_attributes,
-                Preferences {
-                    ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
-                    ..registration.prefs.clone()
-                },
+                extended_attributes && registration.user_share(),
+                prefs,
             )?;
             folders.insert(id.clone(), Arc::new(folder));
         }
@@ -496,8 +481,9 @@ impl Node {
             (0.0..=86400.0).contains(&relay_fallback) && (0.0..=86400.0).contains(&direct_upgrade),
             "invalid relay fallback or direct upgrade interval"
         );
+        sqlite_store::SqliteStore::open(&storage)?.save_v1(&persisted)?;
         Ok(Self {
-            diagnostics: Arc::new(diagnostics::Diagnostics::new(&storage)),
+            diagnostics: Arc::new(diagnostics::Diagnostics::new(&storage)?),
             storage,
             directory,
             peer_endpoint,
@@ -566,10 +552,7 @@ impl Node {
     }
 
     fn persist(&self, state: &State) -> Result<()> {
-        save(
-            &self.storage.join("state.json"),
-            &serde_json::to_vec(state)?,
-        )
+        sqlite_store::SqliteStore::open(&self.storage)?.save_v1(state)
     }
 
     fn add(&self, input: &AddFolder) -> Result<Arc<Folder>> {
@@ -655,13 +638,19 @@ impl Node {
                 .to_string_lossy()
                 .into_owned()
         });
+        ensure!(
+            matches!(key.kind, b'A' | b'B' | b'G' | b'H' | b'D' | b'E' | b'F'),
+            "unsupported standard share key"
+        );
         let entry = Registration {
+            local_id: Some(
+                previous
+                    .and_then(|old| old.local_id.clone())
+                    .unwrap_or_else(|| (u64::from_le_bytes(random()) >> 1).to_string()),
+            ),
             path: root.clone(),
             secret: key.text.clone(),
             name,
-            index: previous
-                .map(|old| old.index.clone())
-                .unwrap_or_else(|| hex::encode(random::<16>())),
             hosts: if let Some(hosts) = &input.known_hosts {
                 master::known_hosts(hosts)?
             } else if link_hosts.is_empty() {
@@ -677,10 +666,10 @@ impl Node {
             master: false,
             prefs: prefs.clone(),
         };
-        let folder = Arc::new(Folder::new(
-            root,
+        let folder = Arc::new(open_registration(
+            &self.storage,
+            &entry,
             key,
-            self.storage.join("folders").join(&entry.index),
             self.peer,
             self.extended_attributes,
             prefs,
@@ -1068,18 +1057,17 @@ impl Node {
             let result = node.connect(host, folder, peer, utp_only, tracker_seen);
             node.contacts.lock().unwrap().active.remove(&key);
             if let Err(error) = &result {
-                let user_share = node
+                let local = node
                     .registered
                     .lock()
                     .unwrap()
                     .persisted
                     .folders
                     .get(&key.0)
-                    .is_some_and(|registration| {
-                        registration.user_share() && !registration.disconnected
-                    });
-                if user_share {
-                    node.diagnostics.observe_folder_error(key.0, Some(error));
+                    .filter(|entry| entry.user_share() && !entry.disconnected)
+                    .and_then(|entry| entry.local_id.clone());
+                if let Some(id) = local {
+                    node.diagnostics.observe_folder_error(id, Some(error));
                 }
             }
             node.log(result);
@@ -1160,20 +1148,21 @@ impl Node {
         }
         if expected.is_none() && !active {
             let id = hex::encode(&folder.key.share);
-            let configured = self
+            let local = self
                 .registered
                 .lock()
                 .unwrap()
                 .persisted
                 .folders
                 .get(&id)
-                .is_some_and(|entry| {
+                .filter(|entry| {
                     entry.user_share()
                         && !entry.disconnected
                         && !entry.prefs.paused
                         && entry.hosts.iter().any(|saved| saved.id() == host.id())
-                });
-            if configured {
+                })
+                .and_then(|entry| entry.local_id.clone());
+            if let Some(id) = local {
                 let error = anyhow::anyhow!("Could not connect to known peer {}", host.id());
                 self.diagnostics.observe_folder_error(id, Some(&error));
             }
@@ -1247,16 +1236,16 @@ impl Node {
             .expect("settings initialized")
             .name
             .clone();
-        let folder_id = hex::encode(&folder.key.share);
-        let user_share = self
+        let local_id = self
             .registered
             .lock()
             .unwrap()
             .persisted
             .folders
-            .get(&folder_id)
-            .is_some_and(|registration| registration.user_share());
-        let inspect_files = user_share && folder.key.kind != b'F';
+            .get(&hex::encode(&folder.key.share))
+            .filter(|entry| entry.user_share())
+            .and_then(|entry| entry.local_id.clone());
+        let inspect_files = local_id.is_some() && folder.key.kind != b'F';
         let mut session = Session::new(
             tunnel,
             folder,
@@ -1266,7 +1255,7 @@ impl Node {
         session.policy(device, self.sync_max_time_diff);
         if inspect_files {
             let diagnostics = Arc::clone(&self.diagnostics);
-            let fid = folder_id.clone();
+            let fid = local_id.clone().expect("a user share has a local ID");
             session.diagnostics(Box::new(move |message| {
                 diagnostics.record("file", message, Some(fid.clone()));
             }));
@@ -1275,9 +1264,9 @@ impl Node {
         let compressed_tx_bytes = session.compressed_tx_bytes();
         drop(session);
         self.diagnostics.count_completed(compressed_tx_bytes);
-        if user_share {
+        if let Some(id) = local_id {
             self.diagnostics
-                .observe_folder_error(folder_id, result.as_ref().err());
+                .observe_folder_error(id, result.as_ref().err());
         }
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
             status.sessions = status.sessions.saturating_sub(1);
@@ -1345,8 +1334,8 @@ fn folder_view(
     } else {
         json!({})
     };
-    view["id"] = json!(id);
-    view["folderid"] = json!(id);
+    view["id"] = json!(registration.local_id.as_deref().unwrap_or(&id));
+    view["folderid"] = view["id"].clone();
     view["name"] = json!(registration.name);
     view["path"] = if registration.disconnected {
         Value::Null
@@ -1372,7 +1361,9 @@ fn folder_view(
     };
     view["onlinepeerscount"] = json!(online);
     view["lastsync"] = json!(mounted.map_or(0, |folder| folder.last_sync.load(Ordering::Relaxed)));
-    view["error"] = node.diagnostics.folder_error(&id);
+    view["error"] = node
+        .diagnostics
+        .folder_error(registration.local_id.as_deref().unwrap_or(&id));
     view["iswritable"] = json!(key.signer.is_some());
     view["synclevel"] = json!(if registration.disconnected {
         0
@@ -1717,6 +1708,14 @@ fn folder_request(
     query: &str,
 ) -> Result<Value> {
     let mut registered = node.registered.lock().unwrap();
+    let network_id = registered
+        .persisted
+        .folders
+        .iter()
+        .find_map(|(network, entry)| {
+            (entry.local_id.as_deref() == Some(id)).then(|| network.clone())
+        });
+    let id = network_id.as_deref().unwrap_or(id);
     let details = registered
         .persisted
         .folders
@@ -1811,10 +1810,7 @@ fn folder_request(
                     && !node.advanced.lock().unwrap().overlaps(&root),
                 "folder overlaps an existing share"
             );
-            if folder.path != root {
-                folder.path = root;
-                folder.index = hex::encode(random::<16>());
-            }
+            folder.path = root;
             folder.disconnected = false;
         }
         folder.prefs = prefs.clone();
@@ -1834,10 +1830,10 @@ fn folder_request(
         };
         let remount = !folder.disconnected && (details.disconnected || details.path != folder.path);
         let replacement = if remount {
-            Some(Arc::new(Folder::new(
-                folder.path.clone(),
+            Some(Arc::new(open_registration(
+                &node.storage,
+                folder,
                 key,
-                node.storage.join("folders").join(&folder.index),
                 node.peer,
                 node.extended_attributes,
                 prefs.clone(),
@@ -1972,12 +1968,13 @@ fn folder_request(
             Ok(host.view())
         }
         (Method::Post, ["rescan"]) => {
+            let folder_id = details.local_id.clone().context("missing v1 folder ID")?;
             drop(registered);
             if !node.paused.load(Ordering::Acquire) {
                 folder.scan()?;
                 node.wake_sync();
             }
-            Ok(json!({"folderid": id}))
+            Ok(json!({"folderid": folder_id}))
         }
         (Method::Delete, ["knownhosts", tail @ ..]) if tail.len() <= 1 => {
             let mut next = registered.persisted.clone();
@@ -2184,6 +2181,11 @@ pub fn serve(options: Options) -> Result<()> {
         .write(true)
         .open(storage.join("daemon.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
+    match fs::symlink_metadata(storage.join("state.json")) {
+        Ok(_) => bail!("Legacy Rust volume is not supported; v1 requires a separate volume"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("checking daemon state format"),
+    }
     let settings = Settings::startup(&config)?;
     let discovery = Discovery::new(&config)?;
     let mapper = nat::PortMapper::new(&config)?;
@@ -2286,6 +2288,7 @@ pub fn serve(options: Options) -> Result<()> {
             .map(str::to_owned),
     );
     let shared_udp = config.dht_port.is_none() && utp.is_some();
+    sqlite_store::SqliteStore::initialize(&storage)?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
         let seconds = config.dht_refresh_interval.unwrap_or(180.0);
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
@@ -2313,7 +2316,7 @@ pub fn serve(options: Options) -> Result<()> {
                 Duration::from_secs(600),
                 Duration::from_secs_f64(timeout),
             )?
-            .persistent(storage.join("dht.json"))?,
+            .persistent(storage.clone())?,
         )
     } else {
         None

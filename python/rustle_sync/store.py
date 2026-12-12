@@ -3,7 +3,8 @@
 """Persistent daemon configuration and signed file index."""
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
+from importlib.resources import files
 import fcntl
 import json
 import os
@@ -12,6 +13,11 @@ import sqlite3
 from threading import RLock
 
 from .codec import decode, encode
+from .state_contract import (
+    APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, read_record, valid_folder_id, write_record,
+)
+
+_FOLDER_ARRAYS = ("hosts", "selected", "excluded")
 
 
 @dataclass(frozen=True)
@@ -71,44 +77,25 @@ class Store:
             raise RuntimeError("The storage directory is already in use") from None
         path = self.directory / "rustle-sync.sqlite3"
         try:
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            if os.path.lexists(self.directory / "state.json"):
+                raise RuntimeError(
+                    "Found legacy Rust state in this directory; refusing to open it as Python state"
+                )
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                created = True
+            except FileExistsError:
+                fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+                created = False
             os.close(fd)
-            path.chmod(0o600)
             self._db = sqlite3.connect(path, check_same_thread=False)
             self._db.execute("PRAGMA foreign_keys = ON")
-            self._db.executescript("""
-                CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS folders (id TEXT PRIMARY KEY, config TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS advanced_shares (
-                    folder TEXT PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
-                    data BLOB NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS files (
-                    folder TEXT REFERENCES folders(id) ON DELETE CASCADE,
-                    path BLOB NOT NULL, entry BLOB NOT NULL, stamp BLOB, info BLOB,
-                    PRIMARY KEY (folder, path)
-                );
-                CREATE TABLE IF NOT EXISTS partial_files (
-                    folder TEXT REFERENCES folders(id) ON DELETE CASCADE,
-                    path BLOB NOT NULL, entry BLOB NOT NULL, info BLOB NOT NULL, baseline BLOB,
-                    PRIMARY KEY (folder, path)
-                );
-                CREATE TABLE IF NOT EXISTS archives (
-                    folder TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
-                    root BLOB NOT NULL, id TEXT NOT NULL, path BLOB NOT NULL, stored BLOB NOT NULL,
-                    hash BLOB NOT NULL, archived_at INTEGER NOT NULL, mode INTEGER NOT NULL,
-                    reason TEXT NOT NULL, stamp BLOB NOT NULL,
-                    PRIMARY KEY (folder, root, id), UNIQUE (folder, root, stored)
-                );
-                CREATE INDEX IF NOT EXISTS archive_age ON archives(folder, root, archived_at);
-                CREATE TABLE IF NOT EXISTS transfer_jobs (
-                    id TEXT PRIMARY KEY,
-                    data TEXT NOT NULL
-                );
-            """)
-            # Earlier state databases have no persisted predecessor fingerprint.
-            if not any(column[1] == "baseline" for column in self._db.execute("PRAGMA table_info(partial_files)")):
-                self._db.execute("ALTER TABLE partial_files ADD COLUMN baseline BLOB")
+            if created:
+                self._db.executescript(files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8"))
+            app_id = self._db.execute("PRAGMA application_id").fetchone()[0]
+            version = self._db.execute("PRAGMA user_version").fetchone()[0]
+            if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
+                raise ValueError(f"Unsupported shared state format (application_id={app_id}, version={version})")
         except Exception:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -131,19 +118,28 @@ class Store:
 
     def folders(self):
         with self.transaction() as db:
-            rows = db.execute("SELECT config FROM folders ORDER BY id").fetchall()
-        for (raw,) in rows:
-            values = json.loads(raw)
-            for name in ("hosts", "selected", "excluded"):
-                values[name] = tuple(values.get(name, ()))
+            rows = db.execute("SELECT id, config FROM folders ORDER BY id").fetchall()
+        for folder_id, raw in rows:
+            values = read_record(json.loads(raw), FOLDER_FIELDS, FOLDER_REQUIRED, arrays=_FOLDER_ARRAYS)
+            if not valid_folder_id(folder_id) or values["id"] != folder_id:
+                raise ValueError("Persisted folder ID does not match its row")
             yield FolderConfig(**values)
+
+    @staticmethod
+    def _put_folder(db, config):
+        if not valid_folder_id(config.id):
+            raise ValueError("Invalid persisted folder ID")
+        saved = db.execute("SELECT config FROM folders WHERE id = ?", (config.id,)).fetchone()
+        row = json.loads(saved[0]) if saved else {}
+        row.update(write_record(config, FOLDER_FIELDS, arrays=_FOLDER_ARRAYS))
+        db.execute(
+            "INSERT INTO folders VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config",
+            (config.id, json.dumps(row)),
+        )
 
     def put_folder(self, config, *, reset_index=False):
         with self.transaction() as db:
-            db.execute(
-                "INSERT INTO folders VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config",
-                (config.id, json.dumps(asdict(config))),
-            )
+            self._put_folder(db, config)
             if reset_index:
                 db.execute("DELETE FROM files WHERE folder = ?", (config.id,))
                 db.execute("DELETE FROM partial_files WHERE folder = ?", (config.id,))
@@ -155,8 +151,7 @@ class Store:
 
     def put_advanced_share(self, config, value):
         with self.transaction() as db:
-            db.execute("INSERT INTO folders VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config",
-                       (config.id, json.dumps(asdict(config))))
+            self._put_folder(db, config)
             db.execute("INSERT INTO advanced_shares VALUES (?, ?) ON CONFLICT(folder) DO UPDATE SET data = excluded.data",
                        (config.id, encode(value)))
 
@@ -234,20 +229,35 @@ class Store:
 
     def jobs(self):
         with self.transaction() as db:
-            rows = db.execute("SELECT data FROM transfer_jobs ORDER BY id").fetchall()
-        for (raw,) in rows:
-            yield json.loads(raw)
+            rows = db.execute("SELECT id, data FROM transfer_jobs ORDER BY id").fetchall()
+        for job_id, raw in rows:
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get("id") != job_id:
+                raise ValueError("Persisted transfer job ID does not match its row")
+            yield data
 
-    def put_job(self, job_id, data):
+    def put_job(self, job_id, data, *, folder=None):
+        if (data.get("id") != job_id or not valid_folder_id(job_id) or len(job_id) > 120):
+            raise ValueError("Invalid transfer job ID")
+        if folder is not None and (not folder.service or folder.id != "__job_" + job_id
+                                   or folder.path != data["staging_path"]
+                                   or folder.key != data["key"]):
+            raise ValueError("Transfer job registration does not match its record")
         with self.transaction() as db:
+            if folder is not None:
+                self._put_folder(db, folder)
+            previous = db.execute("SELECT data FROM transfer_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = json.loads(previous[0]) if previous else {}
+            row.update(data)
             db.execute(
                 "INSERT INTO transfer_jobs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                (job_id, json.dumps(data)),
+                (job_id, json.dumps(row)),
             )
 
     def remove_job(self, job_id):
         with self.transaction() as db:
             db.execute("DELETE FROM transfer_jobs WHERE id = ?", (job_id,))
+            db.execute("DELETE FROM folders WHERE id = ?", ("__job_" + job_id,))
 
     def close(self):
         with self._lock:

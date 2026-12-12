@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
-use std::io;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -18,9 +18,10 @@ use openssl::ssl::{Ssl, SslContextBuilder, SslMethod, SslStream, SslVerifyMode, 
 use openssl::x509::X509;
 use sha3::{Digest, Keccak256};
 
-use crate::bencode::{bytes, decode, dict, encode, int, Value};
+#[cfg(test)]
+use crate::bencode::decode;
+use crate::bencode::{bytes, dict, encode, Value};
 use crate::crypto::{random, sha1};
-use crate::folder::save;
 use crate::wire::PeerId;
 
 mod acl;
@@ -169,6 +170,34 @@ impl Identity {
         )
     }
 
+    pub(crate) fn load_pkcs8(data: &Value) -> Result<Self> {
+        let file = PKey::private_key_from_pem(data.data("file")?)?;
+        ensure!(
+            file.id() == openssl::pkey::Id::ED25519,
+            "invalid stored Ed25519 signing key"
+        );
+        Self::new(
+            data.data("name")?,
+            PKey::private_key_from_pem(data.data("access")?)?.rsa()?,
+            PKey::private_key_from_pem(data.data("authority")?)?.rsa()?,
+            file.raw_private_key()?.as_slice().try_into()?,
+        )
+    }
+
+    pub(crate) fn private_pkcs8(&self) -> Result<Value> {
+        let file =
+            PKey::private_key_from_raw_bytes(&self.file.to_bytes(), openssl::pkey::Id::ED25519)?;
+        Ok(dict([
+            ("name", bytes(&self.name)),
+            ("access", bytes(self.access.private_key_to_pem_pkcs8()?)),
+            (
+                "authority",
+                bytes(self.authority.private_key_to_pem_pkcs8()?),
+            ),
+            ("file", bytes(file.private_key_to_pem_pkcs8()?)),
+        ]))
+    }
+
     fn new(
         name: &[u8],
         access: Rsa<Private>,
@@ -288,8 +317,13 @@ pub(crate) struct Advanced {
     pub(crate) owner: UserId,
     root: X509,
     access: X509,
-    file: PathBuf,
+    storage: AclStorage,
     state: RwLock<(Acl, bool)>,
+}
+
+pub(crate) struct AclStorage {
+    pub(crate) volume: PathBuf,
+    pub(crate) folder: String,
 }
 
 impl Advanced {
@@ -297,7 +331,8 @@ impl Advanced {
         identity: std::sync::Arc<Identity>,
         enrollment: &Value,
         pinned: Option<UserId>,
-        file: PathBuf,
+        storage: AclStorage,
+        persisted: Option<(&[u8], bool)>,
     ) -> Result<Self> {
         let root_der = enrollment.data("root_cert")?;
         let share = keccak(root_der);
@@ -318,34 +353,34 @@ impl Advanced {
             original.member(&identity.user).is_some(),
             "advanced enrollment omits the local identity"
         );
-        let state = match fs::read(&file) {
-            Ok(data) => {
-                let value = decode(&data)?;
-                let acl = Acl::verified(value.field("acl")?.list()?, &root)?;
-                original.check_update(&acl)?;
-                (acl, value.number_or("revoked", 0)? != 0)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (original, false),
-            Err(error) => return Err(error.into()),
+        let revoked = if let Some((hash, revoked)) = persisted {
+            ensure!(
+                original.hash == hash,
+                "stored advanced ACL hash differs from its entries"
+            );
+            revoked
+        } else {
+            false
         };
+        let state = (original, revoked);
         Ok(Self {
             share,
             identity,
             owner,
             root,
             access,
-            file,
+            storage,
             state: RwLock::new(state),
         })
     }
 
-    fn save(&self, acl: &Acl, revoked: bool) -> Result<()> {
-        save(
-            &self.file,
-            &encode(&dict([
-                ("acl", Value::List(acl.records())),
-                ("revoked", int(revoked as usize)),
-            ])),
+    fn save(&self, acl: &Acl, revoked: bool, approval: Option<(UserId, &[u8])>) -> Result<()> {
+        crate::daemon::sqlite_store::SqliteStore::open(&self.storage.volume)?.put_advanced_acl(
+            &self.storage.folder,
+            Value::List(acl.records()),
+            &acl.hash,
+            revoked,
+            approval,
         )
     }
 
@@ -368,7 +403,7 @@ impl Advanced {
 
     pub(crate) fn mark_revoked(&self) -> Result<()> {
         let mut state = self.state.write().unwrap();
-        self.save(&state.0, true)?;
+        self.save(&state.0, true, None)?;
         state.1 = true;
         Ok(())
     }
@@ -441,7 +476,7 @@ impl Advanced {
         };
         if new.hash != state.0.hash {
             state.0.check_update(&new)?;
-            self.save(&new, state.1)?;
+            self.save(&new, state.1, None)?;
             state.0 = new;
         }
         Ok(())
@@ -546,7 +581,7 @@ impl Advanced {
             .transpose()?;
         let next = state.0.merged(&records, &self.root)?;
         state.0.check_update(&next)?;
-        self.save(&next, state.1)?;
+        self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
         state.0 = next;
         Ok(access)
     }
@@ -585,5 +620,40 @@ impl Advanced {
             "advanced TLS identity is unauthorized"
         );
         Ok((stream, user))
+    }
+}
+
+#[cfg(test)]
+mod python_identity_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "run via e2e/python_state_db.py"]
+    fn python_key_fixture() -> Result<()> {
+        let folder = std::path::PathBuf::from(
+            std::env::var_os("RUSTLE_SYNC_PYTHON_STATE_FIXTURE")
+                .context("missing Python identity fixture")?,
+        );
+        let identity = Identity::load_pkcs8(&decode(&fs::read(folder.join("identity-python"))?)?)?;
+        assert_eq!(
+            hex::encode(identity.user),
+            fs::read_to_string(folder.join("identity-user"))?
+        );
+        fs::write(
+            folder.join("identity-rust"),
+            encode(&identity.private_pkcs8()?),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn python_pkcs8_identity_preserves_authority_and_file_signing_key() -> Result<()> {
+        let identity = Identity::create(b"shared storage fixture")?;
+        let pem = identity.private_pkcs8()?;
+        let loaded = Identity::load_pkcs8(&pem)?;
+        assert_eq!(identity.user, loaded.user);
+        assert_eq!(identity.public(), loaded.public());
+        assert_eq!(identity.private()?, loaded.private()?);
+        Ok(())
     }
 }

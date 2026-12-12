@@ -105,6 +105,7 @@ Either image also accepts `hub`, `cli`, or other Rustle Sync subcommands.
 - [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing) covers invitations, approvals, and per-member permissions.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
 - [Development and tests](docs/development.md): set up a local checkout and run the test suite.
+- [Contributing](CONTRIBUTING.md) covers Rust and Python parity, data safety and verification.
 
 ## License
 

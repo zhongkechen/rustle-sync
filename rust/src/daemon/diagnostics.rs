@@ -11,17 +11,21 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use serde::{Deserialize, Serialize};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
 use serde_json::{json, Value};
 use tiny_http::Method;
 
-use super::{Node, NotFound};
-use crate::folder::{now, save};
+use super::{
+    sqlite_store::{SqliteStore, SCHEMA},
+    Node, NotFound,
+};
+use crate::folder::now;
 
 const RETENTION: i64 = 7 * 86400;
 const LIMIT: usize = 4096;
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Serialize, Clone)]
 struct Event {
     id: u64,
     time: i64,
@@ -43,14 +47,14 @@ struct Alert {
     severity: &'static str,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default)]
 struct Journal {
     sequence: u64,
     events: VecDeque<Event>,
     alerts: BTreeMap<String, AlertRecord>,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Serialize, Clone)]
 struct AlertRecord {
     message: String,
     first_seen: i64,
@@ -71,28 +75,80 @@ struct Data {
 }
 
 pub(super) struct Diagnostics {
-    file: PathBuf,
+    storage: PathBuf,
     state: Mutex<Data>,
     changed: Condvar,
 }
 
 impl Diagnostics {
-    pub(super) fn new(storage: &Path) -> Self {
-        let file = storage.join("diagnostics.json");
-        let journal = fs::read(&file)
-            .ok()
-            .filter(|bytes| bytes.len() <= 8 * 1024 * 1024)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    pub(super) fn new(storage: &Path) -> Result<Self> {
+        let mut store = SqliteStore::open(storage)?;
+        let db = store.diagnostics_connection();
+        let tables = SCHEMA
+            .split_once("-- BEGIN diagnostic tables")
+            .context("missing diagnostics DDL")?
+            .1
+            .split_once("-- END diagnostic tables")
+            .context("missing diagnostics DDL terminator")?
+            .0;
+        db.execute_batch(tables)?;
+        let sequence = db
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name='diagnostic_events'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
             .unwrap_or_default();
-        Self {
-            file,
+        let events = {
+            let mut query = db.prepare("SELECT id,time,kind,level,folder,message,unread FROM diagnostic_events ORDER BY id")?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok(Event {
+                        id: row.get(0)?,
+                        time: row.get(1)?,
+                        kind: row.get(2)?,
+                        level: row.get(3)?,
+                        folder: row.get(4)?,
+                        message: row.get(5)?,
+                        unread: row.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<VecDeque<_>>>()?;
+            rows
+        };
+        let alerts = {
+            let mut query = db.prepare(
+                "SELECT folder,message,first_seen,last_seen,acknowledged FROM diagnostic_alerts",
+            )?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        AlertRecord {
+                            message: row.get(1)?,
+                            first_seen: row.get(2)?,
+                            last_seen: row.get(3)?,
+                            acknowledged: row.get(4)?,
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            rows
+        };
+        Ok(Self {
+            storage: storage.to_path_buf(),
             state: Mutex::new(Data {
-                journal,
+                journal: Journal {
+                    sequence,
+                    events,
+                    alerts,
+                },
                 since: now(),
                 ..Data::default()
             }),
             changed: Condvar::new(),
-        }
+        })
     }
 
     fn trim(state: &mut Data) {
@@ -218,13 +274,49 @@ impl Diagnostics {
     pub(super) fn flush(&self) {
         let mut state = self.state.lock().unwrap();
         Self::trim(&mut state);
-        if state.dirty
-            && serde_json::to_vec(&state.journal)
-                .ok()
-                .is_some_and(|bytes| save(&self.file, &bytes).is_ok())
-        {
+        if state.dirty && self.write_journal(&state.journal).is_ok() {
             state.dirty = false;
         }
+    }
+
+    fn write_journal(&self, journal: &Journal) -> Result<()> {
+        let mut store = SqliteStore::open(&self.storage)?;
+        let tx = store
+            .diagnostics_connection()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM diagnostic_events", [])?;
+        tx.execute("DELETE FROM diagnostic_alerts", [])?;
+        {
+            let mut event =
+                tx.prepare("INSERT INTO diagnostic_events VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
+            for e in &journal.events {
+                event.execute(params![
+                    e.id, e.time, e.kind, e.level, e.folder, e.message, e.unread
+                ])?;
+            }
+            let mut alert = tx.prepare("INSERT INTO diagnostic_alerts VALUES (?1,?2,?3,?4,?5)")?;
+            for (id, a) in &journal.alerts {
+                alert.execute(params![
+                    id,
+                    a.message,
+                    a.first_seen,
+                    a.last_seen,
+                    a.acknowledged
+                ])?;
+            }
+        }
+        let n = tx.execute(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name='diagnostic_events'",
+            [journal.sequence],
+        )?;
+        if n == 0 && journal.sequence > 0 {
+            tx.execute(
+                "INSERT INTO sqlite_sequence(name,seq) VALUES ('diagnostic_events', ?1)",
+                [journal.sequence],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(super) fn sample(&self, storage: &Path) {

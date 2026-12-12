@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use aes::cipher::{
-    block_padding::Pkcs7, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyIvInit,
+    block_padding::Pkcs7, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit,
 };
 use aes::Aes128;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -281,12 +281,12 @@ fn iv8(raw: &[u8]) -> Key {
 }
 
 fn encrypt_cbc(data: &[u8], key: &Key, iv: &Key) -> Vec<u8> {
-    cbc::Encryptor::<Aes128>::new(key.into(), iv.into()).encrypt_padded_vec_mut::<Pkcs7>(data)
+    cbc::Encryptor::<Aes128>::new(key.into(), iv.into()).encrypt_padded_vec::<Pkcs7>(data)
 }
 
 fn decrypt_cbc(data: &[u8], key: &Key, iv: &Key) -> Result<Vec<u8>> {
     cbc::Decryptor::<Aes128>::new(key.into(), iv.into())
-        .decrypt_padded_vec_mut::<Pkcs7>(data)
+        .decrypt_padded_vec::<Pkcs7>(data)
         .map_err(|_| anyhow!("invalid encrypted metadata"))
 }
 
@@ -459,6 +459,19 @@ pub(crate) fn decrypt_piece_hashes(info: &Value, key: &Key) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aes_cbc_matches_pkcs7_reference_vector() {
+        let key = std::array::from_fn(|i| i as u8);
+        let iv = std::array::from_fn(|i| 0x10 + i as u8);
+        let plaintext = b"0123456789abcdef";
+        let ciphertext =
+            hex::decode("eb9e5ba41b902db8252982aa1a23f4be50c761ee882c090360eb92688653635f")
+                .unwrap();
+        assert_eq!(encrypt_cbc(plaintext, &key, &iv), ciphertext);
+        assert_eq!(decrypt_cbc(&ciphertext, &key, &iv).unwrap(), plaintext);
+        assert!(decrypt_cbc(&ciphertext[..31], &key, &iv).is_err());
+    }
 
     #[test]
     fn key_roles_share_the_same_credentials() {

@@ -25,7 +25,14 @@ pub(super) fn read(
 ) -> Result<()> {
     let db = open(path)?;
     if has_table(&db, "folders")? && has_table(&db, "files")? {
-        python(&db, replica, key, &mut export)?;
+        let app: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            app == crate::daemon::sqlite_store::APPLICATION_ID
+                && version == crate::daemon::sqlite_store::SCHEMA_VERSION,
+            "unsupported Rustle Sync SQLite storage format"
+        );
+        v1(&db, replica, key, &mut export)?;
     } else if has_table(&db, "meta")? {
         split(&db, path, replica, key, &mut export)?;
     } else {
@@ -82,7 +89,7 @@ pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
         .is_some())
 }
 
-fn python(
+fn v1(
     db: &Connection,
     replica: &Path,
     key: &ShareKey,

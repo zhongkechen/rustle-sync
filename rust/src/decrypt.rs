@@ -18,8 +18,7 @@ use crate::bencode::{dict, Value};
 use crate::crypto::{
     crypt_piece, decrypt_piece_hashes, read_path, safe_link, sha1, RelativePath, ShareKey,
 };
-use crate::daemon::replica_index;
-use crate::folder::{open_share_file, read_replica_entries, visible_name};
+use crate::folder::{open_share_file, visible_name};
 use crate::transfer::validate_info;
 
 pub(crate) mod database;
@@ -39,7 +38,7 @@ pub struct Restored {
     pub skipped_xattrs: usize,
 }
 
-/// Restore a new or empty directory from a native or SQLite ciphertext replica.
+/// Restore a new or empty directory from a v1 or supported external SQLite ciphertext replica.
 pub fn offline(
     key_file: &Path,
     database: &Path,
@@ -55,12 +54,7 @@ pub fn offline(
     ensure!(replica.is_dir(), "replica is not a directory");
     let database = database.canonicalize()?;
     let database = if database.is_dir() {
-        let state = database.join("state.json");
-        if state.exists() {
-            state
-        } else {
-            database.join("rustle-sync.sqlite3")
-        }
+        database.join("rustle-sync.sqlite3")
     } else {
         database
     };
@@ -103,16 +97,7 @@ pub fn offline(
         .prefix(".rustle-restore-")
         .tempdir_in(&parent)?;
     let mut output_set = Export::new(stage.path(), &replica, &key, &encryption);
-    if database.file_name() == Some(OsStr::new("state.json")) {
-        let (index, storage_key) = replica_index(&database, &key)?;
-        for (entry, info) in read_replica_entries(&index, &storage_key)? {
-            if let Some(entry) = signed_entry(entry, info, &key)? {
-                output_set.add(entry)?;
-            }
-        }
-    } else {
-        database::read(&database, &replica, &key, |entry| output_set.add(entry))?;
-    }
+    database::read(&database, &replica, &key, |entry| output_set.add(entry))?;
     let report = output_set.finish()?;
     ensure!(
         existed == output_empty(&output)?,

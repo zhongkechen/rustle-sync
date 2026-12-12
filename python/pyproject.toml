@@ -19,4 +19,4 @@ rustle-sync = "rustle_sync.__main__:main"
 packages = ["rustle_sync"]
 
 [tool.setuptools.package-data]
-rustle_sync = ["assets/*"]
+rustle_sync = ["assets/*", "state_schema.sql"]

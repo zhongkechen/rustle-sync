@@ -11,7 +11,7 @@ include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets
 [dependencies]
 aes = "0.9"
 anyhow = "1"
-cbc = { version = "0.1", features = ["std"] }
+cbc = { version = "0.2.1", features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 data-encoding = "2"
 ed25519-dalek = "2"
@@ -22,7 +22,7 @@ libc = "0.2"
 num-bigint = "0.4"
 openssl = "0.10"
 rand = "0.8"
-roxmltree = "0.20"
+roxmltree = "0.21"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
@@ -33,5 +33,5 @@ sha3 = "0.10"
 subtle = "2"
 tempfile = "3"
 tiny_http = { version = "0.12", features = ["ssl-openssl"] }
-ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 url = "2"

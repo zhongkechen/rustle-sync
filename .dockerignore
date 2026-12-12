@@ -1,6 +1,9 @@
 **
 !assets/
 !assets/**
+!docs/
+!docs/spec/
+!docs/spec/storage-v1.sql
 !python/
 !python/pyproject.toml
 !python/README.md
@@ -8,11 +11,13 @@
 !python/rustle_sync/
 !python/rustle_sync/**
 python/rustle_sync/assets
+python/rustle_sync/state_schema.sql
 python/rustle_sync/**/__pycache__/
 !rust/
 !rust/Cargo.toml
 !rust/Cargo.lock
 !rust/src/
 !rust/src/**
+rust/src/daemon/storage_schema.sql
 !containers/
 !containers/*.Dockerfile

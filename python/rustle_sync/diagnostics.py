@@ -4,6 +4,7 @@
 from collections import deque
 import json
 import sqlite3
+from importlib.resources import files as package_files
 from pathlib import Path
 from shutil import disk_usage
 from threading import BoundedSemaphore, Condition, Lock
@@ -49,13 +50,10 @@ class Diagnostics:
         self.samples = deque(maxlen=180)
         self.previous = None
         self.reset_stats()
+        sql = package_files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8")
+        tables = sql.split("-- BEGIN diagnostic tables", 1)[1].split("-- END diagnostic tables", 1)[0]
         with self.store.transaction() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS diagnostic_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
-                level TEXT NOT NULL, folder TEXT, message TEXT NOT NULL, unread INTEGER NOT NULL)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS diagnostic_alerts (
-                folder TEXT PRIMARY KEY, message TEXT NOT NULL, first_seen INTEGER NOT NULL,
-                last_seen INTEGER NOT NULL, acknowledged INTEGER NOT NULL)""")
+            db.executescript(tables)
 
     def _insert(self, db, kind, message, *, folder=None, level="info", unread=False):
         now = int(time.time())

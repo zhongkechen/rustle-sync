@@ -43,7 +43,7 @@ enum Command {
     Decrypt {
         #[arg(long)]
         key_file: PathBuf,
-        /// Daemon state directory, native state.json, or SQLite database.
+        /// V1 daemon state directory, v1 database, or supported external SQLite database.
         database: PathBuf,
         encrypted_folder: PathBuf,
         output: PathBuf,

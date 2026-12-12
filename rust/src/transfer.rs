@@ -142,6 +142,7 @@ enum Source {
         directory: PathBuf,
         have: Vec<bool>,
         width: usize,
+        decimal: bool,
     },
 }
 
@@ -175,6 +176,7 @@ impl Upload {
     pub(crate) fn partial(
         directory: PathBuf,
         have: Vec<bool>,
+        decimal: bool,
         info: Value,
         entry: &Value,
         key: &ShareKey,
@@ -189,6 +191,7 @@ impl Upload {
                 directory,
                 have,
                 width: key.digest_size(),
+                decimal,
             },
             metadata: encode(&info),
             info,
@@ -219,11 +222,16 @@ impl Upload {
                 directory,
                 have,
                 width,
+                decimal,
             } => {
                 ensure!(have[index], "piece is not in the local cache");
                 let size = self.length.min(self.size - start);
                 let mut piece = vec![0; size];
-                let file = File::open(directory.join(format!("{index:08x}")))?;
+                let file = File::open(directory.join(if *decimal {
+                    index.to_string()
+                } else {
+                    format!("{index:08x}")
+                }))?;
                 file.read_exact_at(&mut piece, 0)?;
                 let expected = &self.info.data("pieces")?[index * *width..(index + 1) * *width];
                 let matches = if *width == 32 {

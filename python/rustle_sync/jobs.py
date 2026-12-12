@@ -4,7 +4,7 @@
 
 import base64
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -20,6 +20,7 @@ from .protocol import StandardKey
 from .share_links import MAX_LINK, encode_web_link
 from .tracker import format_host_port, parse_host_port
 
+from .state_contract import JOB_FIELDS, JOB_REQUIRED, read_record, write_record
 
 JOB_FOLDER_PREFIX = "__job_"
 
@@ -84,19 +85,12 @@ class TransferJobRecord:
     error: str = ""
 
     def to_dict(self) -> dict:
-        data = asdict(self)
-        data["sources"] = list(self.sources)
-        data["delivered_files"] = list(self.delivered_files)
-        data["hosts"] = list(self.hosts)
-        return data
+        return write_record(self, JOB_FIELDS, arrays=("sources", "delivered_files", "hosts"))
 
     @classmethod
     def from_dict(cls, raw: dict) -> "TransferJobRecord":
-        values = dict(raw)
-        values["sources"] = tuple(values.get("sources") or ())
-        values["delivered_files"] = tuple(values.get("delivered_files") or ())
-        values["hosts"] = tuple(values.get("hosts") or ())
-        return cls(**values)
+        return cls(**read_record(raw, JOB_FIELDS, JOB_REQUIRED,
+                                 arrays=("sources", "delivered_files", "hosts")))
 
 
 def encode_job_link(
