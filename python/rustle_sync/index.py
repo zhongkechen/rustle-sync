@@ -69,7 +69,7 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
                     continue
                 marker = read_marker(root, path)
                 if marker is not None:
-                    # Do not manage or remove markers from earlier versions.
+                    # The previous .rustlelink suffix remains unmanaged.
                     if markers is not None and part.endswith(SUFFIX):
                         markers[path] = marker[0]
                     continue
@@ -116,6 +116,9 @@ class Folder:
         self.ignore_symlinks = bool(ignore_symlinks)
         self.sync_extended_attributes = bool(sync_extended_attributes)
         self.key = StandardKey(config.key) if key is None else key
+        # Older Rust builds used the protocol share ID instead of the local ID.
+        legacy_tag = hashlib.sha256(peer_id + b":" + self.key.share.hex().encode()).hexdigest().encode()
+        self.marker_tags = (self.marker_tag, legacy_tag)
         stored = store.setting(f"public:{config.id}")
         self.public = self.key.public or (bytes.fromhex(stored) if stored else None)
         self.records = store.files(config.id)
@@ -365,7 +368,7 @@ class Folder:
                             if path is not None:
                                 desired[path] = None
                     for path, tag in markers.items():
-                        if tag == self.marker_tag and path not in desired:
+                        if tag in self.marker_tags and path not in desired:
                             remove_marker(root, path, tag)
                     for path in desired:
                         if path not in markers:
@@ -376,7 +379,7 @@ class Folder:
                 and not self.key.is_ciphertext_only and not self.config.service)
 
     def _remove_placeholder(self, root, wire_path):
-        remove_marker(root, marker_path(self.disk_path(wire_path)), self.marker_tag)
+        remove_marker(root, marker_path(self.disk_path(wire_path)), *self.marker_tags)
 
     def _placeholder_for(self, root, wire_path, record):
         main = self.logical_main(record.entry[b"main"])
@@ -606,7 +609,7 @@ class Folder:
             root = Path(config.path)
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
-                remove_marker(root, disk_p, self.marker_tag)
+                remove_marker(root, disk_p, *self.marker_tags)
             expected = disk_stamp(target)
             if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
                 return None
@@ -736,7 +739,7 @@ class Folder:
             root = Path(config.path)
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
-                remove_marker(root, disk_p, self.marker_tag)
+                remove_marker(root, disk_p, *self.marker_tags)
             expected = disk_stamp(target)
             if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
                 return False

@@ -208,6 +208,25 @@ by folder, a fixed-length digest of the canonical snapshot message, object
 ID and piece index. A snapshot can cover many objects. Never use the
 composite signature as a filename or infer a deletion from a missing block.
 
+### Selective-sync placeholders
+
+A managed `.rsls` placeholder is the following three ASCII lines, each
+terminated by a single LF:
+
+```text
+Rustle Sync placeholder v1
+The file is not on this device. Use Download in the Rustle Sync Web UI.
+<64 lowercase hexadecimal tag characters>
+```
+
+The tag is
+SHA-256 over the raw 20-byte device ID, a literal ASCII colon, and the
+UTF-8 local registration ID, in that order. It binds cleanup to the
+registration and persists across daemon changes. Readers may also remove an
+unchanged marker for the older Rust tag (the same formula using the lowercase
+hexadecimal network share ID in place of the local ID). Do not overwrite
+existing files or remove foreign, changed, or `.rustlelink` files.
+
 ### Archives
 
 Keep one `archives` catalog. Preserve the local folder, share root, archive

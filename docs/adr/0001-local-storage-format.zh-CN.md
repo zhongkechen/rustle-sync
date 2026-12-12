@@ -112,6 +112,18 @@ pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>.partial
 
 对于 ADR 0003 提议的新加密共享，单独记录共享描述信息、已签名的快照根、清单页、对象引用和完成状态，与旧格式逐路径签名分开。续传分片按文件夹、规范快照消息的定长摘要、对象 ID 和分片编号定位。一份快照可包含多个对象。不得把组合签名用作文件名，也不得根据缺块推断删除。
 
+### 选择性同步占位符
+
+Rustle 管理的 `.rsls` 占位符包含以下三行 ASCII 文本，每行以一个 LF 结尾：
+
+```text
+Rustle Sync placeholder v1
+The file is not on this device. Use Download in the Rustle Sync Web UI.
+<64 位小写十六进制标签>
+```
+
+标签是对 20 字节设备 ID 原值、一个 ASCII 冒号和 UTF-8 本地注册 ID 按顺序计算的 SHA-256。它把清理权限绑定到该注册，切换守护进程时保持不变。旧版 Rust 使用小写十六进制网络共享 ID 代替本地注册 ID；读取端也可清理内容未改动、标签匹配的旧占位符。不要覆盖已有文件，也不要移除外部、已修改或 `.rustlelink` 文件。
+
 ### 归档
 
 使用 `archives` 表统一管理归档记录。保留本地文件夹 ID、共享根目录、归档 ID、原始路径和存储路径。路径按原始字节保存，存储路径相对于共享目录下的 `.sync/Archive/` 解析。切换守护进程后，归档的恢复行为和保留策略应保持一致。
