@@ -28,8 +28,10 @@ This guide applies to all contributors, including AI assistants. See the [develo
 
 ## Preserve compatibility with earlier releases and third-party clients
 
-- Preserve storage, wire protocol, configuration, HTTP API and CLI compatibility with supported releases. For breaking changes, document the impact, upgrade order and migration procedure. Verify the migrated data.
-- Preserve interoperability with supported Resilio Sync versions and share types. Record the exact client version, platform, share type, direction and result tested. Distinguish observations from assumptions. Negotiate capabilities for protocol extensions and preserve behavior that older peers can use.
+Rustle Sync guarantees backward compatibility only for features that shipped as non-experimental in an official stable release. Development builds and prereleases (alpha, beta and release candidates) establish no compatibility guarantees. Experimental features are excluded even in stable releases. Rust and Python must still behave identically within the same version, including for experimental features.
+
+- For features covered by this guarantee, preserve compatibility across storage, the wire protocol, configuration, the HTTP API and the CLI. For breaking changes affecting those features, document the impact, upgrade order and migration procedure. Verify the migrated data.
+- Preserve interoperability with supported Resilio Sync versions and share types. Record the exact client version, platform, share type, direction and result tested. Distinguish observations from assumptions. Negotiate capabilities for protocol extensions and preserve behavior that supported peers can use.
 - Provide shared test vectors for protocol changes, including valid and invalid inputs. Keep proprietary third-party source code, binaries, license files, real user state databases and raw packet captures out of the repository.
 
 ## Handle large files and bound resource use
@@ -50,7 +52,7 @@ For core synchronization changes, run the affected cases with `python3 e2e/run.p
 | Rust | Rust | Rust peers |
 | Python | Rust | Python as the implementation under test |
 | Rust | Python | Rust as the implementation under test |
-| New version | Supported older version | Cross-version interoperability, recording the exact versions |
+| New version | Earlier official stable release | Verify features that were non-experimental in that release and record both versions |
 
 Add the checks relevant to the change.
 
