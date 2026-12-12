@@ -1,0 +1,42 @@
+name: Rust container image
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'rust/**'
+      - 'assets/**'
+      - '.dockerignore'
+      - 'containers/rust.Dockerfile'
+      - 'containers/smoke.sh'
+      - '.github/workflows/container-rust.yml'
+      - '.github/workflows/container-build.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'rust/**'
+      - 'assets/**'
+      - '.dockerignore'
+      - 'containers/rust.Dockerfile'
+      - 'containers/smoke.sh'
+      - '.github/workflows/container-rust.yml'
+      - '.github/workflows/container-build.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-build.yml
+    with:
+      implementation: rust
