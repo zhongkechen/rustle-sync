@@ -288,6 +288,10 @@ impl Shares {
     }
 
     fn persist(&self, id: &str, state: &Value) -> Result<()> {
+        self.persist_with_owner(id, state, None)
+    }
+
+    fn persist_with_owner(&self, id: &str, state: &Value, owner: Option<&KnownHost>) -> Result<()> {
         let identity = Identity::load(state.field("identity")?)?;
         let path = std::str::from_utf8(state.data("path")?)?;
         let host = state
@@ -338,7 +342,12 @@ impl Shares {
                 ]),
             );
         }
-        SqliteStore::open(&self.volume)?.put_advanced_record(id, config, data)
+        SqliteStore::open(&self.volume)?.put_advanced_record(
+            id,
+            config,
+            data,
+            owner.map(KnownHost::format).as_deref(),
+        )
     }
 
     fn invite(&self, share: &[u8]) -> Option<(&str, &[u8])> {
@@ -959,7 +968,7 @@ impl Node {
         next.put("enrollment", enrollment);
         next.put("secret", bytes(b""));
         next.put("host", bytes(host.format()));
-        shares.persist(id, &next)?;
+        shares.persist_with_owner(id, &next, Some(&host))?;
         let registration = shares.shares.get_mut(id).expect("registered share");
         registration.data = next;
         registration.folder = Some(folder);
