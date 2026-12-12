@@ -115,6 +115,7 @@ def reconnect_handoff(first, second, initial):
 
             original, stamp = index_record()
             require(stamp is not None, "original was not indexed as materialized")
+            follower.stop()
             node.http("PATCH", route, {"synclevel": 0})
             node.stop()
             node.command = second
@@ -123,12 +124,15 @@ def reconnect_handoff(first, second, initial):
             new_root.mkdir()
             node.http("PATCH", route, {"path": str(new_root), "synclevel": 2})
             require(node.http("GET", route)["path"] == str(new_root), "lost the registered folder ID")
+            require(index_record() == (original, None),
+                    f"{initial}: reattaching must preserve signed history and clear its old fingerprint")
+            follower.start(10)
             (new_root / "new-file").write_bytes(b"the new root is active")
             new_file = follower.share / "new-file"
             wait_for("new root published", 15,
                      lambda: new_file.is_file() and new_file.read_bytes() == b"the new root is active")
-            require(index_record() == (original, None),
-                    f"{initial}: reattaching must preserve the signed entry but clear its old fingerprint")
+            require(index_record()[0] == original,
+                    f"{initial}: the live peer exchanged a different signed entry")
             require(source.read_bytes() == target.read_bytes() == b"keep this file",
                     f"{initial}: reattaching deleted the original or its peer copy")
 
@@ -139,7 +143,7 @@ def reconnect_handoff(first, second, initial):
             after_restart = follower.share / "after-restart"
             wait_for("round-trip published", 15,
                      lambda: after_restart.is_file() and after_restart.read_bytes() == b"the replacement root persists")
-            require(index_record() == (original, None) and target.read_bytes() == b"keep this file",
+            require(index_record()[0] == original and target.read_bytes() == b"keep this file",
                     f"{initial}: the round trip lost signed history or deleted the peer copy")
         finally:
             node.stop()

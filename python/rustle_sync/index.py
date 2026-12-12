@@ -157,7 +157,7 @@ class Folder:
     def configure(self, config):
         with self.lock:
             reset = config.path is not None and config.path != self.config.path
-            self.store.put_folder(config, reset_index=reset)
+            self.store.put_folder(config, reset_observations=reset)
             previous = self.config
             self.config = config
             if previous.path and previous.placeholders and (
