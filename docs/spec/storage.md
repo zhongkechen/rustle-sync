@@ -1,7 +1,7 @@
 # Rustle Sync disk format v1
 
 This is the on-disk contract, not a description of either implementation's
-runtime objects. [The shared SQLite schema](../../storage/schema.sql) is the
+runtime objects. [The shared SQLite schema](storage-v1.sql) is the
 executable definition of the tables, indexes, constraints, and format header.
 Both implementations use it to initialize a new volume. This document specifies
 what the records mean and how to read and write them. Unversioned development

@@ -1,8 +1,9 @@
 **
 !assets/
 !assets/**
-!storage/
-!storage/schema.sql
+!docs/
+!docs/spec/
+!docs/spec/storage-v1.sql
 !python/
 !python/pyproject.toml
 !python/README.md

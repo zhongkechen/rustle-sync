@@ -26,7 +26,7 @@ state. Concurrent writers are not supported.
 ## One source of truth
 
 Follow the [implementation-neutral v1 disk contract](spec/storage.md)
-and its [shared SQLite schema](../storage/schema.sql). The shared file
+and its [shared SQLite schema](spec/storage-v1.sql). The shared file
 index uses: raw bencoded `entry` and `info`
 BLOBs, and relative paths represented as slash-delimited byte segments,
 not lossy Unicode. Validate signatures against the share authorization

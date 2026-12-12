@@ -3,7 +3,7 @@ WORKDIR /src/python
 COPY python/pyproject.toml python/README.md python/LICENSE ./
 COPY python/rustle_sync/ ./rustle_sync/
 COPY assets/ ./rustle_sync/assets/
-COPY storage/schema.sql ./rustle_sync/state_schema.sql
+COPY docs/spec/storage-v1.sql ./rustle_sync/state_schema.sql
 RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels .
 
 FROM python:3.12-slim-bookworm
