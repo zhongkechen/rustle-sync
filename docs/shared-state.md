@@ -1,7 +1,7 @@
-# Shared daemon state (implementation contract)
+# Shared daemon state rollout and verification
 
-This describes the target format. It is not a promise that existing releases
-can open each other's state. The acceptance command is:
+This checklist tracks rollout of the [v1 disk format](spec/storage.md).
+It is not a promise that existing releases can open each other's state. The acceptance command is:
 
 ```sh
 RUSTLE_SYNC_EXPERIMENTAL_SHARED_STATE=1 python e2e/state_handoff.py --python /path/to/python-venv/bin/rustle-sync \
@@ -25,7 +25,7 @@ state. Concurrent writers are not supported.
 
 ## One source of truth
 
-Follow the [implementation-neutral v1 disk contract](../storage/README.md)
+Follow the [implementation-neutral v1 disk contract](spec/storage.md)
 and its [shared SQLite schema](../storage/schema.sql). The shared file
 index uses: raw bencoded `entry` and `info`
 BLOBs, and relative paths represented as slash-delimited byte segments,
@@ -53,8 +53,8 @@ before using records; never re-sign imported entries to make them parse.
   against signed piece hashes before reuse. Preserve ciphertext-only
   replicas, including their indexes; never replace them by a plaintext scan.
 - Keep one archive catalog with raw-byte relative names. Keep the archived
-  files in the share's existing `.sync/Archive` layout. Import both legacy
-  catalog representations; preserve digests, stored paths, archive IDs,
+  files in the share's existing `.sync/Archive` layout. Preserve digests,
+  stored paths, archive IDs,
   modes and restore/retention semantics.
 - Normalize persisted transfer jobs (including stages and predecessors)
   and linked-device state. Discovery caches and metrics may be rebuilt;

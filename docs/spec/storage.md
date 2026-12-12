@@ -1,8 +1,10 @@
 # Rustle Sync disk format v1
 
 This is the on-disk contract, not a description of either implementation's
-runtime objects. Both implementations use [schema.sql](schema.sql). Format v1
-starts from the SQLite layout developed in Python, but unversioned development
+runtime objects. [The shared SQLite schema](../../storage/schema.sql) is the
+executable definition of the tables, indexes, constraints, and format header.
+Both implementations use it to initialize a new volume. This document specifies
+what the records mean and how to read and write them. Unversioned development
 volumes are not supported and are not rewritten automatically.
 
 ## Open and initialize
@@ -43,4 +45,4 @@ are booleans. Missing arrays default to empty; priority defaults to zero;
 
 This spec defines the supported disk contract. It does not say that the
 draft Rust backend handles every feature yet; unported records must fail
-closed. See the [rollout and verification checklist](../docs/shared-state.md).
+closed. See the [rollout and verification checklist](../shared-state.md).
