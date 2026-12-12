@@ -4,7 +4,14 @@
 
 ## 开发入口
 
-在仓库根目录运行 `python3 -m pip install -e ./python` 可使用可编辑安装。
+在仓库根目录创建并激活 Python 虚拟环境，以可编辑模式安装命令行程序。需要测试 Rust 时再执行最后一条构建命令。
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -e ./python
+cargo build --locked --manifest-path rust/Cargo.toml
+```
 
 Web 界面共用资源统一在仓库根目录的 [`assets/`](../assets/) 中维护。Python 和 Rust 的源码目录都通过符号链接引用它，发布包则各自包含所需资源。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
 
@@ -13,27 +20,161 @@ Web 界面共用资源统一在仓库根目录的 [`assets/`](../assets/) 中维
 | 目录清单、下载和续传 | [manifest.py](../python/rustle_sync/manifest.py)、[download.py](../python/rustle_sync/download.py)、[resume.py](../python/rustle_sync/resume.py) |
 | 发布、落盘和本地过滤 | [publish.py](../python/rustle_sync/publish.py)、[filesystem.py](../python/rustle_sync/filesystem.py)、[ignore.py](../python/rustle_sync/ignore.py) |
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
-| 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py) |
+| 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
-## 运行测试
+## 运行实现测试
 
-从仓库根目录运行：
+在仓库根目录分别运行 Python 和 Rust 测试。
 
 ```sh
 python3 -m unittest discover -s python/tests -v
+cargo test --locked --manifest-path rust/Cargo.toml
 ```
 
-Rust 实现测试可从仓库根目录运行 `cargo test --locked --manifest-path rust/Cargo.toml`。
+Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
-Python 实现测试不需要第三方同步客户端；请留意结果中是否有平台相关用例被跳过。
+## 端到端测试
 
-## 运行黑盒兼容性测试
+在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。
 
-独立的[端到端测试套件](../e2e/README.md)通过公开接口驱动两个守护进程。可用同一实现做发布冒烟测试，也可配对 Python、Rust 或其他兼容实现。协议夹具和依赖实现内部状态的测试仍放在 `python/tests/`。
+| 测试目标 | 入口 |
+| --- | --- |
+| 用同一个程序启动两端 | [用 unittest 选择测试](#用-unittest-选择测试) |
+| 通过网络比较不同构建或实现 | [选择测试范围](#选择测试范围) |
+| 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
+| 让两个守护进程先后读写同一数据卷 | [验证本地存储](#验证本地存储) |
 
-同一目录下的 HTTP 和本地文件合约测试通过公开接口验证认证、设置持久化、忽略规则与归档，不读取客户端内部数据库。
+### 用 unittest 选择测试
 
-使用 `python3 -m unittest discover -s e2e -v` 运行整套端到端测试。单项选择和版本过滤见[端到端测试说明](../e2e/README.md)。
+第一条命令运行用例目录和工作流测试，涵盖界面、管理、发现、传输、文件同步、故障恢复和链接。第二条只运行一个用例，第三条运行测试框架自身的单元测试。
+
+```sh
+python3 -m unittest discover -s e2e -v
+python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
+python3 -m unittest discover -s e2e/tests -v
+```
+
+默认使用 `PATH` 中的 `rustle-sync`。设置 `RUSTLE_SYNC_E2E_COMMAND` 可指定其他已安装的程序。协议夹具和 Python 实现内部的故障注入测试放在 [python/tests](../python/tests/)。
+
+### 选择测试范围
+
+各级测试逐级累加，级别与 Python 或客户端版本无关。`--version` 是 `--profile` 的别名。
+
+| 级别 | 本级新增覆盖范围 |
+| --- | --- |
+| `v2` | 标准共享 A/B 和加密共享 D/E/F 系列。在线配对使用 A/A、A/B、D/D 和 D/E。 |
+| `v3` | SHA-256 标准共享 G/G、G/H 和高级共享成员的完整授权流程 |
+| `rustle` 或 `all`（默认） | 管理、默认共享、文件系统、所有者离线时的密文副本、IPv4 局域网发现、选择性同步占位符、链接和 Hub |
+
+先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target` 与 `--peer` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
+
+```sh
+python3 e2e/run.py --profile all --list
+py="$PWD/.venv/bin/rustle-sync"
+rs="$PWD/rust/target/debug/rustle-sync"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs" --peer "$py"
+python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
+python3 e2e/run.py --profile all --target "$rs" --peer "$py"
+```
+
+可重复传入 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
+
+内置驱动使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
+
+### 测试覆盖范围
+
+标准共享用例在回环地址启动两个真实守护进程，分别使用独立的状态目录、共享目录和端口。被测端与对端的身份固定，轮流创建共享。读写用例通过 SHA-256 校验嵌套目录中的多分片文件，并检查反向写入、替换、重启后补同步和删除。只读用例检查 B、H 或 E 密钥接收的文件内容。高级共享还检查只读成员无法发布修改。
+
+使用内置命令行程序时，还会运行所选级别的守护进程工作流。Rustle 级别的合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
+
+- **管理** 验证 API 密钥的拒绝与接受、共享登记、断开后本地文件保留，以及身份、暂停状态和已知主机的持久化。
+- **本地文件** 验证 `.sync/IgnoreList`，在重启前后对照 HTTP 列表和 `.sync/Archive` 的实际内容，恢复历史版本并确认版本同步回对端。
+- **选择性同步** 验证按需启用 `.rsls` 占位符、重启后重建、下载、移除本地副本而不传播删除、远端删除、同名冲突和清理。
+- **链接托管** 启动独立 Hub，检查嵌套路径、静态资源、落地页和 URL 片段隐私，核对 JSON 与命令行返回的完整链接。通过托管的只读链接加入共享，并在 Hub 停止后通过 P2P 接收一次性文件。
+
+验证发现、中继或恢复时，应确认实际使用的传输路径。广域网、NAT 和第三方客户端的兼容性需要单独测试。
+
+### 外部适配器
+
+在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部适配器运行可移植的目录用例。完整的 Rustle 级别需要内置驱动来执行本地合约测试。管理接口可以不同，但线上协议和共享语义必须一致。
+
+每个动作启动一个新进程，首个参数是动作名。守护进程的状态在调用之间保留。所有动作都接收 `host`、`peer_port`、`http_port`、`state_dir` 和 `share_dir`。`start` 将 JSON 对象作为单独的第二个参数传入。其余动作从标准输入读取 JSON，除下表另有说明外，将 JSON 写入标准输出。
+
+| 动作 | 附加输入 | 结果 |
+| --- | --- | --- |
+| `start` | 无 | 在前台运行，建议用 `exec`。绑定分配的回环端口，使用指定的临时目录，关闭外部发现，允许直连 TCP，收到 SIGTERM 后退出。重启复用原端口和目录。 |
+| `ready` | 无 | 控制与对端监听均就绪时退出码为 0，尚未就绪时为 1，出错时为其他非零值。 |
+| `create` | `share_format`（`ab`、`def` 或 `gh`） | 在 `share_dir` 创建共享并返回 `{"id":"local-folder-id","key":"read-write-key","read_key":"read-only-key"}`。只有只读用例要求返回 `read_key`。 |
+| `join` | `share_format`、`key` | 在 `share_dir` 使用给定密钥加入共享，返回 `{"id":"local-folder-id"}`。 |
+| `connect` | 本地 `id`、`peer_host`、`remote_port` | 持久化该共享的对端地址后返回 `{}`。 |
+
+使用临时身份和测试密钥。密钥和邀请只通过标准输入传给适配器，避免出现在命令参数和日志中。测试程序不打印适配器响应，但守护进程日志可能含有测试细节。排查时使用 `--logs /private/directory`，私有适配器及其调用方式保存在仓库外。
+
+#### 高级共享成员操作
+
+`v3` 的所有者和成员使用同一个适配器命令。仅在回环地址上使用合成邀请，不使用外部发现或邀请服务。内置 Rustle 级别也执行相同流程。两端轮流担任所有者，每轮重启前后角色保持不变，以验证只读权限和撤销状态的持久化。
+
+| 动作 | 附加输入 | JSON 结果 |
+| --- | --- | --- |
+| `advanced_create` | 无 | `{"id":"local share ID"}` |
+| `advanced_invite` | `id`、`role: "read"`、`require_approval: true` | `{"invite":"opaque invitation"}` |
+| `advanced_join` | `invite`、`peer_host`、`remote_port` | `{"id":"local share ID"}`。只提交加入请求，由所有者审批。 |
+| `advanced_pending` | 所有者的共享 `id` | `{"requests":[{"id":"opaque request ID"}]}` |
+| `advanced_state` | 成员的共享 `id` | 返回形如 `{"role":"read"}` 的对象。角色可为 `pending`、`read`、`write` 或 `revoked`。不能仅凭超时或没有在线对端判定已撤销。 |
+| `advanced_set_member` | 所有者的共享 `id`、`member`（请求或成员 ID）、`action`（`approve`、`role`、`revoke`），审批或变更角色时还需 `role` | 审批返回 `{"member":"opaque approved member ID"}`，其他操作可返回 `{}`。 |
+
+### 在其他测试框架中复用用例
+
+[profiles.py](../e2e/profiles.py) 的 `CATALOG` 为每个可移植用例指定级别。将 `profiles.select_cases(profile)` 的结果传给 [`suites.build_suite`](../e2e/suites.py)，再用 `unittest.TextTestRunner` 运行。在 `select_cases` 中指定 `creators=("peer",)` 可限定标准共享的创建端，不影响高级共享的所有者覆盖范围。
+
+按需提供 `open_sync` 和 `open_membership`。两者均接收单个用例，返回进入后得到 `SyncPair(target, peer)` 的上下文管理器。本地合约测试使用 `run_contract(case)`。启动选项、凭据、夹具和诊断由[适配器](../e2e/client_adapters.py)管理，断言复用[场景代码](../e2e/sync_scenarios.py)。
+
+## 验证本地存储
+
+[ADR 0001](adr/0001-local-storage-format.md) 定义 Python 与 Rust 共享的 v1 格式，涵盖 SQLite 记录、签名历史、分片、归档、授权和服务状态。待部署的两个构建版本通过[双向切换验收清单](#双向切换验收清单)前，请分别使用独立的数据卷。
+
+> **数据丢失风险。** [Issue #9](https://github.com/zhongkechen/rustle-sync/issues/9) 记录了一起将可写共享重新连接到空目录后，删除操作传播至其他设备的案例。请只使用可丢弃的测试数据，并将测试卷和对端都与真实环境隔离。
+
+### 运行存储检查
+
+以下脚本独立于 `--profile all`，需要单独运行。请激活开发环境，确保脚本能导入 `rustle_sync`。第一个脚本还会调用 Cargo。
+
+```sh
+py="$PWD/.venv/bin/rustle-sync"
+rs="$PWD/rust/target/debug/rustle-sync"
+python3 e2e/python_state_db.py
+python3 e2e/state_files.py --python "$py" --rust "$rs"
+python3 e2e/state_handoff.py --python "$py" --rust "$rs"
+python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
+```
+
+| 脚本 | 验证内容 |
+| --- | --- |
+| [python_state_db.py](../e2e/python_state_db.py) | Python 与 Rust 之间的 SQLite 记录及私钥编码 |
+| [state_files.py](../e2e/state_files.py) | 对两端分别执行只读 SQLite 检查，核对字节路径、删除记录、归档指纹和已校验分片的内容 |
+| [state_handoff.py](../e2e/state_handoff.py) | 标准共享的双向往返切换、锁竞争、身份、暂停状态、删除和重建、归档列表及中断续传 |
+| [state_feature_handoff.py](../e2e/state_feature_handoff.py) | F 密文副本、设备关联、任务、高级权限和诊断的双向切换。可重复指定 `--feature` 选择 `F`、`master`、`jobs`、`advanced` 或 `diagnostics`。 |
+
+### 双向切换验收清单
+
+1. 记录两个构建的提交版本、操作系统、文件系统和共享类型。切换前，先分别检查两端写入的数据。
+2. 分别用新建的测试卷执行 Python → Rust → Python 和 Rust → Python → Rust。每次切换前先停止当前守护进程。同一轮内保持状态目录、共享挂载路径和对端地址不变。
+3. 每一步都要读写数据，对照持久化记录、API 返回值和实际文件内容。验证变更传播时，保持一个独立的测试对端在线。
+
+逐项记录适用的验收结果和未覆盖的场景。自动化脚本只覆盖清单中的部分内容。
+
+- [ ] 每次切换后，设备 ID、DHT 节点 ID、本地共享登记、设置、暂停状态、已知主机和诊断历史均保留。
+- [ ] 第二个守护进程拒绝占用正在使用的数据卷。遇到旧格式、未知格式或更高版本时拒绝打开，原状态不被改写。
+- [ ] 重启后保留签名条目和删除记录。真实的删除与重建会同步到对端，断开或重新挂载目录不会传播误删。
+- [ ] 切换后，选择性下载、排除规则和占位符清理仍然有效。移除本地副本不影响对端文件。
+- [ ] 两端都能列出和恢复归档版本，保留归档 ID、文件内容、权限及保留策略。
+- [ ] 中断多分片传输，在发送端离线时确认已校验的进度，恢复后检查分片复用情况和最终文件内容。
+- [ ] 高级共享的身份、所有者审批、待审批请求、拒绝、角色变更和撤销状态在重启后保留。已断开的共享仍保持断开。
+- [ ] 保留关联设备的身份、共享公告和移除记录。一次性任务恢复后不会重复交付。
+- [ ] 所有者离线时，纯密文副本仍可提供原始密文。
+- [ ] 从外部客户端导入后，另一实现能首先打开新卷，并保留设备 ID。
+
+遇到失败时，记录切换方向、首次出现差异的步骤、预期和实际结果，并用合成数据提供最小复现步骤。报告中不要包含密钥、完整分享链接或真实状态库。
 
 ## 发布到 PyPI
 
