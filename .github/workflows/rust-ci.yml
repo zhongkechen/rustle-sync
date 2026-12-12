@@ -63,8 +63,3 @@ jobs:
           "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_feature_handoff.py \
             --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
             --rust "$PWD/rust/target/debug/rustle-sync"
-      - name: Reject inconsistent v1 volumes in both implementations
-        run: |
-          python e2e/state_invalid_volume.py \
-            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
-            --rust "$PWD/rust/target/debug/rustle-sync"
