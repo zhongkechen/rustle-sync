@@ -30,7 +30,7 @@ Rustle Sync 是一个开源的点对点（P2P）文件同步工具。它能在�
 | 选择性下载 | 在 Web UI 选择文件。Linux 可开启占位符显示未下载文件，仍从 Web UI 启动下载。 | [Selective Sync](https://help.resilio.com/hc/en-us/articles/205458095-Selective-Sync) 在支持的桌面和移动客户端中集成占位符或按需下载。 | [忽略规则](https://docs.syncthing.net/users/ignoring.html)可排除不想同步的路径，不等于占位符式按需下载。 |
 | 密文副本 | 用 F 密钥让对端存储和提供密文，但不能解密。 | [加密节点](https://help.resilio.com/hc/en-us/articles/207370466-Encrypted-folders)同样可用 F 密钥存储密文。 | 用 [Receive Encrypted](https://docs.syncthing.net/users/untrusted.html) 在不受信任设备上保存密文，在可信端设置文件夹密码。 |
 | 一次性传输 | 用有有效期的链接发文件，不必创建长期共享。 | 支持用链接[一次性发送文件](https://help.resilio.com/hc/en-us/articles/115000401010-Sharing-single-file)，与持续同步文件夹分开。 | 核心流程是持续同步文件夹，不提供用链接一次性发送文件。 |
-| 后量子加密 | **计划中。** 加入[后量子密码技术](https://www.nist.gov/pqc)，保护同步连接免受未来量子计算对公钥密码的攻击，并随 AI 辅助密码分析的发展持续评估密码设计。 | [Sync 公开安全文档](https://help.resilio.com/hc/en-us/sections/201054299-Security-Architecture)未列出迁移路线图。 | [新设备证书使用 Ed25519](https://docs.syncthing.net/dev/device-ids.html)；此处未评估后量子密钥交换。 |
+| 后量子加密 | **计划中。** [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.zh-CN.md) 提议为同步连接引入混合[后量子密钥交换](https://www.nist.gov/pqc)，保留与旧节点的互操作能力。[ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md) 提议为新加密共享格式引入混合签名和独立的密文副本密钥。两项设计都需随 AI 辅助密码分析的发展持续评估。 | [Sync 公开安全文档](https://help.resilio.com/hc/en-us/sections/201054299-Security-Architecture)未列出迁移路线图。 | [新设备证书使用 Ed25519](https://docs.syncthing.net/dev/device-ids.html)；此处未评估后量子密钥交换。 |
 
 > **免责声明**
 >
@@ -104,6 +104,7 @@ docker run -d --name rustle-sync \
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
 - [本地开发与测试](docs/development.zh-CN.md)介绍开发环境、端到端测试和存储验证。
 - [ADR 0001](docs/adr/0001-local-storage-format.zh-CN.md) 描述 Python 与 Rust 共用的本地存储格式 v1 草案。本地加密和密钥保护尚在规划中，当前数据卷和备份可能包含可直接读取的密钥。
+- [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md) 提议用签名快照的父节点和持久化检查点防止旧版本及删除记录被重放。
 - [贡献指南](CONTRIBUTING.zh-CN.md)介绍 Rust 与 Python 的一致性要求、数据保护和验证方法。
 
 ## 许可证
