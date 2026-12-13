@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from rustle_sync.recovery_generation import selected_index, verify_ciphertext_block
+from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, verify_ciphertext_block
 
 
 class RecoveryGenerationTests(unittest.TestCase):
@@ -82,8 +83,16 @@ class RecoveryGenerationTests(unittest.TestCase):
                 index_path.parent.mkdir()
                 index_path.write_bytes(item["index"].encode("ascii"))
             current = recovery / "CURRENT"
-            current.write_bytes((old["id"] + "\n").encode("ascii"))
+            def publish(item, expected, *, known_index=None):
+                raw = item["index"].encode("ascii") if known_index is None else known_index
+                publish_recovery_generation(
+                    root, bytes.fromhex(item["id"]), bytes.fromhex(expected) if expected else None,
+                    (len(raw), sha256(raw).digest()),
+                    [(len(item["block"]), bytes.fromhex(item["digest"]))],
+                )
+
             (blocks / old["digest"]).write_bytes(old["block"].encode("ascii"))
+            publish(old, None)
 
             def verify_selected():
                 # These synthetic references are trusted test inputs. This is
@@ -95,13 +104,18 @@ class RecoveryGenerationTests(unittest.TestCase):
                 return generation
 
             # A staged but incomplete replacement never becomes selected.
+            with self.assertRaises(FileNotFoundError):
+                publish(new, old["id"])
             self.assertEqual(verify_selected(), old["id"])
             (blocks / new["digest"]).write_bytes(new["block"].encode("ascii"))
+            with self.assertRaisesRegex(ValueError, "selector changed"):
+                publish(new, None)
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                publish(new, old["id"], known_index=b"x" * len(new["index"]))
             self.assertEqual(verify_selected(), old["id"])
-            staged_selector = recovery / "CURRENT.next"
-            staged_selector.write_bytes((new["id"] + "\n").encode("ascii"))
-            staged_selector.replace(current)
+            publish(new, old["id"])
             self.assertEqual(verify_selected(), new["id"])
+            self.assertFalse(list(recovery.glob(".CURRENT-*")))
 
             # A corrupt committed block is an error, not a reason to prefer
             # the still complete preceding generation.

@@ -224,6 +224,8 @@ Use disposable data only.
 
 The portable recovery component tests exercise the selected index and the exact length and SHA-256 digest of an immutable ciphertext block. The caller still has to authenticate the reference and reverify bytes used for restore. These checks do not verify an inventory or publish a generation.
 
+The ADR 0003 recovery generation component test now exercises the real selector commit. It verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
+
 ### Handoff checklist
 
 This is a manual deployment check for the exact builds you will deploy,

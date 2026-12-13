@@ -4,9 +4,13 @@
 
 use anyhow::{ensure, Result};
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{fstat, open, openat, FileType, Mode, OFlags};
+use rustix::fs::{fstat, fsync, open, openat, renameat, unlinkat, AtFlags, FileType, Mode, OFlags};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
 
 fn generation(selector: &[u8]) -> Result<&str> {
     ensure!(
@@ -81,10 +85,14 @@ fn recovery_directory(share_root: &Path) -> Result<OwnedFd> {
 /// authenticate an index, decrypt or install data, or establish that a
 /// generation is complete. Future consumers must reverify on use.
 pub fn verify_ciphertext_block(share_root: &Path, length: u64, digest: &[u8; 32]) -> Result<()> {
-    ensure!(length <= i64::MAX as u64, "Invalid recovery block length");
     let recovery = recovery_directory(share_root)?;
     let blocks = directory(&recovery, "blocks")?;
     let mut stream = regular_file(&blocks, &hex::encode(digest))?;
+    verify_stream(&mut stream, length, digest)
+}
+
+fn verify_stream(stream: &mut File, length: u64, digest: &[u8; 32]) -> Result<()> {
+    ensure!(length <= i64::MAX as u64, "Invalid recovery object length");
     let mut actual = Sha256::new();
     let mut remaining = length;
     let mut buffer = [0; 65_536];
@@ -102,6 +110,79 @@ pub fn verify_ciphertext_block(share_root: &Path, length: u64, digest: &[u8; 32]
     let actual: [u8; 32] = actual.finalize().into();
     ensure!(&actual == digest, "Recovery block digest mismatch");
     Ok(())
+}
+
+pub struct RecoveryReference {
+    pub length: u64,
+    pub digest: [u8; 32],
+}
+
+/// Select a staged generation after verifying and syncing its files.
+///
+/// The caller holds the exclusive share lock, checked freshness, and
+/// authenticated the index and its complete, bounded reference list. This
+/// function does not authorize a snapshot or modify or prune its objects.
+/// If the final sync fails, the rename may already be visible; re-read CURRENT.
+pub fn publish_recovery_generation(
+    share_root: &Path,
+    id: &[u8; 32],
+    expected_current: Option<&[u8; 32]>,
+    index: &RecoveryReference,
+    blocks: &[RecoveryReference],
+) -> Result<()> {
+    let root = open(share_root, directory_flags(), Mode::empty())?;
+    let metadata = directory(&root, ".sync")?;
+    let recovery = directory(&metadata, "Recovery")?;
+    let current = match file(&recovery, "CURRENT", 65) {
+        Ok(raw) => Some(generation(&raw)?.to_owned()),
+        Err(e) if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) => None,
+        Err(e) => return Err(e),
+    };
+    ensure!(
+        current == expected_current.map(hex::encode),
+        "Recovery selector changed"
+    );
+
+    let id = hex::encode(id);
+    let staged = directory(&recovery, &id)?;
+    let mut stream = regular_file(&staged, "index")?;
+    verify_stream(&mut stream, index.length, &index.digest)?;
+    stream.sync_all()?;
+    if !blocks.is_empty() {
+        let block_dir = directory(&recovery, "blocks")?;
+        for block in blocks {
+            let mut stream = regular_file(&block_dir, &hex::encode(block.digest))?;
+            verify_stream(&mut stream, block.length, &block.digest)?;
+            stream.sync_all()?;
+        }
+        fsync(&block_dir)?;
+    }
+    fsync(&staged)?;
+    fsync(&recovery)?;
+    fsync(&metadata)?;
+    fsync(&root)?;
+
+    let mut nonce = [0u8; 16];
+    openssl::rand::rand_bytes(&mut nonce)?;
+    let temporary = format!(".CURRENT-{}", hex::encode(nonce));
+    let fd = openat(
+        &recovery,
+        temporary.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let result = (|| -> Result<()> {
+        let mut pointer = File::from(fd);
+        writeln!(pointer, "{id}")?;
+        pointer.sync_all()?;
+        renameat(&recovery, temporary.as_str(), &recovery, "CURRENT")?;
+        fsync(&recovery)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(&recovery, temporary.as_str(), AtFlags::empty());
+    }
+    result
 }
 
 #[cfg(test)]
@@ -202,8 +283,22 @@ mod tests {
             fs::write(dir.join("index"), &item.index)?;
         }
         let current = recovery.join("CURRENT");
-        fs::write(&current, format!("{}\n", old.id))?;
+        let publish = |item: &Generation, expected: Option<&Generation>, known_index: &[u8]| {
+            let id = hex::decode(&item.id).unwrap().try_into().unwrap();
+            let expected_id =
+                expected.map(|item| hex::decode(&item.id).unwrap().try_into().unwrap());
+            let index = RecoveryReference {
+                length: known_index.len() as u64,
+                digest: Sha256::digest(known_index).into(),
+            };
+            let block = RecoveryReference {
+                length: item.block.len() as u64,
+                digest: hex::decode(&item.digest).unwrap().try_into().unwrap(),
+            };
+            publish_recovery_generation(root.path(), &id, expected_id.as_ref(), &index, &[block])
+        };
         fs::write(blocks.join(&old.digest), &old.block)?;
+        publish(old, None, old.index.as_bytes())?;
         let verify_selected = || -> Result<String> {
             // Trusted synthetic metadata, not a signed index or a v5 restore.
             let (generation, index) = selected_index(root.path(), 64)?;
@@ -213,13 +308,25 @@ mod tests {
             verify_ciphertext_block(root.path(), item.block.len() as u64, &digest)?;
             Ok(generation)
         };
+        assert!(publish(new, Some(old), new.index.as_bytes()).is_err());
         assert_eq!(verify_selected()?, old.id);
         fs::write(blocks.join(&new.digest), &new.block)?;
+        assert!(publish(new, None, new.index.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("selector changed"));
+        assert!(publish(new, Some(old), &vec![b'x'; new.index.len()])
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
         assert_eq!(verify_selected()?, old.id);
-        let staged_selector = recovery.join("CURRENT.next");
-        fs::write(&staged_selector, format!("{}\n", new.id))?;
-        fs::rename(staged_selector, &current)?;
+        publish(new, Some(old), new.index.as_bytes())?;
         assert_eq!(verify_selected()?, new.id);
+        assert!(fs::read_dir(&recovery)?.all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".CURRENT-")));
         fs::write(blocks.join(&new.digest), b"HELLO")?;
         assert!(verify_selected()
             .unwrap_err()
