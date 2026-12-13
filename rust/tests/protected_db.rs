@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MPL-2.0
+#![cfg(feature = "protected-db")]
+
+use anyhow::{ensure, Context, Result};
+use rusqlite::Connection;
+use rustle_sync::{protected_db, volume_key::VolumeKey};
+use std::{fs, path::Path, process::Command};
+
+const MARKER: &str = "adr1-secret-synthetic-database-fixture";
+
+fn assert_ciphertext(path: &Path) -> Result<()> {
+    let raw = fs::read(path)?;
+    ensure!(!raw.starts_with(b"SQLite format 3\0"));
+    ensure!(!raw.windows(MARKER.len()).any(|p| p == MARKER.as_bytes()));
+    Ok(())
+}
+
+fn value(db: &Connection, name: &str) -> rusqlite::Result<String> {
+    db.query_row("SELECT value FROM settings WHERE name=?1", [name], |r| {
+        r.get(0)
+    })
+}
+
+#[test]
+fn wrong_key_and_corrupt_page_rejected_and_wal_is_encrypted() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("test.sqlite");
+    let key = VolumeKey::generate()?;
+    assert!(protected_db::open(&database, &key).is_err());
+    assert!(!database.exists());
+
+    let db = protected_db::create(&database, &key)?;
+    assert!(protected_db::create(&database, &key).is_err());
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    assert_eq!(mode, "wal");
+    db.execute("INSERT INTO settings VALUES ('rust',?1)", [MARKER])?;
+    assert_eq!(value(&db, "rust")?, MARKER);
+    let wal = database.with_extension("sqlite-wal");
+    assert!(fs::metadata(&wal)?.len() > 32);
+    assert_ciphertext(&wal)?;
+    drop(db);
+    assert_ciphertext(&database)?;
+    assert!(protected_db::open(&database, &VolumeKey::generate()?).is_err());
+    assert_eq!(
+        value(&protected_db::open(&database, &key)?, "rust")?,
+        MARKER
+    );
+
+    let mut raw = fs::read(&database)?;
+    raw[100] ^= 1;
+    fs::write(&database, raw)?;
+    assert!(protected_db::open(&database, &key).is_err());
+    Ok(())
+}
+
+#[test]
+fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
+    let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
+        .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_db_handoff.py");
+    let tmp = tempfile::tempdir()?;
+    let key = VolumeKey::generate()?;
+    let credential = std::array::from_fn(|i| i as u8);
+    let keyfile = tmp.path().join("synthetic.volume.key");
+    fs::write(&keyfile, key.wrap(&credential, None)?)?;
+    for first in ["rust", "python"] {
+        let path = tmp.path().join(first);
+        let mode = if first == "rust" {
+            let mut db = protected_db::create(&path, &key)?;
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO settings VALUES ('rust', ?1)", [MARKER])?;
+            tx.commit()?;
+            "update"
+        } else {
+            "create"
+        };
+        let status = Command::new(&python)
+            .arg(&script)
+            .arg(mode)
+            .arg(&path)
+            .arg(&keyfile)
+            .status()?;
+        ensure!(status.success(), "Python SQLCipher fixture failed");
+        assert_ciphertext(&path)?;
+        let db = protected_db::open(&path, &key)?;
+        assert_eq!(value(&db, "python")?, MARKER);
+        if first == "python" {
+            db.execute("INSERT INTO settings VALUES ('rust', ?1)", [MARKER])?;
+            drop(db);
+            assert!(Command::new(&python)
+                .arg(&script)
+                .arg("update")
+                .arg(&path)
+                .arg(&keyfile)
+                .status()?
+                .success());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
+    use rustle_sync::protected_object::{open_object, seal, Purpose};
+    let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
+        .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_object_handoff.py");
+    let tmp = tempfile::tempdir()?;
+    let key = VolumeKey::generate()?;
+    let keyfile = tmp.path().join("synthetic.volume.key");
+    let credential = std::array::from_fn(|i| i as u8);
+    fs::write(&keyfile, key.wrap(&credential, None)?)?;
+    let payload: Vec<u8> = (0..(2 * (1 << 20) + 7)).map(|i| (i % 251) as u8).collect();
+    let object = [b'x'; 32];
+    let mut encoded = Vec::new();
+    let generation = seal(
+        &payload[..],
+        &mut encoded,
+        &key,
+        Purpose::Archive,
+        &object,
+        payload.len() as u64,
+    )?;
+    fs::write(tmp.path().join("rust-object"), encoded)?;
+    fs::write(tmp.path().join("rust-generation"), generation)?;
+    ensure!(Command::new(python)
+        .arg(script)
+        .arg(&keyfile)
+        .arg(tmp.path())
+        .status()?
+        .success());
+    assert_eq!(fs::read(tmp.path().join("python-verified"))?, payload);
+    let python_object = fs::read(tmp.path().join("python-object"))?;
+    let python_generation: [u8; 32] = fs::read(tmp.path().join("python-generation"))?
+        .try_into()
+        .unwrap();
+    let mut out = Vec::new();
+    open_object(
+        &python_object[..],
+        &mut out,
+        &key,
+        Purpose::Transfer,
+        &object,
+        &python_generation,
+    )?;
+    assert_eq!(out, payload);
+    let mut corrupted = python_object.clone();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 1;
+    assert!(open_object(
+        &corrupted[..],
+        std::io::sink(),
+        &key,
+        Purpose::Transfer,
+        &object,
+        &python_generation
+    )
+    .is_err());
+    assert!(open_object(
+        &python_object[..last],
+        std::io::sink(),
+        &key,
+        Purpose::Transfer,
+        &object,
+        &python_generation
+    )
+    .is_err());
+    assert!(open_object(
+        &python_object[..],
+        std::io::sink(),
+        &key,
+        Purpose::Archive,
+        &object,
+        &python_generation
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn rotate_protected_header_without_rekeying_ciphertext() -> Result<()> {
+    use rustle_sync::protected_credentials::{credential, rotate};
+    use std::{fs::File, os::unix::fs::PermissionsExt};
+
+    let work = tempfile::tempdir()?;
+    let volume = work.path().join("volume");
+    fs::create_dir(&volume)?;
+    let external = work.path().join("unlock");
+    let (old, rescue, new, new_rescue) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+    fs::write(&external, old)?;
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o600))?;
+    assert_eq!(credential(&volume, &external)?, old);
+    let alias = work.path().join("alias");
+    std::os::unix::fs::symlink(&external, &alias)?;
+    assert!(credential(&volume, &alias).is_err());
+    let key = VolumeKey::generate()?;
+    let path = volume.join("volume.key");
+    let original = key.wrap(&old, Some(&rescue))?;
+    fs::write(&path, &original)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let database = volume.join("database");
+    {
+        let db = protected_db::create(&database, &key)?;
+        db.execute("INSERT INTO settings VALUES ('rust',?1)", [MARKER])?;
+    }
+    let old_database = fs::read(&database)?;
+    assert!(rotate(&volume, &old, false, &new, None).is_err());
+    let guard = File::open(volume.join("daemon.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&guard)?;
+    assert!(rotate(&volume, &old, false, &new, Some(&new_rescue)).is_err());
+    drop(guard);
+    assert_eq!(fs::read(&path)?, original);
+    rotate(&volume, &rescue, true, &new, Some(&new_rescue))?;
+    let updated = fs::read(&path)?;
+    assert!(VolumeKey::unlock(&updated, &old, false).is_err());
+    assert_eq!(
+        VolumeKey::unlock(&updated, &new_rescue, true)?.database_key()?,
+        key.database_key()?
+    );
+    let reopened = VolumeKey::unlock(&updated, &new, false)?;
+    assert_eq!(
+        value(&protected_db::open(&database, &reopened)?, "rust")?,
+        MARKER
+    );
+    assert_eq!(fs::read(&database)?, old_database);
+    Ok(())
+}
+
+#[test]
+fn rollback_journal_has_no_plaintext_and_rollback_preserves_data() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("test.sqlite");
+    let key = VolumeKey::generate()?;
+    let db = protected_db::create(&database, &key)?;
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))?,
+        "delete"
+    );
+    db.execute("INSERT INTO settings VALUES ('rust',?1)", [MARKER])?;
+    db.execute_batch(
+        "BEGIN IMMEDIATE; UPDATE settings SET value = 'replacement' WHERE name = 'rust';",
+    )?;
+    let journal = database.with_extension("sqlite-journal");
+    assert!(fs::metadata(&journal)?.len() > 512);
+    assert_ciphertext(&journal)?;
+    db.execute_batch("ROLLBACK")?;
+    assert_eq!(value(&db, "rust")?, MARKER);
+    assert!(!journal.exists());
+    Ok(())
+}

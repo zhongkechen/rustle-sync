@@ -76,15 +76,33 @@ have separate keys and lifetimes.
   If the volume key leaks, re-encrypt under a fresh key and rotate any
   credentials the leak may have exposed.
 
-#### Experimental envelope implementation
+#### Tested components, not daemon support
 
-The two implementations share an internal, experimental envelope codec and
-[a synthetic fixture](../../resources/vectors/volume-key-v1.json). This does
-not enable encrypted volumes. The current daemons refuse any `volume.key`
-entry before opening or creating a plaintext database. Do not add a header
-to a deployed plaintext volume. Encrypted SQLite and auxiliary files,
-protected daemon files, credential sourcing, durable key rotation and
-portable replica recovery remain unimplemented.
+Python and Rust share the envelope and [synthetic fixture](../../resources/vectors/volume-key-v1.json).
+Their component tests also exchange an authenticated SQLCipher 4 database and
+AES-GCM protected objects. The database profile uses a raw 32-byte database key,
+SQLCipher compatibility 4 (4096-byte pages, authenticated pages and encrypted
+journal data), and in-memory SQLite scratch space. Rust enables the development
+profile with `--features protected-db`; Python uses the `protected-db` extra.
+Neither option enables protected volumes in the daemon.
+
+The protected-object codec uses an 81-byte header: 8-byte magic `RSLSOF\x00\x01`,
+one-byte purpose (1 partial, 2 archive, 3 linked device, 4 transfer), 32-byte opaque
+object ID, 32-byte random generation and unsigned 64-bit big-endian extent. The
+key is derived from the volume's file key, volume ID and label suffix
+`immutable-object/` followed by the header. The header is followed by a 16-byte
+empty-plaintext tag at index 0, then independently authenticated 1 MiB chunks
+(the last can be shorter). The 96-bit big-endian index is the nonce. Associated
+data is the volume ID, header and nonce in order. Reject unexpected generation,
+purpose, extent and trailing data. The prototype limits one immutable object to
+64 GiB; larger payloads will need multiple independent objects when integrated.
+
+The offline rotation components take the same exclusive daemon lock and verify
+the replacement envelope before an fsynced rename. Rotation keeps the same
+underlying volume key. A private regular, singly linked 32-byte file outside the
+volume is a portable credential source. The daemon still refuses all protection
+headers: protected archives, resume, device links, transfer staging, portable F
+recovery and real encrypted-daemon handoff are not yet connected or verified.
 
 The binary envelope contains an eight-byte magic (`52 53 4c 53 56 4b 00 01`),
 one byte for suite 1 (AES-256-GCM), one for the slot count (1 or 2), and a

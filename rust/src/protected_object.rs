@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Bounded v1 protected-object codec. Not wired into daemon sidecar paths.
+
+use crate::volume_key::{derive, VolumeKey};
+use anyhow::{ensure, Context, Result};
+use openssl::{
+    rand::rand_bytes,
+    symm::{decrypt_aead, encrypt_aead, Cipher},
+};
+use std::io::{Read, Write};
+
+const MAGIC: &[u8; 8] = b"RSLSOF\0\x01";
+const CHUNK: usize = 1 << 20;
+const HEADER_SIZE: usize = 81;
+const MAX_EXTENT: u64 = 1 << 36;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum Purpose {
+    Partial = 1,
+    Archive = 2,
+    DeviceLink = 3,
+    Transfer = 4,
+}
+
+fn derive_object(key: &VolumeKey, header: &[u8; HEADER_SIZE]) -> Result<[u8; 32]> {
+    let label = [b"immutable-object/".as_slice(), header].concat();
+    derive(&key.files_key()?, &key.volume_id, &label)
+}
+
+fn auth(header: &[u8; HEADER_SIZE], volume_id: &[u8; 16], index: u64) -> ([u8; 12], Vec<u8>) {
+    let mut nonce = [0; 12];
+    nonce[4..].copy_from_slice(&index.to_be_bytes());
+    let aad = [volume_id.as_slice(), header, &nonce].concat();
+    (nonce, aad)
+}
+
+fn write_chunk(
+    output: &mut impl Write,
+    key: &[u8; 32],
+    header: &[u8; HEADER_SIZE],
+    volume_id: &[u8; 16],
+    index: u64,
+    data: &[u8],
+) -> Result<()> {
+    let (nonce, aad) = auth(header, volume_id, index);
+    let mut tag = [0; 16];
+    let encrypted = encrypt_aead(
+        Cipher::aes_256_gcm(),
+        key,
+        Some(&nonce),
+        &aad,
+        data,
+        &mut tag,
+    )?;
+    output.write_all(&encrypted)?;
+    output.write_all(&tag)?;
+    Ok(())
+}
+
+fn read_chunk(
+    source: &mut impl Read,
+    key: &[u8; 32],
+    header: &[u8; HEADER_SIZE],
+    volume_id: &[u8; 16],
+    index: u64,
+    size: usize,
+) -> Result<Vec<u8>> {
+    let mut ciphertext = vec![0; size];
+    let mut tag = [0; 16];
+    source.read_exact(&mut ciphertext)?;
+    source.read_exact(&mut tag)?;
+    let (nonce, aad) = auth(header, volume_id, index);
+    decrypt_aead(
+        Cipher::aes_256_gcm(),
+        key,
+        Some(&nonce),
+        &aad,
+        &ciphertext,
+        &tag,
+    )
+    .context("Protected object authentication failed")
+}
+
+/// Write a fresh immutable generation to an uncommitted ciphertext file.
+/// Fsync it and publish its reference only on success. Never reopen it to
+/// append or overwrite, and never derive the opaque object ID from a path.
+pub fn seal(
+    mut source: impl Read,
+    mut output: impl Write,
+    key: &VolumeKey,
+    purpose: Purpose,
+    object_id: &[u8; 32],
+    length: u64,
+) -> Result<[u8; 32]> {
+    ensure!(length <= MAX_EXTENT, "Invalid protected object extent");
+    let mut header = [0; HEADER_SIZE];
+    let mut generation = [0; 32];
+    rand_bytes(&mut generation)?;
+    header[..8].copy_from_slice(MAGIC);
+    header[8] = purpose as u8;
+    header[9..41].copy_from_slice(object_id);
+    header[41..73].copy_from_slice(&generation);
+    header[73..].copy_from_slice(&length.to_be_bytes());
+    let object_key = derive_object(key, &header)?;
+    output.write_all(&header)?;
+    write_chunk(&mut output, &object_key, &header, &key.volume_id, 0, &[])?;
+    let (mut left, mut i) = (length, 1);
+    let mut buf = vec![0; left.min(CHUNK as u64) as usize];
+    while left > 0 {
+        let size = left.min(CHUNK as u64) as usize;
+        let chunk = &mut buf[..size];
+        source.read_exact(chunk)?;
+        write_chunk(&mut output, &object_key, &header, &key.volume_id, i, chunk)?;
+        i += 1;
+        left -= size as u64;
+    }
+    ensure!(
+        source.read(&mut [0u8])? == 0,
+        "Protected object source exceeds expected extent"
+    );
+    Ok(generation)
+}
+
+/// Verify and decrypt to an uncommitted private temporary file. Expose or
+/// install the plaintext only after verification of the entire object.
+pub fn open_object(
+    mut source: impl Read,
+    mut output: impl Write,
+    key: &VolumeKey,
+    purpose: Purpose,
+    object_id: &[u8; 32],
+    generation: &[u8; 32],
+) -> Result<()> {
+    let mut header = [0; HEADER_SIZE];
+    source.read_exact(&mut header)?;
+    let length = u64::from_be_bytes(header[73..].try_into()?);
+    ensure!(
+        &header[..8] == MAGIC
+            && header[8] == purpose as u8
+            && &header[9..41] == object_id
+            && &header[41..73] == generation
+            && length <= MAX_EXTENT,
+        "Invalid protected object header"
+    );
+    let object_key = derive_object(key, &header)?;
+    read_chunk(&mut source, &object_key, &header, &key.volume_id, 0, 0)?;
+    let (mut left, mut i) = (length, 1);
+    while left > 0 {
+        let size = left.min(CHUNK as u64) as usize;
+        let chunk = read_chunk(&mut source, &object_key, &header, &key.volume_id, i, size)?;
+        output.write_all(&chunk)?;
+        i += 1;
+        left -= size as u64;
+    }
+    ensure!(
+        source.read(&mut [0u8])? == 0,
+        "Trailing encrypted object data"
+    );
+    Ok(())
+}

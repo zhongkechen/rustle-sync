@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Bounded v1 protected-object codec. Not wired into daemon sidecar paths."""
+
+import os
+from enum import IntEnum
+from typing import BinaryIO
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .volume_key import VolumeKey, _derive
+
+CHUNK = 1 << 20
+MAGIC = b"RSLSOF\x00\x01"
+HEADER_SIZE = 81
+MAX_EXTENT = 1 << 36
+
+
+class Purpose(IntEnum):
+    PARTIAL = 1
+    ARCHIVE = 2
+    DEVICE_LINK = 3
+    TRANSFER = 4
+
+
+def _length(header: bytes) -> int:
+    return int.from_bytes(header[-8:], "big")
+
+
+def _tag(aead: AESGCM, header: bytes, volume_id: bytes, index: int, data: bytes, *, decrypt=False):
+    nonce = index.to_bytes(12, "big")
+    aad = volume_id + header + nonce
+    if decrypt:
+        try:
+            return aead.decrypt(nonce, data, aad)
+        except InvalidTag:
+            raise ValueError("Protected object authentication failed") from None
+    return aead.encrypt(nonce, data, aad)
+
+
+def _cipher(key: VolumeKey, header: bytes) -> AESGCM:
+    return AESGCM(_derive(key.files_key(), key.volume_id, b"immutable-object/" + header))
+
+
+def _read(source: BinaryIO, size: int) -> bytes:
+    # A binary file may legally return a short read before EOF.
+    output = bytearray()
+    while len(output) < size:
+        chunk = source.read(size - len(output))
+        if not chunk:
+            raise ValueError("Truncated protected object input")
+        output.extend(chunk)
+    return bytes(output)
+
+
+def _write(output: BinaryIO, data: bytes):
+    if output.write(data) != len(data):
+        raise OSError("Short protected object write")
+
+
+def seal(source: BinaryIO, output: BinaryIO, key: VolumeKey,
+         purpose: Purpose, object_id: bytes, length: int):
+    """Write one immutable generation to an uncommitted ciphertext file.
+
+    A retry must start a fresh generation. The caller must fsync and publish
+    its reference only after successful completion. Never reopen a generation
+    for writing or derive the opaque object ID from a plaintext path.
+    """
+    if not isinstance(purpose, Purpose) or len(object_id) != 32 or not 0 <= length <= MAX_EXTENT:
+        raise ValueError("Invalid protected object metadata")
+    header = (MAGIC + bytes([purpose]) + object_id + os.urandom(32) + length.to_bytes(8, "big"))
+    aead = _cipher(key, header)
+    _write(output, header)
+    _write(output, _tag(aead, header, key.volume_id, 0, b""))
+    index = 1
+    remaining = length
+    while remaining:
+        chunk = _read(source, min(CHUNK, remaining))
+        _write(output, _tag(aead, header, key.volume_id, index, chunk))
+        index += 1
+        remaining -= len(chunk)
+    if source.read(1):
+        raise ValueError("Protected object source exceeds expected extent")
+    return header[41:73]
+
+
+def open_object(source: BinaryIO, output: BinaryIO, key: VolumeKey,
+                purpose: Purpose, object_id: bytes, generation: bytes):
+    """Verify and decrypt to an uncommitted, private destination temporary file.
+
+    Do not install or serve this output until the entire call succeeds.
+    """
+    header = _read(source, HEADER_SIZE)
+    if (not isinstance(purpose, Purpose) or header[:8] != MAGIC or header[8] != purpose
+            or header[9:41] != object_id or header[41:73] != generation or _length(header) > MAX_EXTENT):
+        raise ValueError("Invalid protected object header")
+    aead = _cipher(key, header)
+    _tag(aead, header, key.volume_id, 0, _read(source, 16), decrypt=True)
+    index = 1
+    left = _length(header)
+    while left:
+        size = min(left, CHUNK)
+        ciphertext = _read(source, size + 16)
+        _write(output, _tag(aead, header, key.volume_id, index, ciphertext, decrypt=True))
+        index += 1
+        left -= size
+    if source.read(1):
+        raise ValueError("Trailing encrypted object data")

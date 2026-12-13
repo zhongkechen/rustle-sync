@@ -21,7 +21,7 @@ pub struct VolumeKey {
     secret: [u8; 32],
 }
 
-fn derive(key: &[u8; 32], volume_id: &[u8; 16], label: &[u8]) -> Result<[u8; 32]> {
+pub(crate) fn derive(key: &[u8; 32], volume_id: &[u8; 16], label: &[u8]) -> Result<[u8; 32]> {
     let mut ctx = PkeyCtx::new_id(Id::HKDF)?;
     ctx.derive_init()?;
     ctx.set_hkdf_md(Md::sha384())?;

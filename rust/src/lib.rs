@@ -14,6 +14,13 @@ pub mod hub;
 mod lan;
 mod links;
 mod peer;
+#[doc(hidden)]
+pub mod protected_credentials;
+#[cfg(feature = "protected-db")]
+#[doc(hidden)]
+pub mod protected_db;
+#[doc(hidden)]
+pub mod protected_object;
 mod rate;
 mod relay;
 mod tracker;
