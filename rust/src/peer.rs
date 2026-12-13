@@ -19,7 +19,45 @@ use crate::wire::{inflate, ChannelId, MuxFrame, Tunnel, VERSION};
 const MAX_CHANNELS: usize = 32;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
-const MAX_PENDING: usize = 8;
+const OFFER_PAGE: usize = 128;
+const OFFER_WINDOW: usize = OFFER_PAGE * 2;
+const MAX_PENDING_OFFERS: usize = FILE_PAGE * 8;
+const MAX_PENDING_OFFER_BYTES: usize = MAX_RECORD * 8;
+
+#[derive(Default)]
+struct PendingOffers {
+    batches: VecDeque<(Vec<Value>, usize)>,
+    entries: usize,
+    bytes: usize,
+}
+
+impl PendingOffers {
+    fn check_capacity(&self, entries: usize, bytes: usize) -> Result<()> {
+        ensure!(
+            entries <= MAX_PENDING_OFFERS - self.entries
+                && bytes <= MAX_PENDING_OFFER_BYTES - self.bytes,
+            "too many pending offer entries or bytes"
+        );
+        Ok(())
+    }
+
+    fn push(&mut self, entries: &[Value], bytes: usize) -> Result<()> {
+        self.check_capacity(entries.len(), bytes)?;
+        if !entries.is_empty() {
+            self.entries += entries.len();
+            self.bytes += bytes;
+            self.batches.push_back((entries.to_vec(), bytes));
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Vec<Value>> {
+        let (entries, bytes) = self.batches.pop_front()?;
+        self.entries -= entries.len();
+        self.bytes -= bytes;
+        Some(entries)
+    }
+}
 
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
 
@@ -32,7 +70,7 @@ pub(crate) struct Session {
     strict: bool,
     outbound: HashMap<ChannelId, Outbound>,
     inbound: HashMap<ChannelId, Inbound>,
-    offered: VecDeque<Vec<Value>>,
+    offered: PendingOffers,
     served: HashSet<RelativePath>,
     device_name: String,
     time_limit: u64,
@@ -82,7 +120,7 @@ impl Session {
             strict: false,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
-            offered: VecDeque::new(),
+            offered: PendingOffers::default(),
             served: HashSet::new(),
             device_name: "Rustle Sync".into(),
             time_limit: 0,
@@ -310,7 +348,8 @@ impl Session {
         }
         while let Some(data) = pop_packet(&mut channel.buffer)? {
             if let Some(state) = &mut channel.state {
-                self.state(id, state, record(&data)?)?;
+                let (message, record_size) = sized_record(&data)?;
+                self.state(id, state, message, record_size)?;
             } else if let Some(upload) = &mut channel.source {
                 if let Some(reply) = upload.handle(&data)? {
                     if reply.get(4) == Some(&7) {
@@ -393,7 +432,13 @@ impl Session {
         Ok(())
     }
 
-    fn state(&mut self, id: ChannelId, state: &mut State, message: Value) -> Result<()> {
+    fn state(
+        &mut self,
+        id: ChannelId,
+        state: &mut State,
+        message: Value,
+        record_size: usize,
+    ) -> Result<()> {
         let kind = message.data("m")?;
         let response = if kind == b"id" {
             self.check_identity(&message)?;
@@ -543,18 +588,14 @@ impl Session {
                 }
                 b"files" => {
                     let items = message.field("files")?.list()?;
-                    ensure!(
-                        items.len() <= FILE_PAGE * 2 && self.offered.len() < MAX_PENDING,
-                        "too many pending offers"
-                    );
-                    if !items.is_empty() {
-                        let public = self.folder.public();
-                        for entry in items {
-                            entry_path(entry, &self.folder.key)?;
-                            self.folder.key.verify_entry(public.as_ref(), entry)?;
-                        }
-                        self.offered.push_back(items.to_vec());
+                    ensure!(items.len() <= FILE_PAGE * 2, "oversized offer page");
+                    self.offered.check_capacity(items.len(), record_size)?;
+                    let public = self.folder.public();
+                    for entry in items {
+                        entry_path(entry, &self.folder.key)?;
+                        self.folder.key.verify_entry(public.as_ref(), entry)?;
                     }
+                    self.offered.push(items, record_size)?;
                     return Ok(());
                 }
                 _ => bail!("unsupported state request"),
@@ -564,7 +605,7 @@ impl Session {
     }
 
     fn apply_offers(&mut self) -> Result<()> {
-        while let Some(entries) = self.offered.pop_front() {
+        while let Some(entries) = self.offered.pop() {
             self.apply(entries)?;
         }
         Ok(())
@@ -945,34 +986,119 @@ impl Session {
         offers: &[Value],
         pending: HashSet<RelativePath>,
     ) -> Result<()> {
-        for group in offers.chunks(128) {
-            self.tunnel.message(
-                channel,
-                &dict([
-                    ("m", bytes(b"files")),
-                    ("files", Value::List(group.to_vec())),
-                ]),
-            )?;
+        let mut windows = offers.chunks(OFFER_WINDOW).peekable();
+        while let Some(window) = windows.next() {
+            self.check_active()?;
+            let paths = window
+                .iter()
+                .map(|entry| entry_path(entry, &self.folder.key))
+                .collect::<Result<Vec<_>>>()?;
+            for group in window.chunks(OFFER_PAGE) {
+                self.tunnel.message(
+                    channel,
+                    &dict([
+                        ("m", bytes(b"files")),
+                        ("files", Value::List(group.to_vec())),
+                    ]),
+                )?;
+            }
+            self.serve_offered(&paths, &pending)?;
+
+            // Peers need not support a new acknowledgement message. Use a
+            // signed snapshot as the fence for an intermediate offer window:
+            // a control-channel reply alone doesn't prove the receiver has
+            // finished processing offers (it can reply during a download).
+            if windows.peek().is_some() && !self.confirm_offer_window(window, &paths, &pending)? {
+                self.close(channel)?;
+                ensure!(
+                    !self.strict,
+                    "remote peer did not commit the signed changes"
+                );
+                // Daemon sync can reconcile again on its next pass.
+                return Ok(());
+            }
         }
+        self.close(channel)
+    }
+
+    fn serve_offered(
+        &mut self,
+        paths: &[RelativePath],
+        pending: &HashSet<RelativePath>,
+    ) -> Result<()> {
         let mut deadline = Instant::now() + Duration::from_secs(2);
-        while pending.iter().any(|path| !self.served.contains(path)) {
+        while paths
+            .iter()
+            .any(|path| pending.contains(path) && !self.served.contains(path))
+        {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || !self.tunnel.ready(remaining)? {
                 break;
             }
+            let served = self.served.len();
             self.dispatch()?;
             if !self.strict {
                 self.apply_offers()?;
             }
-            if self
-                .inbound
-                .values()
-                .any(|channel| channel.served.is_some())
+            if self.served.len() != served
+                || self
+                    .inbound
+                    .values()
+                    .any(|channel| channel.served.is_some())
             {
                 deadline = Instant::now() + Duration::from_secs(2);
             }
         }
-        self.close(channel)
+        Ok(())
+    }
+
+    fn confirm_offer_window(
+        &mut self,
+        window: &[Value],
+        paths: &[RelativePath],
+        pending: &HashSet<RelativePath>,
+    ) -> Result<bool> {
+        let wait = if self.strict { 20 } else { 2 };
+        let idle = Duration::from_secs(wait);
+        let mut deadline = Instant::now() + idle;
+        let mut best = 0;
+        loop {
+            self.check_active()?;
+            let remote = self.snapshot()?;
+            let mut confirmed = 0;
+            for (entry, path) in window.iter().zip(paths) {
+                let Some(other) = remote.entries.get(path) else {
+                    continue;
+                };
+                if entry.get("sig") != other.get("sig") {
+                    if self.strict || !newer(other, entry, &self.folder.key)? {
+                        continue;
+                    }
+                } else if pending.contains(path)
+                    && !self.served.contains(path)
+                    && other.number_or("have", 0)? < entry.field("main")?.number_or("npieces", 0)?
+                {
+                    // The same signature may have been present before this
+                    // offer when we advertised additional available pieces.
+                    continue;
+                }
+                confirmed += 1;
+            }
+            if confirmed == window.len() {
+                return Ok(true);
+            }
+            if confirmed > best {
+                best = confirmed;
+                deadline = Instant::now() + idle;
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            if !self.strict {
+                self.apply_offers()?;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn fetch_tree(
@@ -1030,10 +1156,15 @@ impl Session {
 }
 
 fn record(data: &[u8]) -> Result<Value> {
+    Ok(sized_record(data)?.0)
+}
+
+fn sized_record(data: &[u8]) -> Result<(Value, usize)> {
     if data.starts_with(b"x") {
-        decode(&inflate(data)?)
+        let raw = inflate(data)?;
+        Ok((decode(&raw)?, raw.len()))
     } else {
-        decode(data)
+        Ok((decode(data)?, data.len()))
     }
 }
 
@@ -1069,4 +1200,26 @@ fn pop_packet(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
 
 fn report_entry_error(error: &anyhow::Error) {
     eprintln!("File update deferred: {error:#}");
+}
+
+#[cfg(test)]
+mod offer_window_tests {
+    use super::*;
+
+    #[test]
+    fn pending_offer_accounting_tracks_entries_and_decoded_size() -> Result<()> {
+        let first = dict([("path", bytes(b"first.txt"))]);
+        let second = dict([("path", bytes(b"second.txt"))]);
+        let third = dict([("path", bytes(b"third.txt"))]);
+        let mut pending = PendingOffers::default();
+        pending.push(std::slice::from_ref(&first), 20)?;
+        pending.push(&[second.clone(), third.clone()], 45)?;
+        assert_eq!((pending.entries, pending.bytes), (3, 65));
+        assert_eq!(pending.pop(), Some(vec![first]));
+        assert_eq!((pending.entries, pending.bytes), (2, 45));
+        assert_eq!(pending.pop(), Some(vec![second, third]));
+        assert_eq!((pending.entries, pending.bytes), (0, 0));
+        assert!(pending.pop().is_none());
+        Ok(())
+    }
 }
