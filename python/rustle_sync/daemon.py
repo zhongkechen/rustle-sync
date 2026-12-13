@@ -31,14 +31,14 @@ from .dht import (
     DEFAULT_REFRESH_INTERVAL as DHT_REFRESH_INTERVAL,
     DhtNode, dht_info_hash, expand_bootstrap_nodes,
 )
-from .filesystem import destination
+from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
 from .index import Folder, disk_stamp
 from .jobs import (
     DEFAULT_SHARE_FILE_TTL, JOB_STATE_ERROR, JOB_STATE_EXPIRED, JOB_STATE_FINISHED,
     JOB_STATE_SEEDING, JOB_STATE_VERSION, JOB_STATE_WAITING_COMMIT, JOB_STATE_WORKING,
     JOB_TYPE_MASTER_SHARE_FILES, JOB_TYPE_SLAVE_SHARE_FILES, MAX_SHARE_FILE_TTL,
-    TransferJobRecord, deliver_received_files, encode_job_link, is_job_folder_id,
+    DeliveryError, TransferJobRecord, deliver_received_files, encode_job_link, is_job_folder_id,
     job_folder_id, job_id_from_folder_id, parse_job_link as parse_transfer_link,
     source_files_modified, stage_source_paths, verify_downloaded_file,
 )
@@ -2136,33 +2136,40 @@ class Node:
                     if rec.stamp is None or wire_p in folder.partials:
                         all_ready = False
                         break
-                    live_files.append((disk_p, size, expected_hash))
+                    live_files.append((disk_p, size, expected_hash, rec.stamp))
                 recv_root = Path(folder.config.path)
             if not live_files or not all_ready:
                 return
             if job.total_files > 0 and len(live_files) < job.total_files:
                 return
-            if self.transfer_job_verify_downloaded_files:
-                for disk_p, size, expected_hash in live_files:
-                    if size > 0 and not verify_downloaded_file(recv_root, disk_p, expected_hash, folder.key):
-                        log.warning("Transfer job %s verification failed for %s", job_id, disk_p)
-                        return
             try:
+                if job.total_files <= 0:
+                    raise ValueError("Transfer link must include a positive file count ('fc')")
+                if len(live_files) != job.total_files:
+                    raise ValueError("Transfer files do not match the advertised file count")
+                if job.total_size > 0 and sum(size for _, size, _, _ in live_files) != job.total_size:
+                    raise ValueError("Transfer files do not match the advertised total size")
+                if self.transfer_job_verify_downloaded_files:
+                    for disk_p, _, expected_hash, stamp in live_files:
+                        if not verify_downloaded_file(recv_root, disk_p, expected_hash, folder.key, stamp=stamp):
+                            raise ValueError("Transfer file failed verification before delivery")
                 delivered = deliver_received_files(
                     recv_root,
                     Path(job.dest_path),
-                    [(disk_p, size) for disk_p, size, _ in live_files],
+                    [(disk_p, size) for disk_p, size, _, _ in live_files],
+                    fingerprints={disk_p: stamp for disk_p, _, _, stamp in live_files},
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 with self.lock:
                     cur = self.transfer_jobs.get(job_id)
-                    if cur is not None:
-                        self._save_job(replace(cur, state=JOB_STATE_ERROR, error=str(exc)))
-                errored_now = True
+                    if cur is not None and cur.state == JOB_STATE_WORKING:
+                        completed = exc.delivered if isinstance(exc, DeliveryError) else ()
+                        self._save_job(replace(cur, state=JOB_STATE_ERROR, error=str(exc), delivered_files=completed))
+                        errored_now = True
             else:
                 with self.lock:
                     cur = self.transfer_jobs.get(job_id)
-                    if cur is not None:
+                    if cur is not None and cur.state == JOB_STATE_WORKING:
                         total_bytes = sum(item["size"] for item in delivered)
                         updated = replace(
                             cur,
@@ -2174,7 +2181,7 @@ class Node:
                             error="",
                         )
                         self._save_job(updated)
-                finished_now = True
+                        finished_now = True
         if finished_now:
             self._detach_job_folder(job_id, cleanup_staging=True)
         elif errored_now:
@@ -2514,10 +2521,13 @@ class Node:
         info = parse_transfer_link(raw_link)
         if info["expired"]:
             raise ManagementError("Transfer link has expired", status=410)
+        if info["files_count"] <= 0:
+            raise ManagementError("Transfer link must include a positive file count ('fc')", status=400)
         target_dir = self.path(dest_path or self.files_default_path)
         if target_dir.is_relative_to(self.store.directory) or self.store.directory.is_relative_to(target_dir):
             raise ManagementError("Destination path overlaps daemon storage", code=202)
-        target_dir.mkdir(parents=True, exist_ok=True)
+        with open_directory(target_dir.anchor, target_dir.parts[1:], create=True):
+            pass
         merged_hosts = host_list((*info["hosts"], *host_list(hosts)))
         with self.lock:
             jid = str(secrets.randbits(63))
