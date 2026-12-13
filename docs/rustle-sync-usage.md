@@ -140,6 +140,8 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | Discovery and relay | Distinguish known addresses, LAN discovery, Tracker, DHT, and Relay. Verify the route actually used so fallback doesn't hide a failure. |
 | Third-party clients | Record the exact version, platform, share type, and direction. Report only what you observed. |
 
+Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link.
+
 When opening an issue, include minimal reproduction steps, expected and actual results, and log excerpts with real keys, private addresses, and personal file names removed. Don't submit third-party binaries, state databases, licenses, or raw packet captures. For automated checks and adapter usage, see [development and tests](development.md).
 This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, relay, or third-party client compatibility.
 

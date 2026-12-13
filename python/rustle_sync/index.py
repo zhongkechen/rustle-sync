@@ -22,7 +22,8 @@ from .encrypted import (
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
-    apply_metadata, destination, install_chunks, open_source, safe_symlink_target, write_symlink,
+    apply_metadata, destination, install_chunks, open_source, safe_share_symlink, safe_symlink_target,
+    write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache
@@ -98,7 +99,7 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
                         target = os.readlink(os.fsencode(entry.path))
                     except OSError:
                         continue
-                    if safe_symlink_target(target):
+                    if safe_share_symlink(root, path, target):
                         yield path, "symlink", status, (status.st_dev, status.st_ino, target), target
 
     return {path: (kind, status, stamp, payload) for path, kind, status, stamp, payload in walk(root, ())}
@@ -737,14 +738,16 @@ class Folder:
             return False
         if entry_type == 3 and self.ignore_symlinks:
             return False
-        if entry_type == 3 and logical[b"state"] == 1 and not safe_symlink_target(logical.get(b"link")):
-            return False
         with self.lock:
             config = self.config
             if config.path is None or config.paused or not self.visible(disk_p) or not self.remote_wins(entry):
                 return False
             previous = self.records.get(wire_p)
             root = Path(config.path)
+            if entry_type == 3 and logical[b"state"] == 1 and not safe_share_symlink(
+                root, disk_p, logical.get(b"link")
+            ):
+                return False
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
                 remove_marker(root, disk_p, *self.marker_tags)
@@ -826,9 +829,8 @@ class Folder:
             stamp = None
             if logical[b"state"] == 1:
                 if entry_type == 1:
-                    target.chmod(logical.get(b"perm", 0o644) & 0o777)
-                    if b"mtime" in logical:
-                        os.utime(target, (logical[b"mtime"], logical[b"mtime"]), follow_symlinks=False)
+                    apply_metadata(target, perm=logical.get(b"perm", 0o644),
+                                   mtime=logical.get(b"mtime"), zero_mode=0)
                 elif entry_type == 2:
                     apply_metadata(target, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"), is_dir=True)
                 stamp = disk_stamp(target)
