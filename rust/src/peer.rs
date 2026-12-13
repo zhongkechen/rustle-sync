@@ -14,9 +14,11 @@ use crate::crypto::{random, read_path, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
-use crate::wire::{inflate, ChannelId, MuxFrame, Tunnel, VERSION};
+use crate::wire::{inflate, ChannelId, MuxFrame, Tunnel, OPERATION_TIMEOUT, VERSION};
 
 const MAX_CHANNELS: usize = 32;
+const MAX_SUBSTREAM_BUFFER: usize = MAX_RECORD + 64;
+const SESSION_BUFFER_BUDGET: usize = 2 * MAX_SUBSTREAM_BUFFER;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
 const MAX_PENDING: usize = 8;
@@ -177,13 +179,14 @@ impl Session {
         );
         self.outbound.insert(id, Outbound::default());
         self.tunnel.mux(1, id, &[])?;
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
         for _ in 0..256 {
             let channel = self.outbound.get(&id).context("unknown substream")?;
             ensure!(!channel.closed, "peer closed substream during open");
             if channel.accepted {
                 return Ok(id);
             }
-            self.dispatch()?;
+            self.dispatch_before(deadline)?;
         }
         bail!("peer did not accept substream")
     }
@@ -198,22 +201,34 @@ impl Session {
     }
 
     pub(crate) fn read_channel(&mut self, id: ChannelId, size: usize) -> Result<Vec<u8>> {
+        self.read_channel_before(id, size, Instant::now() + OPERATION_TIMEOUT)
+    }
+
+    fn read_channel_before(
+        &mut self,
+        id: ChannelId,
+        size: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
         ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
         loop {
             let channel = self.outbound.get_mut(&id).context("unknown substream")?;
             if channel.buffer.len() >= size {
-                return Ok(channel.buffer.drain(..size).collect());
+                let payload = channel.buffer.drain(..size).collect();
+                release_empty_buffer(&mut channel.buffer);
+                return Ok(payload);
             }
             if channel.closed {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
-            self.dispatch()?;
+            self.dispatch_before(deadline)?;
         }
     }
 
     pub(crate) fn packet(&mut self, id: ChannelId) -> Result<Vec<u8>> {
-        let length = read_u32(&self.read_channel(id, 4)?);
-        self.read_channel(id, length)
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let length = read_u32(&self.read_channel_before(id, 4, deadline)?);
+        self.read_channel_before(id, length, deadline)
     }
 
     fn expect(&mut self, id: ChannelId, kind: &[u8]) -> Result<Value> {
@@ -229,16 +244,30 @@ impl Session {
     }
 
     fn dispatch(&mut self) -> Result<()> {
+        self.dispatch_before(Instant::now() + OPERATION_TIMEOUT)
+    }
+
+    fn dispatch_before(&mut self, deadline: Instant) -> Result<()> {
         self.check_active()?;
         let MuxFrame {
             op,
             channel: id,
             payload,
-        } = self.tunnel.receive()?;
+        } = self.tunnel.receive_before(deadline)?;
+        let allocated = self
+            .outbound
+            .values()
+            .map(|channel| channel.buffer.capacity())
+            .chain(
+                self.inbound
+                    .values()
+                    .map(|channel| channel.buffer.capacity()),
+            )
+            .sum();
         if let Some(channel) = self.outbound.get_mut(&id) {
             match op {
                 2 => channel.accepted = true,
-                3 => append(&mut channel.buffer, &payload)?,
+                3 => append(&mut channel.buffer, &payload, allocated)?,
                 4 => channel.closed = true,
                 _ => {}
             }
@@ -253,8 +282,9 @@ impl Session {
             }
         } else if let Some(mut channel) = self.inbound.remove(&id) {
             if op == 3 {
-                append(&mut channel.buffer, &payload)?;
+                append(&mut channel.buffer, &payload, allocated)?;
                 if self.process(id, &mut channel)? {
+                    release_empty_buffer(&mut channel.buffer);
                     self.inbound.insert(id, channel);
                 }
             } else if op == 4 {
@@ -954,13 +984,16 @@ impl Session {
                 ]),
             )?;
         }
+        let hard_deadline = Instant::now() + OPERATION_TIMEOUT;
         let mut deadline = Instant::now() + Duration::from_secs(2);
         while pending.iter().any(|path| !self.served.contains(path)) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline
+                .min(hard_deadline)
+                .saturating_duration_since(Instant::now());
             if remaining.is_zero() || !self.tunnel.ready(remaining)? {
                 break;
             }
-            self.dispatch()?;
+            self.dispatch_before(hard_deadline)?;
             if !self.strict {
                 self.apply_offers()?;
             }
@@ -1044,13 +1077,37 @@ fn query_path(raw: &[u8]) -> RelativePath {
         .collect()
 }
 
-fn append(buffer: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+fn check_buffer_budget(
+    length: usize,
+    capacity: usize,
+    added: usize,
+    allocated: usize,
+) -> Result<()> {
+    let length = length
+        .checked_add(added)
+        .context("substream length overflow")?;
     ensure!(
-        buffer.len() + data.len() <= MAX_RECORD + 64,
+        length <= MAX_SUBSTREAM_BUFFER,
         "substream buffer exceeds wire limit"
     );
+    ensure!(
+        allocated.saturating_add(length.saturating_sub(capacity)) <= SESSION_BUFFER_BUDGET,
+        "session substream buffer budget exceeded"
+    );
+    Ok(())
+}
+
+fn append(buffer: &mut Vec<u8>, data: &[u8], allocated: usize) -> Result<()> {
+    check_buffer_budget(buffer.len(), buffer.capacity(), data.len(), allocated)?;
+    buffer.try_reserve_exact(data.len())?;
     buffer.extend(data);
     Ok(())
+}
+
+fn release_empty_buffer(buffer: &mut Vec<u8>) {
+    if buffer.is_empty() && buffer.capacity() > 64 * 1024 {
+        *buffer = Vec::new();
+    }
 }
 
 fn pop_packet(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
@@ -1069,4 +1126,16 @@ fn pop_packet(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
 
 fn report_entry_error(error: &anyhow::Error) {
     eprintln!("File update deferred: {error:#}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substream_allocation_counts_other_channels_and_reuses_capacity() {
+        assert!(check_buffer_budget(2, 16, 14, SESSION_BUFFER_BUDGET).is_ok());
+        assert!(check_buffer_budget(2, 16, 15, SESSION_BUFFER_BUDGET).is_err());
+        assert!(check_buffer_budget(0, 0, MAX_SUBSTREAM_BUFFER + 1, 0).is_err());
+    }
 }

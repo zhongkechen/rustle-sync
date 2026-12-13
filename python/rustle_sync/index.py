@@ -592,8 +592,8 @@ class Folder:
                 )
             return newer(entry, record.entry, hash_fn=self.key.hash_fn)
 
-    def can_download(self, entry):
-        """Return `(config, root)` if a live regular file entry is eligible for v2 downloading."""
+    def can_download(self, entry, *, snapshot=False):
+        """Return eligible config and root, optionally pinning the file's local fingerprint."""
         main = entry[b"main"]
         wire_p = tuple(main[b"path"])
         logical = self.logical_main(main)
@@ -625,7 +625,7 @@ class Folder:
                 return None
             if not target.is_symlink() and target.is_dir() and any(target.iterdir()):
                 return None
-            return config, root
+            return (config, root, expected) if snapshot else (config, root)
 
     def archive_file(self, root, path, expected, reason):
         previous = self.records.get(self.wire_path(path))
@@ -650,35 +650,52 @@ class Folder:
                       for offset in range(0, source.size, chunk_size))
             install_chunks(root, item.path, chunks, before_replace=check_install, mode=item.mode)
 
-    def _apply_xattr(self, entry, fetch):
+    def _plan_xattr(self, entry, wire_p, disk_p):
         if self.key.is_ciphertext_only:
-            return False
-        main = entry[b"main"]
-        wire_p = tuple(main[b"path"])
-        logical = self.logical_main(main)
-        disk_p = tuple(logical[b"path"])
+            return None
         parent_disk, attr_name = disk_p[:-1], disk_p[-1]
-        parent_wire = wire_p[:-1]
         with self.lock:
             config = self.config
             if (config.path is None or config.paused or not self.sync_extended_attributes
                     or not self.streams.includes(attr_name) or not self.visible_entry(disk_p, 5)
                     or not self.remote_wins(entry)):
-                return False
+                return None
             root = Path(config.path)
             parent_target = destination(root, parent_disk)
             try:
                 parent_status = parent_target.lstat()
             except OSError:
-                return False
+                return None
             if not stat.S_ISREG(parent_status.st_mode):
-                return False
+                return None
             parent_before = file_fingerprint(parent_status)
             previous = self.records.get(wire_p)
             restoring = previous is not None and previous.entry[b"sig"] == entry[b"sig"]
             if restoring and (previous.stamp is not None or not self.wanted(config, parent_disk)
                               or not confirms_xattr_absence(root, parent_disk, attr_name)):
-                return False
+                return None
+            return config, root, parent_target, parent_status, parent_before, previous, restoring
+
+    def xattr_download_snapshot(self, entry):
+        main = entry[b"main"]
+        logical = self.logical_main(main)
+        plan = self._plan_xattr(entry, tuple(main[b"path"]), tuple(logical[b"path"]))
+        if plan is None:
+            return None
+        config, _, _, _, stamp, record, _ = plan
+        return config, stamp, record
+
+    def _apply_xattr(self, entry, fetch):
+        main = entry[b"main"]
+        wire_p = tuple(main[b"path"])
+        logical = self.logical_main(main)
+        disk_p = tuple(logical[b"path"])
+        attr_name = disk_p[-1]
+        parent_wire = wire_p[:-1]
+        plan = self._plan_xattr(entry, wire_p, disk_p)
+        if plan is None:
+            return False
+        config, root, parent_target, parent_status, parent_before, previous, restoring = plan
 
         info = None
         stamp = None

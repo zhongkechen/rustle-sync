@@ -19,11 +19,12 @@ from .advanced import AdvancedKey
 from .codec import decode, encode, sha, uint
 from .download import download_file
 from .filesystem import apply_metadata, destination, install_chunks, safe_name, safe_symlink_target
+from .index import disk_stamp
 from .manifest import manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
-    MAX_RECORD, VERSION, SocketWire, Tunnel, decode_record, open_state,
+    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, Tunnel, decode_record, open_state,
 )
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
@@ -116,14 +117,19 @@ class PeerSession:
         self.served = set()
         self.offers = deque()
         self.tunnel.on_unmatched = self.frame
+        self.tunnel.extra_buffered = self.buffered_bytes
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         self.tunnel.on_unmatched = None
+        self.tunnel.extra_buffered = None
         for channel in self.channels.values():
             channel.resources.close()
+
+    def buffered_bytes(self):
+        return sum(len(channel.buffer) for channel in self.channels.values())
 
     def peer_record(self):
         return {b"m": b"id", b"peer": self.tunnel.peer, b"name": self.name, b"share": self.tunnel.share,
@@ -132,10 +138,10 @@ class PeerSession:
     def refresh_tree(self):
         self.tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
 
-    def receive(self):
+    def receive(self, *, deadline=None):
         if self.folder.config != self.config:
             raise EOFError("Folder settings changed")
-        self.frame(*self.tunnel.read_frame())
+        self.frame(*self.tunnel.read_frame(deadline=deadline))
 
     def apply_offers(self):
         while self.offers:
@@ -161,9 +167,7 @@ class PeerSession:
                 channel.resources.close()
         elif opcode == 3 and channel_id in self.channels:
             channel = self.channels[channel_id]
-            channel.buffer.extend(payload)
-            if len(channel.buffer) > MAX_RECORD + 24:
-                raise ValueError("Incoming substream exceeds the size limit")
+            self.tunnel.append_substream(channel.buffer, payload)
             self.process(channel_id, channel)
 
     def process(self, channel_id, channel):
@@ -292,10 +296,11 @@ class PeerSession:
                 response[b"bitlist"] = bits
             send(channel_id, response)
         elif kind == b"files" and self.incoming and (self.advanced is not None or self.folder.public is not None):
-            if len(self.offers) >= 32:
+            files = message[b"files"]
+            if not isinstance(files, list) or len(files) > 512 or len(self.offers) >= 8:
                 raise ValueError("Too many outstanding peer offers")
             verifier = self.advanced or Ed25519PublicKey.from_public_bytes(self.folder.public)
-            for entry in message[b"files"]:
+            for entry in files:
                 entry_path(entry, digest_size=self.folder.key.digest_size)
                 if self.folder.key.encrypted:
                     if not isinstance(entry[b"main"].get(b"epart"), bytes):
@@ -304,7 +309,7 @@ class PeerSession:
                         self.folder.logical_main(entry[b"main"])
                 self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
             # File frames can arrive while another transfer holds the folder's receive lock.
-            self.offers.append((verifier, message[b"files"]))
+            self.offers.append((verifier, files))
 
 
 def apply_entries(folder, tunnel, verifier, entries):
@@ -334,22 +339,6 @@ def apply_entries(folder, tunnel, verifier, entries):
         limit = tunnel.wire.content_limit(uploading=False)
         if limit == 0 and logical[b"state"] == 1 and logical[b"type"] in (1, 5) and logical.get(b"size", 0):
             continue
-
-        def fetch(root, check_install):
-            if logical[b"type"] == 5:
-                return download_v2_bytes(
-                    tunnel, verifier, hash_fn(encode(main)), entry,
-                    request_size=request_size(limit, 32768),
-                    encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
-                    hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
-                )
-            data, info = download_file(
-                tunnel, verifier, hash_fn(encode(main)), entry, return_info=True,
-                encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
-                hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
-            )
-            install_chunks(root, disk_path, (data,), before_replace=check_install)
-            return info
 
         use_v2 = (
             logical[b"state"] == 1 and logical[b"type"] == 1 and logical.get(b"size", 0) > 0
@@ -388,10 +377,50 @@ def apply_entries(folder, tunnel, verifier, entries):
                                 folder.last_sync = int(time.time())
                 continue
 
+        # Fetch only verified bytes outside the mutation lock. Recheck the
+        # destination snapshot and authorization immediately before applying.
+        prefetched = None
+        snapshot = None
+        xattr = logical[b"type"] == 5
+        if logical[b"state"] == 1 and entry.get(b"have", 0) > 0 and logical.get(b"size", 0) > 0:
+            if xattr:
+                snapshot = folder.xattr_download_snapshot(entry)
+                if snapshot is not None:
+                    still_authorized(entry)
+                    prefetched = download_v2_bytes(
+                        tunnel, verifier, hash_fn(encode(main)), entry,
+                        request_size=request_size(limit, 32768),
+                        encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
+                        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+                    )
+            elif logical[b"type"] == 1:
+                snapshot = folder.can_download(entry, snapshot=True)
+                if snapshot is not None:
+                    still_authorized(entry)
+                    prefetched = download_file(
+                        tunnel, verifier, hash_fn(encode(main)), entry, return_info=True,
+                        encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
+                        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+                    )
+
+        def install_prefetched(root, check_install):
+            if prefetched is None:
+                return None
+            if xattr:
+                return prefetched if folder.xattr_download_snapshot(entry) == snapshot else None
+            _, previous_root, stamp = snapshot
+            if root != previous_root or disk_stamp(destination(root, disk_path)) != stamp:
+                return None
+            data, info = prefetched
+            install_chunks(root, disk_path, (data,), before_replace=check_install)
+            return info
+
         with folder.receive_lock:
             still_authorized(entry)
             config = folder.config
-            if folder.apply(entry, fetch):
+            if snapshot is not None and config != snapshot[0]:
+                continue
+            if folder.apply(entry, install_prefetched):
                 if logical[b"state"] == 1 and logical[b"type"] == 2 and b"mtime" in logical and config.path:
                     dir_mtimes.append((disk_path, destination(Path(config.path), disk_path), logical[b"mtime"]))
                 with folder.lock:
@@ -468,17 +497,18 @@ def reconcile(session):
     for start in range(0, len(offers), 128):
         tunnel.message(channel, {b"m": b"files", b"files": offers[start:start + 128]})
     idle_deadline = time.monotonic() + 2.0
-    while (remaining := pending - session.served):
+    hard_deadline = time.monotonic() + OPERATION_TIMEOUT
+    while pending - session.served and time.monotonic() < hard_deadline:
         if any(item.upload is not None or item.sent_v3 for item in session.channels.values()):
-            session.receive()
+            session.receive(deadline=hard_deadline)
             idle_deadline = time.monotonic() + 2.0
             continue
-        wait = idle_deadline - time.monotonic()
+        wait = min(idle_deadline, hard_deadline) - time.monotonic()
         tunnel.flush_compressed()
         if not tunnel.has_buffered_rx() and (wait <= 0 or not select.select([tunnel.wire.sock], [], [], wait)[0]):
             break
         before_served = len(session.served)
-        session.receive()
+        session.receive(deadline=hard_deadline)
         if (
             len(session.served) != before_served
             or any(item.upload is not None or item.sent_v3 for item in session.channels.values())
