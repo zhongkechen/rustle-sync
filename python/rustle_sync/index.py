@@ -25,7 +25,7 @@ from .filesystem import (
     apply_metadata, destination, install_chunks, open_source, safe_symlink_target, write_symlink,
 )
 from .ignore import IgnoreRules
-from .pieces import PieceCache
+from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .protocol import StandardKey
 from .store import FileRecord
@@ -483,22 +483,40 @@ class Folder:
                     or not self.remote_wins(entry)):
                 raise OSError("Folder or file changed while opening the piece cache")
             previous = self.partials.get(wire_p)
-            if previous is not None and previous.entry[b"sig"] == entry[b"sig"]:
-                previous.check_source(info)
-                return previous
+            same_version = previous is not None and previous.entry[b"sig"] == entry[b"sig"]
+            if same_version:
+                try:
+                    previous.check_source(info)
+                except SourceMetadataMismatch:
+                    if not previous.retire_unverified():
+                        raise
+                else:
+                    publish = previous.on_verified
+                    if publish is not None and previous.available():
+                        publish(previous)
+                    return previous
             baseline = previous.baseline if previous is not None else None
+
+            def persist_verified(cache):
+                with self.lock:
+                    if self.partials.get(wire_p) is cache and cache.on_verified is not None:
+                        self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
+                        cache.on_verified = None
+
             cached = PieceCache(
                 self.cache_dir / entry[b"sig"].hex(), entry, info,
                 encrypted=self.key.encrypted,
                 hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
+                on_verified=persist_verified,
             )
             # Earlier daemon caches used the content hash as the directory name.
             legacy = self.cache_dir / entry[b"main"][b"hash"].hex()
             cached.import_verified(legacy)
-            self.store.put_partial_file(config.id, entry, info, baseline=baseline)
             self.partials = {**self.partials, wire_p: cached}
+            if cached.available():
+                persist_verified(cached)
             shutil.rmtree(legacy, ignore_errors=True)
-            if previous is not None:
+            if previous is not None and not same_version:
                 previous.discard()
             return cached
 
