@@ -21,6 +21,7 @@ from .advanced import reconcile_acl
 from .bandwidth import IO_CHUNK
 from .codec import decode, encode, frame, number, pack, sha, sha256, uint
 from .encrypted import keccak256
+from .pq_transcript import GREETING, SRP_DICTIONARY_LIMIT
 
 
 MODULUS = bytes.fromhex(
@@ -149,8 +150,8 @@ def authenticate(wire, password, *, share=None):
     opening = {b"nonce": nonce, b"share": share}
     if key is not None and key.is_ciphertext_only:
         opening[b"type"] = _SRP_CIPHERTEXT_ONLY
-    wire.write(b"RESSN\x00" + frame(opening))
-    offer = decode(wire.read(uint(wire.read(4))))
+    wire.write(GREETING + frame(opening))
+    offer = read_dictionary(wire.read, limit=SRP_DICTIONARY_LIMIT)
     salt, server_pub = offer[b"salt"], offer[b"pub"]
     size, modulus = len(MODULUS), uint(MODULUS)
     if len(server_pub) > size or not 0 < uint(server_pub) < modulus or len(salt) != 16:
@@ -170,7 +171,7 @@ def authenticate(wire, password, *, share=None):
     group = bytes(a ^ b for a, b in zip(sha(MODULUS), sha(b"\x02")))
     proof = sha(group + sha(share) + salt + public + server_pub + session)
     wire.write(frame({b"pub": public, b"resp": proof}))
-    answer = decode(wire.read(uint(wire.read(4))))
+    answer = read_dictionary(wire.read, limit=SRP_DICTIONARY_LIMIT)
     if len(answer[b"nonce"]) != 16 or not secrets.compare_digest(
         answer[b"resp"], sha(public + proof + session)
     ):
@@ -179,9 +180,9 @@ def authenticate(wire, password, *, share=None):
 
 
 def authenticate_responder(wire, get_password):
-    if wire.read(6) != b"RESSN\x00":
+    if wire.read(len(GREETING)) != GREETING:
         raise ValueError("Expected the standard-share SRP greeting")
-    opening = read_dictionary(wire.read, limit=4096)
+    opening = read_dictionary(wire.read, limit=SRP_DICTIONARY_LIMIT)
     share, initiator_nonce = opening[b"share"], opening[b"nonce"]
     if len(share) not in (20, 32) or len(initiator_nonce) != 16:
         raise ValueError("Invalid SRP greeting")
@@ -202,7 +203,7 @@ def authenticate_responder(wire, get_password):
     public = number((multiplier * verifier + pow(2, private, modulus)) % modulus)
     offer[b"pub"] = public
     wire.write(frame(offer))
-    response = read_dictionary(wire.read, limit=4096)
+    response = read_dictionary(wire.read, limit=SRP_DICTIONARY_LIMIT)
     peer_public = response[b"pub"]
     if len(peer_public) > size or not 0 < uint(peer_public) < modulus:
         raise ValueError("Invalid initiator public key")

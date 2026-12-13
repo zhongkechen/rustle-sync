@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MPL-2.0
+
+import json
+from pathlib import Path
+import unittest
+
+from rustle_sync.codec import decode, frame, pack
+from rustle_sync.pq_transcript import GREETING, SRP_DICTIONARY_LIMIT, Purpose, derive_psk, transcript_digest
+from rustle_sync.protocol import authenticate, authenticate_responder
+
+
+VECTORS = json.loads(
+    (Path(__file__).resolve().parents[2] / "resources/test-vectors/adr0002.json").read_text()
+)
+
+
+class ScriptedWire:
+    def __init__(self, reads):
+        self.reads = iter(reads)
+        self.writes = []
+
+    def read(self, size):
+        expected = next(self.reads, None)
+        if expected is None or len(expected) != size:
+            raise AssertionError(f"Unexpected {size}-byte read")
+        return expected
+
+    def write(self, data):
+        self.writes.append(data)
+
+
+class PqTranscriptTest(unittest.TestCase):
+    def test_shared_derivation_and_exact_transcript_vectors(self):
+        session = bytes.fromhex(VECTORS["session"])
+        transcript = VECTORS["transcript"]
+        frames = [bytes.fromhex(value) for value in transcript["frames"]]
+        exact = transcript_digest(*frames)
+        self.assertEqual(exact.hex(), transcript["digest"])
+        changed = [frames[0], frame(decode(frames[1][4:])), *frames[2:]]
+        self.assertNotEqual(transcript_digest(*changed), exact)
+        self.assertNotEqual(transcript_digest(*frames[:2], frames[3], frames[2]), exact)
+        for vector in (VECTORS["derivation"], transcript):
+            digest = bytes.fromhex(vector["digest"])
+            for purpose in Purpose:
+                self.assertEqual(derive_psk(session, digest, purpose).hex(), vector[purpose.value.decode()])
+
+    def test_rejects_missing_trailing_and_oversized_frame_bytes(self):
+        good = bytes.fromhex(VECTORS["transcript"]["frames"][0])
+        size = SRP_DICTIONARY_LIMIT + 1
+        for malformed in (good[:3], good[:-1], pack(0), good + b"\0", pack(size) + bytes(size)):
+            with self.subTest(length=len(malformed)), self.assertRaises(ValueError):
+                transcript_digest(good, malformed, good, good)
+
+    def test_initiator_rejects_oversized_offer_before_body_read(self):
+        wire = ScriptedWire([pack(SRP_DICTIONARY_LIMIT + 1)])
+        with self.assertRaisesRegex(ValueError, "Invalid dictionary length"):
+            authenticate(wire, b"synthetic-test-key")
+
+    def test_initiator_rejects_oversized_proof_before_body_read(self):
+        offer = frame({b"salt": bytes(16), b"pub": b"\x02"})
+        wire = ScriptedWire([offer[:4], offer[4:], pack(SRP_DICTIONARY_LIMIT + 1)])
+        with self.assertRaisesRegex(ValueError, "Invalid dictionary length"):
+            authenticate(wire, b"synthetic-test-key")
+        self.assertEqual(len(wire.writes), 2)
+
+    def test_responder_rejects_oversized_opening_before_body_read(self):
+        wire = ScriptedWire([GREETING, pack(SRP_DICTIONARY_LIMIT + 1)])
+        with self.assertRaisesRegex(ValueError, "Invalid dictionary length"):
+            authenticate_responder(wire, lambda _: b"synthetic-test-key")
+
+
+if __name__ == "__main__":
+    unittest.main()
