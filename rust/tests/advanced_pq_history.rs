@@ -92,3 +92,49 @@ fn shared_acl_revision_vectors() {
         assert_eq!(verdict, expected, "{name}");
     }
 }
+
+#[derive(Deserialize)]
+struct InviteCase(
+    String,
+    String,
+    String,
+    Option<u8>,
+    Option<u8>,
+    bool,
+    bool,
+    String,
+);
+
+#[test]
+fn shared_invitation_vectors() {
+    use rustle_sync::advanced_pq_invitation::{owner_decision, request, Decision, Invitation};
+    let cases: Vec<InviteCase> = serde_json::from_str(include_str!(
+        "../../resources/vectors/adr0005-invitation.json"
+    ))
+    .unwrap();
+    for InviteCase(name, action, phase, saved, actor, flag, expired, expected) in cases {
+        let state = match (phase.as_str(), saved.map(snapshot)) {
+            ("unused", None) => Invitation::Unused,
+            ("pending", Some(applicant)) => Invitation::Pending(applicant),
+            ("approved", Some(applicant)) => Invitation::Approved(applicant),
+            ("denied", Some(applicant)) => Invitation::Denied(applicant),
+            _ => panic!("invalid invitation fixture"),
+        };
+        let actor = actor.map(snapshot);
+        let outcome = match action.as_str() {
+            "request" => request(&state, actor.as_ref(), flag, expired),
+            "owner" => owner_decision(&state, actor.as_ref(), flag, expired),
+            _ => panic!("invalid action"),
+        };
+        let verdict = match outcome {
+            Decision::Reserve => "reserve",
+            Decision::Pending => "pending",
+            Decision::Approved => "approved",
+            Decision::Denied => "denied",
+            Decision::Approve => "approve",
+            Decision::Deny => "deny",
+            Decision::Reject => "reject",
+        };
+        assert_eq!(verdict, expected, "{name}");
+    }
+}

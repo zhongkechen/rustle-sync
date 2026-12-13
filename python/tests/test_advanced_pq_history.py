@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from rustle_sync.advanced_pq_history import classify_acl_revision, closed_grant_cutoff
+from rustle_sync.advanced_pq_invitation import Invitation, Phase, owner_decision, request
 
 
 def snapshot(number: int) -> bytes:
@@ -37,4 +38,19 @@ class ClosedGrantCutoffTests(unittest.TestCase):
                     {int(k): snapshot(v) for k, v in prefix.items()},
                     fork_pending,
                 )
+                self.assertEqual(verdict.value, expected)
+
+    def test_invitation_vectors(self):
+        vectors = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-invitation.json"
+        for name, action, phase, saved, actor, flag, expired, expected in json.loads(
+            vectors.read_text(encoding="utf-8")
+        ):
+            with self.subTest(case=name):
+                state = Invitation(Phase(phase), snapshot(saved) if saved is not None else None)
+                applicant = snapshot(actor) if actor is not None else None
+                if action == "request":
+                    verdict = request(state, applicant, proves_secret=flag, expired=expired)
+                else:
+                    self.assertEqual(action, "owner")
+                    verdict = owner_decision(state, applicant, approve=flag, expired=expired)
                 self.assertEqual(verdict.value, expected)
