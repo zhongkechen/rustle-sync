@@ -114,6 +114,24 @@ by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
 Read-only tests check exact receipt with B, H or E keys. Advanced tests also
 check that read-only members cannot publish changes.
 
+For direct advanced shares, run both owner directions through approval,
+promotion, demotion and revocation. After restart the member must still
+report revocation, retain previously received files and receive no new ones.
+The Rust and Python unit tests share [synthetic invitation records](../resources/test-vectors/advanced-records.json)
+in hex, without the four-byte length prefix. They cover plain and zlib
+payloads, a truncated stream and trailing data.
+
+A separate `state_notify` can arrive before the merge stream's `id`.
+It grants no access. Check `peer` and `share` against the tunnel even when
+an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
+and write grants. Standard shares still require the public key.
+
+Members advertising `tunnel_revocation=1` can receive a tunnel rejection
+inside TLS. For other members the owner signals revocation during client
+certificate verification. Only persist a remote rejection after verifying
+the root owner's identity and receiving an explicit revocation code or
+TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
+
 The built-in CLI runs include daemon workflows for the selected tier.
 The Rustle contracts exercise the installed CLI, HTTP API and filesystem
 without importing client code. CI also runs them against the installed wheel.
