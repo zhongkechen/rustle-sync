@@ -172,9 +172,12 @@ def exercise_jobs(target_command, peer_command):
 def exercise_advanced(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-advanced-restart-") as tmp:
         root = Path(tmp)
-        owner = RustleAdapter(target_command, "owner", root / "owner", *allocate_ports(2))
-        member = RustleAdapter(peer_command, "member", root / "member", *allocate_ports(2))
-        denied = RustleAdapter(peer_command, "denied", root / "denied", *allocate_ports(2))
+        # Reserve every fixture port together so no restarted daemon can
+        # masquerade as another fixture under a recycled loopback address.
+        ports = allocate_ports(6)
+        owner = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
+        member = RustleAdapter(peer_command, "member", root / "member", *ports[2:4])
+        denied = RustleAdapter(peer_command, "denied", root / "denied", *ports[4:])
         nodes = (owner, member, denied)
         identities = {}
         try:
