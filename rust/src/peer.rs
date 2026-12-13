@@ -14,7 +14,7 @@ use crate::crypto::{random, read_path, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
-use crate::wire::{inflate, ChannelId, MuxFrame, PeerId, Tunnel, VERSION};
+use crate::wire::{inflate, ChannelId, MuxFrame, Tunnel, VERSION};
 
 const MAX_CHANNELS: usize = 32;
 const FILE_PAGE: usize = 256;
@@ -104,10 +104,6 @@ impl Session {
             || response
                 .num("time")
                 .map_or(true, |time| time.abs_diff(now()) <= self.time_limit)
-    }
-
-    pub(crate) fn local_id(&self) -> PeerId {
-        self.tunnel.local
     }
 
     pub(crate) fn download_chunk_size(&self, max: usize) -> usize {
@@ -344,14 +340,12 @@ impl Session {
         );
         let tree = self.state_tree()?;
         let entry = tree.entries.get(&path).context("unknown file version")?;
-        let mut expected = transfer::login(entry, &self.folder.key, self.tunnel.remote)?;
-        if version == V2 && login.get("p").is_none() && login.get("s").is_none() {
-            let Value::Dict(ref mut fields) = expected else {
-                unreachable!()
-            };
-            fields.remove(&b"p"[..]);
-            fields.remove(&b"s"[..]);
-        }
+        let peer = if version == V2 && login.get("p").is_none() && login.get("s").is_none() {
+            None
+        } else {
+            Some(self.tunnel.remote)
+        };
+        let expected = transfer::login(entry, &self.folder.key, peer)?;
         ensure!(
             *login == expected,
             "file login does not match the signed version"

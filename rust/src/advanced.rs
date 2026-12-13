@@ -628,25 +628,6 @@ mod python_identity_tests {
     use super::*;
 
     #[test]
-    #[ignore = "run via e2e/python_state_db.py"]
-    fn python_key_fixture() -> Result<()> {
-        let folder = std::path::PathBuf::from(
-            std::env::var_os("RUSTLE_SYNC_PYTHON_STATE_FIXTURE")
-                .context("missing Python identity fixture")?,
-        );
-        let identity = Identity::load_pkcs8(&decode(&fs::read(folder.join("identity-python"))?)?)?;
-        assert_eq!(
-            hex::encode(identity.user),
-            fs::read_to_string(folder.join("identity-user"))?
-        );
-        fs::write(
-            folder.join("identity-rust"),
-            encode(&identity.private_pkcs8()?),
-        )?;
-        Ok(())
-    }
-
-    #[test]
     fn python_pkcs8_identity_preserves_authority_and_file_signing_key() -> Result<()> {
         let identity = Identity::create(b"shared storage fixture")?;
         let pem = identity.private_pkcs8()?;

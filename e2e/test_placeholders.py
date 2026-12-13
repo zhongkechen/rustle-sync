@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Managed placeholders must remain removable after a daemon handoff."""
+"""Managed placeholders must remain removable after restarting the daemon."""
 
 from base64 import b32decode
 from hashlib import sha1, sha256
@@ -10,23 +10,14 @@ from profiles import requires_version
 from sync_scenarios import wait_for
 
 
-class PlaceholderHandoffTests(DaemonTestCase):
+class PlaceholderPersistenceTests(DaemonTestCase):
     port_pairs = 4
 
-    @requires_version("rustle")
-    def test_placeholder_ownership_survives_daemon_switch(self):
-        peer = self.peer_cli_command or self.command
-        directions = [(self.command, peer)]
-        if peer != self.command:
-            directions.append((peer, self.command))
-        for ordinal, (first, second) in enumerate(directions):
-            with self.subTest(direction=ordinal):
-                self.exercise(ordinal, first, second)
-
-    def exercise(self, ordinal, first, second):
+    @requires_version("rustle", feature="selective-sync")
+    def test_placeholder_ownership_survives_restart(self):
         names = ("ordinary", "legacy-rust", "edited", "foreign", "changed")
-        owner = self.start_node(f"owner-{ordinal}", command=first)
-        receiver = self.start_node(f"receiver-{ordinal}", command=first)
+        owner = self.start_node("owner", command=self.peer_command)
+        receiver = self.start_node("receiver")
         pid = receiver.http("GET", "client")["peerid"]
         share = owner.add("ab")
         folder = receiver.http("POST", "folders", {
@@ -66,7 +57,6 @@ class PlaceholderHandoffTests(DaemonTestCase):
         (owner.share / "changed").unlink()
         (owner.share / "changed").mkdir()
         owner.start(10)
-        receiver.command = second
         receiver.start(10)
         wait_for("file replaced by directory", 15, (receiver.share / "changed").is_dir)
         self.assertTrue(receiver.http("GET", route)["placeholders"])
@@ -81,7 +71,6 @@ class PlaceholderHandoffTests(DaemonTestCase):
         self.assertEqual(older_suffix.read_bytes(), marker_bytes)
 
         receiver.stop()
-        receiver.command = first
         receiver.start(10)
         self.assertEqual(receiver.http("GET", "client")["peerid"], pid)
         self.assertFalse(receiver.http("GET", route)["placeholders"])

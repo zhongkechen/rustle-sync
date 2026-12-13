@@ -17,7 +17,7 @@ from profiles import requires_version
 
 
 class DashboardTests(DaemonTestCase):
-    @requires_version("rustle")
+    @requires_version("rustle", feature="web")
     def test_redirects_static_assets_security_headers_and_legacy_compat(self):
         port = self.start_node("ui-loopback").http_port
         for path in ("/", "/gui"):
@@ -59,7 +59,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["status"], 200)
 
-    @requires_version("rustle")
+    @requires_version("rustle", feature="web")
     def test_basic_auth_protects_webui_assets(self):
         node = self.start_node("ui-basic", api_key="fixture-api-key")
         port = node.http_port
@@ -73,7 +73,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/gui/app.js", body)
 
-    @requires_version("rustle")
+    @requires_version("rustle", feature="web")
     def test_webui_rest_workflow_create_prefs_rescan_hosts_and_settings(self):
         node = self.start_node("ui-flow", api_key="ui-secret")
         dir_g, dir_d = node.share, node.root / "encrypted"
@@ -145,7 +145,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(len(listing["disconnectedfolders"]), 1)
 
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
-    @requires_version("rustle")
+    @requires_version("rustle", feature="web")
     def test_headless_chromium_renders_live_dashboard_without_csp_or_js_errors(self):
         node = self.start_node("browser", device_name="ChromiumSmokeNode")
         dir_g, dir_d, profile = (node.root / name for name in ("docs_gh", "vault_def", "chrome_prof"))
@@ -167,7 +167,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
-    @requires_version("rustle")
+    @requires_version("rustle", feature="advanced")
     def test_headless_chromium_advanced_share_membership_lifecycle(self):
         owner = self.start_node("advanced-owner", folder_rescan_interval=0.25)
         member = self.start_node("advanced-member", command=self.peer_cli_command, folder_rescan_interval=0.25)

@@ -29,6 +29,7 @@ class DaemonTestCase(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.command = self.cli_command or default_command()
+        self.peer_command = self.peer_cli_command or self.command
         ports = allocate_ports(2 * self.port_pairs)
         self.ports = iter(zip(ports[::2], ports[1::2]))
 
