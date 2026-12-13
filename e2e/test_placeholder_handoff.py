@@ -24,7 +24,7 @@ class PlaceholderHandoffTests(DaemonTestCase):
                 self.exercise(ordinal, first, second)
 
     def exercise(self, ordinal, first, second):
-        names = ("ordinary", "legacy-rust", "edited", "foreign")
+        names = ("ordinary", "legacy-rust", "edited", "foreign", "changed")
         owner = self.start_node(f"owner-{ordinal}", command=first)
         receiver = self.start_node(f"receiver-{ordinal}", command=first)
         pid = receiver.http("GET", "client")["peerid"]
@@ -61,13 +61,20 @@ class PlaceholderHandoffTests(DaemonTestCase):
         older_suffix = receiver.share / "legacy-rust.rustlelink"
         older_suffix.write_bytes(marker_bytes)
 
+        # Change type in one scan while the receiver is offline.
+        owner.stop()
+        (owner.share / "changed").unlink()
+        (owner.share / "changed").mkdir()
+        owner.start(10)
         receiver.command = second
         receiver.start(10)
+        wait_for("file replaced by directory", 15, (receiver.share / "changed").is_dir)
         self.assertTrue(receiver.http("GET", route)["placeholders"])
         receiver.http("PATCH", route, {"placeholders": False})
         self.assertFalse(receiver.http("GET", route)["placeholders"])
         wait_for("unchanged owned placeholders to be removed", 10,
                  lambda: not markers["ordinary"].exists() and not markers["legacy-rust"].exists())
+        self.assertFalse(markers["changed"].exists())
         self.assertTrue(marker_bytes.endswith(tag + b"\n"), "writer used a non-v1 ownership tag")
         for name, payload in preserved.items():
             self.assertEqual(markers[name].read_bytes(), payload)

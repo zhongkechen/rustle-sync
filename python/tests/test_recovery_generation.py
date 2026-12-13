@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MPL-2.0
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from rustle_sync.recovery_generation import selected_index
+
+
+class RecoveryGenerationTests(unittest.TestCase):
+    def test_read_only_selected_generation_no_fallback(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            old, new = "a" * 64, "b" * 64
+            old_index, new_index = recovery / old / "index", recovery / new / "index"
+            for path, content in ((old_index, b"old"), (new_index, b"new")):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(content)
+            current = recovery / "CURRENT"
+            current.write_bytes(f"{old}\n".encode("ascii"))
+            self.assertEqual(selected_index(root, 3), (old, b"old"))
+            with self.assertRaises(ValueError):
+                selected_index(root, 2)
+            current.write_bytes(f"{new}\n".encode("ascii"))
+            self.assertEqual(selected_index(root, 3), (new, b"new"))
+            new_index.unlink()
+            with self.assertRaises(OSError):
+                selected_index(root, 3)
+            new_index.symlink_to(old_index)
+            with self.assertRaises(OSError):
+                selected_index(root, 3)
+            for bad in (new, f"{new.upper()}\n", f"{new}\n\n"):
+                current.write_bytes(bad.encode("ascii"))
+                with self.assertRaises(ValueError):
+                    selected_index(root, 3)
+            self.assertEqual(old_index.read_bytes(), b"old")

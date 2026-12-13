@@ -40,12 +40,34 @@ Persist the checkpoint separately from download progress and the last complete s
 
 Only a writer may resolve a fork. Reconcile the inventories, surface conflicting edits and sign a new snapshot covering all heads. Preserve signed deletions across merges until explicitly superseded. A concurrent edit and delete require resolution. Recreating a file or reverting its contents creates a new descendant. Eviction, a missing mount and an omitted block never authorize deletion. Readers and replicas may forward conflicting signed histories but cannot merge them.
 
+### Interrupted installation
+
+The applied ID names the last completed installation. The working tree
+may contain some paths from a pending target. Keep the per-path evidence
+from [ADR 0001](0001-local-storage-format.md#snapshot-checkpoints) across
+handoffs. Under the share lock, resolve any interrupted filesystem operation
+before continuing. Compare each path with its recorded before and after
+state. If neither proves the outcome, block that path and retain local edits.
+
+| Verified heads after the change | Action on the pending plan |
+| --- | --- |
+| Same sole target | Resume only unfinished operations. Never repeat a completed deletion. |
+| Concurrent heads | Suspend the plan, retain completed changes and stop further installs and automatic publication. Keep fetching history needed to resolve the fork. |
+| A new sole successor covering all heads | Retire the old plan and persist a replacement in one transaction. Use the recorded result for each completed path and the initial state for untouched paths. Carry forward blocked paths and preserve any subsequent local changes for review. |
+
+Do not roll the directory back to the applied ID or scan a partial install
+as new user edits. Commit the new applied ID and index only after all
+required paths are reconciled. A pending conflict cannot be cleared by
+restart, changing peers or switching implementations.
+
 ## Recovery and trust boundaries
 
 - **New device.** A key pins the share identity. Import a checkpoint containing the share ID and head IDs from an independently trusted device to establish a minimum acceptable history. Verify the referenced headers. Combine it with any local checkpoint without dropping a branch. With no prior evidence, label the first verified snapshot as a first-use baseline with unknown freshness.
 - **Stopped replica.** Preserve the signed history needed to verify the selected snapshot in `.sync/Recovery/`. An explicit historical restore may write to a separate destination without a volume key. Report the snapshot ID and any known rollback or uncertain freshness. Never lower the live checkpoint, publish the restore or silently switch a sync operation into this mode.
 - **Rolled-back volume.** A valid old database can contain an equally valid old checkpoint. To detect this case, keep both the checkpoint and the policy requiring it outside the volume, for example on an independent trusted device. Authenticate the source and require a fresh response to a new challenge when querying it online. When required, verify it before live sync and durably advance it before making a new decision visible. If it is unavailable or ahead of local state, pause live changes until verified history reconciles both copies. Never replace a stronger checkpoint with a restored one.
-- **Limits.** A peer can withhold updates. A checkpoint proves a lower bound, never global freshness. An authorized writer can deliberately sign old content as a new change. A shared writer key cannot attribute that action to one device. Advanced ACL history and legacy share upgrades are separate decisions.
+- **Limits.** A peer can withhold updates. A checkpoint proves a lower bound, never global freshness. An authorized writer can deliberately sign old content as a new change. A shared writer key cannot attribute that action to one device.
+
+[ADR 0005](0005-post-quantum-advanced-sharing.md#authorization-and-file-history) reuses the ancestry and merge rules for `advanced-pq`. Its snapshots have their own domain, device signatures and grant references. Check the signed ACL history as well as the heads before accepting an update. The `v5` message format and digest vectors here apply only to ADR 0003.
 
 Offline writers can create concurrent branches that a single increasing version number cannot represent. Tracking ancestry costs header storage and verification work. See [The Update Framework](https://theupdateframework.github.io/specification/latest/) for the related distinction between rollback and freeze attacks.
 
@@ -72,6 +94,14 @@ M  7524082dd264a0aa228aa9974df1bf6c5e4066206f28ec1271b2dbca09dcef95
 | C | D | C, D | Preserve concurrent branches. |
 | C, D | M | M | Accept the writer's merge. |
 | M | D | M | Refuse a superseded branch. |
+
+**Installation vector.** Start with A applied and files `x` and `y`.
+B deletes `x` and replaces `y`. Stop after recording the deletion, before
+replacing `y`. Receive D after handoff. Expect heads B and D, applied ID A,
+`x` absent and `y` unchanged. Recreate `x` locally. On receiving C and then
+M, expect heads C and D, then M. Preserve the recreated `x` for review.
+Do not mark M applied until the conflict is resolved. Repeat without D or
+the local edit. C alone must supersede the pending B plan.
 
 ## Acceptance criteria
 

@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 use std::thread;
@@ -25,15 +24,14 @@ use crate::wire::{AccessRevoked, Credential, PeerId, Stream, Tunnel};
 
 use super::{
     sqlite_store::{read_disk_preferences, SqliteStore},
-    KnownHost, Node, NotFound,
+    KnownHost, Node, NotFound, Registered, Registration,
 };
 
 struct Share {
     data: Value,
-    path: Option<PathBuf>,
-    detached_name: String,
-    detached_key: Option<Arc<Advanced>>,
-    address: Option<KnownHost>,
+    registration: Registration,
+    key: Option<Arc<Advanced>>,
+    host_cursor: usize,
     identity: Arc<Identity>,
     folder: Option<Arc<Folder>>,
     candidates: VecDeque<(SocketAddr, Instant)>,
@@ -48,30 +46,18 @@ impl Share {
         if self.denied() {
             return "denied";
         }
-        self.folder
-            .as_ref()
-            .and_then(|folder| folder.key.advanced.as_ref())
-            .or(self.detached_key.as_ref())
-            .map_or("pending", |key| key.role())
-    }
-
-    fn name(&self) -> std::borrow::Cow<'_, str> {
-        match &self.path {
-            Some(path) => path.file_name().unwrap_or_default().to_string_lossy(),
-            None => self.detached_name.as_str().into(),
-        }
+        self.key.as_ref().map_or("pending", |key| key.role())
     }
 
     fn discovery_enabled(&self, tracker: bool) -> bool {
-        if self.path.is_none() {
-            return false;
-        }
-        let (option, fallback) = if tracker {
-            ("usetracker", 0)
-        } else {
-            ("searchlan", 1)
-        };
-        self.data.number_or(option, fallback).ok() == Some(1)
+        let prefs = &self.registration.prefs;
+        !self.registration.disconnected
+            && !prefs.paused
+            && if tracker {
+                prefs.usetracker
+            } else {
+                prefs.searchlan
+            }
     }
 
     fn pending_id(&self) -> Option<[u8; 20]> {
@@ -80,7 +66,7 @@ impl Share {
             .data("secret")
             .ok()
             .filter(|secret| !secret.is_empty())?;
-        (self.path.is_some() && self.folder.is_none()).then(|| sha1(&[secret]))
+        (!self.registration.disconnected && self.folder.is_none()).then(|| sha1(&[secret]))
     }
 
     fn discovered_hosts(&mut self) -> Vec<KnownHost> {
@@ -123,38 +109,37 @@ impl Shares {
                 }
                 _ => bail!("invalid advanced folder path"),
             };
-            let detached_name = cfg["name"].as_str().unwrap_or_default().to_owned();
+            let name = cfg["name"]
+                .as_str()
+                .context("missing advanced share name")?
+                .to_owned();
             let hosts = cfg
                 .get("hosts")
                 .cloned()
                 .map(serde_json::from_value::<Vec<String>>)
                 .transpose()?
                 .unwrap_or_default();
-            let address = hosts
-                .first()
-                .map(|host| KnownHost::parse(host))
-                .transpose()?;
+            let registration = Registration {
+                path: path.clone().unwrap_or_default(),
+                disconnected: path.is_none(),
+                local_id: Some(id.clone()),
+                name,
+                hosts: hosts
+                    .iter()
+                    .map(|host| KnownHost::parse(host))
+                    .collect::<Result<_>>()?,
+                prefs: read_disk_preferences(&cfg)?,
+                secret: String::new(),
+                master: false,
+                job: None,
+            };
             let identity = Arc::new(Identity::load_pkcs8(row.field("identity")?)?);
             let owner = row.num("owner")?;
             ensure!(matches!(owner, 0 | 1), "invalid advanced owner flag");
             let mut data = dict([
                 ("identity", identity.private()?),
                 ("owner", int(owner as usize)),
-                (
-                    "searchlan",
-                    int(cfg["searchlan"].as_bool().unwrap_or(true) as usize),
-                ),
-                (
-                    "usetracker",
-                    int(cfg["usetracker"].as_bool().unwrap_or(false) as usize),
-                ),
             ]);
-            if let Some(path) = &path {
-                data.put("path", bytes(path.as_os_str().as_bytes()));
-            }
-            if let Some(address) = &address {
-                data.put("host", bytes(address.format()));
-            }
             for (disk, memory) in [
                 ("invite", "secret"),
                 ("share", "share"),
@@ -167,7 +152,7 @@ impl Shares {
                 }
             }
             let mut folder = None;
-            let mut detached_key = None;
+            let mut key = None;
             if row.get("root").is_some() {
                 let acl = row.field("acl")?;
                 let enrollment = dict([
@@ -190,19 +175,17 @@ impl Shares {
                     (advanced.owner == identity.user) == (owner == 1),
                     "stored advanced owner flag differs from authority"
                 );
-                if let Some(path) = &path {
-                    folder = Some(Arc::new(result.open_folder(
-                        &id,
-                        path.clone(),
-                        advanced,
+                if !registration.disconnected {
+                    folder = Some(Arc::new(super::open_registration(
+                        storage,
+                        &registration,
+                        ShareKey::advanced(advanced.clone()),
                         peer,
                         extended,
-                        read_disk_preferences(&cfg)?,
+                        registration.prefs.clone(),
                     )?));
-                } else {
-                    // Keep the verified ACL and role without creating a live Folder.
-                    detached_key = Some(advanced);
                 }
+                key = Some(advanced);
                 data.put("enrollment", enrollment);
             } else {
                 ensure!(owner == 0, "stored advanced owner has no enrollment");
@@ -211,10 +194,9 @@ impl Shares {
                 id,
                 Share {
                     data,
-                    path,
-                    detached_name,
-                    detached_key,
-                    address,
+                    registration,
+                    key,
+                    host_cursor: 0,
                     identity,
                     folder,
                     candidates: VecDeque::new(),
@@ -231,33 +213,119 @@ impl Shares {
         }
     }
 
-    fn open_folder(
-        &self,
-        id: &str,
-        path: PathBuf,
-        advanced: Arc<Advanced>,
-        peer: PeerId,
-        extended: bool,
-        prefs: Preferences,
-    ) -> Result<Folder> {
-        Folder::new_stored(
-            path,
-            ShareKey::advanced(advanced),
-            peer,
-            extended,
-            prefs,
-            crate::folder::StoredIndex {
-                state: self.volume.clone(),
-                id: id.to_owned(),
-            },
-        )
-    }
-
     pub(super) fn overlaps(&self, path: &Path) -> bool {
         self.shares
             .values()
-            .filter_map(|share| share.path.as_ref())
+            .filter(|share| !share.registration.disconnected)
+            .map(|share| &share.registration.path)
             .any(|root| root.starts_with(path) || path.starts_with(root))
+    }
+
+    pub(super) fn append_views(
+        &self,
+        node: &Node,
+        active: &mut Vec<Json>,
+        disconnected: &mut Vec<Json>,
+    ) {
+        for share in self.shares.values() {
+            let Some(key) = &share.key else { continue };
+            let view = super::folder_view(
+                node,
+                &ShareKey::advanced(key.clone()),
+                &share.registration,
+                share.folder.as_ref(),
+                false,
+            );
+            if share.registration.disconnected {
+                disconnected.push(view);
+            } else {
+                active.push(view);
+            }
+        }
+    }
+
+    // Called with the normal registry locked before the advanced registry.
+    // An enrolled share keeps its verified key and ACL even when unmounted.
+    pub(super) fn folder_request(
+        &mut self,
+        node: &Node,
+        registered: &Registered,
+        method: &Method,
+        id: &str,
+        tail: &[&str],
+        body: Json,
+    ) -> Result<Json> {
+        let share = self.shares.get(id).ok_or(NotFound)?;
+        let key = share.key.clone().ok_or(NotFound)?;
+        let share_key = ShareKey::advanced(key.clone());
+        let previous = &share.registration;
+        let mut next = previous.clone();
+        match (method, tail) {
+            (Method::Get, [] | ["activity"]) => {
+                return Ok(super::folder_view(
+                    node,
+                    &share_key,
+                    previous,
+                    share.folder.as_ref(),
+                    false,
+                ))
+            }
+            (Method::Get, ["prefs"]) => return Ok(serde_json::to_value(&previous.prefs)?),
+            (_, ["knownhosts", ..]) => {
+                let result = super::known_hosts_request(method, tail, body, &mut next.hosts)?;
+                if method != &Method::Get {
+                    SqliteStore::open(&self.volume)?.save_advanced_registration(&next)?;
+                    let share = self.shares.get_mut(id).expect("registered share");
+                    share.registration = next;
+                    share.host_cursor = 0;
+                    node.wake_sync();
+                }
+                return Ok(result);
+            }
+            (Method::Patch | Method::Put, [] | ["prefs"]) => {
+                super::patch_registration(node, &mut next, &share_key, &body, |root| {
+                    registered.folders.values().any(|folder| {
+                        root.starts_with(&folder.root) || folder.root.starts_with(root)
+                    }) || self.shares.iter().any(|(other, share)| {
+                        let reg = &share.registration;
+                        other != id
+                            && !reg.disconnected
+                            && (root.starts_with(&reg.path) || reg.path.starts_with(root))
+                    })
+                })?;
+            }
+            _ => return Err(NotFound.into()),
+        }
+        let replacement =
+            super::transition_mount(node, share.folder.as_ref(), &next, share_key, || {
+                SqliteStore::open(&self.volume)?.save_advanced_registration(&next)
+            })?;
+        let share = self.shares.get_mut(id).expect("registered share");
+        share.registration = next;
+        let displaced = std::mem::replace(&mut share.folder, replacement).filter(|old| {
+            share
+                .folder
+                .as_ref()
+                .is_none_or(|new| !Arc::ptr_eq(old, new))
+        });
+        node.wake_sync();
+        if let Some(folder) = displaced {
+            folder.refresh_markers(true)?;
+        }
+        if let Some(folder) = &share.folder {
+            folder.refresh_markers(false)?;
+        }
+        if tail.is_empty() {
+            Ok(super::folder_view(
+                node,
+                &ShareKey::advanced(key),
+                &share.registration,
+                share.folder.as_ref(),
+                false,
+            ))
+        } else {
+            Ok(serde_json::to_value(&share.registration.prefs)?)
+        }
     }
 
     pub(super) fn mounted(&self) -> impl Iterator<Item = Arc<Folder>> + '_ {
@@ -288,22 +356,17 @@ impl Shares {
     }
 
     fn persist(&self, id: &str, state: &Value) -> Result<()> {
-        self.persist_with_owner(id, state, None)
+        self.persist_record(id, state, None, None)
     }
 
-    fn persist_with_owner(&self, id: &str, state: &Value, owner: Option<&KnownHost>) -> Result<()> {
+    fn persist_record(
+        &self,
+        id: &str,
+        state: &Value,
+        initial: Option<&Registration>,
+        owner: Option<&KnownHost>,
+    ) -> Result<()> {
         let identity = Identity::load(state.field("identity")?)?;
-        let path = std::str::from_utf8(state.data("path")?)?;
-        let host = state
-            .get("host")
-            .map(|value| -> Result<_> { Ok(std::str::from_utf8(value.bytes()?)?) })
-            .transpose()?;
-        let config = json!({"id": id, "key": "", "path": path,
-            "name": Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            "hosts": host.into_iter().collect::<Vec<_>>(), "service": false,
-            "searchlan": state.number_or("searchlan", 1)? == 1,
-            "usetracker": state.number_or("usetracker", 0)? == 1,
-        });
         let mut data = dict([
             ("identity", identity.private_pkcs8()?),
             ("owner", state.field("owner")?.clone()),
@@ -344,35 +407,27 @@ impl Shares {
         }
         SqliteStore::open(&self.volume)?.put_advanced_record(
             id,
-            config,
+            initial,
             data,
             owner.map(KnownHost::format).as_deref(),
         )
     }
 
-    fn invite(&self, share: &[u8]) -> Option<(&str, &[u8])> {
-        self.shares.iter().find_map(|(id, registration)| {
-            registration.path.as_ref()?;
-            let secret = registration
+    fn invite(&self, invite_id: &[u8]) -> Option<(&str, &[u8])> {
+        self.shares.iter().find_map(|(id, share)| {
+            if share.registration.disconnected || share.registration.prefs.paused {
+                return None;
+            }
+            let secret = share
                 .data
                 .get("invites")?
                 .map()
                 .ok()?
-                .get(share)?
+                .get(invite_id)?
                 .bytes()
                 .ok()?;
             Some((id.as_str(), secret))
         })
-    }
-}
-
-fn advanced_preferences() -> Preferences {
-    Preferences {
-        searchlan: false,
-        searchdht: false,
-        usetracker: false,
-        relay: false,
-        ..Preferences::default()
     }
 }
 
@@ -431,8 +486,8 @@ impl Node {
                     json!({
                         "id": id,
                         "role": share.role(),
-                        "name": share.name(),
-                        "path": share.path,
+                        "name": share.registration.name,
+                        "path": (!share.registration.disconnected).then_some(&share.registration.path),
                     })
                 })
                 .collect();
@@ -440,13 +495,13 @@ impl Node {
         }
         let id = *route.first().ok_or(NotFound)?;
         let share = shares.shares.get(id).ok_or(NotFound)?;
-        let folder = share.folder.as_deref();
-        let advanced = folder.and_then(|folder| folder.key.advanced.as_ref());
         if method == &Method::Get && route.len() == 1 {
             return Ok(json!({"id": id, "role": share.role()}));
         }
-        let folder = folder.context("advanced membership is pending")?;
-        let key = advanced.context("missing advanced share key")?;
+        let key = share
+            .key
+            .as_ref()
+            .context("advanced membership is pending")?;
         ensure!(
             key.owner == key.identity.user,
             "advanced operation requires the owner"
@@ -457,12 +512,7 @@ impl Node {
                     share: key.share,
                     secret: random(),
                 };
-                let name = folder
-                    .root
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                let link = invite.link(&name);
+                let link = invite.link(&share.registration.name);
                 let mut invites = share.data.field("invites")?.map()?.clone();
                 ensure!(invites.len() < 4096, "advanced invitation limit reached");
                 invites.insert(invite.id().to_vec(), bytes(invite.secret));
@@ -545,6 +595,10 @@ impl Node {
                     shares.shares.get_mut(id).expect("registered share").data = next;
                     return Ok(json!({"member": member}));
                 }
+                let folder = share
+                    .folder
+                    .as_ref()
+                    .context("advanced share disconnected")?;
                 let access =
                     folder.update_advanced_member(user, role, approve.then_some(&*record))?;
                 if let Some(access) = access {
@@ -636,19 +690,32 @@ impl Node {
         }
         let id = hex::encode(random::<16>());
         let identity = Arc::new(Identity::create(name.as_bytes())?);
+        let registration = Registration {
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            path: path.clone(),
+            disconnected: false,
+            local_id: Some(id.clone()),
+            hosts: address.into_iter().collect(),
+            secret: String::new(),
+            prefs: Preferences {
+                searchlan,
+                usetracker,
+                ..Preferences::default()
+            },
+            master: false,
+            job: None,
+        };
         let mut data = dict([
-            ("path", bytes(path.as_os_str().as_bytes())),
             ("identity", identity.private()?),
             ("owner", int(invitation.is_none() as usize)),
-            ("searchlan", int(usize::from(searchlan))),
-            ("usetracker", int(usize::from(usetracker))),
         ]);
         let folder = if let Some(invite) = invitation {
             data.put("share", bytes(invite.share));
             data.put("secret", bytes(invite.secret));
-            if let Some(address) = &address {
-                data.put("host", bytes(address.format()));
-            }
             None
         } else {
             let enrollment = identity.enroll_owner(self.peer)?;
@@ -662,24 +729,23 @@ impl Node {
             data.put("enrollment", enrollment);
             data.put("invites", Value::Dict(Dict::new()));
             data.put("members", Value::Dict(Dict::new()));
-            Some(Arc::new(shares.open_folder(
-                &id,
-                path.clone(),
-                key,
+            Some(Arc::new(super::open_registration(
+                &self.storage,
+                &registration,
+                ShareKey::advanced(key),
                 self.peer,
                 self.extended_attributes,
-                advanced_preferences(),
+                registration.prefs.clone(),
             )?))
         };
-        shares.persist(&id, &data)?;
+        shares.persist_record(&id, &data, Some(&registration), None)?;
         shares.shares.insert(
             id.clone(),
             Share {
                 data,
-                path: Some(path),
-                detached_name: String::new(),
-                detached_key: None,
-                address,
+                registration,
+                key: folder.as_ref().and_then(|f| f.key.advanced.clone()),
+                host_cursor: 0,
                 identity,
                 folder,
                 candidates: VecDeque::new(),
@@ -833,22 +899,32 @@ impl Node {
         } = &mut *shares;
         for (id, share) in registered {
             if let Some(folder) = &share.folder {
-                if let Some(host) = share.address.as_ref().filter(|_| folder.running()) {
-                    self.start_contact(id, host.clone(), folder, None);
+                let reg = &share.registration;
+                if folder.running() && reg.prefs.usehosts && !reg.hosts.is_empty() {
+                    // Rotate the starting address even with a one-connection limit.
+                    for host in reg
+                        .hosts
+                        .iter()
+                        .cycle()
+                        .skip(share.host_cursor)
+                        .take(reg.hosts.len())
+                    {
+                        self.start_contact(id, host.clone(), folder, None);
+                    }
+                    share.host_cursor = (share.host_cursor + 1) % reg.hosts.len();
                 }
             } else if !share.denied()
-                && share.path.is_some()
+                && !share.registration.disconnected
+                && !share.registration.prefs.paused
                 && pending.len() < super::MAX_CONNECTIONS
                 && !pending.contains(id)
             {
-                let mut candidates: Vec<_> = share.address.iter().cloned().collect();
-                let found = share.discovered_hosts();
-                candidates.extend(found.into_iter().filter(|host| {
-                    share
-                        .address
-                        .as_ref()
-                        .is_none_or(|address| address.id() != host.id())
-                }));
+                let mut candidates = share.registration.hosts.clone();
+                for host in share.discovered_hosts() {
+                    if !candidates.iter().any(|known| known.id() == host.id()) {
+                        candidates.push(host);
+                    }
+                }
                 if candidates.is_empty() {
                     continue;
                 }
@@ -944,7 +1020,7 @@ impl Node {
             ("acl", reply.field("acl")?.clone()),
         ]);
         let mut shares = self.advanced.lock().unwrap();
-        let registration = shares.shares.get(id).ok_or(NotFound)?;
+        let share = shares.shares.get(id).ok_or(NotFound)?;
         let key = Arc::new(Advanced::load(
             identity,
             &enrollment,
@@ -952,28 +1028,28 @@ impl Node {
             shares.acl_storage(id),
             None,
         )?);
-        let path = registration
-            .path
-            .clone()
-            .context("advanced share disconnected")?;
-        let folder = Arc::new(shares.open_folder(
-            id,
-            path,
-            key,
+        let reg = &share.registration;
+        ensure!(!reg.disconnected, "advanced share disconnected");
+        let folder = Arc::new(super::open_registration(
+            &self.storage,
+            reg,
+            ShareKey::advanced(key.clone()),
             self.peer,
             self.extended_attributes,
-            advanced_preferences(),
+            reg.prefs.clone(),
         )?);
-        let mut next = registration.data.clone();
+        let mut next = share.data.clone();
         next.put("enrollment", enrollment);
         next.put("secret", bytes(b""));
-        next.put("host", bytes(host.format()));
-        shares.persist_with_owner(id, &next, Some(&host))?;
-        let registration = shares.shares.get_mut(id).expect("registered share");
-        registration.data = next;
-        registration.folder = Some(folder);
-        registration.address = Some(host);
-        registration.candidates.clear();
+        shares.persist_record(id, &next, None, Some(&host))?;
+        let share = shares.shares.get_mut(id).expect("registered share");
+        share.data = next;
+        share.folder = Some(folder);
+        share.key = Some(key);
+        let hosts = &mut share.registration.hosts;
+        hosts.retain(|known| known.id() != host.id());
+        hosts.insert(0, host);
+        share.candidates.clear();
         self.wake_sync();
         Ok(true)
     }

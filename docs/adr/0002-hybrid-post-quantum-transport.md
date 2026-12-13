@@ -22,6 +22,9 @@ The boundaries are in [Rust wire](../../rust/src/wire.rs) and [Python protocol](
 
 ## Compatibility policy
 
+The modes below configure the existing SRP and mutual TLS paths. New
+share protocols set a minimum independently of this setting.
+
 Use one policy per process. Both daemons would read `pq_transport` from startup JSON. Expose the same values through `--pq-transport` on `serve` and `cli` and through the Python client. Reject conflicting settings, unknown values and opt-in modes the local provider cannot enforce before opening connections. Apply the policy in both directions, including enrollment, retries and alternate sources. Keep existing invocations and API responses valid. This transport policy leaves [local storage v1 in ADR 0001](0001-local-storage-format.md) unchanged and never uses the volume unlock key.
 
 | Mode | SRP path | Enrolled advanced path |
@@ -32,7 +35,29 @@ Use one policy per process. Both daemons would read `pq_transport` from startup 
 
 Two SRP peers using `prefer` or `required` upgrade. An old initiator can connect to a `prefer` responder unchanged. In the reverse direction, an old responder that ignores the offer can continue normally. Some implementations may reject unfamiliar fields. Keep those deployments on `legacy` until tested. Either side setting `required` excludes peers unable to negotiate hybrid protection.
 
-**Only `required` enforces a security floor.** An active attacker can strip an initial SRP offer before either side selects the extension. In `prefer` this can produce a legacy connection, even after a previous hybrid connection. Report the actual result per connection. Discovery, version strings and self-reported peer IDs cannot establish a durable security policy. A mixed share can still send the same file over a weaker connection elsewhere.
+**For the existing protocols, only `required` enforces a security floor.** An active attacker can strip an initial SRP offer before either side selects the extension. In `prefer` this can produce a legacy connection, even after a previous hybrid connection. Report the actual result per connection. Discovery, version strings and self-reported peer IDs cannot establish a durable security policy. A mixed share can still send the same file over a weaker connection elsewhere.
+
+### Minimum transport for new shares
+
+| Process mode | [v5](0003-encrypted-shares-and-ciphertext-replicas.md) writer, reader and replica | [advanced-pq](0005-post-quantum-advanced-sharing.md) enrollment and members |
+| --- | --- | --- |
+| `legacy`, `prefer` or `required` | Always require hybrid TLS and v5 membership authentication. | Always require hybrid TLS and the ADR 0005 identity proofs over direct TCP. |
+
+For every connection in this table require TLS 1.3 and verify the actual
+X25519MLKEM768 group. Disable early data and resumption. Select the protocol
+from the registration and a distinct, bounded opening. Reject mismatches.
+Never try the SRP upgrade below, another share protocol or a weaker route.
+Apply the same rule on reconnect and when switching sources.
+
+If a build lacks a required capability for a new share, report it and keep
+that share offline. Other shares retain their configured policy. This does
+not relax startup validation for an explicitly unsupported process mode.
+Local offline recovery does not require a TLS provider.
+
+Test all three defaults in both directions using the shipped Rust and
+Python images. Record the binding and provider versions, negotiated group,
+route and outcome. Include a mixed node where only the existing protocol
+can connect. A standalone library probe cannot establish daemon support.
 
 ## SRP upgrade on the wire
 
@@ -57,7 +82,7 @@ Once selected, **any failure closes the connection**. A timeout, reset, invalid 
 
 ## Consequences and alternatives
 
-- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. [ADR 0003](0003-encrypted-shares-and-ciphertext-replicas.md) proposes hybrid signatures and ciphertext-only replicas for a new share format. Migrating existing signing keys, certificates, ACLs and stored versions needs a separate decision.
+- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. [ADR 0003](0003-encrypted-shares-and-ciphertext-replicas.md) proposes hybrid signatures and ciphertext-only replicas for a new share format. [ADR 0005](0005-post-quantum-advanced-sharing.md#migration-and-limits) covers explicit migration of advanced shares.
 - Requiring hybrid TLS for everyone immediately would disconnect existing peers. Upgrading only mutual TLS would leave key-based shares and invitations unchanged. Adding a raw KEM output to the legacy stream cipher would require designing and reviewing a new record protocol.
 - SRP gains a TLS handshake. The hybrid key shares alone take 1216 client bytes and 1120 server bytes. Handle fragmentation below the tunnel, retain timeouts and cancellation, and bound pending handshakes and buffers. Rust's current TLS stream wraps TCP. Both implementations need a TLS adapter over the existing byte streams, including uTP and relay, with the original transport still visible to scheduling and diagnostics.
 
@@ -77,4 +102,4 @@ On Linux at Rustle Sync `0f055ae`, the Python responder did not echo `rs_pq=1` w
 
 3. Extend [E2E coverage](../../e2e/run.py) across all four Rust/Python pairings, both roles, every mode pairing and each supported path in isolation. Verify the selected group and route, read-only and F restrictions, enrollment, revocation, compressed transfers and verified piece reuse after a source change. Compare handshake bytes, latency and peak memory. Test supported Resilio clients in both directions. Include earlier stable peers once available. Record versions, platform, share type and results before claiming compatibility.
 4. Upgrade both ends in `legacy`. Trial `prefer` on tested deployments. Record mode, negotiated protection, route and sanitized failure category without keys, transcripts or links. Require hybrid protection only after checking every source and enrollment path. Repeat Rust → Python → Rust and the reverse with the same stopped volume and startup policy.
-5. To roll back, stop the node and explicitly restore `legacy`. Switch binaries only if the previous build supports the volume format and its protection settings. No reindex or key rotation is needed. Older binaries may ignore new settings. Where `required` is mandatory, block such a rollback and keep the node offline.
+5. To revert the transport setting on existing protocols, stop the node and explicitly restore `legacy`. The minimum for new shares remains in force. Switch binaries only if the previous build supports the volume format and its protection settings. No reindex or key rotation is needed. Older binaries may ignore new settings. Where `required` is mandatory, block such a rollback and keep the node offline.

@@ -16,6 +16,7 @@ mod lan;
 mod links;
 mod peer;
 mod rate;
+pub mod recovery_generation;
 mod relay;
 mod tracker;
 mod transfer;
