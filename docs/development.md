@@ -33,6 +33,8 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
+The [ADR 0005 grant-cutoff vectors](../resources/vectors/adr0005-cutoff.json) check both implementations against the same authenticated-history inputs. A match admits historical evidence only; missing or over-budget history defers the decision. These component tests do not exercise credentials, authorization on a live connection, or file installation.
+
 ## End-to-end tests
 
 Run commands from the repository root on Linux with Python 3.10 or later.

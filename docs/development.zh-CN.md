@@ -33,6 +33,8 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
+[ADR 0005 写授权截止点测试向量](../resources/vectors/adr0005-cutoff.json)用同一份已验证的历史数据检查两种实现。匹配仅表示可接受历史证据；历史缺失或超出处理上限时，推迟判定。这些是组件测试，不验证凭据、实际连接的授权或文件落盘。
+
 ## 端到端测试
 
 在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。
