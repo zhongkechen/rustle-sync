@@ -63,53 +63,37 @@ fn open_dgram_socket(family: AddressFamily) -> Result<OwnedFd> {
 }
 
 fn ipv6_interfaces(interface: Option<&str>) -> BTreeSet<(u32, bool)> {
-    let mut head = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return BTreeSet::new();
-    }
     let wanted = interface.map(|value| value.trim().trim_matches(|c| c == '[' || c == ']'));
-    let mut current = head;
     let mut result = BTreeSet::new();
-    unsafe {
-        while let Some(item) = current.as_ref() {
-            current = item.ifa_next;
-            if item.ifa_flags & libc::IFF_UP as u32 == 0 || item.ifa_name.is_null() {
-                continue;
-            }
-            let Some(address) = item.ifa_addr.as_ref() else {
-                continue;
-            };
-            if i32::from(address.sa_family) != libc::AF_INET6 {
-                continue;
-            }
-            let addr6 = &*item.ifa_addr.cast::<libc::sockaddr_in6>();
-            let ip = Ipv6Addr::from(addr6.sin6_addr.s6_addr);
-            let index = libc::if_nametoindex(item.ifa_name);
-            if index == 0 {
-                continue;
-            }
-            let name = std::ffi::CStr::from_ptr(item.ifa_name).to_string_lossy();
-            let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
-            let matches = match wanted {
-                None => {
-                    !ip.is_loopback() && !link_local && !ip.is_multicast() && !ip.is_unspecified()
-                }
-                Some(target) => {
-                    if target.parse::<Ipv6Addr>().ok() == Some(ip) {
-                        true
-                    } else if target == name || (matches!(target, "lo" | "lo0") && ip.is_loopback())
-                    {
-                        !link_local && !ip.is_multicast() && !ip.is_unspecified()
-                    } else {
-                        false
-                    }
-                }
-            };
-            if matches {
-                result.insert((index, ip.is_loopback()));
-            }
+    for (name, address) in interfaces() {
+        let IpAddr::V6(ip) = address else {
+            continue;
+        };
+        let Ok(c_name) = std::ffi::CString::new(name.as_str()) else {
+            continue;
+        };
+        let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if index == 0 {
+            continue;
         }
-        libc::freeifaddrs(head);
+        let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+        let global = !link_local && !ip.is_multicast() && !ip.is_unspecified();
+        let matches = match wanted {
+            None => !ip.is_loopback() && global,
+            Some(target) => {
+                let loopback = matches!(target, "lo" | "lo0") && ip.is_loopback();
+                if target.parse::<Ipv6Addr>().ok() == Some(ip) {
+                    true
+                } else if target == name || loopback {
+                    global
+                } else {
+                    false
+                }
+            }
+        };
+        if matches {
+            result.insert((index, ip.is_loopback()));
+        }
     }
     result
 }

@@ -17,6 +17,23 @@ use super::{entry_path, save, Folder, Index};
 const RECORD: &str = "version";
 const LOCK: &str = "active.lock";
 
+fn sync_piece(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // On macOS, File::sync_data() invokes F_FULLFSYNC, which stalls
+        // piece-by-piece downloads; POSIX fsync matches Python's os.fsync().
+        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_data()
+    }
+}
+
 pub(crate) struct Pieces {
     directory: PathBuf,
     _lease: File,
@@ -86,7 +103,7 @@ impl Pieces {
     pub(crate) fn put(&self, index: usize, bytes: &[u8]) -> Result<()> {
         let mut temporary = tempfile::NamedTempFile::new_in(&self.directory)?;
         temporary.write_all(bytes)?;
-        temporary.as_file().sync_data()?;
+        sync_piece(temporary.as_file())?;
         temporary.persist(self.path(index))?;
         Ok(())
     }
