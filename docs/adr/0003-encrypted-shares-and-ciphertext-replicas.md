@@ -73,7 +73,7 @@ The proposed signature suite uses ML-DSA-65 and Ed25519 together. Require **both
 
 ## Acceptance criteria
 
-Extend the [recovery](../../e2e/test_recovery.py) and [state handoff](../../e2e/state_feature_handoff.py) tests with separate new-format fixtures. Run all four Rust/Python peer pairings and both directions of stopped-volume handoff.
+Extend the [recovery](../../e2e/test_recovery.py) and [persisted-state contracts](../../e2e/test_service_persistence.py) tests with separate new-format fixtures. Run all four Rust/Python peer pairings and validate each target against the new format contract.
 
 - Publish nested, empty and multi-piece files. Stop all writers, restart the replica and recover with a fresh reader using only that replica. Then stop all peers and recover independently using the reader key and then the writer key, without replica volume credentials. Compare paths and bytes. Verify reuse of checked pieces after interruption and source changes.
 - Check that replica files, indexes, caches, logs and management responses expose no plaintext names, file contents, read secrets or signing credentials. Reject replica-only decryption and reader or replica attempts to publish, replace or delete files across CLI, API and peer paths.

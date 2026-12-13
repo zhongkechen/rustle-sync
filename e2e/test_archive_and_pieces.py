@@ -2,7 +2,6 @@
 
 """Check the persisted Python-format contract without handing off a volume."""
 
-import argparse
 from contextlib import closing
 from hashlib import sha1, shake_256
 import json
@@ -11,11 +10,13 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from rustle_sync.codec import decode
+from disk_contract import decode, verify_schema
 
 from client_adapters import RustleAdapter
-from compat import allocate_ports, command_prefix
+from compat import allocate_ports
 from sync_scenarios import wait_for
+from fixtures import DaemonTestCase
+from profiles import requires_version
 
 PAST = (b"first archived payload" * 900, b"second archived payload" * 900)
 PAYLOAD = shake_256(b"state files contract").digest(4 * 1024 * 1024)
@@ -89,6 +90,7 @@ def verify_state(receiver, fid, identity):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         require(db.execute("PRAGMA application_id").fetchone() == (0x52534C53,), "incorrect disk contract identifier")
         require(db.execute("PRAGMA user_version").fetchone() == (1,), "incorrect disk contract version")
+        verify_schema(db)
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
         require(not db.execute("PRAGMA foreign_key_check").fetchall(), "orphaned SQLite rows")
         [(peer_id,)] = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchall()
@@ -120,11 +122,11 @@ def verify_state(receiver, fid, identity):
             damaged.write_bytes(original)
 
 
-def inspect_backend(label, command):
-    with TemporaryDirectory(prefix=f"rustle-state-files-{label}-") as directory:
+def inspect_backend(command, peer_command):
+    with TemporaryDirectory(prefix="rustle-disk-contract-") as directory:
         root = Path(directory)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        source = RustleAdapter(command, "source", root / "source", a_peer, a_http)
+        source = RustleAdapter(peer_command, "source", root / "source", a_peer, a_http)
         receiver = RustleAdapter(command, "receiver", root / "receiver", b_peer, b_http)
         try:
             source.start(10)
@@ -155,17 +157,49 @@ def inspect_backend(label, command):
             receiver.stop()
             source.stop()
         verify_state(receiver, fid, identity)
-        print(f"{label}: SQLite references, tombstone, archived bytes and partial pieces verified")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", required=True, help="Python implementation command")
-    parser.add_argument("--rust", required=True, help="Rust implementation command")
-    args = parser.parse_args()
-    for label, command in (("python", args.python), ("rust", args.rust)):
-        inspect_backend(label, command_prefix(command))
 
 
-if __name__ == "__main__":
-    main()
+class ArchiveAndPieceContractTests(DaemonTestCase):
+    @requires_version("rustle", feature="recovery")
+    def test_archive_tombstone_and_partial_piece_disk_contract(self):
+        inspect_backend(self.command, self.peer_command)
+
+
+class BytePathContractTests(DaemonTestCase):
+    @requires_version("rustle", feature="metadata")
+    def test_raw_byte_tombstone_and_unknown_setting_are_preserved(self):
+        node = self.start_node("target")
+        identity = node.http("GET", "client")["peerid"]
+        fid = node.add("ab")["id"]
+        name = b"non-utf8-\xff"
+        disk = node.share / os.fsdecode(name)
+        db_path = node.state / "rustle-sync.sqlite3"
+
+        def entry(state):
+            with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT entry,stamp FROM files WHERE folder=? AND path=?", (fid, name)).fetchone()
+            if row is None:
+                return None
+            main = decode(row[0])[b"main"]
+            self.assertEqual(main[b"path"], [name])
+            return row if main[b"state"] == state else None
+
+        disk.write_bytes(b"raw name")
+        wait_for("binary path index", 15, lambda: entry(1))
+        disk.unlink()
+        wait_for("binary path tombstone", 15, lambda: entry(2))
+        saved = entry(2)
+        self.assertIsNone(saved[1])
+        node.stop()
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("INSERT INTO settings(name,value) VALUES ('future_fixture', '{\"one\":2}')")
+        node.start(10)
+        node.http("PATCH", "client", {"paused": True})
+        self.assertEqual(node.http("GET", "client")["peerid"], identity)
+        node.stop()
+        self.assertEqual(entry(2), saved)
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT value FROM settings WHERE name='future_fixture'").fetchone(),
+                             ('{"one":2}',))
