@@ -62,9 +62,9 @@ pub(super) fn derive_psk(
     ctx.set_hkdf_md(Md::sha384())?;
     ctx.set_hkdf_salt(&[0; OUTPUT_LEN])?;
     ctx.set_hkdf_key(session)?;
-    ctx.add_hkdf_info(LABEL)?;
-    ctx.add_hkdf_info(purpose.as_bytes())?;
-    ctx.add_hkdf_info(transcript_digest)?;
+    // Pass the full transcript label at once for older OpenSSL providers.
+    let info = [LABEL, purpose.as_bytes(), transcript_digest.as_slice()].concat();
+    ctx.add_hkdf_info(&info)?;
     let mut output = [0; OUTPUT_LEN];
     ensure!(
         ctx.derive(Some(&mut output))? == OUTPUT_LEN,
