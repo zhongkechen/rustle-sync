@@ -100,6 +100,47 @@ pub struct Decision {
     pub installable: Option<Id>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanAction {
+    Resume,
+    Suspend,
+    Replace,
+    Defer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallPhase {
+    Planned,
+    Complete,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathAction {
+    Unfinished,
+    Complete,
+    Block,
+}
+
+/// Use verified path evidence under the share lock, not timestamps.
+///
+/// False is not proof of absence. A recorded completed deletion is never
+/// retried, including when a local file has since reappeared.
+pub fn reconcile_install_path(
+    phase: InstallPhase,
+    proves_before: bool,
+    proves_after: bool,
+) -> PathAction {
+    match phase {
+        InstallPhase::Blocked => PathAction::Block,
+        InstallPhase::Complete if proves_after => PathAction::Complete,
+        InstallPhase::Complete => PathAction::Block,
+        InstallPhase::Planned if proves_after => PathAction::Complete,
+        InstallPhase::Planned if proves_before => PathAction::Unfinished,
+        InstallPhase::Planned => PathAction::Block,
+    }
+}
+
 /// Ancestry index for caller-verified ADR 0003 v5 snapshots only.
 pub struct History {
     share: Id,
@@ -139,6 +180,18 @@ impl History {
     ) -> Result<Decision, &'static str> {
         self.graph.decide(heads, candidate, budget)
     }
+    /// Classify a pending plan using already verified checkpoints. This does
+    /// not authorize writes, change a plan on disk, or advance the applied ID.
+    pub fn plan_interrupted_install(
+        &self,
+        pending: Id,
+        previous_heads: &[Id],
+        current_heads: &[Id],
+        budget: usize,
+    ) -> Result<PlanAction, &'static str> {
+        self.graph
+            .plan_interrupted_install(pending, previous_heads, current_heads, budget)
+    }
 }
 
 /// Format-neutral graph of already verified edges; not an acceptance gate.
@@ -175,6 +228,48 @@ impl ParentGraph {
         }
         self.parents.insert(id, parents);
         Ok(Some(id))
+    }
+
+    fn plan_interrupted_install(
+        &self,
+        pending: Id,
+        previous_heads: &[Id],
+        current_heads: &[Id],
+        mut budget: usize,
+    ) -> Result<PlanAction, &'static str> {
+        self.validate_heads(previous_heads)?;
+        self.validate_heads(current_heads)?;
+        if !self.parents.contains_key(&pending)
+            || previous_heads
+                .iter()
+                .chain(current_heads)
+                .any(|h| *h != self.start && !self.parents.contains_key(h))
+        {
+            return Ok(PlanAction::Defer);
+        }
+        if current_heads.len() > 1 {
+            return Ok(PlanAction::Suspend);
+        }
+        let target = current_heads[0];
+        if target == self.start {
+            return Ok(PlanAction::Defer);
+        }
+        let mut required: HashSet<Id> = previous_heads.iter().copied().collect();
+        required.insert(pending);
+        required.remove(&target);
+        if !required.is_empty() {
+            let Some(ancestors) = self.ancestors(target, &mut budget) else {
+                return Ok(PlanAction::Defer);
+            };
+            if !required.is_subset(&ancestors) {
+                return Ok(PlanAction::Defer);
+            }
+        }
+        Ok(if target == pending {
+            PlanAction::Resume
+        } else {
+            PlanAction::Replace
+        })
     }
 
     fn validate_heads(&self, heads: &[Id]) -> Result<(), &'static str> {
@@ -335,6 +430,7 @@ mod tests {
             assert_eq!(hex::encode(id), row[3].as_str().unwrap());
             ids.insert(row[0].as_str().unwrap(), id);
         }
+        ids.insert("?", [b'?'; 32]);
         let lookup = |names: &Value| {
             names
                 .as_array()
@@ -358,6 +454,42 @@ mod tests {
             assert_eq!(name, row[3].as_str().unwrap());
             assert_eq!(actual.installable, row[4].as_str().map(|n| ids[n]));
         }
+
+        for row in vectors["install_plans"].as_array().unwrap() {
+            let result = history
+                .plan_interrupted_install(
+                    ids[row[0].as_str().unwrap()],
+                    &lookup(&row[1]),
+                    &lookup(&row[2]),
+                    row[3].as_u64().unwrap() as usize,
+                )
+                .unwrap();
+            let name = match result {
+                PlanAction::Resume => "resume",
+                PlanAction::Suspend => "suspend",
+                PlanAction::Replace => "replace",
+                PlanAction::Defer => "defer",
+            };
+            assert_eq!(name, row[4].as_str().unwrap(), "{row}");
+        }
+
+        for row in vectors["install_paths"].as_array().unwrap() {
+            let phase = match row[1].as_str().unwrap() {
+                "planned" => InstallPhase::Planned,
+                "complete" => InstallPhase::Complete,
+                "blocked" => InstallPhase::Blocked,
+                mode => panic!("invalid phase: {mode}"),
+            };
+            let actual =
+                reconcile_install_path(phase, row[2].as_bool().unwrap(), row[3].as_bool().unwrap());
+            let name = match actual {
+                PathAction::Unfinished => "unfinished",
+                PathAction::Complete => "complete",
+                PathAction::Block => "block",
+            };
+            assert_eq!(name, row[4].as_str().unwrap(), "{row}");
+        }
+
         assert_eq!(
             history
                 .reconcile_trusted_heads(&[ids["C"]], &[ids["D"]], 100)

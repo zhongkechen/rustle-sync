@@ -83,6 +83,38 @@ class Decision:
     installable: bytes | None = None
 
 
+class PlanAction(Enum):
+    RESUME = "resume"
+    SUSPEND = "suspend"
+    REPLACE = "replace"
+    DEFER = "defer"
+
+
+class PathAction(Enum):
+    UNFINISHED = "unfinished"
+    COMPLETE = "complete"
+    BLOCK = "block"
+
+
+def reconcile_install_path(
+    *, phase: str, proves_before: bool, proves_after: bool
+) -> PathAction:
+    """Use verified path evidence under the share lock, not timestamps.
+
+    False is not proof of absence. A recorded completed deletion is never
+    retried, including when a local file has since reappeared.
+    """
+    if phase == "blocked":
+        return PathAction.BLOCK
+    if phase == "complete":
+        return PathAction.COMPLETE if proves_after else PathAction.BLOCK
+    if phase != "planned":
+        raise ValueError("invalid installation phase")
+    if proves_after:
+        return PathAction.COMPLETE
+    return PathAction.UNFINISHED if proves_before else PathAction.BLOCK
+
+
 class History:
     """Ancestry index for caller-verified ADR 0003 v5 snapshots only."""
 
@@ -105,6 +137,18 @@ class History:
 
     def decide(self, heads: tuple[bytes, ...], candidate: bytes, *, budget: int = 100_000) -> Decision:
         return self._graph.decide(heads, candidate, budget=budget)
+
+
+    def plan_interrupted_install(
+        self, pending: bytes, previous_heads: tuple[bytes, ...],
+        current_heads: tuple[bytes, ...], *, budget: int = 100_000,
+    ) -> PlanAction:
+        """Classify a pending plan using already verified checkpoints.
+
+        This neither resumes writes nor advances the applied snapshot. The
+        caller must persist plan transitions and recheck evidence under lock.
+        """
+        return self._graph.plan_interrupted_install(pending, previous_heads, current_heads, budget)
 
 
 class _ParentGraph:
@@ -139,6 +183,31 @@ class _ParentGraph:
             raise ValueError("invalid current heads")
         if len(heads) > 1 and self._origin in heads:
             raise ValueError("origin cannot be mixed with snapshot heads")
+
+
+    def plan_interrupted_install(
+        self, pending: bytes, previous_heads: tuple[bytes, ...],
+        current_heads: tuple[bytes, ...], budget: int,
+    ) -> PlanAction:
+        self._validate_heads(previous_heads)
+        self._validate_heads(current_heads)
+        if pending not in self._parents or any(
+            h != self._origin and h not in self._parents for h in (*previous_heads, *current_heads)
+        ):
+            return PlanAction.DEFER
+        if len(current_heads) > 1:
+            return PlanAction.SUSPEND
+        target = current_heads[0]
+        if target == self._origin:
+            return PlanAction.DEFER
+        required = set(previous_heads) | {pending}
+        required.discard(target)
+        if required:
+            ancestors = self._ancestors(target, [budget])
+            if ancestors is None or not required <= ancestors:
+                return PlanAction.DEFER
+        return PlanAction.RESUME if target == pending else PlanAction.REPLACE
+
 
     def _ancestors(self, start: bytes, budget: list[int]) -> set[bytes] | None:
         visited: set[bytes] = set()

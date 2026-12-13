@@ -2,7 +2,7 @@
 import json
 import unittest
 from pathlib import Path
-from rustle_sync.snapshot_history import Header, History, Outcome, origin
+from rustle_sync.snapshot_history import Header, History, Outcome, origin, reconcile_install_path
 
 VECTORS = json.loads((Path(__file__).resolve().parents[2] / "rust/src/snapshot_history_vectors.json").read_text())
 SHARE = bytes(range(32))
@@ -35,6 +35,23 @@ class SnapshotHistoryTests(unittest.TestCase):
         self.assertEqual(graph.reconcile_trusted_heads((ids["M"],), (ids["D"],)), (ids["M"],))
         self.assertIsNone(graph.reconcile_trusted_heads((ids["M"],), (b"?" * 32,)))
         self.assertIsNone(graph.reconcile_trusted_heads((ids["M"],), (ids["D"],), budget=1))
+
+        ids["?"] = b"?" * 32
+        for pending, previous, current, budget, expected in VECTORS["install_plans"]:
+            with self.subTest(pending=pending, previous=previous, current=current, budget=budget):
+                result = graph.plan_interrupted_install(
+                    ids[pending], tuple(ids[h] for h in previous),
+                    tuple(ids[h] for h in current), budget=budget,
+                )
+                self.assertEqual(result.value, expected)
+
+    def test_interrupted_path_evidence_vectors(self):
+        for title, phase, before, after, expected in VECTORS["install_paths"]:
+            with self.subTest(title=title):
+                self.assertEqual(
+                    reconcile_install_path(phase=phase, proves_before=before, proves_after=after).value,
+                    expected,
+                )
 
     def test_missing_unknown_or_budget_limited_is_deferred(self):
         graph = History(SHARE, max_headers=1)

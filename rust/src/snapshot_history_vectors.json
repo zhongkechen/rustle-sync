@@ -19,5 +19,25 @@
     [["D", "C"], "B", ["D", "C"], "replay", null],
     [["D", "C"], "M", ["M"], "advance", "M"],
     [["M"], "D", ["M"], "replay", null]
+  ],
+  "install_plans": [
+    ["B", ["B"], ["B"], 0, "resume"],
+    ["B", ["B"], ["B", "D"], 100, "suspend"],
+    ["B", ["B", "D"], ["D", "C"], 100, "suspend"],
+    ["B", ["D", "C"], ["M"], 100, "replace"],
+    ["B", ["B"], ["C"], 100, "replace"],
+    ["B", ["B", "D"], ["C"], 100, "defer"],
+    ["B", ["B", "D"], ["B"], 100, "defer"],
+    ["B", ["B"], ["A"], 100, "defer"],
+    ["B", ["B"], ["?"], 100, "defer"],
+    ["B", ["B"], ["M"], 1, "defer"]
+  ],
+  "install_paths": [
+    ["unchanged completed deletion", "complete", false, true, "complete"],
+    ["file recreated after a completed deletion", "complete", true, false, "block"],
+    ["replacement not yet performed", "planned", true, false, "unfinished"],
+    ["verified result after stop before receipt", "planned", false, true, "complete"],
+    ["neither result nor original verified", "planned", false, false, "block"],
+    ["blocked path carries forward after successor", "blocked", false, true, "block"]
   ]
 }
