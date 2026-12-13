@@ -111,7 +111,7 @@ class History:
         self._parents[candidate] = header.parents
         return candidate
 
-    def decide(self, heads: tuple[bytes, ...], candidate: bytes, *, budget: int = 100_000) -> Decision:
+    def _validate_heads(self, heads: tuple[bytes, ...]) -> None:
         if not 1 <= len(heads) <= _MAX_HEADS:
             raise ValueError("invalid head count")
         for head in heads:
@@ -120,6 +120,45 @@ class History:
             raise ValueError("invalid current heads")
         if len(heads) > 1 and self._origin in heads:
             raise ValueError("origin cannot be mixed with snapshot heads")
+
+    def _ancestors(self, start: bytes, budget: list[int]) -> set[bytes] | None:
+        visited: set[bytes] = set()
+        stack = [start]
+        while stack:
+            for parent in self._parents.get(stack.pop(), ()):
+                if budget[0] <= 0:
+                    return None
+                budget[0] -= 1
+                if parent not in visited:
+                    visited.add(parent)
+                    stack.append(parent)
+        return visited
+
+    def reconcile_trusted_heads(
+        self, local: tuple[bytes, ...], external: tuple[bytes, ...], *, budget: int = 100_000
+    ) -> tuple[bytes, ...] | None:
+        """Return the maximal union, or defer without advancing either checkpoint.
+
+        This is only the graph join. The caller must authenticate the external
+        checkpoint and its freshness; a successful join does not permit install.
+        """
+        self._validate_heads(local)
+        self._validate_heads(external)
+        combined = set(local).union(external)
+        if any(h != self._origin and h not in self._parents for h in combined):
+            return None
+        maximal = combined.copy()
+        remaining = [budget]
+        # Stable order also keeps results aligned with the Rust implementation.
+        for item in sorted(combined):
+            older = self._ancestors(item, remaining)
+            if older is None:
+                return None
+            maximal.difference_update(older)
+        return tuple(sorted(maximal)) if len(maximal) <= _MAX_HEADS else None
+
+    def decide(self, heads: tuple[bytes, ...], candidate: bytes, *, budget: int = 100_000) -> Decision:
+        self._validate_heads(heads)
         _check_id(candidate)
         if (candidate not in self._parents or
                 any(h != self._origin and h not in self._parents for h in heads)):
@@ -127,28 +166,15 @@ class History:
         if candidate in heads:
             return Decision(Outcome.RESUME, heads, candidate if len(heads) == 1 else None)
 
-        def ancestors(start: bytes) -> set[bytes] | None:
-            nonlocal budget
-            visited: set[bytes] = set()
-            stack = [start]
-            while stack:
-                for parent in self._parents.get(stack.pop(), ()):
-                    if budget <= 0:
-                        return None
-                    budget -= 1
-                    if parent not in visited:
-                        visited.add(parent)
-                        stack.append(parent)
-            return visited
-
-        older = ancestors(candidate)
+        remaining = [budget]
+        older = self._ancestors(candidate, remaining)
         if older is None:
             return Decision(Outcome.DEFER, heads)
         concurrent = []
         for head in heads:
             if head in older:
                 continue
-            head_ancestors = ancestors(head)
+            head_ancestors = self._ancestors(head, remaining)
             if head_ancestors is None:
                 return Decision(Outcome.DEFER, heads)
             if candidate in head_ancestors:

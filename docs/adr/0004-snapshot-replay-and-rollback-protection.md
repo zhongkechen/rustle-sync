@@ -4,7 +4,7 @@ English | [简体中文](0004-snapshot-replay-and-rollback-protection.zh-CN.md)
 
 **Proposed · 2026-12-12** · Rust and Python. Applies to the new encrypted shares in [ADR 0003](0003-encrypted-shares-and-ciphertext-replicas.md). Neither daemon implements this decision yet.
 
-The experimental ancestry module implements canonical headers, bounded parent traversal and the head-decision rules against already verified evidence. It is not connected to live sync. Signature and inventory verification, protected checkpoint persistence, external checkpoint reconciliation, and crash-safe installation are still required before this feature can be enabled.
+The experimental ancestry module implements canonical headers, bounded parent traversal the head-decision rules, and the maximal union of local and external checkpoints against already verified evidence. It is not connected to live sync. Signature and inventory verification, protected checkpoint persistence, external checkpoint authentication, and crash-safe installation are still required before this feature can be enabled.
 
 ## Decision
 

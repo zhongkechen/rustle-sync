@@ -25,6 +25,11 @@ class SnapshotHistoryTests(unittest.TestCase):
                 self.assertEqual(result.heads, tuple(ids[h] for h in new))
                 self.assertEqual(result.installable, ids.get(installable))
 
+        self.assertEqual(graph.reconcile_trusted_heads((ids["C"],), (ids["D"],)), (ids["D"], ids["C"]))
+        self.assertEqual(graph.reconcile_trusted_heads((ids["M"],), (ids["D"],)), (ids["M"],))
+        self.assertIsNone(graph.reconcile_trusted_heads((ids["M"],), (b"?" * 32,)))
+        self.assertIsNone(graph.reconcile_trusted_heads((ids["M"],), (ids["D"],), budget=1))
+
     def test_missing_unknown_or_budget_limited_is_deferred(self):
         graph = History(SHARE, max_headers=1)
         start = origin(SHARE)

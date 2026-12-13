@@ -143,18 +143,60 @@ impl History {
         Ok(Some(id))
     }
 
-    pub fn decide(
-        &self,
-        heads: &[Id],
-        candidate: Id,
-        mut budget: usize,
-    ) -> Result<Decision, &'static str> {
+    fn validate_heads(&self, heads: &[Id]) -> Result<(), &'static str> {
         if !(1..=MAX_HEADS).contains(&heads.len())
             || !heads.windows(2).all(|w| w[0] < w[1])
             || (heads.len() > 1 && heads.contains(&self.start))
         {
             return Err("invalid current heads");
         }
+        Ok(())
+    }
+
+    /// Calculate the maximal union of local heads and an external checkpoint.
+    /// The caller must authenticate the external checkpoint and its freshness.
+    /// A successful join alone confers no installation authority.
+    pub fn reconcile_trusted_heads(
+        &self,
+        local: &[Id],
+        external: &[Id],
+        mut budget: usize,
+    ) -> Result<Option<Vec<Id>>, &'static str> {
+        self.validate_heads(local)?;
+        self.validate_heads(external)?;
+        let mut combined: Vec<Id> = local.iter().chain(external).copied().collect();
+        combined.sort_unstable();
+        combined.dedup();
+        if combined
+            .iter()
+            .any(|id| *id != self.start && !self.parents.contains_key(id))
+        {
+            return Ok(None);
+        }
+        let mut maximal: HashSet<Id> = combined.iter().copied().collect();
+        for id in combined {
+            let Some(older) = self.ancestors(id, &mut budget) else {
+                return Ok(None);
+            };
+            for ancestor in older {
+                maximal.remove(&ancestor);
+            }
+        }
+        if maximal.len() > MAX_HEADS {
+            return Ok(None);
+        }
+        let mut maximal: Vec<Id> = maximal.into_iter().collect();
+        maximal.sort_unstable();
+        Ok(Some(maximal))
+    }
+
+    pub fn decide(
+        &self,
+        heads: &[Id],
+        candidate: Id,
+        mut budget: usize,
+    ) -> Result<Decision, &'static str> {
+        self.validate_heads(heads)?;
         let unchanged = |outcome, installable| Decision {
             outcome,
             heads: heads.to_vec(),
@@ -282,6 +324,30 @@ mod tests {
             assert_eq!(name, row[3].as_str().unwrap());
             assert_eq!(actual.installable, row[4].as_str().map(|n| ids[n]));
         }
+        assert_eq!(
+            history
+                .reconcile_trusted_heads(&[ids["C"]], &[ids["D"]], 100)
+                .unwrap(),
+            Some(vec![ids["D"], ids["C"]])
+        );
+        assert_eq!(
+            history
+                .reconcile_trusted_heads(&[ids["M"]], &[ids["D"]], 100)
+                .unwrap(),
+            Some(vec![ids["M"]])
+        );
+        assert_eq!(
+            history
+                .reconcile_trusted_heads(&[ids["M"]], &[[b'?'; 32]], 100)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            history
+                .reconcile_trusted_heads(&[ids["M"]], &[ids["D"]], 1)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
