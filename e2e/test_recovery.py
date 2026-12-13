@@ -41,10 +41,10 @@ def count_downstream_from(backup_port):
 
 
 class RecoveryTests(DaemonTestCase):
-    @requires_version("rustle")
+    @requires_version("rustle", feature="recovery")
     def test_interrupted_download_resumes_from_backup_without_refetching_verified_data(self):
-        primary = self.start_node("primary")
-        backup = self.start_node("backup")
+        primary = self.start_node("primary", command=self.peer_command)
+        backup = self.start_node("backup", command=self.peer_command)
         receiver = self.start_node("receiver", download_limit=2048)
         name = "payload.bin"
         payload = shake_256(b"interrupted sync").digest(16 * 1024 * 1024)
@@ -100,9 +100,9 @@ class RecoveryTests(DaemonTestCase):
         self.assertGreater(transferred, 0)
         self.assertLessEqual(transferred, remaining + 512 * 1024)
 
-    @requires_version("rustle")
+    @requires_version("rustle", feature="encrypted-replicas")
     def test_ciphertext_replica_recovers_online_and_with_offline_decrypt(self):
-        source = self.start_node("writer")
+        source = self.start_node("writer", command=self.peer_command)
         replica = self.start_node("ciphertext")
         payloads = {"private.txt": b"plaintext marker used in the test\n", "nested/empty.txt": b"",
                     "nested/资料.bin": shake_256(b"encrypted replica").digest(2 * 1024 * 1024 + 19)}
@@ -131,7 +131,7 @@ class RecoveryTests(DaemonTestCase):
         self.assertNotIn(payloads["nested/资料.bin"], ciphertext.values())
         source.stop()
 
-        reader = self.start_node("reader")
+        reader = self.start_node("reader", command=self.peer_command)
         joined = reader.add("def", owner["rosecret"])
         reader.connect(joined["id"], replica)
         for name, payload in payloads.items():

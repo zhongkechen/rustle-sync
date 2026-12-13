@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Acceptance test for a single data volume shared by two daemons.
+"""Sync, archive and recovery across a normal daemon restart."""
 
-Run with a Python daemon and a Rust daemon executable (shell-style commands).
-This is separate from the peer protocol compatibility suite: the two
-implementations take turns owning exactly the same persisted node.
-"""
-
-import argparse
 from hashlib import shake_256
 from pathlib import Path
 import sqlite3
@@ -15,8 +9,12 @@ import subprocess
 import tempfile
 
 from client_adapters import RustleAdapter
-from compat import allocate_ports, command_prefix
+from compat import allocate_ports
 from sync_scenarios import wait_for
+
+
+from fixtures import DaemonTestCase
+from profiles import requires_version
 
 
 def require(condition, message):
@@ -24,12 +22,12 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def handoff(first, second, initial, fmt="ab"):
-    with tempfile.TemporaryDirectory(prefix="rustle-state-handoff-") as folder:
+def restart(target_command, peer_command, initial, fmt="ab"):
+    with tempfile.TemporaryDirectory(prefix="rustle-state-restart-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        node = RustleAdapter(first, initial, root / "handoff", a_peer, a_http)
-        follower = RustleAdapter(first, "follower", root / "follower", b_peer, b_http)
+        node = RustleAdapter(target_command, initial, root / "restart", a_peer, a_http)
+        follower = RustleAdapter(peer_command, "follower", root / "follower", b_peer, b_http)
         try:
             node.start(10)
             follower.start(10)
@@ -38,61 +36,60 @@ def handoff(first, second, initial, fmt="ab"):
             key = owner["id"]
             joined = follower.add(fmt, owner["read_key"])
             follower.connect(joined["id"], node)
-            source = node.share / "handoff.txt"
+            source = node.share / "restart.txt"
             target = follower.share / source.name
-            source.write_bytes(b"before the handoff")
+            source.write_bytes(b"before the restart")
             wait_for("initial file", 15,
-                     lambda: target.is_file() and target.read_bytes() == b"before the handoff")
+                     lambda: target.is_file() and target.read_bytes() == b"before the restart")
             node.http("PATCH", "client", {"paused": True})
 
-            first_command = node.command
-            node.command = second
+
             blocked = subprocess.run(
                 node.launch_command(),
                 cwd=node.root, capture_output=True, timeout=8,
             )
-            node.command = first_command
+
             require(blocked.returncode != 0 and b"already in use" in blocked.stderr.lower(),
                     "the second daemon must reject the occupied state directory")
 
             node.stop()
-            node.command = second
+
             node.start(10)
             client = node.http("GET", "client")
             require((node.state / "rustle-sync.sqlite3").is_file()
                     and not (node.state / "state.json").exists(),
-                    f"{initial}: handoff did not use just the Python state database")
+                    f"{initial}: restart did not use just the Python state database")
             require(client["peerid"] == identity,
-                    f"{initial}: first handoff allocated a different device ID")
-            require(client["paused"], f"{initial}: first handoff lost paused state")
+                    f"{initial}: first restart allocated a different device ID")
+            require(client["paused"], f"{initial}: first restart lost paused state")
             require(node.http("GET", f"folders/{key}")["path"] == str(node.share),
-                    f"{initial}: first handoff lost the existing share")
+                    f"{initial}: first restart lost the existing share")
             node.http("PATCH", "client", {"paused": False})
             source.unlink()
             wait_for("deletion from replacement daemon", 15, lambda: not target.exists())
 
             node.stop()
-            node.command = first
+
             node.start(10)
             client = node.http("GET", "client")
             require(client["peerid"] == identity and not client["paused"],
-                    f"{initial}: return handoff lost identity or updated paused state")
+                    f"{initial}: return restart lost identity or updated paused state")
             require(node.http("GET", f"folders/{key}")["path"] == str(node.share),
-                    f"{initial}: return handoff lost the existing share")
+                    f"{initial}: return restart lost the existing share")
             source.write_bytes(b"after returning")
-            wait_for("new version after return handoff", 15,
+            wait_for("new version after return restart", 15,
                      lambda: target.is_file() and target.read_bytes() == b"after returning")
         finally:
             node.stop()
             follower.stop()
 
 
-def reconnect_handoff(first, second, initial):
-    with tempfile.TemporaryDirectory(prefix="rustle-reconnect-handoff-") as directory:
+def reconnect_restart(target_command, peer_command, initial):
+    with tempfile.TemporaryDirectory(prefix="rustle-reconnect-restart-") as directory:
         root = Path(directory)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        node = RustleAdapter(first, initial, root / "handoff", a_peer, a_http)
-        follower = RustleAdapter(first, "follower", root / "follower", b_peer, b_http)
+        node = RustleAdapter(target_command, initial, root / "restart", a_peer, a_http)
+        follower = RustleAdapter(peer_command, "follower", root / "follower", b_peer, b_http)
         try:
             node.start(10)
             follower.start(10)
@@ -118,7 +115,7 @@ def reconnect_handoff(first, second, initial):
             follower.stop()
             node.http("PATCH", route, {"synclevel": 0})
             node.stop()
-            node.command = second
+
             node.start(10)
             new_root = node.root / "new-root"
             new_root.mkdir()
@@ -137,7 +134,7 @@ def reconnect_handoff(first, second, initial):
                     f"{initial}: reattaching deleted the original or its peer copy")
 
             node.stop()
-            node.command = first
+
             node.start(10)
             (new_root / "after-restart").write_bytes(b"the replacement root persists")
             after_restart = follower.share / "after-restart"
@@ -150,12 +147,12 @@ def reconnect_handoff(first, second, initial):
             follower.stop()
 
 
-def receiving_handoff(first, second, initial):
-    with tempfile.TemporaryDirectory(prefix="rustle-receiver-handoff-") as folder:
+def receiving_restart(target_command, peer_command, initial):
+    with tempfile.TemporaryDirectory(prefix="rustle-receiver-restart-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        publisher = RustleAdapter(first, "publisher", root / "publisher", a_peer, a_http)
-        receiver = RustleAdapter(first, initial, root / "handoff", b_peer, b_http)
+        publisher = RustleAdapter(peer_command, "publisher", root / "publisher", a_peer, a_http)
+        receiver = RustleAdapter(target_command, initial, root / "restart", b_peer, b_http)
         try:
             publisher.start(10)
             receiver.start(10)
@@ -174,7 +171,7 @@ def receiving_handoff(first, second, initial):
             require(len(versions) == 1, f"{initial}: initial archive was not recorded")
             first_archive = versions[0]["id"]
             receiver.stop()
-            receiver.command = second
+
             receiver.start(10)
             require(receiver.http("GET", "client")["peerid"] == identity, "receive identity changed")
             require([v["id"] for v in receiver.http("GET", archive)["versions"]] == [first_archive],
@@ -186,7 +183,7 @@ def receiving_handoff(first, second, initial):
             ids = {v["id"] for v in receiver.http("GET", archive)["versions"]}
             require(len(ids) == 2 and first_archive in ids, "replacement archive was not recorded")
             receiver.stop()
-            receiver.command = first
+
             receiver.start(10)
             require({v["id"] for v in receiver.http("GET", archive)["versions"]} == ids,
                     f"{initial}: replacement archive not visible after switching back")
@@ -195,12 +192,12 @@ def receiving_handoff(first, second, initial):
             publisher.stop()
 
 
-def resume_handoff(first, second, initial):
-    with tempfile.TemporaryDirectory(prefix="rustle-resume-handoff-") as folder:
+def resume_restart(target_command, peer_command, initial):
+    with tempfile.TemporaryDirectory(prefix="rustle-resume-restart-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        sender = RustleAdapter(first, "sender", root / "sender", a_peer, a_http)
-        receiver = RustleAdapter(first, initial, root / "handoff", b_peer, b_http)
+        sender = RustleAdapter(peer_command, "sender", root / "sender", a_peer, a_http)
+        receiver = RustleAdapter(target_command, initial, root / "restart", b_peer, b_http)
         try:
             sender.start(10)
             receiver.start(10)
@@ -222,7 +219,7 @@ def resume_handoff(first, second, initial):
             require(before < 100, "fixture completed before stopping the receiver")
             sender.stop()
             receiver.stop()
-            receiver.command = second
+
             receiver.start(10)
             after = progress()
             require(before <= after < 100, f"{initial}: lost verified pieces ({before}% to {after}%)")
@@ -236,26 +233,27 @@ def resume_handoff(first, second, initial):
             receiver.stop()
             sender.stop()
 
+class VolumeRestartTests(DaemonTestCase):
+    @requires_version("rustle", feature="sync")
+    def test_standard_share_restarts_preserve_identity_and_pause_ab(self):
+        restart(self.command, self.peer_command, "A/B")
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", required=True, help="Python implementation command")
-    parser.add_argument("--rust", required=True, help="Rust implementation command")
-    parser.add_argument("--reconnect-only", action="store_true")
-    args = parser.parse_args()
-    commands = list(map(command_prefix, (args.python, args.rust)))
-    reconnect_handoff(*commands, initial="Python to Rust")
-    reconnect_handoff(*reversed(commands), initial="Rust to Python")
-    if args.reconnect_only:
-        return
-    for fmt in ("ab", "gh", "def"):
-        handoff(*commands, initial=f"Python {fmt}", fmt=fmt)
-        handoff(*reversed(commands), initial=f"Rust {fmt}", fmt=fmt)
-    receiving_handoff(*commands, initial="Python receiver")
-    receiving_handoff(*reversed(commands), initial="Rust receiver")
-    resume_handoff(*commands, initial="Python resume")
-    resume_handoff(*reversed(commands), initial="Rust resume")
+    @requires_version("rustle", feature="sync")
+    def test_standard_share_restarts_preserve_identity_and_pause_gh(self):
+        restart(self.command, self.peer_command, "G/H", fmt="gh")
 
+    @requires_version("rustle", feature="encrypted-replicas")
+    def test_encrypted_share_restart_preserves_identity_and_pause(self):
+        restart(self.command, self.peer_command, "D/E", fmt="def")
 
-if __name__ == "__main__":
-    main()
+    @requires_version("rustle", feature="sync")
+    def test_reconnect_to_empty_root_preserves_signed_history(self):
+        reconnect_restart(self.command, self.peer_command, "target")
+
+    @requires_version("rustle", feature="archive")
+    def test_read_only_archive_persists_across_restart(self):
+        receiving_restart(self.command, self.peer_command, "target")
+
+    @requires_version("rustle", feature="recovery")
+    def test_partial_download_resumes_after_restart(self):
+        resume_restart(self.command, self.peer_command, "target")

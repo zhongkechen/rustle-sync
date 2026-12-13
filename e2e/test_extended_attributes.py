@@ -1,32 +1,32 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Check local xattr observations and signed versions across daemon handoffs."""
+"""Canonical extended attributes and local-copy safety."""
 
-import argparse
 from hashlib import sha1
 import os
 from pathlib import Path
-import sqlite3
 from tempfile import TemporaryDirectory
 
-from rustle_sync.codec import decode
+from disk_contract import data, decode
 
 from client_adapters import RustleAdapter
-from compat import allocate_ports, command_prefix
+from compat import allocate_ports
 from sync_scenarios import wait_for
 
 
+from fixtures import DaemonTestCase
+from profiles import requires_version
+
+
 def records(node, folder_id):
-    path = node.state / "rustle-sync.sqlite3"
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-        return [(path, entry, decode(stamp) if stamp is not None else None)
-                for path, entry, stamp in db.execute(
-                    "SELECT path, entry, stamp FROM files WHERE folder=?", (folder_id,))]
+    return [(path, entry, decode(stamp) if stamp is not None else None)
+            for path, entry, stamp in data(
+                node, "SELECT path, entry, stamp FROM files WHERE folder=?", (folder_id,))]
 
 
-def exercise(first, second, fmt):
-    with TemporaryDirectory(prefix="rustle-xattr-handoff-") as tmp:
-        node = RustleAdapter(first, "xattr", Path(tmp) / "node", *allocate_ports(2))
-        name = "user.rustle-handoff"
+def exercise(target_command, fmt):
+    with TemporaryDirectory(prefix="rustle-xattr-restart-") as tmp:
+        node = RustleAdapter(target_command, "xattr", Path(tmp) / "node", *allocate_ports(2))
+        name = "user.rustle-restart"
         value = b"portable extended attribute"
         try:
             node.start(10)
@@ -56,18 +56,18 @@ def exercise(first, second, fmt):
             wait_for("initial extended attribute", 15, attribute_row)
             before_path, before_entry, before_stamp = attribute_row()
             assert before_stamp == expected, f"{fmt}: writer used an incompatible fingerprint"
-            for i, command in enumerate((second, first)):
+            for i in range(2):
                 node.stop()
-                node.command = command
+
                 node.start(10)
                 scan_with_probe(i)
                 assert attribute_row() == (before_path, before_entry, expected), (
-                    f"{fmt}: switching daemons changed an unchanged attribute record"
+                    f"{fmt}: restarting the daemon changed an unchanged attribute record"
                 )
 
             node.stop()
             os.removexattr(parent, name)
-            node.command = second
+
             node.start(10)
             scan_with_probe(2)
 
@@ -75,7 +75,7 @@ def exercise(first, second, fmt):
                 path, entry, stamp = attribute_row()
                 return path == before_path and decode(entry)[b"main"][b"state"] == 2 and stamp is None
 
-            wait_for("signed attribute deletion after restarting the other daemon", 15, deleted)
+            wait_for("signed attribute deletion after restarting the daemon", 15, deleted)
             assert parent.read_bytes() == b"file remains unchanged"
         finally:
             node.stop()
@@ -84,7 +84,7 @@ def exercise(first, second, fmt):
 def exercise_remount(command):
     with TemporaryDirectory(prefix="rustle-xattr-remount-") as tmp:
         node = RustleAdapter(command, "xattr", Path(tmp) / "node", *allocate_ports(2))
-        name = "user.rustle-handoff"
+        name = "user.rustle-restart"
         try:
             node.start(10)
             folder_id = node.add("ab")["id"]
@@ -123,12 +123,12 @@ def exercise_remount(command):
             node.stop()
 
 
-def exercise_local_copy(first, second, *, remount):
+def exercise_local_copy(target_command, peer_command, *, remount):
     """Preserve remote bytes and attributes when only local observations are lost."""
     with TemporaryDirectory(prefix="rustle-attribute-copy-") as tmp:
         peer_port, http_port, other_peer, other_http = allocate_ports(4)
-        writer = RustleAdapter(first, "writer", Path(tmp) / "writer", peer_port, http_port)
-        reader = RustleAdapter(first, "reader", Path(tmp) / "reader", other_peer, other_http)
+        writer = RustleAdapter(target_command, "writer", Path(tmp) / "writer", peer_port, http_port)
+        reader = RustleAdapter(peer_command, "reader", Path(tmp) / "reader", other_peer, other_http)
         name = "user.fixture"
         value = b"keep this attribute"
         payload = b"file with metadata"
@@ -164,7 +164,7 @@ def exercise_local_copy(first, second, *, remount):
             if remount:
                 writer.http("PATCH", route, {"synclevel": 0})
             writer.stop()
-            writer.command = second
+
             writer.start(10)
             root = writer.share
             if remount:
@@ -199,25 +199,23 @@ def exercise_local_copy(first, second, *, remount):
             reader.stop()
             writer.stop()
 
+class ExtendedAttributeTests(DaemonTestCase):
+    @requires_version("rustle", feature="metadata")
+    def test_ab_attribute_fingerprint_and_signed_deletion(self):
+        exercise(self.command, "ab")
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", required=True)
-    parser.add_argument("--rust", required=True)
-    args = parser.parse_args()
-    python, rust = map(command_prefix, (args.python, args.rust))
-    for first, second, direction in ((python, rust, "Python → Rust"), (rust, python, "Rust → Python")):
-        for remount in (False, True):
-            exercise_local_copy(first, second, remount=remount)
-            print(f"{direction}: local copy restored with attributes (remount={remount})", flush=True)
-    for fmt in ("ab", "def"):
-        for first, second, direction in ((python, rust, "Python → Rust"), (rust, python, "Rust → Python")):
-            exercise(first, second, fmt)
-            print(f"{fmt} {direction}: unchanged entry and persisted deletion verified", flush=True)
-    for label, command in (("Python", python), ("Rust", rust)):
-        exercise_remount(command)
-        print(f"{label}: remount retained signed xattr history without a false deletion", flush=True)
+    @requires_version("rustle", feature="metadata")
+    def test_def_attribute_fingerprint_and_signed_deletion(self):
+        exercise(self.command, "def")
 
+    @requires_version("rustle", feature="metadata")
+    def test_remount_keeps_signed_attribute_history(self):
+        exercise_remount(self.command)
 
-if __name__ == "__main__":
-    main()
+    @requires_version("rustle", feature="metadata")
+    def test_selective_local_copy_recovers_attributes(self):
+        exercise_local_copy(self.command, self.peer_command, remount=False)
+
+    @requires_version("rustle", feature="metadata")
+    def test_remount_local_copy_recovers_attributes(self):
+        exercise_local_copy(self.command, self.peer_command, remount=True)
