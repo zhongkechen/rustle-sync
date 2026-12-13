@@ -152,6 +152,84 @@ static void probe(int mismatch, const char *server_group, int missing_psk, int e
     ERR_clear_error();
 }
 
+/* RFC 9266's tls-exporter channel binding. This checks the provider
+ * prerequisite for ADR 0005, not application identity or authorization. */
+static void exporter(SSL *ssl, unsigned char out[32])
+{
+    static const char label[] = "EXPORTER-Channel-Binding";
+    const char *group = SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl));
+    REQUIRE(SSL_version(ssl) == TLS1_3_VERSION);
+    REQUIRE(group != NULL && strcmp(group, hybrid_group) == 0);
+    REQUIRE(!SSL_session_reused(ssl));
+    REQUIRE(SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_NOT_SENT);
+    REQUIRE(SSL_export_keying_material(ssl, out, 32, label, sizeof(label) - 1,
+                                       NULL, 0, 1));
+}
+
+/* A disposable TLS certificate supplies handshake mechanics only. No
+ * application authorization or certificate identity is inferred from it. */
+static void install_probe_certificate(SSL_CTX *ctx)
+{
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
+    X509 *cert = X509_new();
+    REQUIRE(key != NULL && cert != NULL);
+    REQUIRE(X509_set_version(cert, 2));
+    REQUIRE(ASN1_INTEGER_set(X509_get_serialNumber(cert), 1));
+    REQUIRE(X509_gmtime_adj(X509_getm_notBefore(cert), -60) != NULL);
+    REQUIRE(X509_gmtime_adj(X509_getm_notAfter(cert), 60) != NULL);
+    REQUIRE(X509_set_pubkey(cert, key));
+    X509_NAME *name = X509_get_subject_name(cert);
+    REQUIRE(name != NULL);
+    REQUIRE(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                       (const unsigned char *)"provider-probe",
+                                       -1, -1, 0));
+    REQUIRE(X509_set_issuer_name(cert, name));
+    REQUIRE(X509_sign(cert, key, NULL) > 0);
+    REQUIRE(SSL_CTX_use_certificate(ctx, cert));
+    REQUIRE(SSL_CTX_use_PrivateKey(ctx, key));
+    X509_free(cert);
+    EVP_PKEY_free(key);
+}
+
+static void probe_exporter(const char *server_group, unsigned char out[32])
+{
+    SSL_CTX *cc = context(hybrid_group), *sc = context(server_group);
+    install_probe_certificate(sc);
+    SSL *client = SSL_new(cc), *server = SSL_new(sc);
+    REQUIRE(client != NULL && server != NULL);
+    SSL_set_connect_state(client);
+    SSL_set_accept_state(server);
+    BIO *cw = NULL, *sw = NULL;
+    REQUIRE(BIO_new_bio_pair(&cw, 256, &sw, 256));
+    SSL_set_bio(client, cw, cw);
+    SSL_set_bio(server, sw, sw);
+    int c = 0, s = 0;
+    for (int i = 0; i < 1000 && (c != 1 || s != 1); i++) {
+        c = step(client);
+        if (c < 0)
+            break;
+        s = step(server);
+        if (s < 0)
+            break;
+    }
+    if (out != NULL) {
+        unsigned char server_binding[32];
+        REQUIRE(c == 1 && s == 1);
+        exporter(client, out);
+        exporter(server, server_binding);
+        REQUIRE(CRYPTO_memcmp(out, server_binding, sizeof(server_binding)) == 0);
+        OPENSSL_cleanse(server_binding, sizeof(server_binding));
+    } else {
+        REQUIRE(c < 0 || s < 0);
+        REQUIRE(!SSL_is_init_finished(client) && !SSL_is_init_finished(server));
+    }
+    SSL_free(client);
+    SSL_free(server);
+    SSL_CTX_free(cc);
+    SSL_CTX_free(sc);
+    ERR_clear_error();
+}
+
 int main(void)
 {
     probe(0, hybrid_group, 0, 1);
@@ -159,5 +237,13 @@ int main(void)
     probe(0, "X25519", 0, 0);
     probe(0, hybrid_group, 1, 0);
     puts("Fragmented hybrid TLS 1.3 external PSK handshake passed; wrong PSK, missing PSK and classical-only group rejected.");
+    unsigned char first[32], second[32];
+    probe_exporter(hybrid_group, first);
+    probe_exporter(hybrid_group, second);
+    REQUIRE(CRYPTO_memcmp(first, second, sizeof(first)) != 0);
+    OPENSSL_cleanse(first, sizeof(first));
+    OPENSSL_cleanse(second, sizeof(second));
+    probe_exporter("X25519", NULL);
+    puts("Hybrid TLS channel binding agrees across peers, differs across sessions and rejects a classical-only group.");
     return 0;
 }

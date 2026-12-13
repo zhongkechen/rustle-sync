@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-from secrets import token_bytes
 import stat
 from tempfile import TemporaryDirectory
 
@@ -379,13 +378,10 @@ def migrate_state(source, output, *, maps=(), configuration=None, dry_run=False)
         raise ValueError("A --map source path is not present in the stopped state")
     with TemporaryDirectory(prefix=".rustle-import-", dir=output.parent) as temp:
         pending = Path(temp) / "state"
-        store = Store(pending)
+        peer = settings.get(b"peer_id")
+        store = Store(pending, initial_peer=peer if isinstance(peer, bytes) and len(peer) == 20 else None)
         try:
             store.set_setting("paused", True)
-            peer = settings.get(b"peer_id")
-            if not isinstance(peer, bytes) or len(peer) != 20:
-                peer = token_bytes(20)
-            store.set_setting("peer_id", peer.hex())
             device = state.get(b"device") or boot.get("device_name")
             if isinstance(device, (str, bytes)):
                 store.set_setting("device_name", os.fsdecode(device))

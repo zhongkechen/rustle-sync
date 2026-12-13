@@ -141,7 +141,7 @@ identifiers distinct.
 
 | Identifier | Representation and lifetime |
 | --- | --- |
-| Device ID | `settings.peer_id`, a JSON string of 40 hex digits (20 bytes). Never regenerate it on a populated volume. |
+| Device ID | `settings.peer_id`, a JSON string of 40 hex digits (20 bytes). Allocate only when creating or importing a volume. Reject an existing database without this row, even before its first share. |
 | Local folder ID | `folders.id`, opaque SQLite TEXT matching `[A-Za-z0-9_-]{1,128}`. Use it as one path component and as the stable reference for indexes, pieces and management records. |
 | Network share ID | Derived from the share key for use on the wire. Never use a share secret as an identifier. |
 
@@ -205,6 +205,9 @@ the share's authorization before using entries. Never re-sign an imported
 entry to make it parse. Keep a signed tombstone (`state = 2`) even when
 the file is absent.
 
+Validate index paths at startup even for disconnected registrations, without
+mounting or scanning their previous roots.
+
 A fingerprint is a bencoded list used to detect local changes.
 
 | Object | Fingerprint |
@@ -223,6 +226,12 @@ Legacy Rust xattr rows that store a parent-file fingerprint must not
 be used to infer deletion. Refresh that fingerprint only after observing
 the attribute. If the filesystem cannot read an attribute, keep the signed
 entry; do not treat the failed read as confirmed absence.
+
+When evicting a local copy, clear the file and its attribute fingerprints
+in the same transaction. Keep the signed entries. After eviction or a root
+change, advertise only locally available pieces. Re-selecting a file can
+restore a missing attribute from the same signed version without replacing
+a concurrent local edit.
 
 ### Partial downloads
 
@@ -266,6 +275,8 @@ registration and persists across daemon changes. Readers may also remove an
 unchanged marker for the older Rust tag (the same formula using the lowercase
 hexadecimal network share ID in place of the local ID). Do not overwrite
 existing files or remove foreign, changed, or `.rustlelink` files.
+Remove an unchanged owned marker even when a directory or symlink
+replaces its file.
 
 ### Archives
 
@@ -292,6 +303,17 @@ payloads. An F key alone cannot decrypt them.
 Join `advanced_shares.folder` to the local folder ID and store an empty
 string in the folder's `key`. Encode `advanced_shares.data` as a bencoded
 dictionary. Preserve identity, authority and membership decisions on handoff.
+A disconnected owner can inspect members and reconnect using the same
+registration ID. Use the configured name in lists and invitation links.
+Creating an invitation must leave the complete folder configuration intact,
+including known hosts in their original order.
+
+An untagged record must satisfy the existing `advanced` schema below.
+Reject unknown protocols, unsupported versions and mixed or incomplete
+records without rewriting them. Never retry a failed parse as another
+protocol.
+
+### Existing advanced shares
 
 - `identity` is required. It contains `name` as UTF-8 bytes and the private
   keys `access`, `authority` and `file` as PKCS#8 PEM byte strings. Encode
@@ -314,6 +336,24 @@ dictionary. Preserve identity, authority and membership decisions on handoff.
 Create the folder metadata and first advanced record in one transaction.
 Commit each ACL change with its enrollment or membership update. Stale
 metadata writes must never roll back an ACL change or revocation.
+
+### Post-quantum advanced shares
+
+[ADR 0005](0005-post-quantum-advanced-sharing.md) extends this v1 draft.
+Keep `user_version = 1`. In `advanced_shares.data` require the byte string
+`protocol = advanced-pq` and integer `version = 1` for this protocol.
+Preserve the pinned descriptor and share ID, protected local key pairs by
+purpose, signed device credentials, invitation reservations and terminal
+decisions. Only the owner stores the authority private keys. Keep pending
+joins separate from active grants.
+
+In protected SQLite, key the signed ACL history, grant cutoffs and
+[snapshot checkpoints](#snapshot-checkpoints) by the pinned share ID.
+Commit each ACL tip (epoch and digest), membership change, revocation and
+associated snapshot heads together. Preserve unresolved branches and
+migration progress. Verify both histories before resuming transfers after
+handoff. A build unable to preserve this state must refuse the volume
+before writing. Keep older builds off such volumes.
 
 ## Device linking
 

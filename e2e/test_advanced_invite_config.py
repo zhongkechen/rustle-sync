@@ -5,6 +5,7 @@
 from contextlib import closing
 import json
 import sqlite3
+from urllib.parse import parse_qs, urlsplit
 
 from client_adapters import LOOPBACK
 from compat import allocate_ports
@@ -40,7 +41,12 @@ class AdvancedInviteConfigTests(DaemonTestCase):
             node.command = command
             node.start(10)
             self.assertEqual(node.http("GET", "client")["peerid"], identity)
-            self.assertTrue(node.control("advanced_invite", id=fid)["invite"])
+            [share] = node.http("GET", "advanced")["shares"]
+            self.assertEqual(share["name"], original["name"])
+            link = node.control("advanced_invite", id=fid)["invite"]
+            self.assertEqual(parse_qs(urlsplit(link).fragment)["f"], [original["name"]])
+            hosts = node.http("GET", f"folders/{fid}/knownhosts")["knownhosts"]
+            self.assertEqual([f"{h['host']}:{h['port']}" for h in hosts], original["hosts"])
             self.assertEqual(folder_config(), original, "invitation rewrote folder configuration")
 
         self.assertEqual(node.http("GET", f"folders/{fid}")["name"], original["name"])
