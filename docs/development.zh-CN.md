@@ -35,14 +35,14 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 ## 端到端测试
 
-在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。
+在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。高级共享磁盘契约还需要 OpenSSL 命令行工具。
 
 | 测试目标 | 入口 |
 | --- | --- |
 | 用同一个程序启动两端 | [用 unittest 选择测试](#用-unittest-选择测试) |
-| 通过网络比较不同构建或实现 | [选择测试范围](#选择测试范围) |
+| 按功能选择被测端与对端组合 | [选择测试范围](#选择测试范围) |
 | 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
-| 让两个守护进程先后读写同一数据卷 | [验证本地存储](#验证本地存储) |
+| 核对功能的磁盘格式契约 | [验证本地存储](#验证本地存储) |
 
 ### 用 unittest 选择测试
 
@@ -58,7 +58,7 @@ python3 -m unittest discover -s e2e/tests -v
 
 ### 选择测试范围
 
-各级测试逐级累加，级别与 Python 或客户端版本无关。`--version` 是 `--profile` 的别名。
+矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target` 为被测实现，`--peer` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。`--version` 是 `--profile` 的别名。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
 
 | 级别 | 本级新增覆盖范围 |
 | --- | --- |
@@ -69,15 +69,15 @@ python3 -m unittest discover -s e2e/tests -v
 先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target` 与 `--peer` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
 ```sh
-python3 e2e/run.py --profile all --list
+python3 e2e/run.py --profile all --feature recovery --list
 py="$PWD/.venv/bin/rustle-sync"
 rs="$PWD/rust/target/debug/rustle-sync"
 python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs" --peer "$py"
 python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
-python3 e2e/run.py --profile all --target "$rs" --peer "$py"
+python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
 
-可重复传入 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
+可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
 内置驱动使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
 
@@ -125,45 +125,34 @@ python3 e2e/run.py --profile all --target "$rs" --peer "$py"
 
 ### 在其他测试框架中复用用例
 
-[profiles.py](../e2e/profiles.py) 的 `CATALOG` 为每个可移植用例指定级别。将 `profiles.select_cases(profile)` 的结果传给 [`suites.build_suite`](../e2e/suites.py)，再用 `unittest.TextTestRunner` 运行。在 `select_cases` 中指定 `creators=("peer",)` 可限定标准共享的创建端，不影响高级共享的所有者覆盖范围。
+[profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
-按需提供 `open_sync` 和 `open_membership`。两者均接收单个用例，返回进入后得到 `SyncPair(target, peer)` 的上下文管理器。本地合约测试使用 `run_contract(case)`。启动选项、凭据、夹具和诊断由[适配器](../e2e/client_adapters.py)管理，断言复用[场景代码](../e2e/sync_scenarios.py)。
+外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）及可选的 `environment()`。可通过 `extra_cases(profile)` 显式登记带功能标签的专用探针，它们不计入通用覆盖。外部适配器不运行 Rustle 专属命令行或磁盘契约。只支持由对端创建标准共享时用 `--creators peer`；高级共享仍轮流担任所有者。`--portable` 只选通用场景。原版客户端细节、日志和私有研究不进入公开仓库。
 
 ## 验证本地存储
 
-[ADR 0001](adr/0001-local-storage-format.zh-CN.md) 描述 Python 与 Rust 共享的 v1 格式草案。下列脚本检查的是当前未加密的开发卷布局。待部署的两个构建版本通过[双向切换验收清单](#双向切换验收清单)前，请分别使用独立的数据卷。
+存储检查是功能用例中的断言，不是独立测试集，也不让一个客户端的输出为另一个客户端定义正确格式。对每个被测实现，统一按 [v1 设计文档](adr/0001-local-storage-format.zh-CN.md)和 [SQL 定义](../resources/sql/storage-v1.sql)验收。先通过网络、命令行或 API 触发行为，再通过 SQLite、文件系统和独立解码器检查磁盘结果，不依赖被测实现的存储代码判断自己的输出。
 
-> **数据丢失风险。** [Issue #9](https://github.com/zhongkechen/rustle-sync/issues/9) 记录了一起将可写共享重新连接到空目录后，删除操作传播至其他设备的案例。请只使用可丢弃的测试数据，并将测试卷和对端都与真实环境隔离。
-
-### 运行存储检查
-
-以下脚本独立于 `--profile all`，需要单独运行。请激活开发环境，确保脚本能导入 `rustle_sync`。第一个脚本还会调用 Cargo。
-
-```sh
-py="$PWD/.venv/bin/rustle-sync"
-rs="$PWD/rust/target/debug/rustle-sync"
-python3 e2e/python_state_db.py
-python3 e2e/state_files.py --python "$py" --rust "$rs"
-python3 e2e/state_handoff.py --python "$py" --rust "$rs"
-python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
-```
-
-| 脚本 | 验证内容 |
+| 功能 | 磁盘契约示例 |
 | --- | --- |
-| [python_state_db.py](../e2e/python_state_db.py) | Python 与 Rust 之间的 SQLite 记录及私钥编码 |
-| [state_files.py](../e2e/state_files.py) | 对两端分别执行只读 SQLite 检查，核对字节路径、删除记录、归档指纹和已校验分片的内容 |
-| [state_handoff.py](../e2e/state_handoff.py) | 标准共享的双向往返切换、锁竞争、身份、暂停状态、删除和重建、归档列表及中断续传 |
-| [state_feature_handoff.py](../e2e/state_feature_handoff.py) | F 密文副本、设备关联、任务、高级权限和诊断的双向切换。可重复指定 `--feature` 选择 `F`、`master`、`jobs`、`advanced` 或 `diagnostics`。 |
+| 同步、元数据、恢复 | 原始字节路径、签名删除记录、扩展属性指纹、分片命名和哈希、坏分片反例和续传 |
+| 归档、选择性同步 | 归档内容和指纹，已拥有占位符的持久化和安全清理 |
+| 高级共享、设备、任务、诊断 | ACL、PKCS#8 身份、设备关联、传输暂存及交付、诊断历史 |
+| 迁移和管理 | 已保存的设备 ID、数据卷锁、拒绝改写无效或不受支持的卷 |
+
+例如 `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
 
 ADR 0004 安装证据测试读取真实文件，检查已完成的删除能被识别、本地重建的文件被保留，以及不可读或不确定的路径不被当作已删除。该测试不执行守护进程重启或快照提交。
 
 ### 双向切换验收清单
 
+这是对实际待部署构建执行的手动验收，不是独立的自动化测试集。
+
 1. 记录两个构建的提交版本、操作系统、文件系统和共享类型。切换前，先分别检查两端写入的数据。
 2. 分别用新建的测试卷执行 Python → Rust → Python 和 Rust → Python → Rust。每次切换前先停止当前守护进程。同一轮内保持状态目录、共享挂载路径和对端地址不变。
 3. 每一步都要读写数据，对照持久化记录、API 返回值和实际文件内容。验证变更传播时，保持一个独立的测试对端在线。
 
-逐项记录适用的验收结果和未覆盖的场景。自动化脚本只覆盖清单中的部分内容。
+逐项记录适用的验收结果和未覆盖的场景。自动化功能测试不担保任意两个构建都可互换。
 
 - [ ] 每次切换后，设备 ID、DHT 节点 ID、本地共享登记、设置、暂停状态、已知主机和诊断历史均保留。
 - [ ] 第二个守护进程拒绝占用正在使用的数据卷。遇到旧格式、未知格式或更高版本时拒绝打开，原状态不被改写。

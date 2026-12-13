@@ -38,14 +38,14 @@ The Python tests don't require a third-party sync client. Check the results for 
 Run commands from the repository root on Linux with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
-Chromium and Node.js.
+Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
 
 | Goal | Entry point |
 | --- | --- |
 | Run a single installed CLI against itself | [Unittest discovery](#discover-tests) |
-| Compare builds or implementations over the network | [Profile runner](#select-a-profile) |
+| Select a feature and run a target/peer pairing | [Feature matrix](#select-a-profile) |
 | Drive a client with a different management API | [External adapters](#external-adapters) |
-| Check two daemons taking turns on one volume | [Local storage checks](#verify-local-storage) |
+| Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
 
 ### Discover tests
 
@@ -65,8 +65,13 @@ fixtures and Python-specific fault injection in [python/tests](../python/tests/)
 
 ### Select a profile
 
-Profiles are cumulative coverage tiers independent of Python or client
-versions. `--version` is an alias for `--profile`.
+The E2E matrix has two axes: **feature** (e.g. sync, advanced sharing, archive,
+recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
+(`--target` under test, `--peer` assisting). A profile is a cumulative
+capability filter, not an implementation or a separate test suite.
+`--version` is an alias for `--profile`. Public CI runs the four Python/Rust
+pairings. Tests that exercise only the target, such as invalid volume rejection,
+have the same assertion regardless of peer.
 
 | Profile | Coverage added at this tier |
 | --- | --- |
@@ -80,15 +85,15 @@ commands to exercise the reverse pairing. Use the same executable twice
 for a smoke test, or pair different builds to check for regressions.
 
 ```sh
-python3 e2e/run.py --profile all --list
+python3 e2e/run.py --profile all --feature recovery --list
 py="$PWD/.venv/bin/rustle-sync"
 rs="$PWD/rust/target/debug/rustle-sync"
 python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs" --peer "$py"
 python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
-python3 e2e/run.py --profile all --target "$rs" --peer "$py"
+python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
 
-Use the names printed by `--list` for repeatable `--case` shell patterns.
+Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. `--timeout` sets
 the wait per readiness or transfer check. `--quiet-time` controls how long
@@ -178,54 +183,51 @@ read-only access and revocation after reopening.
 
 ### Reuse the catalog
 
-[profiles.py](../e2e/profiles.py) assigns a tier to each portable case in
-`CATALOG`. Pass `profiles.select_cases(profile)` to
-[`suites.build_suite`](../e2e/suites.py) and run the result with
-`unittest.TextTestRunner`. Use `creators=("peer",)` in `select_cases`
-to restrict standard creation without changing advanced ownership coverage.
-Supply `open_sync` and `open_membership` as needed. Each takes a case and
-returns a context manager yielding `SyncPair(target, peer)`. Supply
-`run_contract(case)` for local contracts. Keep launch options, credentials,
-fixtures and diagnostics in [adapters](../e2e/client_adapters.py) and
-reuse the [scenario assertions](../e2e/sync_scenarios.py).
+[profiles.py](../e2e/profiles.py) assigns a feature and tier to each portable
+scenario. Tag each CLI workflow with `@requires_version(tier, feature=...)`.
+Keep test inputs and assertions in the public scenario; a driver changes
+only client setup and operations. Do not fork an assertion for a client name.
+
+For an out-of-tree fixture, use `--fixture-module module` and set `PYTHONPATH`
+to its trusted directory. Supply `open_sync(case)` or
+`open_membership(case)` as needed, each yielding `SyncPair(target, peer)`.
+The optional `environment()` sets up a suite-wide context. Explicitly
+registered, feature-tagged `extra_cases(profile)` are fixture-specific tests,
+not portable coverage. External fixtures do not run Rustle-only CLI or disk
+contracts. Use `--creators peer` when a fixture only supports peer-created
+standard shares; this still runs both advanced ownership directions. Use
+`--portable` to select only the shared scenarios. Keep private clients, logs
+and original-client research out of the public repository.
 
 ## Verify local storage
 
-Use [ADR 0001](adr/0001-local-storage-format.md) to check the v1 draft.
-The scripts below inspect the current unencrypted development layout.
-Keep deployments on separate volumes until the specific Python and Rust
-builds pass the [handoff checklist](#handoff-checklist) in both directions.
+Storage is an assertion within a feature, not a separate suite or a
+comparison between writers. Check each target independently against the
+[documented v1 contract](adr/0001-local-storage-format.md) and
+[canonical SQL](../resources/sql/storage-v1.sql). The same runner checks
+the result over the network or API and, where specified, reads the
+stopped volume with SQLite, the filesystem and an independent decoder.
+It does not call the target's storage implementation to decide if its
+own output is valid.
 
-> **Data loss risk.** [Issue #9](https://github.com/zhongkechen/rustle-sync/issues/9)
-> documents a case where reconnecting a writable share to an empty directory
-> propagated deletions to another device. Use disposable data and isolate
-> both the volume under test and its peer.
-
-### Run the storage checks
-
-Run these scripts separately from `--profile all`. Use the virtual environment
-from setup so the scripts can import `rustle_sync`. The fixture test also
-invokes Cargo.
-
-```sh
-py="$PWD/.venv/bin/rustle-sync"
-rs="$PWD/rust/target/debug/rustle-sync"
-python3 e2e/python_state_db.py
-python3 e2e/state_files.py --python "$py" --rust "$rs"
-python3 e2e/state_handoff.py --python "$py" --rust "$rs"
-python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
-```
-
-| Script | What it checks |
+| Feature | Examples of persisted-state assertions |
 | --- | --- |
-| [python_state_db.py](../e2e/python_state_db.py) | SQLite records and private key encoding across Python and Rust |
-| [state_files.py](../e2e/state_files.py) | Each writer independently, with read-only SQLite checks of byte paths, tombstones, archive fingerprints and verified piece payloads |
-| [state_handoff.py](../e2e/state_handoff.py) | Both round trips for standard shares, lock contention, identity, pause state, delete and recreate, archive listings and interrupted downloads |
-| [state_feature_handoff.py](../e2e/state_feature_handoff.py) | Both directions for F replicas, device linking, jobs, advanced permissions and diagnostics. Repeat `--feature` to select `F`, `master`, `jobs`, `advanced` or `diagnostics`. |
+| Sync, metadata and recovery | Raw byte paths, signed tombstones, xattr fingerprints, canonical piece names/hashes, corrupt-piece negative control and resume |
+| Archive and selective sync | Archived bytes and ownership stamps; persistence and safe removal of owned placeholders |
+| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, transfer staging and completion, diagnostic events |
+| Migration and management | Persisted peer ID, volume locking and refusal to rewrite malformed or unsupported volumes |
+
+Run `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"`
+to combine network and applicable format checks. Restart the same target
+where testing persistence; do not swap daemons for every feature.
+Use disposable data only.
 
 The ADR 0004 installation evidence test reads real files. It checks that a completed deletion is recognized, a locally recreated file is preserved, and unreadable or ambiguous paths are not treated as absent. It does not exercise daemon restart or commit a snapshot.
 
 ### Handoff checklist
+
+This is a manual deployment check for the exact builds you will deploy,
+not a separate automated test set.
 
 1. Record both build revisions, the OS, filesystem and share types. Check
    each writer independently before testing a handoff.
@@ -237,7 +239,7 @@ The ADR 0004 installation evidence test reads real files. It checks that a compl
    what changes propagate.
 
 Record the result of each applicable check and any gaps in coverage.
-The automated scripts cover only part of this checklist.
+The automated feature tests do not certify a storage handoff between arbitrary builds.
 
 - [ ] The device and DHT IDs, local registrations, settings, pause state,
       known hosts and diagnostic history survive each switch.
@@ -268,7 +270,7 @@ data. Keep keys, complete links and real state databases out of reports.
 
 ### Local protection checks
 
-These are acceptance requirements for the v1 draft. The current scripts
+These are acceptance requirements for the v1 draft. The current plaintext contract tests
 do not exercise them. Repeat both handoff sequences with synthetic data.
 
 - [ ] Open the same protected volume from both daemons, including unattended

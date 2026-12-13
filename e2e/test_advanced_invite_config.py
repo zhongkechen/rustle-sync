@@ -14,10 +14,9 @@ from profiles import requires_version
 
 
 class AdvancedInviteConfigTests(DaemonTestCase):
-    @requires_version("rustle")
-    def test_advanced_invite_preserves_folder_config_through_handoff(self):
-        first = self.peer_cli_command or self.command
-        node = self.start_node("invite-owner", command=first)
+    @requires_version("rustle", feature="advanced")
+    def test_advanced_invite_preserves_folder_config_after_restart(self):
+        node = self.start_node("invite-owner")
         identity = node.http("GET", "client")["peerid"]
         fid = node.control("advanced_create")["id"]
         node.http("PATCH", f"folders/{fid}", {"name": "Custom owner display name"})
@@ -36,9 +35,8 @@ class AdvancedInviteConfigTests(DaemonTestCase):
         self.assertEqual(original["name"], "Custom owner display name")
         self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])
 
-        for command in (self.command, first):
+        for _ in range(2):
             node.stop()
-            node.command = command
             node.start(10)
             self.assertEqual(node.http("GET", "client")["peerid"], identity)
             [share] = node.http("GET", "advanced")["shares"]

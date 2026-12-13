@@ -24,7 +24,7 @@ class CatalogTests(unittest.TestCase):
 
 
 def make_test(case):
-    @requires_version(case.tier)
+    @requires_version(case.tier, feature=case.feature)
     def check(self):
         specs = self.specs
         if specs is None:

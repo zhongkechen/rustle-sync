@@ -13,9 +13,16 @@ permissions:
 
 jobs:
   rust-compatibility:
-    name: Rust daemon with a Python peer
+    name: E2E / ${{ matrix.target }} → ${{ matrix.peer }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: rust, peer: python}
+          - {target: python, peer: rust}
+          - {target: rust, peer: rust}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,14 +30,20 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Build and test Rust
+      - name: Run Rust implementation tests
+        if: matrix.target == 'rust' && matrix.peer == 'python'
         working-directory: rust
         run: |
           cargo +stable fmt --check
           cargo +stable test --locked
-          cargo +stable build --locked
-      - name: Install the Python peer and run mixed E2E cases
+      - name: Build Rust CLI
+        working-directory: rust
+        run: cargo +stable build --locked
+      - name: Install Python and run the E2E feature matrix cell
         shell: bash
+        env:
+          TARGET_IMPL: ${{ matrix.target }}
+          PEER_IMPL: ${{ matrix.peer }}
         run: |
           python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
           python -m venv "$RUNNER_TEMP/rustle-peer"
@@ -41,31 +54,10 @@ jobs:
             ln -s "$browser" "$RUNNER_TEMP/rustle-ci-bin/chromium"
             export PATH="$RUNNER_TEMP/rustle-ci-bin:$PATH"
           fi
-          python e2e/run.py --profile all \
-            --target "$PWD/rust/target/debug/rustle-sync" --peer "$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
-      - name: Verify Python SQLite and private-key format interoperability
-        run: '"$RUNNER_TEMP/rustle-peer/bin/python" e2e/python_state_db.py'
-      - name: Assert the on-disk state format directly
-        shell: bash
-        run: |
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_files.py \
-            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
-            --rust "$PWD/rust/target/debug/rustle-sync"
-      - name: Verify same-volume v1 handoff for standard shares
-        shell: bash
-        run: |
-          python e2e/state_handoff.py \
-            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
-            --rust "$PWD/rust/target/debug/rustle-sync"
-      - name: Verify advanced feature v1 handoff without opt-in
-        shell: bash
-        run: |
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_feature_handoff.py \
-            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
-            --rust "$PWD/rust/target/debug/rustle-sync"
-      - name: Verify same-volume extended attribute fingerprints
-        shell: bash
-        run: |
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/state_xattr_handoff.py \
-            --python "$RUNNER_TEMP/rustle-peer/bin/rustle-sync" \
-            --rust "$PWD/rust/target/debug/rustle-sync"
+          py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+          rs="$PWD/rust/target/debug/rustle-sync"
+          target="$rs"
+          peer="$rs"
+          if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
+          if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
+          python e2e/run.py --profile all --target "$target" --peer "$peer"

@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: MPL-2.0
+
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+DIR = Path(__file__).resolve().parents[1]
+with patch.object(sys, "path", [str(DIR), *sys.path]):
+    from disk_contract import decode, encode
+    from run import main
+
+
+class FeatureRunnerTests(unittest.TestCase):
+    def list_cases(self, *arguments):
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(main(["--list", *arguments]), 0)
+        return set(output.getvalue().splitlines())
+
+    def test_feature_and_profile_filter_are_independent(self):
+        sync = self.list_cases("--profile", "v2", "--feature", "sync", "--portable")
+        self.assertEqual(len(sync), 8)
+        archive = self.list_cases("--feature", "archive")
+        self.assertIn("test_read_only_archive_persists_across_restart", archive)
+        self.assertFalse(sync & archive)
+
+    def test_creator_filter_does_not_drop_membership(self):
+        cases = self.list_cases("--profile", "v3", "--portable", "--creators", "peer")
+        self.assertEqual(len(cases), 8)
+        self.assertIn("advanced-target-owns", cases)
+        self.assertIn("advanced-peer-owns", cases)
+        self.assertTrue(all(case.endswith("-peer-creates") for case in cases if not case.startswith("advanced")))
+
+    def test_explicit_empty_selection_fails(self):
+        result = subprocess.run([sys.executable, str(DIR / "run.py"), "--profile", "v2",
+                                 "--feature", "archive", "--list"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no cases for feature", result.stderr)
+
+    def test_external_fixture_can_register_private_assertions_without_starting_clients(self):
+        class Extension(unittest.TestCase):
+            def test_extension(self):
+                self.fail("listing must not run cases")
+
+        def environment():
+            self.fail("listing must not start endpoints")
+
+        fixture = SimpleNamespace(extra_cases=lambda _: [("metadata", Extension("test_extension"))],
+                                  environment=environment)
+        with patch.dict(sys.modules, {"fixture_for_tests": fixture}):
+            args = ("--profile", "v3", "--fixture-module", "fixture_for_tests", "--creators", "peer")
+            self.assertIn("test_extension", self.list_cases(*args))
+            self.assertNotIn("test_extension", self.list_cases(*args, "--portable"))
+            self.assertEqual(self.list_cases(*args, "--feature", "metadata"), {"test_extension"})
+
+    def test_missing_fixture_handler_is_an_error_not_a_skip(self):
+        with patch.dict(sys.modules, {"fixture_without_sync": SimpleNamespace()}):
+            with self.assertRaisesRegex(ValueError, "No sync adapter"):
+                main(["--profile", "v2", "--fixture-module", "fixture_without_sync"])
+
+
+class FormatOracleTests(unittest.TestCase):
+    def test_canonical_binary_record(self):
+        raw = b"d1:ali0ei-1e1:\xffe1:bi42ee"
+        self.assertEqual(decode(raw), {b"a": [0, -1, b"\xff"], b"b": 42})
+        self.assertEqual(encode(decode(raw)), raw)
+
+    def test_rejects_noncanonical_or_incomplete_values(self):
+        for raw in (b"i-0e", b"i01e", b"02:ab", b"3:ab", b"li1e", b"i0ei1e",
+                    b"d1:bi1e1:ai2ee", b"d1:ai1e1:ai2ee", b"d1:ae"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                decode(raw)
