@@ -317,7 +317,9 @@ class GHShareIntegrationTests(unittest.TestCase):
             s2, n2 = self._start_node(root, "api-g2")
             s3, n3 = self._start_node(root, "api-h")
             http_port = free_port()
-            server = ManagementServer(("127.0.0.1", http_port), n2, {"api_key": "tok-gh"})
+            server = ManagementServer(("127.0.0.1", http_port), n2, {
+                "api_key": "tok-gh", "login": "fixture", "password": "local-gh-password",
+            })
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             base = f"http://127.0.0.1:{http_port}"
@@ -349,13 +351,15 @@ class GHShareIntegrationTests(unittest.TestCase):
                 self.assertEqual(derived["rosecret"], sec_v4["rosecret"])
 
                 # Legacy /gui/ token + action=secret&type=4
-                with urlopen(Request(base + "/gui/token.html"), timeout=5) as resp:
+                basic = "Basic " + base64.b64encode(b"fixture:local-gh-password").decode("ascii")
+                request = Request(base + "/gui/token.html", headers={"Authorization": basic})
+                with urlopen(request, timeout=5) as resp:
                     cookie = resp.headers.get("Set-Cookie", "").split(";", 1)[0]
                     html = resp.read().decode()
                 token = html.split(">")[2].split("<")[0]
                 with urlopen(
                     Request(base + "/gui/?" + urlencode({"token": token, "action": "secret", "type": "4"}),
-                            headers={"Cookie": cookie}),
+                            headers={"Cookie": cookie, "Authorization": basic}),
                     timeout=5,
                 ) as resp:
                     legacy_sec = json.loads(resp.read().decode())["value"]
@@ -416,7 +420,7 @@ class GHShareIntegrationTests(unittest.TestCase):
                             "token": token, "action": "getarchivefilepath",
                             "folderid": fid_g2, "hash": arch[0]["hash"],
                         }),
-                        headers={"Cookie": cookie},
+                        headers={"Cookie": cookie, "Authorization": basic},
                     ),
                     timeout=5,
                 ) as resp:
