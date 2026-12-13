@@ -9,6 +9,7 @@ mod crypto;
 pub mod daemon;
 pub mod decrypt;
 mod dht;
+mod encrypted_objects;
 mod folder;
 pub mod hub;
 mod lan;
