@@ -482,11 +482,7 @@ fn master_advertisements(
         else {
             continue;
         };
-        for file in folders
-            .read_dir()?
-            .into_iter()
-            .take(super::MAX_FOLDERS * 4)
-        {
+        for file in folders.read_dir()?.into_iter().take(super::MAX_FOLDERS * 4) {
             let Some(share) = std::str::from_utf8(&file)
                 .ok()
                 .and_then(|file| file.strip_suffix(".dat"))

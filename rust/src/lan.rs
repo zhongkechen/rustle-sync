@@ -97,7 +97,8 @@ fn ipv6_interfaces(interface: Option<&str>) -> BTreeSet<(u32, bool)> {
                 Some(target) => {
                     if target.parse::<Ipv6Addr>().ok() == Some(ip) {
                         true
-                    } else if target == name || (matches!(target, "lo" | "lo0") && ip.is_loopback()) {
+                    } else if target == name || (matches!(target, "lo" | "lo0") && ip.is_loopback())
+                    {
                         !link_local && !ip.is_multicast() && !ip.is_unspecified()
                     } else {
                         false

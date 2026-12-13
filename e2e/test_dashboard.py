@@ -18,17 +18,17 @@ from profiles import requires_version
 
 
 def _find_chromium():
-    for name in ("chromium", "google-chrome"):
-        found = shutil.which(name)
-        if found:
-            return found
     if sys.platform == "darwin":
         for candidate in (
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
         ):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
+                return os.path.realpath(candidate)
+    for name in ("chromium", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            return os.path.realpath(found) if sys.platform == "darwin" else found
     return None
 
 

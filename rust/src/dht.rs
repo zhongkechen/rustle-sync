@@ -305,7 +305,8 @@ impl Dht {
     fn send(&self, addr: SocketAddr, message: &Value) -> Result<()> {
         let data = encode(message);
         ensure!(data.len() <= 4096, "oversized DHT datagram");
-        self.socket.send_to(&data, addr)?;
+        let target = crate::utp::wire_target(self.address, addr);
+        self.socket.send_to(&data, target)?;
         Ok(())
     }
 

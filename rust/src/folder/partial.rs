@@ -84,7 +84,11 @@ impl Pieces {
     }
 
     pub(crate) fn put(&self, index: usize, bytes: &[u8]) -> Result<()> {
-        save(&self.path(index), bytes)
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.directory)?;
+        temporary.write_all(bytes)?;
+        temporary.as_file().sync_data()?;
+        temporary.persist(self.path(index))?;
+        Ok(())
     }
 
     fn partial(&self, index: usize) -> PathBuf {

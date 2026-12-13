@@ -103,7 +103,8 @@ jobs:
             fi
             "$browser" --version
             mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
-            ln -s "$browser" "$RUNNER_TEMP/rustle-ci-bin/chromium"
+            printf '#!/bin/sh\nexec "%s" "$@"\n' "$browser" > "$RUNNER_TEMP/rustle-ci-bin/chromium"
+            chmod +x "$RUNNER_TEMP/rustle-ci-bin/chromium"
             printf '%s\n' "$RUNNER_TEMP/rustle-ci-bin" >> "$GITHUB_PATH"
           fi
 

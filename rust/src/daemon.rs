@@ -5,9 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -2264,11 +2262,13 @@ pub fn serve(options: Options) -> Result<()> {
     let peer = if config.enable_ipv6.unwrap_or(true) {
         if let Ok(SocketAddr::V4(ip)) = address.parse::<SocketAddr>() {
             if ip.ip().is_unspecified() {
-                TcpListener::bind((Ipv6Addr::UNSPECIFIED, ip.port()))
+                bind_tcp_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, ip.port())))
                     .or_else(|_| TcpListener::bind(&address))
             } else {
                 TcpListener::bind(&address)
             }
+        } else if let Ok(addr) = address.parse::<SocketAddr>() {
+            bind_tcp_listener(addr)
         } else {
             TcpListener::bind(&address)
         }
@@ -2361,7 +2361,7 @@ pub fn serve(options: Options) -> Result<()> {
         );
         let socket = match utp.as_ref().filter(|_| shared_udp) {
             Some(endpoint) => endpoint.socket()?,
-            None => UdpSocket::bind(SocketAddr::new(
+            None => utp::bind_udp(SocketAddr::new(
                 peer_endpoint.ip(),
                 config.dht_port.unwrap_or(0),
             ))?,
@@ -2579,6 +2579,25 @@ pub fn serve(options: Options) -> Result<()> {
         let _ = mapping.join();
     }
     result
+}
+
+fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
+    if let SocketAddr::V6(v6) = address {
+        if v6.ip().is_unspecified() {
+            let fd = rustix::net::socket(
+                rustix::net::AddressFamily::INET6,
+                rustix::net::SocketType::STREAM,
+                None,
+            )?;
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+            let _ = rustix::net::sockopt::set_socket_reuseaddr(&fd, true);
+            let _ = rustix::net::sockopt::set_ipv6_v6only(&fd, false);
+            rustix::net::bind(&fd, &address)?;
+            rustix::net::listen(&fd, 128)?;
+            return Ok(TcpListener::from(fd));
+        }
+    }
+    TcpListener::bind(address)
 }
 
 fn route_snapshot() -> Option<Vec<u8>> {

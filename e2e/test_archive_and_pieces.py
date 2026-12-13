@@ -3,6 +3,7 @@
 """Check the persisted Python-format contract without handing off a volume."""
 
 from contextlib import closing
+import errno
 from hashlib import sha1, shake_256
 import json
 import os
@@ -186,7 +187,15 @@ class BytePathContractTests(DaemonTestCase):
             self.assertEqual(main[b"path"], [name])
             return row if main[b"state"] == state else None
 
-        disk.write_bytes(b"raw name")
+        try:
+            disk.write_bytes(b"raw name")
+        except OSError as error:
+            if error.errno != errno.EILSEQ:
+                raise
+            # APFS enforces valid UTF-8 filenames; keep exercising binary BLOB storage and tombstones.
+            name = "utf8-\u8def\u5f84-\u2713.bin".encode("utf-8")
+            disk = node.share / os.fsdecode(name)
+            disk.write_bytes(b"raw name")
         wait_for("binary path index", 15, lambda: entry(1))
         disk.unlink()
         wait_for("binary path tombstone", 15, lambda: entry(2))

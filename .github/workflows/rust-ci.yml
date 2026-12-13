@@ -70,7 +70,8 @@ jobs:
             fi
             if [[ -n "$browser" ]]; then
               mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
-              ln -s "$browser" "$RUNNER_TEMP/rustle-ci-bin/chromium"
+              printf '#!/bin/sh\nexec "%s" "$@"\n' "$browser" > "$RUNNER_TEMP/rustle-ci-bin/chromium"
+              chmod +x "$RUNNER_TEMP/rustle-ci-bin/chromium"
               export PATH="$RUNNER_TEMP/rustle-ci-bin:$PATH"
             fi
           fi

@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, UdpSocket};
+use std::net::{Shutdown, SocketAddr, SocketAddrV6, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
+use rustix::net::{self, sockopt, AddressFamily, SocketType};
 
 use crate::crypto::random;
 
@@ -90,6 +91,7 @@ impl Packet {
             data.extend(&self.sack);
         }
         data.extend(&self.payload);
+        let remote = wire_target(socket.local_addr().unwrap_or(remote), remote);
         socket.send_to(&data, remote)?;
         Ok(())
     }
@@ -108,16 +110,43 @@ type Links = BTreeMap<(SocketAddr, u16), mpsc::SyncSender<Packet>>;
 pub(crate) type Handler = Arc<dyn Fn(UnixStream, SocketAddr) + Send + Sync>;
 pub(crate) type DatagramHandler = Arc<dyn Fn(&[u8], SocketAddr) -> Option<Vec<u8>> + Send + Sync>;
 
+pub(crate) fn wire_target(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
+    match (local, remote) {
+        (SocketAddr::V6(bound), SocketAddr::V4(v4)) if bound.ip().is_unspecified() => {
+            let ip = v4.ip().to_ipv6_mapped();
+            SocketAddr::V6(SocketAddrV6::new(ip, v4.port(), 0, 0))
+        }
+        _ => remote,
+    }
+}
+
+pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    if let SocketAddr::V6(v6) = address {
+        if v6.ip().is_unspecified() {
+            let fd = net::socket(AddressFamily::INET6, SocketType::DGRAM, None)?;
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+            let _ = sockopt::set_ipv6_v6only(&fd, false);
+            net::bind(&fd, &address)?;
+            return Ok(UdpSocket::from(fd));
+        }
+    }
+    UdpSocket::bind(address)
+}
+
 pub(crate) struct Endpoint {
     socket: UdpSocket,
+    local: SocketAddr,
     links: Mutex<Links>,
     datagrams: Mutex<BTreeMap<SocketAddr, mpsc::SyncSender<Vec<u8>>>>,
 }
 
 impl Endpoint {
     pub(crate) fn bind(address: SocketAddr) -> Result<Arc<Self>> {
+        let socket = bind_udp(address)?;
+        let local = socket.local_addr()?;
         Ok(Arc::new(Self {
-            socket: UdpSocket::bind(address)?,
+            socket,
+            local,
             links: Mutex::new(BTreeMap::new()),
             datagrams: Mutex::new(BTreeMap::new()),
         }))
@@ -132,7 +161,8 @@ impl Endpoint {
     }
 
     pub(crate) fn punch(&self, address: SocketAddr) {
-        let _ = self.socket.send_to(&[0], address);
+        let target = wire_target(self.local, address);
+        let _ = self.socket.send_to(&[0], target);
     }
 
     pub(crate) fn request(&self, address: SocketAddr, payload: &[u8]) -> Result<Vec<u8>> {
@@ -146,7 +176,8 @@ impl Endpoint {
             datagrams.insert(address, sender);
         }
         let result = (|| {
-            self.socket.send_to(payload, address)?;
+            let target = wire_target(self.local, address);
+            self.socket.send_to(payload, target)?;
             Ok(receiver.recv_timeout(Duration::from_secs(3))?)
         })();
         self.datagrams.lock().unwrap().remove(&address);
@@ -171,7 +202,8 @@ impl Endpoint {
                         .as_ref()
                         .and_then(|handler| handler(&data[..len], address))
                     {
-                        let _ = self.socket.send_to(&reply, address);
+                        let target = wire_target(self.local, address);
+                        let _ = self.socket.send_to(&reply, target);
                     }
                 }
                 continue;
