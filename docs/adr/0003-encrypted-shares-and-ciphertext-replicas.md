@@ -40,12 +40,28 @@ T        = 857260e14d2e4dab5d39afe0c461869cbc4d560bbe30e8dd941e3a4299bd5089
 
 Use separate derivation labels for metadata and file content. Neither uses `T` as key material. Keep `T` private too, since it permits copying and serving ciphertext. Individual revocation is outside this shared-key model. The CLI, management API and Web UI must distinguish all three roles. A replica must never receive a reader or writer key, including via device linking, invitations or recovery requests.
 
+## Membership on the connection
+
+Use the [new share transport minimum](0002-hybrid-post-quantum-transport.md#minimum-transport-for-new-shares)
+even when the process defaults to `legacy`. Identify v5 and the pinned share
+in its own opening. Refuse an unsupported peer without trying D/E/F. All
+roles must prove membership using `T` bound to this connection and share
+before exchanging inventory or payloads. Never transmit `T` or infer a
+writer role from the proof. Specify and independently review the opening,
+proof encoding and shared test vectors before enabling network sync.
+
 ## Publish, replicate and restore
 
 1. **Encrypt on the writer.** Encrypt file pieces, names, paths, link targets and private metadata. Use [AES-256-GCM](https://www.rfc-editor.org/rfc/rfc5116.html#section-5.2). Every writer chooses a fresh random 256-bit ID for each immutable object version. Derive separate keys from `R` bound to the share, purpose and version ID. Bind the share, object type, version, piece position and length as associated data. Use unique 96-bit nonces per key. Resume by reusing verified ciphertext. If nonce state is uncertain, start a fresh version.
 2. **Sign a complete inventory.** Commit to encrypted metadata, ordered ciphertext digests, lengths and deletion records using a paged hash tree. Sign the [ADR 0004 root record](0004-snapshot-replay-and-rollback-protection.md#signed-history) covering the format, share ID, tree root and ordered parent IDs. Public references let a replica enumerate all required blocks without revealing paths. Signing the root amortizes the signature cost across files. Even a reader able to produce valid encryption tags cannot authorize a new root.
 3. **Verify without decrypting.** A replica checks the pinned descriptor, both signatures, parent history, inventory pages and ciphertext blocks. Apply [ADR 0004](0004-snapshot-replay-and-rollback-protection.md#receiving-a-snapshot) before changing the live version, even on a new connection. Store opaque objects and the signed index durably. Mark a snapshot complete only after verifying all referenced data. Advertise partial availability accurately. Missing blocks, eviction and local edits never produce signed deletions. Preserve the last complete snapshot until its replacement commits.
 4. **Recover on a trusted device.** A reader or writer can fetch from a restarted replica or open a stopped copy of its descriptor, signed index and payloads offline. Recheck the signature and inventory, verify each block and authentication tag, validate decrypted paths and stage the output before installation. Missing or invalid data must fail recovery without overwriting existing files. A replica key alone must fail before creating plaintext output.
+
+Publish offline recovery data using [ADR 0001 generations](0001-local-storage-format.md#portable-ciphertext-recovery).
+A newer verified head can coexist with an older complete generation.
+Keep its blocks until the new recovery index is durable. After interruption
+or a full disk, test restoration using only the stopped replica and a reader
+key. Identify the recovered snapshot and report any freshness uncertainty.
 
 The proposed signature suite uses ML-DSA-65 and Ed25519 together. Require **both** components over the same bound message and reject a missing or invalid component. A future attacker who can forge Ed25519 signatures alone would still need a valid ML-DSA-65 signature. [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html#section-3) defines a composite construction for X.509. Review its use for snapshot signing before fixing the encoding. Generate fresh component keys. Identify snapshots and resume caches by a fixed-length digest of the canonical signed message, excluding signature bytes. Re-signing the same message must not create a new version.
 
