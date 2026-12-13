@@ -1419,6 +1419,7 @@ impl OpenDirectory {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct DirPersistError {
     pub(crate) file: DirTempFile,
     pub(crate) error: io::Error,
@@ -1436,6 +1437,7 @@ impl std::error::Error for DirPersistError {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct DirTempFile {
     dir: OwnedFd,
     name: OsString,

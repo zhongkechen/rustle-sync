@@ -505,13 +505,12 @@ fn relevant_fsevent(path: &[u8], flags: u32, roots: &[Vec<u8>]) -> bool {
     {
         return true;
     }
-    let trim = |slice: &[u8]| -> &[u8] {
-        let mut out = slice;
+    fn trim(mut out: &[u8]) -> &[u8] {
         while out.len() > 1 && out.ends_with(b"/") {
             out = &out[..out.len() - 1];
         }
         out
-    };
+    }
     let path = trim(path);
     for root in roots {
         let root = trim(root);
@@ -547,16 +546,17 @@ mod tests {
     #[test]
     fn fsevent_filter_matches_visible_and_rule_files() {
         let roots = vec![b"/private/tmp/share".to_vec()];
-        assert!(relevant_fsevent(b"/private/tmp/share/hello.txt", 0, &roots));
-        assert!(relevant_fsevent(b"/private/tmp/share/nested/file.txt", 0, &roots));
-        assert!(relevant_fsevent(b"/private/tmp/share/.sync", 0, &roots));
-        assert!(relevant_fsevent(b"/private/tmp/share/.sync/IgnoreList", 0, &roots));
-        assert!(relevant_fsevent(b"/private/tmp/share/.sync/StreamsList", 0, &roots));
-        assert!(!relevant_fsevent(b"/private/tmp/share/.sync/Archive/old.txt", 0, &roots));
-        assert!(!relevant_fsevent(b"/private/tmp/share/.rustle-sync-1234.tmp", 0, &roots));
-        assert!(!relevant_fsevent(b"/private/tmp/other/hello.txt", 0, &roots));
-        assert!(!relevant_fsevent(b"/private/tmp/share/hello.txt", 0x0000_0010, &roots));
-        assert!(relevant_fsevent(b"/private/tmp/other", 0x0000_0020, &roots));
+        let hit = |path: &[u8], flags: u32| relevant_fsevent(path, flags, &roots);
+        assert!(hit(b"/private/tmp/share/hello.txt", 0));
+        assert!(hit(b"/private/tmp/share/nested/file.txt", 0));
+        assert!(hit(b"/private/tmp/share/.sync", 0));
+        assert!(hit(b"/private/tmp/share/.sync/IgnoreList", 0));
+        assert!(hit(b"/private/tmp/share/.sync/StreamsList", 0));
+        assert!(!hit(b"/private/tmp/share/.sync/Archive/old.txt", 0));
+        assert!(!hit(b"/private/tmp/share/.rustle-sync-1234.tmp", 0));
+        assert!(!hit(b"/private/tmp/other/hello.txt", 0));
+        assert!(!hit(b"/private/tmp/share/hello.txt", 0x0000_0010));
+        assert!(hit(b"/private/tmp/other", 0x0000_0020));
     }
 
     #[cfg(target_os = "macos")]
