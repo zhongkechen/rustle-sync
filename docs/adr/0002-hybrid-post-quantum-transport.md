@@ -22,6 +22,13 @@ The boundaries are in [Rust wire](../../rust/src/wire.rs) and [Python protocol](
 
 ## Compatibility policy
 
+The process policy and upgrade paths here apply to existing protocols.
+[ADR 0005](0005-post-quantum-advanced-sharing.md) gives `advanced-pq` its
+own invitation and member authentication. Both always require the
+`required` TLS parameters, even in a process using `legacy` or `prefer` for
+other shares. If unavailable, keep that share offline. Changing the
+process policy cannot downgrade it or turn it into an existing share.
+
 Use one policy per process. Both daemons would read `pq_transport` from startup JSON. Expose the same values through `--pq-transport` on `serve` and `cli` and through the Python client. Reject conflicting settings, unknown values and opt-in modes the local provider cannot enforce before opening connections. Apply the policy in both directions, including enrollment, retries and alternate sources. Keep existing invocations and API responses valid. This transport policy leaves [local storage v1 in ADR 0001](0001-local-storage-format.md) unchanged and never uses the volume unlock key.
 
 | Mode | SRP path | Enrolled advanced path |
@@ -57,7 +64,7 @@ Once selected, **any failure closes the connection**. A timeout, reset, invalid 
 
 ## Consequences and alternatives
 
-- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. [ADR 0003](0003-encrypted-shares-and-ciphertext-replicas.md) proposes hybrid signatures and ciphertext-only replicas for a new share format. Migrating existing signing keys, certificates, ACLs and stored versions needs a separate decision.
+- The SRP exchange and routing identifiers remain visible. Discovery, Hub services, management HTTPS, stored ciphertext, hashes and Ed25519 signatures are unchanged. A future active quantum attacker could still target authentication or forge signatures. [ADR 0003](0003-encrypted-shares-and-ciphertext-replicas.md) proposes hybrid signatures and ciphertext-only replicas for a new share format. [ADR 0005](0005-post-quantum-advanced-sharing.md#migration-and-limits) covers explicit migration of advanced shares.
 - Requiring hybrid TLS for everyone immediately would disconnect existing peers. Upgrading only mutual TLS would leave key-based shares and invitations unchanged. Adding a raw KEM output to the legacy stream cipher would require designing and reviewing a new record protocol.
 - SRP gains a TLS handshake. The hybrid key shares alone take 1216 client bytes and 1120 server bytes. Handle fragmentation below the tunnel, retain timeouts and cancellation, and bound pending handshakes and buffers. Rust's current TLS stream wraps TCP. Both implementations need a TLS adapter over the existing byte streams, including uTP and relay, with the original transport still visible to scheduling and diagnostics.
 

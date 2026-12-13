@@ -308,6 +308,13 @@ registration ID. Use the configured name in lists and invitation links.
 Creating an invitation must leave the complete folder configuration intact,
 including known hosts in their original order.
 
+An untagged record must satisfy the existing `advanced` schema below.
+Reject unknown protocols, unsupported versions and mixed or incomplete
+records without rewriting them. Never retry a failed parse as another
+protocol.
+
+### Existing advanced shares
+
 - `identity` is required. It contains `name` as UTF-8 bytes and the private
   keys `access`, `authority` and `file` as PKCS#8 PEM byte strings. Encode
   `owner` as the integer 0 or 1.
@@ -329,6 +336,24 @@ including known hosts in their original order.
 Create the folder metadata and first advanced record in one transaction.
 Commit each ACL change with its enrollment or membership update. Stale
 metadata writes must never roll back an ACL change or revocation.
+
+### Post-quantum advanced shares
+
+[ADR 0005](0005-post-quantum-advanced-sharing.md) extends this v1 draft.
+Keep `user_version = 1`. In `advanced_shares.data` require the byte string
+`protocol = advanced-pq` and integer `version = 1` for this protocol.
+Preserve the pinned descriptor and share ID, protected local key pairs by
+purpose, signed device credentials, invitation reservations and terminal
+decisions. Only the owner stores the authority private keys. Keep pending
+joins separate from active grants.
+
+In protected SQLite, key the signed ACL history, grant cutoffs and
+[snapshot checkpoints](#snapshot-checkpoints) by the pinned share ID.
+Commit each ACL tip (epoch and digest), membership change, revocation and
+associated snapshot heads together. Preserve unresolved branches and
+migration progress. Verify both histories before resuming transfers after
+handoff. A build unable to preserve this state must refuse the volume
+before writing. Keep older builds off such volumes.
 
 ## Device linking
 
