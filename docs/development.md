@@ -223,6 +223,8 @@ python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
 | [state_handoff.py](../e2e/state_handoff.py) | Both round trips for standard shares, lock contention, identity, pause state, delete and recreate, archive listings and interrupted downloads |
 | [state_feature_handoff.py](../e2e/state_feature_handoff.py) | Both directions for F replicas, device linking, jobs, advanced permissions and diagnostics. Repeat `--feature` to select `F`, `master`, `jobs`, `advanced` or `diagnostics`. |
 
+The ADR 0004 installation evidence test reads real files. It checks that a completed deletion is recognized, a locally recreated file is preserved, and unreadable or ambiguous paths are not treated as absent. It does not exercise daemon restart or commit a snapshot.
+
 ### Handoff checklist
 
 1. Record both build revisions, the OS, filesystem and share types. Check
