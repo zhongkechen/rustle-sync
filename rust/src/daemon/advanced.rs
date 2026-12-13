@@ -19,13 +19,19 @@ use crate::advanced::{
 };
 use crate::bencode::{bytes, dict, frame, int, Dict, Value};
 use crate::crypto::{random, sha1, ShareKey};
-use crate::folder::{Folder, Preferences};
+use crate::folder::{now, Folder, Preferences};
 use crate::wire::{AccessRevoked, Credential, PeerId, Stream, Tunnel};
 
 use super::{
     sqlite_store::{read_disk_preferences, SqliteStore},
     KnownHost, Node, NotFound, Registered, Registration,
 };
+
+const DEFAULT_INVITE_TTL: u64 = 24 * 60 * 60;
+const MAX_INVITE_TTL: u64 = 7 * DEFAULT_INVITE_TTL;
+const MAX_ACTIVE_INVITES: usize = 256;
+const MAX_PENDING_REQUESTS: usize = 256;
+const MAX_ADVANCED_MEMBERS: usize = 4096;
 
 struct Share {
     data: Value,
@@ -58,6 +64,22 @@ impl Share {
             } else {
                 prefs.searchlan
             }
+    }
+
+    fn live_invites(&self, timestamp: i64) -> impl Iterator<Item = (&Vec<u8>, &[u8], i64)> {
+        let expiries = self
+            .data
+            .get("invite_expiry")
+            .and_then(|entry| entry.map().ok());
+        self.data
+            .get("invites")
+            .and_then(|entry| entry.map().ok())
+            .into_iter()
+            .flatten()
+            .filter_map(move |(id, secret)| {
+                let expires = expiries?.get(id)?.int().ok()?;
+                (expires > timestamp).then_some((id, secret.bytes().ok()?, expires))
+            })
     }
 
     fn pending_id(&self) -> Option<[u8; 20]> {
@@ -146,6 +168,7 @@ impl Shares {
                 ("denied", "denied"),
                 ("members", "members"),
                 ("invites", "invites"),
+                ("invite_expiry", "invite_expiry"),
             ] {
                 if let Some(field) = row.get(disk) {
                     data.put(memory, field.clone());
@@ -341,9 +364,11 @@ impl Shares {
             .values()
             .filter(|share| share.discovery_enabled(tracker))
         {
-            if let Some(folders) = share.data.get("invites").and_then(|data| data.map().ok()) {
-                routes.extend(folders.keys().cloned().map(|id| (id, true)));
-            }
+            routes.extend(
+                share
+                    .live_invites(now())
+                    .map(|(id, _, _)| (id.clone(), true)),
+            );
             if let Some(folder) = &share.folder {
                 if folder.running() && share.role() != "revoked" {
                     routes.push((folder.key.share.clone(), false));
@@ -376,6 +401,7 @@ impl Shares {
             ("share", "share"),
             ("denied", "denied"),
             ("invites", "invites"),
+            ("invite_expiry", "invite_expiry"),
             ("members", "members"),
         ] {
             if let Some(value) = state.get(memory) {
@@ -416,6 +442,15 @@ impl Shares {
     fn invite(&self, invite_id: &[u8]) -> Option<(&str, &[u8])> {
         self.shares.iter().find_map(|(id, share)| {
             if share.registration.disconnected || share.registration.prefs.paused {
+                return None;
+            }
+            let expiry = share
+                .data
+                .get("invite_expiry")?
+                .map()
+                .ok()?
+                .get(invite_id)?;
+            if expiry.int().ok()? <= now() {
                 return None;
             }
             let secret = share
@@ -508,20 +543,74 @@ impl Node {
         );
         match (method, &route[1..]) {
             (Method::Post, ["invites"]) => {
+                let ttl = match body.get("ttl") {
+                    Some(value) => value
+                        .as_u64()
+                        .context("invalid advanced invitation lifetime")?,
+                    None => DEFAULT_INVITE_TTL,
+                };
+                ensure!(
+                    (1..=MAX_INVITE_TTL).contains(&ttl),
+                    "invalid advanced invitation lifetime"
+                );
+                let timestamp = now();
+                let mut invites = Dict::new();
+                let mut expiries = Dict::new();
+                for (id, secret, expires) in share.live_invites(timestamp) {
+                    invites.insert(id.clone(), bytes(secret));
+                    expiries.insert(id.clone(), Value::Int(expires));
+                }
+                ensure!(
+                    invites.len() < MAX_ACTIVE_INVITES,
+                    "advanced invitation limit reached"
+                );
                 let invite = Invitation {
                     share: key.share,
                     secret: random(),
                 };
+                let invite_id = invite.id();
                 let link = invite.link(&share.registration.name);
-                let mut invites = share.data.field("invites")?.map()?.clone();
-                ensure!(invites.len() < 4096, "advanced invitation limit reached");
-                invites.insert(invite.id().to_vec(), bytes(invite.secret));
+                let expires = timestamp + ttl as i64;
+                invites.insert(invite_id.to_vec(), bytes(invite.secret));
+                expiries.insert(invite_id.to_vec(), Value::Int(expires));
                 let mut next = share.data.clone();
                 next.put("invites", Value::Dict(invites));
+                next.put("invite_expiry", Value::Dict(expiries));
                 shares.persist(id, &next)?;
                 shares.shares.get_mut(id).expect("registered share").data = next;
                 self.wake_sync();
-                Ok(json!({"invite": link}))
+                Ok(json!({"invite": link, "id": hex::encode(invite_id), "expires_at": expires}))
+            }
+            (Method::Get, ["invites"]) => {
+                let invites: Vec<_> = share
+                    .live_invites(now())
+                    .map(|(id, _, expires)| json!({"id": hex::encode(id), "expires_at": expires}))
+                    .collect();
+                Ok(json!({"invites": invites}))
+            }
+            (Method::Delete, ["invites", invite_id]) => {
+                let route = <[u8; 20]>::try_from(hex::decode(invite_id)?)
+                    .ok()
+                    .context("invalid advanced invitation ID")?;
+                let mut invites = share.data.field("invites")?.map()?.clone();
+                let mut expiries = share
+                    .data
+                    .get("invite_expiry")
+                    .map(Value::map)
+                    .transpose()?
+                    .cloned()
+                    .unwrap_or_default();
+                if invites.remove(route.as_slice()).is_none() {
+                    return Err(NotFound.into());
+                }
+                expiries.remove(route.as_slice());
+                let mut next = share.data.clone();
+                next.put("invites", Value::Dict(invites));
+                next.put("invite_expiry", Value::Dict(expiries));
+                shares.persist(id, &next)?;
+                shares.shares.get_mut(id).expect("registered share").data = next;
+                self.wake_sync();
+                Ok(json!({"id": hex::encode(route)}))
             }
             (Method::Get, ["requests"]) => {
                 let requests: Vec<_> = share
@@ -784,43 +873,51 @@ impl Node {
             let (id, _) = shares.invite(&tunnel.share).context("invitation expired")?;
             let id = id.to_owned();
             let share = &shares.shares[&id];
-            let mut members = share.data.field("members")?.map()?.clone();
-            if members
-                .get(user.as_slice())
-                .is_some_and(|record| record.number_or("denied", 0).ok() == Some(1))
-            {
+            let owner = share.key.as_ref().context("advanced owner unavailable")?;
+            ensure!(
+                user != owner.owner,
+                "cannot enroll the advanced share owner"
+            );
+            let members = share.data.field("members")?.map()?;
+            if members.get(user.as_slice()).is_some_and(|record| {
+                record.number_or("denied", 0).ok() == Some(1)
+                    || (record.get("access_cert").is_some() && !owner.active(&user))
+            }) {
                 let root = share.data.field("enrollment")?.data("root_cert")?;
                 share.identity.denial(root, &tunnel.share, &user)?
             } else if let Some(access) = members
                 .get(user.as_slice())
                 .and_then(|record| record.get("access_cert"))
             {
-                let advanced = share
-                    .folder
-                    .as_ref()
-                    .and_then(|folder| folder.key.advanced.as_ref())
-                    .context("advanced owner unavailable")?;
                 let enrollment = share.data.field("enrollment")?;
-                let status = if advanced.active(&user) {
-                    b"approved".as_slice()
-                } else {
-                    b"revoked".as_slice()
-                };
                 dict([
                     ("m", bytes(b"access")),
-                    ("status", bytes(status)),
-                    ("acl", Value::List(advanced.records())),
+                    ("status", bytes(b"approved")),
+                    ("acl", Value::List(owner.records())),
                     ("root_cert", enrollment.field("root_cert")?.clone()),
                     ("access_cert", access.clone()),
                 ])
             } else {
                 if !members.contains_key(user.as_slice()) {
-                    ensure!(members.len() < 4096, "advanced member limit reached");
+                    ensure!(
+                        members.len() < MAX_ADVANCED_MEMBERS,
+                        "advanced member limit reached"
+                    );
+                    ensure!(
+                        members
+                            .values()
+                            .filter(|record| record.get("access_cert").is_none()
+                                && record.number_or("denied", 0).ok() != Some(1))
+                            .count()
+                            < MAX_PENDING_REQUESTS,
+                        "advanced pending request limit reached"
+                    );
                     let mut member = identity.clone();
                     member.put(
                         "tunnel_revocation",
                         int((request.number_or("tunnel_revocation", 0)? == 1) as usize),
                     );
+                    let mut members = members.clone();
                     members.insert(user.to_vec(), member);
                     let mut next = share.data.clone();
                     next.put("members", Value::Dict(members));

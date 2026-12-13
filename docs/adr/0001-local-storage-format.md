@@ -570,6 +570,10 @@ protocol.
   original signed encodings. Verify the chain and signed ACL on reopen.
   Never infer access from missing fields or a cached role, or reconstruct
   signatures with a new local key.
+- `invite_expiry` maps the same invitation IDs as `invites` to integer Unix
+  expiry timestamps. Entries without an expiry are inactive, as are expired
+  entries. Revocation removes both records; the membership records and ACL
+  are not changed.
 - Owners index `invites` by SHA-1 of the raw invitation secret and `members`
   by Keccak-256 of the bencoded public-key dictionary. Each member has a
   name and `public_keys` for the same three key slots. Optional fields are

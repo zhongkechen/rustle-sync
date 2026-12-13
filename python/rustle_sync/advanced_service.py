@@ -23,6 +23,22 @@ from .store import FolderConfig
 from .tracker import format_host_port, parse_host_port
 
 
+DEFAULT_INVITE_TTL = 24 * 60 * 60
+MAX_INVITE_TTL = 7 * DEFAULT_INVITE_TTL
+MAX_ACTIVE_INVITES = 256
+MAX_PENDING_REQUESTS = 256
+MAX_ADVANCED_MEMBERS = 4096
+
+
+def _live_invites(value, timestamp):
+    expiry = value.get(b"invite_expiry", {})
+    return {
+        route: (secret, expiry[route])
+        for route, secret in value.get(b"invites", {}).items()
+        if type(expiry.get(route)) is int and expiry[route] > timestamp
+    }
+
+
 class AdvancedShares:
     def __init__(self, node):
         self.node = node
@@ -121,7 +137,7 @@ class AdvancedShares:
                 if not enabled or config.paused or not config.path:
                     continue
                 if value[b"owner"]:
-                    shares.extend(value[b"invites"])
+                    shares.extend(_live_invites(value, int(time.time())))
                 elif tracker and folder is None and value.get(b"invite"):
                     shares.append(sha(value[b"invite"]))
             return shares
@@ -248,17 +264,55 @@ class AdvancedShares:
             raise ValueError("Advanced share operation requires the owner")
         return self.node.folders[fid]
 
-    def invite(self, fid):
+    def invite(self, fid, ttl=DEFAULT_INVITE_TTL):
+        if type(ttl) is not int or not 1 <= ttl <= MAX_INVITE_TTL:
+            raise ValueError("Invalid advanced invitation lifetime")
         with self.node.lock:
             folder = self._owner(fid)
+            timestamp = int(time.time())
+            active = _live_invites(self.state[fid], timestamp)
+            if len(active) >= MAX_ACTIVE_INVITES:
+                raise ValueError("Advanced invitation limit reached")
             invitation = Invitation(folder.key.share, secrets.token_bytes(20))
-            self._save(fid, invites={**self.state[fid][b"invites"], sha(invitation.secret): invitation.secret})
+            route = sha(invitation.secret)
+            expires = timestamp + ttl
+            active[route] = (invitation.secret, expires)
+            self._save(fid, invites={route: secret for route, (secret, _) in active.items()},
+                       invite_expiry={route: expiry for route, (_, expiry) in active.items()})
             self._wake_discovery()
-            return {"invite": invitation.link(folder.config.name)}
+            return {"invite": invitation.link(folder.config.name), "id": route.hex(), "expires_at": expires}
+
+    def invites(self, fid):
+        with self.node.lock:
+            self._owner(fid)
+            active = _live_invites(self.state[fid], int(time.time()))
+            return {"invites": [{"id": route.hex(), "expires_at": active[route][1]} for route in sorted(active)]}
+
+    def revoke_invite(self, fid, invitation_id):
+        if len(invitation_id) != 40:
+            raise ValueError("Invalid advanced invitation ID")
+        route = bytes.fromhex(invitation_id)
+        if len(route) != 20:
+            raise ValueError("Invalid advanced invitation ID")
+        with self.node.lock:
+            self._owner(fid)
+            state = self.state[fid]
+            invites = dict(state[b"invites"])
+            if route not in invites:
+                raise KeyError("Unknown advanced invitation")
+            del invites[route]
+            expiry = dict(state.get(b"invite_expiry", {}))
+            expiry.pop(route, None)
+            self._save(fid, invites=invites, invite_expiry=expiry)
+            self.approvals.notify_all()
+            self._wake_discovery()
+            return {"id": route.hex()}
 
     def _find_invite(self, share):
+        timestamp = int(time.time())
         for fid, value in self.state.items():
-            if share in value.get(b"invites", {}):
+            expires = value.get(b"invite_expiry", {}).get(share)
+            if type(expires) is int and expires > timestamp and share in value.get(b"invites", {}):
                 return fid
         return None
 
@@ -309,9 +363,17 @@ class AdvancedShares:
             folder = self._owner(fid)
             if self.credential(tunnel.share) is None:
                 raise EOFError("Advanced invitation is unavailable")
+            if user == folder.key.owner:
+                raise ValueError("Cannot enroll the advanced share owner")
             members = self.state[fid][b"members"]
             existing = members.get(user)
             if existing is None:
+                outstanding = sum(
+                    b"access_cert" not in record and not record.get(b"denied")
+                    for record in members.values()
+                )
+                if len(members) >= MAX_ADVANCED_MEMBERS or outstanding >= MAX_PENDING_REQUESTS:
+                    raise ValueError("Advanced membership request limit reached")
                 member = {b"name": name, b"public_keys": keys,
                           b"tunnel_revocation": int(request.get(b"tunnel_revocation") == 1)}
                 self._save(fid, members={**members, user: member})
@@ -325,20 +387,23 @@ class AdvancedShares:
         if access is None and not denied:
             tunnel.message(channel, {b"m": b"pending"})
             with self.approvals:
-                self.approvals.wait_for(lambda: any(decision()) or self.node.stopping.is_set(), timeout=20)
+                self.approvals.wait_for(
+                    lambda: self.credential(tunnel.share) is None or any(decision()), timeout=20,
+                )
+                if self.credential(tunnel.share) is None:
+                    return True
                 access, denied = decision()
         if access is not None or denied:
             with self.node.lock:
                 if self.credential(tunnel.share) is None:
                     raise EOFError("Advanced invitation is unavailable")
-                if denied:
+                if denied or not folder.key.active(user):
                     authority = DirectAuthority(folder.key.enrollment.root, self.identity[fid], self.node.peer_id)
                     response = authority.denial(folder.key.share, tunnel.share, user)
                 else:
                     entries = [{b"main": entry[b"main"], b"signature": entry[b"signature"]}
                                for entry in folder.key.acl[b"entries"]]
-                    status = b"approved" if folder.key.active(user) else b"revoked"
-                    response = {b"m": b"access", b"status": status, b"acl": entries,
+                    response = {b"m": b"access", b"status": b"approved", b"acl": entries,
                                 b"root_cert": folder.key.enrollment.root, b"access_cert": access}
             tunnel.message(channel, response)
             tunnel.flush_compressed()
