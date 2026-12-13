@@ -27,8 +27,9 @@ fn derive(key: &[u8; 32], volume_id: &[u8; 16], label: &[u8]) -> Result<[u8; 32]
     ctx.set_hkdf_md(Md::sha384())?;
     ctx.set_hkdf_salt(volume_id)?;
     ctx.set_hkdf_key(key)?;
-    ctx.add_hkdf_info(LABEL)?;
-    ctx.add_hkdf_info(label)?;
+    // Older OpenSSL releases can replace info instead of appending it.
+    let info = [LABEL, label].concat();
+    ctx.add_hkdf_info(&info)?;
     let mut out = [0; 32];
     ensure!(
         ctx.derive(Some(&mut out))? == out.len(),
