@@ -2,7 +2,9 @@
 """Internal v5 object primitives. No authority to publish a snapshot is implied."""
 
 import hashlib
+import os
 import secrets
+import threading
 from enum import Enum
 
 from cryptography.exceptions import InvalidTag
@@ -70,23 +72,30 @@ class ObjectSealer:
         self._version = secrets.token_bytes(32)
         self._cipher = _cipher(_bytes32(read_secret), self._share, kind, self._version)
         self._next = 0
+        self._owner_pid = os.getpid()
+        self._lock = threading.Lock()
 
     @property
     def version(self) -> bytes:
         return self._version
 
     def seal_next(self, plaintext: bytes) -> bytes:
-        nonce, aad = _parameters(
-            self._share, self._kind, self._version, self._next, len(plaintext)
-        )
-        # A provider failure poisons the version rather than permitting retries
-        # at the same index or silently creating a gap.
-        self._next += 1
-        try:
-            return self._cipher.encrypt(nonce, plaintext, aad)
-        except Exception:
-            self._next = _LIMIT
-            raise
+        # A fork would copy the key and next nonce, so only the creating
+        # process can use this sealer. Check before touching the inherited lock.
+        if os.getpid() != self._owner_pid:
+            raise ValueError("encrypted object sealer belongs to another process")
+        with self._lock:
+            nonce, aad = _parameters(
+                self._share, self._kind, self._version, self._next, len(plaintext)
+            )
+            # A provider failure poisons the version rather than permitting retries
+            # at the same index or silently creating a gap.
+            self._next += 1
+            try:
+                return self._cipher.encrypt(nonce, plaintext, aad)
+            except Exception:
+                self._next = _LIMIT
+                raise
 
     def __copy__(self):
         raise TypeError("encrypted object sealers cannot be copied")

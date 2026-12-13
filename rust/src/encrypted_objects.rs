@@ -99,6 +99,7 @@ pub(crate) struct ObjectSealer {
     kind: ObjectKind,
     key: Bytes32,
     next: u64,
+    owner_pid: u32,
 }
 
 impl ObjectSealer {
@@ -111,6 +112,7 @@ impl ObjectSealer {
             version,
             kind,
             next: 0,
+            owner_pid: std::process::id(),
         })
     }
 
@@ -119,6 +121,10 @@ impl ObjectSealer {
     }
 
     pub(crate) fn seal_next(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            std::process::id() == self.owner_pid,
+            "encrypted object sealer belongs to another process"
+        );
         let (nonce, aad) = parameters(
             &self.share,
             self.kind,
@@ -238,6 +244,7 @@ mod tests {
                 version,
                 kind,
                 next: item.index,
+                owner_pid: std::process::id(),
                 key: object_key(&secret, &share, kind, &version).unwrap(),
             };
             assert_eq!(sealer.seal_next(&plaintext).unwrap(), expected);

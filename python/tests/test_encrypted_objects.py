@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rustle_sync.encrypted_objects import (
@@ -87,3 +88,19 @@ class EncryptedObjectTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "invalid object piece position"):
             _parameters(share, ObjectKind.CONTENT, sealer.version, (1 << 64) - 1, 0)
+
+
+    def test_concurrent_sealing_assigns_each_position_once(self):
+        share = bytes([5]) * 32
+        secret = bytes([6]) * 32
+        kind = ObjectKind.CONTENT
+        sealer = ObjectSealer(secret, share, kind)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ciphertexts = list(pool.map(lambda _: sealer.seal_next(b"x"), range(64)))
+        self.assertEqual(len(set(ciphertexts)), 64)
+        cipher = _cipher(secret, share, kind, sealer.version)
+        expected = set()
+        for index in range(64):
+            nonce, aad = _parameters(share, kind, sealer.version, index, 1)
+            expected.add(cipher.encrypt(nonce, b"x", aad))
+        self.assertEqual(set(ciphertexts), expected)
