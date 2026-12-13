@@ -159,3 +159,31 @@ pub fn open_object(
     );
     Ok(())
 }
+
+/// Stage an immutable encrypted generation, sync it to disk, and publish
+/// its opaque name without replacing another generation. Only then may the
+/// caller commit a database reference. An error after publication can leave
+/// an unreferenced ciphertext object; it cannot remove a prior generation.
+pub fn seal_durable(
+    source: impl Read,
+    directory: &std::path::Path,
+    key: &VolumeKey,
+    purpose: Purpose,
+    object_id: &[u8; 32],
+    length: u64,
+) -> Result<[u8; 32]> {
+    use std::fs::File;
+    let mut stage = tempfile::Builder::new()
+        .prefix(".sealed-")
+        .tempfile_in(directory)?;
+    let generation = seal(source, stage.as_file_mut(), key, purpose, object_id, length)?;
+    stage.as_file().sync_all()?;
+    let target = directory.join(format!(
+        "{}.{}",
+        hex::encode(object_id),
+        hex::encode(generation)
+    ));
+    stage.persist_noclobber(target)?;
+    File::open(directory)?.sync_all()?;
+    Ok(generation)
+}

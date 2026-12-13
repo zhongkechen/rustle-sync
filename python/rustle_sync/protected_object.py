@@ -106,3 +106,32 @@ def open_object(source: BinaryIO, output: BinaryIO, key: VolumeKey,
         left -= size
     if source.read(1):
         raise ValueError("Trailing encrypted object data")
+
+
+def seal_durable(source, directory, key, purpose, object_id, length):
+    """Publish a ciphertext generation durably before committing a reference.
+
+    An error after publication can leave unreferenced ciphertext. It must not
+    remove an old generation or make it eligible for pruning.
+    """
+    from pathlib import Path
+    import tempfile
+
+    directory = Path(directory)
+    fd, path = tempfile.mkstemp(prefix=".sealed-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as stage:
+            generation = seal(source, stage, key, purpose, object_id, length)
+            stage.flush()
+            os.fsync(stage.fileno())
+        target = directory / (object_id.hex() + "." + generation.hex())
+        os.link(path, target)
+        Path(path).unlink()
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return generation
+    finally:
+        Path(path).unlink(missing_ok=True)

@@ -248,3 +248,38 @@ fn rollback_journal_has_no_plaintext_and_rollback_preserves_data() -> Result<()>
     assert!(!journal.exists());
     Ok(())
 }
+
+#[test]
+fn durable_object_publish_keeps_prior_generation_on_failure() -> Result<()> {
+    use rustle_sync::protected_object::{open_object, seal_durable, Purpose};
+    use std::fs::File;
+    let tmp = tempfile::tempdir()?;
+    let key = VolumeKey::generate()?;
+    let object_id = [2; 32];
+    let generation = seal_durable(
+        &b"first"[..],
+        tmp.path(),
+        &key,
+        Purpose::Archive,
+        &object_id,
+        5,
+    )?;
+    let target = tmp.path().join(format!(
+        "{}.{}",
+        hex::encode(object_id),
+        hex::encode(generation)
+    ));
+    assert!(seal_durable(&b"x"[..], tmp.path(), &key, Purpose::Archive, &object_id, 2).is_err());
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    let mut out = Vec::new();
+    open_object(
+        File::open(target)?,
+        &mut out,
+        &key,
+        Purpose::Archive,
+        &object_id,
+        &generation,
+    )?;
+    assert_eq!(out, b"first");
+    Ok(())
+}

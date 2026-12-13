@@ -35,3 +35,23 @@ class ProtectedObjectTests(unittest.TestCase):
             open_object(BytesIO(bad), BytesIO(), key, Purpose.PARTIAL, obj, ga)
         with self.assertRaises(ValueError):
             open_object(BytesIO(a.getvalue()), BytesIO(), key, Purpose.PARTIAL, obj, gb)
+
+    def test_durable_publish_keeps_prior_generation_on_short_read(self):
+        from pathlib import Path
+        import tempfile
+        from rustle_sync.protected_object import seal_durable
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            key = VolumeKey.generate()
+            obj = b"i" * 32
+            p = Purpose.ARCHIVE
+            gen = seal_durable(BytesIO(b"first"), root, key, p, obj, 5)
+            expected = root / (obj.hex() + "." + gen.hex())
+            with self.assertRaises(ValueError):
+                seal_durable(BytesIO(b"x"), root, key, p, obj, 2)
+            self.assertEqual(list(root.iterdir()), [expected])
+            output = BytesIO()
+            with expected.open("rb") as src:
+                open_object(src, output, key, p, obj, gen)
+            self.assertEqual(output.getvalue(), b"first")
