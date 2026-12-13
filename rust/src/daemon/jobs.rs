@@ -104,6 +104,10 @@ impl Job {
         Ok(hex::encode(ShareKey::parse(&self.key)?.share))
     }
 
+    pub(super) fn disk_key(&self) -> &str {
+        &self.key
+    }
+
     pub(super) fn active_on_disk(&self) -> bool {
         matches!(self.state, WORKING | SEEDING)
     }
@@ -145,13 +149,13 @@ impl Job {
             ),
             "unsupported transfer job state"
         );
-        job.key = ShareKey::parse(raw["key"].as_str().context("missing transfer share key")?)?.text;
+        let raw_key = raw["key"].as_str().context("missing transfer share key")?;
+        job.key = ShareKey::parse(raw_key)?.text;
+        ensure!(job.key == raw_key, "noncanonical transfer share key");
         ensure!(
-            Path::new(
-                raw["staging_path"]
-                    .as_str()
-                    .context("missing transfer stage")?
-            ) == job.disk_stage(storage),
+            raw["staging_path"]
+                .as_str()
+                .is_some_and(|path| { job.disk_stage(storage).as_os_str() == OsStr::new(path) }),
             "unexpected transfer staging directory"
         );
         job.name = raw["name"]

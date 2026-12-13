@@ -155,7 +155,7 @@ python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
 | [state_handoff.py](../e2e/state_handoff.py) | 标准共享的双向往返切换、锁竞争、身份、暂停状态、删除和重建、归档列表及中断续传 |
 | [state_feature_handoff.py](../e2e/state_feature_handoff.py) | F 密文副本、设备关联、任务、高级权限和诊断的双向切换。可重复指定 `--feature` 选择 `F`、`master`、`jobs`、`advanced` 或 `diagnostics`。 |
 
-无效数据卷测试还会检查：未支持 ADR 0005 的守护进程只接受明确标记为 `advanced`、版本为 1 的记录，拒绝未标记或不支持的高级共享状态。停机卷测试会比较拒绝前后的数据库与用户文件。
+无效数据卷测试还会检查：未支持 ADR 0005 的守护进程只接受明确标记为 `advanced`、版本为 1 的记录，拒绝未标记或不支持的高级共享状态。停机卷测试会比较拒绝前后的数据库与用户文件。测试也检查工作状态、方向、暂存目录或服务登记不符的传输任务会在启动写入前被拒绝，且暂存文件保持不变。
 
 ### 双向切换验收清单
 

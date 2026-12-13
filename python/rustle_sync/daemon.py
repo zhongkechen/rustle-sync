@@ -353,14 +353,27 @@ class Node:
         self.default_sync_level = int(store.setting("default_sync_level", 0))
         if self.default_sync_level not in (0, 1, 2):
             self.default_sync_level = 0
+        # Validate the entire job and service registration set before opening
+        # folders or doing startup writes/cleanup.
         for raw_job in store.jobs():
-            try:
-                rec = TransferJobRecord.from_dict(raw_job)
-                self.transfer_jobs[rec.id] = rec
-            except (TypeError, KeyError, ValueError):
-                log.warning("Skipping corrupt transfer job record")
+            rec = TransferJobRecord.from_disk(raw_job, store.directory)
+            self.transfer_jobs[rec.id] = rec
+        configs = {config.id: config for config in store.folders()}
+        for fid, folder_cfg in configs.items():
+            if not is_job_folder_id(fid):
+                continue
+            job = self.transfer_jobs.get(job_id_from_folder_id(fid))
+            if job is None:
+                raise ValueError("Missing persisted transfer job")
+            if folder_cfg.service is not True or folder_cfg.key != job.key:
+                raise ValueError("Unsupported transfer job registration")
+            if job.state in (JOB_STATE_WORKING, JOB_STATE_SEEDING) and folder_cfg.path != job.staging_path:
+                raise ValueError("Stored job folder path mismatch")
+        for job in self.transfer_jobs.values():
+            if job.state in (JOB_STATE_WORKING, JOB_STATE_SEEDING) and job_folder_id(job.id) not in configs:
+                raise ValueError("Active transfer job has no service registration")
         stale_job_folders = []
-        for folder_cfg in store.folders():
+        for folder_cfg in configs.values():
             if not folder_cfg.key:
                 folder_obj = self.advanced.load(folder_cfg)
                 if folder_obj is not None:

@@ -20,7 +20,7 @@ from .protocol import StandardKey
 from .share_links import MAX_LINK, encode_web_link
 from .tracker import format_host_port, parse_host_port
 
-from .state_contract import JOB_FIELDS, JOB_REQUIRED, read_record, write_record
+from .state_contract import JOB_FIELDS, JOB_REQUIRED, read_record, valid_folder_id, write_record
 
 JOB_FOLDER_PREFIX = "__job_"
 
@@ -91,6 +91,34 @@ class TransferJobRecord:
     def from_dict(cls, raw: dict) -> "TransferJobRecord":
         return cls(**read_record(raw, JOB_FIELDS, JOB_REQUIRED,
                                  arrays=("sources", "delivered_files", "hosts")))
+
+    @classmethod
+    def from_disk(cls, raw: dict, storage: Path) -> "TransferJobRecord":
+        job = cls.from_dict(raw)
+        if not valid_folder_id(job.id) or len(job.id) > 120:
+            raise ValueError("Invalid transfer job identifier")
+        if type(job.master) is not bool or type(job.job_type) is not int or job.job_type != (
+            JOB_TYPE_MASTER_SHARE_FILES if job.master else JOB_TYPE_SLAVE_SHARE_FILES
+        ):
+            raise ValueError("Unsupported transfer job type")
+        allowed = ((JOB_STATE_WAITING_COMMIT, JOB_STATE_SEEDING) if job.master else
+                   (JOB_STATE_WORKING, JOB_STATE_FINISHED))
+        if type(job.state) is not int or job.state not in (*allowed, JOB_STATE_EXPIRED, JOB_STATE_ERROR):
+            raise ValueError("Unsupported transfer job state")
+        stage = storage / ".TransferJobs" / job.id / ("staging" if job.master else "recv")
+        if job.staging_path != str(stage):
+            raise ValueError("Unexpected transfer staging directory")
+        if not isinstance(job.dest_path, str) or not (job.master or Path(job.dest_path).is_absolute()):
+            raise ValueError("Invalid transfer destination")
+        if not isinstance(job.name, str):
+            raise ValueError("Missing transfer job name")
+        if type(job.created_at) is not int or not -(1 << 63) <= job.created_at < (1 << 63):
+            raise ValueError("Invalid transfer creation timestamp")
+        if not isinstance(job.key, str):
+            raise ValueError("Missing transfer share key")
+        if StandardKey(job.key).key.decode("ascii") != job.key:
+            raise ValueError("Noncanonical transfer share key")
+        return job
 
 
 def encode_job_link(

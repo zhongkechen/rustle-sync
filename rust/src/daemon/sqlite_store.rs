@@ -214,15 +214,11 @@ impl SqliteStore {
         }
         let store = Self::open(storage)?;
         validate_advanced_rows(&store.db)?;
+        store.read_jobs()?;
         Ok(store)
     }
 
-    pub(super) fn load_v1(&self, defaults: Settings) -> Result<State> {
-        let advanced_ids: std::collections::BTreeSet<_> = self
-            .advanced_rows()?
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect();
+    fn read_jobs(&self) -> Result<std::collections::BTreeMap<String, Job>> {
         let mut jobs = std::collections::BTreeMap::new();
         let mut query = self.db.prepare("SELECT id,data FROM transfer_jobs")?;
         for result in query.query_map([], |row| {
@@ -232,6 +228,44 @@ impl SqliteStore {
             let job = Job::from_disk_state(&self.storage, &id, &serde_json::from_str(&raw)?)?;
             jobs.insert(id, job);
         }
+        let mut registered = std::collections::BTreeSet::new();
+        for (id, data) in self.folders::<Value>()? {
+            let Some(job_id) = id.strip_prefix("__job_") else {
+                continue;
+            };
+            let job = jobs.get(job_id).context("missing persisted transfer job")?;
+            ensure!(
+                data["id"].as_str() == Some(&id)
+                    && data["service"] == true
+                    && data["key"].as_str() == Some(job.disk_key()),
+                "unsupported transfer job registration"
+            );
+            if job.active_on_disk() {
+                let stage = job.disk_stage(&self.storage);
+                ensure!(
+                    stage
+                        .to_str()
+                        .is_some_and(|stage| data["path"].as_str() == Some(stage)),
+                    "stored job folder path mismatch"
+                );
+                registered.insert(job_id.to_owned());
+            }
+        }
+        ensure!(
+            jobs.iter()
+                .all(|(id, job)| !job.active_on_disk() || registered.contains(id)),
+            "active transfer job has no service registration"
+        );
+        Ok(jobs)
+    }
+
+    pub(super) fn load_v1(&self, defaults: Settings) -> Result<State> {
+        let advanced_ids: std::collections::BTreeSet<_> = self
+            .advanced_rows()?
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let jobs = self.read_jobs()?;
         let mut folders = std::collections::BTreeMap::new();
         let mut master = None;
         for (local_id, data) in self.folders::<Value>()? {

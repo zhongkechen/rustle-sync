@@ -223,7 +223,7 @@ python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
 | [state_handoff.py](../e2e/state_handoff.py) | Both round trips for standard shares, lock contention, identity, pause state, delete and recreate, archive listings and interrupted downloads |
 | [state_feature_handoff.py](../e2e/state_feature_handoff.py) | Both directions for F replicas, device linking, jobs, advanced permissions and diagnostics. Repeat `--feature` to select `F`, `master`, `jobs`, `advanced` or `diagnostics`. |
 
-The invalid-volume suite also checks that daemons without ADR 0005 support accept only records explicitly tagged `advanced` at version 1, and reject untagged or unsupported advanced share state. The stopped-volume fixture compares the database and the user file before and after refusal.
+The invalid-volume suite also checks that daemons without ADR 0005 support accept only records explicitly tagged `advanced` at version 1, and reject untagged or unsupported advanced share state. The stopped-volume fixture compares the database and the user file before and after refusal. The suite also verifies that invalid transfer job states, directions, stage paths and missing service registrations are rejected before startup writes, with staged files unchanged.
 
 ### Handoff checklist
 
