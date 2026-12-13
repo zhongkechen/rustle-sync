@@ -12,7 +12,7 @@ from sync_scenarios import wait_for, write
 
 
 class InvalidVolumeTests(DaemonTestCase):
-    def check_volume(self, sql, match, *, disconnect=False, settings_only=False):
+    def check_volume(self, sql, match, *, args=(), disconnect=False, settings_only=False):
         peer_command = self.peer_cli_command or self.command
         directions = [("target-writes", self.command, peer_command)]
         if peer_command != self.command:
@@ -41,7 +41,7 @@ class InvalidVolumeTests(DaemonTestCase):
 
                 # Corrupt one field on a stopped volume.
                 with closing(sqlite3.connect(db_path)) as db, db:
-                    self.assertEqual(db.execute(sql).rowcount, 1)
+                    self.assertEqual(db.execute(sql, args).rowcount, 1)
                 before = db_path.read_bytes()
                 node.command = reader
                 try:
@@ -80,6 +80,25 @@ class InvalidVolumeTests(DaemonTestCase):
                     self.assertEqual(database.read_bytes(), before)
                 else:
                     self.assertFalse(database.exists(), "refusal created a plaintext database")
+
+    def check_unsupported_advanced_record(self, raw):
+        self.check_volume(
+            "INSERT INTO advanced_shares (folder,data) "
+            "SELECT folder,? FROM files WHERE path=x'6f6e65'",
+            "unsupported stored advanced share protocol or version", args=(raw,),
+        )
+
+    @requires_version("rustle")
+    def test_refuses_unsupported_advanced_protocol(self):
+        self.check_unsupported_advanced_record(b"d8:protocol11:advanced-pq7:versioni1ee")
+
+    @requires_version("rustle")
+    def test_refuses_unsupported_advanced_unknown_protocol(self):
+        self.check_unsupported_advanced_record(b"d8:protocol7:unknown7:versioni1ee")
+
+    @requires_version("rustle")
+    def test_refuses_unsupported_advanced_version_only(self):
+        self.check_unsupported_advanced_record(b"d7:versioni1ee")
 
     @requires_version("rustle")
     def test_refuses_populated_v1_volume_without_peer_id(self):

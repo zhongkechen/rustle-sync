@@ -150,6 +150,27 @@ pub(crate) struct ArchiveRow {
     pub(crate) stamp: Vec<u8>,
 }
 
+pub(crate) fn decode_legacy_advanced_record(raw: &[u8]) -> Result<BValue> {
+    let record = decode(raw)?;
+    let fields = record
+        .map()
+        .context("Invalid stored advanced share record")?;
+    ensure!(
+        !fields.contains_key(b"protocol".as_slice()) && !fields.contains_key(b"version".as_slice()),
+        "Unsupported stored advanced share protocol or version"
+    );
+    Ok(record)
+}
+
+pub(crate) fn reject_tagged_advanced_rows(db: &Connection) -> Result<()> {
+    let mut query = db.prepare("SELECT data FROM advanced_shares")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        decode_legacy_advanced_record(&row.get::<_, Vec<u8>>(0)?)?;
+    }
+    Ok(())
+}
+
 pub(crate) struct SqliteStore {
     db: Connection,
     storage: PathBuf,
@@ -185,7 +206,9 @@ impl SqliteStore {
                 [json!(hex::encode(peer)).to_string()],
             )?;
         }
-        Self::open(storage)
+        let store = Self::open(storage)?;
+        reject_tagged_advanced_rows(&store.db)?;
+        Ok(store)
     }
 
     pub(super) fn load_v1(&self, defaults: Settings) -> Result<State> {
@@ -483,7 +506,11 @@ impl SqliteStore {
         })?;
         rows.map(|row| {
             let (id, config, data) = row?;
-            Ok((id, serde_json::from_str(&config)?, decode(&data)?))
+            Ok((
+                id,
+                serde_json::from_str(&config)?,
+                decode_legacy_advanced_record(&data)?,
+            ))
         })
         .collect()
     }

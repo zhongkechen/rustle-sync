@@ -65,6 +65,16 @@ class ArchivedFile:
     stamp: tuple[int, ...]
 
 
+def reject_tagged_advanced_rows(db):
+    """Reject records this implementation cannot preserve, before mutation."""
+    for (raw,) in db.execute("SELECT data FROM advanced_shares"):
+        record = decode(raw)
+        if not isinstance(record, dict):
+            raise ValueError("Invalid stored advanced share record")
+        if b"protocol" in record or b"version" in record:
+            raise ValueError("Unsupported stored advanced share protocol or version")
+
+
 class Store:
     def __init__(self, directory, *, initial_peer=None):
         self.directory = Path(directory).resolve()
@@ -107,6 +117,7 @@ class Store:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported shared state format (application_id={app_id}, version={version})")
+            reject_tagged_advanced_rows(self._db)
         except Exception:
             if hasattr(self, "_db"):
                 self._db.close()

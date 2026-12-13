@@ -347,3 +347,36 @@ fn missing_protected_peer_id_is_not_silently_replaced() -> Result<()> {
         .success());
     Ok(())
 }
+
+#[test]
+fn protected_open_refuses_unsupported_advanced_before_mutation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("test.sqlite");
+    let key = VolumeKey::generate()?;
+    {
+        let db = protected_db::create(&database, &key)?;
+        db.execute("INSERT INTO folders VALUES ('fixture', '{}')", [])?;
+        db.execute(
+            "INSERT INTO advanced_shares VALUES ('fixture', ?1)",
+            [b"d8:protocol11:advanced-pq7:versioni1ee".as_slice()],
+        )?;
+    }
+    let before = fs::read(&database)?;
+    let error = protected_db::open(&database, &key).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Unsupported stored advanced share"));
+    assert_eq!(fs::read(&database)?, before);
+    let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON").context("Missing SQLCipher Python")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_db_handoff.py");
+    let keyfile = tmp.path().join("synthetic.volume.key");
+    fs::write(&keyfile, key.wrap(&std::array::from_fn(|i| i as u8), None)?)?;
+    ensure!(Command::new(python)
+        .arg(fixture)
+        .arg("unsupported-advanced")
+        .arg(&database)
+        .arg(&keyfile)
+        .status()?
+        .success());
+    Ok(())
+}

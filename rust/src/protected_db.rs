@@ -6,7 +6,7 @@ use openssl::rand::rand_bytes;
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
 
-use crate::volume_key::VolumeKey;
+use crate::{daemon::sqlite_store::reject_tagged_advanced_rows, volume_key::VolumeKey};
 
 const SCHEMA: &str = include_str!("daemon/storage_schema.sql");
 const APPLICATION_ID: i64 = 0x52534c53;
@@ -70,6 +70,7 @@ fn create_with_identity(
 pub fn open(path: &Path, key: &VolumeKey) -> Result<Connection> {
     let db = connect(path, key)?;
     validate(&db)?;
+    reject_tagged_advanced_rows(&db)?;
     Ok(db)
 }
 

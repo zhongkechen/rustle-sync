@@ -155,6 +155,8 @@ python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
 | [state_handoff.py](../e2e/state_handoff.py) | 标准共享的双向往返切换、锁竞争、身份、暂停状态、删除和重建、归档列表及中断续传 |
 | [state_feature_handoff.py](../e2e/state_feature_handoff.py) | F 密文副本、设备关联、任务、高级权限和诊断的双向切换。可重复指定 `--feature` 选择 `F`、`master`、`jobs`、`advanced` 或 `diagnostics`。 |
 
+无效数据卷测试还会检查：未支持 ADR 0005 的守护进程须拒绝带协议标签的高级共享状态，不得按旧格式打开。停机卷测试会比较拒绝前后的数据库与用户文件。
+
 ### 双向切换验收清单
 
 1. 记录两个构建的提交版本、操作系统、文件系统和共享类型。切换前，先分别检查两端写入的数据。
