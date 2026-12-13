@@ -40,11 +40,22 @@ All three sync files between peers without requiring central cloud storage. They
 
 ### Installation
 
-Requires Python 3.10 or newer. From the repository root:
+Requires Python 3.10 or newer on Linux or macOS. From the repository root:
 
 ```sh
 python3 -m pip install ./python
 ```
+
+### macOS App (Apple Silicon / M-series only)
+
+Rustle Sync supports macOS on Apple Silicon (M1/M2/M3/M4, `arm64`) with native FSEvents file change notifications. To build a standalone `.dmg` installer containing `Rustle Sync.app` (menu bar launcher + native `rustle-sync` CLI) on an Apple Silicon Mac:
+
+```sh
+brew install openssl@3
+bash packaging/macos/build-dmg.sh
+```
+
+The script outputs `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. Drag `Rustle Sync.app` to `Applications`; the bundled CLI is also available at `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`. GitHub Releases also attach the Apple Silicon `.dmg` built by the `macOS DMG (Apple Silicon)` workflow.
 
 ### Daemon Mode
 

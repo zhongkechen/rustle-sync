@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, Permissions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -98,17 +98,70 @@ pub(crate) struct Stamp {
     ctime_ns: i64,
 }
 
-pub(crate) fn stamp(status: &Metadata) -> Stamp {
-    Stamp {
-        size: status.size(),
-        dev: status.dev(),
-        ino: status.ino(),
-        mode: status.mode(),
-        mtime: status.mtime(),
-        mtime_ns: status.mtime_nsec(),
-        ctime: status.ctime(),
-        ctime_ns: status.ctime_nsec(),
+pub(crate) struct EntryMeta(unix::Stat);
+
+impl EntryMeta {
+    pub(crate) fn is_file(&self) -> bool {
+        (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32
     }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+    }
+
+    pub(crate) fn is_symlink(&self) -> bool {
+        (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFLNK as u32
+    }
+
+    pub(crate) fn mode(&self) -> u32 {
+        self.0.st_mode as u32
+    }
+
+    pub(crate) fn mtime(&self) -> i64 {
+        self.0.st_mtime as i64
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.0.st_size as u64
+    }
+}
+
+pub(crate) trait MetadataLike {
+    fn to_stamp(&self) -> Stamp;
+}
+
+impl MetadataLike for Metadata {
+    fn to_stamp(&self) -> Stamp {
+        Stamp {
+            size: self.size(),
+            dev: self.dev(),
+            ino: self.ino(),
+            mode: self.mode(),
+            mtime: self.mtime(),
+            mtime_ns: self.mtime_nsec(),
+            ctime: self.ctime(),
+            ctime_ns: self.ctime_nsec(),
+        }
+    }
+}
+
+impl MetadataLike for EntryMeta {
+    fn to_stamp(&self) -> Stamp {
+        Stamp {
+            size: self.0.st_size as u64,
+            dev: self.0.st_dev as u64,
+            ino: self.0.st_ino as u64,
+            mode: self.0.st_mode as u32,
+            mtime: self.0.st_mtime as i64,
+            mtime_ns: self.0.st_mtime_nsec as i64,
+            ctime: self.0.st_ctime as i64,
+            ctime_ns: self.0.st_ctime_nsec as i64,
+        }
+    }
+}
+
+pub(crate) fn stamp(status: &impl MetadataLike) -> Stamp {
+    status.to_stamp()
 }
 
 impl Stamp {
@@ -619,7 +672,7 @@ impl Folder {
     pub(crate) fn inspect_import_path(
         &self,
         path: &RelativePath,
-    ) -> Result<Option<(Metadata, Option<Vec<u8>>)>> {
+    ) -> Result<Option<(EntryMeta, Option<Vec<u8>>)>> {
         let (parent, name) = match self.parent(path, false) {
             Ok(location) => location,
             Err(error) if missing_parent(&error) => return Ok(None),
@@ -629,11 +682,7 @@ impl Folder {
             .status(name)?
             .map(|status| -> Result<_> {
                 let target = if status.is_symlink() {
-                    Some(
-                        fs::read_link(parent.path(name))?
-                            .into_os_string()
-                            .into_vec(),
-                    )
+                    Some(parent.read_link(name)?)
                 } else {
                     None
                 };
@@ -982,7 +1031,7 @@ impl Folder {
         }
         if (!read_only || initial.is_some() && !self.preferences().overwrite)
             && initial != previous.and_then(|record| record.stamp).or(baseline)
-            && !status.as_ref().is_some_and(Metadata::is_dir)
+            && !status.as_ref().is_some_and(EntryMeta::is_dir)
         {
             return Ok(None);
         }
@@ -1067,9 +1116,7 @@ impl Folder {
         cache: &Pieces,
     ) -> Result<()> {
         let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rustle-sync-")
-            .tempfile_in(opened_parent.proc_path())?;
+        let mut temporary = opened_parent.create_temp(".rustle-sync-")?;
         crate::transfer::assemble(
             cache,
             &plan.entry,
@@ -1097,9 +1144,9 @@ impl Folder {
             }
         }
         if plan.initial.is_some() {
-            temporary.persist(parent.path(name))?;
+            temporary.persist(&parent, name)?;
         } else {
-            temporary.persist_noclobber(parent.path(name))?;
+            temporary.persist_noclobber(&parent, name)?;
         }
         let committed = parent.status(name)?.as_ref().map(stamp);
         self.record(&mut index, plan, committed, Some(info))
@@ -1193,7 +1240,7 @@ impl Folder {
             let child = parent.child(name, true)?;
             metadata(&child.0, &plan.logical, true)?;
         } else {
-            if status.as_ref().is_some_and(Metadata::is_dir) {
+            if status.as_ref().is_some_and(EntryMeta::is_dir) {
                 unix::unlinkat(&parent.0, name_os, unix::AtFlags::REMOVEDIR)?;
             }
             if kind == 3 {
@@ -1208,15 +1255,13 @@ impl Folder {
                     return Err(error.into());
                 }
             } else {
-                let temporary = tempfile::Builder::new()
-                    .prefix(".rustle-sync-")
-                    .tempfile_in(parent.proc_path())?;
+                let temporary = parent.create_temp(".rustle-sync-")?;
                 metadata(temporary.as_file(), &plan.logical, false)?;
                 temporary.as_file().sync_all()?;
                 if plan.initial.is_some() {
-                    temporary.persist(parent.path(name))?;
+                    temporary.persist(&parent, name)?;
                 } else {
-                    temporary.persist_noclobber(parent.path(name))?;
+                    temporary.persist_noclobber(&parent, name)?;
                 }
             }
         }
@@ -1300,21 +1345,164 @@ impl OpenDirectory {
         Ok(file)
     }
 
-    // The descriptor pins the directory while the caller inspects an entry
-    // or stages an atomic file replacement on the same filesystem.
-    pub(crate) fn proc_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    pub(crate) fn read_dir(&self) -> Result<Vec<Vec<u8>>> {
+        let fd = unix::openat(
+            &self.0,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut names = Vec::new();
+        for entry in unix::Dir::new(fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(name.to_vec());
+            }
+        }
+        Ok(names)
     }
 
-    pub(crate) fn path(&self, name: &[u8]) -> PathBuf {
-        self.proc_path().join(OsStr::from_bytes(name))
-    }
-
-    fn status(&self, name: &[u8]) -> Result<Option<Metadata>> {
-        match fs::symlink_metadata(self.path(name)) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+    pub(crate) fn status(&self, name: &[u8]) -> Result<Option<EntryMeta>> {
+        match unix::statat(
+            &self.0,
+            OsStr::from_bytes(name),
+            unix::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => Ok(Some(EntryMeta(stat))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn read_link(&self, name: &[u8]) -> Result<Vec<u8>> {
+        Ok(unix::readlinkat(&self.0, OsStr::from_bytes(name), Vec::new())?.into_bytes())
+    }
+
+    pub(crate) fn remove_file(&self, name: &[u8]) -> Result<()> {
+        unix::unlinkat(&self.0, OsStr::from_bytes(name), unix::AtFlags::empty())?;
+        Ok(())
+    }
+
+    pub(crate) fn create_temp(&self, prefix: &str) -> Result<DirTempFile> {
+        let dir = self.0.try_clone()?.into();
+        for _ in 0..16 {
+            let name = OsString::from(format!("{prefix}{}.tmp", hex::encode(random::<12>())));
+            match unix::openat(
+                &self.0,
+                &name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(fd) => {
+                    return Ok(DirTempFile {
+                        dir,
+                        name,
+                        file: Some(File::from(fd)),
+                        persisted: false,
+                    });
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!("could not create temporary file in directory")
+    }
+
+    pub(crate) fn save(&self, name: &[u8], value: &[u8]) -> Result<()> {
+        let mut temporary = self.create_temp(".rustle-sync-")?;
+        temporary.write_all(value)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(self, name)?;
+        self.0.sync_all()?;
+        Ok(())
+    }
+}
+
+pub(crate) struct DirPersistError {
+    pub(crate) file: DirTempFile,
+    pub(crate) error: io::Error,
+}
+
+impl std::fmt::Display for DirPersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to persist temporary file: {}", self.error)
+    }
+}
+
+impl std::error::Error for DirPersistError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+pub(crate) struct DirTempFile {
+    dir: OwnedFd,
+    name: OsString,
+    file: Option<File>,
+    persisted: bool,
+}
+
+impl DirTempFile {
+    pub(crate) fn as_file(&self) -> &File {
+        self.file.as_ref().expect("temporary file active")
+    }
+
+    pub(crate) fn as_file_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("temporary file active")
+    }
+
+    pub(crate) fn persist(mut self, target_dir: &OpenDirectory, target: &[u8]) -> Result<File> {
+        unix::renameat(
+            &self.dir,
+            &self.name,
+            &target_dir.0,
+            OsStr::from_bytes(target),
+        )?;
+        self.persisted = true;
+        Ok(self.file.take().expect("temporary file active"))
+    }
+
+    pub(crate) fn persist_noclobber(
+        mut self,
+        target_dir: &OpenDirectory,
+        target: &[u8],
+    ) -> std::result::Result<File, DirPersistError> {
+        let target = OsStr::from_bytes(target);
+        match unix::linkat(
+            &self.dir,
+            &self.name,
+            &target_dir.0,
+            target,
+            unix::AtFlags::empty(),
+        ) {
+            Ok(()) => {
+                let _ = unix::unlinkat(&self.dir, &self.name, unix::AtFlags::empty());
+                self.persisted = true;
+                Ok(self.file.take().expect("temporary file active"))
+            }
+            Err(error) => Err(DirPersistError {
+                file: self,
+                error: io::Error::from(error),
+            }),
+        }
+    }
+}
+
+impl Write for DirTempFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.as_file_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.as_file_mut().flush()
+    }
+}
+
+impl Drop for DirTempFile {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = unix::unlinkat(&self.dir, &self.name, unix::AtFlags::empty());
         }
     }
 }
@@ -1330,8 +1518,7 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn walk(&mut self, dir: &OpenDirectory, prefix: &mut RelativePath) -> Result<()> {
-        for item in fs::read_dir(dir.proc_path())? {
-            let name = item?.file_name().into_vec();
+        for name in dir.read_dir()? {
             if !visible_name(&name) {
                 continue;
             }
@@ -1388,7 +1575,7 @@ impl Scan<'_> {
         self.folder.version(&mut main, previous, status.mtime())?;
         let mut info = None;
         if status.is_symlink() {
-            let target = fs::read_link(dir.path(name))?.into_os_string().into_vec();
+            let target = dir.read_link(name)?;
             if !safe_link(&target) {
                 return Ok(());
             }

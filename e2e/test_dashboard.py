@@ -8,12 +8,28 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import unittest
 
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from http_helpers import raw_request, wait_until
 from profiles import requires_version
+
+
+def _find_chromium():
+    for name in ("chromium", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    if sys.platform == "darwin":
+        for candidate in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
 
 
 class DashboardTests(DaemonTestCase):
@@ -144,7 +160,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(len(listing["folders"]), 1)
         self.assertEqual(len(listing["disconnectedfolders"]), 1)
 
-    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
     @requires_version("rustle", feature="web")
     def test_headless_chromium_renders_live_dashboard_without_csp_or_js_errors(self):
         node = self.start_node("browser", device_name="ChromiumSmokeNode")
@@ -159,14 +175,14 @@ class DashboardTests(DaemonTestCase):
         result = subprocess.run(
             [
                 "node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-                shutil.which("chromium"), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/",
+                _find_chromium(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/",
                 "ChromiumSmokeNode", "docs_gh", "vault_def", "G · SHA-256 读写", "D · 加密读写",
             ],
             capture_output=True, text=True, timeout=55, env=env,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
-    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
     @requires_version("rustle", feature="advanced")
     def test_headless_chromium_advanced_share_membership_lifecycle(self):
         owner = self.start_node("advanced-owner", folder_rescan_interval=0.25)
@@ -186,7 +202,7 @@ class DashboardTests(DaemonTestCase):
                "XDG_CACHE_HOME": str(profile), "RUSTLE_ADVANCED_BROWSER_CASE": json.dumps(settings)}
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             shutil.which("chromium"), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
+             _find_chromium(), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
             capture_output=True, text=True, timeout=85, env=env,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)

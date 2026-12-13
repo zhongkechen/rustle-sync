@@ -13,13 +13,16 @@ permissions:
 
 jobs:
   test:
-    name: Implementation suite (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-24.04
+    name: Implementation suite (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.14']
+        include:
+          - {os: ubuntu-24.04, python-version: '3.10'}
+          - {os: ubuntu-24.04, python-version: '3.14'}
+          - {os: macos-15, python-version: '3.12'}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,9 +54,13 @@ jobs:
           PY
 
   compatibility:
-    name: E2E / python → python (installed wheel)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    name: E2E / ${{ matrix.os }} / python → python (installed wheel)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,6 +68,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Configure OpenSSL 3 on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -x "$openssl_dir/bin/openssl" ]]; then
+            brew install openssl@3
+            openssl_dir="$(brew --prefix openssl@3)"
+          fi
+          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
       - name: Build and install the wheel in a fresh environment
         shell: bash
         run: |
@@ -74,7 +91,16 @@ jobs:
           if command -v chromium >/dev/null; then
             chromium --version
           else
-            browser="$(command -v google-chrome)"
+            browser=""
+            if command -v google-chrome >/dev/null; then
+              browser="$(command -v google-chrome)"
+            elif [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
+              browser="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            fi
+            if [[ -z "$browser" ]]; then
+              echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
+              exit 1
+            fi
             "$browser" --version
             mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
             ln -s "$browser" "$RUNNER_TEMP/rustle-ci-bin/chromium"

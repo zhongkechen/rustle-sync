@@ -40,11 +40,22 @@ Rustle Sync 是一个开源的点对点（P2P）文件同步工具。它能在�
 
 ### 安装
 
-需要 Python 3.10 或以上版本。从仓库根目录执行：
+需要 Linux 或 macOS 上的 Python 3.10 或以上版本。从仓库根目录执行：
 
 ```sh
 python3 -m pip install ./python
 ```
+
+### macOS 应用（仅支持 M 系列处理器）
+
+Rustle Sync 支持 Apple Silicon（M1/M2/M3/M4，`arm64`）架构的 macOS，并通过原生 FSEvents 提供文件变更通知。在 M 系列 Mac 上可构建独立的 `.dmg` 安装包（包含菜单栏应用 `Rustle Sync.app` 与原生 `rustle-sync` 命令行程序）：
+
+```sh
+brew install openssl@3
+bash packaging/macos/build-dmg.sh
+```
+
+脚本会在 `dist/` 下生成 `rustle-sync-<version>-macos-arm64.dmg` 及 `.sha256` 校验文件。将 `Rustle Sync.app` 拖入「应用程序」即可使用；内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。发布 GitHub Release 时，`macOS DMG (Apple Silicon)` workflow 也会自动构建并上传该 `.dmg` 安装包。
 
 ### 守护进程模式
 

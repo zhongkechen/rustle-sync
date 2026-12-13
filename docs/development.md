@@ -35,10 +35,10 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
-Run commands from the repository root on Linux with Python 3.10 or later.
+Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
-Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
+Chromium (or Google Chrome) and Node.js. The advanced-sharing disk contract uses OpenSSL 3 (`brew install openssl@3` on macOS).
 
 | Goal | Entry point |
 | --- | --- |

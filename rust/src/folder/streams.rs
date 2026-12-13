@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
 
 use anyhow::{ensure, Context, Result};
-use rustix::fs::{self as unix, MemfdFlags, XattrFlags};
+#[cfg(target_os = "linux")]
+use rustix::fs::MemfdFlags;
+use rustix::fs::{self as unix, XattrFlags};
 use rustix::io::Errno;
 
 use crate::bencode::{bytes, dict, int, Value};
@@ -105,11 +107,23 @@ impl StreamRules {
     }
 }
 
+fn is_missing_attr(err: Errno) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        err == Errno::from_raw_os_error(libc::ENOATTR) || err == Errno::NODATA
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        err == Errno::NODATA
+    }
+}
+
 fn unavailable(err: Errno) -> bool {
-    matches!(
-        err,
-        Errno::NOENT | Errno::NODATA | Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM
-    )
+    is_missing_attr(err)
+        || matches!(
+            err,
+            Errno::NOENT | Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM
+        )
 }
 
 fn attribute(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -160,10 +174,11 @@ pub(super) fn confirms_attribute_absence(
     let Ok(file) = directory.open_file(file_name) else {
         return Ok(false);
     };
-    Ok(matches!(
-        query(&file, std::ffi::OsStr::from_bytes(attribute)),
-        Ok(0) | Err(Errno::NODATA)
-    ))
+    Ok(match query(&file, std::ffi::OsStr::from_bytes(attribute)) {
+        Ok(0) => true,
+        Err(error) => is_missing_attr(error),
+        _ => false,
+    })
 }
 
 fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>> {
@@ -184,7 +199,10 @@ fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>> {
 }
 
 fn data_file(data: &[u8]) -> Result<(File, Stamp)> {
+    #[cfg(target_os = "linux")]
     let mut file = File::from(unix::memfd_create("rustle-xattr", MemfdFlags::CLOEXEC)?);
+    #[cfg(not(target_os = "linux"))]
+    let mut file = tempfile::tempfile()?;
     file.write_all(data)?;
     let snapshot = stamp(&file.metadata()?);
     Ok((file, snapshot))
@@ -380,7 +398,8 @@ impl Folder {
             }
         } else {
             match unix::fremovexattr(&current.parent, name) {
-                Ok(()) | Err(Errno::NODATA) => (None, None),
+                Ok(()) => (None, None),
+                Err(error) if is_missing_attr(error) => (None, None),
                 Err(error) if unavailable(error) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }

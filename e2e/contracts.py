@@ -135,8 +135,9 @@ def lan_discovery_contract(target, peer, timeout):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind((LOOPBACK, 0))
         port = probe.getsockname()[1]
+    lan_mode = 1 if sys.platform == "darwin" else 2
     for node in (target, peer):
-        node.config.update(lan_discovery=True, lan_port=port, lan_discovery_mode=2,
+        node.config.update(lan_discovery=True, lan_port=port, lan_discovery_mode=lan_mode,
                            bind_interface=LOOPBACK)
         node.start(timeout)
 

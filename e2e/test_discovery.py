@@ -5,6 +5,7 @@
 import hashlib
 import json
 import socket
+import sys
 
 from client_adapters import HTTP, LOOPBACK
 from compat import allocate_ports
@@ -56,8 +57,9 @@ class DiscoveryTests(DaemonTestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind((LOOPBACK, 0))
             lan_port = probe.getsockname()[1]
+        lan_mode = 1 if sys.platform == "darwin" else 2
         config = {"lan_discovery": True, "lan_port": lan_port,
-                  "lan_discovery_mode": 2, "bind_interface": LOOPBACK}
+                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
         owner = self.start_node("advanced-lan-owner", **config)
         member = self.start_node("advanced-lan-member", command=self.peer_cli_command, **config)
         self.check_advanced_discovery(owner, member, tracker=False)
@@ -179,8 +181,9 @@ class DiscoveryTests(DaemonTestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind((LOOPBACK, 0))
             lan_port = probe.getsockname()[1]
+        lan_mode = 1 if sys.platform == "darwin" else 2
         config = {"lan_discovery": True, "lan_port": lan_port,
-                  "lan_discovery_mode": 2, "bind_interface": LOOPBACK}
+                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
         sender = self.start_node("lan-sender", **config)
         receiver = self.start_node("lan-receiver", **config)
         (sender.share / "discovered.txt").write_bytes(b"found over udp lan")

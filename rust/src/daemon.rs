@@ -829,11 +829,11 @@ impl Node {
     }
 
     fn watch_network(self: Arc<Self>, interval: Duration) {
-        let mut routes = fs::read("/proc/net/route").ok();
+        let mut routes = route_snapshot();
         while !self.stopping.load(Ordering::Acquire) {
             thread::sleep(interval);
             let snapshot = crate::lan::interfaces();
-            let current_routes = fs::read("/proc/net/route").ok();
+            let current_routes = route_snapshot();
             let mut current = self.network.lock().unwrap();
             if *current != snapshot || routes != current_routes {
                 *current = snapshot;
@@ -2579,4 +2579,19 @@ pub fn serve(options: Options) -> Result<()> {
         let _ = mapping.join();
     }
     result
+}
+
+fn route_snapshot() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read("/proc/net/route").ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        nat::default_gateway().map(|ip| ip.octets().to_vec())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
 }

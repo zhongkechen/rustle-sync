@@ -3,6 +3,7 @@
 """IPv4 and IPv6 LAN announcements for standard shares."""
 
 from contextlib import suppress
+import ctypes
 import fcntl
 import ipaddress
 import logging
@@ -10,6 +11,7 @@ from pathlib import Path
 import select
 import socket
 import struct
+import sys
 import time
 
 from .codec import decode, encode
@@ -24,6 +26,101 @@ MODE_MULTICAST = 1
 MODE_BROADCAST = 2
 MODE_BOTH = 3
 log = logging.getLogger(__name__)
+
+
+class _DarwinSockAddr(ctypes.Structure):
+    _fields_ = [
+        ("sa_len", ctypes.c_uint8),
+        ("sa_family", ctypes.c_uint8),
+        ("sa_data", ctypes.c_char * 14),
+    ]
+
+
+class _DarwinSockAddrIn(ctypes.Structure):
+    _fields_ = [
+        ("sin_len", ctypes.c_uint8),
+        ("sin_family", ctypes.c_uint8),
+        ("sin_port", ctypes.c_uint16),
+        ("sin_addr", ctypes.c_ubyte * 4),
+        ("sin_zero", ctypes.c_char * 8),
+    ]
+
+
+class _DarwinSockAddrIn6(ctypes.Structure):
+    _fields_ = [
+        ("sin6_len", ctypes.c_uint8),
+        ("sin6_family", ctypes.c_uint8),
+        ("sin6_port", ctypes.c_uint16),
+        ("sin6_flowinfo", ctypes.c_uint32),
+        ("sin6_addr", ctypes.c_ubyte * 16),
+        ("sin6_scope_id", ctypes.c_uint32),
+    ]
+
+
+class _DarwinIfAddrs(ctypes.Structure):
+    pass
+
+
+_DarwinIfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_DarwinIfAddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.POINTER(_DarwinSockAddr)),
+    ("ifa_netmask", ctypes.POINTER(_DarwinSockAddr)),
+    ("ifa_dstaddr", ctypes.POINTER(_DarwinSockAddr)),
+    ("ifa_data", ctypes.c_void_p),
+]
+
+_DARWIN_IFF_UP = 0x1
+_DARWIN_IFF_BROADCAST = 0x2
+
+
+def _darwin_ifaddrs():
+    """Return `(ipv4_entries, ipv6_entries)` using macOS `getifaddrs`."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.getifaddrs.argtypes = (ctypes.POINTER(ctypes.POINTER(_DarwinIfAddrs)),)
+    libc.getifaddrs.restype = ctypes.c_int
+    libc.freeifaddrs.argtypes = (ctypes.POINTER(_DarwinIfAddrs),)
+    libc.freeifaddrs.restype = None
+
+    head = ctypes.POINTER(_DarwinIfAddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        return [], []
+    ipv4 = []
+    ipv6 = []
+    try:
+        current = head
+        while current:
+            item = current.contents
+            current = item.ifa_next
+            if not (item.ifa_flags & _DARWIN_IFF_UP) or not item.ifa_name or not item.ifa_addr:
+                continue
+            name = item.ifa_name.decode("ascii", errors="ignore")
+            family = item.ifa_addr.contents.sa_family
+            if family == socket.AF_INET:
+                addr_in = ctypes.cast(item.ifa_addr, ctypes.POINTER(_DarwinSockAddrIn)).contents
+                addr_bytes = bytes(addr_in.sin_addr)
+                bcast_bytes = None
+                if (item.ifa_flags & _DARWIN_IFF_BROADCAST) and item.ifa_dstaddr:
+                    if item.ifa_dstaddr.contents.sa_family == socket.AF_INET:
+                        dst = ctypes.cast(item.ifa_dstaddr, ctypes.POINTER(_DarwinSockAddrIn)).contents
+                        bcast_bytes = bytes(dst.sin_addr)
+                ipv4.append((name, addr_bytes, bcast_bytes))
+            elif family == socket.AF_INET6:
+                addr_in6 = ctypes.cast(item.ifa_addr, ctypes.POINTER(_DarwinSockAddrIn6)).contents
+                raw = bytearray(addr_in6.sin6_addr)
+                # macOS embeds the KAME scope index in bytes 2..4 of link-local/interface-local IPv6.
+                if raw[0] == 0xFE and (raw[1] & 0xC0) == 0x80:
+                    raw[2] = 0
+                    raw[3] = 0
+                try:
+                    if_index = socket.if_nametoindex(name)
+                except OSError:
+                    continue
+                ipv6.append((ipaddress.IPv6Address(bytes(raw)), if_index, name))
+    finally:
+        libc.freeifaddrs(head)
+    return ipv4, ipv6
 
 
 def _iface_addr(sock, ifname, request):
@@ -70,14 +167,36 @@ def _proc_if_inet6(path: str | Path = "/proc/net/if_inet6"):
         yield addr, if_index, parts[5]
 
 
+def _system_ipv6_interfaces():
+    if sys.platform == "darwin":
+        _, ipv6 = _darwin_ifaddrs()
+        return ipv6
+    return list(_proc_if_inet6())
+
+
+def _loopback_if_index():
+    for name in ("lo", "lo0"):
+        with suppress(OSError):
+            return socket.if_nametoindex(name)
+    return None
+
+
 def resolve_bind_interface(bind_interface, sock=None):
-    """Resolve `bind_interface` (IPv4 literal or Linux interface name) to packed 4-byte IPv4."""
+    """Resolve `bind_interface` (IPv4 literal or interface name) to packed 4-byte IPv4."""
     if not bind_interface:
         return None
     try:
         return ipaddress.IPv4Address(bind_interface).packed
     except ValueError:
         pass
+    if sys.platform == "darwin":
+        if bind_interface in ("lo", "lo0"):
+            return socket.inet_aton("127.0.0.1")
+        ipv4, _ = _darwin_ifaddrs()
+        for name, addr_bytes, _ in ipv4:
+            if name == bind_interface:
+                return addr_bytes
+        raise ValueError(f"Unknown or unconfigured IPv4 interface: {bind_interface!r}")
     owned = sock is None
     if owned:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -92,7 +211,7 @@ def resolve_bind_interface(bind_interface, sock=None):
 
 
 def resolve_bind_interface6(bind_interface):
-    """Resolve `bind_interface` (IPv6 literal or Linux interface name) to `(ipv6_str, if_index)`."""
+    """Resolve `bind_interface` (IPv6 literal or interface name) to `(ipv6_str, if_index)`."""
     if not bind_interface:
         return None
     clean = bind_interface.strip().strip("[]")
@@ -110,17 +229,18 @@ def resolve_bind_interface6(bind_interface):
                 return str(target), socket.if_nametoindex(scope_name)
             except OSError:
                 pass
-        for addr, if_index, _ in _proc_if_inet6():
+        for addr, if_index, _ in _system_ipv6_interfaces():
             if addr == target:
                 return str(target), if_index
         if target.is_loopback:
-            with suppress(OSError):
-                return str(target), socket.if_nametoindex("lo")
+            idx = _loopback_if_index()
+            if idx is not None:
+                return str(target), idx
         raise ValueError(f"Unknown or unconfigured IPv6 address: {bind_interface!r}")
 
-    allow_lo = clean == "lo"
-    for addr, if_index, if_name in _proc_if_inet6():
-        if if_name == clean and _is_usable_ipv6(addr, allow_loopback=allow_lo):
+    allow_lo = clean in ("lo", "lo0")
+    for addr, if_index, if_name in _system_ipv6_interfaces():
+        if (if_name == clean or (allow_lo and addr.is_loopback)) and _is_usable_ipv6(addr, allow_loopback=allow_lo):
             return str(addr), if_index
     return None
 
@@ -153,6 +273,33 @@ def validate_bind_interface(bind_interface):
 
 def interfaces(sock, *, bind_interface=None):
     """Return `(ipv4_bytes, broadcast_str)` pairs for LAN discovery interfaces."""
+    if sys.platform == "darwin":
+        ipv4, _ = _darwin_ifaddrs()
+        if bind_interface:
+            try:
+                bound = resolve_bind_interface(bind_interface, sock)
+            except ValueError:
+                return []
+            if ipaddress.IPv4Address(bound).is_loopback:
+                return [(bound, "127.255.255.255")]
+            bcast = None
+            for _, addr_bytes, raw_bcast in ipv4:
+                if addr_bytes == bound:
+                    if raw_bcast and raw_bcast != bytes(4):
+                        bcast = socket.inet_ntoa(raw_bcast)
+                    break
+            return [(bound, bcast or "255.255.255.255")]
+
+        entries = []
+        seen = set()
+        for _, addr_bytes, raw_bcast in ipv4:
+            if addr_bytes in seen or not _is_usable_ipv4(addr_bytes):
+                continue
+            seen.add(addr_bytes)
+            bcast = socket.inet_ntoa(raw_bcast) if raw_bcast and raw_bcast != bytes(4) else "255.255.255.255"
+            entries.append((addr_bytes, bcast))
+        return entries or [(socket.inet_aton("127.0.0.1"), "127.255.255.255")]
+
     if bind_interface:
         try:
             bound = resolve_bind_interface(bind_interface, sock)
@@ -199,7 +346,7 @@ def interfaces6(*, bind_interface=None):
 
     entries = []
     seen_ifaces = set()
-    for addr, if_index, _ in _proc_if_inet6():
+    for addr, if_index, _ in _system_ipv6_interfaces():
         if if_index in seen_ifaces or not _is_usable_ipv6(addr):
             continue
         seen_ifaces.add(if_index)

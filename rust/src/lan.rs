@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use rustix::net::{self, sockopt, AddressFamily, SocketFlags, SocketType};
+use rustix::net::{self, sockopt, AddressFamily, SocketType};
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value};
 use crate::wire::PeerId;
@@ -56,10 +56,67 @@ pub(crate) fn interfaces() -> BTreeSet<(String, IpAddr)> {
     addresses
 }
 
+fn open_dgram_socket(family: AddressFamily) -> Result<OwnedFd> {
+    let fd = net::socket(family, SocketType::DGRAM, None)?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    Ok(fd)
+}
+
+fn ipv6_interfaces(interface: Option<&str>) -> BTreeSet<(u32, bool)> {
+    let mut head = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return BTreeSet::new();
+    }
+    let wanted = interface.map(|value| value.trim().trim_matches(|c| c == '[' || c == ']'));
+    let mut current = head;
+    let mut result = BTreeSet::new();
+    unsafe {
+        while let Some(item) = current.as_ref() {
+            current = item.ifa_next;
+            if item.ifa_flags & libc::IFF_UP as u32 == 0 || item.ifa_name.is_null() {
+                continue;
+            }
+            let Some(address) = item.ifa_addr.as_ref() else {
+                continue;
+            };
+            if i32::from(address.sa_family) != libc::AF_INET6 {
+                continue;
+            }
+            let addr6 = &*item.ifa_addr.cast::<libc::sockaddr_in6>();
+            let ip = Ipv6Addr::from(addr6.sin6_addr.s6_addr);
+            let index = libc::if_nametoindex(item.ifa_name);
+            if index == 0 {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(item.ifa_name).to_string_lossy();
+            let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+            let matches = match wanted {
+                None => {
+                    !ip.is_loopback() && !link_local && !ip.is_multicast() && !ip.is_unspecified()
+                }
+                Some(target) => {
+                    if target.parse::<Ipv6Addr>().ok() == Some(ip) {
+                        true
+                    } else if target == name || (matches!(target, "lo" | "lo0") && ip.is_loopback()) {
+                        !link_local && !ip.is_multicast() && !ip.is_unspecified()
+                    } else {
+                        false
+                    }
+                }
+            };
+            if matches {
+                result.insert((index, ip.is_loopback()));
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+    result
+}
+
 pub(crate) struct Lan {
     rx: UdpSocket,
     tx: UdpSocket,
-    targets: Vec<SocketAddr>,
+    targets: Vec<(SocketAddr, Option<u32>)>,
 }
 
 impl Lan {
@@ -70,7 +127,7 @@ impl Lan {
         interface: Option<&str>,
     ) -> Result<Self> {
         let interface = match interface {
-            Some("lo") => Ipv4Addr::LOCALHOST,
+            Some("lo" | "lo0") => Ipv4Addr::LOCALHOST,
             Some(ip) => ip
                 .parse()
                 .ok()
@@ -93,12 +150,7 @@ impl Lan {
             (1..=3).contains(&mode) && port != 0 && group.is_multicast(),
             "invalid IPv4 LAN configuration"
         );
-        let fd = net::socket_with(
-            AddressFamily::INET,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )?;
+        let fd = open_dgram_socket(AddressFamily::INET)?;
         sockopt::set_socket_reuseaddr(&fd, true)?;
         sockopt::set_socket_reuseport(&fd, true)?;
         net::bind(&fd, &SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
@@ -111,7 +163,7 @@ impl Lan {
             tx.set_multicast_ttl_v4(3)?;
             tx.set_multicast_loop_v4(true)?;
             sockopt::set_ip_multicast_if(&tx, &interface)?;
-            targets.push(SocketAddr::from((group, port)));
+            targets.push((SocketAddr::from((group, port)), None));
         }
         if mode & 2 != 0 {
             tx.set_broadcast(true)?;
@@ -120,7 +172,7 @@ impl Lan {
             } else {
                 Ipv4Addr::BROADCAST
             };
-            targets.push(SocketAddr::from((broadcast, port)));
+            targets.push((SocketAddr::from((broadcast, port)), None));
         }
         Ok(Self { rx, tx, targets })
     }
@@ -136,30 +188,11 @@ impl Lan {
             port != 0 && group.is_multicast(),
             "invalid IPv6 LAN configuration"
         );
-        let interfaces = fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
-        let interfaces: BTreeSet<_> = interfaces
-            .lines()
-            .filter_map(|line| {
-                let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-                let (raw, index, name) = (*fields.first()?, *fields.get(1)?, *fields.get(5)?);
-                let octets: [u8; 16] = hex::decode(raw).ok()?.try_into().ok()?;
-                let address = Ipv6Addr::from(octets);
-                let index = u32::from_str_radix(index, 16).ok()?;
-                let matches = interface.map_or(!address.is_loopback(), |wanted| {
-                    wanted == name || wanted.parse::<Ipv6Addr>().ok() == Some(address)
-                });
-                matches.then_some((index, address.is_loopback()))
-            })
-            .collect();
+        let interfaces = ipv6_interfaces(interface);
         if interfaces.is_empty() {
             return Ok(None);
         }
-        let fd = net::socket_with(
-            AddressFamily::INET6,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )?;
+        let fd = open_dgram_socket(AddressFamily::INET6)?;
         sockopt::set_socket_reuseaddr(&fd, true)?;
         sockopt::set_socket_reuseport(&fd, true)?;
         sockopt::set_ipv6_v6only(&fd, true)?;
@@ -171,10 +204,13 @@ impl Lan {
         let mut targets = Vec::new();
         for (index, loopback) in interfaces {
             if rx.join_multicast_v6(&group, index).is_ok() {
-                targets.push(SocketAddr::V6(SocketAddrV6::new(group, port, 0, index)));
+                targets.push((
+                    SocketAddr::V6(SocketAddrV6::new(group, port, 0, index)),
+                    Some(index),
+                ));
             }
             if loopback {
-                targets.push(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+                targets.push((SocketAddr::from((Ipv6Addr::LOCALHOST, port)), None));
             }
         }
         if targets.is_empty() {
@@ -208,7 +244,10 @@ impl Lan {
                         ("shares", Value::List(chunk.iter().map(bytes).collect())),
                     ]);
                     let datagram = [PREFIX, &encode(&announcement)].concat();
-                    for target in &self.targets {
+                    for &(target, multicast_if) in &self.targets {
+                        if let Some(index) = multicast_if {
+                            let _ = sockopt::set_ipv6_multicast_if(&self.tx, index);
+                        }
                         let _ = self.tx.send_to(&datagram, target);
                     }
                 }

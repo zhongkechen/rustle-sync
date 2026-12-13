@@ -9,6 +9,8 @@ import logging
 from pathlib import Path
 import socket
 import struct
+import subprocess
+import sys
 from threading import Event, RLock, Thread
 import time
 from urllib.parse import urljoin, urlparse
@@ -60,7 +62,26 @@ def _local_ip_for_target(target_ip: str, target_port: int = 80) -> str:
 
 
 def default_gateway_ipv4(route_table: str | Path = "/proc/net/route") -> str | None:
-    """Return the default IPv4 gateway from Linux /proc/net/route, or None."""
+    """Return the default IPv4 gateway from Linux /proc/net/route or macOS routing table, or None."""
+    if sys.platform == "darwin" and str(route_table) == "/proc/net/route":
+        try:
+            result = subprocess.run(
+                ["/sbin/route", "-n", "get", "default"],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        for line in result.stdout.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("gateway:"):
+                candidate = stripped.split(":", 1)[1].strip()
+                try:
+                    return str(IPv4Address(candidate))
+                except ValueError:
+                    return None
+        return None
     try:
         lines = Path(route_table).read_text(encoding="ascii", errors="ignore").splitlines()
     except OSError:

@@ -1,12 +1,146 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Match .sync/StreamsList rules and safely read/write Linux extended attributes."""
+"""Match .sync/StreamsList rules and safely read/write POSIX extended attributes."""
 
+import ctypes
 import errno
 from fnmatch import fnmatchcase
 import os
+import sys
 
 from .filesystem import open_source, safe_name
+
+
+_XATTR_NOFOLLOW = 0x0001
+_XATTR_CREATE = 0x0002
+_NO_XATTR_ERRNOS = frozenset(
+    code for code in (getattr(errno, "ENODATA", None), getattr(errno, "ENOATTR", 93)) if code is not None
+)
+
+
+def _darwin_xattr_libc():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.listxattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int)
+    libc.listxattr.restype = ctypes.c_ssize_t
+    libc.getxattr.argtypes = (
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    )
+    libc.getxattr.restype = ctypes.c_ssize_t
+    libc.fgetxattr.argtypes = (
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    )
+    libc.fgetxattr.restype = ctypes.c_ssize_t
+    libc.setxattr.argtypes = (
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    )
+    libc.setxattr.restype = ctypes.c_int
+    libc.removexattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+    libc.removexattr.restype = ctypes.c_int
+    return libc
+
+
+_DARWIN_LIBC = _darwin_xattr_libc() if sys.platform == "darwin" else None
+
+
+def _raise_errno():
+    code = ctypes.get_errno()
+    raise OSError(code, os.strerror(code))
+
+
+def _has_xattr():
+    if _DARWIN_LIBC is not None:
+        return True
+    return all(hasattr(os, name) for name in ("listxattr", "getxattr", "setxattr", "removexattr"))
+
+
+def _listxattr(target, *, follow_symlinks=True):
+    if _DARWIN_LIBC is not None:
+        raw_path = os.fsencode(target)
+        options = 0 if follow_symlinks else _XATTR_NOFOLLOW
+        for _ in range(3):
+            size = _DARWIN_LIBC.listxattr(raw_path, None, 0, options)
+            if size < 0:
+                _raise_errno()
+            if size == 0:
+                return []
+            buf = ctypes.create_string_buffer(size)
+            actual = _DARWIN_LIBC.listxattr(raw_path, buf, size, options)
+            if actual < 0:
+                if ctypes.get_errno() == errno.ERANGE:
+                    continue
+                _raise_errno()
+            return [name for name in buf.raw[:actual].split(b"\0") if name]
+        _raise_errno()
+    if isinstance(target, int):
+        return [os.fsencode(name) for name in os.listxattr(target)]
+    return [os.fsencode(name) for name in os.listxattr(target, follow_symlinks=follow_symlinks)]
+
+
+def _getxattr(target, attr_name, *, follow_symlinks=True):
+    raw_name = os.fsencode(attr_name)
+    if _DARWIN_LIBC is not None:
+        if isinstance(target, int):
+            for _ in range(3):
+                size = _DARWIN_LIBC.fgetxattr(target, raw_name, None, 0, 0, 0)
+                if size < 0:
+                    _raise_errno()
+                if size == 0:
+                    return b""
+                buf = ctypes.create_string_buffer(size)
+                actual = _DARWIN_LIBC.fgetxattr(target, raw_name, buf, size, 0, 0)
+                if actual < 0:
+                    if ctypes.get_errno() == errno.ERANGE:
+                        continue
+                    _raise_errno()
+                return buf.raw[:actual]
+            _raise_errno()
+        raw_path = os.fsencode(target)
+        options = 0 if follow_symlinks else _XATTR_NOFOLLOW
+        for _ in range(3):
+            size = _DARWIN_LIBC.getxattr(raw_path, raw_name, None, 0, 0, options)
+            if size < 0:
+                _raise_errno()
+            if size == 0:
+                return b""
+            buf = ctypes.create_string_buffer(size)
+            actual = _DARWIN_LIBC.getxattr(raw_path, raw_name, buf, size, 0, options)
+            if actual < 0:
+                if ctypes.get_errno() == errno.ERANGE:
+                    continue
+                _raise_errno()
+            return buf.raw[:actual]
+        _raise_errno()
+    if isinstance(target, int):
+        return os.getxattr(target, raw_name)
+    return os.getxattr(target, raw_name, follow_symlinks=follow_symlinks)
+
+
+def _setxattr(target, attr_name, value, *, flags=0, follow_symlinks=True):
+    raw_name = os.fsencode(attr_name)
+    if _DARWIN_LIBC is not None:
+        raw_path = os.fsencode(target)
+        options = flags | (0 if follow_symlinks else _XATTR_NOFOLLOW)
+        if _DARWIN_LIBC.setxattr(raw_path, raw_name, value, len(value), 0, options) < 0:
+            _raise_errno()
+        return
+    if isinstance(target, int):
+        os.setxattr(target, raw_name, value, flags)
+        return
+    os.setxattr(target, raw_name, value, flags, follow_symlinks=follow_symlinks)
+
+
+def _removexattr(target, attr_name, *, follow_symlinks=True):
+    raw_name = os.fsencode(attr_name)
+    if _DARWIN_LIBC is not None:
+        raw_path = os.fsencode(target)
+        options = 0 if follow_symlinks else _XATTR_NOFOLLOW
+        if _DARWIN_LIBC.removexattr(raw_path, raw_name, options) < 0:
+            _raise_errno()
+        return
+    if isinstance(target, int):
+        os.removexattr(target, raw_name)
+        return
+    os.removexattr(target, raw_name, follow_symlinks=follow_symlinks)
 
 
 class StreamRules:
@@ -65,10 +199,10 @@ def _xattr_unsupported(error):
 
 def list_xattrs(target, rules):
     """Return `{attr_bytes: value_bytes}` for whitelisted non-empty xattrs on `target`."""
-    if not rules or not hasattr(os, "listxattr"):
+    if not rules or not _has_xattr():
         return {}
     try:
-        names = os.listxattr(target, follow_symlinks=False)
+        names = _listxattr(target, follow_symlinks=False)
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ENOTDIR) or _xattr_unsupported(error):
             return {}
@@ -79,9 +213,9 @@ def list_xattrs(target, rules):
         if not rules.includes(raw_name):
             continue
         try:
-            value = os.getxattr(target, raw_name, follow_symlinks=False)
+            value = _getxattr(target, raw_name, follow_symlinks=False)
         except OSError as error:
-            if error.errno in (errno.ENOENT, errno.ENODATA) or _xattr_unsupported(error):
+            if error.errno == errno.ENOENT or error.errno in _NO_XATTR_ERRNOS or _xattr_unsupported(error):
                 continue
             raise
         if value:
@@ -91,12 +225,12 @@ def list_xattrs(target, rules):
 
 def read_xattr(target, attr_name):
     """Read a non-empty xattr value without following symlinks, or return None."""
-    if not hasattr(os, "getxattr") or not safe_name(attr_name):
+    if not _has_xattr() or not safe_name(attr_name):
         return None
     try:
-        value = os.getxattr(target, attr_name, follow_symlinks=False)
+        value = _getxattr(target, attr_name, follow_symlinks=False)
     except OSError as error:
-        if error.errno in (errno.ENOENT, errno.ENODATA) or _xattr_unsupported(error):
+        if error.errno == errno.ENOENT or error.errno in _NO_XATTR_ERRNOS or _xattr_unsupported(error):
             return None
         raise
     return value if value else None
@@ -104,14 +238,14 @@ def read_xattr(target, attr_name):
 
 def confirms_xattr_absence(root, parent, attr_name):
     """Confirm an attribute is absent, not just unavailable for inspection."""
-    if not hasattr(os, "getxattr") or not safe_name(attr_name):
+    if not _has_xattr() or not safe_name(attr_name):
         return False
     try:
         with open_source(root, parent) as file:
             try:
-                return not os.getxattr(file.fileno(), attr_name)
+                return not _getxattr(file.fileno(), attr_name)
             except OSError as error:
-                return error.errno == errno.ENODATA
+                return error.errno in _NO_XATTR_ERRNOS
     except (OSError, ValueError):
         # The file may have changed since the scan, or may not be readable.
         return False
@@ -119,11 +253,14 @@ def confirms_xattr_absence(root, parent, attr_name):
 
 def write_xattr(target, attr_name, value, *, create_only=False):
     """Set a non-empty xattr on `target` without following symlinks. Returns False if unsupported."""
-    if not hasattr(os, "setxattr") or not safe_name(attr_name) or not value:
+    if not _has_xattr() or not safe_name(attr_name) or not value:
         return False
     try:
-        flags = os.XATTR_CREATE if create_only else 0
-        os.setxattr(target, attr_name, value, flags, follow_symlinks=False)
+        if create_only:
+            flags = _XATTR_CREATE if _DARWIN_LIBC is not None else os.XATTR_CREATE
+        else:
+            flags = 0
+        _setxattr(target, attr_name, value, flags=flags, follow_symlinks=False)
         return True
     except OSError as error:
         if (create_only and error.errno == errno.EEXIST) or _xattr_unsupported(error):
@@ -133,12 +270,12 @@ def write_xattr(target, attr_name, value, *, create_only=False):
 
 def remove_xattr(target, attr_name):
     """Remove an xattr from `target` without following symlinks. Returns True if removed."""
-    if not hasattr(os, "removexattr") or not safe_name(attr_name):
+    if not _has_xattr() or not safe_name(attr_name):
         return False
     try:
-        os.removexattr(target, attr_name, follow_symlinks=False)
+        _removexattr(target, attr_name, follow_symlinks=False)
         return True
     except OSError as error:
-        if error.errno in (errno.ENOENT, errno.ENODATA) or _xattr_unsupported(error):
+        if error.errno == errno.ENOENT or error.errno in _NO_XATTR_ERRNOS or _xattr_unsupported(error):
             return False
         raise

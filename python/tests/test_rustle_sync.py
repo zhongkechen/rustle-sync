@@ -27,7 +27,7 @@ from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
 from rustle_sync.resume import METADATA_BLOCK_SIZE, download_v2, resume
 from rustle_sync.store import FolderConfig, Store
-from rustle_sync.streams import StreamRules
+from rustle_sync.streams import StreamRules, _getxattr, _setxattr
 from rustle_sync.tree import Tree
 
 
@@ -548,7 +548,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(os.readlink(os.fsencode(self.folder / "rel_link")), b"dir/../xattr.dat")
         self.assertFalse(stale_link.is_symlink())
         self.assertEqual(
-            os.getxattr(self.folder / "xattr.dat", b"user.rsl_fixture", follow_symlinks=False),
+            _getxattr(self.folder / "xattr.dat", b"user.rsl_fixture", follow_symlinks=False),
             xattr_data,
         )
 
@@ -581,8 +581,8 @@ class ClientTests(unittest.TestCase):
         (pkg / ".sync" / "StreamsList").write_bytes(b"# comment\nuser.rsl_*\n!user.rsl_skip\n")
         sample = pkg / "item.bin"
         sample.write_bytes(b"payload")
-        os.setxattr(sample, b"user.rsl_keep", b"xval", follow_symlinks=False)
-        os.setxattr(sample, b"user.rsl_skip", b"ignored", follow_symlinks=False)
+        _setxattr(sample, b"user.rsl_keep", b"xval", follow_symlinks=False)
+        _setxattr(sample, b"user.rsl_skip", b"ignored", follow_symlinks=False)
         os.symlink(b"item.bin", pkg / "alias")
 
         tunnel2 = Mock(peer=PEER, share=bytes(20))

@@ -103,12 +103,11 @@ pub fn offline(
         existed == output_empty(&output)?,
         "output directory changed during restoration"
     );
-    let flags = if existed {
-        RenameFlags::empty()
+    if existed {
+        unix::renameat(CWD, stage.path(), CWD, &output)?;
     } else {
-        RenameFlags::NOREPLACE
-    };
-    unix::renameat_with(CWD, stage.path(), CWD, &output, flags)?;
+        unix::renameat_with(CWD, stage.path(), CWD, &output, RenameFlags::NOREPLACE)?;
+    }
     Ok(report)
 }
 
