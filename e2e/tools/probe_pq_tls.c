@@ -97,7 +97,46 @@ static void verify(SSL *ssl)
     REQUIRE(SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_NOT_SENT);
 }
 
-static void probe(int mismatch, const char *server_group, int missing_psk, int expect_success)
+enum RecordTest { INTACT, INVALID_TAG, TRUNCATED };
+
+static void test_application_record(SSL *client, SSL *server, enum RecordTest mode)
+{
+    if (mode == INTACT) {
+        char message[4];
+        REQUIRE(SSL_write(client, "test", 4) == 4);
+        REQUIRE(SSL_read(server, message, sizeof(message)) == sizeof(message));
+        REQUIRE(memcmp(message, "test", sizeof(message)) == 0);
+        return;
+    }
+
+    /* Reconnect the already-negotiated record layer to in-memory carriers
+     * so the test can modify one encrypted application record in transit. */
+    BIO *sender = BIO_new(BIO_s_mem()), *receiver = BIO_new(BIO_s_mem());
+    REQUIRE(sender != NULL && receiver != NULL);
+    SSL_set_bio(client, sender, sender);
+    SSL_set_bio(server, receiver, receiver);
+
+    REQUIRE(SSL_write(client, "test", 4) == 4);
+    unsigned char encrypted[256];
+    int len = BIO_read(sender, encrypted, sizeof(encrypted));
+    REQUIRE(len > 5 && len < (int)sizeof(encrypted));
+    REQUIRE(BIO_ctrl_pending(sender) == 0);
+    if (mode == INVALID_TAG)
+        encrypted[len - 1] ^= 1;
+    else {
+        len -= 1;
+        BIO_set_mem_eof_return(receiver, 0);
+    }
+    REQUIRE(BIO_write(receiver, encrypted, len) == len);
+
+    unsigned char message[4] = {0};
+    int rc = SSL_read(server, message, sizeof(message));
+    REQUIRE(rc <= 0 && SSL_get_error(server, rc) == SSL_ERROR_SSL);
+    REQUIRE(memcmp(message, (unsigned char[4]){0}, sizeof(message)) == 0);
+}
+
+static void probe(int mismatch, const char *server_group, int missing_psk, int expect_success,
+                  enum RecordTest record_mode)
 {
     SSL_CTX *cc = context(hybrid_group), *sc = context(server_group);
     SSL_CTX_set_psk_use_session_callback(cc, client_psk);
@@ -134,10 +173,7 @@ static void probe(int mismatch, const char *server_group, int missing_psk, int e
         REQUIRE(c == 1 && s == 1);
         verify(client);
         verify(server);
-        REQUIRE(SSL_write(client, "test", 4) == 4);
-        char message[4];
-        REQUIRE(SSL_read(server, message, sizeof(message)) == sizeof(message));
-        REQUIRE(memcmp(message, "test", sizeof(message)) == 0);
+        test_application_record(client, server, record_mode);
     } else {
         REQUIRE(c < 0 || s < 0);
         REQUIRE(!SSL_is_init_finished(client) && !SSL_is_init_finished(server));
@@ -232,10 +268,13 @@ static void probe_exporter(const char *server_group, unsigned char out[32])
 
 int main(void)
 {
-    probe(0, hybrid_group, 0, 1);
-    probe(1, hybrid_group, 0, 0);
-    probe(0, "X25519", 0, 0);
-    probe(0, hybrid_group, 1, 0);
+    probe(0, hybrid_group, 0, 1, INTACT);
+    probe(0, hybrid_group, 0, 1, INVALID_TAG);
+    probe(0, hybrid_group, 0, 1, TRUNCATED);
+    puts("Hybrid TLS rejects records with an invalid tag or a truncated body without delivering application bytes.");
+    probe(1, hybrid_group, 0, 0, INTACT);
+    probe(0, "X25519", 0, 0, INTACT);
+    probe(0, hybrid_group, 1, 0, INTACT);
     puts("Fragmented hybrid TLS 1.3 external PSK handshake passed; wrong PSK, missing PSK and classical-only group rejected.");
     unsigned char first[32], second[32];
     probe_exporter(hybrid_group, first);
