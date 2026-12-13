@@ -38,6 +38,10 @@ When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address 
 
 Advanced shares use a root certificate, an access certificate for each approved identity, and a signed access control list (ACL). The invitation grants permission to request access. Once the owner approves the request, the member checks that the root matches the invitation and that the access certificate matches the member's keys. The peers use mutual TLS for file transfers and reconcile their signed ACLs before processing manifests. A manifest requires a valid signature and a matching write grant.
 
+## Automatically add folders on linked devices
+
+When automatic sync is enabled for My Devices, a linked folder gets a new directory inside the device's default folder location. An existing directory is never reused: Rustle Sync tries a numbered suffix instead. If the default location lies inside another share, the new share stays disconnected until you choose a separate location.
+
 ## Remove a folder from My Devices
 
 On devices linked by the same M key, open the folder’s settings and choose **从所有关联设备移除** (Remove from all linked devices). This removes the folder from the sync list and stops syncing it on those devices. An offline device applies the removal after it reconnects. Already downloaded files stay in place. To stop syncing only on this device, choose **断开共享** (Disconnect) instead.

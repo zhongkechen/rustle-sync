@@ -1567,10 +1567,17 @@ fn route_request_internal(
                 .as_ref()
                 .expect("settings initialized")
                 .directory;
-            let name = Path::new(body["foldername"].as_str().context("missing folder name")?)
-                .file_name()
-                .context("invalid folder name")?;
-            Ok(json!({"path": dir.join(name)}))
+            let name = body["foldername"]
+                .as_str()
+                .and_then(master::local_folder_label)
+                .ok_or(RequestError(400, "Invalid folder name"))?;
+            let target =
+                master::available_folder_path(node, &state.persisted.folders, dir, name, false)?
+                    .ok_or(RequestError(
+                        400,
+                        "No safe directory is available beneath the default folder path",
+                    ))?;
+            Ok(json!({"path": target}))
         }
         (Method::Get | Method::Patch | Method::Put, ["client"]) => {
             if method != &Method::Get {

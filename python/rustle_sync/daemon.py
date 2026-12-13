@@ -31,7 +31,7 @@ from .dht import (
     DEFAULT_REFRESH_INTERVAL as DHT_REFRESH_INTERVAL,
     DhtNode, dht_info_hash, expand_bootstrap_nodes,
 )
-from .filesystem import destination
+from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
 from .index import Folder, disk_stamp
 from .jobs import (
@@ -48,7 +48,7 @@ from .lan import (
 )
 from .master import (
     MASTER_FOLDER_ID, build_device_info, build_folder_advertisement,
-    generate_identity, peer_id_base32, peer_id_from_base32,
+    generate_identity, local_folder_label, peer_id_base32, peer_id_from_base32,
     read_bencode_file, read_master_directory, write_bencode_atomic,
 )
 from .nat import DEFAULT_LEASE_DURATION, NATPMP_PORT, PortMapper, SSDP_MULTICAST
@@ -1555,6 +1555,44 @@ class Node:
                 raise ManagementError("Shared directories overlap", code=202)
         return path
 
+    def available_folder_path(self, name, *, create=False):
+        """Pick a new child of the default directory without claiming existing data."""
+        validated = local_folder_label(name)
+        if validated is None or validated != name:
+            raise ManagementError("Invalid folder name")
+        with self.lock:
+            base = self.path(self.default_path, existing=True)
+            if base.is_relative_to(self.store.directory):
+                return None
+            configs = {**self.advanced.configs, **{fid: folder.config for fid, folder in self.folders.items()}}
+            mounted = [Path(config.path) for config in configs.values() if config.path]
+            if any(base.is_relative_to(path) for path in mounted):
+                return None
+            with open_directory(base, ()) as directory:
+                for suffix in range(10000):
+                    label = f"{name}-{suffix}" if suffix else name
+                    target = base / label
+                    if (os.path.lexists(target) or not target.resolve().is_relative_to(base)
+                            or self.store.directory.is_relative_to(target)
+                            or any(path.is_relative_to(target) for path in mounted)):
+                        continue
+                    if create:
+                        try:
+                            os.mkdir(label, mode=0o700, dir_fd=directory)
+                        except FileExistsError:
+                            continue
+                    return target
+            return None
+
+    def suggested_folder_path(self, raw_name):
+        name = local_folder_label(raw_name)
+        if name is None:
+            raise ManagementError("Invalid folder name")
+        result = self.available_folder_path(name)
+        if result is None:
+            raise ManagementError("No safe directory is available beneath the default folder path")
+        return result
+
     def add_folder(self, raw, key, *, name=None, hosts=(), force=False, **settings):
         with self.lock:
             if key.is_ciphertext_only:
@@ -1800,39 +1838,34 @@ class Node:
             if key.is_master or key.share.hex() != share_hex:
                 continue
             raw_name = latest.get(b"name", b"")
-            folder_name = raw_name.decode("utf-8", "replace").strip() if isinstance(raw_name, bytes) else ""
-            folder_name = Path(folder_name).name if folder_name else share_hex[:12]
+            try:
+                folder_name = local_folder_label(raw_name.decode("utf-8"))
+            except (AttributeError, UnicodeError):
+                folder_name = None
+            folder_name = folder_name or share_hex[:12]
             with self.lock:
-                if any(f.key.share == key.share for f in self.folders.values()):
+                if self.master_folder is not master:
+                    return
+                if any(f.key.share == key.share for f in self.folders.values()) or self._master_share_removed(key):
                     continue
                 mode = self.default_sync_level
-                default_base = Path(self.default_path)
-            if mode == 0:
-                self._add_disconnected_folder(
-                    key, name=folder_name, hosts=master_cfg.hosts,
-                    searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
-                    usetracker=master_cfg.usetracker, relay=master_cfg.relay,
-                )
-            else:
-                target = default_base / folder_name
-                suffix = 1
-                while target.exists() and any(
-                    f.config.path and Path(f.config.path).resolve() == target.resolve()
-                    for f in self.folders.values()
-                ):
-                    target = default_base / f"{folder_name}-{suffix}"
-                    suffix += 1
+                options = dict(name=folder_name, hosts=master_cfg.hosts,
+                               searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
+                               usetracker=master_cfg.usetracker, relay=master_cfg.relay)
                 try:
-                    target.mkdir(parents=True, exist_ok=True)
-                    selective = (mode == 1) and not key.is_ciphertext_only
-                    self.add_folder(
-                        str(target), key, name=folder_name, hosts=master_cfg.hosts,
-                        force=True, selective=selective,
-                        searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
-                        usetracker=master_cfg.usetracker, relay=master_cfg.relay,
-                    )
+                    target = self.available_folder_path(folder_name, create=True) if mode else None
                 except (ManagementError, OSError, ValueError) as exc:
-                    log.warning("Could not auto-add linked share %s: %s", folder_name, exc)
+                    log.warning("Could not reserve a directory for linked share %s: %s", folder_name, exc)
+                    target = None
+                if target is None:
+                    self._add_disconnected_folder(key, **options)
+                else:
+                    try:
+                        self.add_folder(str(target), key, force=False,
+                                        selective=(mode == 1) and not key.is_ciphertext_only, **options)
+                    except (ManagementError, OSError, ValueError) as exc:
+                        log.warning("Could not auto-add linked share %s: %s", folder_name, exc)
+                        self._add_disconnected_folder(key, **options)
 
     def init_master_folder(
         self, secret=None, *, identity_name=None, hosts=(), searchlan=True,
