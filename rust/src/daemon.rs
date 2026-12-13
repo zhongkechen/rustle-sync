@@ -12,7 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Condvar, Mutex,
+    mpsc, Arc, Condvar, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1433,6 +1433,45 @@ impl std::fmt::Display for NotFound {
 }
 impl std::error::Error for NotFound {}
 
+const MANAGEMENT_WORKERS: usize = 16;
+const MANAGEMENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn management_listener(address: SocketAddr) -> io::Result<TcpListener> {
+    use rustix::net::sockopt::{set_socket_timeout, Timeout};
+
+    let listener = TcpListener::bind(address)?;
+    // Linux copies these options to accepted sockets. Both plaintext and
+    // OpenSSL transports below use this configured listener.
+    set_socket_timeout(&listener, Timeout::Recv, Some(MANAGEMENT_IO_TIMEOUT))?;
+    set_socket_timeout(&listener, Timeout::Send, Some(MANAGEMENT_IO_TIMEOUT))?;
+    Ok(listener)
+}
+
+fn claim_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut count = counter.load(Ordering::Acquire);
+    while count < limit {
+        match counter.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => count = actual,
+        }
+    }
+    false
+}
+
+struct ManagementSlot(Arc<AtomicUsize>);
+
+impl ManagementSlot {
+    fn claim(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
+        claim_slot(in_flight, MANAGEMENT_WORKERS).then(|| Self(Arc::clone(in_flight)))
+    }
+}
+
+impl Drop for ManagementSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn handle(request: Request, node: &Node, auth: &Management) {
     let Some(mut request) = auth.special(request, node) else {
         return;
@@ -2291,7 +2330,8 @@ pub fn serve(options: Options) -> Result<()> {
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
     );
-    let server = if auth.config.force_https {
+    let listener = management_listener(address).context("cannot bind management listener")?;
+    let tls = if auth.config.force_https {
         let certificate = fs::read(
             auth.config
                 .ssl_certificate
@@ -2304,17 +2344,15 @@ pub fn serve(options: Options) -> Result<()> {
                 .as_ref()
                 .context("HTTPS requires ssl_private_key")?,
         )?;
-        Server::https(
-            address,
-            tiny_http::SslConfig {
-                certificate,
-                private_key,
-            },
-        )
+        Some(tiny_http::SslConfig {
+            certificate,
+            private_key,
+        })
     } else {
-        Server::http(address)
-    }
-    .map_err(|error| anyhow!("cannot bind management listener: {error}"))?;
+        None
+    };
+    let server = Server::from_listener(listener, tls)
+        .map_err(|error| anyhow!("cannot start management listener: {error}"))?;
     let peer_endpoint = peer.local_addr()?;
     let seconds = options
         .interval
@@ -2540,31 +2578,46 @@ pub fn serve(options: Options) -> Result<()> {
             }
         }
     });
-    let diagnostic_waiters = Arc::new(AtomicUsize::new(0));
+    let (requests, pending) = mpsc::sync_channel::<(Request, ManagementSlot)>(MANAGEMENT_WORKERS);
+    let pending = Arc::new(Mutex::new(pending));
+    let mut management_workers = Vec::new();
+    for _ in 0..MANAGEMENT_WORKERS {
+        let queue = Arc::clone(&pending);
+        let state = Arc::clone(&node);
+        let management = Arc::clone(&auth);
+        management_workers.push(
+            thread::Builder::new()
+                .name("rustle-management".into())
+                .spawn(move || {
+                    while !state.stopping.load(Ordering::Acquire) {
+                        let item = queue.lock().unwrap().recv();
+                        let Ok((request, _slot)) = item else {
+                            break;
+                        };
+                        if state.stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        handle(request, &state, &management);
+                    }
+                })?,
+        );
+    }
+    drop(pending);
+    let in_flight = Arc::new(AtomicUsize::new(0));
     let result = loop {
         if SIGNAL_STOP.load(Ordering::Acquire) || node.stopping.load(Ordering::Acquire) {
             break Ok(());
         }
+        // Apply backpressure before taking a request: dropping or replying to
+        // a tiny_http request can itself perform socket I/O.
+        let Some(slot) = ManagementSlot::claim(&in_flight) else {
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        };
         match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(request)) => {
-                let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
-                let event_poll = path == "/api/v2/events"
-                    || path == "/gui/" && query.split('&').any(|field| field == "action=events");
-                if event_poll {
-                    if diagnostic_waiters.load(Ordering::Acquire) >= 8 {
-                        reply(request, 429, json!("too many event waiters"));
-                        continue;
-                    }
-                    diagnostic_waiters.fetch_add(1, Ordering::AcqRel);
-                    let workers = Arc::clone(&diagnostic_waiters);
-                    let state = Arc::clone(&node);
-                    let management = Arc::clone(&auth);
-                    thread::spawn(move || {
-                        handle(request, &state, &management);
-                        workers.fetch_sub(1, Ordering::AcqRel);
-                    });
-                } else {
-                    handle(request, &node, &auth);
+                if requests.send((request, slot)).is_err() {
+                    break Err(anyhow!("management workers are unavailable"));
                 }
             }
             Ok(None) => {}
@@ -2572,6 +2625,23 @@ pub fn serve(options: Options) -> Result<()> {
         }
     };
     node.stopping.store(true, Ordering::Release);
+    drop(requests);
+    // Give completed clients a chance to finish without making process
+    // shutdown depend on an HTTP client's ability to send or read data.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while management_workers
+        .iter()
+        .any(|worker| !worker.is_finished())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    for worker in management_workers
+        .into_iter()
+        .filter(|worker| worker.is_finished())
+    {
+        let _ = worker.join();
+    }
     node.paused.store(true, Ordering::Release);
     let _ = diagnostic_sampler.join();
     node.diagnostics.flush();
@@ -2579,4 +2649,80 @@ pub fn serve(options: Options) -> Result<()> {
         let _ = mapping.join();
     }
     result
+}
+
+#[cfg(test)]
+mod management_io_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn application_slots_are_bounded_and_reusable() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut slots: Vec<_> = (0..MANAGEMENT_WORKERS)
+            .map(|_| ManagementSlot::claim(&in_flight).unwrap())
+            .collect();
+        assert!(ManagementSlot::claim(&in_flight).is_none());
+        slots.pop();
+        assert!(ManagementSlot::claim(&in_flight).is_some());
+    }
+
+    #[test]
+    fn accepted_plaintext_and_tls_streams_inherit_io_timeouts() -> Result<()> {
+        use openssl::{
+            asn1::Asn1Time,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
+            x509::{X509NameBuilder, X509},
+        };
+        let check = |socket: &TcpStream| -> io::Result<()> {
+            assert_eq!(socket.read_timeout()?, Some(MANAGEMENT_IO_TIMEOUT));
+            assert_eq!(socket.write_timeout()?, Some(MANAGEMENT_IO_TIMEOUT));
+            Ok(())
+        };
+        let plain = management_listener("127.0.0.1:0".parse()?)?;
+        let _client = TcpStream::connect(plain.local_addr()?)?;
+        check(&plain.accept()?.0)?;
+
+        let key = PKey::from_rsa(Rsa::generate(2048)?)?;
+        let mut name = X509NameBuilder::new()?;
+        name.append_entry_by_text("CN", "localhost")?;
+        let name = name.build();
+        let mut certificate = X509::builder()?;
+        certificate.set_version(2)?;
+        certificate.set_subject_name(&name)?;
+        certificate.set_issuer_name(&name)?;
+        certificate.set_pubkey(&key)?;
+        let start = Asn1Time::days_from_now(0)?;
+        let end = Asn1Time::days_from_now(1)?;
+        certificate.set_not_before(&start)?;
+        certificate.set_not_after(&end)?;
+        certificate.sign(&key, MessageDigest::sha256())?;
+        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())?;
+        acceptor.set_certificate(&certificate.build())?;
+        acceptor.set_private_key(&key)?;
+        let acceptor = acceptor.build();
+
+        let secure = management_listener("127.0.0.1:0".parse()?)?;
+        let local = secure.local_addr()?;
+        let server = thread::spawn(move || -> Result<()> {
+            let (socket, _) = secure.accept()?;
+            let mut tls = acceptor.accept(socket)?;
+            check(tls.get_ref())?;
+            tls.write_all(b"ok")?;
+            Ok(())
+        });
+        let mut connector = SslConnector::builder(SslMethod::tls())?;
+        connector.set_verify(SslVerifyMode::NONE); // isolated, ephemeral certificate fixture
+        let mut tls = connector
+            .build()
+            .connect("localhost", TcpStream::connect(local)?)?;
+        let mut response = [0; 2];
+        tls.read_exact(&mut response)?;
+        assert_eq!(&response, b"ok");
+        server.join().unwrap()?;
+        Ok(())
+    }
 }

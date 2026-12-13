@@ -29,6 +29,8 @@ Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration
 
 Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
 
+Management requests are handled with bounded application concurrency. The Rust listener uses Linux socket inactivity timeouts; the HTTP transport's own connection handling is separate from the application limit. Use a trusted network or a rate-limited reverse proxy if remote management is required.
+
 ## Choose how peers connect
 
 - **Same network:** Create a share on one node and join on the other with its key. Leave LAN discovery enabled, or add the reachable IP address and peer port under **Known hosts**. Do not enter the Web UI port as a peer port.
