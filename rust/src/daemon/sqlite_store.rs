@@ -155,10 +155,15 @@ pub(crate) struct SqliteStore {
     storage: PathBuf,
 }
 
+fn database_path(storage: &Path) -> PathBuf {
+    let dir = fs::canonicalize(storage).unwrap_or_else(|_| storage.to_path_buf());
+    dir.join("rustle-sync.sqlite3")
+}
+
 impl SqliteStore {
     pub(super) fn initialize(storage: &Path, initial_peer: Option<PeerId>) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
-        let path = storage.join("rustle-sync.sqlite3");
+        let path = database_path(storage);
         if !path.exists() {
             let _file = fs::OpenOptions::new()
                 .write(true)
@@ -606,7 +611,7 @@ impl SqliteStore {
     /// Called only under the daemon's existing exclusive volume lock.
     /// Never silently creates a second or empty volume at this path.
     pub(crate) fn open(storage: &Path) -> Result<Self> {
-        let path = storage.join("rustle-sync.sqlite3");
+        let path = database_path(storage);
         let metadata = fs::symlink_metadata(&path).context("opening shared state database")?;
         ensure!(
             metadata.is_file(),

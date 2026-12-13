@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import socketserver
 import sqlite3
 import ssl
 import time
@@ -150,6 +151,12 @@ class ManagementServer(ThreadingHTTPServer):
         if tls is not None:
             self.socket = tls.wrap_socket(self.socket, server_side=True)
         self.cookie = f"GUID_{secrets.token_hex(8)}_{self.server_port}"
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
     def issue(self):
         cookie, token = secrets.token_hex(24), secrets.token_hex(24)
