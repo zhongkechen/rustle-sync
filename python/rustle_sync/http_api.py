@@ -134,6 +134,8 @@ def _management_credentials(config):
     if any(value is not None and not isinstance(value, str)
            for value in (username, password, password_hash, salt, api_key)):
         raise ValueError("Management credentials must be strings")
+    if api_key is not None and not api_key.strip():
+        raise ValueError("Management API key must not be blank")
     if any(value is not None for value in (username, password, password_hash)):
         if not username or ":" in username or not (password or password_hash):
             raise ValueError("Basic management authentication requires a login and password or hash")

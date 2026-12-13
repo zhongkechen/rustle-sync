@@ -46,6 +46,8 @@ class HttpAuthPolicyTests(unittest.TestCase):
         for config in (
             {"login": "user"},
             {"password": "fixture-password"},
+            {"api_key": ""},
+            {"api_key": " "},
             {"login": "", "password": "fixture-password"},
             {"login": "user", "password": ""},
             {"login": "user:other", "password": "fixture-password"},

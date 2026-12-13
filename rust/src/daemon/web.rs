@@ -29,6 +29,13 @@ pub(super) struct Management {
 
 impl Management {
     pub(super) fn new(mut config: WebUi) -> Result<Self> {
+        ensure!(
+            config
+                .api_key
+                .as_deref()
+                .is_none_or(|key| !key.trim().is_empty()),
+            "Management API key must not be blank"
+        );
         if config.login.is_some() || config.password.is_some() || config.password_hash.is_some() {
             ensure!(
                 config
@@ -822,6 +829,13 @@ mod auth_tests {
         .unwrap();
         assert!(auth.configured());
         assert!(!auth.has_basic());
+        for api_key in ["", " "] {
+            assert!(Management::new(WebUi {
+                api_key: Some(api_key.to_owned()),
+                ..WebUi::default()
+            })
+            .is_err());
+        }
     }
 
     #[test]
