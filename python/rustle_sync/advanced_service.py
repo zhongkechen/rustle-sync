@@ -30,12 +30,23 @@ MAX_PENDING_REQUESTS = 256
 MAX_ADVANCED_MEMBERS = 4096
 
 
+def _live_invite(value, route, timestamp):
+    secret = value.get(b"invites", {}).get(route)
+    expiry = value.get(b"invite_expiry", {}).get(route)
+    management_id = value.get(b"invite_ids", {}).get(route)
+    if (
+        secret is not None
+        and type(expiry) is int and expiry > timestamp
+        and isinstance(management_id, bytes) and len(management_id) == 20
+    ):
+        return secret, expiry, management_id
+    return None
+
+
 def _live_invites(value, timestamp):
-    expiry = value.get(b"invite_expiry", {})
     return {
-        route: (secret, expiry[route])
-        for route, secret in value.get(b"invites", {}).items()
-        if type(expiry.get(route)) is int and expiry[route] > timestamp
+        route: invite for route in value.get(b"invites", {})
+        if (invite := _live_invite(value, route, timestamp)) is not None
     }
 
 
@@ -275,44 +286,57 @@ class AdvancedShares:
                 raise ValueError("Advanced invitation limit reached")
             invitation = Invitation(folder.key.share, secrets.token_bytes(20))
             route = sha(invitation.secret)
+            # Management uses a separate random handle, never the wire route.
+            used = {management_id for _, _, management_id in active.values()}
+            management_id = secrets.token_bytes(20)
+            while management_id in used or management_id in (route, invitation.secret):
+                management_id = secrets.token_bytes(20)
             expires = timestamp + ttl
-            active[route] = (invitation.secret, expires)
-            self._save(fid, invites={route: secret for route, (secret, _) in active.items()},
-                       invite_expiry={route: expiry for route, (_, expiry) in active.items()})
+            active[route] = (invitation.secret, expires, management_id)
+            self._save(
+                fid, invites={route: token for route, (token, _, _) in active.items()},
+                invite_expiry={route: expiry for route, (_, expiry, _) in active.items()},
+                invite_ids={route: handle for route, (_, _, handle) in active.items()},
+            )
             self._wake_discovery()
-            return {"invite": invitation.link(folder.config.name), "id": route.hex(), "expires_at": expires}
+            return {"invite": invitation.link(folder.config.name), "id": management_id.hex(), "expires_at": expires}
 
     def invites(self, fid):
         with self.node.lock:
             self._owner(fid)
             active = _live_invites(self.state[fid], int(time.time()))
-            return {"invites": [{"id": route.hex(), "expires_at": active[route][1]} for route in sorted(active)]}
+            return {"invites": [
+                {"id": management_id.hex(), "expires_at": expires}
+                for _, expires, management_id in sorted(active.values(), key=lambda invite: invite[2])
+            ]}
 
     def revoke_invite(self, fid, invitation_id):
         if len(invitation_id) != 40:
             raise ValueError("Invalid advanced invitation ID")
-        route = bytes.fromhex(invitation_id)
-        if len(route) != 20:
+        management_id = bytes.fromhex(invitation_id)
+        if len(management_id) != 20:
             raise ValueError("Invalid advanced invitation ID")
         with self.node.lock:
             self._owner(fid)
             state = self.state[fid]
+            ids = dict(state.get(b"invite_ids", {}))
+            route = next((route for route, handle in ids.items() if handle == management_id), None)
             invites = dict(state[b"invites"])
             if route not in invites:
                 raise KeyError("Unknown advanced invitation")
             del invites[route]
+            del ids[route]
             expiry = dict(state.get(b"invite_expiry", {}))
             expiry.pop(route, None)
-            self._save(fid, invites=invites, invite_expiry=expiry)
+            self._save(fid, invites=invites, invite_expiry=expiry, invite_ids=ids)
             self.approvals.notify_all()
             self._wake_discovery()
-            return {"id": route.hex()}
+            return {"id": management_id.hex()}
 
     def _find_invite(self, share):
         timestamp = int(time.time())
         for fid, value in self.state.items():
-            expires = value.get(b"invite_expiry", {}).get(share)
-            if type(expires) is int and expires > timestamp and share in value.get(b"invites", {}):
+            if _live_invite(value, share, timestamp) is not None:
                 return fid
         return None
 

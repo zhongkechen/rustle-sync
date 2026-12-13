@@ -572,8 +572,11 @@ protocol.
   signatures with a new local key.
 - `invite_expiry` maps the same invitation IDs as `invites` to integer Unix
   expiry timestamps. Entries without an expiry are inactive, as are expired
-  entries. Revocation removes both records; the membership records and ACL
-  are not changed.
+  entries. `invite_ids` maps the same wire routing IDs to separate random
+  20-byte handles for the management API. Entries from development builds that
+  recorded an expiry but no management handle are inactive and must be
+  reissued; the invitation link and wire identifier formats do not change. Revocation removes all three records without changing ACLs or
+  membership records.
 - Owners index `invites` by SHA-1 of the raw invitation secret and `members`
   by Keccak-256 of the bencoded public-key dictionary. Each member has a
   name and `public_keys` for the same three key slots. Optional fields are

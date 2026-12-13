@@ -33,6 +33,13 @@ const MAX_ACTIVE_INVITES: usize = 256;
 const MAX_PENDING_REQUESTS: usize = 256;
 const MAX_ADVANCED_MEMBERS: usize = 4096;
 
+struct LiveInvite<'a> {
+    route: &'a Vec<u8>,
+    secret: &'a [u8],
+    management_id: &'a [u8],
+    expires: i64,
+}
+
 struct Share {
     data: Value,
     registration: Registration,
@@ -66,20 +73,40 @@ impl Share {
             }
     }
 
-    fn live_invites(&self, timestamp: i64) -> impl Iterator<Item = (&Vec<u8>, &[u8], i64)> {
-        let expiries = self
+    fn live_invite(&self, route: &[u8], timestamp: i64) -> Option<LiveInvite<'_>> {
+        let invites = self.data.get("invites")?.map().ok()?;
+        let (route, secret) = invites.get_key_value(route)?;
+        let expires = self
             .data
-            .get("invite_expiry")
-            .and_then(|entry| entry.map().ok());
+            .get("invite_expiry")?
+            .map()
+            .ok()?
+            .get(route)?
+            .int()
+            .ok()?;
+        let management_id = self
+            .data
+            .get("invite_ids")?
+            .map()
+            .ok()?
+            .get(route)?
+            .bytes()
+            .ok()?;
+        (expires > timestamp && management_id.len() == 20).then_some(LiveInvite {
+            route,
+            secret: secret.bytes().ok()?,
+            management_id,
+            expires,
+        })
+    }
+
+    fn live_invites(&self, timestamp: i64) -> impl Iterator<Item = LiveInvite<'_>> {
         self.data
             .get("invites")
             .and_then(|entry| entry.map().ok())
             .into_iter()
             .flatten()
-            .filter_map(move |(id, secret)| {
-                let expires = expiries?.get(id)?.int().ok()?;
-                (expires > timestamp).then_some((id, secret.bytes().ok()?, expires))
-            })
+            .filter_map(move |(route, _)| self.live_invite(route, timestamp))
     }
 
     fn pending_id(&self) -> Option<[u8; 20]> {
@@ -169,6 +196,7 @@ impl Shares {
                 ("members", "members"),
                 ("invites", "invites"),
                 ("invite_expiry", "invite_expiry"),
+                ("invite_ids", "invite_ids"),
             ] {
                 if let Some(field) = row.get(disk) {
                     data.put(memory, field.clone());
@@ -367,7 +395,7 @@ impl Shares {
             routes.extend(
                 share
                     .live_invites(now())
-                    .map(|(id, _, _)| (id.clone(), true)),
+                    .map(|invite| (invite.route.clone(), true)),
             );
             if let Some(folder) = &share.folder {
                 if folder.running() && share.role() != "revoked" {
@@ -402,6 +430,7 @@ impl Shares {
             ("denied", "denied"),
             ("invites", "invites"),
             ("invite_expiry", "invite_expiry"),
+            ("invite_ids", "invite_ids"),
             ("members", "members"),
         ] {
             if let Some(value) = state.get(memory) {
@@ -444,24 +473,8 @@ impl Shares {
             if share.registration.disconnected || share.registration.prefs.paused {
                 return None;
             }
-            let expiry = share
-                .data
-                .get("invite_expiry")?
-                .map()
-                .ok()?
-                .get(invite_id)?;
-            if expiry.int().ok()? <= now() {
-                return None;
-            }
-            let secret = share
-                .data
-                .get("invites")?
-                .map()
-                .ok()?
-                .get(invite_id)?
-                .bytes()
-                .ok()?;
-            Some((id.as_str(), secret))
+            let invite = share.live_invite(invite_id, now())?;
+            Some((id.as_str(), invite.secret))
         })
     }
 }
@@ -556,9 +569,11 @@ impl Node {
                 let timestamp = now();
                 let mut invites = Dict::new();
                 let mut expiries = Dict::new();
-                for (id, secret, expires) in share.live_invites(timestamp) {
-                    invites.insert(id.clone(), bytes(secret));
-                    expiries.insert(id.clone(), Value::Int(expires));
+                let mut management_ids = Dict::new();
+                for invite in share.live_invites(timestamp) {
+                    invites.insert(invite.route.clone(), bytes(invite.secret));
+                    expiries.insert(invite.route.clone(), Value::Int(invite.expires));
+                    management_ids.insert(invite.route.clone(), bytes(invite.management_id));
                 }
                 ensure!(
                     invites.len() < MAX_ACTIVE_INVITES,
@@ -568,30 +583,58 @@ impl Node {
                     share: key.share,
                     secret: random(),
                 };
-                let invite_id = invite.id();
+                let route = invite.id();
+                // The management API does not expose the invitation wire route.
+                let management_id = loop {
+                    let candidate = random::<20>();
+                    if candidate != route
+                        && candidate != invite.secret
+                        && !management_ids
+                            .values()
+                            .any(|id| id.bytes().ok() == Some(&candidate))
+                    {
+                        break candidate;
+                    }
+                };
                 let link = invite.link(&share.registration.name);
                 let expires = timestamp + ttl as i64;
-                invites.insert(invite_id.to_vec(), bytes(invite.secret));
-                expiries.insert(invite_id.to_vec(), Value::Int(expires));
+                invites.insert(route.to_vec(), bytes(invite.secret));
+                expiries.insert(route.to_vec(), Value::Int(expires));
+                management_ids.insert(route.to_vec(), bytes(management_id));
                 let mut next = share.data.clone();
                 next.put("invites", Value::Dict(invites));
                 next.put("invite_expiry", Value::Dict(expiries));
+                next.put("invite_ids", Value::Dict(management_ids));
                 shares.persist(id, &next)?;
                 shares.shares.get_mut(id).expect("registered share").data = next;
                 self.wake_sync();
-                Ok(json!({"invite": link, "id": hex::encode(invite_id), "expires_at": expires}))
+                Ok(json!({"invite": link, "id": hex::encode(management_id), "expires_at": expires}))
             }
             (Method::Get, ["invites"]) => {
-                let invites: Vec<_> = share
-                    .live_invites(now())
-                    .map(|(id, _, expires)| json!({"id": hex::encode(id), "expires_at": expires}))
+                let mut active: Vec<_> = share.live_invites(now()).collect();
+                active.sort_unstable_by_key(|invite| invite.management_id);
+                let invites: Vec<_> = active.into_iter()
+                    .map(|invite| json!({"id": hex::encode(invite.management_id), "expires_at": invite.expires}))
                     .collect();
                 Ok(json!({"invites": invites}))
             }
             (Method::Delete, ["invites", invite_id]) => {
-                let route = <[u8; 20]>::try_from(hex::decode(invite_id)?)
+                let management_id = <[u8; 20]>::try_from(hex::decode(invite_id)?)
                     .ok()
                     .context("invalid advanced invitation ID")?;
+                let mut management_ids = share
+                    .data
+                    .get("invite_ids")
+                    .map(Value::map)
+                    .transpose()?
+                    .cloned()
+                    .unwrap_or_default();
+                let route = management_ids
+                    .iter()
+                    .find_map(|(route, id)| {
+                        (id.bytes().ok() == Some(&management_id)).then(|| route.clone())
+                    })
+                    .ok_or(NotFound)?;
                 let mut invites = share.data.field("invites")?.map()?.clone();
                 let mut expiries = share
                     .data
@@ -604,13 +647,15 @@ impl Node {
                     return Err(NotFound.into());
                 }
                 expiries.remove(route.as_slice());
+                management_ids.remove(route.as_slice());
                 let mut next = share.data.clone();
                 next.put("invites", Value::Dict(invites));
                 next.put("invite_expiry", Value::Dict(expiries));
+                next.put("invite_ids", Value::Dict(management_ids));
                 shares.persist(id, &next)?;
                 shares.shares.get_mut(id).expect("registered share").data = next;
                 self.wake_sync();
-                Ok(json!({"id": hex::encode(route)}))
+                Ok(json!({"id": hex::encode(management_id)}))
             }
             (Method::Get, ["requests"]) => {
                 let requests: Vec<_> = share
