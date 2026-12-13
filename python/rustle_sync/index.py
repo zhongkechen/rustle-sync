@@ -674,6 +674,11 @@ class Folder:
             if not stat.S_ISREG(parent_status.st_mode):
                 return False
             parent_before = file_fingerprint(parent_status)
+            previous = self.records.get(wire_p)
+            restoring = previous is not None and previous.entry[b"sig"] == entry[b"sig"]
+            if restoring and (previous.stamp is not None or not self.wanted(config, parent_disk)
+                              or not confirms_xattr_absence(root, parent_disk, attr_name)):
+                return False
 
         info = None
         stamp = None
@@ -684,8 +689,11 @@ class Folder:
             if result is None:
                 return False
             data, info = result
-            if not write_xattr(parent_target, attr_name, data):
-                return False
+            with self.lock:
+                if (self.config != config or self.records.get(wire_p) is not previous
+                        or disk_stamp(parent_target) != parent_before
+                        or not write_xattr(parent_target, attr_name, data, create_only=restoring)):
+                    return False
             stamp = (b"xattr", parent_status.st_dev, parent_status.st_ino, sha(data))
         else:
             return False

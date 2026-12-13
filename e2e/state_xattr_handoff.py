@@ -123,12 +123,93 @@ def exercise_remount(command):
             node.stop()
 
 
+def exercise_local_copy(first, second, *, remount):
+    """Preserve remote bytes and attributes when only local observations are lost."""
+    with TemporaryDirectory(prefix="rustle-attribute-copy-") as tmp:
+        peer_port, http_port, other_peer, other_http = allocate_ports(4)
+        writer = RustleAdapter(first, "writer", Path(tmp) / "writer", peer_port, http_port)
+        reader = RustleAdapter(first, "reader", Path(tmp) / "reader", other_peer, other_http)
+        name = "user.fixture"
+        value = b"keep this attribute"
+        payload = b"file with metadata"
+
+        def enable(root):
+            (root / ".sync").mkdir(parents=True, exist_ok=True)
+            (root / ".sync" / "StreamsList").write_text(name + "\n")
+
+        def complete(path):
+            return (path.is_file() and path.read_bytes() == payload and name in os.listxattr(path)
+                    and os.getxattr(path, name) == value)
+
+        try:
+            writer.start(10)
+            reader.start(10)
+            enable(writer.share)
+            enable(reader.share)
+            owner = writer.add("ab")
+            route = f"folders/{owner['id']}"
+            if not remount:
+                writer.http("PATCH", route, {"synclevel": 1})
+            joined = reader.add("ab", owner["read_key"])
+            reader.connect(joined["id"], writer)
+            source = writer.share / "one"
+            replica = reader.share / "one"
+            if remount:
+                (writer.share / "empty").touch()
+                wait_for("empty file", 15, (reader.share / "empty").is_file)
+            source.write_bytes(payload)
+            os.setxattr(source, name, value)
+            wait_for("initial signed attribute", 15, lambda: complete(replica))
+            reader.stop()
+            if remount:
+                writer.http("PATCH", route, {"synclevel": 0})
+            writer.stop()
+            writer.command = second
+            writer.start(10)
+            root = writer.share
+            if remount:
+                root = writer.root / "new"
+                enable(root)
+                writer.http("PATCH", route, {"path": str(root), "synclevel": 2})
+            else:
+                [item] = writer.http("GET", route + "/files")["files"]
+                selection = route + "/files/" + item["id"]
+                writer.http("PATCH", selection, {"download": False})
+            assert not (root / "one").exists()
+            (root / "probe").write_bytes(b"scan barrier")
+            writer.http("POST", route + "/rescan")
+            wait_for("new scan", 15, lambda: any(
+                path == b"probe" for path, _, _ in records(writer, owner["id"])))
+            progress = {f["path"]: f["progress"] for f in writer.http("GET", route + "/files")["files"]}
+            assert progress["one"] == 0, "missing file advertised as available"
+            if remount:
+                assert progress["empty"] == 0
+            local = {path: (decode(entry)[b"main"][b"state"], stamp)
+                     for path, entry, stamp in records(writer, owner["id"])}
+            assert local[b"one"] == local[b"one/user.fixture"] == (1, None)
+            reader.start(10)
+            wait_for("reader has synchronized", 15, (reader.share / "probe").is_file)
+            assert complete(replica), "local operation deleted data on reader"
+            if not remount:
+                writer.http("PATCH", selection, {"download": True})
+            writer.connect(owner["id"], reader)
+            wait_for("same signed file and attribute restored", 15, lambda: complete(root / "one"))
+            assert complete(replica)
+        finally:
+            reader.stop()
+            writer.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True)
     parser.add_argument("--rust", required=True)
     args = parser.parse_args()
     python, rust = map(command_prefix, (args.python, args.rust))
+    for first, second, direction in ((python, rust, "Python → Rust"), (rust, python, "Rust → Python")):
+        for remount in (False, True):
+            exercise_local_copy(first, second, remount=remount)
+            print(f"{direction}: local copy restored with attributes (remount={remount})", flush=True)
     for fmt in ("ab", "def"):
         for first, second, direction in ((python, rust, "Python → Rust"), (rust, python, "Rust → Python")):
             exercise(first, second, fmt)

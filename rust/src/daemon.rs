@@ -1342,7 +1342,11 @@ fn folder_view(
     } else {
         json!(registration.path)
     };
-    view["secrettype"] = json!(char::from(key.kind).to_string());
+    view["secrettype"] = if key.advanced.is_some() {
+        json!("advanced")
+    } else {
+        json!(char::from(key.kind).to_string())
+    };
     view["encrypted"] = json!(key.encrypted());
     view["has_key"] = json!(true);
     view["paused"] = json!(registration.prefs.paused);
@@ -1364,7 +1368,7 @@ fn folder_view(
     view["error"] = node
         .diagnostics
         .folder_error(registration.local_id.as_deref().unwrap_or(&id));
-    view["iswritable"] = json!(key.signer.is_some());
+    view["iswritable"] = json!(key.can_write());
     view["synclevel"] = json!(if registration.disconnected {
         0
     } else if registration.prefs.selective {
@@ -1651,6 +1655,10 @@ fn route_request_internal(
                     active.push(view);
                 }
             }
+            node.advanced
+                .lock()
+                .unwrap()
+                .append_views(node, &mut active, &mut disconnected);
             if route.len() == 2 {
                 active.extend(disconnected);
                 Ok(json!({"activity": active}))
@@ -1699,6 +1707,150 @@ fn route_request_internal(
     }
 }
 
+// Stop index writers before the registry and local fingerprints change together.
+// A failed open or transaction must leave the original mount available.
+fn transition_mount(
+    node: &Node,
+    old: Option<&Arc<Folder>>,
+    next: &Registration,
+    key: ShareKey,
+    persist: impl FnOnce() -> Result<()>,
+) -> Result<Option<Arc<Folder>>> {
+    let remount = !next.disconnected && old.is_none_or(|folder| folder.root != next.path);
+    let displaced = old.filter(|_| remount || next.disconnected);
+    if let Some(folder) = displaced {
+        folder.deactivate();
+    }
+    let prepared = (|| -> Result<_> {
+        let replacement = if remount {
+            let folder = open_registration(
+                &node.storage,
+                next,
+                key,
+                node.peer,
+                node.extended_attributes,
+                next.prefs.clone(),
+            )?;
+            folder.reset_local_observations();
+            Some(Arc::new(folder))
+        } else if next.disconnected {
+            None
+        } else {
+            old.cloned()
+        };
+        persist()?;
+        Ok(replacement)
+    })();
+    if prepared.is_err() {
+        if let Some(folder) = displaced {
+            folder.active.store(true, Ordering::Release);
+        }
+    }
+    let current = prepared?;
+    if let Some(folder) = &current {
+        folder.set_preferences(next.prefs.clone());
+    }
+    Ok(current)
+}
+
+fn patch_registration(
+    node: &Node,
+    folder: &mut Registration,
+    key: &ShareKey,
+    body: &Value,
+    overlaps: impl FnOnce(&Path) -> bool,
+) -> Result<()> {
+    let mut prefs = folder.prefs.update(body)?;
+    prefs.ignore_symlinks = node.ignore_symlinks;
+    let mode = body
+        .get("synclevel")
+        .map(|level| {
+            level
+                .as_u64()
+                .filter(|mode| *mode <= 2)
+                .context("invalid sync level")
+        })
+        .transpose()?;
+    if let Some(mode @ (1 | 2)) = mode {
+        prefs.selective = mode == 1;
+    }
+    ensure!(
+        !prefs.selective || key.kind != b'F',
+        "selective sync is unavailable for F shares"
+    );
+    if let Some(name) = body.get("name") {
+        folder.name = name
+            .as_str()
+            .context("folder name must be a string")?
+            .to_owned();
+    }
+    let path = body.get("path");
+    if mode == Some(0) || path.is_some_and(Value::is_null) {
+        folder.disconnected = true;
+    } else if let Some(path) = path {
+        let root =
+            Path::new(path.as_str().context("folder path must be a string")?).canonicalize()?;
+        ensure!(
+            root.is_dir()
+                && root.starts_with(&node.directory)
+                && !root.starts_with(&node.storage)
+                && !node.storage.starts_with(&root),
+            "folder is outside the configured root"
+        );
+        ensure!(!overlaps(&root), "folder overlaps an existing share");
+        folder.path = root;
+        folder.disconnected = false;
+    }
+    folder.prefs = prefs;
+    Ok(())
+}
+
+fn known_hosts_request(
+    method: &Method,
+    tail: &[&str],
+    body: Value,
+    hosts: &mut Vec<KnownHost>,
+) -> Result<Value> {
+    match (method, tail) {
+        (Method::Get, ["knownhosts"]) => (),
+        (Method::Patch | Method::Put, ["knownhosts"]) => {
+            *hosts = master::known_hosts(body.get("hosts").context("missing known hosts")?)?;
+            ensure!(hosts.len() <= MAX_HOSTS, "too many known peers");
+        }
+        (Method::Post, ["knownhosts"]) => {
+            let host: KnownHost = serde_json::from_value(body)?;
+            ensure!(
+                host.port > 0
+                    && !host.host.is_empty()
+                    && host.host.len() <= 253
+                    && (host.host.parse::<IpAddr>().is_ok()
+                        || host
+                            .host
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))),
+                "invalid known peer address"
+            );
+            if hosts.iter().all(|existing| existing.id() != host.id()) {
+                ensure!(hosts.len() < MAX_HOSTS, "too many known peers");
+                hosts.push(host.clone());
+            }
+            return Ok(host.view());
+        }
+        (Method::Delete, ["knownhosts", tail @ ..]) if tail.len() <= 1 => {
+            let before = hosts.len();
+            hosts.retain(|host| {
+                tail.first()
+                    .is_some_and(|requested| host.id() != *requested)
+            });
+            if !tail.is_empty() && before == hosts.len() {
+                return Err(NotFound.into());
+            }
+        }
+        _ => return Err(NotFound.into()),
+    }
+    Ok(json!({"knownhosts": hosts.iter().map(KnownHost::view).collect::<Vec<_>>()}))
+}
+
 fn folder_request(
     node: &Node,
     method: &Method,
@@ -1715,6 +1867,16 @@ fn folder_request(
         .find_map(|(network, entry)| {
             (entry.local_id.as_deref() == Some(id)).then(|| network.clone())
         });
+    if network_id.is_none() && !registered.persisted.folders.contains_key(id) {
+        return node.advanced.lock().unwrap().folder_request(
+            node,
+            &registered,
+            method,
+            id,
+            tail,
+            body,
+        );
+    }
     let id = network_id.as_deref().unwrap_or(id);
     let details = registered
         .persisted
@@ -1744,22 +1906,16 @@ fn folder_request(
     if matches!((method, tail), (Method::Get, ["prefs"])) {
         return Ok(serde_json::to_value(&details.prefs)?);
     }
-    if matches!(
-        (method, tail),
-        (Method::Get | Method::Patch | Method::Put, ["knownhosts"])
-    ) {
+    if tail.first() == Some(&"knownhosts") {
+        let mut next = registered.persisted.clone();
+        let hosts = &mut next.folders.get_mut(id).expect("registered folder").hosts;
+        let result = known_hosts_request(method, tail, body, hosts)?;
         if method != &Method::Get {
-            let hosts = master::known_hosts(body.get("hosts").context("missing known hosts")?)?;
-            ensure!(hosts.len() <= MAX_HOSTS, "too many known peers");
-            let mut next = registered.persisted.clone();
-            next.folders.get_mut(id).expect("registered folder").hosts = hosts;
             node.persist(&next)?;
             registered.persisted = next;
             node.wake_sync();
         }
-        return Ok(
-            json!({"knownhosts": registered.persisted.folders[id].hosts.iter().map(KnownHost::view).collect::<Vec<_>>()}),
-        );
+        return Ok(result);
     }
     if matches!(
         (method, tail),
@@ -1767,53 +1923,11 @@ fn folder_request(
     ) {
         let mut next = registered.persisted.clone();
         let folder = next.folders.get_mut(id).expect("registered folder");
-        let mut prefs = details.prefs.update(&body)?;
-        prefs.ignore_symlinks = node.ignore_symlinks;
-        let mode = body
-            .get("synclevel")
-            .map(|level| {
-                level
-                    .as_u64()
-                    .filter(|mode| *mode <= 2)
-                    .context("invalid sync level")
-            })
-            .transpose()?;
-        if let Some(mode @ (1 | 2)) = mode {
-            prefs.selective = mode == 1;
-        }
-        ensure!(
-            !prefs.selective || key.kind != b'F',
-            "selective sync is unavailable for F shares"
-        );
-        if let Some(name) = body.get("name") {
-            folder.name = name
-                .as_str()
-                .context("folder name must be a string")?
-                .to_owned();
-        }
-        let path = body.get("path");
-        if mode == Some(0) || path.is_some_and(Value::is_null) {
-            folder.disconnected = true;
-        } else if let Some(path) = path {
-            let root =
-                Path::new(path.as_str().context("folder path must be a string")?).canonicalize()?;
-            ensure!(
-                root.is_dir()
-                    && root.starts_with(&node.directory)
-                    && !root.starts_with(&node.storage)
-                    && !node.storage.starts_with(&root),
-                "folder is outside the configured root"
-            );
-            ensure!(
-                !registered.folders.iter().any(|(other, folder)| other != id
-                    && (root.starts_with(&folder.root) || folder.root.starts_with(&root)))
-                    && !node.advanced.lock().unwrap().overlaps(&root),
-                "folder overlaps an existing share"
-            );
-            folder.path = root;
-            folder.disconnected = false;
-        }
-        folder.prefs = prefs.clone();
+        patch_registration(node, folder, &key, &body, |root| {
+            registered.folders.iter().any(|(other, folder)| {
+                other != id && (root.starts_with(&folder.root) || folder.root.starts_with(root))
+            }) || node.advanced.lock().unwrap().overlaps(root)
+        })?;
         let response = if tail.is_empty() {
             folder_view(
                 node,
@@ -1826,56 +1940,18 @@ fn folder_request(
                 true,
             )
         } else {
-            serde_json::to_value(&prefs)?
+            serde_json::to_value(&folder.prefs)?
         };
-        let remount = !folder.disconnected && (details.disconnected || details.path != folder.path);
-        let disconnected = folder.disconnected;
-        let old = registered
-            .folders
-            .get(id)
-            .filter(|_| remount || disconnected);
-        if let Some(old) = old {
-            old.deactivate();
-        }
-        let folder = &next.folders[id];
-        let prepared = (|| -> Result<_> {
-            let replacement = if remount {
-                let mounted = open_registration(
-                    &node.storage,
-                    folder,
-                    key,
-                    node.peer,
-                    node.extended_attributes,
-                    prefs.clone(),
-                )?;
-                mounted.reset_local_observations();
-                Some(Arc::new(mounted))
-            } else {
-                None
-            };
-            node.persist(&next)?;
-            Ok(replacement)
-        })();
-        if prepared.is_err() {
-            if let Some(old) = old {
-                old.active.store(true, Ordering::Release);
-            }
-        }
-        let replacement = prepared?;
+        let old = registered.folders.get(id);
+        let current = transition_mount(node, old, &next.folders[id], key, || node.persist(&next))?;
+        let displaced = old
+            .filter(|old| current.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new)))
+            .cloned();
         registered.persisted = next;
-        let displaced = if let Some(replacement) = replacement {
-            registered.folders.insert(id.to_owned(), replacement)
-        } else if disconnected {
-            registered.folders.remove(id)
-        } else {
-            None
-        };
-        if let Some(folder) = &displaced {
-            folder.active.store(false, Ordering::Release);
-        }
-        let current = registered.folders.get(id).cloned();
         if let Some(folder) = &current {
-            folder.set_preferences(prefs);
+            registered.folders.insert(id.to_owned(), folder.clone());
+        } else {
+            registered.folders.remove(id);
         }
         drop(registered);
         if let Some(folder) = displaced {
@@ -1962,30 +2038,6 @@ fn folder_request(
                 .context("configure link_url to create a browser link")?;
             Ok(json!({"link": links::create(base, "folder", &fields)?}))
         }
-        (Method::Post, ["knownhosts"]) => {
-            let host: KnownHost = serde_json::from_value(body)?;
-            ensure!(
-                host.port > 0
-                    && !host.host.is_empty()
-                    && host.host.len() <= 253
-                    && (host.host.parse::<IpAddr>().is_ok()
-                        || host
-                            .host
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))),
-                "invalid known peer address"
-            );
-            let mut next = registered.persisted.clone();
-            let hosts = &mut next.folders.get_mut(id).expect("registered folder").hosts;
-            if hosts.iter().all(|existing| existing.id() != host.id()) {
-                ensure!(hosts.len() < MAX_HOSTS, "too many known peers");
-                hosts.push(host.clone());
-                node.persist(&next)?;
-                registered.persisted = next;
-                node.wake_sync();
-            }
-            Ok(host.view())
-        }
         (Method::Post, ["rescan"]) => {
             let folder_id = details.local_id.clone().context("missing v1 folder ID")?;
             drop(registered);
@@ -1994,22 +2046,6 @@ fn folder_request(
                 node.wake_sync();
             }
             Ok(json!({"folderid": folder_id}))
-        }
-        (Method::Delete, ["knownhosts", tail @ ..]) if tail.len() <= 1 => {
-            let mut next = registered.persisted.clone();
-            let hosts = &mut next.folders.get_mut(id).expect("registered folder").hosts;
-            let before = hosts.len();
-            hosts.retain(|host| {
-                tail.first()
-                    .is_some_and(|requested| host.id() != *requested)
-            });
-            if !tail.is_empty() && before == hosts.len() {
-                return Err(NotFound.into());
-            }
-            let views: Vec<_> = hosts.iter().map(KnownHost::view).collect();
-            node.persist(&next)?;
-            registered.persisted = next;
-            Ok(json!({"knownhosts": views}))
         }
         (Method::Get | Method::Patch | Method::Put, ["files", file @ ..]) if file.len() <= 1 => {
             drop(registered);
@@ -2070,10 +2106,14 @@ fn folder_request(
 fn file_views(folder: &Folder) -> Result<Vec<Value>> {
     let tree = folder.tree()?;
     let mut files = BTreeMap::new();
-    for entry in tree.entries.values() {
+    for (wire, entry) in &tree.entries {
         let logical = folder.key.logical(entry.field("main")?)?;
         if logical.num("state")? == 1 && matches!(logical.num("type")?, 1..=3) {
-            let progress = if entry.number_or("have", 0)? == logical.number_or("npieces", 0)? {
+            // An empty file, directory or symlink has no pieces to count.
+            let count = logical.number_or("npieces", 0)?;
+            let progress = if entry.number_or("have", 0)? == count
+                && (count != 0 || folder.has_observation(wire))
+            {
                 100
             } else {
                 0
@@ -2307,7 +2347,7 @@ pub fn serve(options: Options) -> Result<()> {
             .map(str::to_owned),
     );
     let shared_udp = config.dht_port.is_none() && utp.is_some();
-    sqlite_store::SqliteStore::initialize(&storage)?;
+    sqlite_store::SqliteStore::initialize(&storage, None)?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
         let seconds = config.dht_refresh_interval.unwrap_or(180.0);
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
