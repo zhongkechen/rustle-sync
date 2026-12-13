@@ -1,36 +1,31 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Direct v1 disk checks plus bidirectional daemon handoff for service features."""
+"""Service feature behavior and documented state after a daemon restart."""
 
-import argparse
 import json
-import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from rustle_sync.advanced_acl import verify_document
-from rustle_sync.codec import decode
+from disk_contract import data, decode, verify_private_keys, verify_signed_acl
 
 from advanced import absent_through
 from client_adapters import LOOPBACK, RustleAdapter
-from compat import allocate_ports, command_prefix
+from compat import allocate_ports
 from sync_scenarios import wait_for
 
 
-def data(node, query, parameters=()):
-    with sqlite3.connect((node.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
-        return db.execute(query, parameters).fetchall()
+from fixtures import DaemonTestCase
+from profiles import requires_version
 
 
 def ciphertext(path):
     return {p.name: p.read_bytes() for p in path.iterdir() if p.is_file() and not p.name.startswith(".")}
 
 
-def exercise(first, second, feature):
-    with TemporaryDirectory(prefix="rustle-feature-handoff-") as tmp:
+def exercise(target_command, peer_command, feature):
+    with TemporaryDirectory(prefix="rustle-feature-restart-") as tmp:
         root = Path(tmp)
-        node = RustleAdapter(first, "handoff", root / "node", *allocate_ports(2))
-        peer = RustleAdapter(first, "owner", root / "peer", *allocate_ports(2))
+        node = RustleAdapter(target_command, "restart", root / "node", *allocate_ports(2))
+        peer = RustleAdapter(target_command, "owner", root / "peer", *allocate_ports(2))
         readers = []
         try:
             node.start(10)
@@ -66,10 +61,10 @@ def exercise(first, second, feature):
                 assert config["key"].startswith("F") and not config["service"]
                 initial_ciphertext = ciphertext(node.share)
                 assert initial_ciphertext and "one.dat" not in initial_ciphertext
-                (peer.share / "two.dat").write_bytes(b"received after switch" * 2048)
+                (peer.share / "two.dat").write_bytes(b"received after restart" * 2048)
 
-            for command in (second, first):
-                node.command = command
+            for _ in range(2):
+
                 node.start(10)
                 assert node.http("GET", "client")["peerid"] == pid
                 if feature == "master":
@@ -80,14 +75,14 @@ def exercise(first, second, feature):
                 else:
                     details = node.http("GET", f"folders/{fid}")
                     assert details["id"] == fid
-                    wait_for("F sync after handoff", 20,
+                    wait_for("F sync after restart", 20,
                              lambda: len(ciphertext(node.share)) >= 2)
                     for name, payload in initial_ciphertext.items():
                         assert (node.share / name).read_bytes() == payload
                 node.stop()
 
             if feature == "master":
-                node.command = second
+
                 node.start(10)
                 node.http("DELETE", "master")
                 node.stop()
@@ -95,25 +90,25 @@ def exercise(first, second, feature):
             else:
                 peer.stop()
                 node.start(10)
-                reader = RustleAdapter(second, "reader", root / "reader", *allocate_ports(2))
+                reader = RustleAdapter(peer_command, "reader", root / "reader", *allocate_ports(2))
                 readers.append(reader)
                 reader.start(10)
                 joined = reader.add("def", master["rosecret"])
                 reader.connect(joined["id"], node)
-                wait_for("reader restores from the handed-off replica", 20, lambda:
+                wait_for("reader restores from the restarted replica", 20, lambda:
                          (reader.share / "two.dat").is_file()
-                         and (reader.share / "two.dat").read_bytes() == b"received after switch" * 2048)
+                         and (reader.share / "two.dat").read_bytes() == b"received after restart" * 2048)
         finally:
             for process in [*readers, node, peer]:
                 process.stop()
 
 
-def exercise_jobs(first, second):
-    with TemporaryDirectory(prefix="rustle-job-handoff-") as tmp:
+def exercise_jobs(target_command, peer_command):
+    with TemporaryDirectory(prefix="rustle-job-restart-") as tmp:
         root = Path(tmp)
-        sender = RustleAdapter(first, "sender", root / "sender", *allocate_ports(2))
-        receiver = RustleAdapter(first, "receiver", root / "receiver", *allocate_ports(2))
-        payload = b"job survives handoff" * 4096
+        sender = RustleAdapter(target_command, "sender", root / "sender", *allocate_ports(2))
+        receiver = RustleAdapter(peer_command, "receiver", root / "receiver", *allocate_ports(2))
+        payload = b"job survives restart" * 4096
         try:
             sender.start(10)
             pid = sender.http("GET", "client")["peerid"]
@@ -133,7 +128,6 @@ def exercise_jobs(first, second):
             assert Path(record["staging_path"]).name == "staging"
             assert data(sender, "SELECT id FROM folders WHERE id=?", ("__job_" + sid,))
 
-            sender.command = second
             sender.start(10)
             assert sender.http("GET", "client")["peerid"] == pid
             assert sender.http("GET", f"jobs/{sid}")["state"] == 7
@@ -146,7 +140,7 @@ def exercise_jobs(first, second):
             [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
             assert json.loads(raw)["state"] == 3
             assert data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
-            receiver.command = second
+
             receiver.start(10)
             assert receiver.http("GET", f"jobs/{rid}")["state"] == 3
             sender.start(10)
@@ -161,12 +155,12 @@ def exercise_jobs(first, second):
             assert delivered == {"tree_path": "fixture.dat", "dest_path": str(receiver.share / "fixture.dat"),
                                  "size": len(payload)}
             assert not data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
-            receiver.command = first
+
             receiver.start(10)
             assert receiver.http("GET", f"jobs/{rid}")["state"] == 10
             assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
             sender.stop()
-            sender.command = first
+
             sender.start(10)
             assert sender.http("GET", f"jobs/{sid}")["state"] == 7
             assert staged.read_bytes() == payload
@@ -175,13 +169,12 @@ def exercise_jobs(first, second):
             sender.stop()
 
 
-
-def exercise_advanced(first, second):
-    with TemporaryDirectory(prefix="rustle-advanced-handoff-") as tmp:
+def exercise_advanced(target_command, peer_command):
+    with TemporaryDirectory(prefix="rustle-advanced-restart-") as tmp:
         root = Path(tmp)
-        owner = RustleAdapter(first, "owner", root / "owner", *allocate_ports(2))
-        member = RustleAdapter(first, "member", root / "member", *allocate_ports(2))
-        denied = RustleAdapter(first, "denied", root / "denied", *allocate_ports(2))
+        owner = RustleAdapter(target_command, "owner", root / "owner", *allocate_ports(2))
+        member = RustleAdapter(peer_command, "member", root / "member", *allocate_ports(2))
+        denied = RustleAdapter(peer_command, "denied", root / "denied", *allocate_ports(2))
         nodes = (owner, member, denied)
         identities = {}
         try:
@@ -206,16 +199,16 @@ def exercise_advanced(first, second):
             def role(node, fid):
                 return node.control("advanced_state", id=fid)["role"]
 
-            def change_all(command):
+            def restart_all():
                 for node in nodes:
                     node.stop()
-                    node.command = command
+
                 for node in nodes:
                     node.start(10)
                     assert node.http("GET", "client")["peerid"] == identities[node]
 
             mid, muser = join(member)
-            change_all(second)
+            restart_all()
             assert role(member, mid) == "pending"
             assert [req["id"] for req in owner.control("advanced_pending", id=oid)["requests"]] == [muser]
             decision(muser, "approve", "write")
@@ -234,10 +227,9 @@ def exercise_advanced(first, second):
                 [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
                 value = decode(raw)
                 keys[node] = value[b"identity"]
-                for field in (b"access", b"authority", b"file"):
-                    assert keys[node][field].startswith(b"-----BEGIN PRIVATE KEY-----")
+                verify_private_keys(keys[node])
                 if node is not denied:
-                    assert verify_document(value[b"acl"], value[b"root"])
+                    verify_signed_acl(value[b"acl"], value[b"root"])
                 else:
                     assert value[b"denied"] == 1 and value[b"invite"] == b""
                 assert not list((node.state / "advanced").glob("*.acl"))
@@ -247,7 +239,7 @@ def exercise_advanced(first, second):
                     assert value[b"members"][bytes.fromhex(muser)][b"access_cert"]
                     assert data(node, "SELECT entry FROM files WHERE folder=?", (fid,))
 
-            change_all(first)
+            restart_all()
             assert role(owner, oid) == "owner"
             assert role(member, mid) == "revoked"
             assert role(denied, did) == "denied"
@@ -263,12 +255,11 @@ def exercise_advanced(first, second):
                 node.stop()
 
 
-
-def exercise_disconnected_advanced(python, rust):
+def exercise_disconnected_advanced(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-disconnected-advanced-") as tmp:
         root = Path(tmp)
-        node = RustleAdapter(python, "owner", root / "owner", *allocate_ports(2))
-        peer = RustleAdapter(python, "reader", root / "reader", *allocate_ports(2))
+        node = RustleAdapter(target_command, "owner", root / "owner", *allocate_ports(2))
+        peer = RustleAdapter(peer_command, "reader", root / "reader", *allocate_ports(2))
         try:
             node.start(10)
             peer.start(10)
@@ -303,12 +294,11 @@ def exercise_disconnected_advanced(python, rust):
             assert json.loads(saved[0][0])["path"] is None
             state = decode(saved[0][1])
             assert state[b"invites"]
-            assert verify_document(state[b"acl"], state[b"root"])
+            verify_signed_acl(state[b"acl"], state[b"root"])
             assert state[b"members"][bytes.fromhex(request["id"])][b"access_cert"]
             (advanced_path / "reattached.txt").write_bytes(b"advanced share after reconnect")
             received = member_path / "reattached.txt"
 
-            node.command = rust
             node.start(10)
             assert node.http("GET", "client")["peerid"] == identity
             shares = node.http("GET", "advanced")["shares"]
@@ -331,12 +321,12 @@ def exercise_disconnected_advanced(python, rust):
             members = node.http("GET", f"advanced/{advanced_id}/members")["members"]
             assert [(item["id"], item["role"]) for item in members] == [(request["id"], "read")]
             node.http("PATCH", route, {"path": str(advanced_path), "synclevel": 2})
-            wait_for("Rust reconnect serves the approved reader", 20,
+            wait_for("Reconnected owner serves the approved reader", 20,
                      lambda: received.is_file() and received.read_bytes() == b"advanced share after reconnect")
             node.http("PATCH", route, {"synclevel": 0})
             node.stop()
-            (advanced_path / "second.txt").write_bytes(b"after returning to Python")
-            node.command = python
+            (advanced_path / "second.txt").write_bytes(b"after an additional restart")
+
             node.start(10)
             assert node.http("GET", "client")["peerid"] == identity
             assert node.http("GET", f"advanced/{advanced_id}")["role"] == "owner"
@@ -348,7 +338,7 @@ def exercise_disconnected_advanced(python, rust):
             assert [(item["id"], item["role"]) for item in members] == [(request["id"], "read")]
             wait_for("previously approved reader can still sync", 20,
                      lambda: (member_path / "second.txt").is_file()
-                     and (member_path / "second.txt").read_bytes() == b"after returning to Python")
+                     and (member_path / "second.txt").read_bytes() == b"after an additional restart")
 
             # Only the second configured address reaches the owner. Restart the
             # reader so an existing session cannot mask a lost fallback.
@@ -359,10 +349,10 @@ def exercise_disconnected_advanced(python, rust):
                 peer.http("POST", hosts, {"host": LOOPBACK, "port": port})
             peer.stop()
             (advanced_path / "fallback.txt").write_bytes(b"second host")
-            peer.command = rust
+
             peer.start(10)
             assert [h["port"] for h in peer.http("GET", hosts)["knownhosts"]] == [unused, node.peer_port]
-            wait_for("Rust reader uses second known host", 20,
+            wait_for("Reader uses second known host", 20,
                      lambda: (member_path / "fallback.txt").is_file()
                      and (member_path / "fallback.txt").read_bytes() == b"second host")
         finally:
@@ -370,9 +360,9 @@ def exercise_disconnected_advanced(python, rust):
             node.stop()
 
 
-def exercise_diagnostics(first, second):
-    with TemporaryDirectory(prefix="rustle-diagnostics-handoff-") as tmp:
-        node = RustleAdapter(first, "diagnostics", Path(tmp) / "node", *allocate_ports(2),
+def exercise_diagnostics(target_command, peer_command):
+    with TemporaryDirectory(prefix="rustle-diagnostics-restart-") as tmp:
+        node = RustleAdapter(target_command, "diagnostics", Path(tmp) / "node", *allocate_ports(2),
                             config={"enable_dht": True, "dht_bootstrap_nodes": ["127.0.0.1:1"]})
         try:
             node.start(10)
@@ -387,7 +377,7 @@ def exercise_diagnostics(first, second):
                 assert not (node.state / legacy).exists()
             dht_id = data(node, "SELECT value FROM settings WHERE name='dht_node_id'")
             assert len(json.loads(dht_id[0][0])) == 40
-            node.command = second
+
             node.start(10)
             history = node.http("GET", f"client/history?kind=folder&folder={folder}")["history"]
             assert any(event["message"] == "Folder rescan requested" for event in history)
@@ -395,32 +385,27 @@ def exercise_diagnostics(first, second):
         finally:
             node.stop()
 
+class ServicePersistenceTests(DaemonTestCase):
+    @requires_version("rustle", feature="encrypted-replicas")
+    def test_ciphertext_replica_disk_contract_and_restart(self):
+        exercise(self.command, self.peer_command, "F")
 
+    @requires_version("rustle", feature="devices")
+    def test_linked_device_disk_contract_and_restart(self):
+        exercise(self.command, self.peer_command, "master")
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", required=True)
-    parser.add_argument("--rust", required=True)
-    features = ("F", "master", "jobs", "advanced", "disconnected-advanced", "diagnostics")
-    parser.add_argument("--feature", choices=features, action="append")
-    args = parser.parse_args()
-    py, rs = command_prefix(args.python), command_prefix(args.rust)
-    for feature in args.feature or features:
-        if feature == "disconnected-advanced":
-            exercise_disconnected_advanced(py, rs)
-            print("disconnected advanced Python→Rust→Python: disk and handoff checks passed", flush=True)
-            continue
-        for label, first, second in (("Python→Rust→Python", py, rs), ("Rust→Python→Rust", rs, py)):
-            if feature == "jobs":
-                exercise_jobs(first, second)
-            elif feature == "advanced":
-                exercise_advanced(first, second)
-            elif feature == "diagnostics":
-                exercise_diagnostics(first, second)
-            else:
-                exercise(first, second, feature)
-            print(f"{feature} {label}: disk and handoff checks passed", flush=True)
+    @requires_version("rustle", feature="jobs")
+    def test_transfer_job_disk_contract_and_restart(self):
+        exercise_jobs(self.command, self.peer_command)
 
+    @requires_version("rustle", feature="advanced")
+    def test_advanced_acl_disk_contract_and_restart(self):
+        exercise_advanced(self.command, self.peer_command)
 
-if __name__ == "__main__":
-    main()
+    @requires_version("rustle", feature="advanced")
+    def test_disconnected_advanced_share_reopens_after_restart(self):
+        exercise_disconnected_advanced(self.command, self.peer_command)
+
+    @requires_version("rustle", feature="diagnostics")
+    def test_diagnostics_disk_contract_and_restart(self):
+        exercise_diagnostics(self.command, self.peer_command)
