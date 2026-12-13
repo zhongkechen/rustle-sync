@@ -40,6 +40,26 @@ Persist the checkpoint separately from download progress and the last complete s
 
 Only a writer may resolve a fork. Reconcile the inventories, surface conflicting edits and sign a new snapshot covering all heads. Preserve signed deletions across merges until explicitly superseded. A concurrent edit and delete require resolution. Recreating a file or reverting its contents creates a new descendant. Eviction, a missing mount and an omitted block never authorize deletion. Readers and replicas may forward conflicting signed histories but cannot merge them.
 
+### Interrupted installation
+
+The applied ID names the last completed installation. The working tree
+may contain some paths from a pending target. Keep the per-path evidence
+from [ADR 0001](0001-local-storage-format.md#snapshot-checkpoints) across
+handoffs. Under the share lock, resolve any interrupted filesystem operation
+before continuing. Compare each path with its recorded before and after
+state. If neither proves the outcome, block that path and retain local edits.
+
+| Verified heads after the change | Action on the pending plan |
+| --- | --- |
+| Same sole target | Resume only unfinished operations. Never repeat a completed deletion. |
+| Concurrent heads | Suspend the plan, retain completed changes and stop further installs and automatic publication. Keep fetching history needed to resolve the fork. |
+| A new sole successor covering all heads | Retire the old plan and persist a replacement in one transaction. Use the recorded result for each completed path and the initial state for untouched paths. Carry forward blocked paths and preserve any subsequent local changes for review. |
+
+Do not roll the directory back to the applied ID or scan a partial install
+as new user edits. Commit the new applied ID and index only after all
+required paths are reconciled. A pending conflict cannot be cleared by
+restart, changing peers or switching implementations.
+
 ## Recovery and trust boundaries
 
 - **New device.** A key pins the share identity. Import a checkpoint containing the share ID and head IDs from an independently trusted device to establish a minimum acceptable history. Verify the referenced headers. Combine it with any local checkpoint without dropping a branch. With no prior evidence, label the first verified snapshot as a first-use baseline with unknown freshness.
@@ -74,6 +94,14 @@ M  7524082dd264a0aa228aa9974df1bf6c5e4066206f28ec1271b2dbca09dcef95
 | C | D | C, D | Preserve concurrent branches. |
 | C, D | M | M | Accept the writer's merge. |
 | M | D | M | Refuse a superseded branch. |
+
+**Installation vector.** Start with A applied and files `x` and `y`.
+B deletes `x` and replaces `y`. Stop after recording the deletion, before
+replacing `y`. Receive D after handoff. Expect heads B and D, applied ID A,
+`x` absent and `y` unchanged. Recreate `x` locally. On receiving C and then
+M, expect heads C and D, then M. Preserve the recreated `x` for review.
+Do not mark M applied until the conflict is resolved. Repeat without D or
+the local edit. C alone must supersede the pending B plan.
 
 ## Acceptance criteria
 

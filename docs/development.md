@@ -257,7 +257,7 @@ The automated scripts cover only part of this checklist.
       One-time jobs resume without duplicate delivery.
 - [ ] A ciphertext-only replica can serve the original encrypted bytes
       while the owner is offline.
-- [ ] After an external import, the other implementation can open the
+- [ ] After a Resilio Sync import, the other implementation can open the
       new volume first and preserve its device ID.
 
 For each failure, record the switch direction, first divergent step,
@@ -275,15 +275,27 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
 - [ ] Reject missing or wrong keys, swapped headers, corrupted pages,
       reordered or truncated chunks and unknown suites. Preserve the source
       and existing output. Never open a plaintext development copy as protected.
-- [ ] Interrupt an offline import, key rotation and snapshot commit separately.
+- [ ] Interrupt key rotation and snapshot commit separately.
       Verify recovery of the last complete state and reuse of verified pieces.
       Restore a backup with the offline recovery key on a fresh host.
+- [ ] Reject a job with a missing field, the wrong direction or state 13.
+      Verify the database, registrations and staged files remain unchanged.
+      Interrupt delivery before and after the first file's receipt. Finish
+      on the other daemon without duplicate files or lost local edits.
+- [ ] Round-trip selections and exclusions containing UTF-8, raw byte `ff`
+      and literal text `ff`. Compare path bytes and actual download choices.
+- [ ] Interrupt publication of a recovery generation before and after the
+      selector switch, including same-name updates, deletions and full disk.
+      Recover exactly one complete generation. Include a volume with both
+      F and advanced registrations and test D and E separately.
 - [ ] Stop all daemons. Restore a complete ciphertext replica with a read
       key and no volume credential. With only the replica key or its volume
       credential, verify that recovery produces no plaintext.
 - [ ] Replay the [ADR 0004 history](adr/0004-snapshot-replay-and-rollback-protection.md#shared-decision-vectors)
       after a handoff. An old deletion must leave a recreated file intact.
       Retain both concurrent heads until a signed merge covers them.
+      Run the interrupted installation vector with a locally recreated file.
+      Check the applied ID, per-path progress and published inventory.
 - [ ] Restore an older volume with a newer independent checkpoint. Block live
       changes until reconciliation. Interrupt the checkpoint update and file
       installation separately, then resume with the other daemon. A historical
