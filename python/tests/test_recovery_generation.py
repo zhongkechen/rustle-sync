@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from rustle_sync.recovery_generation import selected_index
+from rustle_sync.recovery_generation import selected_index, verify_ciphertext_block
 
 
 class RecoveryGenerationTests(unittest.TestCase):
@@ -35,3 +35,34 @@ class RecoveryGenerationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     selected_index(root, 3)
             self.assertEqual(old_index.read_bytes(), b"old")
+
+    def test_immutable_block_must_match_authenticated_reference(self):
+        from hashlib import sha256
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocks = root / ".sync" / "Recovery" / "blocks"
+            blocks.mkdir(parents=True)
+            payload = b"x" * (2 * 65_536 + 3)
+            digest = sha256(payload).digest()
+            target = blocks / digest.hex()
+            with self.assertRaises(OSError):
+                verify_ciphertext_block(root, len(payload), digest)
+
+            target.write_bytes(payload)
+            verify_ciphertext_block(root, len(payload), digest)
+            for length in (len(payload) + 1, len(payload) - 1):
+                with self.assertRaisesRegex(ValueError, "length mismatch"):
+                    verify_ciphertext_block(root, length, digest)
+
+            target.write_bytes(b"y" * len(payload))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                verify_ciphertext_block(root, len(payload), digest)
+            target.unlink()
+            unrelated = root / "other"
+            unrelated.write_bytes(payload)
+            target.symlink_to(unrelated)
+            with self.assertRaises(OSError):
+                verify_ciphertext_block(root, len(payload), digest)
+            self.assertEqual(unrelated.read_bytes(), payload)

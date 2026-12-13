@@ -223,6 +223,8 @@ python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
 | [state_handoff.py](../e2e/state_handoff.py) | Both round trips for standard shares, lock contention, identity, pause state, delete and recreate, archive listings and interrupted downloads |
 | [state_feature_handoff.py](../e2e/state_feature_handoff.py) | Both directions for F replicas, device linking, jobs, advanced permissions and diagnostics. Repeat `--feature` to select `F`, `master`, `jobs`, `advanced` or `diagnostics`. |
 
+The portable recovery component tests exercise the selected index and the exact length and SHA-256 digest of an immutable ciphertext block. The caller still has to authenticate the reference and reverify bytes used for restore. These checks do not verify an inventory or publish a generation.
+
 ### Handoff checklist
 
 1. Record both build revisions, the OS, filesystem and share types. Check

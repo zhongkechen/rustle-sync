@@ -5,6 +5,7 @@
 use anyhow::{ensure, Result};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{fstat, open, openat, FileType, Mode, OFlags};
+use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
 fn generation(selector: &[u8]) -> Result<&str> {
@@ -27,7 +28,7 @@ fn directory(parent: &OwnedFd, name: &str) -> Result<OwnedFd> {
     Ok(openat(parent, name, directory_flags(), Mode::empty())?)
 }
 
-fn file(parent: &OwnedFd, name: &str, maximum: u64) -> Result<Vec<u8>> {
+fn regular_file(parent: &OwnedFd, name: &str) -> Result<File> {
     let fd = openat(
         parent,
         name,
@@ -38,8 +39,14 @@ fn file(parent: &OwnedFd, name: &str, maximum: u64) -> Result<Vec<u8>> {
         FileType::from_raw_mode(fstat(fd.as_fd())?.st_mode) == FileType::RegularFile,
         "Recovery entry is not a regular file"
     );
+    Ok(File::from(fd))
+}
+
+fn file(parent: &OwnedFd, name: &str, maximum: u64) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    File::from(fd).take(maximum + 1).read_to_end(&mut output)?;
+    regular_file(parent, name)?
+        .take(maximum + 1)
+        .read_to_end(&mut output)?;
     ensure!(
         output.len() as u64 <= maximum,
         "Recovery entry exceeds its size limit"
@@ -56,12 +63,45 @@ pub fn selected_index(share_root: &Path, max_index_bytes: u64) -> Result<(String
         max_index_bytes < i64::MAX as u64,
         "Invalid recovery index limit"
     );
-    let root = open(share_root, directory_flags(), Mode::empty())?;
-    let recovery = directory(&directory(&root, ".sync")?, "Recovery")?;
+    let recovery = recovery_directory(share_root)?;
     let selector = file(&recovery, "CURRENT", 65)?;
     let id = generation(&selector)?;
     let index = file(&directory(&recovery, id)?, "index", max_index_bytes)?;
     Ok((id.to_owned(), index))
+}
+
+fn recovery_directory(share_root: &Path) -> Result<OwnedFd> {
+    let root = open(share_root, directory_flags(), Mode::empty())?;
+    directory(&directory(&root, ".sync")?, "Recovery")
+}
+
+/// Verify a block against a reference authenticated by the caller.
+///
+/// A local match proves only ciphertext length and digest. It does not
+/// authenticate an index, decrypt or install data, or establish that a
+/// generation is complete. Future consumers must reverify on use.
+pub fn verify_ciphertext_block(share_root: &Path, length: u64, digest: &[u8; 32]) -> Result<()> {
+    ensure!(length <= i64::MAX as u64, "Invalid recovery block length");
+    let recovery = recovery_directory(share_root)?;
+    let blocks = directory(&recovery, "blocks")?;
+    let mut stream = regular_file(&blocks, &hex::encode(digest))?;
+    let mut actual = Sha256::new();
+    let mut remaining = length;
+    let mut buffer = [0; 65_536];
+    while remaining != 0 {
+        let size = remaining.min(buffer.len() as u64) as usize;
+        let count = stream.read(&mut buffer[..size])?;
+        ensure!(count != 0, "Recovery block length mismatch");
+        actual.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    ensure!(
+        stream.read(&mut buffer[..1])? == 0,
+        "Recovery block length mismatch"
+    );
+    let actual: [u8; 32] = actual.finalize().into();
+    ensure!(&actual == digest, "Recovery block digest mismatch");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,6 +147,36 @@ mod tests {
             assert!(selected_index(root.path(), 3).is_err());
         }
         assert_eq!(fs::read(recovery.join(&old).join("index"))?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_block_must_match_authenticated_reference() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let blocks = root.path().join(".sync/Recovery/blocks");
+        fs::create_dir_all(&blocks)?;
+        let payload = vec![b'x'; 2 * 65_536 + 3];
+        let length = payload.len() as u64;
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let target = blocks.join(hex::encode(digest));
+        assert!(verify_ciphertext_block(root.path(), length, &digest).is_err());
+
+        fs::write(&target, &payload)?;
+        verify_ciphertext_block(root.path(), length, &digest)?;
+        assert!(verify_ciphertext_block(root.path(), length + 1, &digest).is_err());
+        assert!(verify_ciphertext_block(root.path(), length - 1, &digest).is_err());
+
+        fs::write(&target, vec![b'y'; payload.len()])?;
+        assert!(verify_ciphertext_block(root.path(), length, &digest)
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        fs::remove_file(&target)?;
+        let unrelated = root.path().join("other");
+        fs::write(&unrelated, &payload)?;
+        symlink(&unrelated, &target)?;
+        assert!(verify_ciphertext_block(root.path(), length, &digest).is_err());
+        assert_eq!(fs::read(&unrelated)?, payload);
         Ok(())
     }
 }

@@ -155,6 +155,8 @@ python3 e2e/state_feature_handoff.py --python "$py" --rust "$rs"
 | [state_handoff.py](../e2e/state_handoff.py) | 标准共享的双向往返切换、锁竞争、身份、暂停状态、删除和重建、归档列表及中断续传 |
 | [state_feature_handoff.py](../e2e/state_feature_handoff.py) | F 密文副本、设备关联、任务、高级权限和诊断的双向切换。可重复指定 `--feature` 选择 `F`、`master`、`jobs`、`advanced` 或 `diagnostics`。 |
 
+便携恢复组件测试检查选中的索引以及不可变密文块的准确长度和 SHA-256 摘要。调用方仍须认证引用，并在恢复使用数据时重新校验。这些测试不验证清单，也不发布世代。
+
 ### 双向切换验收清单
 
 1. 记录两个构建的提交版本、操作系统、文件系统和共享类型。切换前，先分别检查两端写入的数据。
