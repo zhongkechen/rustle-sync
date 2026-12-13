@@ -55,6 +55,10 @@ Persist the ACL tip and snapshot heads together under the [ADR 0001 v1 storage r
 
 ## Migration and limits
 
+This procedure moves a share from `advanced` to `advanced-pq` within the
+same [v1 storage format](0001-local-storage-format.md). It is independent
+of importing Resilio Sync data. It requires no previous Rustle volume format.
+
 1. Explicitly freeze legacy writes and invitations on the participating nodes. Resolve pending edits and confirm the source inventory, membership and revocations with the owner. Keep a recoverable copy.
 2. Create a new root and share ID. Verify the new fingerprint independently of the old credentials. Re-enroll each approved device and issue new grants. Never carry over invitation secrets, permissions inferred from cached roles or old signatures as proof.
 3. Rehash local files before reuse. Compare against the reviewed inventory and sign a new initial snapshot. Verify the new ACL, contents and checkpoints before switching. Persist migration progress so a crash resumes safely. Never run both protocols as writers of one working tree.
