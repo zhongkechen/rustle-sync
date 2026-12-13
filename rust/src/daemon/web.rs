@@ -23,7 +23,7 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; i
 pub(super) struct Management {
     pub(super) config: WebUi,
     cookie: String,
-    sessions: Mutex<BTreeMap<String, (String, Instant)>>,
+    sessions: Mutex<BTreeMap<String, (String, Instant, bool)>>,
     diagnostic_cursors: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -107,39 +107,47 @@ impl Management {
         )
     }
 
+    fn primary_authorized(&self, request: &Request) -> bool {
+        self.basic(request)
+            || self.matches_configured_key(header(request, "X-Api-Key").or_else(|| bearer(request)))
+    }
+
+    fn matches_configured_key(&self, supplied: Option<&str>) -> bool {
+        self.key()
+            .zip(supplied)
+            .is_some_and(|(key, supplied)| bool::from(supplied.as_bytes().ct_eq(key.as_bytes())))
+    }
+
     pub(super) fn authorized(&self, request: &Request) -> bool {
-        if self.basic(request) {
-            return true;
-        }
-        let bearer =
-            header(request, "Authorization").and_then(|value| value.strip_prefix("Bearer "));
-        let supplied = header(request, "X-Api-Key").or(bearer);
-        if let Some((key, supplied)) = self.key().zip(supplied) {
-            if bool::from(supplied.as_bytes().ct_eq(key.as_bytes())) {
-                return true;
-            }
-        }
-        bearer.is_some_and(|token| self.valid_session(None, token))
+        self.primary_authorized(request)
+            || bearer(request).is_some_and(|token| self.valid_session(None, token))
     }
 
     fn valid_session(&self, cookie: Option<&str>, token: &str) -> bool {
         let sessions = self.sessions.lock().unwrap();
         let now = Instant::now();
-        sessions.iter().any(|(id, (valid, expires))| {
-            cookie.is_none_or(|cookie| cookie == id)
-                && now < *expires
-                && bool::from(valid.as_bytes().ct_eq(token.as_bytes()))
-        })
+        let matches = |(valid, expires, _): &(String, Instant, bool)| {
+            now < *expires && bool::from(valid.as_bytes().ct_eq(token.as_bytes()))
+        };
+        match cookie {
+            Some(cookie) => sessions
+                .get(cookie)
+                .is_some_and(|session| session.2 && matches(session)),
+            None => sessions
+                .values()
+                .any(|session| !session.2 && matches(session)),
+        }
     }
 
     pub(super) fn special(&self, request: Request, node: &Node) -> Option<Request> {
         let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
-        if let Some(origin) = header(&request, "Origin") {
-            let host = header(&request, "Host").unwrap_or_default();
-            if origin != format!("http://{host}") {
-                reply(request, 403, json!("cross-origin management request"));
-                return None;
-            }
+        if !same_origin(
+            header_values(&request, "Origin"),
+            header(&request, "Host"),
+            self.config.force_https,
+        ) {
+            reply(request, 403, json!("cross-origin management request"));
+            return None;
         }
         let asset = match path {
             "/" | "/gui" => {
@@ -185,7 +193,6 @@ impl Management {
                         ("Content-Security-Policy", POLICY),
                         ("X-Content-Type-Options", "nosniff"),
                         ("X-Frame-Options", "DENY"),
-                        ("Referrer-Policy", "no-referrer"),
                     ],
                 );
             }
@@ -194,8 +201,15 @@ impl Management {
         if matches!(request.method(), Method::Get | Method::Post)
             && matches!(path, "/gui/token.html" | "/api/v2/token")
         {
-            if self.basic(&request) || (path == "/api/v2/token" && self.authorized(&request)) {
-                let legacy = path == "/gui/token.html";
+            let legacy = path == "/gui/token.html";
+            // A short-lived session token is not a primary credential and
+            // cannot be exchanged for a new session.
+            let authorized = if legacy {
+                self.basic(&request)
+            } else {
+                self.primary_authorized(&request)
+            };
+            if authorized {
                 self.issue(request, legacy);
             } else {
                 unauthorized(request);
@@ -209,7 +223,7 @@ impl Management {
         Some(request)
     }
 
-    fn issue(&self, request: Request, legacy: bool) {
+    fn issue_session(&self, legacy: bool) -> (String, String) {
         let now = Instant::now();
         let cookie = hex::encode(random::<24>());
         let token = hex::encode(random::<24>());
@@ -221,9 +235,14 @@ impl Management {
             }
             sessions.insert(
                 cookie.clone(),
-                (token.clone(), now + Duration::from_secs(1800)),
+                (token.clone(), now + Duration::from_secs(1800), legacy),
             );
         }
+        (cookie, token)
+    }
+
+    fn issue(&self, request: Request, legacy: bool) {
+        let (cookie, token) = self.issue_session(legacy);
         let cookie = format!(
             "{}={cookie}; Path=/; HttpOnly; SameSite=Strict{}",
             self.cookie,
@@ -244,13 +263,9 @@ impl Management {
                 "application/json",
             )
         };
-        respond(
-            request,
-            200,
-            format,
-            body.into_bytes(),
-            &[("Set-Cookie", &cookie)],
-        );
+        let cookie_header = [("Set-Cookie", cookie.as_str())];
+        let headers: &[(&str, &str)] = if legacy { &cookie_header } else { &[] };
+        respond(request, 200, format, body.into_bytes(), headers);
     }
 
     fn legacy_events(
@@ -365,20 +380,47 @@ pub(super) fn unauthorized(request: Request) {
     );
 }
 
-fn header<'a>(request: &'a Request, field: &'static str) -> Option<&'a str> {
-    let mut headers = request
+fn header_values<'a>(request: &'a Request, field: &'static str) -> impl Iterator<Item = &'a str> {
+    request
         .headers()
         .iter()
-        .filter(|header| header.field.equiv(field));
-    let value = headers.next()?.value.as_str();
+        .filter(move |header| header.field.equiv(field))
+        .map(|header| header.value.as_str())
+}
+
+fn header<'a>(request: &'a Request, field: &'static str) -> Option<&'a str> {
+    let mut headers = header_values(request, field);
+    let value = headers.next()?;
     headers.next().is_none().then_some(value)
+}
+
+fn bearer(request: &Request) -> Option<&str> {
+    let (scheme, token) = header(request, "Authorization")?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
+fn same_origin<'a>(
+    mut origins: impl Iterator<Item = &'a str>,
+    host: Option<&str>,
+    secure: bool,
+) -> bool {
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    let scheme = if secure { "https" } else { "http" };
+    origins.next().is_none()
+        && host.is_some_and(|host| !host.is_empty() && origin == format!("{scheme}://{host}"))
 }
 
 fn respond(request: Request, status: u16, mime: &str, body: Vec<u8>, headers: &[(&str, &str)]) {
     let mut response = Response::from_data(body).with_status_code(status);
-    for (name, value) in [("Content-Type", mime), ("Cache-Control", "no-store")]
-        .into_iter()
-        .chain(headers.iter().copied())
+    for (name, value) in [
+        ("Content-Type", mime),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+    ]
+    .into_iter()
+    .chain(headers.iter().copied())
     {
         if let Ok(header) = Header::from_bytes(name, value) {
             response.add_header(header);
@@ -795,5 +837,51 @@ fn directory_action(node: &Node, action: &str, fields: &BTreeMap<String, String>
             }
             Ok(json!({"status": 200, "folders": folders, "files": files}))
         }
+    }
+}
+
+#[cfg(test)]
+mod session_policy_tests {
+    use super::*;
+
+    #[test]
+    fn origin_requires_one_value_and_matching_transport() {
+        let host = Some("localhost:8888");
+        let https = "https://localhost:8888";
+        let http = "http://localhost:8888";
+        assert!(same_origin([https].into_iter(), host, true));
+        assert!(same_origin([http].into_iter(), host, false));
+        assert!(!same_origin([http].into_iter(), host, true));
+        assert!(!same_origin([https, https].into_iter(), host, true));
+        assert!(!same_origin([https].into_iter(), None, true));
+        assert!(same_origin([].into_iter(), host, true));
+    }
+
+    #[test]
+    fn legacy_session_is_cookie_bound_and_api_session_not_a_primary_key() {
+        let auth = Management {
+            config: WebUi {
+                api_key: Some("fixture-key".to_owned()),
+                ..WebUi::default()
+            },
+            cookie: "fixture-cookie".to_owned(),
+            sessions: Mutex::new(BTreeMap::new()),
+            diagnostic_cursors: Mutex::new(BTreeMap::new()),
+        };
+        let (legacy_cookie, legacy_token) = auth.issue_session(true);
+        let (api_cookie, api_token) = auth.issue_session(false);
+        assert!(auth.valid_session(Some(&legacy_cookie), &legacy_token));
+        assert!(!auth.valid_session(None, &legacy_token));
+        assert!(!auth.valid_session(Some(&api_cookie), &api_token));
+        assert!(auth.valid_session(None, &api_token));
+        assert!(auth.matches_configured_key(Some("fixture-key")));
+        assert!(!auth.matches_configured_key(Some(&api_token)));
+        auth.sessions
+            .lock()
+            .unwrap()
+            .get_mut(&api_cookie)
+            .unwrap()
+            .1 = Instant::now();
+        assert!(!auth.valid_session(None, &api_token));
     }
 }

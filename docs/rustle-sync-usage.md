@@ -100,6 +100,8 @@ This example lists local shares with `curl`. Include credentials if you enabled 
 curl -fsS http://127.0.0.1:8888/api/v2/folders
 ```
 
+Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
+
 | REST path | Purpose |
 | --- | --- |
 | `/api/v2/folders` | List or create shares. |
