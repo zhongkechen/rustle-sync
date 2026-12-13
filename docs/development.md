@@ -63,6 +63,8 @@ The default executable is `rustle-sync` on `PATH`. Set
 `RUSTLE_SYNC_E2E_COMMAND` to choose another installed CLI. Keep protocol
 fixtures and Python-specific fault injection in [python/tests](../python/tests/).
 
+Use `--trace-after 90` to log each test start and print Python thread stacks if a case is still running after 90 seconds. This does not change the case timeout or the pass criteria.
+
 ### Select a profile
 
 The E2E matrix has two axes: **feature** (e.g. sync, advanced sharing, archive,

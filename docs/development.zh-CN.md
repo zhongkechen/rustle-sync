@@ -56,6 +56,8 @@ python3 -m unittest discover -s e2e/tests -v
 
 默认使用 `PATH` 中的 `rustle-sync`。设置 `RUSTLE_SYNC_E2E_COMMAND` 可指定其他已安装的程序。协议夹具和 Python 实现内部的故障注入测试放在 [python/tests](../python/tests/)。
 
+用 `--trace-after 90` 可记录每个用例的开始时间，并在单个用例运行超过 90 秒时输出 Python 线程栈。不改变用例超时或通过条件。
+
 ### 选择测试范围
 
 矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target` 为被测实现，`--peer` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。`--version` 是 `--profile` 的别名。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。

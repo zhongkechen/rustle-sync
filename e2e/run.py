@@ -5,7 +5,9 @@
 
 import argparse
 from contextlib import nullcontext
+import faulthandler
 from fnmatch import fnmatchcase
+from functools import partial
 from importlib import import_module
 import os
 from pathlib import Path
@@ -18,6 +20,24 @@ from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
 from suites import build_suite
 from test_catalog import CatalogTests, method_name
+
+
+class TracedTestResult(unittest.TextTestResult):
+    """Emit a complete start line and nonfatal stack traces for a stalled case."""
+
+    def __init__(self, *args, trace_after, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.trace_after = trace_after
+
+    def startTest(self, test):
+        self.stream.writeln(f"START {test.id()}")
+        self.stream.flush()
+        super().startTest(test)
+        faulthandler.dump_traceback_later(self.trace_after, repeat=True)
+
+    def stopTest(self, test):
+        faulthandler.cancel_dump_traceback_later()
+        super().stopTest(test)
 
 
 def test_method(test):
@@ -58,6 +78,8 @@ def main(argv=None):
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
+    parser.add_argument("--trace-after", type=float, metavar="SECONDS",
+                        help="Log each case start and dump stacks while it runs longer than this duration")
     parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
     parser.add_argument("--logs", type=Path, help="Save built-in endpoint logs to a private directory")
     for role in ("target", "peer"):
@@ -67,6 +89,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 < args.quiet_time <= args.timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
+    if args.trace_after is not None and not 0 < args.trace_after < float("inf"):
+        parser.error("expected 0 < trace-after < infinity")
     if args.fixture_module and any((args.target, args.peer, args.target_adapter, args.peer_adapter, args.logs)):
         parser.error("An external fixture configures its own endpoints and logging")
     fixture = import_module(args.fixture_module) if args.fixture_module else None
@@ -142,8 +166,11 @@ def main(argv=None):
 
     size = selected.countTestCases()
     context = fixture.environment() if fixture and hasattr(fixture, "environment") else nullcontext()
+    options = {}
+    if args.trace_after is not None:
+        options["resultclass"] = partial(TracedTestResult, trace_after=args.trace_after)
     with context:
-        result = unittest.TextTestRunner(verbosity=2).run(selected)
+        result = unittest.TextTestRunner(verbosity=2, **options).run(selected)
     return int(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != size)
 
 
