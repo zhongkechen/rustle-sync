@@ -47,11 +47,29 @@ class ProtectedObjectTests(unittest.TestCase):
             obj = b"i" * 32
             p = Purpose.ARCHIVE
             gen = seal_durable(BytesIO(b"first"), root, key, p, obj, 5)
-            expected = root / (obj.hex() + "." + gen.hex())
+            expected = root / obj.hex() / gen.hex()
             with self.assertRaises(ValueError):
                 seal_durable(BytesIO(b"x"), root, key, p, obj, 2)
-            self.assertEqual(list(root.iterdir()), [expected])
+            self.assertEqual(list(root.iterdir()), [expected.parent])
+            self.assertEqual(list(expected.parent.iterdir()), [expected])
             output = BytesIO()
             with expected.open("rb") as src:
                 open_object(src, output, key, p, obj, gen)
             self.assertEqual(output.getvalue(), b"first")
+
+
+    def test_durable_publish_rejects_symlink_for_object_directory(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from rustle_sync.protected_object import seal_durable
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, other = base / "objects", base / "unrelated"
+            root.mkdir()
+            other.mkdir()
+            obj = b"i" * 32
+            (root / obj.hex()).symlink_to(other, target_is_directory=True)
+            with self.assertRaises(OSError):
+                seal_durable(BytesIO(b"first"), root, VolumeKey.generate(), Purpose.PARTIAL, obj, 5)
+            self.assertEqual(list(other.iterdir()), [])

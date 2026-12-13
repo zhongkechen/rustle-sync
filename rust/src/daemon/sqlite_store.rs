@@ -152,17 +152,23 @@ pub(crate) struct ArchiveRow {
 
 pub(crate) fn decode_legacy_advanced_record(raw: &[u8]) -> Result<BValue> {
     let record = decode(raw)?;
-    let fields = record
-        .map()
-        .context("Invalid stored advanced share record")?;
-    ensure!(
-        !fields.contains_key(b"protocol".as_slice()) && !fields.contains_key(b"version".as_slice()),
-        "Unsupported stored advanced share protocol or version"
-    );
+    check_advanced_tags(&record)?;
     Ok(record)
 }
 
-pub(crate) fn reject_tagged_advanced_rows(db: &Connection) -> Result<()> {
+fn check_advanced_tags(record: &BValue) -> Result<()> {
+    record
+        .map()
+        .context("Invalid stored advanced share record")?;
+    ensure!(
+        record.data("protocol").ok() == Some(b"advanced".as_slice())
+            && record.num("version").ok() == Some(1),
+        "Unsupported stored advanced share protocol or version"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_advanced_rows(db: &Connection) -> Result<()> {
     let mut query = db.prepare("SELECT data FROM advanced_shares")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
@@ -207,7 +213,7 @@ impl SqliteStore {
             )?;
         }
         let store = Self::open(storage)?;
-        reject_tagged_advanced_rows(&store.db)?;
+        validate_advanced_rows(&store.db)?;
         Ok(store)
     }
 
@@ -526,6 +532,12 @@ impl SqliteStore {
             valid_folder_id(id) && id != MASTER_ID && !id.starts_with("__job_"),
             "invalid advanced registration ID"
         );
+        data.map().context("Invalid stored advanced share record")?;
+        if data.get("protocol").is_some() || data.get("version").is_some() {
+            check_advanced_tags(&data)?;
+        }
+        data.put("protocol", bytes("advanced"));
+        data.put("version", int(1));
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -537,7 +549,7 @@ impl SqliteStore {
             )
             .optional()?;
         if let Some(prior) = prior.as_deref() {
-            let saved = decode(prior)?;
+            let saved = decode_legacy_advanced_record(prior)?;
             let mut merged = saved.map()?.clone();
             merged.extend(data.map()?.clone());
             if let Some(acl) = saved.get("acl") {
@@ -610,7 +622,7 @@ impl SqliteStore {
             [id],
             |row| row.get(0),
         )?;
-        let mut saved = decode(&raw)?;
+        let mut saved = decode_legacy_advanced_record(&raw)?;
         saved.put("acl", dict([("entries", entries), ("hash", bytes(hash))]));
         if revoked {
             saved.put("revoked", int(1));

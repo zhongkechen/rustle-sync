@@ -101,6 +101,14 @@ class InvalidVolumeTests(DaemonTestCase):
         self.check_unsupported_advanced_record(b"d7:versioni1ee")
 
     @requires_version("rustle")
+    def test_refuses_unsupported_advanced_untagged(self):
+        self.check_unsupported_advanced_record(b"de")
+
+    @requires_version("rustle")
+    def test_refuses_unsupported_advanced_wrong_version(self):
+        self.check_unsupported_advanced_record(b"d8:protocol8:advanced7:versioni2ee")
+
+    @requires_version("rustle")
     def test_refuses_populated_v1_volume_without_peer_id(self):
         self.check_volume(
             "DELETE FROM settings WHERE name='peer_id'", "missing peer id",

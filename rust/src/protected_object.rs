@@ -172,18 +172,35 @@ pub fn seal_durable(
     object_id: &[u8; 32],
     length: u64,
 ) -> Result<[u8; 32]> {
-    use std::fs::File;
+    use rustix::fs::{linkat, AtFlags, CWD};
+    use std::{
+        fs::{DirBuilder, File, OpenOptions},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
     let mut stage = tempfile::Builder::new()
         .prefix(".sealed-")
         .tempfile_in(directory)?;
     let generation = seal(source, stage.as_file_mut(), key, purpose, object_id, length)?;
     stage.as_file().sync_all()?;
-    let target = directory.join(format!(
-        "{}.{}",
-        hex::encode(object_id),
-        hex::encode(generation)
-    ));
-    stage.persist_noclobber(target)?;
+    let target = directory.join(hex::encode(object_id));
+    match DirBuilder::new().mode(0o700).create(&target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(target)?;
+    linkat(
+        CWD,
+        stage.path(),
+        &parent,
+        hex::encode(generation).as_str(),
+        AtFlags::empty(),
+    )?;
+    parent.sync_all()?;
+    stage.close()?;
     File::open(directory)?.sync_all()?;
     Ok(generation)
 }

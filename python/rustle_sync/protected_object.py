@@ -124,8 +124,17 @@ def seal_durable(source, directory, key, purpose, object_id, length):
             generation = seal(source, stage, key, purpose, object_id, length)
             stage.flush()
             os.fsync(stage.fileno())
-        target = directory / (object_id.hex() + "." + generation.hex())
-        os.link(path, target)
+        target = directory / object_id.hex()
+        try:
+            target.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.link(path, generation.hex(), dst_dir_fd=fd, follow_symlinks=False)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         Path(path).unlink()
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:

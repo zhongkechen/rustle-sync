@@ -233,6 +233,8 @@ def exercise_advanced(first, second):
                 node.stop()
                 [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
                 value = decode(raw)
+                assert value[b"protocol"] == b"advanced"
+                assert type(value[b"version"]) is int and value[b"version"] == 1
                 keys[node] = value[b"identity"]
                 for field in (b"access", b"authority", b"file"):
                     assert keys[node][field].startswith(b"-----BEGIN PRIVATE KEY-----")
@@ -257,7 +259,10 @@ def exercise_advanced(first, second):
             for node, fid in zip(nodes, (oid, mid, did)):
                 node.stop()
                 [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
-                assert decode(raw)[b"identity"] == keys[node]
+                value = decode(raw)
+                assert value[b"protocol"] == b"advanced"
+                assert type(value[b"version"]) is int and value[b"version"] == 1
+                assert value[b"identity"] == keys[node]
         finally:
             for node in nodes:
                 node.stop()

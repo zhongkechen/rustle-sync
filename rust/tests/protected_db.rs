@@ -135,7 +135,7 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
 
 #[test]
 fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
-    use rustle_sync::protected_object::{open_object, seal, Purpose};
+    use rustle_sync::protected_object::{open_object, seal_durable, Purpose};
     let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
         .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_object_handoff.py");
@@ -146,16 +146,16 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
     fs::write(&keyfile, key.wrap(&credential, None)?)?;
     let payload: Vec<u8> = (0..(2 * (1 << 20) + 7)).map(|i| (i % 251) as u8).collect();
     let object = [b'x'; 32];
-    let mut encoded = Vec::new();
-    let generation = seal(
+    let objects = tmp.path().join("objects");
+    fs::create_dir(&objects)?;
+    let generation = seal_durable(
         &payload[..],
-        &mut encoded,
+        &objects,
         &key,
         Purpose::Archive,
         &object,
         payload.len() as u64,
     )?;
-    fs::write(tmp.path().join("rust-object"), encoded)?;
     fs::write(tmp.path().join("rust-generation"), generation)?;
     ensure!(Command::new(python)
         .arg(script)
@@ -164,10 +164,12 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         .status()?
         .success());
     assert_eq!(fs::read(tmp.path().join("python-verified"))?, payload);
-    let python_object = fs::read(tmp.path().join("python-object"))?;
     let python_generation: [u8; 32] = fs::read(tmp.path().join("python-generation"))?
         .try_into()
         .unwrap();
+    let versions = objects.join(hex::encode(object));
+    let python_object = fs::read(versions.join(hex::encode(python_generation)))?;
+    assert_eq!(fs::read_dir(versions)?.count(), 2);
     let mut out = Vec::new();
     open_object(
         &python_object[..],
@@ -298,13 +300,11 @@ fn durable_object_publish_keeps_prior_generation_on_failure() -> Result<()> {
         &object_id,
         5,
     )?;
-    let target = tmp.path().join(format!(
-        "{}.{}",
-        hex::encode(object_id),
-        hex::encode(generation)
-    ));
+    let versions = tmp.path().join(hex::encode(object_id));
+    let target = versions.join(hex::encode(generation));
     assert!(seal_durable(&b"x"[..], tmp.path(), &key, Purpose::Archive, &object_id, 2).is_err());
     assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    assert_eq!(fs::read_dir(versions)?.count(), 1);
     let mut out = Vec::new();
     open_object(
         File::open(target)?,
@@ -378,5 +378,21 @@ fn protected_open_refuses_unsupported_advanced_before_mutation() -> Result<()> {
         .arg(&keyfile)
         .status()?
         .success());
+    Ok(())
+}
+
+#[test]
+fn durable_publish_rejects_symlink_for_object_directory() -> Result<()> {
+    use rustle_sync::protected_object::{seal_durable, Purpose};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("objects");
+    let other = tmp.path().join("unrelated");
+    fs::create_dir(&root)?;
+    fs::create_dir(&other)?;
+    let object = [3; 32];
+    std::os::unix::fs::symlink(&other, root.join(hex::encode(object)))?;
+    let key = VolumeKey::generate()?;
+    assert!(seal_durable(&b"abc"[..], &root, &key, Purpose::Partial, &object, 3).is_err());
+    assert_eq!(fs::read_dir(other)?.count(), 0);
     Ok(())
 }

@@ -65,14 +65,31 @@ class ArchivedFile:
     stamp: tuple[int, ...]
 
 
-def reject_tagged_advanced_rows(db):
+def _check_advanced_tags(record):
+    if not isinstance(record, dict):
+        raise ValueError("Invalid stored advanced share record")
+    if record.get(b"protocol") != b"advanced" or type(record.get(b"version")) is not int or record[b"version"] != 1:
+        raise ValueError("Unsupported stored advanced share protocol or version")
+
+
+def _decode_advanced_record(raw):
+    record = decode(raw)
+    _check_advanced_tags(record)
+    return record
+
+
+def _encode_advanced_record(record):
+    if not isinstance(record, dict):
+        raise ValueError("Invalid stored advanced share record")
+    if b"protocol" in record or b"version" in record:
+        _check_advanced_tags(record)
+    return encode({**record, b"protocol": b"advanced", b"version": 1})
+
+
+def validate_advanced_rows(db):
     """Reject records this implementation cannot preserve, before mutation."""
     for (raw,) in db.execute("SELECT data FROM advanced_shares"):
-        record = decode(raw)
-        if not isinstance(record, dict):
-            raise ValueError("Invalid stored advanced share record")
-        if b"protocol" in record or b"version" in record:
-            raise ValueError("Unsupported stored advanced share protocol or version")
+        _decode_advanced_record(raw)
 
 
 class Store:
@@ -117,7 +134,7 @@ class Store:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported shared state format (application_id={app_id}, version={version})")
-            reject_tagged_advanced_rows(self._db)
+            validate_advanced_rows(self._db)
         except Exception:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -186,19 +203,19 @@ class Store:
     def advanced_share(self, folder_id):
         with self.transaction() as db:
             row = db.execute("SELECT data FROM advanced_shares WHERE folder = ?", (folder_id,)).fetchone()
-        return decode(row[0]) if row else None
+        return _decode_advanced_record(row[0]) if row else None
 
     def put_advanced_share(self, config, value):
         with self.transaction() as db:
             self._put_folder(db, config)
             db.execute("INSERT INTO advanced_shares VALUES (?, ?) ON CONFLICT(folder) DO UPDATE SET data = excluded.data",
-                       (config.id, encode(value)))
+                       (config.id, _encode_advanced_record(value)))
 
     def update_advanced_data(self, folder_id, value):
         # Invites and ACL updates do not own folder preferences or their defaults.
         with self.transaction() as db:
             if db.execute("UPDATE advanced_shares SET data=? WHERE folder=?",
-                          (encode(value), folder_id)).rowcount != 1:
+                          (_encode_advanced_record(value), folder_id)).rowcount != 1:
                 raise ValueError("Missing advanced share registration")
 
     def remove_folder(self, folder_id):

@@ -10,7 +10,7 @@ from string import hexdigits
 from pathlib import Path
 from importlib.resources import files
 
-from .store import APPLICATION_ID, SCHEMA_VERSION, reject_tagged_advanced_rows
+from .store import APPLICATION_ID, SCHEMA_VERSION, validate_advanced_rows
 from .volume_key import VolumeKey
 
 
@@ -52,7 +52,7 @@ def open_existing(path: Path, key: VolumeKey):
     db = _connect(path, key, _provider())
     try:
         _validate(db)
-        reject_tagged_advanced_rows(db)
+        validate_advanced_rows(db)
         return db
     except BaseException:
         db.close()
