@@ -2757,7 +2757,7 @@ class Node:
         relative = tuple(os.fsencode(part) for part in name.split("/"))
         if not is_sync_path(relative):
             raise ValueError("Invalid path in share")
-        with folder.lock:
+        with folder.receive_lock, folder.lock:
             config = folder.config
             if config.path is None or not config.selective:
                 raise ManagementError("File selection requires a connected selective folder")
@@ -2778,8 +2778,15 @@ class Node:
     def evict(self, folder, prefix=(), *, propagate=False):
         config = folder.config
         root = Path(config.path)
-        changes = {}
-        for wire_p, record in folder.records.items():
+        # The callers hold receive_lock before lock, so no scheduled scan or
+        # incoming file can interleave with the local eviction.
+        records = folder.records
+        attributes = {}
+        if not propagate:
+            for attr_path, record in records.items():
+                if record.entry[b"main"][b"type"] == 5 and record.stamp is not None:
+                    attributes.setdefault(attr_path[:-1], {})[attr_path] = FileRecord(record.entry)
+        for wire_p, record in records.items():
             logical = folder.logical_main(record.entry[b"main"])
             disk_p = tuple(logical[b"path"])
             if (disk_p[:len(prefix)] != prefix or record.stamp is None or logical[b"type"] != 1
@@ -2792,22 +2799,21 @@ class Node:
                 folder.archive_file(root, disk_p, record.stamp, "delete" if propagate else "evict")
                 if disk_stamp(target) != record.stamp:
                     raise OSError("File changed while archiving its current version")
-            target.unlink()
             if not propagate:
-                changes[wire_p] = FileRecord(record.entry)
-        if changes:
-            # Attributes have their own signed rows. Evict their observations in
-            # the same transaction so a missing parent cannot signal deletion.
-            for wire_p, record in folder.records.items():
-                if wire_p[:-1] in changes and record.entry[b"main"][b"type"] == 5:
-                    changes[wire_p] = FileRecord(record.entry)
-        folder.commit(changes)
+                # Persist the absence of a local observation before unlinking.
+                # An I/O failure or a crash after unlink must never leave a
+                # fingerprint that a later scan could mistake for a deletion.
+                # Attributes must lose their observations in the same commit.
+                folder.commit({wire_p: FileRecord(record.entry), **attributes.get(wire_p, {})})
+                if disk_stamp(target) != record.stamp:
+                    raise OSError("File changed before local eviction")
+            target.unlink()
 
     def set_selective(self, fid, enabled, *, clear=False):
         folder = self.folder(fid)
         if enabled and folder.key.is_ciphertext_only:
             raise ManagementError("Selective sync is unavailable for ciphertext-only F shares", status=400)
-        with folder.lock:
+        with folder.receive_lock, folder.lock:
             config = folder.config
             if config.path is None:
                 raise ManagementError("The folder is disconnected")
