@@ -56,7 +56,7 @@ For core synchronization changes, run the affected cases with `python3 e2e/run.p
 
 Add the checks relevant to the change.
 
-- **Storage** — Exercise Rust → Python → Rust and Python → Rust → Python with the same disposable state within each sequence. Stop the running process before each switch. Read and write at each step and check identity, keys, shares, permissions, indexes and transfer progress. Syncing two nodes alone cannot establish state compatibility.
+- **Storage** — Add persisted-state assertions to the feature's E2E case. Verify each target against [the v1 contract](docs/adr/0001-local-storage-format.md), independently of the peer implementation. Use pair selection for wire behavior and restart the same target for persistence. A stopped-volume handoff is a deployment check, not a separate suite per feature.
 - **Resume** — Interrupt and resume a multi-piece transfer. Verify the result and show that previously verified pieces were reused. A successful download alone cannot rule out a full re-download.
 - **Networking** — When testing LAN discovery, Tracker, DHT, Relay or uTP, isolate other paths or record the mechanism actually used so fallback cannot mask failure.
 - **Web UI** — Exercise the affected browser workflows against both backends. Verify visible results and underlying state changes.

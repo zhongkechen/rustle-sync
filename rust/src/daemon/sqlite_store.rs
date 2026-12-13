@@ -1010,22 +1010,6 @@ mod tests {
     }
 
     #[test]
-    fn python_process_fixture() -> Result<()> {
-        let Some(folder) = std::env::var_os("RUSTLE_SYNC_PYTHON_STATE_FIXTURE") else {
-            return Ok(());
-        };
-        let mut store = SqliteStore::open(Path::new(&folder))?;
-        assert_eq!(store.peer_id()?, Some([0x31; 20]));
-        assert_eq!(store.folders::<Value>()?[0].0, "87");
-        let rows = store.files("87")?;
-        assert_eq!(rows[0].path, [255]);
-        store.put_settings(&[("paused", json!(true))])?;
-        store.update_folder("87", json!({"name":"updated by Rust"}).as_object().unwrap())?;
-        store.put_files("87", &rows, &[vec![255]])?;
-        Ok(())
-    }
-
-    #[test]
     fn python_fingerprints_use_full_epoch_nanoseconds() -> Result<()> {
         let row = StoredFingerprint {
             dev: 33,
