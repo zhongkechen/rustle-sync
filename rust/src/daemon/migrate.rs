@@ -15,11 +15,11 @@ use serde_json::Value as Json;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value, MAX_RECORD};
 use crate::crypto::{
-    crypt_piece, decrypt_piece_hashes, encrypt_main, path_value, random, read_path, safe_component,
-    safe_link, sha1, RelativePath, ShareKey,
+    crypt_piece, decrypt_piece_hashes, encrypt_main, random, read_path, safe_component, safe_link,
+    sha1, RelativePath, ShareKey,
 };
 use crate::decrypt::database::{
-    ensure_stopped, fields, has_table, number, open, value_bytes, Field,
+    ensure_stopped, fields, has_table, index_main, number, open, value_bytes, Field,
 };
 use crate::folder::{
     entry_path, open_share_file, stamp, visible_name, Folder, ImportedRecord, Preferences, Stamp,
@@ -462,60 +462,7 @@ fn verified_entry<'a>(
         path.join(&b'/') == sql_path,
         "index path differs from its database location"
     );
-    let kind = number(&row, 4, None)?;
-    ensure!((1..=5).contains(&kind), "unknown index entry type");
-    let val = |field, default| -> Result<Value> {
-        Ok(Value::Int(number(&row, field, default)?.try_into()?))
-    };
-    let mut main = dict([
-        ("type", int(if kind == 4 { 1 } else { kind as usize })),
-        ("path", path_value(&path)),
-        ("state", val(2, None)?),
-        ("time", val(3, None)?),
-        ("owner", bytes(value_bytes(&row, 0x0b)?)),
-        ("otime", val(0x1f, Some(0))?),
-    ]);
-    if key.kind == b'F' {
-        main.put("epart", bytes(value_bytes(&row, 0x0c)?));
-    }
-    if matches!(kind, 1 | 4 | 5) {
-        let size = val(6, Some(0))?;
-        if size.int()? != 0 {
-            main.put("hash", bytes(value_bytes(&row, 7)?));
-            main.put("npieces", val(8, None)?);
-        }
-        main.put("size", size);
-    }
-    if matches!(kind, 1 | 2 | 4) {
-        main.put("perm", val(0x0a, None)?);
-    }
-    if matches!(kind, 1 | 4) && key.kind != b'F' {
-        main.put(
-            "mtime",
-            val(if row.contains_key(&0x15) { 0x15 } else { 5 }, None)?,
-        );
-    }
-    if kind == 3 {
-        main.put("link", bytes(value_bytes(&row, 9)?));
-    }
-    if key.kind != b'F' {
-        let ctime = number(&row, 0x2f, Some(u64::MAX))?;
-        if ctime != u64::MAX {
-            main.put("ctime", Value::Int(ctime.try_into()?));
-        }
-        if let Ok(tag) = value_bytes(&row, 0x2d) {
-            if !tag.is_empty() {
-                main.put(
-                    "etag",
-                    bytes(tag.split(|byte| *byte == 0).next().unwrap_or_default()),
-                );
-            }
-        }
-        let write = number(&row, 0x32, Some(0))? & 3;
-        if write != 0 {
-            main.put("write_times", int(write as usize));
-        }
-    }
+    let main = index_main(&row, &path, key.kind == b'F')?;
     let wire = match key.encryption {
         Some(encryption) => encrypt_main(main.clone(), &encryption)?,
         None => main.clone(),

@@ -45,11 +45,34 @@ pub fn offline(
     replica: &Path,
     output: &Path,
 ) -> Result<Restored> {
+    offline_with_public_key(key_file, None, database, replica, output)
+}
+
+/// Restore a replica, optionally supplying its hex-encoded signing public key.
+pub fn offline_with_public_key(
+    key_file: &Path,
+    public_key_file: Option<&Path>,
+    database: &Path,
+    replica: &Path,
+    output: &Path,
+) -> Result<Restored> {
     let key = ShareKey::parse(&fs::read_to_string(key_file)?)
         .context("expected a valid D or E share key")?;
     let encryption = key
         .encryption
         .context("offline decryption requires a D or E share key")?;
+    let explicit_public = public_key_file
+        .map(|file| {
+            let data = hex::decode(fs::read_to_string(file)?.trim())?;
+            key.verify_public(&data)
+                .context("public signing key does not match the replica share key")
+        })
+        .transpose()?;
+    let public = key
+        .signer
+        .as_ref()
+        .map(|signer| signer.verifying_key())
+        .or(explicit_public);
     let replica = replica.canonicalize()?;
     ensure!(replica.is_dir(), "replica is not a directory");
     let database = database.canonicalize()?;
@@ -97,7 +120,9 @@ pub fn offline(
         .prefix(".rustle-restore-")
         .tempdir_in(&parent)?;
     let mut output_set = Export::new(stage.path(), &replica, &key, &encryption);
-    database::read(&database, &replica, &key, |entry| output_set.add(entry))?;
+    database::read(&database, &replica, &key, public, |entry| {
+        output_set.add(entry)
+    })?;
     let report = output_set.finish()?;
     ensure!(
         existed == output_empty(&output)?,
