@@ -274,6 +274,7 @@ class Tunnel:
     _tx_mux_buf = None
     _tx_mux_since = 0.0
     _rx_mux_buf = None
+    extra_buffered = None
     compressed_tx_frames = 0
     compressed_rx_frames = 0
     compressed_tx_raw_bytes = 0
