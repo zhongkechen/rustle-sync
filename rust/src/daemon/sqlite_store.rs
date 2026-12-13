@@ -156,7 +156,16 @@ pub(crate) struct SqliteStore {
 }
 
 impl SqliteStore {
+    fn reject_protected_volume(storage: &Path) -> Result<()> {
+        match fs::symlink_metadata(storage.join("volume.key")) {
+            Ok(_) => anyhow::bail!("Protected volume requires an encrypted storage backend"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("checking for volume protection"),
+        }
+    }
+
     pub(super) fn initialize(storage: &Path) -> Result<Self> {
+        Self::reject_protected_volume(storage)?;
         use std::os::unix::fs::OpenOptionsExt;
         let path = storage.join("rustle-sync.sqlite3");
         if !path.exists() {
@@ -578,6 +587,7 @@ impl SqliteStore {
     /// Called only under the daemon's existing exclusive volume lock.
     /// Never silently creates a second or empty volume at this path.
     pub(crate) fn open(storage: &Path) -> Result<Self> {
+        Self::reject_protected_volume(storage)?;
         let path = storage.join("rustle-sync.sqlite3");
         let metadata = fs::symlink_metadata(&path).context("opening shared state database")?;
         ensure!(

@@ -19,4 +19,5 @@ mod relay;
 mod tracker;
 mod transfer;
 mod utp;
+pub mod volume_key;
 mod wire;

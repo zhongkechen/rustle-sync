@@ -78,6 +78,14 @@ class Store:
             raise RuntimeError("The storage directory is already in use") from None
         path = self.directory / "rustle-sync.sqlite3"
         try:
+            # Do not read or initialize plaintext SQLite when a protection header
+            # is present, even if the header is invalid or a dangling symlink.
+            try:
+                (self.directory / "volume.key").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise RuntimeError("Protected volume requires an encrypted storage backend")
             if os.path.lexists(self.directory / "state.json"):
                 raise RuntimeError(
                     "Found legacy Rust state in this directory; refusing to open it as Python state"

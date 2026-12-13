@@ -51,6 +51,31 @@ class InvalidVolumeTests(DaemonTestCase):
                 self.assertEqual((node.share / "one").read_bytes(), payload)
 
     @requires_version("rustle")
+    def test_refuses_protected_volume_without_plaintext_fallback(self):
+        for existing in (False, True):
+            with self.subTest(existing_plaintext_database=existing):
+                node = self.make_node(f"protected-{existing}")
+                database = node.state / "rustle-sync.sqlite3"
+                if existing:
+                    node.start(10)
+                    node.stop()
+                    before = database.read_bytes()
+                marker = node.state / "volume.key"
+                # Even a malformed protection marker must not trigger a
+                # plaintext fallback or reinterpret an existing volume.
+                marker.write_bytes(b"not a valid header")
+                refused = subprocess.run(
+                    node.launch_command(), cwd=node.root, capture_output=True, text=True, timeout=8,
+                )
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("protected volume", refused.stderr.lower())
+                self.assertEqual(marker.read_bytes(), b"not a valid header")
+                if existing:
+                    self.assertEqual(database.read_bytes(), before)
+                else:
+                    self.assertFalse(database.exists(), "refusal created a plaintext database")
+
+    @requires_version("rustle")
     def test_refuses_populated_v1_volume_without_peer_id(self):
         self.check_volume(
             "DELETE FROM settings WHERE name='peer_id'", "missing peer id",

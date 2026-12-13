@@ -76,6 +76,33 @@ have separate keys and lifetimes.
   If the volume key leaks, re-encrypt under a fresh key and rotate any
   credentials the leak may have exposed.
 
+#### Experimental envelope implementation
+
+The two implementations share an internal, experimental envelope codec and
+[a synthetic fixture](../../resources/vectors/volume-key-v1.json). This does
+not enable encrypted volumes. The current daemons refuse any `volume.key`
+entry before opening or creating a plaintext database. Do not add a header
+to a deployed plaintext volume. Encrypted SQLite and auxiliary files,
+protected daemon files, credential sourcing, durable key rotation and
+portable replica recovery remain unimplemented.
+
+The binary envelope contains an eight-byte magic (`52 53 4c 53 56 4b 00 01`),
+one byte for suite 1 (AES-256-GCM), one for the slot count (1 or 2), and a
+16-byte random volume ID. It then contains fixed 61-byte slots in order:
+one-byte slot number (1 primary, 2 recovery), 12-byte random nonce, and the
+32-byte encrypted volume key with a 16-byte tag. Reject truncated headers,
+trailing data and noncanonical slots. Associated data is the entire
+26-byte prefix plus the slot number; removing a slot and changing the count
+invalidates the remaining tag. Each slot is authenticated independently.
+
+All labels start with ASCII `rustle-sync/storage-v1/` and contain no
+terminator. For slot wrapping, HKDF-SHA-384 derives a 32-byte key from
+the external 32-byte credential with the volume ID as salt and label
+suffix ASCII `wrap/` followed by the raw slot byte. For database and file
+keys, derive separately from the volume key with the same salt and label
+suffixes ASCII `database` and `files`. Rewrapping produces new nonces but
+does not itself persist or rotate anything on disk.
+
 ### What must be protected
 
 | Data | Requirement |
