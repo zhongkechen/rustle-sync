@@ -17,6 +17,7 @@ use crate::transfer::{self, read_u32, Upload, V2, V3};
 use crate::wire::{inflate, ChannelId, MuxFrame, Tunnel, VERSION};
 
 const MAX_CHANNELS: usize = 32;
+const MAX_PACKETS_PER_DISPATCH: usize = 128;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
 const MAX_PENDING: usize = 8;
@@ -48,12 +49,12 @@ pub(crate) struct Published {
 struct Outbound {
     accepted: bool,
     closed: bool,
-    buffer: Vec<u8>,
+    buffer: ReceiveBuffer,
 }
 
 #[derive(Default)]
 struct Inbound {
-    buffer: Vec<u8>,
+    buffer: ReceiveBuffer,
     state: Option<State>,
     source: Option<Upload>,
     served: Option<RelativePath>,
@@ -200,9 +201,10 @@ impl Session {
     pub(crate) fn read_channel(&mut self, id: ChannelId, size: usize) -> Result<Vec<u8>> {
         ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
         loop {
+            self.check_active()?;
             let channel = self.outbound.get_mut(&id).context("unknown substream")?;
-            if channel.buffer.len() >= size {
-                return Ok(channel.buffer.drain(..size).collect());
+            if let Some(bytes) = channel.buffer.take(size) {
+                return Ok(bytes);
             }
             if channel.closed {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -238,7 +240,7 @@ impl Session {
         if let Some(channel) = self.outbound.get_mut(&id) {
             match op {
                 2 => channel.accepted = true,
-                3 => append(&mut channel.buffer, &payload)?,
+                3 => channel.buffer.append(&payload)?,
                 4 => channel.closed = true,
                 _ => {}
             }
@@ -253,7 +255,7 @@ impl Session {
             }
         } else if let Some(mut channel) = self.inbound.remove(&id) {
             if op == 3 {
-                append(&mut channel.buffer, &payload)?;
+                channel.buffer.append(&payload)?;
                 if self.process(id, &mut channel)? {
                     self.inbound.insert(id, channel);
                 }
@@ -270,23 +272,23 @@ impl Session {
 
     fn process(&mut self, id: ChannelId, channel: &mut Inbound) -> Result<bool> {
         if channel.state.is_none() && channel.source.is_none() && channel.served.is_none() {
-            if channel.buffer.first() == Some(&19) {
+            if channel.buffer.as_slice().first() == Some(&19) {
                 if channel.buffer.len() < V2.len() + 4 {
                     return Ok(true);
                 }
-                let version = channel.buffer[..V2.len()].to_vec();
+                let version = channel.buffer.as_slice()[..V2.len()].to_vec();
                 ensure!(
                     version == V2 || version == V3,
                     "unknown file substream protocol"
                 );
-                let size = read_u32(&channel.buffer[V2.len()..V2.len() + 4]);
+                let size = read_u32(&channel.buffer.as_slice()[V2.len()..V2.len() + 4]);
                 ensure!((1..=4096).contains(&size), "invalid file login length");
                 let end = V2.len() + 4 + size;
                 if channel.buffer.len() < end {
                     return Ok(true);
                 }
-                let login = decode(&channel.buffer[V2.len() + 4..end])?;
-                channel.buffer.drain(..end);
+                let login = decode(&channel.buffer.as_slice()[V2.len() + 4..end])?;
+                channel.buffer.consume(end);
                 match self.upload(&login, &version) {
                     Ok((path, upload)) => {
                         channel.served = Some(path);
@@ -308,7 +310,13 @@ impl Session {
                 channel.state = Some(State::default());
             }
         }
-        while let Some(data) = pop_packet(&mut channel.buffer)? {
+        // Mux may coalesce substream writes. Check cancellation for every
+        // packet and bound synchronous work before returning to the dispatcher.
+        for _ in 0..MAX_PACKETS_PER_DISPATCH {
+            self.check_active()?;
+            let Some(data) = channel.buffer.pop_packet()? else {
+                return Ok(true);
+            };
             if let Some(state) = &mut channel.state {
                 self.state(id, state, record(&data)?)?;
             } else if let Some(upload) = &mut channel.source {
@@ -321,6 +329,10 @@ impl Session {
                 }
             }
         }
+        ensure!(
+            channel.buffer.packet_length()?.is_none(),
+            "too many packets in one dispatch"
+        );
         Ok(true)
     }
 
@@ -1044,29 +1056,116 @@ fn query_path(raw: &[u8]) -> RelativePath {
         .collect()
 }
 
-fn append(buffer: &mut Vec<u8>, data: &[u8]) -> Result<()> {
-    ensure!(
-        buffer.len() + data.len() <= MAX_RECORD + 64,
-        "substream buffer exceeds wire limit"
-    );
-    buffer.extend(data);
-    Ok(())
+/// Receive buffers account for unread bytes, advancing a cursor instead of
+/// moving the remaining data on each read.
+#[derive(Default)]
+struct ReceiveBuffer {
+    data: Vec<u8>,
+    start: usize,
 }
 
-fn pop_packet(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
-    if buffer.len() < 4 {
-        return Ok(None);
+impl ReceiveBuffer {
+    fn as_slice(&self) -> &[u8] {
+        &self.data[self.start..]
     }
-    let size = read_u32(&buffer[..4]);
-    ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
-    if buffer.len() < size + 4 {
-        return Ok(None);
+
+    fn len(&self) -> usize {
+        self.data.len() - self.start
     }
-    let packet = buffer[4..size + 4].to_vec();
-    buffer.drain(..size + 4);
-    Ok(Some(packet))
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        ensure!(
+            data.len() <= MAX_RECORD + 64 - self.len(),
+            "substream buffer exceeds wire limit"
+        );
+        self.data.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn consume(&mut self, size: usize) {
+        self.start += size;
+        let remaining = self.len();
+        if remaining == 0 {
+            self.data.clear();
+            self.start = 0;
+        } else if self.start >= remaining {
+            // Only move bytes after consuming at least as many as we move.
+            // The physical length never exceeds twice the unread limit.
+            self.data.copy_within(self.start.., 0);
+            self.data.truncate(remaining);
+            self.start = 0;
+        }
+    }
+
+    fn take(&mut self, size: usize) -> Option<Vec<u8>> {
+        let bytes = self.as_slice().get(..size)?.to_vec();
+        self.consume(size);
+        Some(bytes)
+    }
+
+    fn packet_length(&self) -> Result<Option<usize>> {
+        let Some(header) = self.as_slice().get(..4) else {
+            return Ok(None);
+        };
+        let size = read_u32(header);
+        ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
+        Ok((self.len() >= size + 4).then_some(size + 4))
+    }
+
+    fn pop_packet(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(end) = self.packet_length()? else {
+            return Ok(None);
+        };
+        let packet = self.as_slice()[4..end].to_vec();
+        self.consume(end);
+        Ok(Some(packet))
+    }
 }
 
 fn report_entry_error(error: &anyhow::Error) {
     eprintln!("File update deferred: {error:#}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_buffer_reads_small_frames_and_compacts_consumed_prefix() -> Result<()> {
+        let value = dict([("m", bytes(b"id"))]);
+        let packet = frame(&value)?;
+        let mut buffer = ReceiveBuffer::default();
+        buffer.append(&packet)?;
+        buffer.append(&packet)?;
+        buffer.append(&packet[..packet.len() - 1])?;
+
+        assert_eq!(record(&buffer.pop_packet()?.unwrap())?, value);
+        assert_eq!(buffer.start, packet.len());
+        assert_eq!(record(&buffer.pop_packet()?.unwrap())?, value);
+        assert_eq!(buffer.start, 0);
+        assert!(buffer.pop_packet()?.is_none());
+
+        buffer.append(&packet[packet.len() - 1..])?;
+        assert_eq!(record(&buffer.pop_packet()?.unwrap())?, value);
+        assert!(buffer.is_empty());
+        assert!(buffer.data.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn receive_buffer_handles_segmented_exact_reads() -> Result<()> {
+        let mut buffer = ReceiveBuffer::default();
+        buffer.append(b"ab")?;
+        assert_eq!(buffer.take(3), None);
+        buffer.append(b"cdef")?;
+        assert_eq!(buffer.take(3).as_deref(), Some(b"abc".as_slice()));
+        assert_eq!(buffer.take(2).as_deref(), Some(b"de".as_slice()));
+        assert_eq!(buffer.take(1).as_deref(), Some(b"f".as_slice()));
+        assert!(buffer.is_empty());
+        Ok(())
+    }
 }
