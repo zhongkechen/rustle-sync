@@ -39,9 +39,31 @@ class ProcessAdapter:
     def start(self, timeout):
         command = self.launch_command()
         with self.log.open("ab") as log:
+            start_log = log.tell()
             self.process = subprocess.Popen(command, cwd=self.root, stdout=log, stderr=log,
                                             stdin=subprocess.DEVNULL)
-        wait_for(f"{self.role} readiness", timeout, self.ready)
+        try:
+            wait_for(f"{self.role} readiness", timeout, self.ready)
+        except RuntimeError as error:
+            if self.process.poll() is None:
+                raise
+            # Share only a bounded, recognized reason, not raw application
+            # logs that can contain credentials or private adapter details.
+            with self.log.open("rb") as log:
+                end = log.seek(0, 2)
+                log.seek(max(start_log, end - 8192))
+                tail = log.read(8192).lower()
+            if b"address already in use" in tail:
+                detail = "loopback address already in use"
+            elif b"permission denied" in tail:
+                detail = "permission denied"
+            elif b"missing peer id" in tail:
+                detail = "missing persisted device ID"
+            else:
+                detail = "startup reason not recognized"
+            raise RuntimeError(
+                f"{error}; startup with sync port {self.peer_port}, management port {self.http_port}: {detail}"
+            ) from None
 
     def alive(self):
         if self.process.poll() is not None:
