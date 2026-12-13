@@ -18,5 +18,6 @@ mod rate;
 mod relay;
 mod tracker;
 mod transfer;
+mod udp_limits;
 mod utp;
 mod wire;

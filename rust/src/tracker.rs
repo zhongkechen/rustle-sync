@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bencode::{bytes, decode, dict, encode, frame, int, Value};
 use crate::crypto::sha1;
+use crate::udp_limits::ResponseBudget;
 use crate::utp;
 use crate::wire::{PeerId, Stream};
 
@@ -357,14 +358,18 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
         let sessions = Arc::clone(&sessions);
         let raw = Arc::clone(&peers);
         thread::spawn(move || {
+            let responses = Mutex::new(ResponseBudget::default());
             let datagram: utp::DatagramHandler = Arc::new(move |data, remote| {
-                let request = decode(data.strip_prefix(DATAGRAM)?).ok()?;
+                let message = data.strip_prefix(DATAGRAM)?;
+                if !responses.lock().unwrap().allow(remote.ip()) {
+                    return None;
+                }
+                let request = decode(message).ok()?;
                 if request.data("m").ok()? != b"get_peers" {
                     return None;
                 }
-                let (mut reply, _, _) =
-                    announce(&request, remote, &raw, ttl, true, Weak::new()).ok()?;
-                let limit = (data.len() * 4).clamp(512, 4096);
+                let mut reply = datagram_peers(&request, remote, &raw, ttl).ok()?;
+                let limit = data.len().saturating_mul(4).min(4096);
                 let mut peers = reply.field("peers").ok()?.list().ok()?.to_vec();
                 loop {
                     let packet = [DATAGRAM, &encode(&reply)].concat();
@@ -453,6 +458,35 @@ fn serve_connection(
             }
         }
     }
+}
+
+fn datagram_peers(
+    request: &Value,
+    remote: SocketAddr,
+    shares: &Peers,
+    ttl: Duration,
+) -> Result<Value> {
+    let peer = PeerId::try_from(request.data("peer")?).context("invalid tracker peer ID")?;
+    let share = request.data("share")?;
+    ensure!(matches!(share.len(), 20 | 32), "invalid tracker share ID");
+    // A raw datagram does not establish return reachability. It may look up
+    // existing registrations, but may not publish, refresh or push one.
+    let peers = shares
+        .lock()
+        .unwrap()
+        .get(share)
+        .into_iter()
+        .flat_map(|bucket| bucket.iter())
+        .filter(|(id, item)| **id != peer && item.last_seen.elapsed() <= ttl)
+        .take(16)
+        .map(|(_, item)| item.data.clone())
+        .collect();
+    Ok(dict([
+        ("m", bytes(b"peers")),
+        ("share", bytes(share)),
+        ("ea", bytes(compact(remote))),
+        ("peers", Value::List(peers)),
+    ]))
 }
 
 fn announce(
@@ -546,4 +580,21 @@ fn announce(
         ("peers", Value::List(vec![entry])),
     ]);
     Ok((reply, push, pushes))
+}
+
+#[cfg(test)]
+mod datagram_policy_tests {
+    use super::*;
+
+    #[test]
+    fn datagram_lookup_does_not_register_its_requester() {
+        let registry = Peers::default();
+        let share = [1_u8; 20];
+        let request = dict([("peer", bytes([2_u8; 20])), ("share", bytes(share))]);
+        let address = "127.0.0.1:3000".parse().unwrap();
+        let reply = datagram_peers(&request, address, &registry, Duration::from_secs(60)).unwrap();
+        assert_eq!(reply.data("share").unwrap(), share);
+        assert!(reply.field("peers").unwrap().list().unwrap().is_empty());
+        assert!(registry.lock().unwrap().is_empty());
+    }
 }

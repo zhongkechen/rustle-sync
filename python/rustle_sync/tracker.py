@@ -5,6 +5,7 @@
 from contextlib import suppress
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address
+from itertools import islice
 import json
 import logging
 from pathlib import Path
@@ -18,6 +19,7 @@ import urllib.request
 
 from . import __version__
 from .codec import decode, encode, pack, sha, uint
+from .udp_limits import ResponseBudget
 from .utp import UtpEndpoint
 
 
@@ -727,6 +729,7 @@ class TrackerServer(socketserver.ThreadingTCPServer):
         self.stopping = Event()
         self._lock = RLock()
         self._shares: dict[bytes, dict[bytes, _RegisteredPeer]] = {}
+        self._udp_response_budget = ResponseBudget()
         self._sessions: set[_TrackerClientSession] = set()
         self.received_requests: list[dict] = []
         self.utp: UtpEndpoint | None = None
@@ -785,18 +788,36 @@ class TrackerServer(socketserver.ThreadingTCPServer):
     def _handle_udp_datagram(self, data: bytes, peer_addr: tuple[str, int]) -> None:
         if not data.startswith(UDP_TRACKER_PREFIX) or self.utp is None:
             return
+        if not self._udp_response_budget.allow(peer_addr[0]):
+            return
         try:
             msg = decode(data[len(UDP_TRACKER_PREFIX):])
         except ValueError:
             return
         if not isinstance(msg, dict) or msg.get(b"m") != b"get_peers":
             return
-        reply, pushes = self.handle_get_peers(msg, peer_addr[0], peer_addr[1], transport="utp")
-        if reply is not None:
-            self.utp.send_datagram(UDP_TRACKER_PREFIX + encode(reply), peer_addr)
-        for target_session, push_msg in pushes:
-            with suppress(OSError):
-                target_session.send(push_msg)
+        peer, share = msg.get(b"peer"), msg.get(b"share")
+        if not isinstance(peer, bytes) or len(peer) != 20 or not isinstance(share, bytes) or len(share) not in (20, 32):
+            return
+        # Raw UDP lookup never registers a peer or sends a push to another client.
+        cutoff = time.monotonic() - self.peer_ttl
+        with self._lock:
+            existing = islice(self._shares.get(share, {}).items(), 64)
+            others = list(islice((item for ident, item in existing
+                                  if ident != peer and item.last_seen >= cutoff), 16))
+        entries = [self.format_peer_entry(item) for item in others]
+        reply = {b"m": b"peers", b"share": share, b"peers": entries}
+        with suppress(ValueError):
+            reply[b"ea"] = encode_compact_addr(*peer_addr)
+        limit = min(4 * len(data), 4096)
+        while True:
+            packet = UDP_TRACKER_PREFIX + encode(reply)
+            if len(packet) <= limit:
+                self.utp.send_datagram(packet, peer_addr)
+                return
+            if not entries:
+                return
+            entries.pop()
 
     @property
     def port(self) -> int:
