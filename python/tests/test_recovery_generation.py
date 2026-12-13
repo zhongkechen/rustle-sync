@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -66,3 +67,46 @@ class RecoveryGenerationTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 verify_ciphertext_block(root, len(payload), digest)
             self.assertEqual(unrelated.read_bytes(), payload)
+
+
+    def test_selected_recovery_generation_matches_shared_disk_contract(self):
+        vectors = Path(__file__).resolve().parents[2] / "rust/src/recovery_generation_vectors.json"
+        old, new = json.loads(vectors.read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            blocks = recovery / "blocks"
+            blocks.mkdir(parents=True)
+            for item in (old, new):
+                index_path = recovery / item["id"] / "index"
+                index_path.parent.mkdir()
+                index_path.write_bytes(item["index"].encode("ascii"))
+            current = recovery / "CURRENT"
+            current.write_bytes((old["id"] + "\n").encode("ascii"))
+            (blocks / old["digest"]).write_bytes(old["block"].encode("ascii"))
+
+            def verify_selected():
+                # These synthetic references are trusted test inputs. This is
+                # not a signed index or an end-to-end v5 restore.
+                generation, index = selected_index(root, 64)
+                item = {case["id"]: case for case in (old, new)}[generation]
+                self.assertEqual(index, item["index"].encode("ascii"))
+                verify_ciphertext_block(root, len(item["block"]), bytes.fromhex(item["digest"]))
+                return generation
+
+            # A staged but incomplete replacement never becomes selected.
+            self.assertEqual(verify_selected(), old["id"])
+            (blocks / new["digest"]).write_bytes(new["block"].encode("ascii"))
+            self.assertEqual(verify_selected(), old["id"])
+            staged_selector = recovery / "CURRENT.next"
+            staged_selector.write_bytes((new["id"] + "\n").encode("ascii"))
+            staged_selector.replace(current)
+            self.assertEqual(verify_selected(), new["id"])
+
+            # A corrupt committed block is an error, not a reason to prefer
+            # the still complete preceding generation.
+            (blocks / new["digest"]).write_bytes(b"HELLO")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                verify_selected()
+            self.assertEqual(current.read_bytes(), (new["id"] + "\n").encode("ascii"))
+            self.assertEqual((blocks / old["digest"]).read_bytes(), old["block"].encode("ascii"))

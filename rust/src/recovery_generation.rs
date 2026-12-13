@@ -179,4 +179,54 @@ mod tests {
         assert_eq!(fs::read(&unrelated)?, payload);
         Ok(())
     }
+
+    #[test]
+    fn selected_recovery_generation_matches_shared_disk_contract() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Generation {
+            id: String,
+            index: String,
+            block: String,
+            digest: String,
+        }
+        let cases: [Generation; 2] =
+            serde_json::from_str(include_str!("recovery_generation_vectors.json"))?;
+        let [old, new] = &cases;
+        let root = tempfile::tempdir()?;
+        let recovery = root.path().join(".sync/Recovery");
+        let blocks = recovery.join("blocks");
+        fs::create_dir_all(&blocks)?;
+        for item in &cases {
+            let dir = recovery.join(&item.id);
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("index"), &item.index)?;
+        }
+        let current = recovery.join("CURRENT");
+        fs::write(&current, format!("{}\n", old.id))?;
+        fs::write(blocks.join(&old.digest), &old.block)?;
+        let verify_selected = || -> Result<String> {
+            // Trusted synthetic metadata, not a signed index or a v5 restore.
+            let (generation, index) = selected_index(root.path(), 64)?;
+            let item = cases.iter().find(|item| item.id == generation).unwrap();
+            assert_eq!(index, item.index.as_bytes());
+            let digest: [u8; 32] = hex::decode(&item.digest)?.try_into().unwrap();
+            verify_ciphertext_block(root.path(), item.block.len() as u64, &digest)?;
+            Ok(generation)
+        };
+        assert_eq!(verify_selected()?, old.id);
+        fs::write(blocks.join(&new.digest), &new.block)?;
+        assert_eq!(verify_selected()?, old.id);
+        let staged_selector = recovery.join("CURRENT.next");
+        fs::write(&staged_selector, format!("{}\n", new.id))?;
+        fs::rename(staged_selector, &current)?;
+        assert_eq!(verify_selected()?, new.id);
+        fs::write(blocks.join(&new.digest), b"HELLO")?;
+        assert!(verify_selected()
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        assert_eq!(fs::read(&current)?, format!("{}\n", new.id).into_bytes());
+        assert_eq!(fs::read(blocks.join(&old.digest))?, old.block.as_bytes());
+        Ok(())
+    }
 }

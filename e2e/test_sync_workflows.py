@@ -13,20 +13,20 @@ from sync_scenarios import wait_for, write
 
 
 class SyncWorkflowTests(DaemonTestCase):
-    @requires_version("v2")
+    @requires_version("v2", feature="sync")
     def test_b_key_keeps_local_mutations_from_the_writer(self):
         self.check_read_only_isolation("ab")
 
-    @requires_version("v3")
+    @requires_version("v3", feature="sync")
     def test_h_key_keeps_local_mutations_from_the_writer(self):
         self.check_read_only_isolation("gh")
 
-    @requires_version("v2")
+    @requires_version("v2", feature="sync")
     def test_e_key_keeps_local_mutations_from_the_writer(self):
         self.check_read_only_isolation("def")
 
     def check_read_only_isolation(self, share_format):
-        owner = self.start_node("owner")
+        owner = self.start_node("owner", command=self.peer_command)
         reader = self.start_node("reader")
         edit = "edited.txt"
         delete = "deleted.txt"
@@ -59,9 +59,9 @@ class SyncWorkflowTests(DaemonTestCase):
 
         wait_for("read-only mutations to stay local across sync cycles", 4, owner_unchanged)
 
-    @requires_version("v3")
+    @requires_version("v3", feature="sync")
     def test_background_bidirectional_updates_large_file_and_delete(self):
-        a, b = self.start_node("a"), self.start_node("b")
+        a, b = self.start_node("a"), self.start_node("b", command=self.peer_command)
         left, right = a.share, b.share
         b_folder = b.add("ab")
         a_folder = a.add("ab", b_folder["key"])
@@ -89,9 +89,9 @@ class SyncWorkflowTests(DaemonTestCase):
         (right / "sub" / "child").write_bytes(b"file replaced with directory")
         wait_until(lambda: (left / "sub" / "child").is_file())
 
-    @requires_version("v3")
+    @requires_version("v3", feature="metadata")
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
-        sender, receiver = self.start_node("sender"), self.start_node("receiver")
+        sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
         left, right = sender.share, receiver.share
         for root in (left, right):
             (root / ".sync").mkdir(parents=True)
@@ -146,9 +146,10 @@ class SyncWorkflowTests(DaemonTestCase):
             }
         ))
 
-    @requires_version("v3")
+    @requires_version("v3", feature="sync")
     def test_daemon_g_to_g_and_h_bidirectional_sync(self):
-        sender, writer, reader = (self.start_node(name) for name in ("g1", "g2", "h"))
+        sender, writer, reader = (self.start_node("g1", command=self.peer_command),
+                                  self.start_node("g2"), self.start_node("h", command=self.peer_command))
         source = sender.share
         (source / "nested").mkdir()
         expected = {

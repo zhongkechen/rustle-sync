@@ -112,17 +112,20 @@ pub(crate) fn validate_info(info: &Value, entry: &Value, key: &ShareKey) -> Resu
     Ok((size, length))
 }
 
-pub(crate) fn login(entry: &Value, key: &ShareKey, peer: PeerId) -> Result<Value> {
+pub(crate) fn login(entry: &Value, key: &ShareKey, peer: Option<PeerId>) -> Result<Value> {
     let main = entry.field("main")?;
     let path = crate::crypto::read_path(main.field("path")?)?;
     let hash = key.hash(&[&key.share, &path.join(&0), main.data("hash")?].concat());
-    Ok(dict([
+    let mut login = dict([
         ("f", bytes(path.join(&b'/'))),
         ("i", bytes(hash)),
-        ("p", bytes(peer)),
-        ("s", bytes(&key.share)),
         ("sig", entry.field("sig")?.clone()),
-    ]))
+    ]);
+    if let Some(peer) = peer {
+        login.put("p", bytes(peer));
+        login.put("s", bytes(&key.share));
+    }
+    Ok(login)
 }
 
 pub(crate) struct Upload {
@@ -518,7 +521,8 @@ fn download_from(
     cache: Option<&Pieces>,
     mut output: impl Write,
 ) -> Result<Option<Value>> {
-    let login = login(entry, key, session.local_id())?;
+    // Python's v2 downloader sends only the fields tied to the signed manifest.
+    let login = login(entry, key, None)?;
     let channel = session.open()?;
     let result = (|| {
         session.send(channel, &[V2, &frame(&login)?].concat())?;
@@ -718,4 +722,41 @@ pub(crate) fn assemble(
         output.write_all(&piece)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_login_matches_python_v2_and_extended_fields() {
+        let key = ShareKey::parse(&format!("B{}", "A".repeat(32))).unwrap();
+        let entry = dict([
+            (
+                "main",
+                dict([
+                    (
+                        "path",
+                        Value::List(vec![bytes(b"nested"), bytes(b"file.bin")]),
+                    ),
+                    ("hash", bytes([0x2a; 20])),
+                ]),
+            ),
+            ("sig", bytes([0x5a; 64])),
+        ]);
+        let mut expected = dict([
+            ("f", bytes(b"nested/file.bin")),
+            (
+                "i",
+                bytes(hex::decode("2dc6eec53a12c8bd7fd28f918cc539a7bbee6981").unwrap()),
+            ),
+            ("sig", bytes([0x5a; 64])),
+        ]);
+        assert_eq!(login(&entry, &key, None).unwrap(), expected);
+
+        let peer = [0x11; 20];
+        expected.put("p", bytes(peer));
+        expected.put("s", bytes(&key.share));
+        assert_eq!(login(&entry, &key, Some(peer)).unwrap(), expected);
+    }
 }
