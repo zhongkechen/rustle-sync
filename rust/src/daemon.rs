@@ -1434,16 +1434,16 @@ impl std::fmt::Display for NotFound {
 impl std::error::Error for NotFound {}
 
 const MANAGEMENT_WORKERS: usize = 16;
-const MANAGEMENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MANAGEMENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn management_listener(address: SocketAddr) -> io::Result<TcpListener> {
     use rustix::net::sockopt::{set_socket_timeout, Timeout};
 
     let listener = TcpListener::bind(address)?;
-    // Linux copies these options to accepted sockets. Both plaintext and
-    // OpenSSL transports below use this configured listener.
-    set_socket_timeout(&listener, Timeout::Recv, Some(MANAGEMENT_IO_TIMEOUT))?;
-    set_socket_timeout(&listener, Timeout::Send, Some(MANAGEMENT_IO_TIMEOUT))?;
+    // Linux inherits the write timeout on accepted sockets. Do not set a
+    // read timeout on the listener: it would also time out an idle accept(),
+    // which tiny_http treats as a terminal listener error.
+    set_socket_timeout(&listener, Timeout::Send, Some(MANAGEMENT_WRITE_TIMEOUT))?;
     Ok(listener)
 }
 
@@ -2668,7 +2668,7 @@ mod management_io_tests {
     }
 
     #[test]
-    fn accepted_plaintext_and_tls_streams_inherit_io_timeouts() -> Result<()> {
+    fn accepted_plaintext_and_tls_streams_inherit_write_timeout() -> Result<()> {
         use openssl::{
             asn1::Asn1Time,
             hash::MessageDigest,
@@ -2678,8 +2678,8 @@ mod management_io_tests {
             x509::{X509NameBuilder, X509},
         };
         let check = |socket: &TcpStream| -> io::Result<()> {
-            assert_eq!(socket.read_timeout()?, Some(MANAGEMENT_IO_TIMEOUT));
-            assert_eq!(socket.write_timeout()?, Some(MANAGEMENT_IO_TIMEOUT));
+            assert_eq!(socket.read_timeout()?, None);
+            assert_eq!(socket.write_timeout()?, Some(MANAGEMENT_WRITE_TIMEOUT));
             Ok(())
         };
         let plain = management_listener("127.0.0.1:0".parse()?)?;

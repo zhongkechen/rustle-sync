@@ -422,15 +422,25 @@ class Ipv6AndNatTests(unittest.TestCase):
             try:
                 node_a.start()
                 node_b.start()
-                node_a.add_folder(str(dir_a), key, force=True, searchlan=False, usetracker=True, relay=True)
+                folder_a = node_a.add_folder(str(dir_a), key, force=True, searchlan=False, usetracker=True, relay=True)
                 folder_b = node_b.add_folder(str(dir_b), StandardKey(key.read_key), searchlan=False, usetracker=True, relay=True)
                 eventually(
                     lambda: (dir_b / "via_tracker6.txt").is_file()
                     and (dir_b / "via_tracker6.txt").read_bytes() == b"ipv6 tracker discovery",
                     timeout=15,
                 )
-                with folder_b.lock:
-                    self.assertTrue(folder_b.peers.get(f"[::1]:{node_a.peer_port}", {}).get("online"))
+                def tracker_address_is_online():
+                    # Either end can dial after Tracker discovery. A successful
+                    # incoming transfer need not create an outgoing entry on B.
+                    for folder, peer_port in ((folder_a, node_b.peer_port),
+                                              (folder_b, node_a.peer_port)):
+                        with folder.lock:
+                            peer = folder.peers.get(f"[::1]:{peer_port}", {})
+                            if peer.get("online") and peer.get("transport") == "tcp":
+                                return True
+                    return False
+
+                eventually(tracker_address_is_online, timeout=15)
             finally:
                 node_a.close()
                 node_b.close()

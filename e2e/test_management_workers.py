@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import http.client
 import ssl
 import subprocess
+import time
 
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
@@ -47,6 +48,9 @@ class ManagementWorkerTests(DaemonTestCase):
 
         node.ready = ready
         node.start(10)
+        # An idle listener must still accept new clients after the 5s write timeout.
+        time.sleep(6)
+        node.alive()
         with ThreadPoolExecutor(max_workers=4) as pool:
             statuses = list(pool.map(lambda _: read_status(), range(6)))
         self.assertEqual(statuses, [200] * 6)
