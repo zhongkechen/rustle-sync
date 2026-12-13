@@ -73,6 +73,54 @@ pub(super) fn derive_psk(
     Ok(output)
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NewShareProtocol {
+    V5,
+    AdvancedPq,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifiedRoute {
+    DirectTcp,
+    Other,
+}
+
+#[allow(dead_code)]
+pub(super) struct NegotiatedTransport {
+    pub(super) version: u16,
+    pub(super) group: u16,
+    pub(super) early_data: bool,
+    pub(super) resumed: bool,
+    pub(super) exporter: bool,
+}
+
+/// Check transport prerequisites only, not peer membership or authorization.
+///
+/// The caller must parse one bounded dedicated opening, verify the route for
+/// the registration, disable early data and resumption before negotiation,
+/// and obtain evidence from the provider, not from the peer. Reapply on every
+/// connection. Process defaults and legacy fallback do not apply.
+#[allow(dead_code)]
+pub(super) fn meets_new_share_transport_floor(
+    pinned: NewShareProtocol,
+    opening: Option<NewShareProtocol>,
+    route: Option<VerifiedRoute>,
+    tls: Option<NegotiatedTransport>,
+) -> bool {
+    let (Some(route), Some(tls)) = (route, tls) else {
+        return false;
+    };
+    opening == Some(pinned)
+        && tls.version == 0x0304 // TLS 1.3
+        && tls.group == 0x11ec // X25519MLKEM768
+        && !tls.early_data
+        && !tls.resumed
+        && (pinned != NewShareProtocol::AdvancedPq
+            || route == VerifiedRoute::DirectTcp && tls.exporter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +132,44 @@ mod tests {
 
     fn bytes(value: &Value) -> Vec<u8> {
         hex::decode(value.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mandatory_per_share_transport_floor() {
+        let vectors = vectors();
+        let protocol = |value: &Value| match value.as_str() {
+            Some("v5") => Some(NewShareProtocol::V5),
+            Some("advanced-pq") => Some(NewShareProtocol::AdvancedPq),
+            None if value.is_null() => None,
+            _ => panic!("invalid protocol in vector"),
+        };
+        for case in vectors["new_share_floor"].as_array().unwrap() {
+            let route = match case["route"].as_str() {
+                Some("direct-tcp") => Some(VerifiedRoute::DirectTcp),
+                Some("other-verified") => Some(VerifiedRoute::Other),
+                None if case["route"].is_null() => None,
+                _ => panic!("invalid route in vector"),
+            };
+            let tls = &case["tls"];
+            let tls = (!tls.is_null()).then(|| NegotiatedTransport {
+                version: tls["version"].as_u64().unwrap().try_into().unwrap(),
+                group: tls["group"].as_u64().unwrap().try_into().unwrap(),
+                early_data: tls["early_data"].as_bool().unwrap(),
+                resumed: tls["resumed"].as_bool().unwrap(),
+                exporter: tls["exporter"].as_bool().unwrap(),
+            });
+            assert_eq!(
+                meets_new_share_transport_floor(
+                    protocol(&case["pinned"]).unwrap(),
+                    protocol(&case["opening"]),
+                    route,
+                    tls,
+                ),
+                case["accept"].as_bool().unwrap(),
+                "{}",
+                case["name"],
+            );
+        }
     }
 
     #[test]

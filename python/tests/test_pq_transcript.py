@@ -6,6 +6,9 @@ import unittest
 
 from rustle_sync.codec import decode, frame, pack
 from rustle_sync.pq_transcript import GREETING, SRP_DICTIONARY_LIMIT, Purpose, derive_psk, transcript_digest
+from rustle_sync.pq_transcript import (
+    NegotiatedTransport, NewShareProtocol, VerifiedRoute, meets_new_share_transport_floor,
+)
 from rustle_sync.protocol import authenticate, authenticate_responder
 
 
@@ -30,6 +33,19 @@ class ScriptedWire:
 
 
 class PqTranscriptTest(unittest.TestCase):
+    def test_mandatory_per_share_transport_floor(self):
+        for case in VECTORS["new_share_floor"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(
+                    meets_new_share_transport_floor(
+                        NewShareProtocol(case["pinned"]),
+                        NewShareProtocol(case["opening"]) if case["opening"] else None,
+                        VerifiedRoute(case["route"]) if case["route"] else None,
+                        NegotiatedTransport(**case["tls"]) if case["tls"] else None,
+                    ),
+                    case["accept"],
+                )
+
     def test_shared_derivation_and_exact_transcript_vectors(self):
         session = bytes.fromhex(VECTORS["session"])
         transcript = VECTORS["transcript"]
