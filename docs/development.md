@@ -93,6 +93,8 @@ python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
 python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
 
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. `--timeout` sets

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -14,6 +14,7 @@ DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
     from disk_contract import decode, encode
     from run import main
+    from sync_scenarios import wait_for
 
 
 class FeatureRunnerTests(unittest.TestCase):
@@ -58,6 +59,29 @@ class FeatureRunnerTests(unittest.TestCase):
             self.assertIn("test_extension", self.list_cases(*args))
             self.assertNotIn("test_extension", self.list_cases(*args, "--portable"))
             self.assertEqual(self.list_cases(*args, "--feature", "metadata"), {"test_extension"})
+
+    def test_verbose_traces_waits_and_cancels_watchdog_even_on_failure(self):
+        class Extension(unittest.TestCase):
+            def test_wait(self):
+                wait_for("sample readiness", 1, lambda: True)
+                self.fail("intentional failure")
+
+        fixture = SimpleNamespace(extra_cases=lambda _: [("metadata", Extension("test_wait"))])
+        args = ["--fixture-module", "trace_fixture", "--case", "test_wait"]
+        for flags in ([], ["--verbose"]):
+            output = StringIO()
+            with patch.dict(sys.modules, {"trace_fixture": fixture}), redirect_stderr(output), \
+                    patch("run.faulthandler") as watchdog:
+                self.assertEqual(main(args + flags), 1)
+            log = output.getvalue()
+            if flags:
+                self.assertLess(log.index("START "), log.index("WAIT sample readiness"))
+                self.assertLess(log.index("READY sample readiness"), log.index("END "))
+                watchdog.dump_traceback_later.assert_called_once_with(90, repeat=True)
+                watchdog.cancel_dump_traceback_later.assert_called_once_with()
+            else:
+                self.assertNotIn("[e2e ", log)
+                watchdog.dump_traceback_later.assert_not_called()
 
     def test_missing_fixture_handler_is_an_error_not_a_skip(self):
         with patch.dict(sys.modules, {"fixture_without_sync": SimpleNamespace()}):
