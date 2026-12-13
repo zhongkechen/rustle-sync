@@ -117,15 +117,16 @@ def confirms_xattr_absence(root, parent, attr_name):
         return False
 
 
-def write_xattr(target, attr_name, value):
+def write_xattr(target, attr_name, value, *, create_only=False):
     """Set a non-empty xattr on `target` without following symlinks. Returns False if unsupported."""
     if not hasattr(os, "setxattr") or not safe_name(attr_name) or not value:
         return False
     try:
-        os.setxattr(target, attr_name, value, follow_symlinks=False)
+        flags = os.XATTR_CREATE if create_only else 0
+        os.setxattr(target, attr_name, value, flags, follow_symlinks=False)
         return True
     except OSError as error:
-        if _xattr_unsupported(error):
+        if (create_only and error.errno == errno.EEXIST) or _xattr_unsupported(error):
             return False
         raise
 

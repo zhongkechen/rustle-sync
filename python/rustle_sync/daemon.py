@@ -197,8 +197,7 @@ class Node:
         self._active_incoming = {}
         self.network_reloads = 0
         self._network_snapshot_provider = network_snapshot_provider
-        saved_peer = store.peer_id()
-        self.peer_id = saved_peer if saved_peer is not None else secrets.token_bytes(20)
+        self.peer_id = store.peer_id()
         self.name = store.setting("device_name", config.get("device_name", socket.gethostname()))
         self.manual_paused = store.setting("paused", False)
         self.paused = self.manual_paused
@@ -383,8 +382,6 @@ class Node:
             else:
                 self.folders[folder_cfg.id] = folder_obj
         # Do not mutate persisted state before validating the registered indexes.
-        if saved_peer is None:
-            store.set_setting("peer_id", self.peer_id.hex())
         store.set_setting("dht_node_id", self.dht_node_id.hex())
         for fid in stale_job_folders:
             store.remove_folder(fid)
@@ -2798,6 +2795,12 @@ class Node:
             target.unlink()
             if not propagate:
                 changes[wire_p] = FileRecord(record.entry)
+        if changes:
+            # Attributes have their own signed rows. Evict their observations in
+            # the same transaction so a missing parent cannot signal deletion.
+            for wire_p, record in folder.records.items():
+                if wire_p[:-1] in changes and record.entry[b"main"][b"type"] == 5:
+                    changes[wire_p] = FileRecord(record.entry)
         folder.commit(changes)
 
     def set_selective(self, fid, enabled, *, clear=False):

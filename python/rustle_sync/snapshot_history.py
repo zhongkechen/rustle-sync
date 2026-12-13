@@ -84,31 +84,50 @@ class Decision:
 
 
 class History:
-    """In-memory index for a single share of caller-verified history.
-
-    Parents must be recorded before children. All traversals share one
-    edge budget per decision. Restart safety still needs a protected,
-    transactional database and revalidation of persisted evidence.
-    """
+    """Ancestry index for caller-verified ADR 0003 v5 snapshots only."""
 
     def __init__(self, share_id: bytes, *, max_headers: int = 100_000):
-        self._origin = origin(share_id)
         self._share = share_id
+        self._graph = _ParentGraph(origin(share_id), max_headers)
+
+    def add_verified_header(self, header: Header) -> bytes | None:
+        if type(header) is not Header:
+            raise ValueError("expected a v5 header")
+        if header.share_id != self._share:
+            raise ValueError("foreign share")
+        return self._graph.add_verified(header.snapshot_id(), header.parents)
+
+    def reconcile_trusted_heads(
+        self, local: tuple[bytes, ...], external: tuple[bytes, ...], *, budget: int = 100_000
+    ) -> tuple[bytes, ...] | None:
+        """Join already authenticated v5 checkpoints, without install authority."""
+        return self._graph.reconcile_trusted_heads(local, external, budget=budget)
+
+    def decide(self, heads: tuple[bytes, ...], candidate: bytes, *, budget: int = 100_000) -> Decision:
+        return self._graph.decide(heads, candidate, budget=budget)
+
+
+class _ParentGraph:
+    """Format-neutral graph of already verified edges; not an acceptance gate.
+
+    Each share format supplies its own verified IDs and origin. An advanced-pq
+    caller additionally needs a signed ACL verifier before using these rules.
+    """
+
+    def __init__(self, origin_id: bytes, max_headers: int):
+        self._origin = origin_id
         self._parents: dict[bytes, tuple[bytes, ...]] = {}
         self._max_headers = max_headers
 
-    def add_verified_header(self, header: Header) -> bytes | None:
-        if header.share_id != self._share:
-            raise ValueError("foreign share")
-        candidate = header.snapshot_id()
-        if candidate == self._origin or candidate in header.parents:
+    def add_verified(self, candidate: bytes, parents: tuple[bytes, ...]) -> bytes | None:
+        if candidate == self._origin or candidate in parents:
             raise ValueError("cyclic snapshot ancestry")
         if candidate in self._parents:
             return candidate
         if (len(self._parents) >= self._max_headers or
-                any(p != self._origin and p not in self._parents for p in header.parents)):
+                any(p != self._origin and p not in self._parents for p in parents)):
             return None
-        self._parents[candidate] = header.parents
+        self._parents[candidate] = parents
         return candidate
 
     def _validate_heads(self, heads: tuple[bytes, ...]) -> None:

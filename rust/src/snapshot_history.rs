@@ -100,23 +100,17 @@ pub struct Decision {
     pub installable: Option<Id>,
 }
 
-/// A single share's in-memory ancestry index. Require parents before children
-/// and apply one bounded edge budget per decision. Durable checkpoint and
-/// revalidation of persisted evidence belong to the calling storage layer.
+/// Ancestry index for caller-verified ADR 0003 v5 snapshots only.
 pub struct History {
     share: Id,
-    start: Id,
-    parents: HashMap<Id, Vec<Id>>,
-    max_headers: usize,
+    graph: ParentGraph,
 }
 
 impl History {
     pub fn new(share: Id, max_headers: usize) -> Self {
         Self {
             share,
-            start: origin(&share),
-            parents: HashMap::new(),
-            max_headers,
+            graph: ParentGraph::new(origin(&share), max_headers),
         }
     }
 
@@ -124,22 +118,62 @@ impl History {
         if header.share != self.share {
             return Err("foreign share");
         }
-        let id = header.id();
-        if id == self.start || header.parents.contains(&id) {
+        self.graph.add_verified(header.id(), header.parents)
+    }
+
+    /// Join already authenticated v5 checkpoints, without install authority.
+    pub fn reconcile_trusted_heads(
+        &self,
+        local: &[Id],
+        external: &[Id],
+        budget: usize,
+    ) -> Result<Option<Vec<Id>>, &'static str> {
+        self.graph.reconcile_trusted_heads(local, external, budget)
+    }
+
+    pub fn decide(
+        &self,
+        heads: &[Id],
+        candidate: Id,
+        budget: usize,
+    ) -> Result<Decision, &'static str> {
+        self.graph.decide(heads, candidate, budget)
+    }
+}
+
+/// Format-neutral graph of already verified edges; not an acceptance gate.
+/// A format supplies its own verified IDs and origin. An advanced-pq caller
+/// additionally needs a signed ACL verifier before using these rules.
+struct ParentGraph {
+    start: Id,
+    parents: HashMap<Id, Vec<Id>>,
+    max_headers: usize,
+}
+
+impl ParentGraph {
+    fn new(start: Id, max_headers: usize) -> Self {
+        Self {
+            start,
+            parents: HashMap::new(),
+            max_headers,
+        }
+    }
+
+    fn add_verified(&mut self, id: Id, parents: Vec<Id>) -> Result<Option<Id>, &'static str> {
+        if id == self.start || parents.contains(&id) {
             return Err("cyclic snapshot ancestry");
         }
         if self.parents.contains_key(&id) {
             return Ok(Some(id));
         }
         if self.parents.len() >= self.max_headers
-            || header
-                .parents
+            || parents
                 .iter()
                 .any(|p| *p != self.start && !self.parents.contains_key(p))
         {
             return Ok(None);
         }
-        self.parents.insert(id, header.parents);
+        self.parents.insert(id, parents);
         Ok(Some(id))
     }
 
@@ -156,7 +190,7 @@ impl History {
     /// Calculate the maximal union of local heads and an external checkpoint.
     /// The caller must authenticate the external checkpoint and its freshness.
     /// A successful join alone confers no installation authority.
-    pub fn reconcile_trusted_heads(
+    fn reconcile_trusted_heads(
         &self,
         local: &[Id],
         external: &[Id],
@@ -190,7 +224,7 @@ impl History {
         Ok(Some(maximal))
     }
 
-    pub fn decide(
+    fn decide(
         &self,
         heads: &[Id],
         candidate: Id,
@@ -348,6 +382,16 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn v5_header_rejects_other_domains() {
+        let mut encoded = Header::new(share(), [1; 32], vec![origin(&share())])
+            .unwrap()
+            .encode();
+        // Mutate only the domain, leaving the otherwise valid v5 shape unchanged.
+        encoded[12..14].copy_from_slice(b"pq");
+        assert!(Header::parse(&encoded).is_err());
     }
 
     #[test]

@@ -274,6 +274,7 @@ pub(crate) struct PendingAttribute {
     parent: File,
     before: Stamp,
     value: Option<Vec<u8>>,
+    restoring: bool,
     name: Vec<u8>,
 }
 
@@ -311,18 +312,28 @@ impl Folder {
             return Ok(None);
         }
         let wire = entry_path(entry, &self.key)?;
+        let logical = self.key.logical(entry.field("main")?)?;
+        let path = read_path(logical.field("path")?)?;
+        let mut restoring = false;
         if let Some(current) = index.entries.get(&wire) {
-            if !newer(entry, &current.entry, &self.key)? {
+            restoring = entry.data("sig")? == current.entry.data("sig")?
+                && logical.num("state")? == 1
+                && current.attribute_stamp.is_none()
+                && self.wanted(index, &path[..path.len() - 1]);
+            if !restoring && !newer(entry, &current.entry, &self.key)? {
                 return Ok(None);
             }
         }
-        let path = read_path(self.key.logical(entry.field("main")?)?.field("path")?)?;
         let Some((parent, name)) = self.read_attribute_path(&path)? else {
             return Ok(None);
         };
         let before = stamp(&parent.metadata()?);
         let value = attribute(&parent, &name)?;
+        if restoring && value.is_some() {
+            return Ok(None);
+        }
         Ok(Some(PendingAttribute {
+            restoring,
             entry: entry.clone(),
             wire,
             parent,
@@ -354,7 +365,12 @@ impl Folder {
                 !bytes.is_empty() && bytes.len() <= MAX_XATTR,
                 "invalid extended attribute length"
             );
-            match unix::fsetxattr(&current.parent, name, &bytes, XattrFlags::empty()) {
+            let flags = if current.restoring {
+                XattrFlags::CREATE
+            } else {
+                XattrFlags::empty()
+            };
+            match unix::fsetxattr(&current.parent, name, &bytes, flags) {
                 Ok(()) => (
                     Some(info),
                     Some(AttributeStamp::observed(current.before, &bytes)),

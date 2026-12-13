@@ -189,11 +189,17 @@ impl Folder {
         let rules = IgnoreRules::read(&root)?;
         for record in index.entries.values() {
             let logical = self.key.logical(record.entry.field("main")?)?;
-            if logical.num("type")? != 1 {
+            let kind = logical.num("type")?;
+            if kind == 5 {
                 continue;
             }
             let path = read_path(logical.field("path")?)?;
             let marker = marker_name(&path);
+            if kind != 1 {
+                // A directory or symlink can replace a file in a single scan.
+                let _ = self.remove_owned_marker(&marker);
+                continue;
+            }
             let collision = self.key.wire_path(&marker);
             let same_name = index.entries.get(&collision).is_some_and(|entry| {
                 entry
@@ -290,6 +296,18 @@ impl Folder {
                         self.version(&mut deleted, Some(&record), super::now())?;
                         deleted.put("state", int(2));
                         entry = self.key.sign(deleted)?;
+                    }
+                    if !propagate {
+                        // Type 5 rows are separate from their parent file. Clear
+                        // their observations atomically with the local eviction.
+                        for (child, item) in next.entries.range_mut(wire.clone()..) {
+                            if !child.starts_with(&wire) {
+                                break;
+                            }
+                            if child.len() == wire.len() + 1 {
+                                item.attribute_stamp = None;
+                            }
+                        }
                     }
                     let backup = format!(".rustle-sync-{}.evicted", hex::encode(random::<12>()));
                     unix::renameat(&parent.0, OsStr::from_bytes(name), &parent.0, &backup)?;

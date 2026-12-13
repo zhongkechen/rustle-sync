@@ -9,6 +9,12 @@ SHARE = bytes(range(32))
 
 
 class SnapshotHistoryTests(unittest.TestCase):
+    def test_v5_header_rejects_other_domains(self):
+        encoded = Header(SHARE, bytes(32), (origin(SHARE),)).to_bytes()
+        # Mutate only the domain, leaving the otherwise valid v5 shape unchanged.
+        with self.assertRaisesRegex(ValueError, "invalid snapshot header"):
+            Header.parse(encoded.replace(b"/v5/", b"/pq/", 1))
+
     def test_shared_vectors(self):
         ids = {"G": origin(SHARE)}
         self.assertEqual(ids["G"].hex(), VECTORS["origin"])

@@ -45,11 +45,13 @@ class AdvancedShares:
 
     def _save(self, fid, *, config=None, **changes):
         with self.node.lock:
-            if config is None:
-                config = self.node.folders[fid].config if fid in self.node.folders else self.configs[fid]
             value = {**self.state[fid], **{name.encode("ascii"): val for name, val in changes.items()}}
-            self.node.store.put_advanced_share(config, value)
-            self.configs[fid], self.state[fid] = config, value
+            if config is None:
+                self.node.store.update_advanced_data(fid, value)
+            else:
+                self.node.store.put_advanced_share(config, value)
+                self.configs[fid] = config
+            self.state[fid] = value
 
     def _activate(self, fid):
         value = self.state[fid]
