@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: MPL-2.0
+import json
+import unittest
+from pathlib import Path
+from rustle_sync.snapshot_history import Header, History, Outcome, origin
+
+VECTORS = json.loads((Path(__file__).resolve().parents[2] / "rust/src/snapshot_history_vectors.json").read_text())
+SHARE = bytes(range(32))
+
+
+class SnapshotHistoryTests(unittest.TestCase):
+    def test_shared_vectors(self):
+        ids = {"G": origin(SHARE)}
+        self.assertEqual(ids["G"].hex(), VECTORS["origin"])
+        graph = History(SHARE)
+        for name, root, parents, expected in VECTORS["headers"]:
+            header = Header(SHARE, bytes([root]) * 32, tuple(ids[p] for p in parents))
+            self.assertEqual(Header.parse(header.to_bytes()), header)
+            ids[name] = graph.add_verified_header(header)
+            self.assertEqual(ids[name].hex(), expected)
+        for old, incoming, new, outcome, installable in VECTORS["decisions"]:
+            with self.subTest(old=old, incoming=incoming):
+                result = graph.decide(tuple(ids[h] for h in old), ids[incoming])
+                self.assertEqual(result.outcome.value, outcome)
+                self.assertEqual(result.heads, tuple(ids[h] for h in new))
+                self.assertEqual(result.installable, ids.get(installable))
+
+    def test_missing_unknown_or_budget_limited_is_deferred(self):
+        graph = History(SHARE, max_headers=1)
+        start = origin(SHARE)
+        first = Header(SHARE, b"1" * 32, (start,))
+        next_header = Header(SHARE, b"2" * 32, (first.snapshot_id(),))
+        self.assertIsNone(graph.add_verified_header(next_header))
+        self.assertEqual(graph.add_verified_header(first), first.snapshot_id())
+        self.assertIsNone(graph.add_verified_header(next_header))
+        self.assertEqual(graph.decide((start,), next_header.snapshot_id()).outcome, Outcome.DEFER)
+        self.assertEqual(graph.decide((start,), first.snapshot_id(), budget=0).outcome, Outcome.DEFER)
+        self.assertEqual(graph.decide((b"f" * 32,), first.snapshot_id()).outcome, Outcome.DEFER)
+        with self.assertRaises(ValueError):
+            graph.add_verified_header(Header(b"x" * 32, b"1" * 32, (origin(b"x" * 32),)))
+
+    def test_noncanonical_headers(self):
+        first = Header(SHARE, b"a" * 32, (origin(SHARE),)).to_bytes()
+        for invalid in (b"\x00" + first, first + b"\x00", first[:-1]):
+            with self.assertRaises(ValueError):
+                Header.parse(invalid)
+        for parents in ((), (b"b" * 32, b"a" * 32), (b"a" * 32,) * 2,
+                        tuple(sorted((origin(SHARE), b"z" * 32))),
+                        tuple(bytes([n]) * 32 for n in range(65))):
+            with self.assertRaises(ValueError):
+                Header(SHARE, b"c" * 32, parents)
+
+
+if __name__ == "__main__":
+    unittest.main()

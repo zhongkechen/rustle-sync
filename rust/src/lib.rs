@@ -16,6 +16,8 @@ mod links;
 mod peer;
 mod rate;
 mod relay;
+#[doc(hidden)]
+pub mod snapshot_history;
 mod tracker;
 mod transfer;
 mod utp;

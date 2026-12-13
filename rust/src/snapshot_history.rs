@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Experimental ADR 0004 ancestry logic, not wired into live sync.
+//!
+//! Callers must verify the pinned descriptor, both signatures and the
+//! inventory before admitting a candidate. Parsing a header is not authentication.
+
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+pub type Id = [u8; 32];
+const ORIGIN: &[u8] = b"rustle-sync/v5/origin\0";
+const SNAPSHOT: &[u8] = b"rustle-sync/v5/snapshot\0";
+const MAX_PARENTS: usize = 64;
+const MAX_HEADS: usize = 1024;
+const PREFIX_LEN: usize = SNAPSHOT.len() + 66;
+
+pub fn origin(share_id: &Id) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(ORIGIN);
+    hash.update(share_id);
+    hash.finalize().into()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Header {
+    share: Id,
+    root: Id,
+    parents: Vec<Id>,
+}
+
+impl Header {
+    pub fn new(share: Id, root: Id, parents: Vec<Id>) -> Result<Self, &'static str> {
+        if !(1..=MAX_PARENTS).contains(&parents.len()) {
+            return Err("invalid parent count");
+        }
+        if !parents.windows(2).all(|w| w[0] < w[1]) {
+            return Err("parents not strictly increasing");
+        }
+        if parents.len() > 1 && parents.contains(&origin(&share)) {
+            return Err("origin cannot be mixed with snapshot parents");
+        }
+        Ok(Self {
+            share,
+            root,
+            parents,
+        })
+    }
+
+    pub fn parse(message: &[u8]) -> Result<Self, &'static str> {
+        if !(PREFIX_LEN..=PREFIX_LEN + MAX_PARENTS * 32).contains(&message.len())
+            || !message.starts_with(SNAPSHOT)
+        {
+            return Err("invalid snapshot header");
+        }
+        let offset = SNAPSHOT.len();
+        let count = u16::from_be_bytes(message[offset + 64..PREFIX_LEN].try_into().unwrap());
+        if message.len() != PREFIX_LEN + usize::from(count) * 32 {
+            return Err("invalid snapshot header length");
+        }
+        Self::new(
+            message[offset..offset + 32].try_into().unwrap(),
+            message[offset + 32..offset + 64].try_into().unwrap(),
+            message[PREFIX_LEN..]
+                .chunks_exact(32)
+                .map(|p| p.try_into().unwrap())
+                .collect(),
+        )
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(PREFIX_LEN + self.parents.len() * 32);
+        bytes.extend_from_slice(SNAPSHOT);
+        bytes.extend_from_slice(&self.share);
+        bytes.extend_from_slice(&self.root);
+        bytes.extend_from_slice(&(self.parents.len() as u16).to_be_bytes());
+        for parent in &self.parents {
+            bytes.extend_from_slice(parent);
+        }
+        bytes
+    }
+
+    pub fn id(&self) -> Id {
+        Sha256::digest(self.encode()).into()
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Resume,
+    Replay,
+    Advance,
+    Conflict,
+    Defer,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub outcome: Outcome,
+    pub heads: Vec<Id>,
+    pub installable: Option<Id>,
+}
+
+/// A single share's in-memory ancestry index. Require parents before children
+/// and apply one bounded edge budget per decision. Durable checkpoint and
+/// revalidation of persisted evidence belong to the calling storage layer.
+pub struct History {
+    share: Id,
+    start: Id,
+    parents: HashMap<Id, Vec<Id>>,
+    max_headers: usize,
+}
+
+impl History {
+    pub fn new(share: Id, max_headers: usize) -> Self {
+        Self {
+            share,
+            start: origin(&share),
+            parents: HashMap::new(),
+            max_headers,
+        }
+    }
+
+    pub fn add_verified_header(&mut self, header: Header) -> Result<Option<Id>, &'static str> {
+        if header.share != self.share {
+            return Err("foreign share");
+        }
+        let id = header.id();
+        if id == self.start || header.parents.contains(&id) {
+            return Err("cyclic snapshot ancestry");
+        }
+        if self.parents.contains_key(&id) {
+            return Ok(Some(id));
+        }
+        if self.parents.len() >= self.max_headers
+            || header
+                .parents
+                .iter()
+                .any(|p| *p != self.start && !self.parents.contains_key(p))
+        {
+            return Ok(None);
+        }
+        self.parents.insert(id, header.parents);
+        Ok(Some(id))
+    }
+
+    pub fn decide(
+        &self,
+        heads: &[Id],
+        candidate: Id,
+        mut budget: usize,
+    ) -> Result<Decision, &'static str> {
+        if !(1..=MAX_HEADS).contains(&heads.len())
+            || !heads.windows(2).all(|w| w[0] < w[1])
+            || (heads.len() > 1 && heads.contains(&self.start))
+        {
+            return Err("invalid current heads");
+        }
+        let unchanged = |outcome, installable| Decision {
+            outcome,
+            heads: heads.to_vec(),
+            installable,
+        };
+        if !self.parents.contains_key(&candidate)
+            || heads
+                .iter()
+                .any(|h| *h != self.start && !self.parents.contains_key(h))
+        {
+            return Ok(unchanged(Outcome::Defer, None));
+        }
+        if heads.contains(&candidate) {
+            return Ok(unchanged(
+                Outcome::Resume,
+                (heads.len() == 1).then_some(candidate),
+            ));
+        }
+        let Some(older) = self.ancestors(candidate, &mut budget) else {
+            return Ok(unchanged(Outcome::Defer, None));
+        };
+        let mut concurrent = Vec::new();
+        for head in heads {
+            if older.contains(head) {
+                continue;
+            }
+            let Some(head_ancestors) = self.ancestors(*head, &mut budget) else {
+                return Ok(unchanged(Outcome::Defer, None));
+            };
+            if head_ancestors.contains(&candidate) {
+                return Ok(unchanged(Outcome::Replay, None));
+            }
+            concurrent.push(*head);
+        }
+        if concurrent.is_empty() {
+            return Ok(Decision {
+                outcome: Outcome::Advance,
+                heads: vec![candidate],
+                installable: Some(candidate),
+            });
+        }
+        if concurrent.len() == MAX_HEADS {
+            return Ok(unchanged(Outcome::Defer, None));
+        }
+        concurrent.push(candidate);
+        concurrent.sort_unstable();
+        Ok(Decision {
+            outcome: Outcome::Conflict,
+            heads: concurrent,
+            installable: None,
+        })
+    }
+
+    fn ancestors(&self, start: Id, budget: &mut usize) -> Option<HashSet<Id>> {
+        let mut visited = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            if let Some(parents) = self.parents.get(&id) {
+                for parent in parents {
+                    *budget = budget.checked_sub(1)?;
+                    if visited.insert(*parent) {
+                        stack.push(*parent);
+                    }
+                }
+            }
+        }
+        Some(visited)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn share() -> Id {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    #[test]
+    fn shared_vectors() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("snapshot_history_vectors.json")).unwrap();
+        let start = origin(&share());
+        assert_eq!(hex::encode(start), vectors["origin"].as_str().unwrap());
+        let mut history = History::new(share(), 10);
+        let mut ids = HashMap::from([("G", start)]);
+        for row in vectors["headers"].as_array().unwrap() {
+            let header = Header::new(
+                share(),
+                [row[1].as_u64().unwrap() as u8; 32],
+                row[2]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| ids[name.as_str().unwrap()])
+                    .collect(),
+            )
+            .unwrap();
+            assert_eq!(Header::parse(&header.encode()).unwrap(), header);
+            let id = history.add_verified_header(header).unwrap().unwrap();
+            assert_eq!(hex::encode(id), row[3].as_str().unwrap());
+            ids.insert(row[0].as_str().unwrap(), id);
+        }
+        let lookup = |names: &Value| {
+            names
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| ids[n.as_str().unwrap()])
+                .collect::<Vec<_>>()
+        };
+        for row in vectors["decisions"].as_array().unwrap() {
+            let actual = history
+                .decide(&lookup(&row[0]), ids[row[1].as_str().unwrap()], 200)
+                .unwrap();
+            assert_eq!(actual.heads, lookup(&row[2]));
+            let name = match actual.outcome {
+                Outcome::Resume => "resume",
+                Outcome::Replay => "replay",
+                Outcome::Advance => "advance",
+                Outcome::Conflict => "conflict",
+                Outcome::Defer => "defer",
+            };
+            assert_eq!(name, row[3].as_str().unwrap());
+            assert_eq!(actual.installable, row[4].as_str().map(|n| ids[n]));
+        }
+    }
+
+    #[test]
+    fn reject_malformed_and_defer_missing_evidence() {
+        let mut history = History::new(share(), 1);
+        let start = origin(&share());
+        let first = Header::new(share(), [1; 32], vec![start]).unwrap();
+        let id = first.id();
+        let next = || Header::new(share(), [2; 32], vec![id]).unwrap();
+        assert_eq!(history.add_verified_header(next()).unwrap(), None);
+        assert_eq!(history.add_verified_header(first).unwrap(), Some(id));
+        assert_eq!(history.add_verified_header(next()).unwrap(), None);
+        assert_eq!(
+            history.decide(&[start], id, 0).unwrap().outcome,
+            Outcome::Defer
+        );
+        assert_eq!(
+            history.decide(&[start], next().id(), 0).unwrap().outcome,
+            Outcome::Defer
+        );
+        let foreign = [99; 32];
+        assert!(history
+            .add_verified_header(Header::new(foreign, [1; 32], vec![origin(&foreign)]).unwrap())
+            .is_err());
+
+        let mut bytes = next().encode();
+        bytes.push(0);
+        assert!(Header::parse(&bytes).is_err());
+        assert!(Header::parse(&bytes[..bytes.len() - 2]).is_err());
+        assert!(Header::new(share(), [3; 32], vec![[2; 32], [1; 32]]).is_err());
+        assert!(Header::new(share(), [3; 32], vec![[1; 32], [1; 32]]).is_err());
+        let mut parents = vec![start, [255; 32]];
+        parents.sort_unstable();
+        assert!(Header::new(share(), [3; 32], parents).is_err());
+    }
+}
