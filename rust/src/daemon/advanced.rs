@@ -1091,11 +1091,9 @@ mod tests {
                 ("tunnel_revocation", int(0)),
             ])
         );
-        let (_, capable_member) = pending_invitation_member(&dict([
-            ("identity", public),
-            ("tunnel_revocation", int(1)),
-        ]))
-        .unwrap();
+        let (_, capable_member) =
+            pending_invitation_member(&dict([("identity", public), ("tunnel_revocation", int(1))]))
+                .unwrap();
         assert_eq!(capable_member.num("tunnel_revocation").unwrap(), 1);
     }
 
