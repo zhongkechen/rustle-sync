@@ -33,7 +33,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-The [ADR 0005 grant-cutoff vectors](../resources/vectors/adr0005-cutoff.json) check both implementations against the same authenticated-history inputs. A match admits historical evidence only; missing or over-budget history defers the decision. These component tests do not exercise credentials, authorization on a live connection, or file installation. The future advanced-to-advanced-pq transition stays within storage v1; neither it nor importing stopped Resilio data is exercised by these vectors.
+The [ADR 0005 grant-cutoff vectors](../resources/vectors/adr0005-cutoff.json) check both implementations against the same authenticated-history inputs. A match admits historical evidence only; missing or over-budget history defers the decision. These component tests do not exercise credentials, authorization on a live connection, or file installation. The [ACL history vectors](../resources/vectors/adr0005-acl.json) check that signed revision gaps defer, replays do not roll back, and forks require an explicit resolution. This tests classification of authenticated inputs, not signature verification or applying ACL changes. The future advanced-to-advanced-pq transition stays within storage v1; neither it nor importing stopped Resilio data is exercised by these vectors.
 
 ## End-to-end tests
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use rustle_sync::advanced_pq_history::{closed_grant_cutoff, Cutoff};
+use rustle_sync::advanced_pq_history::{
+    classify_acl_revision, closed_grant_cutoff, AclResult, Cutoff,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -45,5 +47,48 @@ fn shared_decision_vectors() {
             Cutoff::Incomplete => "incomplete",
         };
         assert_eq!(verdict, case.expected, "{}", case.name);
+    }
+}
+
+#[derive(Deserialize)]
+struct AclCase(
+    String,
+    i64,
+    u8,
+    Option<u8>,
+    Option<(i64, u8)>,
+    HashMap<i64, u8>,
+    bool,
+    String,
+);
+
+#[test]
+fn shared_acl_revision_vectors() {
+    let cases: Vec<AclCase> =
+        serde_json::from_str(include_str!("../../resources/vectors/adr0005-acl.json")).unwrap();
+    for AclCase(name, epoch, digest, previous, tip, prefix, fork_pending, expected) in cases {
+        let previous = previous.map(snapshot);
+        let tip = tip.map(|(epoch, digest)| (epoch, snapshot(digest)));
+        let prefix = prefix
+            .into_iter()
+            .map(|(epoch, digest)| (epoch, snapshot(digest)))
+            .collect();
+        let outcome = classify_acl_revision(
+            epoch,
+            &snapshot(digest),
+            previous.as_ref(),
+            tip.as_ref().map(|(epoch, digest)| (*epoch, digest)),
+            &prefix,
+            fork_pending,
+        );
+        let verdict = match outcome {
+            AclResult::Advance => "advance",
+            AclResult::Replay => "replay",
+            AclResult::NeedHistory => "need-history",
+            AclResult::Fork => "fork",
+            AclResult::Paused => "paused",
+            AclResult::Invalid => "invalid",
+        };
+        assert_eq!(verdict, expected, "{name}");
     }
 }

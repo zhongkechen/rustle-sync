@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from rustle_sync.advanced_pq_history import closed_grant_cutoff
+from rustle_sync.advanced_pq_history import classify_acl_revision, closed_grant_cutoff
 
 
 def snapshot(number: int) -> bytes:
@@ -23,3 +23,18 @@ class ClosedGrantCutoffTests(unittest.TestCase):
                     parents, case["max_nodes"], case["max_edges"],
                 )
                 self.assertEqual(outcome.value, case["expected"])
+
+
+    def test_acl_revision_vectors(self):
+        vectors = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-acl.json"
+        for name, epoch, digest, previous, tip, prefix, fork_pending, expected in json.loads(
+            vectors.read_text(encoding="utf-8")
+        ):
+            with self.subTest(case=name):
+                verdict = classify_acl_revision(
+                    epoch, snapshot(digest), snapshot(previous) if previous is not None else None,
+                    (tip[0], snapshot(tip[1])) if tip is not None else None,
+                    {int(k): snapshot(v) for k, v in prefix.items()},
+                    fork_pending,
+                )
+                self.assertEqual(verdict.value, expected)

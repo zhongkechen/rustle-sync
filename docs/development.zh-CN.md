@@ -33,7 +33,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
-[ADR 0005 写授权截止点测试向量](../resources/vectors/adr0005-cutoff.json)用同一份已验证的历史数据检查两种实现。匹配仅表示可接受历史证据；历史缺失或超出处理上限时，推迟判定。这些是组件测试，不验证凭据、实际连接的授权或文件落盘。未来从 advanced 切换到 advanced-pq 仍使用存储 v1；这些向量不验证该切换，也不验证从已停机的 Resilio 节点导入。
+[ADR 0005 写授权截止点测试向量](../resources/vectors/adr0005-cutoff.json)用同一份已验证的历史数据检查两种实现。匹配仅表示可接受历史证据；历史缺失或超出处理上限时，推迟判定。这些是组件测试，不验证凭据、实际连接的授权或文件落盘。[ACL 历史向量](../resources/vectors/adr0005-acl.json)检查缺失修订时推迟判定、重放不回滚、分叉须显式解决。测试只对已认证的输入分类，不验证签名或实际应用 ACL 变更。未来从 advanced 切换到 advanced-pq 仍使用存储 v1；这些向量不验证该切换，也不验证从已停机的 Resilio 节点导入。
 
 ## 端到端测试
 
