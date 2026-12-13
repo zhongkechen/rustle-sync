@@ -6,6 +6,7 @@ from contextlib import suppress
 from hashlib import sha256, shake_256
 from select import select
 import socket
+from stat import S_ISREG
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 import subprocess
 from threading import Thread
@@ -14,6 +15,35 @@ from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+
+
+def replica_file_sizes(root):
+    """Observe published ciphertext, not private replacement files."""
+    sizes = {}
+    try:
+        for path in root.rglob("*"):
+            if path.relative_to(root).parts[0] == ".sync" or path.name.startswith(".rustle-sync-"):
+                continue
+            info = path.stat()
+            if S_ISREG(info.st_mode):
+                sizes[path] = info.st_size
+    except FileNotFoundError:
+        # A rename between enumeration and stat is not a complete observation.
+        return None
+    return sizes
+
+
+def matching_ciphertext(root, expected_sizes):
+    sizes = replica_file_sizes(root)
+    if sizes is None or sorted(sizes.values()) != expected_sizes:
+        return None
+    try:
+        files = {path: path.read_bytes() for path in sizes}
+    except FileNotFoundError:
+        return None
+    if sorted(map(len, files.values())) != expected_sizes:
+        return None
+    return files
 
 
 def count_downstream_from(backup_port):
@@ -117,15 +147,16 @@ class RecoveryTests(DaemonTestCase):
         replica.connect(replica_folder["id"], source)
         encrypted_sizes = sorted(len(data) for data in payloads.values())
 
-        def replica_files():
-            return [path for path in replica.share.rglob("*") if path.is_file()
-                    and path.relative_to(replica.share).parts[0] != ".sync"]
+        ciphertext = None
 
-        wait_for("ciphertext replica to contain all three files", 25,
-                 lambda: sorted(path.stat().st_size for path in replica_files()) == encrypted_sizes)
+        def replica_ready():
+            nonlocal ciphertext
+            ciphertext = matching_ciphertext(replica.share, encrypted_sizes)
+            return ciphertext is not None
+
+        wait_for("ciphertext replica to contain all three files", 25, replica_ready)
         for name in payloads:
             self.assertFalse((replica.share / name).exists())
-        ciphertext = {path: path.read_bytes() for path in replica_files()}
         for encrypted_file in ciphertext.values():
             self.assertNotIn(payloads["private.txt"], encrypted_file)
         self.assertNotIn(payloads["nested/资料.bin"], ciphertext.values())
@@ -156,4 +187,4 @@ class RecoveryTests(DaemonTestCase):
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual({path.relative_to(output).as_posix(): path.read_bytes()
                           for path in output.rglob("*") if path.is_file()}, payloads)
-        self.assertEqual({path: path.read_bytes() for path in replica_files()}, ciphertext)
+        self.assertEqual(matching_ciphertext(replica.share, encrypted_sizes), ciphertext)
