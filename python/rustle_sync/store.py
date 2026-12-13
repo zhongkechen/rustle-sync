@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
 import sqlite3
 from threading import RLock
 
@@ -65,7 +66,7 @@ class ArchivedFile:
 
 
 class Store:
-    def __init__(self, directory):
+    def __init__(self, directory, *, initial_peer=None):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = RLock()
@@ -101,6 +102,7 @@ class Store:
             self._db.execute("PRAGMA foreign_keys = ON")
             if created:
                 self._db.executescript(files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8"))
+                self.set_setting("peer_id", initial_peer.hex() if initial_peer is not None else token_hex(20))
             app_id = self._db.execute("PRAGMA application_id").fetchone()[0]
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
@@ -129,11 +131,7 @@ class Store:
         with self.transaction() as db:
             row = db.execute("SELECT value FROM settings WHERE name = 'peer_id'").fetchone()
             if row is None:
-                if db.execute("SELECT EXISTS(SELECT 1 FROM folders) OR "
-                              "EXISTS(SELECT 1 FROM transfer_jobs) OR "
-                              "EXISTS(SELECT 1 FROM advanced_shares)").fetchone()[0]:
-                    raise ValueError("Missing peer ID in existing shared volume")
-                return None
+                raise ValueError("Missing peer ID in existing shared volume")
         text = json.loads(row[0])
         if not isinstance(text, str) or len(text) != 40:
             raise ValueError("Invalid persisted peer ID")
@@ -184,6 +182,13 @@ class Store:
             self._put_folder(db, config)
             db.execute("INSERT INTO advanced_shares VALUES (?, ?) ON CONFLICT(folder) DO UPDATE SET data = excluded.data",
                        (config.id, encode(value)))
+
+    def update_advanced_data(self, folder_id, value):
+        # Invites and ACL updates do not own folder preferences or their defaults.
+        with self.transaction() as db:
+            if db.execute("UPDATE advanced_shares SET data=? WHERE folder=?",
+                          (encode(value), folder_id)).rowcount != 1:
+                raise ValueError("Missing advanced share registration")
 
     def remove_folder(self, folder_id):
         with self.transaction() as db:

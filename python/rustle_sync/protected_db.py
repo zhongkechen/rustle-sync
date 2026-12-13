@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 """SQLCipher backend for ADR 0001. Not yet available in the daemon."""
 
+import json
 import os
+from secrets import token_hex
+from string import hexdigits
 from pathlib import Path
 from importlib.resources import files
 
@@ -18,6 +21,8 @@ def create(path: Path, key: VolumeKey):
     db = _connect(path, key, provider)
     try:
         db.executescript(files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8"))
+        with db:
+            db.execute("INSERT INTO settings VALUES ('peer_id', ?)", (json.dumps(token_hex(20)),))
         _validate(db)
         return db
     except BaseException:
@@ -75,3 +80,9 @@ def _validate(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if (app, version) != (APPLICATION_ID, SCHEMA_VERSION):
         raise ValueError("Unsupported protected shared state")
+    row = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchone()
+    if row is None:
+        raise ValueError("Missing peer ID in existing protected volume")
+    peer_id = json.loads(row[0])
+    if not isinstance(peer_id, str) or len(peer_id) != 40 or any(c not in hexdigits for c in peer_id):
+        raise ValueError("Invalid persisted peer ID")

@@ -283,3 +283,33 @@ fn durable_object_publish_keeps_prior_generation_on_failure() -> Result<()> {
     assert_eq!(out, b"first");
     Ok(())
 }
+
+#[test]
+fn missing_protected_peer_id_is_not_silently_replaced() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("test.sqlite");
+    let key = VolumeKey::generate()?;
+    {
+        let db = protected_db::create(&database, &key)?;
+        assert_eq!(
+            serde_json::from_str::<String>(&value(&db, "peer_id")?)?.len(),
+            40
+        );
+        db.execute("DELETE FROM settings WHERE name='peer_id'", [])?;
+    }
+    let bytes = fs::read(&database)?;
+    assert!(protected_db::open(&database, &key).is_err());
+    assert_eq!(fs::read(&database)?, bytes);
+    let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON").context("Missing SQLCipher Python")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_db_handoff.py");
+    let keyfile = tmp.path().join("synthetic.volume.key");
+    fs::write(&keyfile, key.wrap(&std::array::from_fn(|i| i as u8), None)?)?;
+    ensure!(Command::new(python)
+        .arg(fixture)
+        .arg("missing")
+        .arg(&database)
+        .arg(&keyfile)
+        .status()?
+        .success());
+    Ok(())
+}

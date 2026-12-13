@@ -107,7 +107,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
         .recursive(true)
         .mode(0o700)
         .create(&work)?;
-    let mut store = SqliteStore::initialize(&work)?;
+    let mut store = SqliteStore::initialize(&work, Some(peer))?;
     let mut old_paths = BTreeSet::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut folder_ids = BTreeSet::new();

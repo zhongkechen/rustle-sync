@@ -2,6 +2,7 @@
 //! SQLCipher backend for ADR 0001. It is not yet available in the daemon.
 
 use anyhow::{ensure, Context, Result};
+use openssl::rand::rand_bytes;
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
 
@@ -21,6 +22,12 @@ pub fn create(path: &Path, key: &VolumeKey) -> Result<Connection> {
         .open(path)?;
     let db = connect(path, key)?;
     db.execute_batch(SCHEMA)?;
+    let mut peer_id = [0u8; 20];
+    rand_bytes(&mut peer_id)?;
+    db.execute(
+        "INSERT INTO settings VALUES ('peer_id', ?1)",
+        [serde_json::to_string(&hex::encode(peer_id))?],
+    )?;
     validate(&db)?;
     Ok(db)
 }
@@ -63,6 +70,18 @@ fn validate(db: &Connection) -> Result<()> {
     ensure!(
         (app, version) == (APPLICATION_ID, SCHEMA_VERSION),
         "Unsupported protected shared state"
+    );
+    let name: String = db
+        .query_row(
+            "SELECT value FROM settings WHERE name='peer_id'",
+            [],
+            |row| row.get(0),
+        )
+        .context("Missing peer ID in existing protected volume")?;
+    let peer_id: String = serde_json::from_str(&name).context("Invalid persisted peer ID")?;
+    ensure!(
+        peer_id.len() == 40 && peer_id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid persisted peer ID"
     );
     Ok(())
 }

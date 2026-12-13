@@ -14,6 +14,16 @@ MARKER = "adr1-secret-synthetic-database-fixture"
 def transfer(mode, dbfile, keyfile):
     # Keys here are public, deterministic test fixtures, never user credentials.
     key = VolumeKey.unlock(Path(keyfile).read_bytes(), bytes(range(32)))
+    if mode == "missing":
+        path = Path(dbfile)
+        before = path.read_bytes()
+        try:
+            with closing(protected_db.open_existing(path, key)):
+                raise AssertionError("database without peer identity opened")
+        except ValueError as exc:
+            assert "Missing peer ID" in str(exc)
+        assert path.read_bytes() == before
+        return
     method = protected_db.create if mode == "create" else protected_db.open_existing
     with closing(method(Path(dbfile), key)) as db:
         assert db.execute("PRAGMA temp_store").fetchone() == (2,)

@@ -834,6 +834,9 @@ impl Folder {
                     if self.attribute_upload(&disk_path, item).is_err() {
                         entry.put("have", int(0));
                     }
+                } else if item.stamp.is_none() && entry.number_or("have", 0)? > 0 {
+                    // Signed history survives eviction and remount, local pieces do not.
+                    entry.put("have", int(0));
                 } else if !self.key.can_write() && entry.number_or("have", 0)? > 0 {
                     let actual = self
                         .parent(&disk_path, false)
@@ -1023,6 +1026,15 @@ impl Folder {
             .as_ref()
             .context("not an advanced share")?
             .update_member(self.peer, user, role, identity, signed)
+    }
+
+    pub(crate) fn has_observation(&self, path: &RelativePath) -> bool {
+        self.index
+            .lock()
+            .unwrap()
+            .entries
+            .get(path)
+            .is_some_and(|item| item.stamp.is_some())
     }
 
     pub(crate) fn materialized(&self, path: &RelativePath, signature: &[u8]) -> Result<bool> {

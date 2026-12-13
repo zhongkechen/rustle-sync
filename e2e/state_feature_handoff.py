@@ -325,6 +325,17 @@ def exercise_disconnected_advanced(python, rust):
             node.stop()
             assert data(node, query, (advanced_id,)) == saved
 
+            node.start(10)
+            route = f"folders/{advanced_id}"
+            assert node.http("GET", route)["synclevel"] == 0
+            members = node.http("GET", f"advanced/{advanced_id}/members")["members"]
+            assert [(item["id"], item["role"]) for item in members] == [(request["id"], "read")]
+            node.http("PATCH", route, {"path": str(advanced_path), "synclevel": 2})
+            wait_for("Rust reconnect serves the approved reader", 20,
+                     lambda: received.is_file() and received.read_bytes() == b"advanced share after reconnect")
+            node.http("PATCH", route, {"synclevel": 0})
+            node.stop()
+            (advanced_path / "second.txt").write_bytes(b"after returning to Python")
             node.command = python
             node.start(10)
             assert node.http("GET", "client")["peerid"] == identity
@@ -336,8 +347,24 @@ def exercise_disconnected_advanced(python, rust):
             members = node.http("GET", f"advanced/{advanced_id}/members")["members"]
             assert [(item["id"], item["role"]) for item in members] == [(request["id"], "read")]
             wait_for("previously approved reader can still sync", 20,
-                     lambda: received.is_file() and received.read_bytes()
-                     == b"advanced share after reconnect")
+                     lambda: (member_path / "second.txt").is_file()
+                     and (member_path / "second.txt").read_bytes() == b"after returning to Python")
+
+            # Only the second configured address reaches the owner. Restart the
+            # reader so an existing session cannot mask a lost fallback.
+            hosts = f"folders/{member_id}/knownhosts"
+            peer.http("DELETE", hosts)
+            [unused] = allocate_ports(1)
+            for port in (unused, node.peer_port):
+                peer.http("POST", hosts, {"host": LOOPBACK, "port": port})
+            peer.stop()
+            (advanced_path / "fallback.txt").write_bytes(b"second host")
+            peer.command = rust
+            peer.start(10)
+            assert [h["port"] for h in peer.http("GET", hosts)["knownhosts"]] == [unused, node.peer_port]
+            wait_for("Rust reader uses second known host", 20,
+                     lambda: (member_path / "fallback.txt").is_file()
+                     and (member_path / "fallback.txt").read_bytes() == b"second host")
         finally:
             peer.stop()
             node.stop()

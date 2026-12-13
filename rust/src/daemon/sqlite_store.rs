@@ -164,7 +164,7 @@ impl SqliteStore {
         }
     }
 
-    pub(super) fn initialize(storage: &Path) -> Result<Self> {
+    pub(super) fn initialize(storage: &Path, initial_peer: Option<PeerId>) -> Result<Self> {
         Self::reject_protected_volume(storage)?;
         use std::os::unix::fs::OpenOptionsExt;
         let path = storage.join("rustle-sync.sqlite3");
@@ -179,6 +179,11 @@ impl SqliteStore {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
             db.execute_batch(SCHEMA)?;
+            let peer = initial_peer.unwrap_or_else(random);
+            db.execute(
+                "INSERT INTO settings VALUES ('peer_id', ?1)",
+                [json!(hex::encode(peer)).to_string()],
+            )?;
         }
         Self::open(storage)
     }
@@ -201,6 +206,22 @@ impl SqliteStore {
         let mut folders = std::collections::BTreeMap::new();
         let mut master = None;
         for (local_id, data) in self.folders::<Value>()? {
+            if data.get("path") == Some(&Value::Null) {
+                // Disconnected shares have no Folder to load the index. Validate
+                // wire paths without opening their former root or touching data.
+                let mut rows = self
+                    .db
+                    .prepare("SELECT path,entry FROM files WHERE folder=?1")?;
+                let mut rows = rows.query([&local_id])?;
+                while let Some(row) = rows.next()? {
+                    let entry = decode(&row.get::<_, Vec<u8>>(1)?)?;
+                    let path = crate::crypto::read_path(entry.field("main")?.field("path")?)?;
+                    ensure!(
+                        path.join(&b'/') == row.get::<_, Vec<u8>>(0)?,
+                        "file index path mismatch"
+                    );
+                }
+            }
             if advanced_ids.contains(&local_id) {
                 ensure!(
                     valid_folder_id(&local_id)
@@ -294,22 +315,85 @@ impl SqliteStore {
         }
         let (paused, settings) = self.read_settings(defaults)?;
         Ok(State {
-            peer: match self.peer_id()? {
-                Some(id) => id,
-                None => {
-                    ensure!(
-                        folders.is_empty() && jobs.is_empty() && advanced_ids.is_empty(),
-                        "missing peer ID in existing shared volume"
-                    );
-                    random()
-                }
-            },
+            peer: self
+                .peer_id()?
+                .context("missing peer ID in existing shared volume")?,
             paused,
             folders,
             settings: Some(settings),
             jobs,
             master,
         })
+    }
+
+    fn write_registration(tx: &rusqlite::Transaction<'_>, entry: &Registration) -> Result<()> {
+        let id = entry
+            .local_id
+            .as_deref()
+            .context("missing local registration ID")?;
+        let existing: Option<String> = tx
+            .query_row("SELECT config FROM folders WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        let mut data: serde_json::Map<String, Value> = existing
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        if entry.master
+            && data
+                .get("key")
+                .and_then(Value::as_str)
+                .is_some_and(|key| key != entry.secret)
+        {
+            tx.execute("DELETE FROM files WHERE folder=?1", [id])?;
+            tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+            tx.execute(
+                "DELETE FROM settings WHERE name=?1",
+                [format!("public:{id}")],
+            )?;
+        }
+        let path = if entry.disconnected {
+            Value::Null
+        } else {
+            json!(entry.path)
+        };
+        if !path.is_null() && data.get("path").is_some_and(|old| old != &path) {
+            // Only the signed history belongs to the share rather than its root.
+            tx.execute("UPDATE files SET stamp=NULL WHERE folder=?1", [id])?;
+            tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+        }
+        write_disk_preferences(&mut data, &entry.prefs);
+        for (key, value) in [
+            ("id", json!(id)),
+            ("name", json!(entry.name)),
+            ("service", json!(entry.master || entry.job.is_some())),
+            ("key", json!(entry.secret)),
+            ("path", path),
+            (
+                "hosts",
+                json!(entry
+                    .hosts
+                    .iter()
+                    .map(KnownHost::format)
+                    .collect::<Vec<_>>()),
+            ),
+        ] {
+            data.insert(key.to_owned(), value);
+        }
+        tx.execute(
+            "INSERT INTO folders(id,config) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET config=excluded.config",
+            params![id, serde_json::to_string(&data)?],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn save_advanced_registration(&mut self, entry: &Registration) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_registration(&tx, entry)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(super) fn save_v1(&mut self, state: &State) -> Result<()> {
@@ -341,63 +425,7 @@ impl SqliteStore {
             )?;
         }
         for entry in state.folders.values() {
-            let id = entry
-                .local_id
-                .as_deref()
-                .context("missing local registration ID")?;
-            let existing: Option<String> = tx
-                .query_row("SELECT config FROM folders WHERE id=?1", [id], |r| r.get(0))
-                .optional()?;
-            let mut data: serde_json::Map<String, Value> = existing
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?
-                .unwrap_or_default();
-            if entry.master
-                && data
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .is_some_and(|key| key != entry.secret)
-            {
-                tx.execute("DELETE FROM files WHERE folder=?1", [id])?;
-                tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
-                tx.execute(
-                    "DELETE FROM settings WHERE name=?1",
-                    [format!("public:{id}")],
-                )?;
-            }
-            let path = if entry.disconnected {
-                Value::Null
-            } else {
-                json!(entry.path)
-            };
-            if !path.is_null() && data.get("path").is_some_and(|old| old != &path) {
-                // Only the signed history belongs to the share rather than its root.
-                tx.execute("UPDATE files SET stamp=NULL WHERE folder=?1", [id])?;
-                tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
-            }
-            write_disk_preferences(&mut data, &entry.prefs);
-            for (key, value) in [
-                ("id", json!(id)),
-                ("name", json!(entry.name)),
-                ("service", json!(entry.master || entry.job.is_some())),
-                ("key", json!(entry.secret)),
-                ("path", path),
-                (
-                    "hosts",
-                    json!(entry
-                        .hosts
-                        .iter()
-                        .map(KnownHost::format)
-                        .collect::<Vec<_>>()),
-                ),
-            ] {
-                data.insert(key.to_owned(), value);
-            }
-            tx.execute(
-                "INSERT INTO folders(id,config) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET config=excluded.config",
-                params![id, serde_json::to_string(&data)?],
-            )?;
+            Self::write_registration(&tx, entry)?;
         }
         let stored_jobs = {
             let mut statement = tx.prepare("SELECT id,data FROM transfer_jobs")?;
@@ -463,7 +491,7 @@ impl SqliteStore {
     pub(super) fn put_advanced_record(
         &mut self,
         id: &str,
-        config: Value,
+        initial: Option<&Registration>,
         mut data: BValue,
         authenticated_owner: Option<&str>,
     ) -> Result<()> {
@@ -504,13 +532,13 @@ impl SqliteStore {
             .optional()?;
         match prior_config {
             None => {
-                tx.execute(
-                    "INSERT INTO folders VALUES (?1,?2)",
-                    params![id, serde_json::to_string(&config)?],
-                )?;
+                Self::write_registration(&tx, initial.context("missing advanced registration")?)?;
             }
             Some(prior_config) => {
-                ensure!(prior.is_some(), "advanced registration ID collision");
+                ensure!(
+                    prior.is_some() && initial.is_none(),
+                    "advanced registration ID collision"
+                );
                 // Invitations and membership updates do not own the general
                 // folder configuration. Change hosts only on successful
                 // enrollment, retaining all existing fallbacks in order.
@@ -1036,7 +1064,7 @@ mod tests {
             )?;
             drop(db);
             let old = fs::read(&path)?;
-            assert!(SqliteStore::initialize(tmp.path()).is_err());
+            assert!(SqliteStore::initialize(tmp.path(), None).is_err());
             assert_eq!(fs::read(&path)?, old);
         }
         Ok(())
