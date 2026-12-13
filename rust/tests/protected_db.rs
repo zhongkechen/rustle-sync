@@ -63,6 +63,40 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
     let credential = std::array::from_fn(|i| i as u8);
     let keyfile = tmp.path().join("synthetic.volume.key");
     fs::write(&keyfile, key.wrap(&credential, None)?)?;
+    let boot = tmp.path().join("bootstrap-retry");
+    ensure!(
+        Command::new(&python)
+            .arg(&script)
+            .arg("bootstrap-failure")
+            .arg(&boot)
+            .arg(&keyfile)
+            .status()?
+            .success(),
+        "Python SQLCipher bootstrap isolation check failed"
+    );
+    assert_ciphertext(&boot)?;
+    let identity = value(&protected_db::open(&boot, &key)?, "peer_id")?;
+    assert_eq!(serde_json::from_str::<String>(&identity)?.len(), 40);
+    let bytes = fs::read(&boot)?;
+    assert!(protected_db::create(&boot, &key).is_err());
+    assert_eq!(fs::read(&boot)?, bytes);
+
+    let crash = tmp.path().join("interrupted");
+    assert_eq!(
+        Command::new(&python)
+            .arg(&script)
+            .arg("bootstrap-crash")
+            .arg(&crash)
+            .arg(&keyfile)
+            .status()?
+            .code(),
+        Some(73),
+    );
+    assert!(!crash.exists());
+    assert!(protected_db::open(&crash, &key).is_err());
+    drop(protected_db::create(&crash, &key)?);
+    assert_ciphertext(&crash)?;
+
     for first in ["rust", "python"] {
         let path = tmp.path().join(first);
         let mode = if first == "rust" {

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MPL-2.0
 """SQLCipher database handoff helper; invoked by rust/tests/protected_db.rs."""
 
+import os
 import sys
 from pathlib import Path
 from contextlib import closing
+from unittest.mock import patch
 
 from rustle_sync import protected_db
 from rustle_sync.volume_key import VolumeKey
@@ -14,6 +16,26 @@ MARKER = "adr1-secret-synthetic-database-fixture"
 def transfer(mode, dbfile, keyfile):
     # Keys here are public, deterministic test fixtures, never user credentials.
     key = VolumeKey.unlock(Path(keyfile).read_bytes(), bytes(range(32)))
+    if mode == "bootstrap-crash":
+        def crash_before_identity(_nbytes):
+            os._exit(73)
+
+        with patch.object(protected_db, "token_hex", side_effect=crash_before_identity):
+            with closing(protected_db.create(Path(dbfile), key)):
+                raise AssertionError("crash hook was not reached")
+    if mode == "bootstrap-failure":
+        path = Path(dbfile)
+        with patch.object(protected_db, "token_hex", return_value="invalid"):
+            try:
+                with closing(protected_db.create(path, key)):
+                    raise AssertionError("invalid device identity was accepted")
+            except ValueError as exc:
+                assert "Invalid persisted peer ID" in str(exc)
+        assert not path.exists()
+        assert not list(path.parent.glob(".protected-db-*"))
+        with closing(protected_db.create(path, key)) as db:
+            assert db.execute("SELECT count(*) FROM settings WHERE name='peer_id'").fetchone() == (1,)
+        return
     if mode == "missing":
         path = Path(dbfile)
         before = path.read_bytes()

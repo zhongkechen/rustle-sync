@@ -15,21 +15,55 @@ const SCHEMA_VERSION: i64 = 1;
 /// Initialize a new database. The caller owns the private directory and holds
 /// the volume lock. Never use this to convert or replace an existing database.
 pub fn create(path: &Path, key: &VolumeKey) -> Result<Connection> {
-    fs::OpenOptions::new()
+    create_with_identity(path, key, || {
+        let mut peer_id = [0u8; 20];
+        rand_bytes(&mut peer_id)?;
+        Ok(hex::encode(peer_id))
+    })
+}
+
+fn create_with_identity(
+    path: &Path,
+    key: &VolumeKey,
+    new_identity: impl FnOnce() -> Result<String>,
+) -> Result<Connection> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (body, tail) = SCHEMA
+        .rsplit_once("\nCOMMIT;")
+        .context("Invalid shared schema transaction")?;
+    ensure!(tail.trim().is_empty(), "Invalid shared schema transaction");
+    let staging = tempfile::Builder::new()
+        .prefix(".protected-db-")
+        .tempdir_in(parent)?;
+    let stage = staging.path().join("database");
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    let db = connect(path, key)?;
-    db.execute_batch(SCHEMA)?;
-    let mut peer_id = [0u8; 20];
-    rand_bytes(&mut peer_id)?;
-    db.execute(
-        "INSERT INTO settings VALUES ('peer_id', ?1)",
-        [serde_json::to_string(&hex::encode(peer_id))?],
-    )?;
-    validate(&db)?;
-    Ok(db)
+        .open(&stage)?;
+    {
+        let db = connect(&stage, key)?;
+        let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        ensure!(
+            mode == "delete",
+            "Could not initialize protected rollback journal"
+        );
+        db.execute_batch(body)?;
+        db.execute(
+            "INSERT INTO settings VALUES ('peer_id', ?1)",
+            [serde_json::to_string(&new_identity()?)?],
+        )?;
+        validate(&db)?;
+        db.execute_batch("COMMIT;")?;
+        db.close().map_err(|(_, error)| error)?;
+    }
+    file.sync_all()?;
+    fs::hard_link(&stage, path)?;
+    fs::File::open(parent)?.sync_all()?;
+    open(path, key)
 }
 
 /// Open an existing encrypted, initialized database without creating a file.
@@ -84,4 +118,21 @@ fn validate(db: &Connection) -> Result<()> {
         "Invalid persisted peer ID"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_bootstrap_leaves_destination_absent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("database");
+        let key = VolumeKey::generate()?;
+        assert!(create_with_identity(&path, &key, || Ok("invalid".into())).is_err());
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+        let db = create(&path, &key)?;
+        validate(&db)?;
+        Ok(())
+    }
 }

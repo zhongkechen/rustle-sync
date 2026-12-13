@@ -3,6 +3,8 @@
 
 import json
 import os
+import tempfile
+from contextlib import closing
 from secrets import token_hex
 from string import hexdigits
 from pathlib import Path
@@ -16,18 +18,33 @@ def create(path: Path, key: VolumeKey):
     """Initialize a new database under the caller's exclusive volume lock."""
     # Verify provider availability before modifying the directory.
     provider = _provider()
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
-    db = _connect(path, key, provider)
-    try:
-        db.executescript(files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8"))
-        with db:
+    path = Path(path).absolute()
+    schema = files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8")
+    body, suffix, tail = schema.rpartition("\nCOMMIT;")
+    if not suffix or tail.strip():
+        raise RuntimeError("Invalid shared schema transaction")
+    # Keep SQLite and any sidecars private until the complete database is durable.
+    with tempfile.TemporaryDirectory(prefix=".protected-db-", dir=path.parent) as staging:
+        stage = Path(staging) / "database"
+        fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        with closing(_connect(stage, key, provider)) as db:
+            if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise RuntimeError("Could not initialize protected rollback journal")
+            db.executescript(body)
             db.execute("INSERT INTO settings VALUES ('peer_id', ?)", (json.dumps(token_hex(20)),))
-        _validate(db)
-        return db
-    except BaseException:
-        db.close()
-        raise
+            _validate(db)
+            db.commit()
+        with stage.open("rb") as handle:
+            os.fsync(handle.fileno())
+        # No replacement even if the destination is a broken symlink.
+        os.link(stage, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return open_existing(path, key)
 
 
 def open_existing(path: Path, key: VolumeKey):
