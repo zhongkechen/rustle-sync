@@ -37,15 +37,19 @@ def safe_symlink_target(target):
     return isinstance(target, bytes) and bool(target) and not target.startswith(b"/") and b"\0" not in target
 
 
+def validate_metadata(perm, mtime):
+    """Check the representable wire ranges before metadata can affect the filesystem."""
+    if perm is not None and (type(perm) is not int or not 0 <= perm <= 0xFFFFFFFF):
+        raise ValueError("Invalid manifest permissions")
+    if mtime is not None and (type(mtime) is not int or not 0 <= mtime < 2**63):
+        raise ValueError("Invalid manifest modification time")
+
+
 def apply_metadata(target, *, perm=None, mtime=None, is_dir=False):
     """Apply sanitized POSIX permission bits and modification time without following symlinks."""
+    validate_metadata(perm, mtime)
     if perm is not None:
-        mode = perm & 0o777
-        if is_dir:
-            mode |= 0o700
-        elif mode == 0:
-            mode = 0o644
-        os.chmod(target, mode)
+        os.chmod(target, (perm & 0o777) | (0o700 if is_dir else 0o400))
     if mtime is not None and mtime >= 0:
         os.utime(target, (mtime, mtime), follow_symlinks=False)
 
@@ -187,10 +191,11 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
     size = 0
     digest = hashlib.sha256()
     replacement = f".rustle-sync-{secrets.token_hex(12)}.tmp"
+    validate_metadata(perm, mtime)
     file_mode = mode
     if file_mode is None and perm is not None:
-        sanitized = perm & 0o777
-        file_mode = sanitized if sanitized else 0o644
+        # Allow the daemon to read, archive and rescan its installed file.
+        file_mode = (perm & 0o777) | 0o400
     with open_directory(output, path[:-1], create=True) as directory:
         fd = os.open(replacement, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
         try:
@@ -202,6 +207,8 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
                 temp.flush()
                 if file_mode is not None:
                     os.fchmod(temp.fileno(), file_mode)
+                if mtime is not None:
+                    os.utime(temp.fileno(), (mtime, mtime))
                 os.fsync(temp.fileno())
             with before_replace(out) if before_replace is not None else nullcontext():
                 try:
@@ -223,7 +230,6 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
                     if not os.path.samestat(os.fstat(current_directory), os.fstat(directory)):
                         raise OSError("Destination directory changed during transfer")
                     os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
-                apply_metadata(out, mtime=mtime)
         finally:
             try:
                 os.unlink(replacement, dir_fd=directory)

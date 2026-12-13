@@ -8,7 +8,9 @@ use crate::bencode::{bytes, decode, encode, Value};
 use crate::crypto::ShareKey;
 use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
-use super::{entry_path, open_share_file, streams::AttributeStamp, Index, Record, Stamp};
+use super::{
+    entry_path, open_share_file, share_file_status, streams::AttributeStamp, Index, Record, Stamp,
+};
 
 #[derive(Clone)]
 pub(crate) struct StoredIndex {
@@ -86,9 +88,10 @@ impl StoredIndex {
                         });
                     }
                     let f = StoredFingerprint::decode(raw)?;
-                    let mode = open_share_file(root, &disk_path)
+                    let mode = share_file_status(root, &disk_path)
                         .ok()
-                        .and_then(|file| file.metadata().ok())
+                        .flatten()
+                        .filter(|status| status.is_file())
                         .map_or(0, |meta| std::os::unix::fs::MetadataExt::mode(&meta));
                     Ok(Stamp {
                         dev: f.dev,
