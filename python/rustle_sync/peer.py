@@ -129,6 +129,9 @@ class PeerSession:
         return {b"m": b"id", b"peer": self.tunnel.peer, b"name": self.name, b"share": self.tunnel.share,
                 b"pk": self.folder.public or bytes(32), b"v": VERSION, b"tags": []}
 
+    def remember_identity(self, record):
+        self.folder.remember_peer_name(self.tunnel.remote_peer.hex(), record.get(b"name"))
+
     def refresh_tree(self):
         self.tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
 
@@ -236,6 +239,7 @@ class PeerSession:
                 raise ValueError("Peer identity differs from the authenticated tunnel")
             if self.advanced is None:
                 self.folder.remember_public(message[b"pk"])
+            self.remember_identity(message)
             send(channel_id, self.peer_record())
         elif kind == b"get_root":
             now = int(time.time())
@@ -427,6 +431,7 @@ def reconcile(session):
         tunnel, public, folder.key.password, session.tree.root,
         share_public=folder.public, verify_public=folder.key.verify_public if session.advanced is None else None,
         name=session.name, max_time_diff=session.max_time_diff, advanced_key=session.advanced,
+        on_identity=session.remember_identity,
     )
     if session.advanced is None:
         folder.remember_public(verifier.public_bytes_raw())
@@ -610,7 +615,7 @@ def accept_peer(
             peer_address = "relay"
     peer = {"id": pid, "address": peer_address, "online": True, "lastseen": age, "transport": transport}
     with folder.lock:
-        folder.peers[f"incoming:{pid}"] = peer
+        folder.set_peer_endpoint(f"incoming:{pid}", peer)
     try:
         with PeerSession(tunnel, folder, name, incoming=True, max_time_diff=max_time_diff) as session:
             next_poll = time.monotonic() + 1

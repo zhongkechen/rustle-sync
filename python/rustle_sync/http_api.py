@@ -56,7 +56,7 @@ def folder_view(folder):
     with folder.lock:
         config = folder.config
         connected = config.path is not None
-        count = sum(bool(peer.get("online")) for peer in folder.peers.values())
+        count = sum(peer["online"] for peer in folder.peer_statuses())
         return {
             "id": config.id, "folderid": config.id, "name": config.name, "path": config.path or "",
             "synclevel": (1 if config.selective else 2) if connected else 0,
@@ -734,8 +734,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
             files = [item for item in file_views(folder) if item["path"].rpartition("/")[0] == parent]
             return value({"files": files, "totalsize": len(files), "requestid": params.get("requestid", "")})
         if action == "getpeers":
-            with folder.lock:
-                return value([{"address": endpoint, **peer} for endpoint, peer in folder.peers.items()])
+            return value(folder.peer_statuses(paused=node.paused))
         if action == "setselectivesync":
             node.set_selective(fid, flag(params["selectivesync"]), clear=flag(params.get("clearfoldercontents", False)))
             return value({"folderid": fid})
@@ -748,8 +747,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def dir_action(self, action, params):
         node = self.node
         if action == "getsuggestedpath":
-            name = Path(params["foldername"]).name
-            return {"status": 200, "path": str(Path(node.default_path) / name)}
+            return {"status": 200, "path": str(node.suggested_folder_path(params.get("foldername")))}
         if action == "getattr":
             path = node.path(params["path"])
             return {"status": 200, "read": os.access(path, os.R_OK), "write": os.access(path, os.W_OK),
@@ -973,8 +971,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if endpoint_name == "activity" and len(path) == 3 and method == "GET":
             return folder_view(folder)
         if endpoint_name == "peers" and method == "GET":
-            with folder.lock:
-                peers = [{"address": peer_address, **peer} for peer_address, peer in folder.peers.items()]
+            peers = folder.peer_statuses(paused=node.paused)
             if len(path) == 3:
                 return {"peers": peers}
             if len(path) == 4:

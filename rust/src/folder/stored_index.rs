@@ -9,7 +9,10 @@ use crate::bencode::{bytes, decode, encode, Value};
 use crate::crypto::{RelativePath, ShareKey};
 use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
-use super::{entry_path, open_share_file, streams::AttributeStamp, Index, Record, Stamp};
+use super::{
+    entry_path, open_share_file, streams::AttributeStamp, verify_persisted_entry, Index, Record,
+    Stamp,
+};
 
 #[derive(Clone)]
 pub(crate) struct StoredIndex {
@@ -48,7 +51,9 @@ impl StoredIndex {
         let mut entries = std::collections::BTreeMap::new();
         for row in store.files(&self.id)? {
             let entry = decode(&row.entry)?;
-            key.verify_entry(public.as_ref(), &entry)?;
+            if !verify_persisted_entry(key, public.as_ref(), &entry)? {
+                continue;
+            }
             let path = entry_path(&entry, key)?;
             ensure!(
                 path.join(&b'/') == row.path,
@@ -162,9 +167,11 @@ impl StoredIndex {
             let Some(expected) = row.stamp.as_deref() else {
                 continue;
             };
-            let expected = StoredFingerprint::decode(expected)?;
             let entry = decode(&row.entry)?;
-            key.verify_entry(public.as_ref(), &entry)?;
+            if !verify_persisted_entry(key, public.as_ref(), &entry)? {
+                continue;
+            }
+            let expected = StoredFingerprint::decode(expected)?;
             let wire = entry_path(&entry, key)?;
             ensure!(wire.join(&b'/') == row.path, "v1 partial path mismatch");
             let logical = key.logical(entry.field("main")?)?;
@@ -284,5 +291,136 @@ impl StoredIndex {
                 .map(|public| public.as_bytes().as_slice()),
             selection,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::advanced::{AclStorage, Advanced, Identity};
+    use crate::bencode::{dict, int, Dict};
+    use crate::crypto::path_value;
+    use crate::folder::{now, stamp};
+    use rusqlite::{params, Connection};
+    use std::{fs, sync::Arc};
+
+    #[test]
+    fn reload_ignores_advanced_records_no_longer_authorized_by_acl() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("../daemon/storage_schema.sql"))?;
+        let id = "fixture-share";
+        db.execute("INSERT INTO folders VALUES (?1, '{}')", [id])?;
+        let local_peer = [1; 20];
+        let writer_peer = [2; 20];
+        let owner = Arc::new(Identity::create(b"Fixture owner")?);
+        let writer = Arc::new(Identity::create(b"Fixture writer")?);
+        let writer_id = writer.user;
+        let enrollment = owner.enroll_owner(local_peer)?;
+        let owner_record = dict([(
+            "members",
+            Value::Dict(Dict::from([(writer_id.to_vec(), writer.public())])),
+        )]);
+        db.execute(
+            "INSERT INTO advanced_shares VALUES (?1,?2)",
+            params![id, encode(&owner_record)],
+        )?;
+        drop(db);
+        let acl_storage = || AclStorage {
+            volume: state.path().to_owned(),
+            folder: id.to_owned(),
+        };
+        let owner = Arc::new(Advanced::load(
+            owner,
+            &enrollment,
+            None,
+            acl_storage(),
+            None,
+        )?);
+        let access = owner
+            .update_member(
+                local_peer,
+                writer_id,
+                "write",
+                Some(&writer.public()),
+                vec![],
+            )?
+            .context("owner did not issue a writer certificate")?;
+        let writer_enrollment = dict([
+            ("root_cert", enrollment.field("root_cert")?.clone()),
+            ("access_cert", bytes(access)),
+            ("acl", Value::List(owner.records())),
+        ]);
+        let writer = ShareKey::advanced(Arc::new(Advanced::load(
+            writer,
+            &writer_enrollment,
+            None,
+            acl_storage(),
+            None,
+        )?));
+        let key = ShareKey::advanced(Arc::clone(&owner));
+        let row = |key: &ShareKey, peer: &[u8], name: &[u8]| -> Result<FileRow> {
+            Ok(FileRow {
+                path: name.to_vec(),
+                entry: encode(&key.sign(dict([
+                    ("owner", bytes(peer)),
+                    ("path", path_value(&vec![name.to_vec()])),
+                    ("state", int(1)),
+                    ("time", Value::Int(now())),
+                    ("type", int(1)),
+                    ("size", int(0)),
+                ]))?),
+                stamp: None,
+                info: None,
+            })
+        };
+        let owner_file = row(&key, &local_peer, b"owner-file")?;
+        let writer_file = row(&writer, &writer_peer, b"writer-file")?;
+        let mut writer_partial = row(&writer, &writer_peer, b"writer-partial")?;
+        let share = tempfile::tempdir()?;
+        let destination = share.path().join("writer-partial");
+        fs::write(&destination, b"local predecessor fixture")?;
+        writer_partial.stamp = Some(encode_stamp(stamp(&fs::metadata(&destination)?))?);
+        writer_partial.info = Some(encode(&Value::Dict(Dict::new())));
+        let mut db = SqliteStore::open(state.path())?;
+        db.put_files(id, &[owner_file, writer_file], &[])?;
+        db.put_partial(id, &writer_partial)?;
+        let stored = StoredIndex {
+            state: state.path().to_owned(),
+            id: id.to_owned(),
+        };
+        let before = stored.load(share.path(), &key)?;
+        assert_eq!(before.entries.len(), 2);
+        assert_eq!(before.migration_baselines.len(), 1);
+
+        owner.update_member(local_peer, writer_id, "revoked", None, vec![])?;
+        let connection = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        let raw: Vec<u8> = connection.query_row(
+            "SELECT data FROM advanced_shares WHERE folder=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let saved = decode(&raw)?;
+        let acl = saved.field("acl")?;
+        let mut reopened_enrollment = enrollment.clone();
+        reopened_enrollment.put("acl", acl.field("entries")?.clone());
+        let reopened = ShareKey::advanced(Arc::new(Advanced::load(
+            Arc::clone(&owner.identity),
+            &reopened_enrollment,
+            None,
+            acl_storage(),
+            Some((acl.data("hash")?, false)),
+        )?));
+        let after = stored.load(share.path(), &reopened)?;
+        assert_eq!(after.entries.len(), 1);
+        assert!(after.entries.contains_key(&vec![b"owner-file".to_vec()]));
+        assert!(after.migration_baselines.is_empty());
+        assert_eq!(
+            db.files(id)?.len(),
+            2,
+            "reload must not rewrite stored history"
+        );
+        assert_eq!(db.partials(id)?.len(), 1);
+        Ok(())
     }
 }
