@@ -1,15 +1,47 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import json
+from io import BytesIO
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, verify_ciphertext_block
+from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, stage_ciphertext_block, verify_ciphertext_block
 
 
 class RecoveryGenerationTests(unittest.TestCase):
+    def test_stage_ciphertext_without_overwriting_existing_block(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            blocks = recovery / "blocks"
+            blocks.mkdir(parents=True)
+            current = recovery / "CURRENT"
+            current.write_bytes(b"a" * 64 + b"\n")
+            payload = b"x" * (2 * 65536 + 3)
+            digest = sha256(payload).digest()
+            target = blocks / digest.hex()
+
+            def stage(data):
+                stage_ciphertext_block(root, BytesIO(data), len(payload), digest)
+
+            for bad in (payload[:-1], payload + b"x", b"y" + payload[1:]):
+                with self.assertRaises(ValueError):
+                    stage(bad)
+                self.assertEqual(list(blocks.iterdir()), [])
+            stage(payload)
+            inode = target.stat().st_ino
+            verify_ciphertext_block(root, len(payload), digest)
+            stage(payload)
+            self.assertEqual(target.stat().st_ino, inode)
+            target.write_bytes(b"corrupt")
+            with self.assertRaises(ValueError):
+                stage(payload)
+            self.assertEqual(target.read_bytes(), b"corrupt")
+            self.assertEqual(list(blocks.iterdir()), [target])
+            self.assertEqual(current.read_bytes(), b"a" * 64 + b"\n")
+
     def test_read_only_selected_generation_no_fallback(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

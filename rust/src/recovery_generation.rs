@@ -4,7 +4,9 @@
 
 use anyhow::{ensure, Result};
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{fstat, fsync, open, openat, renameat, unlinkat, AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{
+    fstat, fsync, linkat, open, openat, renameat, unlinkat, AtFlags, FileType, Mode, OFlags,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -92,6 +94,15 @@ pub fn verify_ciphertext_block(share_root: &Path, length: u64, digest: &[u8; 32]
 }
 
 fn verify_stream(stream: &mut File, length: u64, digest: &[u8; 32]) -> Result<()> {
+    verify_and_copy(stream, length, digest, &mut std::io::sink())
+}
+
+fn verify_and_copy(
+    stream: &mut impl Read,
+    length: u64,
+    digest: &[u8; 32],
+    sink: &mut impl Write,
+) -> Result<()> {
     ensure!(length <= i64::MAX as u64, "Invalid recovery object length");
     let mut actual = Sha256::new();
     let mut remaining = length;
@@ -101,6 +112,7 @@ fn verify_stream(stream: &mut File, length: u64, digest: &[u8; 32]) -> Result<()
         let count = stream.read(&mut buffer[..size])?;
         ensure!(count != 0, "Recovery block length mismatch");
         actual.update(&buffer[..count]);
+        sink.write_all(&buffer[..count])?;
         remaining -= count as u64;
     }
     ensure!(
@@ -115,6 +127,58 @@ fn verify_stream(stream: &mut File, length: u64, digest: &[u8; 32]) -> Result<()
 pub struct RecoveryReference {
     pub length: u64,
     pub digest: [u8; 32],
+}
+
+/// Stream and publish one authenticated reference without replacing a block.
+/// The caller holds the share lock and bounds the source. This does not
+/// change CURRENT or establish completeness or freshness.
+pub fn stage_ciphertext_block(
+    share_root: &Path,
+    source: &mut impl Read,
+    block: &RecoveryReference,
+) -> Result<()> {
+    ensure!(
+        block.length <= i64::MAX as u64,
+        "Invalid recovery object length"
+    );
+    let recovery = recovery_directory(share_root)?;
+    let blocks = directory(&recovery, "blocks")?;
+    let target = hex::encode(block.digest);
+    let mut nonce = [0u8; 16];
+    openssl::rand::rand_bytes(&mut nonce)?;
+    let temporary = format!(".block-{}", hex::encode(nonce));
+    let fd = openat(
+        &blocks,
+        temporary.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let result = (|| -> Result<()> {
+        let mut sink = File::from(fd);
+        verify_and_copy(source, block.length, &block.digest, &mut sink)?;
+        sink.sync_all()?;
+        match linkat(
+            &blocks,
+            temporary.as_str(),
+            &blocks,
+            target.as_str(),
+            AtFlags::empty(),
+        ) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) => {
+                let mut existing = regular_file(&blocks, &target)?;
+                verify_stream(&mut existing, block.length, &block.digest)?;
+                existing.sync_all()?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    })();
+    let cleanup = unlinkat(&blocks, temporary.as_str(), AtFlags::empty());
+    result?;
+    cleanup?;
+    fsync(&blocks)?;
+    Ok(())
 }
 
 /// Select a staged generation after verifying and syncing its files.
@@ -189,6 +253,41 @@ pub fn publish_recovery_generation(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn stage_ciphertext_without_overwriting_existing_block() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir()?;
+        let recovery = root.path().join(".sync/Recovery");
+        let blocks = recovery.join("blocks");
+        fs::create_dir_all(&blocks)?;
+        let selector = format!("{}\n", "a".repeat(64));
+        fs::write(recovery.join("CURRENT"), &selector)?;
+        let payload = vec![b'x'; 2 * 65_536 + 3];
+        let block = RecoveryReference {
+            length: payload.len() as u64,
+            digest: Sha256::digest(&payload).into(),
+        };
+        let target = blocks.join(hex::encode(block.digest));
+        let stage = |mut data: &[u8]| stage_ciphertext_block(root.path(), &mut data, &block);
+        let long = [&payload[..], b"x"].concat();
+        let corrupt = [b"y", &payload[1..]].concat();
+        for bad in [&payload[..payload.len() - 1], &long, &corrupt] {
+            assert!(stage(bad).is_err());
+            assert_eq!(fs::read_dir(&blocks)?.count(), 0);
+        }
+        stage(&payload)?;
+        let inode = fs::metadata(&target)?.ino();
+        verify_ciphertext_block(root.path(), block.length, &block.digest)?;
+        stage(&payload)?;
+        assert_eq!(fs::metadata(&target)?.ino(), inode);
+        fs::write(&target, b"corrupt")?;
+        assert!(stage(&payload).is_err());
+        assert_eq!(fs::read(&target)?, b"corrupt");
+        assert_eq!(fs::read_dir(&blocks)?.count(), 1);
+        assert_eq!(fs::read(recovery.join("CURRENT"))?, selector.as_bytes());
+        Ok(())
+    }
 
     #[test]
     fn read_only_selected_generation_no_fallback() -> Result<()> {

@@ -82,7 +82,7 @@ def _validate_reference(length, digest):
     if not isinstance(digest, bytes) or len(digest) != 32:
         raise ValueError("Invalid recovery object digest")
 
-def _verify_ciphertext_stream(stream, length, digest):
+def _verify_ciphertext_stream(stream, length, digest, sink=None):
     actual = sha256()
     remaining = length
     while remaining:
@@ -90,11 +90,40 @@ def _verify_ciphertext_stream(stream, length, digest):
         if not chunk:
             raise ValueError("Recovery block length mismatch")
         actual.update(chunk)
+        if sink is not None:
+            sink.write(chunk)
         remaining -= len(chunk)
     if stream.read(1):
         raise ValueError("Recovery block length mismatch")
     if actual.digest() != digest:
         raise ValueError("Recovery block digest mismatch")
+
+
+def stage_ciphertext_block(share_root: Path, source, length: int, digest: bytes) -> None:
+    """Stream and publish one authenticated reference without replacing a block.
+
+    The caller holds the share lock and supplies a bounded ciphertext stream.
+    This does not change CURRENT or establish completeness or freshness.
+    """
+    _validate_reference(length, digest)
+    with _recovery_directory(share_root) as (recovery, directory, _, _):
+        blocks = directory("blocks", recovery)
+        temporary = ".block-" + token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=blocks)
+        try:
+            with os.fdopen(fd, "wb") as sink:
+                _verify_ciphertext_stream(source, length, digest, sink)
+                sink.flush()
+                os.fsync(sink.fileno())
+            try:
+                os.link(temporary, digest.hex(), src_dir_fd=blocks, dst_dir_fd=blocks, follow_symlinks=False)
+            except FileExistsError:
+                with _regular_file(digest.hex(), blocks) as existing:
+                    _verify_ciphertext_stream(existing, length, digest)
+                    os.fsync(existing.fileno())
+        finally:
+            os.unlink(temporary, dir_fd=blocks)
+        os.fsync(blocks)
 
 
 def publish_recovery_generation(

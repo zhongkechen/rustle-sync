@@ -93,6 +93,8 @@ python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
 python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
 
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. `--timeout` sets
@@ -113,6 +115,24 @@ peer identities stay fixed. Read-write tests check nested multi-piece files
 by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
 Read-only tests check exact receipt with B, H or E keys. Advanced tests also
 check that read-only members cannot publish changes.
+
+For direct advanced shares, run both owner directions through approval,
+promotion, demotion and revocation. After restart the member must still
+report revocation, retain previously received files and receive no new ones.
+The Rust and Python unit tests share [synthetic invitation records](../resources/test-vectors/advanced-records.json)
+in hex, without the four-byte length prefix. They cover plain and zlib
+payloads, a truncated stream and trailing data.
+
+A separate `state_notify` can arrive before the merge stream's `id`.
+It grants no access. Check `peer` and `share` against the tunnel even when
+an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
+and write grants. Standard shares still require the public key.
+
+Members advertising `tunnel_revocation=1` can receive a tunnel rejection
+inside TLS. For other members the owner signals revocation during client
+certificate verification. Only persist a remote rejection after verifying
+the root owner's identity and receiving an explicit revocation code or
+TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
 
 The built-in CLI runs include daemon workflows for the selected tier.
 The Rustle contracts exercise the installed CLI, HTTP API and filesystem
@@ -225,6 +245,8 @@ Use disposable data only.
 The portable recovery component tests exercise the selected index and the exact length and SHA-256 digest of an immutable ciphertext block. The caller still has to authenticate the reference and reverify bytes used for restore. These checks do not verify an inventory or publish a generation.
 
 The ADR 0003 recovery generation component test now exercises the real selector commit. It verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
+
+The ciphertext staging test verifies bytes before making the digest-named block visible. Short, oversized and corrupt input never publishes a block. A repeat keeps the verified file, and an invalid existing file is not overwritten. The selector is unchanged.
 
 ### Handoff checklist
 
