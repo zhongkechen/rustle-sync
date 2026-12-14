@@ -14,7 +14,7 @@ use crate::crypto::{random, read_path, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
-use crate::wire::{inflate, ChannelId, MuxFrame, Tunnel, VERSION};
+use crate::wire::{decode_record, decode_record_sized, ChannelId, MuxFrame, Tunnel, VERSION};
 
 const MAX_CHANNELS: usize = 32;
 const FILE_PAGE: usize = 256;
@@ -256,7 +256,7 @@ impl Session {
 
     fn expect(&mut self, id: ChannelId, kind: &[u8]) -> Result<Value> {
         for _ in 0..32 {
-            let msg = record(&self.packet(id)?)?;
+            let msg = decode_record(&self.packet(id)?)?;
             let message = msg.data("m")?;
             if message == kind {
                 return Ok(msg);
@@ -348,8 +348,8 @@ impl Session {
         }
         while let Some(data) = pop_packet(&mut channel.buffer)? {
             if let Some(state) = &mut channel.state {
-                let (message, record_size) = sized_record(&data)?;
-                self.state(id, state, message, record_size)?;
+                let (message, record_size) = decode_record_sized(&data)?;
+                self.state_sized(id, state, message, record_size)?;
             } else if let Some(upload) = &mut channel.source {
                 if let Some(reply) = upload.handle(&data)? {
                     if reply.get(4) == Some(&7) {
@@ -424,15 +424,24 @@ impl Session {
         ])
     }
 
-    fn check_identity(&self, msg: &Value) -> Result<()> {
+    fn check_identity(&self, msg: &Value) -> Result<Option<ed25519_dalek::VerifyingKey>> {
         ensure!(
             msg.data("peer")? == self.tunnel.remote && msg.data("share")? == self.tunnel.share,
             "state identity differs from authenticated tunnel"
         );
-        Ok(())
+        // Advanced manifests use the signer's ACL entry, not an id.pk.
+        if self.folder.key.advanced.is_some() {
+            return Ok(None);
+        }
+        self.folder.remember_public(msg.data("pk")?)
     }
 
-    fn state(
+    #[cfg(test)]
+    fn state(&mut self, id: ChannelId, state: &mut State, message: Value) -> Result<()> {
+        self.state_sized(id, state, message, 0)
+    }
+
+    fn state_sized(
         &mut self,
         id: ChannelId,
         state: &mut State,
@@ -440,9 +449,13 @@ impl Session {
         record_size: usize,
     ) -> Result<()> {
         let kind = message.data("m")?;
+        // A separate notification stream can precede the merge stream.
+        // Periodic reconciliation handles the hint. It grants no access.
+        if kind == b"state_notify" {
+            return Ok(());
+        }
         let response = if kind == b"id" {
             self.check_identity(&message)?;
-            self.folder.remember_public(message.data("pk")?)?;
             state.seen_identity = true;
             self.identity()
         } else {
@@ -876,8 +889,7 @@ impl Session {
         }
         self.tunnel.message(channel, &request)?;
         let identity = self.expect(channel, b"id")?;
-        self.check_identity(&identity)?;
-        let public = self.folder.remember_public(identity.data("pk")?)?;
+        let public = self.check_identity(&identity)?;
         let mut root_response = self.expect(channel, b"root")?;
         ensure!(
             self.clock_acceptable(&root_response),
@@ -1155,19 +1167,6 @@ impl Session {
     }
 }
 
-fn record(data: &[u8]) -> Result<Value> {
-    Ok(sized_record(data)?.0)
-}
-
-fn sized_record(data: &[u8]) -> Result<(Value, usize)> {
-    if data.starts_with(b"x") {
-        let raw = inflate(data)?;
-        Ok((decode(&raw)?, raw.len()))
-    } else {
-        Ok((decode(data)?, data.len()))
-    }
-}
-
 fn query_path(raw: &[u8]) -> RelativePath {
     raw.split(|&byte| byte == b'/')
         .filter(|part| !part.is_empty())
@@ -1200,6 +1199,72 @@ fn pop_packet(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
 
 fn report_entry_error(error: &anyhow::Error) {
     eprintln!("File update deferred: {error:#}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ShareKey;
+
+    fn session(path: &std::path::Path, key: ShareKey) -> Result<(Session, Tunnel)> {
+        let (tunnel, peer) = crate::wire::test_tunnels(&key.share)?;
+        let folder = Folder::new(
+            path.into(),
+            key,
+            path.join("index"),
+            tunnel.local,
+            false,
+            Default::default(),
+        )?;
+        Ok((
+            Session::new(
+                tunnel,
+                Arc::new(folder),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Rates::new(0, 0)?),
+            ),
+            peer,
+        ))
+    }
+
+    fn peer_identity(session: &Session) -> Value {
+        dict([
+            ("m", bytes(b"id")),
+            ("peer", bytes(session.tunnel.remote)),
+            ("share", bytes(&session.tunnel.share)),
+        ])
+    }
+
+    #[test]
+    fn standard_identity_requires_a_public_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (session, _peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+        assert!(session.check_identity(&peer_identity(&session)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_notification_does_not_replace_merge_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = crate::advanced::test_owner(dir.path().into())?;
+        let (mut session, _peer) = session(dir.path(), ShareKey::advanced(Arc::new(key)))?;
+        let mut state = State::default();
+        session.state([1; 4], &mut state, dict([("m", bytes(b"state_notify"))]))?;
+        assert!(!state.seen_identity);
+        assert!(session
+            .state([1; 4], &mut state, dict([("m", bytes(b"get_root"))]))
+            .is_err());
+
+        let identity = peer_identity(&session);
+        session.state([2; 4], &mut state, identity.clone())?;
+        assert!(state.seen_identity);
+        for field in ["peer", "share"] {
+            let mut modified = identity.clone();
+            modified.put(field, bytes(vec![0; identity.data(field)?.len()]));
+            assert!(session.check_identity(&modified).is_err());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

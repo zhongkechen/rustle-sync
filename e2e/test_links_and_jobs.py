@@ -30,7 +30,7 @@ class LinkAndJobTests(DaemonTestCase):
         f_legacy.write_text("via legacy /gui/?action=...", encoding="utf-8")
         f_rest.write_text("via REST /api/v2/jobs", encoding="utf-8")
         n1 = self.start_node("sender", files_default_path=str(root / "dest1"))
-        n2 = self.start_node("receiver", files_default_path=str(root / "dest2"))
+        n2 = self.start_node("receiver", command=self.peer_command, files_default_path=str(root / "dest2"))
         _, call = legacy_session(n1)
 
         def legacy1(action, **params):
