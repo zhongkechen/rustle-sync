@@ -290,3 +290,60 @@ pub fn decode_reference_record(raw: &[u8], max_parts: usize) -> Result<Vec<Objec
         .ok_or_else(|| anyhow::anyhow!("Invalid protected object reference record"))?;
     decode_parts(body, max_parts)
 }
+
+/// Return a private, rewound file only after authenticating every extent.
+/// Hold the volume lock and pass trusted object-store and destination roots.
+/// The temporary plaintext belongs in the destination, never the store.
+pub fn stage_referenced(
+    objects: &std::path::Path,
+    destination_directory: &std::path::Path,
+    key: &VolumeKey,
+    purpose: Purpose,
+    record: &[u8],
+    max_parts: usize,
+    max_bytes: u64,
+) -> Result<std::fs::File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::io::{Seek, SeekFrom};
+
+    let parts = decode_reference_record(record, max_parts)?;
+    let mut remaining = max_bytes;
+    for part in &parts {
+        remaining = remaining
+            .checked_sub(part.length)
+            .context("Protected object total exceeds its limit")?;
+    }
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let root = open(objects, directory_flags, Mode::empty())?;
+    let mut output = tempfile::tempfile_in(destination_directory)?;
+    for part in parts {
+        let parent = openat(
+            &root,
+            hex::encode(part.object_id),
+            directory_flags,
+            Mode::empty(),
+        )?;
+        let source = std::fs::File::from(openat(
+            &parent,
+            hex::encode(part.generation),
+            leaf_flags,
+            Mode::empty(),
+        )?);
+        ensure!(
+            source.metadata()?.is_file(),
+            "Protected generation is not a regular file"
+        );
+        open_object(
+            source,
+            &mut output,
+            key,
+            purpose,
+            &part.object_id,
+            &part.generation,
+            part.length,
+        )?;
+    }
+    output.seek(SeekFrom::Start(0))?;
+    Ok(output)
+}

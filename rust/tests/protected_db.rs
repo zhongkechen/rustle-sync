@@ -217,7 +217,8 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
 
 #[test]
 fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
-    use rustle_sync::protected_object::{open_object, seal_durable, Purpose};
+    use rustle_sync::protected_object::{open_object, seal_durable, stage_referenced, Purpose};
+    use std::io::Read;
     let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
         .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_object_handoff.py");
@@ -239,6 +240,23 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         payload.len() as u64,
     )?;
     fs::write(tmp.path().join("rust-generation"), generation)?;
+    let stage = tmp.path().join("stage");
+    fs::create_dir(&stage)?;
+    let mut parts = Vec::new();
+    for (id, content) in [([b'm'; 32], &payload[..101]), ([b'n'; 32], &payload[101..])] {
+        let length = content.len() as u64;
+        let generation = seal_durable(content, &objects, &key, Purpose::Archive, &id, length)?;
+        parts.push(ObjectPart {
+            object_id: id,
+            generation,
+            length,
+        });
+    }
+    fs::write(
+        tmp.path().join("rust-parts"),
+        encode_reference_record(&parts, 2)?,
+    )?;
+
     ensure!(Command::new(python)
         .arg(script)
         .arg(&keyfile)
@@ -247,6 +265,40 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         .status()?
         .success());
     assert_eq!(fs::read(tmp.path().join("python-verified"))?, payload);
+    let python_parts = fs::read(tmp.path().join("python-parts"))?;
+    let mut staged = Vec::new();
+    stage_referenced(
+        &objects,
+        &stage,
+        &key,
+        Purpose::Transfer,
+        &python_parts,
+        2,
+        payload.len() as u64,
+    )?
+    .read_to_end(&mut staged)?;
+    assert_eq!(staged, payload);
+    let tail = decode_reference_record(&python_parts, 2)?.pop().unwrap();
+    let path = objects
+        .join(hex::encode(tail.object_id))
+        .join(hex::encode(tail.generation));
+    let original_tail = fs::read(&path)?;
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved)?;
+    std::os::unix::fs::symlink(&saved, &path)?;
+    assert!(stage_referenced(
+        &objects,
+        &stage,
+        &key,
+        Purpose::Transfer,
+        &python_parts,
+        2,
+        payload.len() as u64
+    )
+    .is_err());
+    assert_eq!(fs::read(&saved)?, original_tail);
+    assert_eq!(fs::read_dir(&stage)?.count(), 0);
+
     let python_generation: [u8; 32] = fs::read(tmp.path().join("python-generation"))?
         .try_into()
         .unwrap();
