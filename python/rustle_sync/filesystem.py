@@ -33,21 +33,86 @@ def safe_path(path):
 
 
 def safe_symlink_target(target):
-    """Validate that a symlink target is a non-empty relative path without NUL bytes."""
-    return isinstance(target, bytes) and bool(target) and not target.startswith(b"/") and b"\0" not in target
+    """Validate the syntax of a relative symbolic link target."""
+    return (
+        isinstance(target, bytes) and 0 < len(target) <= 4096
+        and not target.startswith(b"/") and b"\0" not in target and b"\\" not in target
+    )
 
 
-def apply_metadata(target, *, perm=None, mtime=None, is_dir=False):
-    """Apply sanitized POSIX permission bits and modification time without following symlinks."""
-    if perm is not None:
-        mode = perm & 0o777
-        if is_dir:
-            mode |= 0o700
-        elif mode == 0:
-            mode = 0o644
-        os.chmod(target, mode)
-    if mtime is not None and mtime >= 0:
-        os.utime(target, (mtime, mtime), follow_symlinks=False)
+def link_destination(path, target):
+    """Resolve the lexical target from the link parent without opening any entries."""
+    if not safe_symlink_target(target):
+        return None
+    resolved = list(safe_path(path)[:-1])
+    named_component = False
+    for part in target.split(b"/"):
+        if part in (b"", b"."):
+            continue
+        if part == b"..":
+            # Only ascend the actual link parent; a named component can become
+            # a symbolic link later and change the meaning of a following "..".
+            if named_component or not resolved:
+                return None
+            resolved.pop()
+        else:
+            named_component = True
+            resolved.append(part)
+    return tuple(resolved) if len(resolved) <= MAX_PATH_DEPTH else None
+
+
+def safe_share_symlink(root, path, target):
+    """Resolve known link chains with no-follow parent walks and a bounded depth."""
+    parts = safe_path(path)
+    wanted = link_destination(parts, target)
+    for _ in range(41):
+        if wanted is None or len(wanted) > MAX_PATH_DEPTH:
+            return False
+        for index, name in enumerate(wanted):
+            current = wanted[:index + 1]
+            if current == parts:
+                return False
+            try:
+                with open_directory(root, wanted[:index]) as directory:
+                    status = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if stat.S_ISLNK(status.st_mode):
+                        target = os.readlink(name, dir_fd=directory)
+                        destination = link_destination(current, target)
+                        if destination is None:
+                            return False
+                        wanted = destination + wanted[index + 1:]
+                        break
+                    if not stat.S_ISDIR(status.st_mode):
+                        return True
+            except FileNotFoundError:
+                return True  # The known prefix of a dangling target is confined.
+            except OSError:
+                return False
+        else:
+            return True
+    return False
+
+
+def apply_metadata(target, *, perm=None, mtime=None, is_dir=False, zero_mode=0o644):
+    """Apply sanitized permissions and timestamps via a no-follow file descriptor."""
+    if perm is None and (mtime is None or mtime < 0):
+        return
+    target = Path(target).absolute()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if is_dir:
+        flags |= os.O_DIRECTORY
+    with open_directory(target.anchor, target.parts[1:-1]) as directory:
+        fd = os.open(target.name, flags, dir_fd=directory)
+        try:
+            if not is_dir and not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Destination must be a regular file")
+            if perm is not None:
+                mode = perm & 0o777
+                os.fchmod(fd, mode | 0o700 if is_dir else mode or zero_mode)
+            if mtime is not None and mtime >= 0:
+                os.utime(fd, (mtime, mtime))
+        finally:
+            os.close(fd)
 
 
 def ensure_directory(output, path, *, perm=None, mtime=None):
@@ -97,8 +162,8 @@ def remove_entry(output, path, *, is_dir=False, is_symlink=False):
 def write_symlink(output, path, target, *, before_replace=None):
     """Atomically create or replace a validated relative symbolic link without following symlinks."""
     parts = safe_path(path)
-    if not safe_symlink_target(target):
-        raise ValueError("Symbolic link target must be a relative path without NUL bytes")
+    if not safe_share_symlink(output, parts, target):
+        raise ValueError("Symbolic link target must stay inside the share")
     out = destination(Path(output), parts)
     name = parts[-1]
     replacement = f".rustle-sync-{secrets.token_hex(12)}.tmp".encode("ascii")
@@ -118,7 +183,15 @@ def write_symlink(output, path, target, *, before_replace=None):
                 with open_directory(output, parts[:-1]) as current_directory:
                     if not os.path.samestat(os.fstat(current_directory), os.fstat(directory)):
                         raise OSError("Destination directory changed during symlink install")
-                    os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
+                    if not safe_share_symlink(output, parts, target):
+                        raise ValueError("Symbolic link target changed during installation")
+                    if status is None:
+                        os.link(
+                            replacement, name, src_dir_fd=directory, dst_dir_fd=directory,
+                            follow_symlinks=False,
+                        )
+                    else:
+                        os.replace(replacement, name, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             try:
                 os.unlink(replacement, dir_fd=directory)
