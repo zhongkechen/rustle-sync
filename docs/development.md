@@ -244,6 +244,8 @@ own output is valid.
 | Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, atomic job registration and rollback, transfer staging and completion, diagnostic events |
 | Migration and management | Persisted peer ID, volume locking, preservation of unknown folder fields and refusal to rewrite malformed or unsupported volumes |
 
+The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
 Run `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"`
 to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
