@@ -90,6 +90,8 @@ additional reader use `--peer`. The LAN and TCP tracker discovery workflows
 use `--peer` for the sender and `--target` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer` receiver.
 
+Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
+
 | Profile | Coverage added at this tier |
 | --- | --- |
 | `v2` | Standard A/B and encrypted D/E/F families. Online pairs use A/A, A/B, D/D and D/E. |
