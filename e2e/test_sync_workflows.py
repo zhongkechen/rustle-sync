@@ -15,6 +15,44 @@ from sync_scenarios import wait_for, write
 
 
 class SyncWorkflowTests(DaemonTestCase):
+    @requires_version("rustle", feature="sync")
+    def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
+        owner = self.start_node("owner", command=self.peer_command)
+        reader = self.start_node("reader")
+        share = owner.add("ab")
+        fid = reader.add("ab", share["read_key"])["id"]
+        route = f"folders/{fid}"
+        reader.http("PATCH", route + "/prefs", {"override": True})
+        reader.connect(fid, owner)
+        write(owner, "protected.txt", b"initial")
+        write(owner, "tree/shared.txt", b"shared")
+        protected = reader.share / "protected.txt"
+        shared = reader.share / "tree/shared.txt"
+        wait_for("initial files", 20, lambda: protected.is_file() and shared.is_file())
+
+        write(reader, ".sync/IgnoreList", b"protected.txt\n*.drop\n")
+        reader.http("POST", route + "/rescan")
+        wait_for("updated ignore rules", 15, lambda: "protected.txt" not in {
+            row["path"] for row in reader.http("GET", route + "/files")["files"]
+        })
+        write(reader, "tree/local.drop", b"local")
+        write(owner, "protected.txt", b"remote replacement")
+        write(owner, "incoming.drop", b"ignored")
+        write(owner, "control.txt", b"ordinary update")
+        control = reader.share / "control.txt"
+        wait_for("ordinary update after rule change", 20, control.is_file)
+        self.assertEqual(protected.read_bytes(), b"initial")
+        self.assertFalse((reader.share / "incoming.drop").exists())
+
+        (owner.share / "protected.txt").unlink()
+        (owner.share / "tree/shared.txt").unlink()
+        (owner.share / "tree").rmdir()
+        (owner.share / "control.txt").unlink()
+        wait_for("ordinary file deletions", 20, lambda: not shared.exists() and not control.exists())
+        self.assertEqual(protected.read_bytes(), b"initial")
+        self.assertEqual((reader.share / "tree/local.drop").read_bytes(), b"local")
+        self.assertFalse((reader.share / "incoming.drop").exists())
+
     @requires_version("v2", feature="sync")
     def test_b_key_keeps_local_mutations_from_the_writer(self):
         self.check_read_only_isolation("ab")

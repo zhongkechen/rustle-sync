@@ -65,7 +65,7 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 
 - If a share stalls, check whether a peer is online, then use **Files** to see whether the file is unselected, waiting for a source, or downloading. Known peer addresses use peer ports, not Web UI ports. If you use Tracker or Relay, see [Hub troubleshooting](rustle-sync-hub.md#connect-daemons-to-the-hub).
 - Use the top-level pause button to pause syncing globally. To pause one share, enable **Pause this share** in its sync preferences and save. If a transfer does not restart, check both pause settings and the weekly bandwidth schedule.
-- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Before restoring an archived file, check whether the restored version will sync to other peers.
+- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Restoring an archived file requires write access. A read-only share returns HTTP 403. Check whether the restored version will sync to other peers.
 
 ### See a share's peers
 
@@ -119,6 +119,8 @@ curl -fsS http://127.0.0.1:8888/api/v2/folders
 | `/api/v2/folders/{id}/files`, `/api/v2/folders/{id}/prefs`, `/api/v2/folders/{id}/knownhosts` | View files, manage preferences, and manage known peer addresses. |
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
+
+If a SQLite error reaches the management API, the server returns HTTP 500 with `Storage operation failed`. A failed receive-job registration leaves neither an active job nor a service folder in the database.
 
 See the [management API source](../python/rustle_sync/http_api.py) for details. Responses can contain share keys, so don't paste raw responses into issues.
 

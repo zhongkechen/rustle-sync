@@ -1122,7 +1122,7 @@ impl Folder {
 
     pub(crate) fn finish(
         &self,
-        Incoming(plan): Incoming,
+        Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
     ) -> Result<()> {
@@ -1137,6 +1137,10 @@ impl Folder {
             &self.key,
             temporary.as_file_mut(),
         )?;
+        // The last source may only have a subset. Once assembly has verified
+        // every piece, advertise our complete copy without changing signed data.
+        let count = plan.entry.field("main")?.num("npieces")?;
+        plan.entry.put("have", Value::Int(count));
         metadata(temporary.as_file(), &plan.logical, false)?;
         temporary.as_file().sync_all()?;
         let mut index = self.index.lock().unwrap();
