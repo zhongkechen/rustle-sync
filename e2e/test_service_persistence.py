@@ -25,7 +25,7 @@ def exercise(target_command, peer_command, feature):
     with TemporaryDirectory(prefix="rustle-feature-restart-") as tmp:
         root = Path(tmp)
         node = RustleAdapter(target_command, "restart", root / "node", *allocate_ports(2))
-        peer = RustleAdapter(target_command, "owner", root / "peer", *allocate_ports(2))
+        peer = RustleAdapter(peer_command, "owner", root / "peer", *allocate_ports(2))
         readers = []
         try:
             node.start(10)

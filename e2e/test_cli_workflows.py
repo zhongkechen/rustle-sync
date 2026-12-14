@@ -47,7 +47,7 @@ class CLIWorkflowTests(DaemonTestCase):
 
     @requires_version("rustle", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
-        daemon = self.start_node("cli-peer")
+        daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
         name = "nested/large.bin"
         write(daemon, name, fixture)

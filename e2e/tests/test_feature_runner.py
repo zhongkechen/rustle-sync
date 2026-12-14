@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
+    from client_adapters import RustleAdapter
     from disk_contract import decode, encode
+    from fixtures import DaemonTestCase
     from run import main
     from sync_scenarios import wait_for
 
@@ -37,6 +39,36 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertIn("advanced-target-owns", cases)
         self.assertIn("advanced-peer-owns", cases)
         self.assertTrue(all(case.endswith("-peer-creates") for case in cases if not case.startswith("advanced")))
+
+    def test_workflow_daemons_use_the_selected_endpoint_commands(self):
+        target, peer = ["target-cli"], ["peer-cli"]
+        cases = {
+            "test_linked_device_disk_contract_and_restart": {"restart": target, "owner": peer},
+            "test_ciphertext_replica_disk_contract_and_restart": {"restart": target, "owner": peer},
+            "test_lan_discovery_syncs_without_known_hosts": {"lan-sender": peer, "lan-receiver": target},
+            "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker": {
+                "tracker-sender": peer, "tracker-receiver": target,
+            },
+            "test_cli_list_pull_resume_publish_and_delete_against_running_daemon": {"cli-peer": peer},
+            "test_rest_and_legacy_http_api_workflows": {"sender": target, "receiver": peer},
+        }
+        for name, expected in cases.items():
+            with self.subTest(case=name):
+                launches = {}
+
+                def record_start(node, timeout):
+                    launches[node.role] = node.command
+                    # Stop at the launch boundary, before any client or API calls.
+                    if len(launches) == len(expected):
+                        raise RuntimeError("captured daemon commands")
+
+                output = StringIO()
+                with patch.object(RustleAdapter, "start", record_start), redirect_stderr(output), \
+                        patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
+                    result = main(["--target", target[0], "--peer", peer[0], "--case", name])
+                self.assertEqual(result, 1)
+                self.assertIn("captured daemon commands", output.getvalue())
+                self.assertEqual(launches, expected)
 
     def test_explicit_empty_selection_fails(self):
         result = subprocess.run([sys.executable, str(DIR / "run.py"), "--profile", "v2",
