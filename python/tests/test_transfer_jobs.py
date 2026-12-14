@@ -260,8 +260,13 @@ class TransferJobDaemonTests(unittest.TestCase):
                 self.assertEqual(c1["state"], JOB_STATE_SEEDING)
 
                 f1.write_text("v2-changed-content", encoding="utf-8")
-                self.assertTrue(wait_until(lambda: n1.get_job(j1["id"])["state"] == JOB_STATE_EXPIRED, timeout=5.0))
-                self.assertNotIn(j1["id"], n1.job_folders)
+                # Expiration is persisted first; the daemon then detaches the
+                # job folder. Wait for both steps under one unchanged deadline.
+                self.assertTrue(wait_until(
+                    lambda: n1.get_job(j1["id"])["state"] == JOB_STATE_EXPIRED
+                    and j1["id"] not in n1.job_folders,
+                    timeout=5.0,
+                ), "Expired sender job should no longer have an attached folder")
                 # Source list still accessible for re-share
                 self.assertEqual(n1.job_files(j1["id"])[0]["path"], str(f1.resolve()))
 

@@ -2,8 +2,10 @@
 
 """Synchronization and user-visible filesystem workflows."""
 
+from contextlib import closing
 from hashlib import shake_256
 import os
+import sqlite3
 import time
 
 from fixtures import DaemonTestCase
@@ -88,6 +90,52 @@ class SyncWorkflowTests(DaemonTestCase):
         (right / "sub").mkdir()
         (right / "sub" / "child").write_bytes(b"file replaced with directory")
         wait_until(lambda: (left / "sub" / "child").is_file())
+
+    @requires_version("v3", feature="metadata")
+    def test_read_only_symlinks_accept_updates_and_deletions_after_restart(self):
+        self.check_symlink_restart(writable=False)
+
+    @requires_version("v3", feature="metadata")
+    def test_writable_symlinks_keep_their_signed_versions_after_restart(self):
+        self.check_symlink_restart(writable=True)
+
+    def check_symlink_restart(self, *, writable):
+        owner = self.start_node("symlink-owner", command=self.peer_command)
+        receiver = self.start_node("symlink-receiver")
+        created = owner.add("ab")
+        joined = receiver.add("ab", created["key"] if writable else created["read_key"])
+        fid = joined["id"]
+        receiver.connect(fid, owner)
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"override": False})
+
+        (owner.share / "updated").symlink_to("old-target")
+        (owner.share / "removed").symlink_to("discarded-target")
+        updated = receiver.share / "updated"
+        removed = receiver.share / "removed"
+        wait_until(lambda: updated.is_symlink() and removed.is_symlink())
+
+        def signed_entry():
+            uri = (receiver.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                return db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
+                                  (fid, b"updated")).fetchone()[0]
+
+        before = signed_entry()
+        receiver.stop()
+        receiver.start(10)
+        if writable:
+            marker = b"confirmed receiver rescan after restart"
+            write(receiver, "scan-marker", marker)
+            wait_until(lambda: (owner.share / "scan-marker").is_file()
+                       and (owner.share / "scan-marker").read_bytes() == marker)
+            self.assertEqual(signed_entry(), before, "unchanged symlink was signed again")
+
+        replacement = owner.share / "replacement"
+        replacement.symlink_to("new-target")
+        os.replace(replacement, owner.share / "updated")
+        (owner.share / "removed").unlink()
+        wait_until(lambda: updated.is_symlink() and os.readlink(updated) == "new-target"
+                   and not removed.is_symlink())
 
     @requires_version("v3", feature="metadata")
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):

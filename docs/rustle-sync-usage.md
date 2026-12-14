@@ -38,6 +38,10 @@ When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address 
 
 Advanced shares use a root certificate, an access certificate for each approved identity, and a signed access control list (ACL). The invitation grants permission to request access. Once the owner approves the request, the member checks that the root matches the invitation and that the access certificate matches the member's keys. The peers use mutual TLS for file transfers and reconcile their signed ACLs before processing manifests. A manifest requires a valid signature and a matching write grant.
 
+## Automatically add folders on linked devices
+
+When automatic sync is enabled for My Devices, a linked folder gets a new directory inside the device's default folder location. An existing directory is never reused: Rustle Sync tries a numbered suffix instead. If the default location lies inside another share, the new share stays disconnected until you choose a separate location.
+
 ## Remove a folder from My Devices
 
 On devices linked by the same M key, open the folder’s settings and choose **从所有关联设备移除** (Remove from all linked devices). This removes the folder from the sync list and stops syncing it on those devices. An offline device applies the removal after it reconnects. Already downloaded files stay in place. To stop syncing only on this device, choose **断开共享** (Disconnect) instead.
@@ -60,6 +64,12 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 - If a share stalls, check whether a peer is online, then use **Files** to see whether the file is unselected, waiting for a source, or downloading. Known peer addresses use peer ports, not Web UI ports. If you use Tracker or Relay, see [Hub troubleshooting](rustle-sync-hub.md#connect-daemons-to-the-hub).
 - Use the top-level pause button to pause syncing globally. To pause one share, enable **Pause this share** in its sync preferences and save. If a transfer does not restart, check both pause settings and the weekly bandwidth schedule.
 - Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Before restoring an archived file, check whether the restored version will sync to other peers.
+
+### See a share's peers
+
+Open **Manage → Peers** for a standard or advanced share. The list updates while it is open, with one row per remote Peer ID known to this node for that share. It keeps the last reported device name when a peer goes offline; an unnamed peer shows a short Peer ID. The full ID distinguishes devices with identical names. The list is runtime connection history, not the advanced membership list or the list of configured addresses that have never connected. Restarting the local daemon clears that history.
+
+`GET /api/v2/folders/{id}/peers` returns the same share-scoped rows, including the device-reported `name` (or `null`), `id`, `online`, `address`, `transport`, and `lastseen`. A device name is a label, not an identity or permission.
 
 ## Scanning, bandwidth limits, and resuming from multiple sources
 

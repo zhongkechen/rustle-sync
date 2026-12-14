@@ -25,6 +25,15 @@ const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PENDING: usize = 8;
 
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
+type PeerNameCallback = Box<dyn Fn(&str) + Send>;
+
+fn peer_display_name(raw: &[u8]) -> Option<&str> {
+    if raw.len() > 256 {
+        return None;
+    }
+    let name = std::str::from_utf8(raw).ok()?.trim();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
 
 pub(crate) struct Session {
     tunnel: Tunnel,
@@ -40,6 +49,7 @@ pub(crate) struct Session {
     device_name: String,
     time_limit: u64,
     diagnostic: Option<DiagnosticCallback>,
+    peer_name: Option<PeerNameCallback>,
 }
 
 pub(crate) struct Published {
@@ -90,11 +100,16 @@ impl Session {
             device_name: "Rustle Sync".into(),
             time_limit: 0,
             diagnostic: None,
+            peer_name: None,
         }
     }
 
     pub(crate) fn diagnostics(&mut self, diagnostic: DiagnosticCallback) {
         self.diagnostic = Some(diagnostic);
+    }
+
+    pub(crate) fn on_peer_name(&mut self, callback: PeerNameCallback) {
+        self.peer_name = Some(callback);
     }
 
     pub(crate) fn policy(&mut self, name: String, max_time_diff: u64) {
@@ -394,10 +409,20 @@ impl Session {
             "state identity differs from authenticated tunnel"
         );
         // Advanced manifests use the signer's ACL entry, not an id.pk.
-        if self.folder.key.advanced.is_some() {
-            return Ok(None);
+        let public = if self.folder.key.advanced.is_some() {
+            None
+        } else {
+            self.folder.remember_public(msg.data("pk")?)?
+        };
+        if let Some((name, callback)) = msg
+            .get("name")
+            .and_then(|value| value.bytes().ok())
+            .and_then(peer_display_name)
+            .zip(self.peer_name.as_ref())
+        {
+            callback(name);
         }
-        self.folder.remember_public(msg.data("pk")?)
+        Ok(public)
     }
 
     fn state(&mut self, id: ChannelId, state: &mut State, message: Value) -> Result<()> {
