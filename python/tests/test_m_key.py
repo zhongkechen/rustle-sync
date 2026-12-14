@@ -247,5 +247,14 @@ class MKeyIntegrationTests(unittest.TestCase):
                     node.close()
                     store.close()
 
+class LocalFolderLabelTests(unittest.TestCase):
+    def test_local_folder_labels_are_safe_components(self):
+        from rustle_sync.master import local_folder_label
+
+        for invalid in ("", ".", "..", "a/b", "a\\b", "a\0b", "a\nb", ".sync", "a" * 241):
+            with self.subTest(label=invalid):
+                self.assertIsNone(local_folder_label(invalid))
+        self.assertEqual(local_folder_label(" Résumés "), "Résumés")
+
 if __name__ == "__main__":
     unittest.main()

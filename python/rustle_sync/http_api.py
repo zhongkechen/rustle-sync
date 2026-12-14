@@ -747,8 +747,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def dir_action(self, action, params):
         node = self.node
         if action == "getsuggestedpath":
-            name = Path(params["foldername"]).name
-            return {"status": 200, "path": str(Path(node.default_path) / name)}
+            return {"status": 200, "path": str(node.suggested_folder_path(params.get("foldername")))}
         if action == "getattr":
             path = node.path(params["path"])
             return {"status": 200, "read": os.access(path, os.R_OK), "write": os.access(path, os.W_OK),
