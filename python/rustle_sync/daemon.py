@@ -1250,7 +1250,8 @@ class Node:
                 log.debug("Peer %s: %s", host, err)
                 return False, err, None
             with folder.lock:
-                folder.peers[host] = {"id": peer, "online": True, "lastseen": int(time.time()), "transport": "tcp"}
+                folder.set_peer_endpoint(host, {"id": peer, "online": True, "lastseen": int(time.time()),
+                                                "transport": "tcp"})
                 folder.last_sync = int(time.time())
             self._retire_relayed_peer(folder, peer, direct_host=host)
             return True, "", peer
@@ -1370,9 +1371,9 @@ class Node:
                     error = err
                     continue
                 with folder.lock:
-                    folder.peers[utp_key] = {
+                    folder.set_peer_endpoint(utp_key, {
                         "id": peer, "online": True, "lastseen": int(time.time()), "transport": "utp",
-                    }
+                    })
                     folder.last_sync = int(time.time())
                 self._retire_relayed_peer(folder, peer, direct_host=utp_key)
                 direct_peer_ids.add(peer)
@@ -1452,10 +1453,10 @@ class Node:
                     error = err
                     continue
                 with folder.lock:
-                    folder.peers[relay_key] = {
+                    folder.set_peer_endpoint(relay_key, {
                         "id": peer, "online": True, "lastseen": int(time.time()),
                         "via": relay_ep.key, "transport": "relay",
-                    }
+                    })
                     folder.last_sync = int(time.time())
                 connected = True
 

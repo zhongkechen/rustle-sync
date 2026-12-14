@@ -2,6 +2,7 @@
 
 // Drive the real dashboard over Chromium's local DevTools pipe, not --dump-dom.
 import {spawn} from "node:child_process";
+import {writeFileSync} from "node:fs";
 import {setTimeout as sleep} from "node:timers/promises";
 
 const [chromium, profile, url, ...expected] = process.argv.slice(2);
@@ -14,7 +15,9 @@ const browser = spawn(chromium, [
 ], {stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], detached: process.platform !== "darwin"});
 const advanced = process.env.RUSTLE_ADVANCED_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_ADVANCED_BROWSER_CASE) : null;
-const deadline = Date.now() + (advanced ? 75_000 : 45_000);
+const roster = process.env.RUSTLE_PEER_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_PEER_BROWSER_CASE) : null;
+const deadline = Date.now() + (advanced || roster ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
 const pageErrors = [];
@@ -198,6 +201,52 @@ async function advancedWorkflow() {
     if (acceptedDialogs !== 3) throw new Error("Promotion, revocation and denial must require confirmation");
 }
 
+async function peerRosterWorkflow() {
+    const row = id => `document.querySelector('#peers-list tr[data-peer-id="${id}"]')`;
+    async function openPeers(folder) {
+        const name = JSON.stringify(folder);
+        await until("folder to appear on dashboard", `[...document.querySelectorAll('.folder-name')]
+            .some(el => el.textContent === ${name})`);
+        await evaluate(`[...document.querySelectorAll('.folder-name')]
+            .find(el => el.textContent === ${name})
+            .closest('.folder-row').querySelector('.folder-actions .btn:last-child').click()`);
+        await evaluate(`document.querySelector('[data-detail-tab="peers"]').click()`);
+    }
+    await openPeers(roster.folder);
+    const laptop = row(roster.peer);
+    const other = row(roster.other);
+    const unnamed = row(roster.unnamed);
+    const counts = `document.querySelectorAll('#peers-list tbody tr').length === 3 && !${row(roster.outside)}`;
+    const short = `${roster.unnamed.slice(0, 10)}…${roster.unnamed.slice(-6)}`;
+    await until("two named devices and an unnamed fallback", `(${counts}) && ${laptop} &&
+        ${laptop}.cells[0].textContent === 'Laptop' && ${other}.cells[0].textContent === 'Laptop' &&
+        ${unnamed}.cells[0].textContent === ${JSON.stringify(short)} &&
+        ${laptop}.cells[1].textContent === '在线'`);
+    await evaluate(`window.rosterRow = ${laptop}`);
+    writeFileSync(roster.signal, "online");
+    await until("same row becomes offline without reopening", `(${counts}) &&
+        ${laptop} === window.rosterRow && ${laptop}.cells[0].textContent === 'Laptop' &&
+        ${laptop}.cells[1].textContent === '离线'`);
+    writeFileSync(roster.signal, "offline");
+    await until("same row comes back online", `(${counts}) &&
+        ${laptop} === window.rosterRow && ${laptop}.cells[1].textContent === '在线'`);
+    await evaluate(`(() => {
+        const original = window.fetch;
+        window.fetch = (...args) => {
+            if (args[0] !== '/api/v2/folders/' + ${JSON.stringify(roster.fid)} + '/peers') return original(...args);
+            window.fetch = original;
+            return Promise.reject(new Error('fixture network failure'));
+        };
+    })()`);
+    await until("fetch failure is not an empty roster", `!document.querySelector('#peers-error').classList.contains('hidden') &&
+        document.querySelector('#peers-error').textContent.includes('fixture network failure') && (${counts})`);
+    await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+    await openPeers(roster.emptyFolder);
+    await until("empty share has no peers and no stale error", `document.querySelector('#peers-error').classList.contains('hidden') &&
+        document.querySelector('#peers-list .peers-empty')?.textContent === '暂无已知对端记录' &&
+        document.querySelectorAll('#peers-list tbody tr').length === 0`);
+}
+
 let lastText = "";
 try {
     const {targetId} = await call("Target.createTarget", {url: "about:blank"});
@@ -212,6 +261,7 @@ try {
     } else {
         const navigation = await call("Page.navigate", {url}, sessionId);
         if (navigation.errorText) throw new Error(navigation.errorText);
+        if (roster) await peerRosterWorkflow();
         while (Date.now() < deadline) {
             const evaluated = await call("Runtime.evaluate", {
                 expression: "document.body?.innerText ?? ''", returnByValue: true,
