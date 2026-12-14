@@ -49,6 +49,8 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 - A/B and G/H are standard share families. For an encrypted D/E/F share, D allows reading and writing, E allows reading and decryption, and F stores and forwards ciphertext without decryption. Use F for a host that should not have plaintext access. The M key links your own devices; do not send it as a folder invitation.
 - To download only selected files, enable **Selective sync** when adding the share, then use the **Files** tab to download what you need. Removing a local copy through selective sync is different from deleting the shared file in the filesystem. With a read/write share, an ordinary deletion can propagate to other devices.
 
+Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
+
 ### Show placeholders for selective downloads
 
 For a selective share, open its **Sync preferences** in the Web UI, enable **Show .rsls placeholders**, and save. A remote file such as `reports/budget.pdf` that is not on this device appears next to its intended location as `reports/budget.pdf.rsls`. Select **Download** in the Web UI to get the real file; opening the placeholder itself only shows instructions. The placeholder disappears after download and returns if you remove the local copy through selective sync. Deleting the placeholder by hand neither deletes the shared file nor cancels its download; Rustle Sync recreates it while the real file is absent. The extension does not imply compatibility with other clients’ placeholders.

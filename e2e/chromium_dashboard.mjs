@@ -16,7 +16,9 @@ const advanced = process.env.RUSTLE_ADVANCED_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_ADVANCED_BROWSER_CASE) : null;
 const roster = process.env.RUSTLE_PEER_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_PEER_BROWSER_CASE) : null;
-const deadline = Date.now() + (advanced || roster ? 75_000 : 45_000);
+const selective = process.env.RUSTLE_SELECTIVE_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_SELECTIVE_BROWSER_CASE) : null;
+const deadline = Date.now() + (advanced || roster || selective ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
 const pageErrors = [];
@@ -108,7 +110,7 @@ async function until(description, expression) {
         })) return;
         await sleep(160);
     }
-    throw new Error("Advanced dashboard timed out: " + description);
+    throw new Error("Dashboard timed out: " + description);
 }
 
 async function advancedWorkflow() {
@@ -246,6 +248,59 @@ async function peerRosterWorkflow() {
         document.querySelectorAll('#peers-list tbody tr').length === 0`);
 }
 
+async function selectiveImport() {
+    const field = id => `document.getElementById(${JSON.stringify(id)})`;
+    const row = name => `[...document.querySelectorAll('.folder-name')].some(e => e.textContent === ${JSON.stringify(name)})`;
+    for (const [index, entry] of selective.entries()) {
+        const input = JSON.stringify(entry);
+        await until("import controls ready", `document.readyState === "complete" && !!${field("btn-add-folder")}`);
+        await evaluate(`(() => {
+            const fixture = ${input};
+            const original = window.fetch;
+            window.fetch = async (...args) => {
+                if (args[0] !== '/api/v2/folders' || args[1]?.method !== 'POST') return original(...args);
+                window.fetch = original;
+                const request = JSON.parse(args[1].body);
+                const response = await original(...args);
+                const {data} = await response.clone().json();
+                window.importModes = [request.selectivesync, data?.selectivesync, response.status];
+                return response;
+            };
+            document.querySelector('#btn-add-folder').click();
+            document.querySelector('[data-add-mode="join"]').click();
+            for (const [element, value] of Object.entries({
+                'add-name': fixture.name, 'add-secret': fixture.key,
+                'add-hosts': fixture.host, 'add-path': fixture.path,
+            })) {
+                const control = document.getElementById(element);
+                control.value = value;
+                control.dispatchEvent(new Event('input'));
+            }
+            for (const flag of ['lan', 'dht', 'tracker', 'relay']) {
+                document.getElementById('add-' + flag).checked = false;
+            }
+            document.getElementById('add-selective').checked = fixture.enabled;
+            document.getElementById('form-add-folder').requestSubmit();
+        })()`);
+        await until("create response received", "Array.isArray(window.importModes)");
+        const [requested, confirmed, status] = await evaluate("window.importModes");
+        if (requested !== entry.enabled || confirmed !== entry.enabled) {
+            throw new Error(`Share mode mismatch for ${entry.name}: request=${requested}, response=${confirmed}, HTTP ${status}`);
+        }
+        await until("imported share listed", row(entry.name));
+        const expected = JSON.stringify(entry.enabled ? "选择性同步" : "完整同步");
+        const mode = `${field("detail-sync-mode")}?.textContent === ${expected}`;
+        await until("share details show the actual mode", `${field("detail-title")}.textContent === ${JSON.stringify(entry.name)} && ${mode}`);
+        const destination = url + "?reload=" + index;
+        const result = await call("Page.navigate", {url: destination}, sessionId);
+        if (result.errorText) throw new Error(result.errorText);
+        await until("imported share listed after reload", `location.href === ${JSON.stringify(destination)} && document.readyState === "complete" && ${row(entry.name)}`);
+        await evaluate(`[...document.querySelectorAll('.folder-name')].find(e => e.textContent === ${JSON.stringify(entry.name)}).closest('.folder-row').querySelector('.folder-actions button:last-child').click()`);
+        await until("share details show the same mode after reload", `${field("detail-title")}.textContent === ${JSON.stringify(entry.name)} && ${mode}`);
+        await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+    }
+}
+
 let lastText = "";
 try {
     const {targetId} = await call("Target.createTarget", {url: "about:blank"});
@@ -261,6 +316,7 @@ try {
         const navigation = await call("Page.navigate", {url}, sessionId);
         if (navigation.errorText) throw new Error(navigation.errorText);
         if (roster) await peerRosterWorkflow();
+        if (selective) await selectiveImport();
         while (Date.now() < deadline) {
             const evaluated = await call("Runtime.evaluate", {
                 expression: "document.body?.innerText ?? ''", returnByValue: true,
