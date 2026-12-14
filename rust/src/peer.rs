@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::bencode::{bytes, decode, dict, frame, int, Dict, Value, MAX_RECORD};
+use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value, MAX_RECORD};
 use crate::crypto::{random, read_path, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
@@ -59,7 +59,20 @@ impl PendingOffers {
     }
 }
 
+// The sender's preferred page size is not a wire limit. Bound the whole pull.
+const MAX_MANIFEST_ENTRIES: usize = 2_097_152;
+const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
+type PeerNameCallback = Box<dyn Fn(&str) + Send>;
+
+fn peer_display_name(raw: &[u8]) -> Option<&str> {
+    if raw.len() > 256 {
+        return None;
+    }
+    let name = std::str::from_utf8(raw).ok()?.trim();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
 
 pub(crate) struct Session {
     tunnel: Tunnel,
@@ -75,6 +88,7 @@ pub(crate) struct Session {
     device_name: String,
     time_limit: u64,
     diagnostic: Option<DiagnosticCallback>,
+    peer_name: Option<PeerNameCallback>,
 }
 
 pub(crate) struct Published {
@@ -125,11 +139,16 @@ impl Session {
             device_name: "Rustle Sync".into(),
             time_limit: 0,
             diagnostic: None,
+            peer_name: None,
         }
     }
 
     pub(crate) fn diagnostics(&mut self, diagnostic: DiagnosticCallback) {
         self.diagnostic = Some(diagnostic);
+    }
+
+    pub(crate) fn on_peer_name(&mut self, callback: PeerNameCallback) {
+        self.peer_name = Some(callback);
     }
 
     pub(crate) fn policy(&mut self, name: String, max_time_diff: u64) {
@@ -430,10 +449,20 @@ impl Session {
             "state identity differs from authenticated tunnel"
         );
         // Advanced manifests use the signer's ACL entry, not an id.pk.
-        if self.folder.key.advanced.is_some() {
-            return Ok(None);
+        let public = if self.folder.key.advanced.is_some() {
+            None
+        } else {
+            self.folder.remember_public(msg.data("pk")?)?
+        };
+        if let Some((name, callback)) = msg
+            .get("name")
+            .and_then(|value| value.bytes().ok())
+            .and_then(peer_display_name)
+            .zip(self.peer_name.as_ref())
+        {
+            callback(name);
         }
-        self.folder.remember_public(msg.data("pk")?)
+        Ok(public)
     }
 
     #[cfg(test)]
@@ -1132,10 +1161,12 @@ impl Session {
                     ("paths", Value::List(vec![bytes(b"/")])),
                 ]),
             )?;
+            let mut manifest_bytes = 0;
             for page in 0..MAX_PAGES {
                 let response = self.expect(channel, b"files")?;
                 let files = response.field("files")?.list()?;
-                ensure!(files.len() <= FILE_PAGE * 2, "oversized manifest page");
+                manifest_bytes += encode(&response).len();
+                check_manifest_budget(entries.len() + files.len(), manifest_bytes)?;
                 let more = response.number_or("more", 0)?;
                 ensure!(more >= 0, "invalid manifest page count");
                 for entry in files {
@@ -1165,6 +1196,14 @@ impl Session {
         );
         Ok(tree)
     }
+}
+
+fn check_manifest_budget(entries: usize, bytes: usize) -> Result<()> {
+    ensure!(
+        entries <= MAX_MANIFEST_ENTRIES && bytes <= MAX_MANIFEST_BYTES,
+        "manifest exceeds snapshot budget"
+    );
+    Ok(())
 }
 
 fn query_path(raw: &[u8]) -> RelativePath {
@@ -1233,6 +1272,14 @@ mod tests {
             ("peer", bytes(session.tunnel.remote)),
             ("share", bytes(&session.tunnel.share)),
         ])
+    }
+
+    #[test]
+    fn manifest_budget_checks_both_cumulative_limits() -> Result<()> {
+        check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES)?;
+        assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES + 1, MAX_MANIFEST_BYTES).is_err());
+        assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES + 1).is_err());
+        Ok(())
     }
 
     #[test]

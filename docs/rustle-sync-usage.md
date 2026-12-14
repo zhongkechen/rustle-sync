@@ -61,6 +61,12 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 - Use the top-level pause button to pause syncing globally. To pause one share, enable **Pause this share** in its sync preferences and save. If a transfer does not restart, check both pause settings and the weekly bandwidth schedule.
 - Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Before restoring an archived file, check whether the restored version will sync to other peers.
 
+### See a share's peers
+
+Open **Manage → Peers** for a standard or advanced share. The list updates while it is open, with one row per remote Peer ID known to this node for that share. It keeps the last reported device name when a peer goes offline; an unnamed peer shows a short Peer ID. The full ID distinguishes devices with identical names. The list is runtime connection history, not the advanced membership list or the list of configured addresses that have never connected. Restarting the local daemon clears that history.
+
+`GET /api/v2/folders/{id}/peers` returns the same share-scoped rows, including the device-reported `name` (or `null`), `id`, `online`, `address`, `transport`, and `lastseen`. A device name is a label, not an identity or permission.
+
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
 - Linux file notifications can trigger rescans. `folder_rescan_interval` controls periodic scans. Edit `.sync/IgnoreList` at the root of the share to filter files on this node. `.sync/StreamsList` controls syncing of supported Linux extended attributes. Test your rules on a small directory to make sure needed files aren't excluded.
