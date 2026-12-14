@@ -73,6 +73,13 @@ capability filter, not an implementation or a separate test suite.
 pairings. Tests that exercise only the target, such as invalid volume rejection,
 have the same assertion regardless of peer.
 
+Choose the commands by role. In the CLI workflow, `--target` runs the CLI
+and `--peer` runs its server. In the linked-device and ciphertext-replica
+restart cases, the restarted node uses `--target`. The owner and any
+additional reader use `--peer`. The LAN and TCP tracker discovery workflows
+use `--peer` for the sender and `--target` for the receiver. The REST and
+legacy API transfer workflow tests the sender against a `--peer` receiver.
+
 | Profile | Coverage added at this tier |
 | --- | --- |
 | `v2` | Standard A/B and encrypted D/E/F families. Online pairs use A/A, A/B, D/D and D/E. |
