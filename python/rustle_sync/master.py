@@ -8,17 +8,31 @@ import os
 from pathlib import Path
 import secrets
 import time
+import unicodedata
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .codec import decode, encode
+from .tree import is_sync_path
 
 
 MASTER_FOLDER_ID = "__master__"
 CUR_VERSION = 0x03010003  # 3.1.3 packed version integer (50397187)
 MIN_VERSION = 0x02000000  # 2.0.0 packed version integer (33554432)
+
+
+def local_folder_label(name):
+    """Return a portable single directory component, or None."""
+    if not isinstance(name, str) or any(unicodedata.category(ch) == "Cc" for ch in name):
+        return None
+    clean = name.strip()
+    try:
+        raw = clean.encode("utf-8")
+    except UnicodeError:
+        return None
+    return clean if len(raw) <= 240 and is_sync_path((raw,)) else None
 
 
 def peer_id_base32(peer_id: bytes) -> str:
