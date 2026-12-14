@@ -266,3 +266,21 @@ pub fn decode_parts(raw: &[u8], max_parts: usize) -> Result<Vec<ObjectPart>> {
     );
     Ok(parts)
 }
+
+/// Encode the canonical object_refs.data dictionary.
+pub fn encode_reference_record(parts: &[ObjectPart], max_parts: usize) -> Result<Vec<u8>> {
+    let body = encode_parts(parts, max_parts)?;
+    let mut raw = b"d5:parts".to_vec();
+    raw.extend_from_slice(&body);
+    raw.push(b'e');
+    Ok(raw)
+}
+
+/// Decode only the defined fields and preserve the caller's extent budget.
+pub fn decode_reference_record(raw: &[u8], max_parts: usize) -> Result<Vec<ObjectPart>> {
+    let body = raw
+        .strip_prefix(b"d5:parts")
+        .and_then(|rest| rest.strip_suffix(b"e"))
+        .ok_or_else(|| anyhow::anyhow!("Invalid protected object reference record"))?;
+    decode_parts(body, max_parts)
+}

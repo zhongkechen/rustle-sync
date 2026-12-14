@@ -35,3 +35,33 @@ fn shared_parts_bytes() {
         }
     }
 }
+
+#[test]
+fn shared_object_reference_records() {
+    use rustle_sync::protected_object::{decode_reference_record, encode_reference_record};
+
+    type Case = (String, String, usize, Option<Vec<u64>>);
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../resources/vectors/protected-object-reference-records.json"
+    ))
+    .unwrap();
+    for (name, encoded, limit, lengths) in cases {
+        let raw = hex::decode(encoded).unwrap();
+        let result = decode_reference_record(&raw, limit);
+        let Some(lengths) = lengths else {
+            assert!(result.is_err(), "{name}");
+            continue;
+        };
+        let parts = result.unwrap();
+        assert_eq!(
+            parts.iter().map(|p| p.length).collect::<Vec<_>>(),
+            lengths,
+            "{name}"
+        );
+        assert_eq!(
+            encode_reference_record(&parts, limit).unwrap(),
+            raw,
+            "{name}"
+        );
+    }
+}

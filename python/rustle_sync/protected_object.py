@@ -173,3 +173,17 @@ def decode_parts(raw: bytes, max_parts: int):
     if encode_parts(value, max_parts) != raw:
         raise ValueError("Noncanonical protected object reference list")
     return [tuple(part) for part in value]
+
+
+def encode_reference_record(parts, max_parts: int) -> bytes:
+    """Encode the canonical object_refs.data dictionary."""
+    return b"d5:parts" + encode_parts(parts, max_parts) + b"e"
+
+
+def decode_reference_record(raw: bytes, max_parts: int):
+    """Decode only the defined fields and preserve the caller's extent budget."""
+    if not raw.startswith(b"d5:parts") or not raw.endswith(b"e"):
+        raise ValueError("Invalid protected object reference record")
+    if max_parts < 1 or len(raw) > 90 * max_parts + 11:
+        raise ValueError("Protected object reference record exceeds its limit")
+    return decode_parts(raw[8:-1], max_parts)

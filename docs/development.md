@@ -33,7 +33,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-ADR 0001 component tests compare the exact bencoded bytes of protected object references in Python and Rust. They cover ordered extents, the empty-file representation, and malformed records. They do not enable the database mapping or protected-volume startup.
+ADR 0001 component tests compare the exact bencoded bytes of protected object references in Python and Rust. They cover the complete `object_refs.data` dictionary, ordered extents, the empty-file representation, and rejection of unknown or duplicate fields. They do not enable the database mapping or protected-volume startup.
 
 ## End-to-end tests
 
