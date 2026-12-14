@@ -14,10 +14,10 @@ class ProtectedObjectTests(unittest.TestCase):
         generation = seal(BytesIO(), sealed, key, Purpose.DEVICE_LINK, obj, 0)
         valid = sealed.getvalue()
         self.assertEqual(len(valid), HEADER_SIZE + 16)
-        open_object(BytesIO(valid), BytesIO(), key, Purpose.DEVICE_LINK, obj, generation)
+        open_object(BytesIO(valid), BytesIO(), key, Purpose.DEVICE_LINK, obj, generation, 0)
         for bad in (valid[:-1], valid + b"x", valid[:-1] + bytes([valid[-1] ^ 1])):
             with self.assertRaises(ValueError):
-                open_object(BytesIO(bad), BytesIO(), key, Purpose.DEVICE_LINK, obj, generation)
+                open_object(BytesIO(bad), BytesIO(), key, Purpose.DEVICE_LINK, obj, generation, 0)
 
     def test_reject_reordered_chunks_and_use_new_generation(self):
         key = VolumeKey.generate()
@@ -32,9 +32,9 @@ class ProtectedObjectTests(unittest.TestCase):
         between = offset + CHUNK + 16
         bad = a.getvalue()[:offset] + a.getvalue()[between:] + a.getvalue()[offset:between]
         with self.assertRaises(ValueError):
-            open_object(BytesIO(bad), BytesIO(), key, Purpose.PARTIAL, obj, ga)
+            open_object(BytesIO(bad), BytesIO(), key, Purpose.PARTIAL, obj, ga, len(clear))
         with self.assertRaises(ValueError):
-            open_object(BytesIO(a.getvalue()), BytesIO(), key, Purpose.PARTIAL, obj, gb)
+            open_object(BytesIO(a.getvalue()), BytesIO(), key, Purpose.PARTIAL, obj, gb, len(clear))
 
     def test_durable_publish_keeps_prior_generation_on_short_read(self):
         from pathlib import Path
@@ -54,7 +54,7 @@ class ProtectedObjectTests(unittest.TestCase):
             self.assertEqual(list(expected.parent.iterdir()), [expected])
             output = BytesIO()
             with expected.open("rb") as src:
-                open_object(src, output, key, p, obj, gen)
+                open_object(src, output, key, p, obj, gen, 5)
             self.assertEqual(output.getvalue(), b"first")
 
 

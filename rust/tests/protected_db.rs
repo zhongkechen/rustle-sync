@@ -243,6 +243,7 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         .arg(script)
         .arg(&keyfile)
         .arg(tmp.path())
+        .arg(payload.len().to_string())
         .status()?
         .success());
     assert_eq!(fs::read(tmp.path().join("python-verified"))?, payload);
@@ -260,8 +261,26 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         Purpose::Transfer,
         &object,
         &python_generation,
+        payload.len() as u64,
     )?;
     assert_eq!(out, payload);
+    for incorrect in [payload.len() - 1, payload.len() + 1] {
+        let mut rejected = Vec::new();
+        let err = open_object(
+            &python_object[..],
+            &mut rejected,
+            &key,
+            Purpose::Transfer,
+            &object,
+            &python_generation,
+            incorrect as u64,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("extent differs from its reference"));
+        assert!(rejected.is_empty());
+    }
     let mut corrupted = python_object.clone();
     let last = corrupted.len() - 1;
     corrupted[last] ^= 1;
@@ -271,7 +290,8 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         &key,
         Purpose::Transfer,
         &object,
-        &python_generation
+        &python_generation,
+        payload.len() as u64,
     )
     .is_err());
     assert!(open_object(
@@ -280,7 +300,8 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         &key,
         Purpose::Transfer,
         &object,
-        &python_generation
+        &python_generation,
+        payload.len() as u64,
     )
     .is_err());
     assert!(open_object(
@@ -289,7 +310,8 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         &key,
         Purpose::Archive,
         &object,
-        &python_generation
+        &python_generation,
+        payload.len() as u64,
     )
     .is_err());
     Ok(())
@@ -395,6 +417,7 @@ fn durable_object_publish_keeps_prior_generation_on_failure() -> Result<()> {
         Purpose::Archive,
         &object_id,
         &generation,
+        5,
     )?;
     assert_eq!(out, b"first");
     Ok(())

@@ -85,15 +85,18 @@ def seal(source: BinaryIO, output: BinaryIO, key: VolumeKey,
 
 
 def open_object(source: BinaryIO, output: BinaryIO, key: VolumeKey,
-                purpose: Purpose, object_id: bytes, generation: bytes):
+                purpose: Purpose, object_id: bytes, generation: bytes, expected_length: int):
     """Verify and decrypt to an uncommitted, private destination temporary file.
 
+    Supply the expected extent from the owning reference, not the file header.
     Do not install or serve this output until the entire call succeeds.
     """
     header = _read(source, HEADER_SIZE)
     if (not isinstance(purpose, Purpose) or header[:8] != MAGIC or header[8] != purpose
             or header[9:41] != object_id or header[41:73] != generation or _length(header) > MAX_EXTENT):
         raise ValueError("Invalid protected object header")
+    if type(expected_length) is not int or _length(header) != expected_length:
+        raise ValueError("Protected object extent differs from its reference")
     aead = _cipher(key, header)
     _tag(aead, header, key.volume_id, 0, _read(source, 16), decrypt=True)
     index = 1

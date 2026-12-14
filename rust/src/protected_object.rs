@@ -123,7 +123,8 @@ pub fn seal(
 }
 
 /// Verify and decrypt to an uncommitted private temporary file. Expose or
-/// install the plaintext only after verification of the entire object.
+/// install the plaintext only after verification of the entire object. Supply
+/// the expected extent from the owning reference, not the file header.
 pub fn open_object(
     mut source: impl Read,
     mut output: impl Write,
@@ -131,6 +132,7 @@ pub fn open_object(
     purpose: Purpose,
     object_id: &[u8; 32],
     generation: &[u8; 32],
+    expected_length: u64,
 ) -> Result<()> {
     let mut header = [0; HEADER_SIZE];
     source.read_exact(&mut header)?;
@@ -142,6 +144,10 @@ pub fn open_object(
             && &header[41..73] == generation
             && length <= MAX_EXTENT,
         "Invalid protected object header"
+    );
+    ensure!(
+        length == expected_length,
+        "Protected object extent differs from its reference"
     );
     let object_key = derive_object(key, &header)?;
     read_chunk(&mut source, &object_key, &header, &key.volume_id, 0, 0)?;
