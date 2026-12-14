@@ -35,6 +35,8 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
+The signed-manifest regression (`e2e/manifest_page_compat.py --target /absolute/path/to/rustle-sync`, using Python with the package installed) runs a real writer with fixture-only page sizes of 256, 512 and 513 entries against either daemon. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
+
 Run commands from the repository root on Linux with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need

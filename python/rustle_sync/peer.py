@@ -19,7 +19,7 @@ from .advanced import AdvancedKey
 from .codec import decode, encode, sha, uint
 from .download import download_file
 from .filesystem import apply_metadata, destination, install_chunks, safe_name, safe_symlink_target
-from .manifest import manifest_entries, node_children
+from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
@@ -406,8 +406,9 @@ def apply_entries(folder, tunnel, verifier, entries):
 def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20, sign_raw=False):
     names = sorted(node_children(tunnel, channel, (), root, hash_fn=hash_fn, digest_size=digest_size))
     entries = {}
+    budget = ManifestBudget()
     for start in range(0, len(names), 256):
-        for entry in manifest_entries(tunnel, channel, names[start:start + 256]):
+        for entry in manifest_entries(tunnel, channel, names[start:start + 256], budget=budget):
             path = entry_path(entry, digest_size=digest_size)
             if path in entries:
                 raise ValueError("Duplicate path in the peer manifest")
