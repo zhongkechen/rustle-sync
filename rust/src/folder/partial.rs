@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{ensure, Context, Result};
 
@@ -16,6 +18,24 @@ use super::{entry_path, save, Folder, Index};
 
 const RECORD: &str = "version";
 const LOCK: &str = "active.lock";
+
+static INFLIGHT_PIECES: OnceLock<Mutex<HashSet<(PathBuf, usize)>>> = OnceLock::new();
+
+pub(crate) enum PieceClaim {
+    Memory(PathBuf, usize),
+    File(#[allow(dead_code)] File),
+}
+
+impl Drop for PieceClaim {
+    fn drop(&mut self) {
+        if let Self::Memory(directory, index) = self {
+            if let Some(inflight) = INFLIGHT_PIECES.get() {
+                let mut guard = inflight.lock().unwrap();
+                guard.remove(&(directory.clone(), *index));
+            }
+        }
+    }
+}
 
 fn sync_piece(file: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -152,7 +172,16 @@ impl Pieces {
         }
     }
 
-    pub(crate) fn claim(&self, index: usize) -> Result<Option<File>> {
+    pub(crate) fn claim(&self, index: usize) -> Result<Option<PieceClaim>> {
+        if self.stored.is_some() {
+            let inflight = INFLIGHT_PIECES.get_or_init(|| Mutex::new(HashSet::new()));
+            let mut guard = inflight.lock().unwrap();
+            let key = (self.directory.clone(), index);
+            if guard.insert(key) {
+                return Ok(Some(PieceClaim::Memory(self.directory.clone(), index)));
+            }
+            return Ok(None);
+        }
         let lease = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -160,7 +189,7 @@ impl Pieces {
             .write(true)
             .open(self.directory.join(format!("{index:08x}.lock")))?;
         match fs2::FileExt::try_lock_exclusive(&lease) {
-            Ok(()) => Ok(Some(lease)),
+            Ok(()) => Ok(Some(PieceClaim::File(lease))),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error.into()),
         }

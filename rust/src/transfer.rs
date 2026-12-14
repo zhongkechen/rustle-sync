@@ -636,7 +636,9 @@ fn download_from(
             }
             if let Some(cache) = cache {
                 cache.put(index, &piece)?;
-                cache.clear_prefix(index)?;
+                if resumed {
+                    cache.clear_prefix(index)?;
+                }
             } else {
                 checked.decrypt(&mut piece, index, start)?;
                 output.write_all(&piece)?;
@@ -681,28 +683,34 @@ fn receive_blocks(
     cache: Option<&Pieces>,
     piece: &mut Vec<u8>,
 ) -> Result<()> {
-    while piece.len() < amount {
-        let offset = piece.len();
-        let size = max.min(amount - offset);
-        let request = [
-            (index as u32).to_be_bytes(),
-            (offset as u32).to_be_bytes(),
-            (size as u32).to_be_bytes(),
-        ]
-        .concat();
-        session.send(channel, &packet(6, &request))?;
-        let response = next_packet(session, channel, &[7], available)?;
-        ensure!(
-            response.len() == 9 + size && response[1..9] == request[..8],
-            "unexpected piece block"
-        );
-        session.wait_download(size)?;
-        if let Some(cache) = cache {
-            cache.append(index, offset, &response[9..])?;
+    let initial = piece.len();
+    let result = (|| {
+        while piece.len() < amount {
+            let offset = piece.len();
+            let size = max.min(amount - offset);
+            let request = [
+                (index as u32).to_be_bytes(),
+                (offset as u32).to_be_bytes(),
+                (size as u32).to_be_bytes(),
+            ]
+            .concat();
+            session.send(channel, &packet(6, &request))?;
+            let response = next_packet(session, channel, &[7], available)?;
+            ensure!(
+                response.len() == 9 + size && response[1..9] == request[..8],
+                "unexpected piece block"
+            );
+            session.wait_download(size)?;
+            piece.extend(&response[9..]);
         }
-        piece.extend(&response[9..]);
+        Ok(())
+    })();
+    if result.is_err() && piece.len() > initial && piece.len() < amount {
+        if let Some(cache) = cache {
+            let _ = cache.append(index, initial, &piece[initial..]);
+        }
     }
-    Ok(())
+    result
 }
 
 pub(crate) fn assemble(
