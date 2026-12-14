@@ -824,10 +824,15 @@ impl Tunnel {
 // Invitation and merge records can each be compressed independently of
 // multiplexing (opcode 6). The length prefix counts the on-wire bytes.
 pub(crate) fn decode_record(data: &[u8]) -> Result<Value> {
+    Ok(decode_record_sized(data)?.0)
+}
+
+pub(crate) fn decode_record_sized(data: &[u8]) -> Result<(Value, usize)> {
     if data.starts_with(b"x") {
-        decode(&inflate(data)?)
+        let raw = inflate(data)?;
+        Ok((decode(&raw)?, raw.len()))
     } else {
-        decode(data)
+        Ok((decode(data)?, data.len()))
     }
 }
 

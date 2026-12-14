@@ -8,13 +8,13 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+from secrets import token_hex
 import shutil
 import time
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from .filedata import FileSource
-from .filesystem import open_source
-from .index import disk_stamp
+from .filedata import FileSource, file_fingerprint
+from .filesystem import open_directory, open_source, safe_name
 from .placeholders import read_marker
 from .protocol import StandardKey
 from .share_links import MAX_LINK, encode_web_link
@@ -162,7 +162,9 @@ def parse_job_link(raw_link: str, *, now: float | None = None) -> dict:
     size = 0
     if parsed.get("sz"):
         try:
-            size = max(0, int(parsed["sz"]))
+            size = int(parsed["sz"])
+            if not 0 <= size < 2**63:
+                raise ValueError
         except ValueError:
             raise ValueError("Invalid size ('sz') in transfer link") from None
     job_type = JOB_TYPE_MASTER_SHARE_FILES
@@ -180,7 +182,9 @@ def parse_job_link(raw_link: str, *, now: float | None = None) -> dict:
     files_count = 0
     if parsed.get("fc"):
         try:
-            files_count = max(0, int(parsed["fc"]))
+            files_count = int(parsed["fc"])
+            if not 0 <= files_count < 2**63:
+                raise ValueError
         except ValueError:
             raise ValueError("Invalid file count ('fc') in transfer link") from None
 
@@ -337,65 +341,96 @@ def source_files_modified(sources: tuple[dict, ...]) -> str | None:
     return None
 
 
-def verify_downloaded_file(root: Path, disk_parts: tuple[bytes, ...], expected_hash: bytes | None, key: StandardKey) -> bool:
-    """Re-read a received file from disk and verify its digest against the signed manifest hash."""
-    if not expected_hash:
-        return True
-    if key.enc_key is not None:
-        # Encrypted shares already verified every decrypted piece against epieces before installation
-        return True
-    target = root.joinpath(*(os.fsdecode(p) for p in disk_parts))
-    stamp = disk_stamp(target)
-    if stamp is None:
-        return False
+def verify_downloaded_file(
+    root: Path, disk_parts: tuple[bytes, ...], expected_hash: bytes | None, key: StandardKey, *, stamp=None,
+) -> bool:
+    """Check the current file identity and, where available, its signed content hash."""
     with open_source(root, disk_parts) as fh:
-        src = FileSource(fh, stamp)
+        current = file_fingerprint(os.fstat(fh.fileno()))
+        if stamp is not None and current != stamp:
+            return False
+        src = FileSource(fh, current)
+        if not expected_hash:
+            return src.size == 0
         if src.size == 0:
+            return False
+        if key.enc_key is not None:
+            # Encrypted shares verified each decrypted piece before installation.
             return True
         info = src.metadata(hash_fn=key.hash_fn)
-        actual = key.hash_fn(info[b"pieces"])
-        return actual == expected_hash
+        return key.hash_fn(info[b"pieces"]) == expected_hash
 
 
-def unique_destination_path(dest_dir: Path, rel_parts: tuple[str, ...]) -> Path:
-    """Compute a conflict-safe path inside dest_dir using numbered suffixes ('name (1).ext')."""
-    if not rel_parts:
-        raise ValueError("Empty relative path")
-    target_dir = dest_dir.joinpath(*rel_parts[:-1]) if len(rel_parts) > 1 else dest_dir
-    target_dir.mkdir(parents=True, exist_ok=True)
-    filename = rel_parts[-1]
-    candidate = target_dir / filename
-    if not candidate.exists():
-        return candidate
-    stem = Path(filename).stem
-    suffix = Path(filename).suffix
-    idx = 1
-    while True:
-        alt = target_dir / f"{stem} ({idx}){suffix}"
-        if not alt.exists():
-            return alt
-        idx += 1
+class DeliveryError(OSError):
+    """A delivery stopped after publishing zero or more complete files."""
+
+    def __init__(self, cause, delivered):
+        super().__init__(str(cause))
+        self.delivered = tuple(delivered)
 
 
-def deliver_received_files(recv_dir: Path, dest_dir: Path, live_files: list[tuple[tuple[bytes, ...], int]]) -> tuple[dict, ...]:
-    """Move verified files from recv_dir into dest_dir with conflict-safe numbering."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    delivered: list[dict] = []
-    for disk_parts, size in sorted(live_files, key=lambda item: item[0]):
-        rel_strs = tuple(os.fsdecode(p) for p in disk_parts)
-        src = recv_dir.joinpath(*rel_strs)
-        if not src.is_file():
-            continue
-        dst = unique_destination_path(dest_dir, rel_strs)
+def _deliver_one_file(recv_dir, dest_dir, disk_parts, size, stamp, delivered):
+    if not disk_parts or not all(safe_name(part) for part in disk_parts):
+        raise ValueError("Invalid transfer file path")
+    rel_strs = tuple(os.fsdecode(p) for p in disk_parts)
+    filename = Path(rel_strs[-1])
+    # Start from the filesystem root. Applying no-follow only to the last
+    # component of dest_dir would still follow replaced ancestor directories.
+    destination_parts = (*dest_dir.parts[1:], *disk_parts[:-1])
+    with open_source(recv_dir, disk_parts) as src, open_directory(
+        dest_dir.anchor, destination_parts, create=True
+    ) as directory:
+        before = os.fstat(src.fileno())
+        if before.st_size != size or (stamp is not None and file_fingerprint(before) != stamp):
+            raise OSError("Transfer file changed before delivery")
+        temp = f".rustle-sync-{token_hex(16)}.tmp"
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+        fd = os.open(temp, flags, 0o600, dir_fd=directory)
         try:
-            shutil.move(str(src), str(dst))
-        except OSError:
-            shutil.copy2(src, dst)
-            with suppress(OSError):
-                src.unlink()
-        delivered.append({
-            "tree_path": "/".join(rel_strs),
-            "dest_path": str(dst),
-            "size": size,
-        })
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                after = os.fstat(src.fileno())
+                if out.tell() != size or file_fingerprint(after) != file_fingerprint(before):
+                    raise OSError("Transfer file changed during delivery")
+                os.fchmod(out.fileno(), before.st_mode & 0o777)
+                os.utime(out.fileno(), ns=(before.st_atime_ns, before.st_mtime_ns))
+                os.fsync(out.fileno())
+            with open_directory(dest_dir.anchor, destination_parts) as current:
+                if not os.path.samestat(os.fstat(current), os.fstat(directory)):
+                    raise OSError("Transfer destination directory changed")
+                for index in range(10000):
+                    name = filename.name if index == 0 else f"{filename.stem} ({index}){filename.suffix}"
+                    try:
+                        os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory,
+                                follow_symlinks=False)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise OSError("Too many destination conflicts")
+                delivered.append({
+                    "tree_path": "/".join(rel_strs),
+                    "dest_path": str(dest_dir.joinpath(*rel_strs[:-1], name)),
+                    "size": size,
+                })
+        finally:
+            os.unlink(temp, dir_fd=directory)
+        os.fsync(directory)
+
+
+def deliver_received_files(
+    recv_dir: Path, dest_dir: Path, live_files: list[tuple[tuple[bytes, ...], int]], *, fingerprints=None,
+) -> tuple[dict, ...]:
+    """Publish complete files without replacing existing entries or removing staging data."""
+    dest_dir = dest_dir.absolute()
+    delivered = []
+    try:
+        if any(part == ".." for part in dest_dir.parts):
+            raise ValueError("Invalid transfer destination directory")
+        for disk_parts, size in sorted(live_files, key=lambda item: item[0]):
+            stamp = fingerprints[disk_parts] if fingerprints is not None else None
+            _deliver_one_file(recv_dir, dest_dir, disk_parts, size, stamp, delivered)
+    except (OSError, ValueError) as error:
+        raise DeliveryError(error, delivered) from error
     return tuple(delivered)
