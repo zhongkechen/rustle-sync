@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
-from sync_scenarios import wait_for
+from sync_scenarios import progress, wait_for
 
 
 LOOPBACK = "127.0.0.1"
@@ -38,6 +38,7 @@ class ProcessAdapter:
         }
 
     def start(self, timeout):
+        progress(f"START node {self.role}")
         command = self.launch_command()
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(command, cwd=self.root, stdout=log, stderr=log,
@@ -50,12 +51,15 @@ class ProcessAdapter:
 
     def stop(self):
         if self.process is not None and self.process.poll() is None:
+            progress(f"STOP node {self.role} pid={self.process.pid}")
             self.process.terminate()
             try:
                 self.process.wait(timeout=8)
             except subprocess.TimeoutExpired:
+                progress(f"KILL node {self.role} after 8s")
                 self.process.kill()
                 self.process.wait()
+            progress(f"STOPPED node {self.role} status={self.process.returncode}")
 
     def launch_command(self):
         raise NotImplementedError

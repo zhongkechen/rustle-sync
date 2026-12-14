@@ -184,7 +184,7 @@ class DiscoveryTests(DaemonTestCase):
         lan_mode = 1 if sys.platform == "darwin" else 2
         config = {"lan_discovery": True, "lan_port": lan_port,
                   "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
-        sender = self.start_node("lan-sender", **config)
+        sender = self.start_node("lan-sender", command=self.peer_command, **config)
         receiver = self.start_node("lan-receiver", **config)
         (sender.share / "discovered.txt").write_bytes(b"found over udp lan")
         owner = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, "searchlan": True})
@@ -199,7 +199,7 @@ class DiscoveryTests(DaemonTestCase):
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK, "--refresh", "60") as origin:
             config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 1.0}
-            sender = self.start_node("tracker-sender", **config)
+            sender = self.start_node("tracker-sender", command=self.peer_command, **config)
             receiver = self.start_node("tracker-receiver", **config)
             content = b"discovered via tcp tracker!\n"
             (sender.share / "from_tracker.txt").write_bytes(content)
