@@ -46,11 +46,29 @@ class LifecycleTests(DaemonTestCase):
 
         publish_share("documents", owner.share, {"version": 4})
         follower.stop()
+        encrypted = owner.root / "encrypted"
+        encrypted.mkdir()
+        expected = b"Share added while the linked device was offline\n"
+        (encrypted / "sample.txt").write_bytes(expected)
+        owner.http("POST", "folders", {"path": str(encrypted), "name": "vault", "force": True,
+                                      "searchlan": False, "encrypted": True})
+        wait_for("observer to learn the offline registration", 20, lambda: any(
+            entry["name"] == "vault"
+            for entry in observer.http("GET", "folders")["disconnectedfolders"]
+        ))
         follower.start(10)
         state = follower.http("GET", "master")
         self.assertTrue(state["active"])
         self.assertEqual(state["defaultsynclevel"], 2)
-        publish_share("vault", owner.root / "encrypted", {"encrypted": True})
+        received = follower.root / "vault" / "sample.txt"
+        wait_for("restarted linked device to catch up", 25,
+                 lambda: received.is_file() and received.read_bytes() == expected)
+
+        follower.http("DELETE", "master")
+        follower.stop()
+        follower.start(10)
+        self.assertFalse(follower.http("GET", "master")["active"])
+        self.assertEqual(received.read_bytes(), expected)
 
     @requires_version("rustle", feature="jobs")
     def test_one_time_job_can_be_received_after_sender_restart(self):

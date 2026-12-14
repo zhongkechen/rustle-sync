@@ -60,4 +60,4 @@ jobs:
           peer="$rs"
           if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
           if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
-          python e2e/run.py --profile all --target "$target" --peer "$peer"
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all --target "$target" --peer "$peer"

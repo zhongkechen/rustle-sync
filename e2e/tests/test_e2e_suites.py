@@ -30,7 +30,7 @@ class E2EProfileTests(unittest.TestCase):
             {case.name for case in profiles.select_cases(name)}
             for name in ("v2", "v3", "rustle")
         ]
-        self.assertEqual((len(baseline), len(extended), len(full)), (8, 14, 21))
+        self.assertEqual((len(baseline), len(extended), len(full)), (10, 16, 25))
         self.assertEqual(len(profiles.CATALOG), len(full))
         self.assertTrue(baseline < extended < full)
         self.assertEqual(profiles.select_cases("rustle"), profiles.select_cases("all"))
@@ -39,7 +39,7 @@ class E2EProfileTests(unittest.TestCase):
 
     def test_peer_creator_selection_does_not_change_ownership_coverage(self):
         cases = profiles.select_cases("v3", creators=("peer",))
-        self.assertEqual(len(cases), 8)
+        self.assertEqual(len(cases), 10)
         self.assertEqual({case.role for case in cases if case.kind == "sync"}, {"peer"})
         self.assertEqual({case.role for case in cases if case.kind == "membership"}, {"target", "peer"})
         with self.assertRaisesRegex(ValueError, "No membership adapter"):
@@ -47,7 +47,7 @@ class E2EProfileTests(unittest.TestCase):
 
     def test_sync_dispatch_preserves_roles_and_restart_hook(self):
         cases = [case for case in profiles.select_cases("v2", creators=("peer",))
-                 if case.share_format == "ab"]
+                 if case.kind == "sync" and case.share_format == "ab" and case.behavior is None]
         self.pair.while_offline = lambda endpoint, write: None
 
         @contextmanager
@@ -58,7 +58,7 @@ class E2EProfileTests(unittest.TestCase):
             self.assertEqual(self.run_suite(suites.build_suite(cases, open_sync=open_pair)), 2)
         rw.assert_called_once_with(self.target, self.peer, creator="peer",
                                    while_offline=self.pair.while_offline, timeout=45, report_initial=None)
-        ro.assert_called_once_with(self.target, self.peer, reader="target", timeout=45, report_initial=None)
+        ro.assert_called_once_with(self.target, self.peer, reader="target", timeout=45, quiet_time=8, report_initial=None)
 
     def test_membership_dispatch_swaps_ownership_not_roles(self):
         cases = [case for case in profiles.select_cases("v3") if case.kind == "membership"]
