@@ -1488,6 +1488,9 @@ fn handle(request: Request, node: &Node, auth: &Management) {
         Ok(value) => reply(request, 200, value),
         Err(error) if error.is::<NotFound>() => reply(request, 404, json!(error.to_string())),
         Err(error) if error.is::<Forbidden>() => reply(request, 403, json!(error.to_string())),
+        Err(error) if error.is::<rusqlite::Error>() => {
+            reply(request, 500, json!("Storage operation failed"))
+        }
         Err(error) => {
             let status = error
                 .downcast_ref::<RequestError>()

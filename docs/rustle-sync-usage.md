@@ -107,6 +107,8 @@ curl -fsS http://127.0.0.1:8888/api/v2/folders
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
 
+If a SQLite error reaches the management API, the server returns HTTP 500 with `Storage operation failed`. A failed receive-job registration leaves neither an active job nor a service folder in the database.
+
 See the [management API source](../python/rustle_sync/http_api.py) for details. Responses can contain share keys, so don't paste raw responses into issues.
 
 ## Verify sync with two local nodes

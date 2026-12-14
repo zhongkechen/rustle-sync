@@ -241,8 +241,8 @@ own output is valid.
 | --- | --- |
 | Sync, metadata and recovery | Raw byte paths, signed tombstones, xattr fingerprints, canonical piece names/hashes, corrupt-piece negative control and resume |
 | Archive and selective sync | Archived bytes and ownership stamps; persistence and safe removal of owned placeholders |
-| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, transfer staging and completion, diagnostic events |
-| Migration and management | Persisted peer ID, volume locking and refusal to rewrite malformed or unsupported volumes |
+| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, atomic job registration and rollback, transfer staging and completion, diagnostic events |
+| Migration and management | Persisted peer ID, volume locking, preservation of unknown folder fields and refusal to rewrite malformed or unsupported volumes |
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"`
 to combine network and applicable format checks. Restart the same target

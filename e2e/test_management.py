@@ -3,7 +3,9 @@
 """REST and legacy management workflows."""
 
 import base64
+from contextlib import closing
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -263,6 +265,14 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(node.http("GET", route)["name"], "Before")
         self.assertEqual(node.http("GET", f"{route}/prefs"), original)
         node.stop()
+        # A newer writer may have added fields this client does not understand.
+        database = node.state / "rustle-sync.sqlite3"
+        key = (entry["id"],)
+        with closing(sqlite3.connect(database)) as db, db:
+            raw, = db.execute("SELECT config FROM folders WHERE id=?", key).fetchone()
+            config = json.loads(raw)
+            config["future_extension"] = {"kept": True}
+            db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(config), *key))
         node.start(10)
         self.assertEqual(node.http("GET", route)["name"], "Before")
         self.assertEqual(node.http("GET", f"{route}/prefs"), original)
@@ -270,6 +280,12 @@ class ManagementTests(DaemonTestCase):
         updated = node.http("PATCH", route, {"name": "After", "transferpriority": 2})
         self.assertEqual(updated["name"], "After")
         self.assertEqual(node.http("GET", f"{route}/prefs")["transferpriority"], 2)
+        node.stop()
+        with closing(sqlite3.connect(database)) as db:
+            raw, = db.execute("SELECT config FROM folders WHERE id=?", key).fetchone()
+        saved = json.loads(raw)
+        self.assertEqual(saved["name"], "After")
+        self.assertEqual(saved["future_extension"], {"kept": True})
 
     @requires_version("rustle", feature="devices")
     def test_m_key_rest_and_legacy_http_api(self):

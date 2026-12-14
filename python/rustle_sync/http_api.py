@@ -335,6 +335,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 self.respond(200, value({"error": error.code, "message": str(error)}))
             else:
                 self.respond(error.status, {"status": error.status, "error": str(error)})
+        except sqlite3.Error:
+            self.respond(500, {"status": 500, "error": "Storage operation failed"})
         except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError) as error:
             self.respond(400, {"status": 400, "error": str(error)})
 
