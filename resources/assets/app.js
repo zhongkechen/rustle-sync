@@ -376,6 +376,7 @@
   async function openFolderDetail(folderId, tab = "keys") {
     state.activeFolderId = folderId;
     state.peerRequest = null;
+    $("detail-sync-mode").textContent = "—";
     $("peers-list").replaceChildren();
     $("peers-error").classList.add("hidden");
     $("btn-remove-linked-folder").classList.add("hidden");
@@ -395,6 +396,8 @@
       }).catch(() => {});
       $("detail-title").textContent = detail.name || detail.id;
       $("detail-subtitle").textContent = detail.path || "(已断开)";
+      $("detail-sync-mode").textContent = !detail.path ? "已断开"
+        : detail.selectivesync ? "选择性同步" : "完整同步";
       $("key-type-label").textContent = KEY_LABELS[detail.type] || detail.type || "—";
       $("key-secret").textContent = detail.secret || "—";
       $("folder-link-options").classList.toggle("hidden",

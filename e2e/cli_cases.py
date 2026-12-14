@@ -38,7 +38,15 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
     @contextmanager
     def open_sync(case):
         with open_pair(case) as (target, peer):
-            connect_pair(target, peer, case.role, case.share_format, case.mode, timeout)
+            if case.kind == "transport":
+                target.start(timeout)
+                peer.start(timeout)
+                owner = peer.add(case.share_format)
+                joined = target.add(case.share_format, owner["key"])
+                # The target must dial the listening endpoint, not the reverse.
+                target.connect(joined["id"], peer)
+            else:
+                connect_pair(target, peer, case.role, case.share_format, case.mode, timeout)
 
             def restart(endpoint, while_stopped):
                 endpoint.stop()

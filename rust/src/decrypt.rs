@@ -8,7 +8,7 @@ use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -16,9 +16,9 @@ use rustix::fs::{self as unix, RenameFlags, CWD};
 
 use crate::bencode::{dict, Value};
 use crate::crypto::{
-    crypt_piece, decrypt_piece_hashes, read_path, safe_link, sha1, RelativePath, ShareKey,
+    crypt_piece, decrypt_piece_hashes, link_destination, read_path, sha1, RelativePath, ShareKey,
 };
-use crate::folder::{open_share_file, visible_name};
+use crate::folder::{open_share_file, safe_share_symlink, visible_name};
 use crate::transfer::validate_info;
 
 pub(crate) mod database;
@@ -204,7 +204,10 @@ impl<'a> Export<'a> {
             }
             3 => {
                 let data = entry.logical.data("link")?;
-                ensure!(safe_link(data), "unsafe decrypted symbolic link");
+                ensure!(
+                    link_destination(&path, data).is_some(),
+                    "unsafe decrypted symbolic link"
+                );
                 self.links
                     .push((target, OsStr::from_bytes(data).to_owned()));
                 self.report.symlinks += 1;
@@ -269,9 +272,16 @@ impl<'a> Export<'a> {
         for (target, link) in &self.links {
             symlink(link, target)?;
         }
-        for (target, _) in &self.links {
-            let relative = target.strip_prefix(self.stage)?;
-            validate_link(self.stage, relative, 0)?;
+        for (target, link) in &self.links {
+            let relative: RelativePath = target
+                .strip_prefix(self.stage)?
+                .iter()
+                .map(|part| part.as_bytes().to_vec())
+                .collect();
+            ensure!(
+                safe_share_symlink(self.stage, &relative, link.as_os_str().as_bytes())?,
+                "unsafe decrypted symbolic link"
+            );
         }
         self.dirs
             .sort_by_key(|(directory, _)| std::cmp::Reverse(directory.components().count()));
@@ -289,43 +299,6 @@ fn set_time(file: &fs::File, logical: &Value) -> Result<()> {
                 .checked_add(Duration::from_secs(seconds))
                 .context("invalid restored timestamp")?;
             file.set_times(FileTimes::new().set_modified(timestamp))?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_link(root: &Path, input: &Path, followed: usize) -> Result<()> {
-    ensure!(followed <= 40, "cyclic restored symbolic link");
-    let mut current = PathBuf::new();
-    let mut components = input.components();
-    while let Some(component) = components.next() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => ensure!(
-                current.pop(),
-                "symbolic link points outside the restored directory"
-            ),
-            Component::Normal(name) => {
-                current.push(name);
-                match fs::read_link(root.join(&current)) {
-                    Ok(target) => {
-                        ensure!(!target.is_absolute(), "unsafe restored symbolic link");
-                        current.pop();
-                        current.push(target);
-                        current.push(components.as_path());
-                        return validate_link(root, &current, followed + 1);
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound
-                                | io::ErrorKind::InvalidInput
-                                | io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            _ => bail!("unsafe restored symbolic link"),
         }
     }
     Ok(())

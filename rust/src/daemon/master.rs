@@ -393,13 +393,24 @@ impl Node {
                 continue;
             }
             let FolderAdvertisement { name, key, .. } = advertisement;
-            let (path, disconnected) = linked_path(self, &next.folders, &settings, &name)?;
+            let path = if settings.default_sync == 0 {
+                None
+            } else {
+                match available_folder_path(self, &next.folders, &settings.directory, &name, true) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.log(Err(error));
+                        None
+                    }
+                }
+            };
+            let disconnected = path.is_none();
             let mut prefs = master.prefs.clone();
-            prefs.selective = settings.default_sync == 1 && key.kind != b'F';
+            prefs.selective = !disconnected && settings.default_sync == 1 && key.kind != b'F';
             prefs.deletetotrash = true;
-            let entry = Registration {
+            let mut entry = Registration {
                 local_id: Some((u64::from_le_bytes(random()) >> 1).to_string()),
-                path,
+                path: path.unwrap_or_default(),
                 name,
                 secret: key.text.clone(),
                 hosts: master.hosts.clone(),
@@ -409,16 +420,32 @@ impl Node {
                 master: false,
             };
             if !disconnected {
-                fs::create_dir_all(&entry.path)?;
-                let folder = super::open_registration(
-                    &self.storage,
-                    &entry,
-                    key,
-                    self.peer,
-                    self.extended_attributes,
-                    prefs,
-                )?;
-                new_folders.insert(share.clone(), Arc::new(folder));
+                let result = (|| {
+                    let directory = OpenDirectory::root(&entry.path)?;
+                    ensure!(
+                        directory.read_dir()?.is_empty(),
+                        "The reserved linked folder is not empty"
+                    );
+                    super::open_registration(
+                        &self.storage,
+                        &entry,
+                        key,
+                        self.peer,
+                        self.extended_attributes,
+                        prefs,
+                    )
+                })();
+                match result {
+                    Ok(folder) => {
+                        new_folders.insert(share.clone(), Arc::new(folder));
+                    }
+                    Err(error) => {
+                        self.log(Err(error));
+                        entry.path = PathBuf::new();
+                        entry.disconnected = true;
+                        entry.prefs.selective = false;
+                    }
+                }
             }
             next.folders.insert(share, entry);
         }
@@ -518,43 +545,70 @@ fn master_advertisements(
     Ok((removed, active))
 }
 
-fn linked_path(
+pub(super) fn available_folder_path(
     node: &Node,
-    folders: &std::collections::BTreeMap<String, Registration>,
-    settings: &super::Settings,
+    folders: &BTreeMap<String, Registration>,
+    base: &Path,
     name: &str,
-) -> Result<(PathBuf, bool)> {
-    let base = settings.directory.canonicalize()?;
-    let mut target = base.join(name);
-    let allowed = base.starts_with(&node.directory) && !base.starts_with(&node.storage);
-    if settings.default_sync == 0 || !allowed {
-        return Ok((target, true));
+    create: bool,
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        local_folder_label(name) == Some(name),
+        "Invalid folder name"
+    );
+    let base = base.canonicalize()?;
+    let advanced = node.advanced.lock().unwrap();
+    if !base.starts_with(&node.directory)
+        || base.starts_with(&node.storage)
+        || advanced.contains(&base)
+        || folders
+            .values()
+            .any(|folder| !folder.disconnected && base.starts_with(&folder.path))
+    {
+        return Ok(None);
     }
+    let directory = OpenDirectory::root(&base)?;
     for suffix in 0..10000 {
-        if suffix > 0 {
-            target = base.join(format!("{name}-{suffix}"));
-        }
-        if !target.exists()
-            && !node.storage.starts_with(&target)
-            && folders
-                .values()
-                .filter(|folder| !folder.disconnected)
-                .all(|folder| {
-                    !target.starts_with(&folder.path) && !folder.path.starts_with(&target)
-                })
+        let label = if suffix == 0 {
+            name.to_owned()
+        } else {
+            format!("{name}-{suffix}")
+        };
+        let target = base.join(&label);
+        if node.storage.starts_with(&target)
+            || advanced.overlaps(&target)
+            || folders.values().any(|folder| {
+                !folder.disconnected
+                    && (target.starts_with(&folder.path) || folder.path.starts_with(&target))
+            })
         {
-            return Ok((target, false));
+            continue;
         }
+        // Use the pinned base descriptor, including for the exclusive mkdir.
+        // A dangling symlink also occupies its name and must not be reused.
+        if directory.status(label.as_bytes())?.is_some() {
+            continue;
+        }
+        if create && !directory.reserve_private_child(label.as_bytes())? {
+            continue;
+        }
+        return Ok(Some(target));
     }
-    Ok((target, true))
+    Ok(None)
+}
+
+pub(super) fn local_folder_label(name: &str) -> Option<&str> {
+    let trimmed = name.trim();
+    (!name.chars().any(char::is_control)
+        && trimmed.len() <= 240
+        && visible_name(trimmed.as_bytes()))
+    .then_some(trimmed)
 }
 
 fn safe_folder_label(raw: &[u8], share: &str) -> String {
-    let text = String::from_utf8_lossy(raw);
-    Path::new(text.as_ref())
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| visible_name(name.as_bytes()))
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(local_folder_label)
         .unwrap_or(&share[..12])
         .to_owned()
 }
@@ -649,7 +703,13 @@ fn read(directory: &OpenDirectory, name: &[u8]) -> Result<Option<Value>> {
         data.len() <= 65536,
         "linked device record exceeds size limit"
     );
-    Ok(Some(decode(&data)?))
+    Ok(Some(decode_device_record(&data)?))
+}
+
+fn decode_device_record(data: &[u8]) -> Result<Value> {
+    let value = decode(data)?;
+    value.map().context("invalid linked device record")?;
+    Ok(value)
 }
 
 fn write(directory: &OpenDirectory, name: &[u8], value: &Value, ignore: &[&str]) -> Result<()> {
@@ -670,4 +730,28 @@ fn write(directory: &OpenDirectory, name: &[u8], value: &Value, ignore: &[&str])
     temporary.as_file().sync_all()?;
     temporary.persist(directory, name)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_device_records_must_be_dictionaries() -> Result<()> {
+        let record = dict([("name", bytes(b"Test device"))]);
+        assert_eq!(decode_device_record(&encode(&record))?, record);
+        for value in [int(1), bytes(b"text"), Value::List(vec![])] {
+            assert!(decode_device_record(&encode(&value)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_folder_labels_are_safe_components() {
+        for invalid in ["", ".", "..", "a/b", "a\\b", "a\0b", "a\nb", ".sync"] {
+            assert_eq!(local_folder_label(invalid), None);
+        }
+        assert_eq!(local_folder_label("a".repeat(241).as_str()), None);
+        assert_eq!(local_folder_label(" Résumés "), Some("Résumés"));
+    }
 }

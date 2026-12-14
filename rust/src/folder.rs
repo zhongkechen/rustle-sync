@@ -22,7 +22,7 @@ use tempfile::NamedTempFile;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Dict, Value};
 use crate::crypto::{
-    path_value, random, read_path, safe_component, safe_link, RelativePath, ShareKey,
+    link_destination, path_value, random, read_path, safe_component, RelativePath, ShareKey,
 };
 use crate::transfer::{content_hash, make_info, Upload};
 use crate::wire::{Credential, PeerId};
@@ -304,11 +304,8 @@ impl Index {
         let mut entries = BTreeMap::new();
         for row in value.field("entries")?.list()? {
             let entry = row.field("entry")?.clone();
-            if let Err(error) = key.verify_entry(public.as_ref(), &entry) {
-                if key.advanced.is_some() {
-                    continue;
-                }
-                return Err(error);
+            if !verify_persisted_entry(key, public.as_ref(), &entry)? {
+                continue;
             }
             let path = entry_path(&entry, key)?;
             let previous = entries.insert(
@@ -352,6 +349,21 @@ impl Index {
                 })
                 .collect::<Result<_>>()?,
         })
+    }
+}
+
+// An advanced ACL may legitimately stop authorizing previously stored entries
+// after a write grant is revoked. Never use those entries on reload, but do not
+// treat them as fatal corruption of the whole daemon volume.
+fn verify_persisted_entry(
+    key: &ShareKey,
+    public: Option<&VerifyingKey>,
+    entry: &Value,
+) -> Result<bool> {
+    match key.verify_entry(public, entry) {
+        Ok(()) => Ok(true),
+        Err(_) if key.advanced.is_some() => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -890,12 +902,13 @@ impl Folder {
                 } else if !self.key.can_write() && entry.number_or("have", 0)? > 0 {
                     let actual = self
                         .parent(&disk_path, false)
-                        .and_then(|(parent, name)| parent.status(name))
-                        .ok()
-                        .flatten()
-                        .as_ref()
-                        .map(stamp);
-                    if actual != item.stamp {
+                        .and_then(|(parent, name)| {
+                            parent.status(name)?.as_ref().map_or(Ok(false), |status| {
+                                self.matches_observation(item, &parent, name, status)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !actual {
                         entry.put("have", int(0));
                     }
                 }
@@ -980,6 +993,35 @@ impl Folder {
         Ok((root, name))
     }
 
+    fn matches_observation(
+        &self,
+        record: &Record,
+        parent: &OpenDirectory,
+        name: &[u8],
+        status: &EntryMeta,
+    ) -> Result<bool> {
+        let Some(prior) = record.stamp else {
+            return Ok(false);
+        };
+        let current = stamp(status);
+        if status.is_symlink() {
+            if (prior.dev, prior.ino) != (current.dev, current.ino) {
+                return Ok(false);
+            }
+            let logical = self.key.logical(record.entry.field("main")?)?;
+            if logical.num("type")? != 3 {
+                return Ok(false);
+            }
+            return Ok(parent.read_link(name)? == logical.data("link")?);
+        }
+        if status.is_dir() {
+            return Ok(
+                (prior.dev, prior.ino, prior.mode) == (current.dev, current.ino, current.mode)
+            );
+        }
+        Ok(prior == current)
+    }
+
     fn plan(&self, entry: &Value, index: &Index) -> Result<Option<ApplyPlan>> {
         if let Some(advanced) = &self.key.advanced {
             advanced.verify(entry)?;
@@ -994,7 +1036,7 @@ impl Folder {
             || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
             || (logical.num("type")? == 3
                 && logical.num("state")? == 1
-                && !safe_link(logical.data("link")?))
+                && !safe_share_symlink(&self.root, &disk_path, logical.data("link")?)?)
         {
             return Ok(None);
         }
@@ -1009,9 +1051,18 @@ impl Folder {
         }
         let previous = index.entries.get(&wire_path);
         self.remove_owned_marker(&disk_path)?;
-        let status = match self.parent(&disk_path, false) {
-            Ok((parent, name)) => parent.status(name)?,
-            Err(error) if missing_parent(&error) => None,
+        let (status, previous_matches) = match self.parent(&disk_path, false) {
+            Ok((parent, name)) => {
+                let status = parent.status(name)?;
+                let matches = match (previous, status.as_ref()) {
+                    (Some(record), Some(status)) => {
+                        self.matches_observation(record, &parent, name, status)?
+                    }
+                    _ => false,
+                };
+                (status, matches)
+            }
+            Err(error) if missing_parent(&error) => (None, false),
             Err(error) => return Err(error),
         };
         let initial = status.as_ref().map(stamp);
@@ -1030,8 +1081,13 @@ impl Folder {
                 return Ok(None);
             }
         }
+        let matches_expected = if previous.and_then(|record| record.stamp).is_some() {
+            previous_matches
+        } else {
+            initial == baseline
+        };
         if (!read_only || initial.is_some() && !self.preferences().overwrite)
-            && initial != previous.and_then(|record| record.stamp).or(baseline)
+            && !matches_expected
             && !status.as_ref().is_some_and(EntryMeta::is_dir)
         {
             return Ok(None);
@@ -1101,8 +1157,9 @@ impl Folder {
                 .field("path")?,
         )?;
         let (parent, name) = self.parent(&disk, false)?;
-        let actual = parent.status(name)?.as_ref().map(stamp);
-        Ok(actual.is_some() && actual == record.stamp)
+        parent.status(name)?.as_ref().map_or(Ok(false), |status| {
+            self.matches_observation(record, &parent, name, status)
+        })
     }
 
     pub(crate) fn begin(&self, entry: &Value) -> Result<Option<Incoming>> {
@@ -1217,6 +1274,15 @@ impl Folder {
         };
         let status = parent.status(name)?;
         let name_os = OsStr::from_bytes(name);
+        if !deleted && kind == 3 {
+            ensure!(
+                status.as_ref().map(stamp) == plan.initial,
+                "destination changed during symlink install"
+            );
+            if !safe_share_symlink(&self.root, &plan.disk_path, plan.logical.data("link")?)? {
+                return Ok(());
+            }
+        }
         if let Some(status) = &status {
             self.archive_existing(
                 &parent,
@@ -1251,7 +1317,19 @@ impl Folder {
                     &parent.0,
                     &staged,
                 )?;
-                if let Err(error) = unix::renameat(&parent.0, &staged, &parent.0, name_os) {
+                let renamed =
+                    if plan.initial.is_none() || status.as_ref().is_some_and(EntryMeta::is_dir) {
+                        unix::renameat_with(
+                            &parent.0,
+                            &staged,
+                            &parent.0,
+                            name_os,
+                            unix::RenameFlags::NOREPLACE,
+                        )
+                    } else {
+                        unix::renameat(&parent.0, &staged, &parent.0, name_os)
+                    };
+                if let Err(error) = renamed {
                     let _ = unix::unlinkat(&parent.0, &staged, unix::AtFlags::empty());
                     return Err(error.into());
                 }
@@ -1333,6 +1411,18 @@ impl OpenDirectory {
             )?
             .into(),
         ))
+    }
+
+    pub(crate) fn reserve_private_child(&self, name: &[u8]) -> Result<bool> {
+        match unix::mkdirat(
+            &self.0,
+            OsStr::from_bytes(name),
+            Mode::from_bits_truncate(0o700),
+        ) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::EXIST) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn open_file(&self, name: &[u8]) -> Result<File> {
@@ -1510,6 +1600,45 @@ impl Drop for DirTempFile {
     }
 }
 
+/// Validate present links without following their paths in the filesystem API.
+pub(crate) fn safe_share_symlink(root: &Path, link: &[Vec<u8>], target: &[u8]) -> Result<bool> {
+    let Some(mut wanted) = link_destination(link, target) else {
+        return Ok(false);
+    };
+    'follow: for _ in 0..=40 {
+        let mut directory = OpenDirectory::root(root)?;
+        for (index, name) in wanted.iter().enumerate() {
+            let current = &wanted[..=index];
+            if current == link {
+                return Ok(false);
+            }
+            let Some(status) = directory.status(name)? else {
+                return Ok(true); // A dangling target is safe if its known prefix is confined.
+            };
+            if status.is_symlink() {
+                let next = directory.read_link(name)?;
+                let Some(mut next) = link_destination(current, &next) else {
+                    return Ok(false);
+                };
+                next.extend_from_slice(&wanted[index + 1..]);
+                if next.len() > 32 {
+                    return Ok(false);
+                }
+                wanted = next;
+                continue 'follow;
+            }
+            if !status.is_dir() {
+                return Ok(true);
+            }
+            if index + 1 < wanted.len() {
+                directory = directory.child(name, false)?;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 struct Scan<'a> {
     streams: &'a StreamRules,
     rules: &'a IgnoreRules,
@@ -1560,12 +1689,10 @@ impl Scan<'_> {
         if self.index.migration_baselines.get(&wire) == Some(&current) {
             return Ok(());
         }
-        if let Some(prior) = previous.and_then(|item| item.stamp) {
-            if prior == current
-                || (status.is_dir()
-                    && prior.mode == current.mode
-                    && prior.dev == current.dev
-                    && prior.ino == current.ino)
+        if let Some(record) = previous {
+            if self
+                .folder
+                .matches_observation(record, dir, name, &status)?
             {
                 return Ok(());
             }
@@ -1579,7 +1706,10 @@ impl Scan<'_> {
         let mut info = None;
         if status.is_symlink() {
             let target = dir.read_link(name)?;
-            if !safe_link(&target) {
+            if !matches!(
+                safe_share_symlink(&self.folder.root, path, &target),
+                Ok(true)
+            ) {
                 return Ok(());
             }
             main.put("type", int(3));

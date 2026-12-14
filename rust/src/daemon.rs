@@ -340,6 +340,7 @@ struct Node {
     network_reloads: AtomicUsize,
     changes: (Mutex<u64>, Condvar),
     registered: Mutex<Registered>,
+    job_operations: Mutex<()>,
     folder_defaults: Preferences,
     verify_job_downloads: bool,
     advanced: Mutex<advanced::Shares>,
@@ -499,6 +500,7 @@ impl Node {
             network_reloads: AtomicUsize::new(0),
             changes: (Mutex::new(0), Condvar::new()),
             registered: Mutex::new(Registered { persisted, folders }),
+            job_operations: Mutex::new(()),
             folder_defaults: Preferences {
                 searchlan: true,
                 searchdht: config
@@ -813,7 +815,6 @@ impl Node {
                 self.schedule_advanced();
                 self.log(self.refresh_master());
             }
-            self.log(self.check_jobs());
             let guard = self.changes.0.lock().unwrap();
             let _wait = self
                 .changes
@@ -826,7 +827,7 @@ impl Node {
     fn wake_sync(&self) {
         let mut generation = self.changes.0.lock().unwrap();
         *generation = generation.wrapping_add(1);
-        self.changes.1.notify_one();
+        self.changes.1.notify_all();
     }
 
     fn watch_network(self: Arc<Self>, interval: Duration) {
@@ -1578,10 +1579,17 @@ fn route_request_internal(
                 .as_ref()
                 .expect("settings initialized")
                 .directory;
-            let name = Path::new(body["foldername"].as_str().context("missing folder name")?)
-                .file_name()
-                .context("invalid folder name")?;
-            Ok(json!({"path": dir.join(name)}))
+            let name = body["foldername"]
+                .as_str()
+                .and_then(master::local_folder_label)
+                .ok_or(RequestError(400, "Invalid folder name"))?;
+            let target =
+                master::available_folder_path(node, &state.persisted.folders, dir, name, false)?
+                    .ok_or(RequestError(
+                        400,
+                        "No safe directory is available beneath the default folder path",
+                    ))?;
+            Ok(json!({"path": target}))
         }
         (Method::Get | Method::Patch | Method::Put, ["client"]) => {
             if method != &Method::Get {
@@ -2490,6 +2498,19 @@ pub fn serve(options: Options) -> Result<()> {
     }
     let scheduler = Arc::clone(&node);
     thread::spawn(move || scheduler.schedule(interval));
+    let job_scheduler = Arc::clone(&node);
+    thread::spawn(move || {
+        while !job_scheduler.stopping.load(Ordering::Acquire) {
+            let generation = *job_scheduler.changes.0.lock().unwrap();
+            job_scheduler.log(job_scheduler.check_jobs());
+            let guard = job_scheduler.changes.0.lock().unwrap();
+            let _wait = job_scheduler
+                .changes
+                .1
+                .wait_timeout_while(guard, interval, |observed| *observed == generation)
+                .unwrap();
+        }
+    });
     if network_check > 0.0 {
         let state = Arc::clone(&node);
         thread::spawn(move || state.watch_network(Duration::from_secs_f64(network_check.max(0.1))));

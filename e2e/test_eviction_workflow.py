@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Observable local eviction semantics for writable shares."""
+
+from fixtures import DaemonTestCase
+from http_helpers import legacy_session
+from profiles import requires_version
+from sync_scenarios import wait_for, write
+
+
+class SelectiveEvictionTests(DaemonTestCase):
+    @requires_version("rustle", feature="selective-sync")
+    def test_writable_local_eviction_keeps_peer_files_after_restart(self):
+        target = self.start_node("eviction-target")
+        peer = self.start_node("eviction-peer", command=self.peer_command)
+        owner = peer.add("ab")
+        replica = target.add("ab", owner["key"])
+        target.connect(replica["id"], peer)
+        route = f"folders/{replica['id']}"
+        payloads = {"first.txt": b"first file", "second.txt": b"second file"}
+
+        def has_file(node, name, content):
+            try:
+                return (node.share / name).read_bytes() == content
+            except FileNotFoundError:
+                return False
+
+        def wait_for_payloads():
+            wait_for("all files available on target", 20,
+                     lambda: all(has_file(target, n, b) for n, b in payloads.items()))
+
+        def assert_local_only_eviction(stage):
+            # A new publication from the evicting node is a synchronization
+            # barrier, not just a sleep while waiting for a deletion.
+            barrier = f"barrier-{stage}.txt"
+            content = stage.encode()
+            write(target, barrier, content)
+            wait_for(f"peer sees publication after {stage}", 20,
+                     lambda: has_file(peer, barrier, content))
+            listed = {item["path"]: item for item in target.http("GET", f"{route}/files")["files"]}
+            for name, data in payloads.items():
+                self.assertFalse((target.share / name).exists(), name)
+                self.assertFalse(listed[name]["selectedfordownload"], name)
+                self.assertEqual((peer.share / name).read_bytes(), data, name)
+            return listed
+
+        for name, data in payloads.items():
+            write(peer, name, data)
+        wait_for_payloads()
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setselectivesync", folderid=replica["id"],
+                           selectivesync="true", clearfoldercontents="true")
+        self.assertEqual(status, 200)
+        files = assert_local_only_eviction("bulk-clear")
+        for name in payloads:
+            target.http("PATCH", f"{route}/files/{files[name]['id']}", {"download": True})
+        wait_for_payloads()
+        for name in payloads:
+            target.http("PATCH", f"{route}/files/{files[name]['id']}", {"download": False})
+        assert_local_only_eviction("single-file-clear")
+
+        target.stop()
+        target.start(10)
+        self.assertTrue(target.http("GET", route)["selectivesync"])
+        files = assert_local_only_eviction("restart")
+        for name in payloads:
+            target.http("PATCH", f"{route}/files/{files[name]['id']}", {"download": True})
+        wait_for_payloads()

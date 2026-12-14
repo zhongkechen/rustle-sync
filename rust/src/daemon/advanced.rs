@@ -259,6 +259,12 @@ impl Shares {
         }
     }
 
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.shares.values().any(|share| {
+            !share.registration.disconnected && path.starts_with(&share.registration.path)
+        })
+    }
+
     pub(super) fn overlaps(&self, path: &Path) -> bool {
         self.shares
             .values()

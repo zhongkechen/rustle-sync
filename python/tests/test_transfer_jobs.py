@@ -2,26 +2,30 @@
 
 """Unit, daemon end-to-end, DHT, expiration, and REST/legacy HTTP API tests for Send Files / TransferJob."""
 
+import errno
 import hashlib
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 from rustle_sync.daemon import ManagementError, Node
 from rustle_sync.dht import DhtNode
 from rustle_sync.jobs import (
+    JOB_STATE_ERROR,
     JOB_STATE_EXPIRED,
     JOB_STATE_FINISHED,
     JOB_STATE_SEEDING,
     JOB_STATE_WAITING_COMMIT,
     JOB_STATE_WORKING,
+    deliver_received_files,
     encode_job_link,
     parse_job_link,
     source_files_modified,
     stage_source_paths,
-    unique_destination_path,
+    verify_downloaded_file,
 )
 from rustle_sync.protocol import StandardKey
 from rustle_sync.store import Store
@@ -78,17 +82,25 @@ class TransferJobCodecAndStageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_job_link("rslsync://f=abc&s=BADKEY")
 
-    def test_unique_destination_and_source_modification_detection(self):
+    def test_conflict_safe_delivery_and_source_modification_detection(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             dest = root / "downloads"
             dest.mkdir()
             (dest / "report.pdf").write_text("existing", encoding="utf-8")
-            p1 = unique_destination_path(dest, ("report.pdf",))
-            self.assertEqual(p1.name, "report (1).pdf")
-            p1.write_text("first copy", encoding="utf-8")
-            p2 = unique_destination_path(dest, ("report.pdf",))
-            self.assertEqual(p2.name, "report (2).pdf")
+            (dest / "report (1).pdf").write_bytes(b"previous received file")
+            received = root / "received"
+            received.mkdir()
+            (received / "report.pdf").write_bytes(b"arriving")
+            result = deliver_received_files(received, dest, [((b"report.pdf",), 8)])
+            self.assertEqual(result, ({
+                "tree_path": "report.pdf", "dest_path": str(dest / "report (2).pdf"), "size": 8,
+            },))
+            self.assertEqual((received / "report.pdf").read_bytes(), b"arriving")
+            self.assertEqual((dest / "report.pdf").read_text(encoding="utf-8"), "existing")
+            self.assertEqual((dest / "report (1).pdf").read_bytes(), b"previous received file")
+            self.assertEqual((dest / "report (2).pdf").read_bytes(), b"arriving")
+            self.assertEqual(len(list(dest.iterdir())), 3)
 
             # Staging colliding filenames & detecting edits
             d1, d2, stage = root / "d1", root / "d2", root / "stage"
@@ -112,6 +124,14 @@ class TransferJobCodecAndStageTests(unittest.TestCase):
             # Modify source file -> detected immediately
             f1.write_text("alpha-modified", encoding="utf-8")
             self.assertIsNotNone(source_files_modified(sources))
+
+    def test_empty_file_matches_only_an_empty_manifest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = StandardKey.generate(version=4)
+            (root / "empty.dat").touch()
+            self.assertTrue(verify_downloaded_file(root, (b"empty.dat",), None, key))
+            self.assertFalse(verify_downloaded_file(root, (b"empty.dat",), key.hash_fn(b"file data"), key))
 
 
 class TransferJobDaemonTests(unittest.TestCase):
@@ -199,6 +219,76 @@ class TransferJobDaemonTests(unittest.TestCase):
                 n2.close()
                 s1.close()
                 s2.close()
+
+    def test_missing_file_count_is_rejected_at_receive(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(root / "state")
+            receiver = Node(store, self._base_cfg({"directory_root": str(root)}))
+            try:
+                key = StandardKey.generate(version=4)
+                link = encode_job_link(name="sender files", secret=key.read_key, job_id="1", size=6)
+                self.assertEqual(receiver.parse_job_link(link)["files_count"], 0)
+                with self.assertRaisesRegex(ManagementError, "positive file count") as error:
+                    receiver.add_slave_job(link, dest_path=str(root / "destination"), searchlan=False)
+                self.assertEqual(error.exception.status, 400)
+                self.assertEqual(receiver.list_jobs(), [])
+                self.assertFalse((root / "destination").exists())
+            finally:
+                receiver.close()
+                store.close()
+
+    def test_mid_delivery_io_failure_keeps_staging_and_records_completed_file(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, dest = root / "source", root / "destination"
+            source.mkdir()
+            dest.mkdir()
+            first, second = source / "a.txt", source / "b.txt"
+            first.write_bytes(b"one")
+            second.write_bytes(b"second")
+            (dest / first.name).write_bytes(b"existing file")
+            sender_store, receiver_store = Store(root / "sender"), Store(root / "receiver")
+            config = self._base_cfg({"directory_root": str(root)})
+            sender, receiver = Node(sender_store, config), Node(receiver_store, config)
+            try:
+                sender.start()
+                receiver.start()
+                draft = sender.add_master_job(searchlan=False, ttl=3600)
+                for file in (first, second):
+                    sender.add_path_to_job(draft["id"], str(file))
+                invitation = sender.commit_master_job(draft["id"], hosts=[f"127.0.0.1:{sender.peer_port}"])
+                from shutil import copyfileobj
+
+                def fill_disk_on_second(src, out):
+                    if os.fstat(src.fileno()).st_size == len(second.read_bytes()):
+                        out.write(src.read(1))
+                        raise OSError(errno.ENOSPC, "injected delivery write failure")
+                    copyfileobj(src, out)
+
+                with patch("rustle_sync.jobs.shutil.copyfileobj", side_effect=fill_disk_on_second):
+                    receive = receiver.add_slave_job(invitation["link"], str(dest), searchlan=False)
+                    jid = receive["id"]
+                    self.assertTrue(wait_until(lambda: receiver.get_job(jid)["state"] == JOB_STATE_ERROR))
+                final = receiver.get_job(jid)
+                self.assertIn("injected delivery write failure", final["error"])
+                self.assertEqual([file["tree_path"] for file in final["delivered_files"]], ["a.txt"])
+                self.assertEqual((dest / "a.txt").read_bytes(), b"existing file")
+                self.assertEqual((dest / "a (1).txt").read_bytes(), b"one")
+                self.assertEqual({file.name for file in dest.iterdir()}, {"a.txt", "a (1).txt"})
+                staging = Path(receiver._get_job_record(jid).staging_path)
+                self.assertEqual((staging / first.name).read_bytes(), b"one")
+                self.assertEqual((staging / second.name).read_bytes(), b"second")
+                receiver.close()
+                receiver = Node(receiver_store, config)
+                self.assertEqual(receiver.get_job(jid)["state"], JOB_STATE_ERROR)
+                self.assertEqual(receiver.get_job(jid)["delivered_files"], final["delivered_files"])
+                self.assertEqual((staging / second.name).read_bytes(), b"second")
+            finally:
+                sender.close()
+                receiver.close()
+                sender_store.close()
+                receiver_store.close()
 
     def test_transfer_job_discovered_purely_via_dht(self):
         """One-time Send Files link with NO hosts, NO LAN, NO Tracker, NO Relay transfers via DHT."""

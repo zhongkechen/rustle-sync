@@ -509,7 +509,7 @@ class ClientTests(unittest.TestCase):
         xattr_data = b"custom-meta-123"
         file_entry, file_leaf = signed_file(file_data, name=b"xattr.dat")
         xattr_entry, xattr_leaf = signed_xattr([b"xattr.dat", b"user.rsl_fixture"], xattr_data)
-        link_entry, link_leaf = signed_symlink([b"rel_link"], b"dir/../xattr.dat")
+        link_entry, link_leaf = signed_symlink([b"rel_link"], b"xattr.dat")
         del_link_entry, del_link_leaf = signed_symlink([b"old_link"], b"gone", state=2)
 
         file_node_hash = codec.sha(file_leaf + codec.sha(xattr_leaf))
@@ -545,7 +545,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(self.client.pull(self.folder, delete=True), 1)
 
         self.assertTrue((self.folder / "rel_link").is_symlink())
-        self.assertEqual(os.readlink(os.fsencode(self.folder / "rel_link")), b"dir/../xattr.dat")
+        self.assertEqual(os.readlink(os.fsencode(self.folder / "rel_link")), b"xattr.dat")
         self.assertFalse(stale_link.is_symlink())
         self.assertEqual(
             _getxattr(self.folder / "xattr.dat", b"user.rsl_fixture", follow_symlinks=False),
@@ -556,7 +556,7 @@ class ClientTests(unittest.TestCase):
         link = self.folder / "rel"
         os.symlink(b"sub/target.txt", link)
         abs_link = self.folder / "abs"
-        os.symlink(b"/etc/hosts", abs_link)
+        os.symlink(self.folder / "in-share.txt", abs_link)
 
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         tunnel = Mock(peer=PEER, share=bytes(20))
