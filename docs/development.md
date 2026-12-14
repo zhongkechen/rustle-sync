@@ -22,6 +22,11 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 | Daemon, management API, and web interface | [daemon.py](../python/rustle_sync/daemon.py), [http_api.py](../python/rustle_sync/http_api.py), [webui.py](../python/rustle_sync/webui.py) |
 | Local state and indexes | [store.py](../python/rustle_sync/store.py), [index.py](../python/rustle_sync/index.py), [sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## Test organization
+
+- **Shared black-box tests:** The repository has one E2E suite in [`e2e/`](../e2e/) for externally observable behavior. Prefer black-box coverage for new tests. Add every black-box case to this suite and run it through the same entry point, [`e2e/run.py`](../e2e/run.py), locally and in CI. Select cases or endpoint combinations with runner options instead of creating a separate suite, script, or test entry point.
+- **Implementation-specific white-box tests:** Use the existing Python or Rust suite when a check needs direct access to internal functions, state, or fault injection that the public behavior cannot exercise. Add cases to those suites, not to a new suite or entry point. A fixture or helper can support a case, but it is not a standalone test runner.
+
 ## Run implementation tests
 
 Run the Python and Rust suites from the repository root.
@@ -44,26 +49,29 @@ Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
 
 | Goal | Entry point |
 | --- | --- |
-| Run a single installed CLI against itself | [Unittest discovery](#discover-tests) |
+| Run a single installed CLI against itself | [Discover and run cases](#discover-tests) |
 | Select a feature and run a target/peer pairing | [Feature matrix](#select-a-profile) |
 | Drive a client with a different management API | [External adapters](#external-adapters) |
 | Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
 
 ### Discover tests
 
-The first command runs the catalog and workflow tests, including dashboard,
-management, discovery, transport, file sync, recovery and links. The next
-two select one case and run the harness unit tests respectively.
+Use the shared runner to list cases, run the full suite, or select a single
+case. For an installed CLI on `PATH`, both endpoints default to `rustle-sync`.
+Use `--target` and `--peer` to override those roles.
 
 ```sh
-python3 -m unittest discover -s e2e -v
-python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
-python3 -m unittest discover -s e2e/tests -v
+python3 e2e/run.py --list
+python3 e2e/run.py --profile all
+python3 e2e/run.py --case def-read-only-peer-creates
 ```
 
-The default executable is `rustle-sync` on `PATH`. Set
-`RUSTLE_SYNC_E2E_COMMAND` to choose another installed CLI. Keep protocol
-fixtures and Python-specific fault injection in [python/tests](../python/tests/).
+The existing harness unit tests are white-box tests of the runner and its
+adapters, not a second black-box suite:
+
+```sh
+python3 -m unittest discover -s e2e/tests -v
+```
 
 ### Select a profile
 

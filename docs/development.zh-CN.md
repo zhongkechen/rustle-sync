@@ -22,6 +22,11 @@ cargo build --locked --manifest-path rust/Cargo.toml
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## 测试组织
+
+- **共用黑盒测试：** 仓库只有一套共用的 E2E 黑盒测试集，位于 [`e2e/`](../e2e/)，从程序外部验证可观察的行为。新增测试优先写成黑盒测试。所有黑盒用例必须加入当前测试集，本地和 CI 均通过同一个入口 [`e2e/run.py`](../e2e/run.py) 运行。通过入口参数筛选用例和端点组合，不另建测试集、独立脚本或测试入口。
+- **实现专属白盒测试：** 必须直接访问内部函数、状态，或需要公开接口无法覆盖的故障注入时，将用例加入该实现现有的 Python 或 Rust 白盒测试集，不另建测试集或入口。夹具和辅助代码可以服务于现有用例，但不能作为独立的测试入口。
+
 ## 运行实现测试
 
 在仓库根目录分别运行 Python 和 Rust 测试。
@@ -41,22 +46,26 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 | 测试目标 | 入口 |
 | --- | --- |
-| 用同一个程序启动两端 | [用 unittest 选择测试](#用-unittest-选择测试) |
+| 用同一个程序启动两端 | [查找和运行用例](#查找和运行用例) |
 | 按功能选择被测端与对端组合 | [选择测试范围](#选择测试范围) |
 | 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
 | 核对功能的磁盘格式契约 | [验证本地存储](#验证本地存储) |
 
-### 用 unittest 选择测试
+### 查找和运行用例
 
-第一条命令运行用例目录和工作流测试，涵盖界面、管理、发现、传输、文件同步、故障恢复和链接。第二条只运行一个用例，第三条运行测试框架自身的单元测试。
+使用共用入口列出用例、运行整个测试集或选择单个用例。默认两端均使用 `PATH` 中的 `rustle-sync`，可用 `--target` 和 `--peer` 分别指定。
 
 ```sh
-python3 -m unittest discover -s e2e -v
-python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
-python3 -m unittest discover -s e2e/tests -v
+python3 e2e/run.py --list
+python3 e2e/run.py --profile all
+python3 e2e/run.py --case def-read-only-peer-creates
 ```
 
-默认使用 `PATH` 中的 `rustle-sync`。设置 `RUSTLE_SYNC_E2E_COMMAND` 可指定其他已安装的程序。协议夹具和 Python 实现内部的故障注入测试放在 [python/tests](../python/tests/)。
+现有的测试框架单元测试用于白盒验证运行器及其适配器，不是另一套黑盒测试：
+
+```sh
+python3 -m unittest discover -s e2e/tests -v
+```
 
 ### 选择测试范围
 
