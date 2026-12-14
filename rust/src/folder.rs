@@ -22,7 +22,7 @@ use tempfile::NamedTempFile;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Dict, Value};
 use crate::crypto::{
-    path_value, random, read_path, safe_component, safe_link, RelativePath, ShareKey,
+    link_destination, path_value, random, read_path, safe_component, RelativePath, ShareKey,
 };
 use crate::transfer::{content_hash, make_info, Upload};
 use crate::wire::{Credential, PeerId};
@@ -989,7 +989,7 @@ impl Folder {
             || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
             || (logical.num("type")? == 3
                 && logical.num("state")? == 1
-                && !safe_link(logical.data("link")?))
+                && !safe_share_symlink(&self.root, &disk_path, logical.data("link")?)?)
         {
             return Ok(None);
         }
@@ -1229,6 +1229,15 @@ impl Folder {
         };
         let status = parent.status(name)?;
         let name_os = OsStr::from_bytes(name);
+        if !deleted && kind == 3 {
+            ensure!(
+                status.as_ref().map(stamp) == plan.initial,
+                "destination changed during symlink install"
+            );
+            if !safe_share_symlink(&self.root, &plan.disk_path, plan.logical.data("link")?)? {
+                return Ok(());
+            }
+        }
         if let Some(status) = &status {
             self.archive_existing(
                 &parent,
@@ -1263,7 +1272,19 @@ impl Folder {
                     &parent.0,
                     &staged,
                 )?;
-                if let Err(error) = unix::renameat(&parent.0, &staged, &parent.0, name_os) {
+                let renamed =
+                    if plan.initial.is_none() || status.as_ref().is_some_and(Metadata::is_dir) {
+                        unix::renameat_with(
+                            &parent.0,
+                            &staged,
+                            &parent.0,
+                            name_os,
+                            unix::RenameFlags::NOREPLACE,
+                        )
+                    } else {
+                        unix::renameat(&parent.0, &staged, &parent.0, name_os)
+                    };
+                if let Err(error) = renamed {
                     let _ = unix::unlinkat(&parent.0, &staged, unix::AtFlags::empty());
                     return Err(error.into());
                 }
@@ -1379,6 +1400,45 @@ impl OpenDirectory {
     }
 }
 
+/// Validate present links without following their paths in the filesystem API.
+pub(crate) fn safe_share_symlink(root: &Path, link: &[Vec<u8>], target: &[u8]) -> Result<bool> {
+    let Some(mut wanted) = link_destination(link, target) else {
+        return Ok(false);
+    };
+    'follow: for _ in 0..=40 {
+        let mut directory = OpenDirectory::root(root)?;
+        for (index, name) in wanted.iter().enumerate() {
+            let current = &wanted[..=index];
+            if current == link {
+                return Ok(false);
+            }
+            let Some(status) = directory.status(name)? else {
+                return Ok(true); // A dangling target is safe if its known prefix is confined.
+            };
+            if status.is_symlink() {
+                let next = fs::read_link(directory.path(name))?;
+                let Some(mut next) = link_destination(current, next.as_os_str().as_bytes()) else {
+                    return Ok(false);
+                };
+                next.extend_from_slice(&wanted[index + 1..]);
+                if next.len() > 32 {
+                    return Ok(false);
+                }
+                wanted = next;
+                continue 'follow;
+            }
+            if !status.is_dir() {
+                return Ok(true);
+            }
+            if index + 1 < wanted.len() {
+                directory = directory.child(name, false)?;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 struct Scan<'a> {
     streams: &'a StreamRules,
     rules: &'a IgnoreRules,
@@ -1447,7 +1507,10 @@ impl Scan<'_> {
         let mut info = None;
         if status.is_symlink() {
             let target = fs::read_link(dir.path(name))?.into_os_string().into_vec();
-            if !safe_link(&target) {
+            if !matches!(
+                safe_share_symlink(&self.folder.root, path, &target),
+                Ok(true)
+            ) {
                 return Ok(());
             }
             main.put("type", int(3));

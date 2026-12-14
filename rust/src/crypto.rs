@@ -269,7 +269,36 @@ pub(crate) fn safe_component(name: &[u8]) -> bool {
 }
 
 pub(crate) fn safe_link(target: &[u8]) -> bool {
-    !target.is_empty() && !target.starts_with(b"/") && !target.contains(&0)
+    !target.is_empty()
+        && target.len() <= 4096
+        && !target.starts_with(b"/")
+        && !target.iter().any(|byte| matches!(byte, b'\\' | 0))
+}
+
+/// Resolve a link relative to its parent without opening any filesystem entry.
+pub(crate) fn link_destination(link: &[Vec<u8>], target: &[u8]) -> Option<RelativePath> {
+    if !safe_link(target) {
+        return None;
+    }
+    let (_, parent) = link.split_last()?;
+    let mut result = parent.to_vec();
+    let mut named_component = false;
+    for part in target.split(|byte| *byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            // Only ascend the actual link parent; a named component can become
+            // a symbolic link later and change the meaning of a following "..".
+            b".." if !named_component => {
+                result.pop()?;
+            }
+            b".." => return None,
+            _ => {
+                named_component = true;
+                result.push(part.to_vec());
+            }
+        }
+    }
+    (result.len() <= 32).then_some(result)
 }
 
 type Key = [u8; 16];
@@ -471,6 +500,20 @@ mod tests {
         assert_eq!(encrypt_cbc(plaintext, &key, &iv), ciphertext);
         assert_eq!(decrypt_cbc(&ciphertext, &key, &iv).unwrap(), plaintext);
         assert!(decrypt_cbc(&ciphertext[..31], &key, &iv).is_err());
+    }
+
+    #[test]
+    fn link_destination_starts_at_the_link_parent() {
+        let link = vec![b"nested".to_vec(), b"alias".to_vec()];
+        assert_eq!(
+            link_destination(&link, b"./../notes.txt"),
+            Some(vec![b"notes.txt".to_vec()])
+        );
+        assert_eq!(link_destination(&link, b".."), Some(vec![]));
+        assert!(link_destination(&link[1..], b"..").is_none());
+        assert!(link_destination(&link, b"named/..").is_none());
+        assert!(link_destination(&link, b"has\\separator").is_none());
+        assert!(link_destination(&link, b"/").is_none());
     }
 
     #[test]
