@@ -144,3 +144,32 @@ def seal_durable(source, directory, key, purpose, object_id, length):
         return generation
     finally:
         Path(path).unlink(missing_ok=True)
+
+
+def encode_parts(parts, max_parts: int) -> bytes:
+    """Encode the ordered v1 object_refs.parts column; this does not open files."""
+    from .codec import encode
+
+    if not 0 < len(parts) <= max_parts:
+        raise ValueError("Invalid protected object part count")
+    for object_id, generation, length in parts:
+        if (type(object_id) is not bytes or len(object_id) != 32
+                or type(generation) is not bytes or len(generation) != 32
+                or type(length) is not int or not 0 <= length <= MAX_EXTENT
+                or (length == 0 and len(parts) != 1)):
+            raise ValueError("Invalid protected object reference")
+    return encode([list(part) for part in parts])
+
+
+def decode_parts(raw: bytes, max_parts: int):
+    """Validate a bounded reference list before returning any of its records."""
+    from .codec import decode
+
+    if max_parts < 1 or len(raw) > 90 * max_parts + 2:
+        raise ValueError("Protected object reference list exceeds its limit")
+    value = decode(raw)
+    if not isinstance(value, list) or any(not isinstance(part, list) or len(part) != 3 for part in value):
+        raise ValueError("Invalid protected object reference list")
+    if encode_parts(value, max_parts) != raw:
+        raise ValueError("Noncanonical protected object reference list")
+    return [tuple(part) for part in value]

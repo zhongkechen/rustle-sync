@@ -204,3 +204,65 @@ pub fn seal_durable(
     File::open(directory)?.sync_all()?;
     Ok(generation)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectPart {
+    pub object_id: [u8; 32],
+    pub generation: [u8; 32],
+    pub length: u64,
+}
+
+/// Encode the ordered v1 object_refs.parts column; this does not open files.
+pub fn encode_parts(parts: &[ObjectPart], max_parts: usize) -> Result<Vec<u8>> {
+    use crate::bencode::{bytes, encode, Value};
+    ensure!(
+        !parts.is_empty() && parts.len() <= max_parts,
+        "Invalid protected object part count"
+    );
+    let mut values = Vec::with_capacity(parts.len());
+    for part in parts {
+        ensure!(
+            part.length <= MAX_EXTENT && (part.length != 0 || parts.len() == 1),
+            "Invalid protected object reference"
+        );
+        values.push(Value::List(vec![
+            bytes(part.object_id),
+            bytes(part.generation),
+            Value::Int(part.length as i64),
+        ]));
+    }
+    Ok(encode(&Value::List(values)))
+}
+
+/// Validate a bounded reference list before returning any of its records.
+pub fn decode_parts(raw: &[u8], max_parts: usize) -> Result<Vec<ObjectPart>> {
+    use crate::bencode::decode;
+    ensure!(
+        max_parts >= 1 && raw.len() <= max_parts.saturating_mul(90).saturating_add(2),
+        "Protected object reference list exceeds its limit"
+    );
+    let parsed = decode(raw)?;
+    let values = parsed.list()?;
+    ensure!(
+        !values.is_empty() && values.len() <= max_parts,
+        "Invalid protected object part count"
+    );
+    let parts = values
+        .iter()
+        .map(|value| -> Result<_> {
+            let [id, generation, length] = value.list()? else {
+                anyhow::bail!("Invalid protected object reference");
+            };
+            Ok(ObjectPart {
+                object_id: id.bytes()?.try_into()?,
+                generation: generation.bytes()?.try_into()?,
+                length: length.int()?.try_into()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        encode_parts(&parts, max_parts)? == raw,
+        "Noncanonical protected object reference list"
+    );
+    Ok(parts)
+}

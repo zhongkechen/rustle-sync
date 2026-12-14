@@ -33,6 +33,8 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
+ADR 0001 的组件测试直接比较 Python 和 Rust 编解码后的受保护对象引用字节，涵盖有序分段、空文件表示和无效记录。测试不启用数据库映射或保护卷启动。
+
 ## 端到端测试
 
 在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。高级共享磁盘契约还需要 OpenSSL 命令行工具。
