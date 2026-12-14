@@ -27,7 +27,7 @@ def exercise(target_command, peer_command, feature):
         root = Path(tmp)
         ports = allocate_ports(6)
         node = RustleAdapter(target_command, "restart", root / "node", *ports[:2])
-        peer = RustleAdapter(target_command, "owner", root / "peer", *ports[2:4])
+        peer = RustleAdapter(peer_command, "owner", root / "peer", *ports[2:4])
         readers = []
         try:
             node.start(10)

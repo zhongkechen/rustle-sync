@@ -1047,6 +1047,7 @@ dependencies = [
  "libc",
  "num-bigint",
  "openssl",
+ "openssl-sys",
  "rand",
  "roxmltree",
  "rusqlite",
