@@ -44,6 +44,12 @@ The presence of `X-Rustle-CSRF` selects form authentication for a REST request, 
 
 Use a dedicated, random, opaque, host-only cookie with path `/`, `HttpOnly` and `SameSite=Strict`. Set `Secure` on HTTPS. Check the origin on login and every state-changing form session request. Logout also requires the CSRF token. Use HTTPS for remote management. Set `Cache-Control: no-store` on session responses and dashboard pages. Keep passwords, session identifiers and CSRF tokens out of URLs, logs and browser Web Storage.
 
+### HTTPS behind a reverse proxy
+
+When a trusted reverse proxy terminates HTTPS for the Web UI, the operator must set `webui.public_url` to the browser-facing origin, for example `https://sync.example.com:8443`. This setting does not change the daemon's listener or configure TLS. Accept an absolute HTTP(S) URL with a host and optional port; reject user information, a path other than `/`, a query, or a fragment. Require HTTPS for the TLS-terminating proxy deployment.
+
+Use the configured origin (scheme, host and effective port) for exact origin checks on login and state-changing form requests. Use its scheme to decide whether to set `Secure` and offer “Remember me”, even if the proxy-to-daemon connection uses HTTP. Do not infer the public origin from `Forwarded` or `X-Forwarded-*` headers. Without this setting, use the direct listener's scheme and existing host validation; TLS termination at a proxy does not become trusted implicitly. Restrict direct access to the backend when using a proxy.
+
 ## Trade-offs and acceptance
 
 Basic alone is simpler but leaves sign-out behavior to the browser. Requiring every caller to use a form would make existing scripts manage sessions. Supporting both modes adds maintenance work and requires both backends to distinguish browser and script requests. Signing out ends the current form session. Independent API credentials remain valid.
@@ -53,3 +59,4 @@ Run the same [end-to-end checks](../../e2e/) against both backends during implem
 - Exercise first visit, bad password, login, reload, multi-tab logout, expiry and restart in a browser. No Basic prompt should appear in the form flow. Check the standard and remembered lifetimes separately.
 - Verify that signed-out users cannot read management data. Reject cross-site submissions and invalid CSRF tokens. Polling after logout cannot sign the user back in or submit changes.
 - Run the existing [management tests](../../e2e/test_management.py) in both modes. Retain [asset challenge coverage](../../e2e/test_dashboard.py) for explicit `basic` mode and add cases for default `form`, API key only, unauthenticated loopback and invalid configurations.
+- With HTTPS at the proxy and HTTP at the daemon, verify that the configured HTTPS origin passes, a different host or port is rejected, the cookie is `Secure`, and forwarded headers alone cannot enable these HTTPS behaviors.
