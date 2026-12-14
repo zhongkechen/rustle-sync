@@ -297,12 +297,13 @@ class PeerSession:
             verifier = self.advanced or Ed25519PublicKey.from_public_bytes(self.folder.public)
             for entry in message[b"files"]:
                 entry_path(entry, digest_size=self.folder.key.digest_size)
+                # Authenticate all ciphertext fields before interpreting encrypted metadata.
+                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
                 if self.folder.key.encrypted:
                     if not isinstance(entry[b"main"].get(b"epart"), bytes):
                         raise ValueError("Encrypted share offer is missing epart")
                     if self.folder.key.enc_key is not None:
                         self.folder.logical_main(entry[b"main"])
-                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
             # File frames can arrive while another transfer holds the folder's receive lock.
             self.offers.append((verifier, message[b"files"]))
 
