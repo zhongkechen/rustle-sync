@@ -14,6 +14,7 @@ from sync_scenarios import wait_for
 
 
 from fixtures import DaemonTestCase
+from http_helpers import raw_request
 from profiles import requires_version
 
 
@@ -25,7 +26,7 @@ def exercise(target_command, peer_command, feature):
     with TemporaryDirectory(prefix="rustle-feature-restart-") as tmp:
         root = Path(tmp)
         node = RustleAdapter(target_command, "restart", root / "node", *allocate_ports(2))
-        peer = RustleAdapter(target_command, "owner", root / "peer", *allocate_ports(2))
+        peer = RustleAdapter(peer_command, "owner", root / "peer", *allocate_ports(2))
         readers = []
         try:
             node.start(10)
@@ -393,6 +394,49 @@ class ServicePersistenceTests(DaemonTestCase):
     @requires_version("rustle", feature="devices")
     def test_linked_device_disk_contract_and_restart(self):
         exercise(self.command, self.peer_command, "master")
+
+    @requires_version("rustle", feature="devices")
+    def test_linked_device_management_preserves_records_after_restart(self):
+        target = self.start_node("target", device_name="Target device")
+        peer = self.start_node("peer", command=self.peer_command, device_name="Original device")
+        discovery = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
+        identity = peer.http("POST", "master", {"name": "Original identity", **discovery})
+        target.http("POST", "master", {
+            "secret": identity["secret"], "known_hosts": [f"{LOOPBACK}:{peer.peer_port}"],
+            **discovery,
+        })
+
+        def devices():
+            return target.http("GET", "master/devices")["devices"]
+
+        def names():
+            return {item["id"]: item["name"] for item in devices()}
+
+        wait_for("linked identity and both devices", 25, lambda:
+                 len(devices()) == 2 and target.http("GET", "master")["identity_name"] == "Original identity")
+        [other] = [item for item in devices() if not item["self"]]
+        [own] = [item for item in devices() if item["self"]]
+        self.assertEqual(other["name"], "Original device")
+        peer.stop()
+        route = f"master/devices/{other['id']}"
+        before = names()
+        for path, body in (("master", {"identity_name": ""}), (route, {"name": ""})):
+            with self.subTest(path=path):
+                status, _, _ = raw_request(target.http_port, "PATCH", f"/api/v2/{path}",
+                                           headers={"Content-Type": "application/json"}, body=json.dumps(body))
+                self.assertEqual(status, 400)
+        self.assertEqual(target.http("GET", "master")["identity_name"], "Original identity")
+        self.assertEqual(names(), before)
+
+        target.http("PATCH", "master", {"identity_name": "Renamed identity"})
+        updated = target.http("PATCH", route, {"name": "Renamed device"})
+        self.assertEqual((updated["id"], updated["name"]), (other["id"], "Renamed device"))
+        after = {own["id"]: own["name"], other["id"]: "Renamed device"}
+        self.assertEqual(names(), after)
+        target.stop()
+        target.start(10)
+        self.assertEqual(target.http("GET", "master")["identity_name"], "Renamed identity")
+        self.assertEqual(names(), after)
 
     @requires_version("rustle", feature="jobs")
     def test_transfer_job_disk_contract_and_restart(self):

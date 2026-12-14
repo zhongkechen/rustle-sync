@@ -22,6 +22,11 @@ cargo build --locked --manifest-path rust/Cargo.toml
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## 测试组织
+
+- **共用黑盒测试：** 仓库只有一套共用的 E2E 黑盒测试集，位于 [`e2e/`](../e2e/)，从程序外部验证可观察的行为。新增测试优先写成黑盒测试。所有黑盒用例必须加入当前测试集，本地和 CI 均通过同一个入口 [`e2e/run.py`](../e2e/run.py) 运行。通过入口参数筛选用例和端点组合，不另建测试集、独立脚本或测试入口。
+- **实现专属白盒测试：** 必须直接访问内部函数、状态，或需要公开接口无法覆盖的故障注入时，将用例加入该实现现有的 Python 或 Rust 白盒测试集，不另建测试集或入口。夹具和辅助代码可以服务于现有用例，但不能作为独立的测试入口。
+
 ## 运行实现测试
 
 在仓库根目录分别运行 Python 和 Rust 测试。
@@ -35,30 +40,38 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 ## 端到端测试
 
+签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513）；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
+
 在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。高级共享磁盘契约还需要 OpenSSL 命令行工具。
 
 | 测试目标 | 入口 |
 | --- | --- |
-| 用同一个程序启动两端 | [用 unittest 选择测试](#用-unittest-选择测试) |
+| 用同一个程序启动两端 | [查找和运行用例](#查找和运行用例) |
 | 按功能选择被测端与对端组合 | [选择测试范围](#选择测试范围) |
 | 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
 | 核对功能的磁盘格式契约 | [验证本地存储](#验证本地存储) |
 
-### 用 unittest 选择测试
+### 查找和运行用例
 
-第一条命令运行用例目录和工作流测试，涵盖界面、管理、发现、传输、文件同步、故障恢复和链接。第二条只运行一个用例，第三条运行测试框架自身的单元测试。
+使用共用入口列出用例、运行整个测试集或选择单个用例。默认两端均使用 `PATH` 中的 `rustle-sync`，可用 `--target` 和 `--peer` 分别指定。
 
 ```sh
-python3 -m unittest discover -s e2e -v
-python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
-python3 -m unittest discover -s e2e/tests -v
+python3 e2e/run.py --list
+python3 e2e/run.py --profile all
+python3 e2e/run.py --case def-read-only-peer-creates
 ```
 
-默认使用 `PATH` 中的 `rustle-sync`。设置 `RUSTLE_SYNC_E2E_COMMAND` 可指定其他已安装的程序。协议夹具和 Python 实现内部的故障注入测试放在 [python/tests](../python/tests/)。
+现有的测试框架单元测试用于白盒验证运行器及其适配器，不是另一套黑盒测试：
+
+```sh
+python3 -m unittest discover -s e2e/tests -v
+```
 
 ### 选择测试范围
 
 矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target` 为被测实现，`--peer` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。`--version` 是 `--profile` 的别名。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
+
+按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
 
 | 级别 | 本级新增覆盖范围 |
 | --- | --- |
@@ -77,6 +90,10 @@ python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
 python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
 
+使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
+
+可用 `--report-json /path/to/results.json` 记录选中的用例名、功能和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
+
 可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
 内置驱动使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
@@ -84,6 +101,12 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 ### 测试覆盖范围
 
 标准共享用例在回环地址启动两个真实守护进程，分别使用独立的状态目录、共享目录和端口。被测端与对端的身份固定，轮流创建共享。读写用例通过 SHA-256 校验嵌套目录中的多分片文件，并检查反向写入、替换、重启后补同步和删除。只读用例检查 B、H 或 E 密钥接收的文件内容。高级共享还检查只读成员无法发布修改。
+
+测试直接授权的高级共享时，让双方轮流担任拥有者，依次验证批准、升权、降权和撤销。重启后成员应继续报告撤销，保留已收到的文件，且无法取得新文件。Rust 和 Python 单元测试共用[合成的申请记录](../resources/test-vectors/advanced-records.json)。这些十六进制样本不含四字节长度前缀，覆盖未压缩和 zlib 压缩的负载、截断的压缩流以及尾随数据。
+
+独立的 `state_notify` 可早于合并子流的 `id` 到达，通知本身不授予访问权。高级共享的 `id` 可以省略 `pk`，仍须按隧道核对 `peer` 和 `share`，用已签名的 ACL 验证文件签名和写授权。普通共享仍要求提供公钥。
+
+声明 `tunnel_revocation=1` 的成员可以在 TLS 内接收隧道拒绝应答。对其他成员，拥有者在验证客户端证书时通知撤销。只有验证了根拥有者的身份并收到明确的撤销错误码或 TLS `certificate_revoked` 告警，才可依据远端拒绝持久化撤销状态。单独断线无法证明撤销。
 
 使用内置命令行程序时，还会运行所选级别的守护进程工作流。Rustle 级别的合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
 

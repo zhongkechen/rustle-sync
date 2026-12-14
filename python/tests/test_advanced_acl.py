@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import base64
+import json
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from rustle_sync.advanced_acl import (
 from rustle_sync.codec import encode, sha
 from rustle_sync.encrypted import keccak256
 from rustle_sync.index import Folder
+from rustle_sync.protocol import decode_record
 from rustle_sync.store import FolderConfig, Store
 
 
@@ -64,6 +66,18 @@ def document(entries):
 
 
 class AdvancedACLTests(unittest.TestCase):
+    def test_invitation_record_encodings(self):
+        path = Path(__file__).resolve().parents[2] / "resources/test-vectors/advanced-records.json"
+        vectors = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(decode_record(bytes.fromhex(vectors["pending"])), {b"m": b"pending"})
+        self.assertEqual(
+            decode_record(bytes.fromhex(vectors["approved_zlib"])),
+            {b"m": b"access", b"status": b"approved"},
+        )
+        for name in ("truncated_zlib", "trailing_byte"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                decode_record(bytes.fromhex(vectors[name]))
+
     def test_signed_denial_binds_owner_invitation_and_applicant(self):
         owner = Identity.generate(b"owner")
         applicant = Identity.generate(b"applicant")
