@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::bencode::{bytes, decode, dict, frame, int, Dict, Value, MAX_RECORD};
+use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value, MAX_RECORD};
 use crate::crypto::{random, read_path, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
@@ -19,6 +19,9 @@ use crate::wire::{decode_record, ChannelId, MuxFrame, Tunnel, VERSION};
 const MAX_CHANNELS: usize = 32;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
+// The sender's preferred page size is not a wire limit. Bound the whole pull.
+const MAX_MANIFEST_ENTRIES: usize = 2_097_152;
+const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PENDING: usize = 8;
 
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
@@ -1001,10 +1004,12 @@ impl Session {
                     ("paths", Value::List(vec![bytes(b"/")])),
                 ]),
             )?;
+            let mut manifest_bytes = 0;
             for page in 0..MAX_PAGES {
                 let response = self.expect(channel, b"files")?;
                 let files = response.field("files")?.list()?;
-                ensure!(files.len() <= FILE_PAGE * 2, "oversized manifest page");
+                manifest_bytes += encode(&response).len();
+                check_manifest_budget(entries.len() + files.len(), manifest_bytes)?;
                 let more = response.number_or("more", 0)?;
                 ensure!(more >= 0, "invalid manifest page count");
                 for entry in files {
@@ -1034,6 +1039,14 @@ impl Session {
         );
         Ok(tree)
     }
+}
+
+fn check_manifest_budget(entries: usize, bytes: usize) -> Result<()> {
+    ensure!(
+        entries <= MAX_MANIFEST_ENTRIES && bytes <= MAX_MANIFEST_BYTES,
+        "manifest exceeds snapshot budget"
+    );
+    Ok(())
 }
 
 fn query_path(raw: &[u8]) -> RelativePath {
@@ -1102,6 +1115,14 @@ mod tests {
             ("peer", bytes(session.tunnel.remote)),
             ("share", bytes(&session.tunnel.share)),
         ])
+    }
+
+    #[test]
+    fn manifest_budget_checks_both_cumulative_limits() -> Result<()> {
+        check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES)?;
+        assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES + 1, MAX_MANIFEST_BYTES).is_err());
+        assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES + 1).is_err());
+        Ok(())
     }
 
     #[test]
