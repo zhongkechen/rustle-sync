@@ -408,7 +408,8 @@ class Ipv6AndNatTests(unittest.TestCase):
                 "lan_discovery": False,
                 "sync_conf_url": hub.conf_url,
                 "folder_rescan_interval": 0.5,
-                "relay_fallback_delay": 0.3,
+                "tracker_protocols": "tcp",
+                "tunnel_protocols": "tcp",
                 "directory_root": str(self.root),
             })
             node_b = Node(store_b, {
@@ -416,21 +417,33 @@ class Ipv6AndNatTests(unittest.TestCase):
                 "lan_discovery": False,
                 "sync_conf_url": hub.conf_url,
                 "folder_rescan_interval": 0.5,
-                "relay_fallback_delay": 0.3,
+                "tracker_protocols": "tcp",
+                "tunnel_protocols": "tcp",
                 "directory_root": str(self.root),
             })
             try:
                 node_a.start()
                 node_b.start()
-                node_a.add_folder(str(dir_a), key, force=True, searchlan=False, usetracker=True, relay=True)
-                folder_b = node_b.add_folder(str(dir_b), StandardKey(key.read_key), searchlan=False, usetracker=True, relay=True)
-                eventually(
-                    lambda: (dir_b / "via_tracker6.txt").is_file()
-                    and (dir_b / "via_tracker6.txt").read_bytes() == b"ipv6 tracker discovery",
-                    timeout=15,
-                )
-                with folder_b.lock:
-                    self.assertTrue(folder_b.peers.get(f"[::1]:{node_a.peer_port}", {}).get("online"))
+                node_a.add_folder(str(dir_a), key, force=True, searchlan=False, searchdht=False, usetracker=True, relay=False)
+                folder_b = node_b.add_folder(str(dir_b), StandardKey(key.read_key), searchlan=False, searchdht=False, usetracker=True, relay=False)
+                def synced_over_tracker():
+                    # Either endpoint can initiate TCP after tracker discovery.
+                    # The target indexes inbound sessions by peer ID, not port.
+                    with folder_b.lock:
+                        direct = any(
+                            peer.get("id") == node_a.peer_id.hex()
+                            and peer.get("online") and peer.get("transport") == "tcp"
+                            for peer in folder_b.peers.values()
+                        )
+                    announced = {
+                        req.get(b"peer") for req in hub.tracker.received_requests
+                        if req.get(b"share") == key.share
+                    }
+                    path = dir_b / "via_tracker6.txt"
+                    return (direct and {node_a.peer_id, node_b.peer_id} <= announced
+                            and path.is_file() and path.read_bytes() == b"ipv6 tracker discovery")
+
+                eventually(synced_over_tracker, timeout=15)
             finally:
                 node_a.close()
                 node_b.close()
