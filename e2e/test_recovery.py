@@ -14,7 +14,7 @@ from threading import Thread
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for, write
+from sync_scenarios import progress, wait_for, write
 
 
 def replica_file_sizes(root):
@@ -178,11 +178,13 @@ class RecoveryTests(DaemonTestCase):
         output = self.root / "recovered"
         command = [*self.command, "decrypt", "--key-file", str(key_file),
                    str(replica.state), str(replica.share), str(output)]
+        progress("Offline decrypt: reject ciphertext-only key (timeout=20s)")
         rejected = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertFalse(output.exists())
 
         key_file.write_text(owner["rosecret"])
+        progress("Offline decrypt: restore with read-only key (timeout=20s)")
         restored = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual({path.relative_to(output).as_posix(): path.read_bytes()

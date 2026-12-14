@@ -2,7 +2,9 @@
 
 """Client-independent synchronization assertions; no client-specific API or state."""
 from contextlib import suppress
+from contextvars import ContextVar
 import hashlib
+import sys
 import os
 from pathlib import Path
 import tempfile
@@ -17,12 +19,23 @@ class Endpoint(Protocol):
     def alive(self) -> None: ...
 
 
+test_start = ContextVar("test_start", default=None)
+
+
+def progress(message):
+    start = test_start.get()
+    if start is not None:
+        print(f"[e2e +{time.monotonic() - start:.3f}s] {message}", file=sys.stderr, flush=True)
+
+
 def wait_for(description, timeout, check):
+    progress(f"WAIT {description} (timeout={timeout}s)")
     deadline = time.monotonic() + timeout
     while not check():
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Timed out waiting for {description}")
         time.sleep(0.1)
+    progress(f"READY {description}")
 
 
 def write(endpoint, name, payload, *, mtime=None):

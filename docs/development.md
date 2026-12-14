@@ -75,6 +75,13 @@ capability filter, not an implementation or a separate test suite.
 pairings. Tests that exercise only the target, such as invalid volume rejection,
 have the same assertion regardless of peer.
 
+Choose the commands by role. In the CLI workflow, `--target` runs the CLI
+and `--peer` runs its server. In the linked-device and ciphertext-replica
+restart cases, the restarted node uses `--target`. The owner and any
+additional reader use `--peer`. The LAN and TCP tracker discovery workflows
+use `--peer` for the sender and `--target` for the receiver. The REST and
+legacy API transfer workflow tests the sender against a `--peer` receiver.
+
 | Profile | Coverage added at this tier |
 | --- | --- |
 | `v2` | Standard A/B and encrypted D/E/F families. Online pairs use A/A, A/B, D/D and D/E. |
@@ -94,6 +101,8 @@ python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs"
 python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
 python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
+
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
@@ -115,6 +124,24 @@ peer identities stay fixed. Read-write tests check nested multi-piece files
 by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
 Read-only tests check exact receipt with B, H or E keys. Advanced tests also
 check that read-only members cannot publish changes.
+
+For direct advanced shares, run both owner directions through approval,
+promotion, demotion and revocation. After restart the member must still
+report revocation, retain previously received files and receive no new ones.
+The Rust and Python unit tests share [synthetic invitation records](../resources/test-vectors/advanced-records.json)
+in hex, without the four-byte length prefix. They cover plain and zlib
+payloads, a truncated stream and trailing data.
+
+A separate `state_notify` can arrive before the merge stream's `id`.
+It grants no access. Check `peer` and `share` against the tunnel even when
+an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
+and write grants. Standard shares still require the public key.
+
+Members advertising `tunnel_revocation=1` can receive a tunnel rejection
+inside TLS. For other members the owner signals revocation during client
+certificate verification. Only persist a remote rejection after verifying
+the root owner's identity and receiving an explicit revocation code or
+TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
 
 The built-in CLI runs include daemon workflows for the selected tier.
 The Rustle contracts exercise the installed CLI, HTTP API and filesystem
