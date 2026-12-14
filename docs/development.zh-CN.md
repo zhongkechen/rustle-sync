@@ -33,7 +33,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
-ADR 0001 的组件测试直接比较 Python 和 Rust 编解码后的受保护对象引用字节，涵盖完整的 `object_refs.data` 字典、有序分段和空文件表示，并验证未知或重复字段会被拒绝。测试不启用数据库映射或保护卷启动。
+ADR 0001 的组件测试直接比较 Python 和 Rust 编解码后的受保护对象引用字节，涵盖完整的 `object_refs.data` 字典、有序分段和空文件表示，并验证未知或重复字段会被拒绝。[受保护卷建表脚本](../resources/sql/storage-v1-protected.sql)仅在受保护数据库中创建该表。SQLCipher 组件测试读取另一实现写入的引用记录，并验证引用更新失败时归档记录也回滚。守护进程尚未使用该映射或打开保护卷。
 
 ## 端到端测试
 

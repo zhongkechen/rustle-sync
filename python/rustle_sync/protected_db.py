@@ -23,6 +23,7 @@ def create(path: Path, key: VolumeKey):
     body, suffix, tail = schema.rpartition("\nCOMMIT;")
     if not suffix or tail.strip():
         raise RuntimeError("Invalid shared schema transaction")
+    protected = files(__package__).joinpath("protected_schema.sql").read_text(encoding="utf-8")
     # Keep SQLite and any sidecars private until the complete database is durable.
     with tempfile.TemporaryDirectory(prefix=".protected-db-", dir=path.parent) as staging:
         stage = Path(staging) / "database"
@@ -31,7 +32,7 @@ def create(path: Path, key: VolumeKey):
         with closing(_connect(stage, key, provider)) as db:
             if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                 raise RuntimeError("Could not initialize protected rollback journal")
-            db.executescript(body)
+            db.executescript(body + "\n" + protected)
             db.execute("INSERT INTO settings VALUES ('peer_id', ?)", (json.dumps(token_hex(20)),))
             _validate(db)
             db.commit()
@@ -98,6 +99,7 @@ def _validate(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if (app, version) != (APPLICATION_ID, SCHEMA_VERSION):
         raise ValueError("Unsupported protected shared state")
+    db.execute("SELECT folder, purpose, root, path, data FROM object_refs LIMIT 0")
     row = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchone()
     if row is None:
         raise ValueError("Missing peer ID in existing protected volume")

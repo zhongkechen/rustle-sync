@@ -9,6 +9,7 @@ use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
 use crate::{daemon::sqlite_store::validate_advanced_rows, volume_key::VolumeKey};
 
 const SCHEMA: &str = include_str!("daemon/storage_schema.sql");
+const PROTECTED_SCHEMA: &str = include_str!("protected_schema.sql");
 const APPLICATION_ID: i64 = 0x52534c53;
 const SCHEMA_VERSION: i64 = 1;
 
@@ -52,6 +53,7 @@ fn create_with_identity(
             "Could not initialize protected rollback journal"
         );
         db.execute_batch(body)?;
+        db.execute_batch(PROTECTED_SCHEMA)?;
         db.execute(
             "INSERT INTO settings VALUES ('peer_id', ?1)",
             [serde_json::to_string(&new_identity()?)?],
@@ -106,6 +108,7 @@ fn validate(db: &Connection) -> Result<()> {
         (app, version) == (APPLICATION_ID, SCHEMA_VERSION),
         "Unsupported protected shared state"
     );
+    db.prepare("SELECT folder, purpose, root, path, data FROM object_refs LIMIT 0")?;
     let name: String = db
         .query_row(
             "SELECT value FROM settings WHERE name='peer_id'",

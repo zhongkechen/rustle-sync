@@ -8,6 +8,7 @@ from contextlib import closing
 from unittest.mock import patch
 
 from rustle_sync import protected_db
+from rustle_sync.protected_object import decode_reference_record, encode_reference_record
 from rustle_sync.volume_key import VolumeKey
 
 MARKER = "adr1-secret-synthetic-database-fixture"
@@ -63,6 +64,22 @@ def transfer(mode, dbfile, keyfile):
             if mode == "update":
                 assert db.execute("SELECT value FROM settings WHERE name='rust'").fetchone() == (MARKER,)
             db.execute("INSERT OR REPLACE INTO settings VALUES('python', ?)", (MARKER,))
+            if mode == "update":
+                record, = db.execute(
+                    "SELECT data FROM object_refs WHERE folder='rust-folder' "
+                    "AND purpose=2 AND root=? AND path=?", (b"/archive", b"rust-stored"),
+                ).fetchone()
+                assert decode_reference_record(record, 2) == [(b"r" * 32, b"R" * 32, 4)]
+            elif mode == "create":
+                db.execute("INSERT INTO folders VALUES ('python-folder', '{}')")
+                db.execute(
+                    "INSERT INTO archives VALUES ('python-folder', ?, 'p', ?, ?, ?, 0, 0, 'fixture', ?)",
+                    (b"/archive", b"old", b"python-stored", b"h", b"le"),
+                )
+                db.execute(
+                    "INSERT INTO object_refs VALUES ('python-folder', 2, ?, ?, ?)",
+                    (b"/archive", b"python-stored", encode_reference_record([(b"p" * 32, b"P" * 32, 6)], 2)),
+                )
 
 
 if __name__ == "__main__":

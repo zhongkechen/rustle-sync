@@ -2,7 +2,8 @@
 #![cfg(feature = "protected-db")]
 
 use anyhow::{ensure, Context, Result};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
+use rustle_sync::protected_object::{decode_reference_record, encode_reference_record, ObjectPart};
 use rustle_sync::{protected_db, volume_key::VolumeKey};
 use std::{fs, path::Path, process::Command};
 
@@ -50,6 +51,68 @@ fn wrong_key_and_corrupt_page_rejected_and_wal_is_encrypted() -> Result<()> {
     raw[100] ^= 1;
     fs::write(&database, raw)?;
     assert!(protected_db::open(&database, &key).is_err());
+    Ok(())
+}
+
+fn put_rust_archive(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute("INSERT INTO folders VALUES ('rust-folder', '{}')", [])?;
+    tx.execute(
+        "INSERT INTO archives VALUES ('rust-folder', ?1, 'r', ?2, ?3, ?4, 0, 0, 'fixture', ?5)",
+        params![
+            &b"/archive"[..],
+            &b"old"[..],
+            &b"rust-stored"[..],
+            &b"h"[..],
+            &b"le"[..]
+        ],
+    )?;
+    let parts = [ObjectPart {
+        object_id: [b'r'; 32],
+        generation: [b'R'; 32],
+        length: 4,
+    }];
+    tx.execute(
+        "INSERT INTO object_refs VALUES ('rust-folder', 2, ?1, ?2, ?3)",
+        params![
+            &b"/archive"[..],
+            &b"rust-stored"[..],
+            encode_reference_record(&parts, 2)?
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn invalid_reference_rolls_back_with_archive_owner() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("database");
+    let key = VolumeKey::generate()?;
+    let mut db = protected_db::create(&path, &key)?;
+    put_rust_archive(&mut db)?;
+    let before: Vec<u8> = db.query_row(
+        "SELECT data FROM object_refs WHERE folder='rust-folder'",
+        [],
+        |r| r.get(0),
+    )?;
+    let tx = db.transaction()?;
+    tx.execute("UPDATE archives SET stored=?1", [&b"incomplete"[..]])?;
+    assert!(tx.execute("UPDATE object_refs SET root=X''", []).is_err());
+    tx.rollback()?;
+    drop(db);
+    let reopened = protected_db::open(&path, &key)?;
+    let pair: (Vec<u8>, Vec<u8>) = reopened.query_row(
+        "SELECT archives.stored, object_refs.data FROM archives JOIN object_refs
+         ON archives.folder=object_refs.folder AND archives.root=object_refs.root
+         AND archives.stored=object_refs.path",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(pair, (b"rust-stored".to_vec(), before));
+    assert!(reopened
+        .execute("DELETE FROM folders WHERE id='rust-folder'", [])
+        .is_err());
     Ok(())
 }
 
@@ -104,6 +167,7 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
             let tx = db.transaction()?;
             tx.execute("INSERT INTO settings VALUES ('rust', ?1)", [MARKER])?;
             tx.commit()?;
+            put_rust_archive(&mut db)?;
             "update"
         } else {
             "create"
@@ -116,9 +180,27 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
             .status()?;
         ensure!(status.success(), "Python SQLCipher fixture failed");
         assert_ciphertext(&path)?;
-        let db = protected_db::open(&path, &key)?;
+        let mut db = protected_db::open(&path, &key)?;
         assert_eq!(value(&db, "python")?, MARKER);
         if first == "python" {
+            let blob: Vec<u8> = db.query_row(
+                "SELECT object_refs.data FROM archives JOIN object_refs
+                 ON archives.folder=object_refs.folder AND archives.root=object_refs.root
+                 AND archives.stored=object_refs.path WHERE archives.folder='python-folder'",
+                [],
+                |r| r.get(0),
+            )?;
+            let parts = decode_reference_record(&blob, 2)?;
+            assert_eq!(
+                parts,
+                vec![ObjectPart {
+                    object_id: [b'p'; 32],
+                    generation: [b'P'; 32],
+                    length: 6
+                }]
+            );
+            assert_eq!(encode_reference_record(&parts, 2)?, blob);
+            put_rust_archive(&mut db)?;
             db.execute("INSERT INTO settings VALUES ('rust', ?1)", [MARKER])?;
             drop(db);
             assert!(Command::new(&python)
