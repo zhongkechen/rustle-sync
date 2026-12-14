@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -12,8 +12,11 @@ from unittest.mock import patch
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
+    from client_adapters import RustleAdapter
     from disk_contract import decode, encode
+    from fixtures import DaemonTestCase
     from run import main
+    from sync_scenarios import wait_for
 
 
 class FeatureRunnerTests(unittest.TestCase):
@@ -37,6 +40,36 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertIn("advanced-peer-owns", cases)
         self.assertTrue(all(case.endswith("-peer-creates") for case in cases if not case.startswith("advanced")))
 
+    def test_workflow_daemons_use_the_selected_endpoint_commands(self):
+        target, peer = ["target-cli"], ["peer-cli"]
+        cases = {
+            "test_linked_device_disk_contract_and_restart": {"restart": target, "owner": peer},
+            "test_ciphertext_replica_disk_contract_and_restart": {"restart": target, "owner": peer},
+            "test_lan_discovery_syncs_without_known_hosts": {"lan-sender": peer, "lan-receiver": target},
+            "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker": {
+                "tracker-sender": peer, "tracker-receiver": target,
+            },
+            "test_cli_list_pull_resume_publish_and_delete_against_running_daemon": {"cli-peer": peer},
+            "test_rest_and_legacy_http_api_workflows": {"sender": target, "receiver": peer},
+        }
+        for name, expected in cases.items():
+            with self.subTest(case=name):
+                launches = {}
+
+                def record_start(node, timeout):
+                    launches[node.role] = node.command
+                    # Stop at the launch boundary, before any client or API calls.
+                    if len(launches) == len(expected):
+                        raise RuntimeError("captured daemon commands")
+
+                output = StringIO()
+                with patch.object(RustleAdapter, "start", record_start), redirect_stderr(output), \
+                        patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
+                    result = main(["--target", target[0], "--peer", peer[0], "--case", name])
+                self.assertEqual(result, 1)
+                self.assertIn("captured daemon commands", output.getvalue())
+                self.assertEqual(launches, expected)
+
     def test_explicit_empty_selection_fails(self):
         result = subprocess.run([sys.executable, str(DIR / "run.py"), "--profile", "v2",
                                  "--feature", "archive", "--list"], capture_output=True, text=True)
@@ -58,6 +91,29 @@ class FeatureRunnerTests(unittest.TestCase):
             self.assertIn("test_extension", self.list_cases(*args))
             self.assertNotIn("test_extension", self.list_cases(*args, "--portable"))
             self.assertEqual(self.list_cases(*args, "--feature", "metadata"), {"test_extension"})
+
+    def test_verbose_traces_waits_and_cancels_watchdog_even_on_failure(self):
+        class Extension(unittest.TestCase):
+            def test_wait(self):
+                wait_for("sample readiness", 1, lambda: True)
+                self.fail("intentional failure")
+
+        fixture = SimpleNamespace(extra_cases=lambda _: [("metadata", Extension("test_wait"))])
+        args = ["--fixture-module", "trace_fixture", "--case", "test_wait"]
+        for flags in ([], ["--verbose"]):
+            output = StringIO()
+            with patch.dict(sys.modules, {"trace_fixture": fixture}), redirect_stderr(output), \
+                    patch("run.faulthandler") as watchdog:
+                self.assertEqual(main(args + flags), 1)
+            log = output.getvalue()
+            if flags:
+                self.assertLess(log.index("START "), log.index("WAIT sample readiness"))
+                self.assertLess(log.index("READY sample readiness"), log.index("END "))
+                watchdog.dump_traceback_later.assert_called_once_with(90, repeat=True)
+                watchdog.cancel_dump_traceback_later.assert_called_once_with()
+            else:
+                self.assertNotIn("[e2e ", log)
+                watchdog.dump_traceback_later.assert_not_called()
 
     def test_missing_fixture_handler_is_an_error_not_a_skip(self):
         with patch.dict(sys.modules, {"fixture_without_sync": SimpleNamespace()}):

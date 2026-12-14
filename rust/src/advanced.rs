@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{bail, ensure, Context, Result};
 use data_encoding::BASE32_NOPAD;
@@ -15,11 +13,9 @@ use openssl::pkey::{PKey, Private};
 use openssl::rsa::{Padding, Rsa};
 use openssl::sign::{RsaPssSaltlen, Signer as RsaSigner, Verifier};
 use openssl::ssl::{Ssl, SslContextBuilder, SslMethod, SslStream, SslVerifyMode, SslVersion};
-use openssl::x509::X509;
+use openssl::x509::{X509VerifyResult, X509};
 use sha3::{Digest, Keccak256};
 
-#[cfg(test)]
-use crate::bencode::decode;
 use crate::bencode::{bytes, dict, encode, Value};
 use crate::crypto::{random, sha1};
 use crate::wire::PeerId;
@@ -311,9 +307,14 @@ pub(crate) fn validate_identity(name: &[u8], keys: &Value) -> Result<UserId> {
     Ok(keccak(&encode(keys)))
 }
 
+pub(crate) enum TlsRole {
+    Client,
+    Server(Arc<BTreeSet<Vec<u8>>>),
+}
+
 pub(crate) struct Advanced {
     pub(crate) share: [u8; 32],
-    pub(crate) identity: std::sync::Arc<Identity>,
+    pub(crate) identity: Arc<Identity>,
     pub(crate) owner: UserId,
     root: X509,
     access: X509,
@@ -328,7 +329,7 @@ pub(crate) struct AclStorage {
 
 impl Advanced {
     pub(crate) fn load(
-        identity: std::sync::Arc<Identity>,
+        identity: Arc<Identity>,
         enrollment: &Value,
         pinned: Option<UserId>,
         storage: AclStorage,
@@ -589,7 +590,7 @@ impl Advanced {
     pub(crate) fn tls(
         &self,
         socket: TcpStream,
-        server: bool,
+        role: TlsRole,
     ) -> Result<(SslStream<TcpStream>, UserId)> {
         let mut config = SslContextBuilder::new(SslMethod::tls())?;
         config.set_min_proto_version(Some(SslVersion::TLS1_2))?;
@@ -597,7 +598,30 @@ impl Advanced {
         config.set_private_key(&self.identity.access)?;
         config.check_private_key()?;
         config.cert_store_mut().add_cert(self.root.clone())?;
-        config.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+        let server = matches!(role, TlsRole::Server(_));
+        let mode = SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT;
+        config.set_verify(mode);
+        if let TlsRole::Server(revoked) = role {
+            // Older members expect a certificate_revoked alert during mutual
+            // TLS. Only reject exact issuer-recorded leaves; never override
+            // a verification failure or use the subject's display serial.
+            config.set_verify_callback(mode, move |verified, ctx| {
+                if !verified || ctx.error_depth() != 0 || revoked.is_empty() {
+                    return verified;
+                }
+                let Some(der) = ctx.current_cert().and_then(|cert| cert.to_der().ok()) else {
+                    return false;
+                };
+                if !revoked.contains(&der) {
+                    return true;
+                }
+                // SAFETY: the binding supplies a valid X509 verification code.
+                ctx.set_error(unsafe {
+                    X509VerifyResult::from_raw(openssl_sys::X509_V_ERR_CERT_REVOKED)
+                });
+                false
+            });
+        }
         let ssl = Ssl::new(&config.build())?;
         let stream = if server {
             ssl.accept(socket)?
@@ -624,8 +648,60 @@ impl Advanced {
 }
 
 #[cfg(test)]
-mod python_identity_tests {
+pub(crate) fn test_owner(volume: PathBuf) -> Result<Advanced> {
+    let identity = Arc::new(Identity::create(b"owner")?);
+    let enrollment = identity.enroll_owner([1; 20])?;
+    Advanced::load(
+        identity,
+        &enrollment,
+        None,
+        AclStorage {
+            volume,
+            folder: "share".into(),
+        },
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
+    use crate::wire::AccessRevoked;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn revoked_leaf_reports_an_explicit_tls_alert() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = Arc::new(test_owner(dir.path().into())?);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        for socket in [&client, &server] {
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        }
+        // Isolate TLS verification by presenting the same issued leaf on both
+        // endpoints and revoking it only on the accepting side.
+        let revoked = BTreeSet::from([key.access.to_der()?]);
+        let verifier = Arc::clone(&key);
+        let accept = std::thread::spawn(move || {
+            verifier
+                .tls(server, TlsRole::Server(Arc::new(revoked)))
+                .is_err()
+        });
+        let (mut stream, user) = key.tls(client, TlsRole::Client)?;
+        assert_eq!(user, key.owner);
+        let error = stream.read_exact(&mut [0]).unwrap_err();
+        assert!(accept.join().unwrap());
+        assert!(AccessRevoked::reported(&error.into()));
+        assert!(AccessRevoked::reported(&AccessRevoked.into()));
+        assert!(!AccessRevoked::reported(
+            &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()
+        ));
+        Ok(())
+    }
 
     #[test]
     fn python_pkcs8_identity_preserves_authority_and_file_signing_key() -> Result<()> {
