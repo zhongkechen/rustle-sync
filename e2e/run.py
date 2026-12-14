@@ -19,6 +19,7 @@ from client_adapters import CommandAdapter, RustleAdapter
 from compat import command_prefix
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
+from reporting import CaseReport, result_type
 from suites import build_suite
 from sync_scenarios import progress, test_start
 from test_catalog import CatalogTests, method_name
@@ -91,6 +92,8 @@ def main(argv=None):
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
     parser.add_argument("--logs", type=Path, help="Save built-in endpoint logs to a private directory")
+    parser.add_argument("--report-json", type=Path, metavar="FILE",
+                        help="Write selected cases and observed outcomes (no endpoint logs)")
     for role in ("target", "peer"):
         group = parser.add_mutually_exclusive_group()
         group.add_argument(f"--{role}")
@@ -108,6 +111,9 @@ def main(argv=None):
     cases = select_cases(args.profile, creators=creators)
     if fixture is not None or args.portable:
         cases = tuple(case for case in cases if case.kind != "contract")
+    # External command adapters have no target management HTTP interface.
+    if args.target_adapter is not None or args.portable:
+        cases = tuple(case for case in cases if case.kind != "transport")
     workflows = [] if fixture is not None or external or args.portable else select_workflows(args.profile)
     extensions = []
     if fixture is not None and not args.portable and hasattr(fixture, "extra_cases"):
@@ -137,6 +143,8 @@ def main(argv=None):
     if not entries:
         parser.error("no cases selected")
     entries.sort(key=lambda item: (FEATURES.index(item[0]), item[1]))
+    if args.list and args.report_json:
+        parser.error("--report-json requires executing the selected cases")
     if args.list:
         print(*(name for _, name, _, _ in entries), sep="\n")
         return 0
@@ -158,29 +166,43 @@ def main(argv=None):
         args.logs.mkdir(parents=True, exist_ok=True)
 
     selected = unittest.TestSuite()
-    for _, _, kind, case in entries:
+    report = CaseReport(args.profile) if args.report_json else None
+    for feature, name, kind, case in entries:
         if kind == "catalog":
             if fixture is None:
-                selected.addTest(CatalogTests(method_name(case), specs=specs, timeout=args.timeout,
-                                              quiet_time=args.quiet_time, logs=args.logs))
+                tests = (CatalogTests(method_name(case), specs=specs, timeout=args.timeout,
+                                      quiet_time=args.quiet_time, logs=args.logs),)
             else:
-                selected.addTests(build_suite((case,), open_sync=getattr(fixture, "open_sync", None),
-                                             open_membership=getattr(fixture, "open_membership", None),
-                                             timeout=args.timeout, quiet_time=args.quiet_time))
+                tests = build_suite((case,), open_sync=getattr(fixture, "open_sync", None),
+                                    open_membership=getattr(fixture, "open_membership", None),
+                                    timeout=args.timeout, quiet_time=args.quiet_time)
         else:
             if kind == "workflow":
                 case.cli_command = specs[0][2]
                 case.peer_cli_command = specs[1][2]
-            selected.addTest(case)
+            tests = (case,)
+        for test in tests:
+            selected.addTest(test)
+            if report is not None:
+                report.add(test, feature, name, kind, case)
 
     size = selected.countTestCases()
-    context = fixture.environment() if fixture and hasattr(fixture, "environment") else nullcontext()
-    options = {}
-    if args.verbose or args.trace_after is not None:
-        options["resultclass"] = partial(VerboseResult, trace_after=args.trace_after or 90)
-    with context:
-        result = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, **options).run(selected)
-    return int(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != size)
+    tracing = args.verbose or args.trace_after is not None
+    cls = VerboseResult if tracing else unittest.TextTestResult
+    if report is not None:
+        cls = result_type(cls, report)
+    if tracing:
+        cls = partial(cls, trace_after=args.trace_after or 90)
+    try:
+        context = fixture.environment() if fixture and hasattr(fixture, "environment") else nullcontext()
+        with context:
+            runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
+            result = runner.run(selected)
+    finally:
+        if report is not None:
+            report.write(args.report_json)
+    return int(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != size or
+               (report is not None and not report.require_pass()))
 
 
 if __name__ == "__main__":

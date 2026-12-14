@@ -522,7 +522,7 @@ class Tunnel:
 
 def open_state(tunnel, public, password, local_root=None, *, version=VERSION,
                share_public=None, verify_public=None, name=b"rslsync-wire-pull", max_time_diff=0,
-               advanced_key=None):
+               advanced_key=None, on_identity=None):
     if local_root is None:
         local_root = bytes(len(tunnel.share))
     channel = tunnel.open()
@@ -564,6 +564,8 @@ def open_state(tunnel, public, password, local_root=None, *, version=VERSION,
     if advanced_key is not None:
         root_msg = reconcile_acl(tunnel, channel, advanced_key, root_request, root_msg)
     tree_hash = root_msg[b"hash"]
+    if on_identity is not None:
+        on_identity(remote)
     return channel, verifier, tree_hash
 
 

@@ -71,39 +71,42 @@ def count_downstream_from(backup_port):
 
 
 class RecoveryTests(DaemonTestCase):
+    def start_primary(self, name, payload):
+        primary = self.start_node("primary", command=self.peer_command)
+        write(primary, name, payload)
+        return primary, primary.add("ab")["read_key"], primary.stop
+
     @requires_version("rustle", feature="recovery")
     def test_interrupted_download_resumes_from_backup_without_refetching_verified_data(self):
-        primary = self.start_node("primary", command=self.peer_command)
         backup = self.start_node("backup", command=self.peer_command)
         receiver = self.start_node("receiver", download_limit=2048)
         name = "payload.bin"
         payload = shake_256(b"interrupted sync").digest(16 * 1024 * 1024)
         expected = sha256(payload).digest()
-        write(primary, name, payload)
-        owned = primary.add("ab")
-        seeded = backup.add("ab", owned["read_key"])
+        primary, read_key, stop_primary = self.start_primary(name, payload)
+        seeded = backup.add("ab", read_key)
         backup.connect(seeded["id"], primary)
         wait_for("backup to hold the complete signed version", 25,
                  lambda: (backup.share / name).is_file()
                  and sha256((backup.share / name).read_bytes()).digest() == expected)
 
-        joined = receiver.add("ab", owned["read_key"])
+        joined = receiver.add("ab", read_key)
         receiver.connect(joined["id"], primary)
         route = f"folders/{joined['id']}"
 
-        def progress():
+        def download_percent():
             files = receiver.http("GET", f"{route}/files")["files"]
             return next((item["progress"] for item in files if item["path"] == name), 0)
 
-        wait_for("receiver to verify at least 40% of the file", 20, lambda: progress() >= 40)
-        checkpoint = progress()
+        wait_for("receiver to verify at least 40% of the file", 20, lambda: download_percent() >= 40)
+        checkpoint = download_percent()
         self.assertGreaterEqual(checkpoint, 40)
         self.assertLess(checkpoint, 100)
         self.assertFalse((receiver.share / name).exists())
-        primary.stop()
+        stop_primary()
         receiver.stop()
         receiver.start(10)
-        retained = progress()
+        retained = download_percent()
         self.assertGreaterEqual(retained, checkpoint)
         self.assertLess(retained, 100)
         self.assertFalse((receiver.share / name).exists())
@@ -116,7 +119,7 @@ class RecoveryTests(DaemonTestCase):
                 receiver.http("POST", f"{route}/knownhosts", {"host": LOOPBACK, "port": proxy.server_address[1]})
                 received = receiver.share / name
                 wait_for("receiver to complete the file using the backup", 30,
-                         lambda: progress() == 100 and received.is_file()
+                         lambda: download_percent() == 100 and received.is_file()
                          and sha256(received.read_bytes()).digest() == expected)
             finally:
                 receiver.stop()
@@ -127,6 +130,9 @@ class RecoveryTests(DaemonTestCase):
         # metadata on top of that upper bound for the remaining file data.
         transferred = sum(chunks)
         remaining = len(payload) * (100 - retained) // 100
+        progress(f"Recovery evidence: checkpoint={checkpoint}%, retained={retained}%, "
+                 f"backup downstream={transferred} bytes, "
+                 f"remaining payload upper bound={remaining} bytes")
         self.assertGreater(transferred, 0)
         self.assertLessEqual(transferred, remaining + 512 * 1024)
 
@@ -155,6 +161,18 @@ class RecoveryTests(DaemonTestCase):
             return ciphertext is not None
 
         wait_for("ciphertext replica to contain all three files", 25, replica_ready)
+        # Publish a new file while the ciphertext endpoint is stopped.
+        replica.stop()
+        delayed = "nested/offline-update.bin"
+        payloads[delayed] = shake_256(b"offline replica update").digest(2 * 1024 * 1024 + 29)
+        write(source, delayed, payloads[delayed])
+        wait_for("writer to advertise the offline update", 20, lambda: any(
+            entry["path"] == delayed
+            for entry in source.http("GET", f"folders/{owner['id']}/files")["files"]
+        ))
+        replica.start(10)
+        encrypted_sizes = sorted(len(data) for data in payloads.values())
+        wait_for("restarted F endpoint to catch up", 25, replica_ready)
         for name in payloads:
             self.assertFalse((replica.share / name).exists())
         for encrypted_file in ciphertext.values():
