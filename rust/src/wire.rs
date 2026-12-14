@@ -10,7 +10,7 @@ use aes::Aes128;
 use anyhow::{bail, ensure, Context, Result};
 use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use num_bigint::BigUint;
-use openssl::ssl::{ErrorCode, SslStream};
+use openssl::ssl::{ErrorCode, SslAlert, SslStream};
 use subtle::ConstantTimeEq;
 
 use crate::bencode::{bytes, decode, dict, frame, int, Value, MAX_RECORD};
@@ -351,6 +351,23 @@ impl std::fmt::Display for AccessRevoked {
 }
 
 impl std::error::Error for AccessRevoked {}
+
+impl AccessRevoked {
+    pub(crate) fn reported(error: &anyhow::Error) -> bool {
+        error.is::<Self>()
+            || error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .and_then(|cause| cause.downcast_ref::<openssl::ssl::Error>())
+                .and_then(openssl::ssl::Error::ssl_error)
+                .is_some_and(|stack| {
+                    stack
+                        .errors()
+                        .iter()
+                        .any(|e| e.reason_code() == SslAlert::CERTIFICATE_REVOKED.reason_code())
+                })
+    }
+}
 
 pub(crate) struct MuxFrame {
     pub(crate) op: u8,
@@ -725,7 +742,7 @@ impl Tunnel {
                     "invalid invitation message length"
                 );
                 if data.len() == expected {
-                    return decode(&data[4..]);
+                    return decode_record(&data[4..]);
                 }
             }
         }
@@ -804,6 +821,16 @@ impl Tunnel {
     }
 }
 
+// Invitation and merge records can each be compressed independently of
+// multiplexing (opcode 6). The length prefix counts the on-wire bytes.
+pub(crate) fn decode_record(data: &[u8]) -> Result<Value> {
+    if data.starts_with(b"x") {
+        decode(&inflate(data)?)
+    } else {
+        decode(data)
+    }
+}
+
 pub(crate) fn inflate(payload: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = Decompress::new(true);
     let mut decoded = Vec::new();
@@ -852,4 +879,45 @@ fn socket_bytes(address: SocketAddr) -> Vec<u8> {
         IpAddr::V6(ip) => ip.octets().to_vec(),
     };
     [ip, address.port().to_be_bytes().to_vec()].concat()
+}
+
+#[cfg(test)]
+pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
+    let (a, b) = UnixStream::pair()?;
+    let endpoint = |socket, local, remote| Tunnel {
+        stream: Stream::Relayed(socket, "127.0.0.1:1".parse().unwrap()),
+        tx: None,
+        rx: None,
+        packed: Vec::new(),
+        position: 0,
+        compression: None,
+        compressed_tx_bytes: (0, 0),
+        share: share.to_vec(),
+        local,
+        remote,
+        remote_user: None,
+    };
+    Ok((endpoint(a, [1; 20], [2; 20]), endpoint(b, [2; 20], [1; 20])))
+}
+
+#[test]
+fn invitation_records_accept_plain_and_fragmented_zlib_only() -> Result<()> {
+    let (mut sender, mut receiver) = test_tunnels(&[1; 20])?;
+    let channel = [3; 4];
+    let vectors: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!("advanced-records.json"))?;
+    let mut receive = |name: &str| -> Result<Value> {
+        let payload = hex::decode(&vectors[name])?;
+        sender.mux(3, channel, &(payload.len() as u32).to_be_bytes())?;
+        sender.mux(3, channel, &payload)?;
+        receiver.read_record(channel)
+    };
+    assert_eq!(receive("pending")?, dict([("m", bytes(b"pending"))]));
+    assert_eq!(
+        receive("approved_zlib")?,
+        dict([("m", bytes(b"access")), ("status", bytes(b"approved"))])
+    );
+    assert!(receive("truncated_zlib").is_err());
+    assert!(receive("trailing_byte").is_err());
+    Ok(())
 }

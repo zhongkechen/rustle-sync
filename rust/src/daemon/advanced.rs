@@ -15,7 +15,7 @@ use tiny_http::Method;
 
 use crate::advanced::{
     entry_digest, entry_id, validate_identity, verify_denial, AclStorage, Advanced, Identity,
-    Invitation,
+    Invitation, TlsRole,
 };
 use crate::bencode::{bytes, dict, frame, int, Dict, Value};
 use crate::crypto::{random, sha1, ShareKey};
@@ -27,8 +27,32 @@ use super::{
     KnownHost, Node, NotFound, Registered, Registration,
 };
 
+// Keep applicant-supplied fields separate from the owner's membership decisions.
+fn pending_invitation_member(request: &Value) -> Result<([u8; 32], Value)> {
+    let identity = request.field("identity")?;
+    ensure!(
+        identity.map()?.len() == 2,
+        "invalid advanced invitation identity fields"
+    );
+    let name = identity.data("name")?;
+    let keys = identity.field("public_keys")?;
+    let user = validate_identity(name, keys)?;
+    Ok((
+        user,
+        dict([
+            ("name", bytes(name)),
+            ("public_keys", keys.clone()),
+            (
+                "tunnel_revocation",
+                int(usize::from(request.number_or("tunnel_revocation", 0)? == 1)),
+            ),
+        ]),
+    ))
+}
+
 struct Share {
     data: Value,
+    tls_revocations: Arc<BTreeSet<Vec<u8>>>,
     registration: Registration,
     key: Option<Arc<Advanced>>,
     host_cursor: usize,
@@ -38,6 +62,25 @@ struct Share {
 }
 
 impl Share {
+    // Derived from the signed ACL and stored enrollment requests at startup
+    // and on revocation. Tunnel-capable members receive the authenticated
+    // tunnel error instead. No extra persistent state or per-handshake scan.
+    fn tls_revocations(data: &Value, key: &Advanced) -> Result<Arc<BTreeSet<Vec<u8>>>> {
+        let mut revoked = BTreeSet::new();
+        if key.identity.user == key.owner {
+            for (id, member) in data.field("members")?.map()? {
+                if let Some(cert) = member.get("access_cert") {
+                    if member.number_or("tunnel_revocation", 0)? != 1
+                        && !key.active(&id.as_slice().try_into()?)
+                    {
+                        revoked.insert(cert.bytes()?.to_vec());
+                    }
+                }
+            }
+        }
+        Ok(Arc::new(revoked))
+    }
+
     fn denied(&self) -> bool {
         self.data.number_or("denied", 0).ok() == Some(1)
     }
@@ -153,6 +196,7 @@ impl Shares {
             }
             let mut folder = None;
             let mut key = None;
+            let mut tls_revocations = Arc::default();
             if row.get("root").is_some() {
                 let acl = row.field("acl")?;
                 let enrollment = dict([
@@ -185,6 +229,7 @@ impl Shares {
                         registration.prefs.clone(),
                     )?));
                 }
+                tls_revocations = Share::tls_revocations(&data, &advanced)?;
                 key = Some(advanced);
                 data.put("enrollment", enrollment);
             } else {
@@ -194,6 +239,7 @@ impl Shares {
                 id,
                 Share {
                     data,
+                    tls_revocations,
                     registration,
                     key,
                     host_cursor: 0,
@@ -606,6 +652,13 @@ impl Node {
                     let mut next = share.data.clone();
                     next.put("members", Value::Dict(members));
                     shares.shares.get_mut(id).expect("registered share").data = next;
+                } else if action == "revoke" {
+                    let revoked = Share::tls_revocations(&share.data, key)?;
+                    shares
+                        .shares
+                        .get_mut(id)
+                        .expect("registered share")
+                        .tls_revocations = revoked;
                 }
                 Ok(json!({"member": member}))
             }
@@ -743,6 +796,7 @@ impl Node {
             id.clone(),
             Share {
                 data,
+                tls_revocations: Arc::default(),
                 registration,
                 key: folder.as_ref().and_then(|f| f.key.advanced.clone()),
                 host_cursor: 0,
@@ -777,8 +831,7 @@ impl Node {
             request.data("m")? == b"get_access",
             "invalid invitation request"
         );
-        let identity = request.field("identity")?;
-        let user = validate_identity(identity.data("name")?, identity.field("public_keys")?)?;
+        let (user, member) = pending_invitation_member(&request)?;
         let answer = {
             let mut shares = self.advanced.lock().unwrap();
             let (id, _) = shares.invite(&tunnel.share).context("invitation expired")?;
@@ -816,11 +869,6 @@ impl Node {
             } else {
                 if !members.contains_key(user.as_slice()) {
                     ensure!(members.len() < 4096, "advanced member limit reached");
-                    let mut member = identity.clone();
-                    member.put(
-                        "tunnel_revocation",
-                        int((request.number_or("tunnel_revocation", 0)? == 1) as usize),
-                    );
                     members.insert(user.to_vec(), member);
                     let mut next = share.data.clone();
                     next.put("members", Value::Dict(members));
@@ -835,22 +883,24 @@ impl Node {
 
     pub(super) fn accept_advanced(&self, socket: TcpStream, share: [u8; 32]) -> Result<()> {
         ensure!(!self.paused.load(Ordering::Acquire), "client is paused");
-        let folder = self
+        let (folder, revoked) = self
             .advanced
             .lock()
             .unwrap()
             .shares
             .values()
-            .filter_map(|entry| entry.folder.as_ref())
-            .find(|folder| folder.key.share == share)
-            .cloned()
+            .find_map(|entry| {
+                let folder = entry.folder.as_ref()?;
+                (folder.key.share == share)
+                    .then(|| (Arc::clone(folder), Arc::clone(&entry.tls_revocations)))
+            })
             .context("advanced share unavailable")?;
         let key = folder
             .key
             .advanced
             .as_ref()
             .context("advanced credentials unavailable")?;
-        let (tls, user) = key.tls(socket, true)?;
+        let (tls, user) = key.tls(socket, TlsRole::Server(revoked))?;
         let mut tunnel = Tunnel::secure(
             tls,
             self.peer,
@@ -877,14 +927,11 @@ impl Node {
         socket.set_read_timeout(timeout)?;
         socket.set_write_timeout(timeout)?;
         socket.write_all(&frame(&dict([("share", bytes(key.share))]))?)?;
-        let (tls, user) = key.tls(socket, false)?;
+        let (tls, user) = key.tls(socket, TlsRole::Client)?;
         let tunnel = Tunnel::secure(tls, self.peer, &key.share, user, false, false);
-        if user == key.owner
-            && tunnel
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.is::<AccessRevoked>())
-        {
+        // Only a verified owner can establish revocation. A failed TLS
+        // handshake, timeout or connection reset is not authoritative.
+        if user == key.owner && tunnel.as_ref().err().is_some_and(AccessRevoked::reported) {
             key.mark_revoked()?;
         }
         tunnel
@@ -1052,5 +1099,39 @@ impl Node {
         share.candidates.clear();
         self.wake_sync();
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_invitation_member_has_only_validated_fields() {
+        let identity = Identity::create(b"Test applicant").unwrap();
+        let public = identity.public();
+        let (user, member) =
+            pending_invitation_member(&dict([("identity", public.clone())])).unwrap();
+        assert_eq!(user, identity.user);
+        assert_eq!(
+            member,
+            dict([
+                ("name", bytes(b"Test applicant")),
+                ("public_keys", public.field("public_keys").unwrap().clone()),
+                ("tunnel_revocation", int(0)),
+            ])
+        );
+        let (_, capable_member) =
+            pending_invitation_member(&dict([("identity", public), ("tunnel_revocation", int(1))]))
+                .unwrap();
+        assert_eq!(capable_member.num("tunnel_revocation").unwrap(), 1);
+    }
+
+    #[test]
+    fn pending_invitation_member_rejects_unknown_identity_fields() {
+        let identity = Identity::create(b"Test applicant").unwrap();
+        let mut public = identity.public();
+        public.put("display_label", bytes(b"Optional profile label"));
+        assert!(pending_invitation_member(&dict([("identity", public)])).is_err());
     }
 }
