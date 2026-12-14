@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .codec import decode, sha
 from .encrypted import crypt_piece_slice, decrypt_epart, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash
-from .filesystem import open_source, safe_path, safe_symlink_target
+from .filesystem import link_destination, open_source, safe_path, safe_share_symlink, safe_symlink_target
 from .protocol import MAX_RECORD, StandardKey
 from .tree import is_sync_path
 
@@ -234,7 +234,9 @@ def _export(entries, key, replica, stage):
             link = logical.get(b"link")
             if not safe_symlink_target(link):
                 raise ValueError("Unsafe decrypted symbolic link")
-            links.append((target, os.fsdecode(link)))
+            if link_destination(path, link) is None:
+                raise ValueError("Decrypted symbolic link would point outside the restored directory")
+            links.append((path, target, link))
         elif kind == 1:
             with open_source(replica, wire) as src, target.open("xb") as dst:
                 os.fchmod(dst.fileno(), 0o600)
@@ -244,10 +246,10 @@ def _export(entries, key, replica, stage):
             count += 1
         else:
             raise ValueError("Unsupported decrypted entry")
-    for target, link in links:
-        target.symlink_to(link)
-    for target, link in links:
-        if not (target.parent / link).resolve().is_relative_to(stage):
+    for _, target, link in links:
+        target.symlink_to(os.fsdecode(link))
+    for path, _, link in links:
+        if not safe_share_symlink(stage, path, link):
             raise ValueError("Decrypted symbolic link would point outside the restored directory")
     for directory, mtime in sorted(directories, key=lambda item: -len(item[0].parts)):
         _mtime(directory, mtime)

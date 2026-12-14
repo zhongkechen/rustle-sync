@@ -27,6 +27,29 @@ use super::{
     KnownHost, Node, NotFound, Registered, Registration,
 };
 
+// Keep applicant-supplied fields separate from the owner's membership decisions.
+fn pending_invitation_member(request: &Value) -> Result<([u8; 32], Value)> {
+    let identity = request.field("identity")?;
+    ensure!(
+        identity.map()?.len() == 2,
+        "invalid advanced invitation identity fields"
+    );
+    let name = identity.data("name")?;
+    let keys = identity.field("public_keys")?;
+    let user = validate_identity(name, keys)?;
+    Ok((
+        user,
+        dict([
+            ("name", bytes(name)),
+            ("public_keys", keys.clone()),
+            (
+                "tunnel_revocation",
+                int(usize::from(request.number_or("tunnel_revocation", 0)? == 1)),
+            ),
+        ]),
+    ))
+}
+
 struct Share {
     data: Value,
     tls_revocations: Arc<BTreeSet<Vec<u8>>>,
@@ -236,6 +259,12 @@ impl Shares {
         }
     }
 
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.shares.values().any(|share| {
+            !share.registration.disconnected && path.starts_with(&share.registration.path)
+        })
+    }
+
     pub(super) fn overlaps(&self, path: &Path) -> bool {
         self.shares
             .values()
@@ -294,6 +323,9 @@ impl Shares {
                 ))
             }
             (Method::Get, ["prefs"]) => return Ok(serde_json::to_value(&previous.prefs)?),
+            (Method::Get, ["peers", peer @ ..]) => {
+                return super::folder_peer_response(node, &share_key, previous, peer);
+            }
             (_, ["knownhosts", ..]) => {
                 let result = super::known_hosts_request(method, tail, body, &mut next.hosts)?;
                 if method != &Method::Get {
@@ -808,8 +840,7 @@ impl Node {
             request.data("m")? == b"get_access",
             "invalid invitation request"
         );
-        let identity = request.field("identity")?;
-        let user = validate_identity(identity.data("name")?, identity.field("public_keys")?)?;
+        let (user, member) = pending_invitation_member(&request)?;
         let answer = {
             let mut shares = self.advanced.lock().unwrap();
             let (id, _) = shares.invite(&tunnel.share).context("invitation expired")?;
@@ -847,11 +878,6 @@ impl Node {
             } else {
                 if !members.contains_key(user.as_slice()) {
                     ensure!(members.len() < 4096, "advanced member limit reached");
-                    let mut member = identity.clone();
-                    member.put(
-                        "tunnel_revocation",
-                        int((request.number_or("tunnel_revocation", 0)? == 1) as usize),
-                    );
                     members.insert(user.to_vec(), member);
                     let mut next = share.data.clone();
                     next.put("members", Value::Dict(members));
@@ -1082,5 +1108,39 @@ impl Node {
         share.candidates.clear();
         self.wake_sync();
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_invitation_member_has_only_validated_fields() {
+        let identity = Identity::create(b"Test applicant").unwrap();
+        let public = identity.public();
+        let (user, member) =
+            pending_invitation_member(&dict([("identity", public.clone())])).unwrap();
+        assert_eq!(user, identity.user);
+        assert_eq!(
+            member,
+            dict([
+                ("name", bytes(b"Test applicant")),
+                ("public_keys", public.field("public_keys").unwrap().clone()),
+                ("tunnel_revocation", int(0)),
+            ])
+        );
+        let (_, capable_member) =
+            pending_invitation_member(&dict([("identity", public), ("tunnel_revocation", int(1))]))
+                .unwrap();
+        assert_eq!(capable_member.num("tunnel_revocation").unwrap(), 1);
+    }
+
+    #[test]
+    fn pending_invitation_member_rejects_unknown_identity_fields() {
+        let identity = Identity::create(b"Test applicant").unwrap();
+        let mut public = identity.public();
+        public.put("display_label", bytes(b"Optional profile label"));
+        assert!(pending_invitation_member(&dict([("identity", public)])).is_err());
     }
 }
