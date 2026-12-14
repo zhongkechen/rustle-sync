@@ -54,3 +54,68 @@ class ClosedGrantCutoffTests(unittest.TestCase):
                     self.assertEqual(action, "owner")
                     verdict = owner_decision(state, applicant, approve=flag, expired=expired)
                 self.assertEqual(verdict.value, expected)
+
+
+class InvitationRecordTests(unittest.TestCase):
+    def test_guarded_reservation_survives_contention_rollback_and_reopen(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import closing
+        import sqlite3
+        from tempfile import TemporaryDirectory
+        from threading import Barrier
+
+        from rustle_sync.advanced_pq_invitation import stage_verified_record
+        from rustle_sync.codec import encode
+
+        def record(state, protocol=b"advanced-pq"):
+            return encode({b"protocol": protocol, b"version": 1, b"fixture": state})
+
+        unused, pending_a, pending_b, denied = map(record, (b"unused", b"a", b"b", b"denied"))
+        schema = Path(__file__).resolve().parents[2] / "resources/sql/storage-v1.sql"
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            with closing(sqlite3.connect(db)) as c, c:
+                c.executescript(schema.read_text(encoding="utf-8"))
+                c.execute("INSERT INTO folders VALUES ('one', '{}'), ('two', '{}')")
+                c.execute("INSERT INTO advanced_shares VALUES ('one', ?), ('two', ?)", (unused, unused))
+            start = Barrier(2)
+
+            def claim(next_value):
+                with closing(sqlite3.connect(db)) as c:
+                    start.wait(timeout=5)
+                    with c:
+                        c.execute("BEGIN IMMEDIATE")
+                        return stage_verified_record(c, "one", expected=unused, replacement=next_value)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(claim, (pending_a, pending_b)))
+            self.assertEqual(sum(results), 1)
+            winner = pending_a if results[0] else pending_b
+
+            def read(c, folder):
+                return c.execute("SELECT data FROM advanced_shares WHERE folder=?", (folder,)).fetchone()[0]
+
+            with closing(sqlite3.connect(db)) as c:
+                self.assertEqual(read(c, "one"), winner)
+                self.assertEqual(read(c, "two"), unused)
+                with self.assertRaises(ValueError):
+                    stage_verified_record(c, "one", expected=winner, replacement=denied)
+                c.execute("BEGIN IMMEDIATE")
+                for rejected in (
+                    record(b"legacy", b"advanced"), denied + b"e", winner,
+                    denied.replace(b"6:denied", b"i9223372036854775808e"),
+                    denied.replace(b"6:denied", b"l" * 33 + b"e" * 33),
+                ):
+                    with self.assertRaises(ValueError):
+                        stage_verified_record(c, "one", expected=winner, replacement=rejected)
+                self.assertTrue(stage_verified_record(c, "one", expected=winner, replacement=denied))
+                c.rollback()
+            with closing(sqlite3.connect(db)) as c:
+                self.assertEqual(read(c, "one"), winner)
+                with c:
+                    c.execute("BEGIN IMMEDIATE")
+                    self.assertTrue(stage_verified_record(c, "one", expected=winner, replacement=denied))
+            with closing(sqlite3.connect(db)) as c:
+                self.assertEqual(read(c, "one"), denied)
+                c.execute("BEGIN IMMEDIATE")
+                self.assertFalse(stage_verified_record(c, "one", expected=winner, replacement=unused))

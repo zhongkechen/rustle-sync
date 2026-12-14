@@ -33,7 +33,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-The [ADR 0005 grant-cutoff vectors](../resources/vectors/adr0005-cutoff.json) check both implementations against the same authenticated-history inputs. A match admits historical evidence only; missing or over-budget history defers the decision. These component tests do not exercise credentials, authorization on a live connection, or file installation. The [ACL history vectors](../resources/vectors/adr0005-acl.json) check that signed revision gaps defer, replays do not roll back, and forks require an explicit resolution. This tests classification of authenticated inputs, not signature verification or applying ACL changes. The [invitation vectors](../resources/vectors/adr0005-invitation.json) check decisions after authentication, including first reservation, bound retries and terminal denial. They do not prove atomic persistence or network authentication. The future advanced-to-advanced-pq transition stays within storage v1; neither it nor importing stopped Resilio data is exercised by these vectors.
+The [ADR 0005 grant-cutoff vectors](../resources/vectors/adr0005-cutoff.json) check both implementations against the same authenticated-history inputs. A match admits historical evidence only; missing or over-budget history defers the decision. These component tests do not exercise credentials, authorization on a live connection, or file installation. The [ACL history vectors](../resources/vectors/adr0005-acl.json) check that signed revision gaps defer, replays do not roll back, and forks require an explicit resolution. This tests classification of authenticated inputs, not signature verification or applying ACL changes. The [invitation vectors](../resources/vectors/adr0005-invitation.json) check decisions after authentication, including first reservation, bound retries and terminal denial. A separate SQLite component test races two conditional invitation-record updates against the same stored bytes, checks rollback and reopens the same database. It uses the existing v1 table with synthetic data; it does not exercise protected-volume enrollment, signed decisions or network authentication. The future advanced-to-advanced-pq transition stays within storage v1; neither it nor importing stopped Resilio data is exercised by these vectors.
 
 ## End-to-end tests
 
@@ -95,6 +95,8 @@ python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
 python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
 
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. `--timeout` sets
@@ -115,6 +117,24 @@ peer identities stay fixed. Read-write tests check nested multi-piece files
 by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
 Read-only tests check exact receipt with B, H or E keys. Advanced tests also
 check that read-only members cannot publish changes.
+
+For direct advanced shares, run both owner directions through approval,
+promotion, demotion and revocation. After restart the member must still
+report revocation, retain previously received files and receive no new ones.
+The Rust and Python unit tests share [synthetic invitation records](../resources/test-vectors/advanced-records.json)
+in hex, without the four-byte length prefix. They cover plain and zlib
+payloads, a truncated stream and trailing data.
+
+A separate `state_notify` can arrive before the merge stream's `id`.
+It grants no access. Check `peer` and `share` against the tunnel even when
+an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
+and write grants. Standard shares still require the public key.
+
+Members advertising `tunnel_revocation=1` can receive a tunnel rejection
+inside TLS. For other members the owner signals revocation during client
+certificate verification. Only persist a remote rejection after verifying
+the root owner's identity and receiving an explicit revocation code or
+TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
 
 The built-in CLI runs include daemon workflows for the selected tier.
 The Rustle contracts exercise the installed CLI, HTTP API and filesystem

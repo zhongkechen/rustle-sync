@@ -67,3 +67,46 @@ pub fn owner_decision(
         _ => Decision::Reject,
     }
 }
+
+/// Stage a conditional update; false means re-read and reclassify.
+/// The caller verifies both records, the transition, and the immutable
+/// share identity under the share lock. The caller also owns the transaction
+/// and commit. This is not, by itself, evidence of enrollment.
+pub fn stage_verified_record(
+    tx: &rusqlite::Transaction<'_>,
+    folder: &str,
+    expected: &[u8],
+    replacement: &[u8],
+) -> anyhow::Result<bool> {
+    use crate::bencode::{decode, encode, Value, MAX_RECORD};
+    use anyhow::ensure;
+
+    fn bounded_depth(value: &Value, depth: usize) -> bool {
+        depth <= 32
+            && match value {
+                Value::Dict(fields) => fields.values().all(|v| bounded_depth(v, depth + 1)),
+                Value::List(items) => items.iter().all(|v| bounded_depth(v, depth + 1)),
+                _ => true,
+            }
+    }
+
+    for raw in [expected, replacement] {
+        ensure!(raw.len() <= MAX_RECORD, "invalid advanced-pq record");
+        let record = decode(raw)?;
+        ensure!(
+            record.data("protocol")? == b"advanced-pq"
+                && record.num("version")? == 1
+                && bounded_depth(&record, 0)
+                && encode(&record) == raw,
+            "invalid advanced-pq record"
+        );
+    }
+    ensure!(
+        expected != replacement,
+        "invitation update must change the record"
+    );
+    Ok(tx.execute(
+        "UPDATE advanced_shares SET data=? WHERE folder=? AND data=?",
+        rusqlite::params![replacement, folder, expected],
+    )? == 1)
+}

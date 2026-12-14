@@ -138,3 +138,103 @@ fn shared_invitation_vectors() {
         assert_eq!(verdict, expected, "{name}");
     }
 }
+
+#[test]
+fn guarded_reservation_survives_contention_rollback_and_reopen() {
+    use rusqlite::{params, Connection, TransactionBehavior};
+    use rustle_sync::advanced_pq_invitation::stage_verified_record;
+    use std::{sync::Barrier, thread, time::Duration};
+
+    fn record(state: &str) -> Vec<u8> {
+        format!(
+            "d7:fixture{}:{state}8:protocol11:advanced-pq7:versioni1ee",
+            state.len()
+        )
+        .into_bytes()
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let connect = || {
+        let c = Connection::open(&path).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c
+    };
+    let unused = record("unused");
+    let pending_a = record("a");
+    let pending_b = record("b");
+    let denied = record("denied");
+    {
+        let c = connect();
+        c.execute_batch(include_str!("../../resources/sql/storage-v1.sql"))
+            .unwrap();
+        c.execute(
+            "INSERT INTO folders VALUES ('one', '{}'), ('two', '{}')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO advanced_shares VALUES ('one', ?1), ('two', ?1)",
+            params![unused],
+        )
+        .unwrap();
+    }
+    let start = Barrier::new(2);
+    let claim = |next: &[u8]| {
+        let mut c = connect();
+        start.wait();
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let won = stage_verified_record(&tx, "one", &unused, next).unwrap();
+        tx.commit().unwrap();
+        won
+    };
+    let (a, b) = thread::scope(|s| {
+        let a = s.spawn(|| claim(&pending_a));
+        let b = s.spawn(|| claim(&pending_b));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(a, b);
+    let winner = if a { &pending_a } else { &pending_b };
+    let read = |c: &Connection, folder: &str| -> Vec<u8> {
+        c.query_row(
+            "SELECT data FROM advanced_shares WHERE folder=?",
+            params![folder],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    {
+        let mut c = connect();
+        assert_eq!(read(&c, "one"), *winner);
+        assert_eq!(read(&c, "two"), unused);
+        let tx = c.transaction().unwrap();
+        let legacy = b"d7:fixture6:legacy8:protocol8:advanced7:versioni1ee".to_vec();
+        let trailing = [denied.as_slice(), b"e"].concat();
+        let overflow =
+            b"d7:fixturei9223372036854775808e8:protocol11:advanced-pq7:versioni1ee".to_vec();
+        let deep = format!(
+            "d7:fixture{}{}8:protocol11:advanced-pq7:versioni1ee",
+            "l".repeat(33),
+            "e".repeat(33)
+        )
+        .into_bytes();
+        for rejected in [legacy, trailing, winner.clone(), overflow, deep] {
+            assert!(stage_verified_record(&tx, "one", winner, &rejected).is_err());
+        }
+        assert!(stage_verified_record(&tx, "one", winner, &denied).unwrap());
+        tx.rollback().unwrap();
+    }
+    {
+        let mut c = connect();
+        assert_eq!(read(&c, "one"), *winner);
+        let tx = c.transaction().unwrap();
+        assert!(stage_verified_record(&tx, "one", winner, &denied).unwrap());
+        tx.commit().unwrap();
+    }
+    let mut c = connect();
+    assert_eq!(read(&c, "one"), denied);
+    let tx = c.transaction().unwrap();
+    assert!(!stage_verified_record(&tx, "one", winner, &unused).unwrap());
+}

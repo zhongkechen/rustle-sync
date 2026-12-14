@@ -64,3 +64,41 @@ def owner_decision(state: Invitation, bound_applicant: bytes | None, *, approve:
     if approve:
         return Decision.REJECT if expired else Decision.APPROVE
     return Decision.DENY
+
+
+def stage_verified_record(connection, folder: str, *, expected: bytes, replacement: bytes) -> bool:
+    """Stage a conditional update; False means re-read and reclassify.
+
+    The caller must verify both records, the invitation transition and the
+    immutable share identity under the share lock. This function owns neither
+    the transaction nor its commit. It is only a storage primitive
+    and is not evidence of enrollment by itself.
+    """
+    from .codec import decode, encode
+
+    def valid_integers(value):
+        if isinstance(value, int):
+            return -(1 << 63) <= value < (1 << 63)
+        if isinstance(value, dict):
+            return all(map(valid_integers, value.values()))
+        if isinstance(value, list):
+            return all(map(valid_integers, value))
+        return True
+
+    if not connection.in_transaction:
+        raise ValueError("Invitation update needs an explicit transaction")
+    for raw in (expected, replacement):
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("Invalid advanced-pq record")
+        record = decode(raw)
+        if (not isinstance(record, dict) or record.get(b"protocol") != b"advanced-pq"
+                or record.get(b"version") != 1 or not valid_integers(record)
+                or encode(record) != raw):
+            raise ValueError("Invalid advanced-pq record")
+    if expected == replacement:
+        raise ValueError("Invitation update must change the record")
+    count = connection.execute(
+        "UPDATE advanced_shares SET data=? WHERE folder=? AND data=?",
+        (replacement, folder, expected),
+    ).rowcount
+    return count == 1
