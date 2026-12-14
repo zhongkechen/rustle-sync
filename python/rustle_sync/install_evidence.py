@@ -65,6 +65,42 @@ def observe_regular_leaf(parent_fd: int, name: bytes, *, byte_limit: int):
         os.close(fd)
 
 
+def observe_regular_path(root_fd: int, path: bytes, *, byte_limit: int):
+    """Observe below a verified, pinned root under the share lock.
+
+    A missing ancestor is unknown, not evidence of a deleted leaf. Recheck
+    each directory entry after reading so a detached parent cannot prove a
+    path result. This read does not authorize a later filesystem mutation.
+    """
+    if not 0 < len(path) < 4096 or b"\0" in path:
+        return None
+    parts = path.split(b"/")
+    if len(parts) > 256 or any(part in (b"", b".", b"..") for part in parts):
+        return None
+    chain = []
+    parent = root_fd
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            chain.append((parent, part, child))
+            parent = child
+        result = observe_regular_leaf(parent, parts[-1], byte_limit=byte_limit)
+        if result is None:
+            return None
+        for parent, part, child in reversed(chain):
+            opened = os.fstat(child)
+            named = os.stat(part, dir_fd=parent, follow_symlinks=False)
+            if (not stat.S_ISDIR(named.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+                return None
+        return result
+    except OSError:
+        return None
+    finally:
+        for _, _, child in reversed(chain):
+            os.close(child)
+
+
 def reconcile_observed_path(*, phase, before, after, observed):
     """Unknown observations never match, even against unknown records."""
     return reconcile_install_path(
