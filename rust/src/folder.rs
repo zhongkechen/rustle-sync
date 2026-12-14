@@ -404,7 +404,8 @@ pub(crate) fn newer(left: &Value, right: &Value, key: &ShareKey) -> Result<bool>
     if a.data("owner")? == b.data("owner")? && a_counter != 0 && b_counter != 0 {
         return Ok(a_counter > b_counter);
     }
-    if a.data("owner")? != b.data("owner")?
+    if a.num("time")? == b.num("time")?
+        && a.data("owner")? != b.data("owner")?
         && a.num("type")? == 1
         && b.num("type")? == 1
         && a.num("state")? != b.num("state")?
@@ -1736,4 +1737,40 @@ pub(crate) fn display_path(path: RelativePath) -> String {
     OsString::from_vec(path.join(&b'/'))
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod version_order_tests {
+    use super::*;
+
+    fn empty_file(owner: u8, time: usize, state: usize) -> Value {
+        dict([(
+            "main",
+            dict([
+                ("owner", bytes([owner; 20])),
+                ("time", int(time)),
+                ("type", int(1)),
+                ("state", int(state)),
+                ("size", int(0)),
+                ("perm", int(0o644)),
+            ]),
+        )])
+    }
+
+    #[test]
+    fn zero_length_deletion_only_wins_at_equal_time_or_when_newer() -> Result<()> {
+        let key = ShareKey::generate(Some(2), None)?;
+        let delete = empty_file(1, 20, 2);
+        let older = empty_file(2, 10, 1);
+        let simultaneous = empty_file(2, 20, 1);
+        let newer_file = empty_file(2, 30, 1);
+
+        for live in [&older, &simultaneous] {
+            assert!(newer(&delete, live, &key)?);
+            assert!(!newer(live, &delete, &key)?);
+        }
+        assert!(newer(&newer_file, &delete, &key)?);
+        assert!(!newer(&delete, &newer_file, &key)?);
+        Ok(())
+    }
 }
