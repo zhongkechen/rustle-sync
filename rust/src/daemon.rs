@@ -2096,6 +2096,9 @@ fn folder_request(
         }
         (Method::Post, ["archive", version, "restore"]) => {
             drop(registered);
+            if !folder.key.can_write() {
+                return Err(RequestError(403, "Restoring requires the read/write key").into());
+            }
             let replace = body
                 .get("replace")
                 .and_then(Value::as_bool)

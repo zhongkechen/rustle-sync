@@ -59,7 +59,7 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 
 - If a share stalls, check whether a peer is online, then use **Files** to see whether the file is unselected, waiting for a source, or downloading. Known peer addresses use peer ports, not Web UI ports. If you use Tracker or Relay, see [Hub troubleshooting](rustle-sync-hub.md#connect-daemons-to-the-hub).
 - Use the top-level pause button to pause syncing globally. To pause one share, enable **Pause this share** in its sync preferences and save. If a transfer does not restart, check both pause settings and the weekly bandwidth schedule.
-- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Before restoring an archived file, check whether the restored version will sync to other peers.
+- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Restoring an archived file requires write access. A read-only share returns HTTP 403. Check whether the restored version will sync to other peers.
 
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
