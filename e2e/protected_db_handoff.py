@@ -37,14 +37,18 @@ def transfer(mode, dbfile, keyfile):
         with closing(protected_db.create(path, key)) as db:
             assert db.execute("SELECT count(*) FROM settings WHERE name='peer_id'").fetchone() == (1,)
         return
-    if mode == "unsupported-advanced":
+    if mode in ("unsupported-advanced", "unsupported-schema"):
         path = Path(dbfile)
         before = path.read_bytes()
+        expected = (
+            "Unsupported protected shared state" if mode == "unsupported-schema"
+            else "Unsupported stored advanced share protocol or version"
+        )
         try:
             with closing(protected_db.open_existing(path, key)):
-                raise AssertionError("unsupported advanced share opened")
+                raise AssertionError("unsupported protected database opened")
         except ValueError as exc:
-            assert "Unsupported stored advanced share protocol or version" in str(exc)
+            assert expected in str(exc)
         assert path.read_bytes() == before
         return
     if mode == "missing":

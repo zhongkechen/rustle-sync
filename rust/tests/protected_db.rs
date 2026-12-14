@@ -210,6 +210,31 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
                 .arg(&keyfile)
                 .status()?
                 .success());
+        } else {
+            drop(db);
+        }
+
+        // Keep genuine protected state and alter only the authenticated schema
+        // version. This is a rejection fixture, not a released successor format.
+        let db = protected_db::open(&path, &key)?;
+        db.pragma_update(None, "user_version", 2)?;
+        drop(db);
+        let before = fs::read(&path)?;
+        let error = protected_db::open(&path, &key).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Unsupported protected shared state"));
+        assert_eq!(fs::read(&path)?, before);
+        ensure!(Command::new(&python)
+            .arg(&script)
+            .arg("unsupported-schema")
+            .arg(&path)
+            .arg(&keyfile)
+            .status()?
+            .success());
+        assert_eq!(fs::read(&path)?, before);
+        for suffix in ["-journal", "-wal", "-shm"] {
+            assert!(!path.with_file_name(format!("{first}{suffix}")).exists());
         }
     }
     Ok(())

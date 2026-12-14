@@ -22,6 +22,11 @@ cargo build --locked --manifest-path rust/Cargo.toml
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## 测试组织
+
+- **共用黑盒测试：** 仓库只有一套共用的 E2E 黑盒测试集，位于 [`e2e/`](../e2e/)，从程序外部验证可观察的行为。新增测试优先写成黑盒测试。所有黑盒用例必须加入当前测试集，本地和 CI 均通过同一个入口 [`e2e/run.py`](../e2e/run.py) 运行。通过入口参数筛选用例和端点组合，不另建测试集、独立脚本或测试入口。
+- **实现专属白盒测试：** 必须直接访问内部函数、状态，或需要公开接口无法覆盖的故障注入时，将用例加入该实现现有的 Python 或 Rust 白盒测试集，不另建测试集或入口。夹具和辅助代码可以服务于现有用例，但不能作为独立的测试入口。
+
 ## 运行实现测试
 
 在仓库根目录分别运行 Python 和 Rust 测试。
@@ -43,22 +48,26 @@ ADR 0001 的组件测试直接比较 Python 和 Rust 编解码后的受保护对
 
 | 测试目标 | 入口 |
 | --- | --- |
-| 用同一个程序启动两端 | [用 unittest 选择测试](#用-unittest-选择测试) |
+| 用同一个程序启动两端 | [查找和运行用例](#查找和运行用例) |
 | 按功能选择被测端与对端组合 | [选择测试范围](#选择测试范围) |
 | 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
 | 核对功能的磁盘格式契约 | [验证本地存储](#验证本地存储) |
 
-### 用 unittest 选择测试
+### 查找和运行用例
 
-第一条命令运行用例目录和工作流测试，涵盖界面、管理、发现、传输、文件同步、故障恢复和链接。第二条只运行一个用例，第三条运行测试框架自身的单元测试。
+使用共用入口列出用例、运行整个测试集或选择单个用例。默认两端均使用 `PATH` 中的 `rustle-sync`，可用 `--target` 和 `--peer` 分别指定。
 
 ```sh
-python3 -m unittest discover -s e2e -v
-python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
-python3 -m unittest discover -s e2e/tests -v
+python3 e2e/run.py --list
+python3 e2e/run.py --profile all
+python3 e2e/run.py --case def-read-only-peer-creates
 ```
 
-默认使用 `PATH` 中的 `rustle-sync`。设置 `RUSTLE_SYNC_E2E_COMMAND` 可指定其他已安装的程序。协议夹具和 Python 实现内部的故障注入测试放在 [python/tests](../python/tests/)。
+现有的测试框架单元测试用于白盒验证运行器及其适配器，不是另一套黑盒测试：
+
+```sh
+python3 -m unittest discover -s e2e/tests -v
+```
 
 ### 选择测试范围
 
@@ -194,6 +203,13 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 - [ ] 停止所有守护进程。仅凭只读密钥从完整密文副本恢复，无需卷凭据。仅持有副本密钥或副本卷凭据时，验证恢复不会产生明文。
 - [ ] 交接后重放 [ADR 0004 的历史样例](adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md#共用判断向量)。旧删除不得影响重建的文件。保留两个并发分支头，直到签名合并快照覆盖两者。执行含本地文件重建的安装中断样例，核对已应用 ID、逐路径进度和发布清单。
 - [ ] 恢复旧卷并提供更新的独立检查点，协调历史前不得应用变更。分别中断检查点更新和文件安装，换用另一实现接手恢复。导出历史快照不得改动当前检查点和文件。
+
+### 稳定版数据卷升级验证
+
+遵循 [ADR 0001 升级契约](adr/0001-local-storage-format.zh-CN.md#稳定版数据卷升级)。
+目前还没有上一稳定版的受保护卷格式。组件测试验证两种实现都拒绝不支持的版本，且不改写加密数据库；这不等于完成了发行版升级验证。
+
+从首个稳定版起，保留由两种已发布实现实际写入的典型可丢弃测试卷，并记录确切的发行版本和测试凭据。后续每个稳定版使用这些测试卷验证原地升级、中断升级后换另一种实现接续，以及拒绝不支持的降级。守护进程行为通过共用 E2E 入口验证，不得用当前 schema 生成的样本代替上一发行版的实际输出。
 
 ## 发布到 PyPI
 
