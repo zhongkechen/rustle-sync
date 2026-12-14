@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
 use crate::bencode::{bytes, decode, encode, Value};
-use crate::crypto::ShareKey;
+use crate::crypto::{RelativePath, ShareKey};
 use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
 use super::{entry_path, open_share_file, streams::AttributeStamp, Index, Record, Stamp};
@@ -184,42 +185,70 @@ impl StoredIndex {
         })
     }
 
+    fn row(key: &ShareKey, path: &RelativePath, record: &Record) -> Result<FileRow> {
+        let logical = key.logical(record.entry.field("main")?)?;
+        let stamp = record
+            .stamp
+            .map(|s| -> Result<_> {
+                let kind = logical.num("type")?;
+                if kind == 2 || kind == 3 {
+                    let third = if kind == 2 {
+                        Value::Int(s.mode.into())
+                    } else {
+                        bytes(logical.data("link")?)
+                    };
+                    return Ok(encode(&Value::List(vec![
+                        Value::Int(s.dev.try_into()?),
+                        Value::Int(s.ino.try_into()?),
+                        third,
+                    ])));
+                }
+                encode_stamp(s)
+            })
+            .transpose()?;
+        Ok(FileRow {
+            path: path.join(&b'/'),
+            entry: encode(&record.entry),
+            stamp: match record.attribute_stamp {
+                Some(observation) => Some(encode(&observation.value()?)),
+                None => stamp,
+            },
+            info: record.info.as_ref().map(encode),
+        })
+    }
+
+    /// Persist a known set of changed paths without walking the index or selection.
+    pub(super) fn save_records(
+        &self,
+        key: &ShareKey,
+        changes: &BTreeMap<RelativePath, Record>,
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let records = changes
+            .iter()
+            .map(|(path, record)| Self::row(key, path, record))
+            .collect::<Result<Vec<_>>>()?;
+        SqliteStore::open(&self.state)?.put_index_records(&self.id, &records, |row, partial| {
+            decode(&row.entry)
+                .and_then(|entry| Self::finished_partial(&entry, partial))
+                .unwrap_or(false)
+        })
+    }
+
+    fn finished_partial(installed: &Value, partial: &[u8]) -> Result<bool> {
+        let previous = decode(partial)?;
+        let state = installed.field("main")?.num("state")?;
+        Ok(installed.data("sig")? == previous.data("sig")? || state == 2)
+    }
+
     pub(super) fn save(&self, key: &ShareKey, prior: &Index, index: &Index) -> Result<()> {
         let records = index
             .entries
             .iter()
             .filter(|(path, record)| prior.entries.get(*path) != Some(*record))
-            .map(|(path, record)| -> Result<_> {
-                let logical = key.logical(record.entry.field("main")?)?;
-                let stamp = record
-                    .stamp
-                    .map(|s| -> Result<_> {
-                        let kind = logical.num("type")?;
-                        if kind == 2 || kind == 3 {
-                            let third = if kind == 2 {
-                                Value::Int(s.mode.into())
-                            } else {
-                                bytes(logical.data("link")?)
-                            };
-                            return Ok(encode(&Value::List(vec![
-                                Value::Int(s.dev.try_into()?),
-                                Value::Int(s.ino.try_into()?),
-                                third,
-                            ])));
-                        }
-                        encode_stamp(s)
-                    })
-                    .transpose()?;
-                Ok(FileRow {
-                    path: path.join(&b'/'),
-                    entry: encode(&record.entry),
-                    stamp: match record.attribute_stamp {
-                        Some(observation) => Some(encode(&observation.value()?)),
-                        None => stamp,
-                    },
-                    info: record.info.as_ref().map(encode),
-                })
-            })
+            .map(|(path, record)| Self::row(key, path, record))
             .collect::<Result<Vec<_>>>()?;
         let mut db = SqliteStore::open(&self.state)?;
         if let Some(public) = index.public {
@@ -233,14 +262,9 @@ impl StoredIndex {
             .into_iter()
             .filter_map(|partial| {
                 let row = records.iter().find(|row| row.path == partial.path)?;
-                let installed = decode(&row.entry).ok()?;
-                let previous = decode(&partial.entry).ok()?;
-                let state = installed.field("main").ok()?.num("state").ok()?;
-                if installed.data("sig").ok()? == previous.data("sig").ok()? || state == 2 {
-                    Some(partial.path)
-                } else {
-                    None
-                }
+                Self::finished_partial(&decode(&row.entry).ok()?, &partial.entry)
+                    .ok()?
+                    .then_some(partial.path)
             })
             .collect::<Vec<_>>();
         let convert = |paths: &std::collections::BTreeSet<crate::crypto::RelativePath>| -> Result<Vec<String>> {

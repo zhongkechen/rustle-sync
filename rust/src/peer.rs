@@ -615,8 +615,20 @@ impl Session {
         }
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let mut directories = Vec::new();
-        for (_, path, entry, logical) in sorted {
+        let mut pending = sorted.into_iter();
+        while !pending.as_slice().is_empty() {
             self.check_active()?;
+            if !self.strict && matches!(pending.as_slice().first(), Some(((4, _, _), ..))) {
+                let consumed = folder.apply_absent_tombstones(
+                    pending.as_slice().iter().map(|(_, _, entry, _)| entry),
+                )?;
+                if consumed != 0 {
+                    // nth consumes the already committed entries without a clone.
+                    pending.nth(consumed - 1);
+                    continue;
+                }
+            }
+            let (_, path, entry, logical) = pending.next().expect("pending entry");
             let main = entry.field("main")?;
             let deleted = logical.num("state")? == 2;
             let kind = logical.num("type")?;

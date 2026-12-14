@@ -1119,18 +1119,107 @@ impl Folder {
         stamp: Option<Stamp>,
         info: Option<Value>,
     ) -> Result<()> {
-        let mut next = index.clone();
-        next.migration_baselines.remove(&plan.wire_path);
-        next.entries.insert(
-            plan.wire_path,
-            Record {
-                entry: plan.entry,
-                stamp,
-                attribute_stamp: None,
-                info,
-            },
-        );
-        self.update(index, next)
+        self.record_changes(
+            index,
+            BTreeMap::from([(
+                plan.wire_path,
+                Record {
+                    entry: plan.entry,
+                    stamp,
+                    attribute_stamp: None,
+                    info,
+                },
+            )]),
+        )
+    }
+
+    fn record_changes(
+        &self,
+        index: &mut Index,
+        changes: BTreeMap<RelativePath, Record>,
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
+        if let Some(stored) = &self.stored {
+            stored.save_records(&self.key, &changes)?;
+            // Readers must not see changes or lose migration baselines if the
+            // SQLite transaction failed.
+            for (path, record) in changes {
+                index.migration_baselines.remove(&path);
+                index.entries.insert(path, record);
+            }
+            Ok(())
+        } else {
+            let mut next = index.clone();
+            for (path, record) in changes {
+                next.migration_baselines.remove(&path);
+                next.entries.insert(path, record);
+            }
+            self.update(index, next)
+        }
+    }
+
+    /// Consume a prefix of already verified tombstones whose files are absent.
+    /// An actual filesystem deletion, duplicate path or per-entry error stays on
+    /// the ordered single-entry path. No lock spans more than one batch.
+    pub(crate) fn apply_absent_tombstones<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<usize> {
+        const BATCH: usize = 128;
+        if self.stored.is_none() {
+            return Ok(0);
+        }
+        let mut index = self.index.lock().unwrap();
+        let mut changes = BTreeMap::new();
+        let mut affected = Vec::new();
+        let mut consumed = 0;
+        for entry in entries.into_iter().take(BATCH) {
+            let logical = self.key.logical(entry.field("main")?)?;
+            let path = read_path(logical.field("path")?)?;
+            if logical.num("state")? != 2
+                || logical.num("type")? == 5
+                || path
+                    .last()
+                    .is_some_and(|part| part.ends_with(selective::SUFFIX))
+            {
+                break;
+            }
+            let Ok(wire) = entry_path(entry, &self.key) else {
+                break;
+            };
+            if changes.contains_key(&wire) {
+                break;
+            }
+            match self.plan(entry, &index) {
+                Ok(None) => {}
+                Ok(Some(plan)) if plan.initial.is_none() => {
+                    affected.push(plan.disk_path);
+                    changes.insert(
+                        plan.wire_path,
+                        Record {
+                            entry: plan.entry,
+                            stamp: None,
+                            attribute_stamp: None,
+                            info: None,
+                        },
+                    );
+                }
+                // Let the ordinary apply path handle this entry next, but
+                // persist the earlier prefix in its original order first.
+                _ => break,
+            }
+            consumed += 1;
+        }
+        self.record_changes(&mut index, changes)?;
+        for path in affected {
+            // The file is absent and its signed record is now a tombstone.
+            // Only its owned placeholder needs to be removed.
+            self.remove_deleted_placeholder(&path);
+        }
+        Ok(consumed)
     }
 
     pub(crate) fn reset_directory_time(&self, entry: &Value) -> Result<()> {
@@ -1226,8 +1315,12 @@ impl Folder {
         } else {
             parent.status(name)?.as_ref().map(stamp)
         };
+        let path = (kind == 1).then(|| plan.disk_path.clone());
         self.record(&mut index, plan, current, None)?;
-        self.placeholders(&index, false)
+        match path {
+            Some(path) => self.refresh_path_marker(&index, &path),
+            None => self.placeholders(&index, false),
+        }
     }
 }
 
@@ -1582,6 +1675,127 @@ mod version_order_tests {
         }
         assert!(newer(&newer_file, &delete, &key)?);
         assert!(!newer(&delete, &newer_file, &key)?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_batch_tests {
+    use super::*;
+    use crate::daemon::sqlite_store::{FileRow, SqliteStore};
+    use rusqlite::Connection;
+
+    fn sign_file(key: &ShareKey, n: usize, state: usize) -> Result<Value> {
+        key.sign(dict([
+            (
+                "path",
+                path_value(&vec![format!("entry-{n:04}").into_bytes()]),
+            ),
+            ("owner", bytes([3; 20])),
+            ("time", int(state)),
+            ("type", int(1)),
+            ("state", int(state)),
+            ("size", int(0)),
+            ("perm", int(0o644)),
+        ]))
+    }
+
+    #[test]
+    fn absent_tombstones_commit_a_bounded_prefix_and_retry_after_failed_batch() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let owner = ShareKey::generate(Some(2), None)?;
+        let open = || {
+            Folder::new_stored(
+                share.path().into(),
+                ShareKey::parse(&owner.read_key())?,
+                [7; 20],
+                false,
+                Preferences {
+                    selective: true,
+                    placeholders: true,
+                    ..Preferences::default()
+                },
+                stored.clone(),
+            )
+        };
+        let receiver = open()?;
+        let public = owner.signer.as_ref().unwrap().verifying_key();
+        receiver.remember_public(public.as_bytes())?;
+        let entries = (0..260)
+            .map(|n| sign_file(&owner, n, 2))
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &entries {
+            receiver.key.verify_entry(Some(&public), entry)?;
+        }
+        // Persist a live unselected file to create a real owned placeholder.
+        assert!(receiver.index_unselected(&sign_file(&owner, 128, 1)?)?);
+        let sqlite = SqliteStore::open(state.path())?;
+        for n in [0, 128, 999] {
+            let name = format!("entry-{n:04}");
+            sqlite.put_partial(
+                "test",
+                &FileRow {
+                    path: name.into_bytes(),
+                    entry: encode(&sign_file(&owner, n, 1)?),
+                    stamp: None,
+                    info: Some(vec![0]),
+                },
+            )?;
+        }
+        let marker = share.path().join("entry-0128.rsls");
+        assert!(marker.is_file());
+        assert_eq!(receiver.apply_absent_tombstones(&entries)?, 128);
+        assert_eq!(sqlite.files("test")?.len(), 129);
+        assert!(sqlite.partial_entry("test", b"entry-0000")?.is_none());
+
+        db.execute_batch(
+            "CREATE TRIGGER fail_batch BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'entry-0129'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )?;
+        assert!(receiver.apply_absent_tombstones(&entries[128..]).is_err());
+        assert_eq!(sqlite.files("test")?.len(), 129);
+        assert_eq!(
+            receiver.index.lock().unwrap().entries[&vec![b"entry-0128".to_vec()]]
+                .entry
+                .data("sig")?,
+            sign_file(&owner, 128, 1)?.data("sig")?,
+        );
+        assert!(sqlite.partial_entry("test", b"entry-0128")?.is_some());
+        assert!(marker.is_file());
+        drop(receiver);
+
+        db.execute_batch("DROP TRIGGER fail_batch")?;
+        let receiver = open()?;
+        // Retry the whole manifest. Already durable tombstones are skipped.
+        let mut offset = 0;
+        while offset < entries.len() {
+            let consumed = receiver.apply_absent_tombstones(&entries[offset..])?;
+            assert!((1..=128).contains(&consumed));
+            offset += consumed;
+        }
+        assert!(sqlite.partial_entry("test", b"entry-0128")?.is_none());
+        assert!(sqlite.partial_entry("test", b"entry-0999")?.is_some());
+        assert!(!marker.exists());
+        drop(receiver);
+        let reopened = open()?;
+        let signed: Vec<_> = reopened
+            .index
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .map(|r| r.entry.clone())
+            .collect();
+        assert_eq!(signed, entries);
         Ok(())
     }
 }

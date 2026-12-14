@@ -177,17 +177,52 @@ impl Folder {
         }
     }
 
+    pub(super) fn remove_deleted_placeholder(&self, path: &RelativePath) {
+        let _ = self.remove_owned_marker(&marker_name(path));
+    }
+
     pub(crate) fn refresh_markers(&self, cleanup: bool) -> Result<()> {
         let index = self.index.lock().unwrap();
         self.placeholders(&index, cleanup)
     }
 
     pub(super) fn placeholders(&self, index: &Index, cleanup: bool) -> Result<()> {
+        self.placeholders_for(index, cleanup, index.entries.values())
+    }
+
+    pub(super) fn refresh_path_marker(&self, index: &Index, path: &RelativePath) -> Result<()> {
+        let primary = self.key.wire_path(path);
+        let mut base = path.clone();
+        let collision = base
+            .last_mut()
+            .and_then(|name| {
+                let stem = name.strip_suffix(SUFFIX)?;
+                if !super::safe_component(stem) {
+                    return None;
+                }
+                name.truncate(stem.len());
+                Some(())
+            })
+            .map(|()| self.key.wire_path(&base));
+        let candidates = std::iter::once(primary).chain(collision);
+        self.placeholders_for(
+            index,
+            false,
+            candidates.filter_map(|wire| index.entries.get(&wire)),
+        )
+    }
+
+    fn placeholders_for<'a>(
+        &self,
+        index: &Index,
+        cleanup: bool,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Result<()> {
         let preferences = self.preferences();
         let enable = !cleanup && preferences.selective && preferences.placeholders;
         let root = OpenDirectory::root(&self.root)?;
         let rules = IgnoreRules::read(&root)?;
-        for record in index.entries.values() {
+        for record in records {
             let logical = self.key.logical(record.entry.field("main")?)?;
             let kind = logical.num("type")?;
             if kind == 5 {
@@ -357,8 +392,9 @@ impl Folder {
         let mut plan = plan;
         // Availability describes the local copy and is not part of the signature.
         plan.entry.put("have", int(0));
+        let path = plan.disk_path.clone();
         self.record(&mut index, plan, None, None)?;
-        self.placeholders(&index, false)?;
+        self.refresh_path_marker(&index, &path)?;
         Ok(true)
     }
 }
