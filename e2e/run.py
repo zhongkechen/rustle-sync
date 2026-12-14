@@ -4,12 +4,14 @@
 """Run E2E features against selected target and peer implementations."""
 
 import argparse
+import faulthandler
 from contextlib import nullcontext
 from fnmatch import fnmatchcase
 from importlib import import_module
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 
 from client_adapters import CommandAdapter, RustleAdapter
@@ -17,6 +19,7 @@ from compat import command_prefix
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
 from suites import build_suite
+from sync_scenarios import progress, test_start
 from test_catalog import CatalogTests, method_name
 
 
@@ -43,6 +46,25 @@ def select_workflows(profile):
     return tasks
 
 
+class VerboseResult(unittest.TextTestResult):
+    """Flush a complete line before setup, and keep watching through cleanup."""
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.token = test_start.set(time.monotonic())
+        progress(f"START {test.id()}")
+        faulthandler.dump_traceback_later(90, repeat=True)
+
+    def stopTest(self, test):
+        faulthandler.cancel_dump_traceback_later()
+        self.stream.writeln()
+        try:
+            progress(f"END {test.id()}")
+        finally:
+            test_start.reset(self.token)
+            super().stopTest(test)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", "--version", choices=(*PROFILES, "all"), default="all",
@@ -59,6 +81,8 @@ def main(argv=None):
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
     parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
     parser.add_argument("--logs", type=Path, help="Save built-in endpoint logs to a private directory")
     for role in ("target", "peer"):
         group = parser.add_mutually_exclusive_group()
@@ -143,7 +167,9 @@ def main(argv=None):
     size = selected.countTestCases()
     context = fixture.environment() if fixture and hasattr(fixture, "environment") else nullcontext()
     with context:
-        result = unittest.TextTestRunner(verbosity=2).run(selected)
+        runner = (unittest.TextTestRunner(verbosity=1, resultclass=VerboseResult)
+                  if args.verbose else unittest.TextTestRunner(verbosity=2))
+        result = runner.run(selected)
     return int(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != size)
 
 
