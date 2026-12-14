@@ -19,7 +19,7 @@ from .advanced import AdvancedKey
 from .codec import decode, encode, sha, uint
 from .download import download_file
 from .filesystem import apply_metadata, destination, install_chunks, safe_name, safe_symlink_target
-from .manifest import manifest_entries, node_children
+from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
@@ -297,12 +297,13 @@ class PeerSession:
             verifier = self.advanced or Ed25519PublicKey.from_public_bytes(self.folder.public)
             for entry in message[b"files"]:
                 entry_path(entry, digest_size=self.folder.key.digest_size)
+                # Authenticate all ciphertext fields before interpreting encrypted metadata.
+                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
                 if self.folder.key.encrypted:
                     if not isinstance(entry[b"main"].get(b"epart"), bytes):
                         raise ValueError("Encrypted share offer is missing epart")
                     if self.folder.key.enc_key is not None:
                         self.folder.logical_main(entry[b"main"])
-                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
             # File frames can arrive while another transfer holds the folder's receive lock.
             self.offers.append((verifier, message[b"files"]))
 
@@ -405,8 +406,9 @@ def apply_entries(folder, tunnel, verifier, entries):
 def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20, sign_raw=False):
     names = sorted(node_children(tunnel, channel, (), root, hash_fn=hash_fn, digest_size=digest_size))
     entries = {}
+    budget = ManifestBudget()
     for start in range(0, len(names), 256):
-        for entry in manifest_entries(tunnel, channel, names[start:start + 256]):
+        for entry in manifest_entries(tunnel, channel, names[start:start + 256], budget=budget):
             path = entry_path(entry, digest_size=digest_size)
             if path in entries:
                 raise ValueError("Duplicate path in the peer manifest")
