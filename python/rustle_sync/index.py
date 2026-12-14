@@ -156,6 +156,62 @@ class Folder:
         self.error = ""
         self.last_sync = 0
         self.peers = {}
+        self.peer_names = {}
+        self.retired_peers = {}
+
+    def remember_peer_name(self, peer_id, raw):
+        if not isinstance(raw, bytes) or len(raw) > 256 or peer_id == self.peer_id.hex():
+            return
+        try:
+            name = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return
+        if not name or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in name):
+            return
+        with self.lock:
+            self.peer_names.pop(peer_id, None)
+            self.peer_names[peer_id] = name
+            if len(self.peer_names) > 4096:
+                del self.peer_names[next(iter(self.peer_names))]
+
+    def set_peer_endpoint(self, endpoint, state):
+        """Keep the earlier device visible if another device takes this endpoint."""
+        previous = self.peers.get(endpoint)
+        if previous and previous.get("id") and previous["id"] != state.get("id"):
+            old_id = previous["id"]
+            retired = self.retired_peers.get(old_id)
+            if retired is None or retired["lastseen"] <= previous["lastseen"]:
+                self.retired_peers.pop(old_id, None)
+                self.retired_peers[old_id] = {"address": endpoint, **previous, "online": False}
+                if len(self.retired_peers) > 4096:
+                    del self.retired_peers[next(iter(self.retired_peers))]
+        self.peers[endpoint] = state
+
+    def peer_statuses(self, *, paused=False):
+        with self.lock:
+            local = self.peer_id.hex()
+            devices = {peer_id: status.copy() for peer_id, status in self.retired_peers.items()
+                       if peer_id != local}
+            last_seen = {pid: status["lastseen"] for pid, status in devices.items()}
+            now = int(time.time())
+            for endpoint, record in self.peers.items():
+                peer_id = record.get("id")
+                if not peer_id or peer_id == local:
+                    continue
+                status = {"address": endpoint, **record}
+                # Incoming peers can use short-lived poll sessions. Keep the same
+                # five-second continuity window as the Rust roster.
+                if endpoint.startswith("incoming:") and now - status["lastseen"] < 5:
+                    status["online"] = True
+                prior = devices.get(peer_id)
+                # Prefer the endpoint that's still active, then its freshest observation.
+                if prior is None or (status["online"], status["lastseen"]) > (prior["online"], prior["lastseen"]):
+                    devices[peer_id] = status
+                last_seen[peer_id] = max(last_seen.get(peer_id, 0), status["lastseen"])
+            return [{**p, "id": pid, "name": self.peer_names.get(pid),
+                     "online": p["online"] and not paused and not self.config.paused and bool(self.config.path),
+                     "lastseen": last_seen[pid]}
+                    for pid, p in sorted(devices.items())]
 
     def configure(self, config):
         with self.lock:
