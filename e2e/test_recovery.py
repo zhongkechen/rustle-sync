@@ -5,10 +5,9 @@
 from contextlib import suppress
 from hashlib import sha1, sha256, shake_256
 from select import select
-import re
 import socket
-import stat
 from socketserver import BaseRequestHandler, ThreadingTCPServer
+from stat import S_ISREG
 import subprocess
 from threading import Thread
 
@@ -217,19 +216,34 @@ class RecoveryTests(DaemonTestCase):
         encrypted_sizes = sorted(len(data) for data in payloads.values())
 
         def replica_files():
+            return {path.relative_to(replica.share).as_posix(): path
+                    for path in replica.share.rglob("*") if path.is_file()
+                    and path.relative_to(replica.share).parts[0] != ".sync"}
+
+        def committed_replica_files():
+            rows = data(replica, "SELECT path, entry, stamp FROM files WHERE folder=?",
+                        (replica_folder["id"],))
             files = {}
-            for path in replica.share.rglob("*"):
-                if (path.relative_to(replica.share).parts[0] == ".sync"
-                        or re.fullmatch(r"\.rustle-sync-[0-9a-f]+\.tmp", path.name)):
-                    continue
-                with suppress(FileNotFoundError):
-                    metadata = path.lstat()
-                    if stat.S_ISREG(metadata.st_mode):
-                        files[path] = metadata.st_size
+            for path, raw, stamp in rows:
+                main = decode(raw)[b"main"]
+                if main[b"state"] == 1 and main[b"type"] == 1 and stamp is not None:
+                    files[path.decode("ascii")] = main.get(b"size", 0)
             return files
 
-        wait_for("ciphertext replica to contain all three files", 25,
-                 lambda: sorted(replica_files().values()) == encrypted_sizes)
+        # A staged file can already have the final length before it has been
+        # renamed and its signed record committed. Wait for both, not sizes alone.
+        def complete():
+            files = committed_replica_files()
+            try:
+                return sorted(files.values()) == encrypted_sizes and all(
+                    S_ISREG((status := (replica.share / name).stat(follow_symlinks=False)).st_mode)
+                    and status.st_size == size
+                    for name, size in files.items()
+                )
+            except FileNotFoundError:
+                return False
+
+        wait_for("all three ciphertext files committed in the replica", 25, complete)
         # Publish a new file while the ciphertext endpoint is stopped.
         replica.stop()
         delayed = "nested/offline-update.bin"
@@ -241,14 +255,7 @@ class RecoveryTests(DaemonTestCase):
         ))
         replica.start(10)
         encrypted_sizes = sorted(len(data) for data in payloads.values())
-        wait_for("restarted F endpoint to catch up", 25,
-                 lambda: sorted(replica_files().values()) == encrypted_sizes)
-        for name in payloads:
-            self.assertFalse((replica.share / name).exists())
-        ciphertext = {path: path.read_bytes() for path in replica_files()}
-        for encrypted_file in ciphertext.values():
-            self.assertNotIn(payloads["private.txt"], encrypted_file)
-        self.assertNotIn(payloads["nested/资料.bin"], ciphertext.values())
+        wait_for("restarted F endpoint to commit the offline update", 25, complete)
         source.stop()
 
         reader = self.start_node("reader", command=self.peer_command)
@@ -260,6 +267,21 @@ class RecoveryTests(DaemonTestCase):
                      lambda: path.is_file() and path.read_bytes() == payload)
         reader.stop()
         replica.stop()
+
+        def fingerprints(files):
+            return {name: (len(payload), sha256(payload).hexdigest())
+                    for name, payload in files.items()}
+
+        # Capture the immutable replica before running either offline command.
+        # Compare exact filenames as well so staging files cannot be hidden.
+        snapshot = {name: path.read_bytes() for name, path in replica_files().items()}
+        self.assertEqual(set(snapshot), set(committed_replica_files()))
+        for name in payloads:
+            self.assertNotIn(name, snapshot.keys())
+        plaintext_digest = sha256(payloads["nested/资料.bin"]).hexdigest()
+        for name, encrypted in snapshot.items():
+            self.assertFalse(payloads["private.txt"] in encrypted, name)
+            self.assertNotEqual(sha256(encrypted).hexdigest(), plaintext_digest, name)
 
         key_file = self.root / "recovery.key"
         key_file.write_text(owner["encryptsecret"])
@@ -276,6 +298,10 @@ class RecoveryTests(DaemonTestCase):
         progress("Offline decrypt: restore with read-only key (timeout=20s)")
         restored = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertEqual(restored.returncode, 0, restored.stderr)
-        self.assertEqual({path.relative_to(output).as_posix(): path.read_bytes()
-                          for path in output.rglob("*") if path.is_file()}, payloads)
-        self.assertEqual({path: path.read_bytes() for path in replica_files()}, ciphertext)
+        # A whole-file digest preserves the content check without asking
+        # unittest's difflib to format megabytes of binary data on a mismatch.
+        recovered = {path.relative_to(output).as_posix(): path.read_bytes()
+                     for path in output.rglob("*") if path.is_file()}
+        self.assertEqual(fingerprints(recovered), fingerprints(payloads), "restored files")
+        self.assertEqual(fingerprints({name: path.read_bytes() for name, path in replica_files().items()}),
+                         fingerprints(snapshot), "ciphertext changed during offline recovery")

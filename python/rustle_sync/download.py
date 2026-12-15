@@ -9,13 +9,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .codec import decode, frame, rolling_checksum, sha
-from .encrypted import decrypt_file_data, decrypt_manifest_main, encrypted_meta_hash
+from .encrypted import decrypt_file_data, decrypt_manifest_main
 from .filesystem import (
     apply_metadata, destination, ensure_directory, remove_entry, safe_name,
     safe_share_symlink, write_file, write_symlink,
 )
 from .manifest import node_children, snapshot_entries, verify_entry
-from .protocol import MAX_RECORD, StandardKey, open_share
+from .pieces import validate_metadata
+from .protocol import StandardKey, open_share
 from .resume import download_v2, download_v2_bytes
 from .streams import remove_xattr, write_xattr
 
@@ -39,21 +40,17 @@ def download_file(
     tunnel.mux(3, channel, b"\x13BitTorrent proto v3" + frame(login))
     reply = tunnel.record(channel)
     data, info = reply[b"data"], decode(reply[b"meta"])[b"info"]
+    validate_metadata(main, info, encrypted=is_encrypted, hash_fn=hash_fn, digest_size=digest_size)
     piece_size = info[b"piece length"]
-    if not 0 < piece_size <= MAX_RECORD or len(data) != info[b"length"] or len(data) != main[b"size"]:
+    if len(data) != info[b"length"]:
         raise ValueError("File size or piece length mismatch")
     parts = [data[i:i + piece_size] for i in range(0, len(data), piece_size)]
     pieces = b"".join(map(hash_fn, parts))
     if pieces != info[b"pieces"] or len(pieces) != digest_size * main[b"npieces"]:
         raise ValueError("File piece hashes did not verify against the signed manifest")
-    if is_encrypted:
-        if b"epieces" not in info or encrypted_meta_hash(info) != main[b"hash"]:
-            raise ValueError("Encrypted file metadata did not verify against the signed manifest")
-        if enc_key is not None:
-            data = decrypt_file_data(data, info, enc_key)
-    else:
-        if hash_fn(pieces) != main[b"hash"]:
-            raise ValueError("File piece hashes did not verify against the signed manifest")
+    if is_encrypted and enc_key is not None:
+        data = decrypt_file_data(data, info, enc_key)
+    elif not is_encrypted and b"rp" in info:
         checksums = b"".join(map(rolling_checksum, parts))
         if checksums != info[b"rp"]:
             raise ValueError("Rolling piece checksums differ")

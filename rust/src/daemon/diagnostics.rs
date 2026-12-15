@@ -8,7 +8,10 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Condvar, Mutex,
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -18,13 +21,32 @@ use serde_json::{json, Value};
 use tiny_http::Method;
 
 use super::{
+    claim_slot,
     sqlite_store::{SqliteStore, SCHEMA},
-    Node, NotFound,
+    Node, NotFound, RequestError,
 };
 use crate::folder::now;
 
 const RETENTION: i64 = 7 * 86400;
 const LIMIT: usize = 4096;
+const EVENT_WAITERS: usize = 8;
+
+struct EventWaiter<'a>(&'a AtomicUsize);
+
+impl<'a> EventWaiter<'a> {
+    fn claim(waiters: &'a AtomicUsize) -> Result<Self> {
+        if !claim_slot(waiters, EVENT_WAITERS) {
+            return Err(RequestError(429, "too many event waiters").into());
+        }
+        Ok(Self(waiters))
+    }
+}
+
+impl Drop for EventWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Serialize, Clone)]
 struct Event {
@@ -79,6 +101,7 @@ pub(super) struct Diagnostics {
     storage: PathBuf,
     state: Mutex<Data>,
     changed: Condvar,
+    waiters: AtomicUsize,
 }
 
 impl Diagnostics {
@@ -149,6 +172,7 @@ impl Diagnostics {
                 ..Data::default()
             }),
             changed: Condvar::new(),
+            waiters: AtomicUsize::new(0),
         })
     }
 
@@ -400,6 +424,11 @@ impl Diagnostics {
             level.is_none_or(|l| matches!(l, "info" | "warning" | "error")),
             "unknown event level"
         );
+        // Both REST and legacy event routes reach this decoded-parameter
+        // handler. Reserve at most half the application pool for waiters.
+        let _waiter = (timeout != 0)
+            .then(|| EventWaiter::claim(&self.waiters))
+            .transpose()?;
         let deadline = Instant::now() + Duration::from_secs(timeout);
         let mut state = self.state.lock().unwrap();
         loop {

@@ -59,6 +59,8 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 
 Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
 
+After clearing local copies, selecting a nested file downloads that file only, even if its parent folder was excluded. Other files in that folder stay remote-only until selected.
+
 ### Show placeholders for selective downloads
 
 For a selective share, open its **Sync preferences** in the Web UI, enable **Show .rsls placeholders**, and save. A remote file such as `reports/budget.pdf` that is not on this device appears next to its intended location as `reports/budget.pdf.rsls`. Select **Download** in the Web UI to get the real file; opening the placeholder itself only shows instructions. The placeholder disappears after download and returns if you remove the local copy through selective sync. Deleting the placeholder by hand neither deletes the shared file nor cancels its download; Rustle Sync recreates it while the real file is absent. The extension does not imply compatibility with other clients’ placeholders.

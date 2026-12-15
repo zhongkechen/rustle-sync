@@ -17,7 +17,7 @@ class SelectiveEvictionTests(DaemonTestCase):
         replica = target.add("ab", owner["key"])
         target.connect(replica["id"], peer)
         route = f"folders/{replica['id']}"
-        payloads = {"first.txt": b"first file", "second.txt": b"second file"}
+        payloads = {"nested/first.txt": b"first file", "nested/second.txt": b"second file"}
 
         def has_file(node, name, content):
             try:
@@ -52,11 +52,25 @@ class SelectiveEvictionTests(DaemonTestCase):
                            selectivesync="true", clearfoldercontents="true")
         self.assertEqual(status, 200)
         files = assert_local_only_eviction("bulk-clear")
-        for name in payloads:
-            target.http("PATCH", f"{route}/files/{files[name]['id']}", {"download": True})
-        wait_for_payloads()
-        for name in payloads:
-            target.http("PATCH", f"{route}/files/{files[name]['id']}", {"download": False})
+        first, second = payloads
+        target.http("PATCH", f"{route}/files/{files[first]['id']}", {"download": True})
+
+        def check_only_first_selected():
+            wait_for("only the selected nested file", 20,
+                     lambda: has_file(target, first, payloads[first]))
+            listed = {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+            self.assertTrue(listed[first]["selectedfordownload"])
+            self.assertFalse(listed[second]["selectedfordownload"])
+            self.assertFalse((target.share / second).exists())
+            for name, data in payloads.items():
+                self.assertEqual((peer.share / name).read_bytes(), data)
+
+        check_only_first_selected()
+        target.stop()
+        target.start(10)
+        self.assertTrue(target.http("GET", route)["selectivesync"])
+        check_only_first_selected()
+        target.http("PATCH", f"{route}/files/{files[first]['id']}", {"download": False})
         assert_local_only_eviction("single-file-clear")
 
         target.stop()
@@ -66,3 +80,9 @@ class SelectiveEvictionTests(DaemonTestCase):
         for name in payloads:
             target.http("PATCH", f"{route}/files/{files[name]['id']}", {"download": True})
         wait_for_payloads()
+
+        # A selected parent must still honor a more specific child exclusion.
+        files = {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+        target.http("PATCH", f"{route}/files/{files['nested']['id']}", {"download": True})
+        target.http("PATCH", f"{route}/files/{files[second]['id']}", {"download": False})
+        check_only_first_selected()

@@ -562,6 +562,17 @@ impl Tree {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct RootUnavailable;
+
+impl std::fmt::Display for RootUnavailable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Shared directory identity could not be verified; restore the original mount")
+    }
+}
+
+impl std::error::Error for RootUnavailable {}
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -766,6 +777,10 @@ impl Folder {
         Ok(())
     }
 
+    pub(crate) fn registration_id(&self) -> Option<&str> {
+        self.stored.as_ref().map(|stored| stored.id.as_str())
+    }
+
     pub(crate) fn scan(&self) -> Result<()> {
         self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
     }
@@ -781,7 +796,24 @@ impl Folder {
         if !self.key.can_write() {
             return self.placeholders(&index, false);
         }
-        let root = OpenDirectory::root(&self.root)?;
+        let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
+        let identity = root.identity()?;
+        let store = self
+            .stored
+            .as_ref()
+            .map(|stored| crate::daemon::sqlite_store::SqliteStore::open(&stored.state))
+            .transpose()?;
+        let expected = match (&store, self.registration_id()) {
+            (Some(store), Some(id)) => store
+                .folder_config(id)?
+                .and_then(|config| config.get("root_identity").cloned())
+                .map(serde_json::from_value::<[u64; 2]>)
+                .transpose()?,
+            _ => None,
+        };
+        if expected.is_some_and(|previous| previous != identity) {
+            return Err(RootUnavailable.into());
+        }
         let rules = IgnoreRules::read(&root)?;
         let streams = self.stream_rules(&root)?;
         let mut scan = Scan {
@@ -791,8 +823,20 @@ impl Folder {
             index: &index,
             present: BTreeSet::new(),
             changes: BTreeMap::new(),
+            root_dev: identity[0],
+            root_witness: false,
         };
         scan.walk(&root, &mut Vec::new())?;
+        if store.is_some()
+            && expected.is_none()
+            && index
+                .entries
+                .values()
+                .any(|record| record.stamp.is_some() || record.attribute_stamp.is_some())
+            && !scan.root_witness
+        {
+            return Err(RootUnavailable.into());
+        }
         for (wire, record) in &index.entries {
             if scan.present.contains(wire)
                 || (record.stamp.is_none() && record.attribute_stamp.is_none())
@@ -822,6 +866,18 @@ impl Folder {
                     info: None,
                 },
             );
+        }
+        if OpenDirectory::root(&self.root)
+            .context(RootUnavailable)?
+            .identity()?
+            != identity
+        {
+            return Err(RootUnavailable.into());
+        }
+        if expected.is_none() {
+            if let (Some(mut store), Some(id)) = (store, self.registration_id()) {
+                store.bind_root_identity(id, identity)?;
+            }
         }
         if !scan.changes.is_empty() {
             let mut next = index.clone();
@@ -1419,6 +1475,11 @@ impl OpenDirectory {
         ))
     }
 
+    fn identity(&self) -> Result<[u64; 2]> {
+        let metadata = self.0.metadata().context(RootUnavailable)?;
+        Ok([metadata.dev(), metadata.ino()])
+    }
+
     pub(crate) fn child(&self, name: &[u8], create: bool) -> Result<Self> {
         let name = OsStr::from_bytes(name);
         if create {
@@ -1671,6 +1732,8 @@ struct Scan<'a> {
     index: &'a Index,
     present: BTreeSet<RelativePath>,
     changes: BTreeMap<RelativePath, Record>,
+    root_dev: u64,
+    root_witness: bool,
 }
 
 impl Scan<'_> {
@@ -1715,6 +1778,13 @@ impl Scan<'_> {
         }
         let previous = self.index.entries.get(&wire);
         let current = stamp(&status);
+        if current.dev == self.root_dev
+            && previous
+                .and_then(|record| record.stamp)
+                .is_some_and(|prior| prior.dev == current.dev && prior.ino == current.ino)
+        {
+            self.root_witness = true;
+        }
         if self.index.migration_baselines.get(&wire) == Some(&current) {
             return Ok(());
         }

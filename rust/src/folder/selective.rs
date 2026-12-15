@@ -224,15 +224,21 @@ impl Folder {
     }
 
     pub(super) fn wanted(&self, index: &Index, path: &[Vec<u8>]) -> bool {
-        !self.preferences().selective
-            || index
-                .selected
-                .iter()
-                .any(|include| path.starts_with(include))
-                && !index
-                    .excluded
-                    .iter()
-                    .any(|exclude| path.starts_with(exclude))
+        if !self.preferences().selective {
+            return true;
+        }
+        // A direct selection can override its parent's exclusion without
+        // opting the other children in. An exclusion wins an exact tie.
+        for len in (1..=path.len()).rev() {
+            let prefix = &path[..len];
+            if index.excluded.contains(prefix) {
+                return false;
+            }
+            if index.selected.contains(prefix) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn selected(&self, path: &[Vec<u8>]) -> bool {

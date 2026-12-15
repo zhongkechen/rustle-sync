@@ -2096,17 +2096,29 @@ class Node:
                 raise ManagementError("Unknown transfer job", status=404)
             return job
 
+    def _forget_job_folder(self, job_id):
+        # Caller holds self.lock.
+        jfid = job_folder_id(job_id)
+        folder = self.job_folders.pop(job_id, None)
+        if self.watcher is not None:
+            self.watcher.forget(jfid)
+        self.next_scan.pop(jfid, None)
+        self.discoveries.pop(jfid, None)
+        self.tracker_peers.pop(jfid, None)
+        self.dht_peers.pop(jfid, None)
+        return folder
+
+    @staticmethod
+    def _cleanup_job_staging(job):
+        if job is not None and job.staging_path:
+            with suppress(OSError):
+                shutil.rmtree(job.staging_path)
+
     def _detach_job_folder(self, job_id, *, cleanup_staging=False):
         jfid = job_folder_id(job_id)
         with self.lock:
-            folder = self.job_folders.pop(job_id, None)
+            folder = self._forget_job_folder(job_id)
             job = self.transfer_jobs.get(job_id)
-            if self.watcher is not None:
-                self.watcher.forget(jfid)
-            self.next_scan.pop(jfid, None)
-            self.discoveries.pop(jfid, None)
-            self.tracker_peers.pop(jfid, None)
-            self.dht_peers.pop(jfid, None)
         if folder is not None:
             with folder.receive_lock:
                 with folder.lock:
@@ -2114,21 +2126,30 @@ class Node:
                 self.store.remove_folder(jfid)
         else:
             self.store.remove_folder(jfid)
-        if cleanup_staging and job is not None and job.staging_path:
-            staging = Path(job.staging_path)
-            if staging.exists():
-                with suppress(OSError):
-                    shutil.rmtree(staging)
+        if cleanup_staging:
+            self._cleanup_job_staging(job)
         return folder
 
     def _expire_job(self, job_id, reason=""):
         with self.lock:
-            job = self.transfer_jobs.get(job_id)
-            if job is None or job.state in (JOB_STATE_FINISHED, JOB_STATE_EXPIRED):
-                return
-            updated = replace(job, state=JOB_STATE_EXPIRED, error=reason or job.error)
-            self._save_job(updated)
-        self._detach_job_folder(job_id, cleanup_staging=True)
+            folder = self.job_folders.get(job_id)
+        # Reconciliation also takes the receive lock before taking the node
+        # lock. An in-flight delivery must finish (or be expired) before the
+        # terminal job state is visible, not deliver to a detached folder.
+        with folder.receive_lock if folder is not None else nullcontext():
+            with self.lock:
+                job = self.transfer_jobs.get(job_id)
+                if (job is None or job.state in (JOB_STATE_FINISHED, JOB_STATE_EXPIRED)
+                        or self.job_folders.get(job_id) is not folder):
+                    return
+                updated = replace(job, state=JOB_STATE_EXPIRED, error=reason or job.error)
+                self.store.put_job(job_id, updated.to_dict(), detach_folder=True)
+                if folder is not None:
+                    with folder.lock:
+                        folder.config = replace(folder.config, path=None, paused=True)
+                self._forget_job_folder(job_id)
+                self.transfer_jobs[job_id] = updated
+        self._cleanup_job_staging(job)
 
     def _reconcile_job_folder(self, job_id):
         with self.lock:
