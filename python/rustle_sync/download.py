@@ -12,7 +12,7 @@ from .codec import decode, frame, rolling_checksum, sha
 from .encrypted import decrypt_file_data, decrypt_manifest_main, encrypted_meta_hash
 from .filesystem import (
     apply_metadata, destination, ensure_directory, remove_entry, safe_name,
-    safe_symlink_target, write_file, write_symlink,
+    safe_share_symlink, write_file, write_symlink,
 )
 from .manifest import node_children, snapshot_entries, verify_entry
 from .protocol import MAX_RECORD, StandardKey, open_share
@@ -117,7 +117,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
 
         if entry_type == 3:
             target = logical[b"link"]
-            if not safe_symlink_target(target):
+            if not safe_share_symlink(output, path, target):
                 print(f"Skipped unsafe symbolic link target for {path!r}", flush=True)
                 skipped += 1
                 continue

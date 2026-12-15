@@ -22,7 +22,7 @@ use tempfile::NamedTempFile;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Dict, Value};
 use crate::crypto::{
-    path_value, random, read_path, safe_component, safe_link, RelativePath, ShareKey,
+    link_destination, path_value, random, read_path, safe_component, RelativePath, ShareKey,
 };
 use crate::transfer::{content_hash, make_info, Upload};
 use crate::wire::{Credential, PeerId};
@@ -72,7 +72,7 @@ pub(crate) fn visible_name(name: &[u8]) -> bool {
         && !name.ends_with(b".bts")
 }
 
-pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
+fn share_file_location<'a>(root: &Path, path: &'a [Vec<u8>]) -> Result<(OpenDirectory, &'a [u8])> {
     let (name, parents) = path.split_last().context("missing file name")?;
     let mut directory = OpenDirectory::root(root)?;
     for part in parents {
@@ -83,7 +83,17 @@ pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
         crate::crypto::safe_component(name),
         "unsafe source filename"
     );
+    Ok((directory, name))
+}
+
+pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
+    let (directory, name) = share_file_location(root, path)?;
     directory.open_file(name)
+}
+
+fn share_file_status(root: &Path, path: &[Vec<u8>]) -> Result<Option<Metadata>> {
+    let (directory, name) = share_file_location(root, path)?;
+    directory.status(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -989,7 +999,7 @@ impl Folder {
             || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
             || (logical.num("type")? == 3
                 && logical.num("state")? == 1
-                && !safe_link(logical.data("link")?))
+                && !safe_share_symlink(&self.root, &disk_path, logical.data("link")?)?)
         {
             return Ok(None);
         }
@@ -1122,7 +1132,7 @@ impl Folder {
 
     pub(crate) fn finish(
         &self,
-        Incoming(plan): Incoming,
+        Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
     ) -> Result<()> {
@@ -1137,6 +1147,10 @@ impl Folder {
             &self.key,
             temporary.as_file_mut(),
         )?;
+        // The last source may only have a subset. Once assembly has verified
+        // every piece, advertise our complete copy without changing signed data.
+        let count = plan.entry.field("main")?.num("npieces")?;
+        plan.entry.put("have", Value::Int(count));
         metadata(temporary.as_file(), &plan.logical, false)?;
         temporary.as_file().sync_all()?;
         let mut index = self.index.lock().unwrap();
@@ -1229,6 +1243,15 @@ impl Folder {
         };
         let status = parent.status(name)?;
         let name_os = OsStr::from_bytes(name);
+        if !deleted && kind == 3 {
+            ensure!(
+                status.as_ref().map(stamp) == plan.initial,
+                "destination changed during symlink install"
+            );
+            if !safe_share_symlink(&self.root, &plan.disk_path, plan.logical.data("link")?)? {
+                return Ok(());
+            }
+        }
         if let Some(status) = &status {
             self.archive_existing(
                 &parent,
@@ -1263,7 +1286,19 @@ impl Folder {
                     &parent.0,
                     &staged,
                 )?;
-                if let Err(error) = unix::renameat(&parent.0, &staged, &parent.0, name_os) {
+                let renamed =
+                    if plan.initial.is_none() || status.as_ref().is_some_and(Metadata::is_dir) {
+                        unix::renameat_with(
+                            &parent.0,
+                            &staged,
+                            &parent.0,
+                            name_os,
+                            unix::RenameFlags::NOREPLACE,
+                        )
+                    } else {
+                        unix::renameat(&parent.0, &staged, &parent.0, name_os)
+                    };
+                if let Err(error) = renamed {
                     let _ = unix::unlinkat(&parent.0, &staged, unix::AtFlags::empty());
                     return Err(error.into());
                 }
@@ -1296,12 +1331,23 @@ fn missing_parent(error: &anyhow::Error) -> bool {
         .is_some_and(|err| matches!(*err, rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR))
 }
 
+fn permission_denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rustix::io::Errno>()
+        .is_some_and(|err| matches!(*err, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM))
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+}
+
 fn metadata(file: &File, logical: &Value, directory: bool) -> Result<()> {
-    let mode = logical.number_or("perm", if directory { 0o755 } else { 0o644 })? as u32 & 0o777;
+    let mode =
+        u32::try_from(logical.number_or("perm", if directory { 0o755 } else { 0o644 })?)? & 0o777;
     file.set_permissions(Permissions::from_mode(if directory {
         mode | 0o700
     } else {
-        mode
+        // Keep received content readable for verification and archiving.
+        mode | 0o400
     }))?;
     modification_time(file, logical)
 }
@@ -1379,6 +1425,45 @@ impl OpenDirectory {
     }
 }
 
+/// Validate present links without following their paths in the filesystem API.
+pub(crate) fn safe_share_symlink(root: &Path, link: &[Vec<u8>], target: &[u8]) -> Result<bool> {
+    let Some(mut wanted) = link_destination(link, target) else {
+        return Ok(false);
+    };
+    'follow: for _ in 0..=40 {
+        let mut directory = OpenDirectory::root(root)?;
+        for (index, name) in wanted.iter().enumerate() {
+            let current = &wanted[..=index];
+            if current == link {
+                return Ok(false);
+            }
+            let Some(status) = directory.status(name)? else {
+                return Ok(true); // A dangling target is safe if its known prefix is confined.
+            };
+            if status.is_symlink() {
+                let next = fs::read_link(directory.path(name))?;
+                let Some(mut next) = link_destination(current, next.as_os_str().as_bytes()) else {
+                    return Ok(false);
+                };
+                next.extend_from_slice(&wanted[index + 1..]);
+                if next.len() > 32 {
+                    return Ok(false);
+                }
+                wanted = next;
+                continue 'follow;
+            }
+            if !status.is_dir() {
+                return Ok(true);
+            }
+            if index + 1 < wanted.len() {
+                directory = directory.child(name, false)?;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 struct Scan<'a> {
     streams: &'a StreamRules,
     rules: &'a IgnoreRules,
@@ -1423,7 +1508,11 @@ impl Scan<'_> {
             self.walk(&dir.child(name, false)?, path)?;
         }
         if status.is_file() {
-            self.attributes(dir, path, name)?;
+            if let Err(error) = self.attributes(dir, path, name) {
+                if !permission_denied(&error) {
+                    return Err(error);
+                }
+            }
         }
         let previous = self.index.entries.get(&wire);
         let current = stamp(&status);
@@ -1447,7 +1536,10 @@ impl Scan<'_> {
         let mut info = None;
         if status.is_symlink() {
             let target = fs::read_link(dir.path(name))?.into_os_string().into_vec();
-            if !safe_link(&target) {
+            if !matches!(
+                safe_share_symlink(&self.folder.root, path, &target),
+                Ok(true)
+            ) {
                 return Ok(());
             }
             main.put("type", int(3));
@@ -1459,8 +1551,16 @@ impl Scan<'_> {
             if status.is_file() {
                 main.put("size", int(current.size.try_into()?));
                 if current.size != 0 {
-                    let file = dir.open_file(name)?;
-                    let value = make_info(&file, current, &self.folder.key)?;
+                    let value = match dir
+                        .open_file(name)
+                        .and_then(|file| make_info(&file, current, &self.folder.key))
+                    {
+                        Ok(value) => value,
+                        // This path is present, not deleted. Continue with the
+                        // rest of the share rather than invalidating the scan.
+                        Err(error) if permission_denied(&error) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
                     main.put("hash", bytes(content_hash(&value, &self.folder.key)?));
                     main.put(
                         "npieces",

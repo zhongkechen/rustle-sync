@@ -706,7 +706,13 @@ fn read(directory: &OpenDirectory, name: &[u8]) -> Result<Option<Value>> {
         data.len() <= 65536,
         "linked device record exceeds size limit"
     );
-    Ok(Some(decode(&data)?))
+    Ok(Some(decode_device_record(&data)?))
+}
+
+fn decode_device_record(data: &[u8]) -> Result<Value> {
+    let value = decode(data)?;
+    value.map().context("invalid linked device record")?;
+    Ok(value)
 }
 
 fn write(directory: &OpenDirectory, name: &[u8], value: &Value, ignore: &[&str]) -> Result<()> {
@@ -736,6 +742,16 @@ fn write(directory: &OpenDirectory, name: &[u8], value: &Value, ignore: &[&str])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_device_records_must_be_dictionaries() -> Result<()> {
+        let record = dict([("name", bytes(b"Test device"))]);
+        assert_eq!(decode_device_record(&encode(&record))?, record);
+        for value in [int(1), bytes(b"text"), Value::List(vec![])] {
+            assert!(decode_device_record(&encode(&value)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_folder_labels_are_safe_components() {

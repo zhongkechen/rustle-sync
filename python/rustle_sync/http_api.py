@@ -335,6 +335,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 self.respond(200, value({"error": error.code, "message": str(error)}))
             else:
                 self.respond(error.status, {"status": error.status, "error": str(error)})
+        except sqlite3.Error:
+            self.respond(500, {"status": 500, "error": "Storage operation failed"})
         except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError) as error:
             self.respond(400, {"status": 400, "error": str(error)})
 
@@ -996,13 +998,17 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if len(path) == 2:
             fid, resource = path
             if resource == "invites" and self.command == "POST":
-                return service.invite(fid)
+                return service.invite(fid, params["ttl"]) if "ttl" in params else service.invite(fid)
+            if resource == "invites" and self.command == "GET":
+                return service.invites(fid)
             if resource == "requests" and self.command == "GET":
                 return service.pending(fid)
             if resource == "members" and self.command == "GET":
                 return service.members(fid)
             if resource == "members" and self.command == "POST":
                 return service.set_member(fid, params["member"], params["action"], params.get("role"))
+        if len(path) == 3 and path[1] == "invites" and self.command == "DELETE":
+            return service.revoke_invite(path[0], path[2])
         raise ManagementError("Unknown advanced share endpoint", status=404)
 
     def rest_jobs(self, tail, params):

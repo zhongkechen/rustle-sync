@@ -35,6 +35,24 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertIn("test_read_only_archive_persists_across_restart", archive)
         self.assertFalse(sync & archive)
 
+    def test_list_does_not_filter_by_implementation_name(self):
+        for options in (
+            ("--profile", "v2", "--feature", "sync", "--creators", "peer"),
+            ("--profile", "all", "--case", "test_*"),
+        ):
+            expected = self.list_cases(*options)
+            self.assertTrue(expected)
+            for target, peer in (
+                ("python3 -m rustle_sync", "/build/rustle-sync"),
+                ("/build/rustle-sync", "python3 -m rustle_sync"),
+                ("/another/target", "/another/peer"),
+            ):
+                with self.subTest(options=options, target=target, peer=peer):
+                    self.assertEqual(
+                        self.list_cases(*options, "--target", target, "--peer", peer),
+                        expected,
+                    )
+
     def test_creator_filter_does_not_drop_membership(self):
         cases = self.list_cases("--profile", "v3", "--portable", "--creators", "peer")
         self.assertEqual(len(cases), 9)

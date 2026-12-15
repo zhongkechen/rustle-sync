@@ -26,13 +26,17 @@ All routes below are under `/api/v2` and require the daemon’s management authe
 | Operation | Method and path | Request fields |
 | --- | --- | --- |
 | Create a share as owner | `POST /advanced` | `path` |
-| Create an invitation | `POST /advanced/{id}/invites` | Empty object |
+| Create an invitation | `POST /advanced/{id}/invites` | Optional `ttl` in seconds (default 24 hours, maximum 7 days); returns the link, invitation ID, and expiry |
+| List active invitations | `GET /advanced/{id}/invites` | Returns invitation IDs and expiry times, not links or protocol routing identifiers |
+| Revoke an invitation | `DELETE /advanced/{id}/invites/{invite_id}` | Does not change access for already approved members |
 | Join using an invitation | `POST /advanced` | `path` to an empty directory, `invite`; optional `address` (owner’s TCP sync address), `searchlan`, `usetracker` |
 | List local advanced shares | `GET /advanced` | Returns shares and their roles, including pending joins |
 | List approved members | `GET /advanced/{id}/members` | Owner only; returns member names, IDs, and current permissions |
 | Get a share's role | `GET /advanced/{id}` | Returns `owner`, `pending`, `denied`, `read`, `write`, or `revoked` in `role` |
 | List requests | `GET /advanced/{id}/requests` | Returns request IDs in `requests` |
 | Approve, deny, or change membership | `POST /advanced/{id}/members` | `member` ID, `action` of `approve`, `deny`, `role`, or `revoke`, and `role` of `read` or `write` for approval and role changes |
+
+Expired or revoked invitations can no longer be used to join. After upgrading, reissue any old invitations without an expiration time and any development-build invitations without a management ID. The invitation link format is unchanged. Approved members do not need to rejoin. Each share can have up to 256 active invitations and 256 pending requests; the stored membership table is limited to 4,096 identities.
 
 When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address as a known host on the other. If that client still shows pending after approval, restart it without clearing its state so it can retrieve the access certificate. The daemon persists the share identity and grants. See the [E2E adapter guide](development.md#advanced-membership-actions).
 
@@ -53,6 +57,8 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 - A/B and G/H are standard share families. For an encrypted D/E/F share, D allows reading and writing, E allows reading and decryption, and F stores and forwards ciphertext without decryption. Use F for a host that should not have plaintext access. The M key links your own devices; do not send it as a folder invitation.
 - To download only selected files, enable **Selective sync** when adding the share, then use the **Files** tab to download what you need. Removing a local copy through selective sync is different from deleting the shared file in the filesystem. With a read/write share, an ordinary deletion can propagate to other devices.
 
+Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
+
 ### Show placeholders for selective downloads
 
 For a selective share, open its **Sync preferences** in the Web UI, enable **Show .rsls placeholders**, and save. A remote file such as `reports/budget.pdf` that is not on this device appears next to its intended location as `reports/budget.pdf.rsls`. Select **Download** in the Web UI to get the real file; opening the placeholder itself only shows instructions. The placeholder disappears after download and returns if you remove the local copy through selective sync. Deleting the placeholder by hand neither deletes the shared file nor cancels its download; Rustle Sync recreates it while the real file is absent. The extension does not imply compatibility with other clients’ placeholders.
@@ -63,7 +69,7 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 
 - If a share stalls, check whether a peer is online, then use **Files** to see whether the file is unselected, waiting for a source, or downloading. Known peer addresses use peer ports, not Web UI ports. If you use Tracker or Relay, see [Hub troubleshooting](rustle-sync-hub.md#connect-daemons-to-the-hub).
 - Use the top-level pause button to pause syncing globally. To pause one share, enable **Pause this share** in its sync preferences and save. If a transfer does not restart, check both pause settings and the weekly bandwidth schedule.
-- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Before restoring an archived file, check whether the restored version will sync to other peers.
+- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Restoring an archived file requires write access. A read-only share returns HTTP 403. Check whether the restored version will sync to other peers.
 
 ### See a share's peers
 
@@ -80,6 +86,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 ## File transfers, archives, and recovery
 
 - Use the Web UI's file sending feature to create a temporary link with an expiration date without setting up a persistent share. The link grants access to the files, so share it only with intended recipients. Before receiving files, check the link, destination, and available disk space.
+- A receive link must include a positive file count (`fc`). Ask the sender to generate a new link if an older one omits it. The receiver keeps downloaded staging files if delivery fails; do not remove a failed job before recovering any files you still need.
 - When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. `sync_trash_ttl` controls archive retention in days. An archive isn't a separate backup.
 
 ## Status and diagnostics
@@ -117,6 +124,8 @@ curl -fsS http://127.0.0.1:8888/api/v2/folders
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
 
+If a SQLite error reaches the management API, the server returns HTTP 500 with `Storage operation failed`. A failed receive-job registration leaves neither an active job nor a service folder in the database.
+
 See the [management API source](../python/rustle_sync/http_api.py) for details. Responses can contain share keys, so don't paste raw responses into issues.
 
 ## Verify sync with two local nodes
@@ -149,6 +158,8 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | Large files and recovery | Distinguish ordinary downloads, reconnects, process restarts, and actual piece reuse. |
 | Discovery and relay | Distinguish known addresses, LAN discovery, Tracker, DHT, and Relay. Verify the route actually used so fallback doesn't hide a failure. |
 | Third-party clients | Record the exact version, platform, share type, and direction. Report only what you observed. |
+
+Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link.
 
 When opening an issue, include minimal reproduction steps, expected and actual results, and log excerpts with real keys, private addresses, and personal file names removed. Don't submit third-party binaries, state databases, licenses, or raw packet captures. For automated checks and adapter usage, see [development and tests](development.md).
 This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, relay, or third-party client compatibility.

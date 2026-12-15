@@ -9,7 +9,7 @@ from secrets import compare_digest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .codec import decode, encode, sha
-from .filesystem import safe_name
+from .filesystem import safe_name, validate_metadata
 
 
 _KECCAK_RC = (
@@ -393,6 +393,7 @@ def decrypt_manifest_main(wire_main: dict, enc_key: bytes) -> dict:
         raise ValueError("Encrypted share manifest is missing epart")
     plain_path = list(decrypt_path(wire_main[b"path"], enc_key))
     inner = decrypt_epart(wire_main[b"epart"], wire_main[b"time"], enc_key)
+    validate_metadata(inner.get(b"perm"), inner.get(b"mtime"))
     real_type = inner.get(b"type")
     outer_type = wire_main[b"type"]
     if real_type in (1, 3) and outer_type != 1:
