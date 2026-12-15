@@ -145,7 +145,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(len(listing["disconnectedfolders"]), 1)
 
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
-    @requires_version("v2", feature="web")
+    @requires_version("v3", feature="web")
     def test_browser_files_tree_search_and_selective_download(self):
         receiver = self.start_node("receiver")
         owner = self.start_node("owner", command=self.peer_command)
