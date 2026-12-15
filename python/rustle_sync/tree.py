@@ -23,7 +23,8 @@ def newer(left, right, *, hash_fn=sha):
     a, b = left[b"main"], right[b"main"]
     if a[b"owner"] == b[b"owner"] and a.get(b"otime", 0) and b.get(b"otime", 0):
         return a[b"otime"] > b[b"otime"]
-    if a[b"owner"] != b[b"owner"] and a[b"type"] == b[b"type"] == 1 and a[b"state"] != b[b"state"]:
+    if (a[b"time"] == b[b"time"] and a[b"owner"] != b[b"owner"]
+            and a[b"type"] == b[b"type"] == 1 and a[b"state"] != b[b"state"]):
         if a.get(b"size") == b.get(b"size") == 0 and a.get(b"perm") == b.get(b"perm"):
             return a[b"state"] == 2
     return (a[b"time"], len(a.get(b"hash", b"")), hash_fn(encode(a))) > (

@@ -21,7 +21,7 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
-from rustle_sync.pieces import PieceCache
+from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, validate_metadata
 from rustle_sync.protocol import open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
@@ -509,7 +509,7 @@ class ClientTests(unittest.TestCase):
         xattr_data = b"custom-meta-123"
         file_entry, file_leaf = signed_file(file_data, name=b"xattr.dat")
         xattr_entry, xattr_leaf = signed_xattr([b"xattr.dat", b"user.rsl_fixture"], xattr_data)
-        link_entry, link_leaf = signed_symlink([b"rel_link"], b"dir/../xattr.dat")
+        link_entry, link_leaf = signed_symlink([b"rel_link"], b"xattr.dat")
         del_link_entry, del_link_leaf = signed_symlink([b"old_link"], b"gone", state=2)
 
         file_node_hash = codec.sha(file_leaf + codec.sha(xattr_leaf))
@@ -545,7 +545,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(self.client.pull(self.folder, delete=True), 1)
 
         self.assertTrue((self.folder / "rel_link").is_symlink())
-        self.assertEqual(os.readlink(os.fsencode(self.folder / "rel_link")), b"dir/../xattr.dat")
+        self.assertEqual(os.readlink(os.fsencode(self.folder / "rel_link")), b"xattr.dat")
         self.assertFalse(stale_link.is_symlink())
         self.assertEqual(
             os.getxattr(self.folder / "xattr.dat", b"user.rsl_fixture", follow_symlinks=False),
@@ -556,7 +556,7 @@ class ClientTests(unittest.TestCase):
         link = self.folder / "rel"
         os.symlink(b"sub/target.txt", link)
         abs_link = self.folder / "abs"
-        os.symlink(b"/etc/hosts", abs_link)
+        os.symlink(self.folder / "in-share.txt", abs_link)
 
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         tunnel = Mock(peer=PEER, share=bytes(20))
@@ -805,6 +805,46 @@ class ChecksumTests(unittest.TestCase):
 
 
 class PieceCacheTests(unittest.TestCase):
+    def test_cache_metadata_persists_only_after_verification(self):
+        with TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            share = root / "share"
+            share.mkdir()
+            store = Store(root / "state")
+            stack.callback(store.close)
+            config = FolderConfig("1", READ_KEY.decode(), "fixture", str(share))
+            store.put_folder(config)
+            folder = Folder(config, store, PEER)
+            payload = b"x" * PIECE_SIZE + b"tail"
+            entry, _ = signed_file(payload)
+            info = metadata(payload)
+            validate_metadata(entry[b"main"], info)
+            mandatory = {k: v for k, v in info.items() if k != b"rp"}
+            validate_metadata(entry[b"main"], mandatory)
+            # Restrict the schema in this unit only, without constructing hostile metadata.
+            with patch("rustle_sync.pieces._PLAIN_INFO_FIELDS", frozenset(mandatory)):
+                with self.assertRaisesRegex(ValueError, "Unexpected plain piece metadata fields"):
+                    validate_metadata(entry[b"main"], info)
+
+            cache = folder.open_piece_cache(config, entry, info)
+            self.assertEqual(list(store.partial_files(config.id)), [])
+            self.assertEqual(cache.claim({0}), 0)
+            with patch.object(cache, "check_source", side_effect=SourceMetadataMismatch):
+                with self.assertRaises(SourceMetadataMismatch):
+                    folder.open_piece_cache(config, entry, info)
+                cache.release(0)
+                replacement = folder.open_piece_cache(config, entry, info)
+            self.assertIsNot(cache, replacement)
+            self.assertIsNone(cache.claim({0}))
+            self.assertEqual(list(store.partial_files(config.id)), [])
+
+            self.assertTrue(replacement.save(0, payload[:PIECE_SIZE]))
+            self.assertEqual(list(store.partial_files(config.id)), [(entry, info, None)])
+            with patch.object(replacement, "check_source", side_effect=SourceMetadataMismatch):
+                with self.assertRaises(SourceMetadataMismatch):
+                    folder.open_piece_cache(config, entry, info)
+            self.assertEqual(replacement.available(), {0})
+
     def test_old_verified_cache_is_imported_but_distinct_signatures_stay_separate(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)

@@ -3,6 +3,7 @@
 """Command-line entry point for direct standard (A/B, G/H), encrypted (D/E/F), and master (M) share operations."""
 
 import argparse
+import binascii
 import logging
 from pathlib import Path
 
@@ -108,6 +109,8 @@ def _build_parser():
 
     decrypt = top.add_parser("decrypt", help="Restore plaintext from a local encrypted replica")
     decrypt.add_argument("--key-file", required=True, type=Path, help="File containing the D or E share key")
+    decrypt.add_argument("--public-key-file", type=Path,
+                         help="Hex Ed25519 signing public key (required for E-key split replicas)")
     decrypt.add_argument("database", type=Path, help="Replica state directory or database (main .db for a split database)")
     decrypt.add_argument("encrypted_folder", type=Path, help="Local ciphertext folder")
     decrypt.add_argument("output", type=Path, help="New or empty output directory")
@@ -185,8 +188,11 @@ def main():
         from .decrypt import decrypt_replica
 
         try:
+            public = (binascii.unhexlify(args.public_key_file.read_bytes().strip())
+                      if args.public_key_file is not None else None)
             files, directories, links, skipped = decrypt_replica(
                 args.key_file.read_bytes(), args.database, args.encrypted_folder, args.output,
+                public_key=public,
             )
         except InvalidSignature:
             subparsers["decrypt"].exit(1, "Replica manifest signature did not verify\n")

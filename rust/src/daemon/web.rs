@@ -16,7 +16,9 @@ use tiny_http::{Header, Method, Request, Response};
 
 use crate::crypto::{random, ShareKey};
 
-use super::{decode_query, loopback_host, reply, route_request, Node, NotFound, WebUi};
+use super::{
+    decode_query, loopback_host, reply, route_request, Node, NotFound, RequestError, WebUi,
+};
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -364,7 +366,15 @@ impl Management {
                 data.to_string().into_bytes(),
                 &[],
             ),
-            Err(error) => reply(request, 400, json!(error.to_string())),
+            Err(error) if error.is::<rusqlite::Error>() => {
+                reply(request, 500, json!("Storage operation failed"))
+            }
+            Err(error) => {
+                let status = error
+                    .downcast_ref::<RequestError>()
+                    .map_or(400, |error| error.0);
+                reply(request, status, json!(error.to_string()));
+            }
         }
     }
 }

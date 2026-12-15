@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
+use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::bencode::{bytes, decode, dict, int, Value, MAX_RECORD};
@@ -21,6 +22,7 @@ pub(super) fn read(
     path: &Path,
     replica: &Path,
     key: &ShareKey,
+    public: Option<VerifyingKey>,
     mut export: impl FnMut(ReplicaEntry) -> Result<()>,
 ) -> Result<()> {
     let db = open(path)?;
@@ -32,9 +34,16 @@ pub(super) fn read(
                 && version == crate::daemon::sqlite_store::SCHEMA_VERSION,
             "unsupported Rustle Sync SQLite storage format"
         );
-        v1(&db, replica, key, &mut export)?;
+        v1(&db, replica, key, public, &mut export)?;
     } else if has_table(&db, "meta")? {
-        split(&db, path, replica, key, &mut export)?;
+        split(
+            &db,
+            path,
+            replica,
+            key,
+            public.context("split replica recovery with an E key requires --public-key-file")?,
+            &mut export,
+        )?;
     } else {
         bail!("unrecognized encrypted replica database");
     }
@@ -93,6 +102,7 @@ fn v1(
     db: &Connection,
     replica: &Path,
     key: &ShareKey,
+    public: Option<VerifyingKey>,
     export: &mut impl FnMut(ReplicaEntry) -> Result<()>,
 ) -> Result<()> {
     let mut folders = db.prepare("SELECT id, config FROM folders")?;
@@ -123,8 +133,8 @@ fn v1(
         "database must identify one matching ciphertext replica"
     );
     let id = &ids[0];
-    let public = if let Some(signer) = &key.signer {
-        signer.verifying_key()
+    let public = if let Some(public) = public {
+        public
     } else {
         let row: String = db.query_row(
             "SELECT value FROM settings WHERE name=?",
@@ -215,11 +225,76 @@ pub(crate) fn number(
     }
 }
 
+/// Reconstruct the signed wire fields from a split database row.
+/// Ciphertext-only rows already store encrypted wire paths and metadata.
+pub(crate) fn index_main(
+    row: &BTreeMap<u8, Field<'_>>,
+    path: &RelativePath,
+    ciphertext_only: bool,
+) -> Result<Value> {
+    let kind = number(row, 4, None)?;
+    ensure!((1..=5).contains(&kind), "unknown index entry type");
+    let val = |field, default| -> Result<Value> {
+        Ok(Value::Int(number(row, field, default)?.try_into()?))
+    };
+    let mut main = dict([
+        ("type", int(if kind == 4 { 1 } else { kind as usize })),
+        ("path", path_value(path)),
+        ("state", val(2, None)?),
+        ("time", val(3, None)?),
+        ("owner", bytes(value_bytes(row, 0x0b)?)),
+        ("otime", val(0x1f, Some(0))?),
+    ]);
+    if ciphertext_only {
+        main.put("epart", bytes(value_bytes(row, 0x0c)?));
+    }
+    if matches!(kind, 1 | 4 | 5) {
+        let size = val(6, Some(0))?;
+        if size.int()? != 0 {
+            main.put("hash", bytes(value_bytes(row, 7)?));
+            main.put("npieces", val(8, None)?);
+        }
+        main.put("size", size);
+    }
+    if matches!(kind, 1 | 2 | 4) {
+        main.put("perm", val(0x0a, None)?);
+    }
+    if matches!(kind, 1 | 4) && !ciphertext_only {
+        main.put(
+            "mtime",
+            val(if row.contains_key(&0x15) { 0x15 } else { 5 }, None)?,
+        );
+    }
+    if kind == 3 {
+        main.put("link", bytes(value_bytes(row, 9)?));
+    }
+    if !ciphertext_only {
+        let ctime = number(row, 0x2f, Some(u64::MAX))?;
+        if ctime != u64::MAX {
+            main.put("ctime", Value::Int(ctime.try_into()?));
+        }
+        if let Ok(tag) = value_bytes(row, 0x2d) {
+            if !tag.is_empty() {
+                main.put(
+                    "etag",
+                    bytes(tag.split(|byte| *byte == 0).next().unwrap_or_default()),
+                );
+            }
+        }
+        let write = number(row, 0x32, Some(0))? & 3;
+        if write != 0 {
+            main.put("write_times", int(write as usize));
+        }
+    }
+    Ok(main)
+}
+
 fn split(
     db: &Connection,
     path: &Path,
     replica: &Path,
     key: &ShareKey,
+    public: VerifyingKey,
     export: &mut impl FnMut(ReplicaEntry) -> Result<()>,
 ) -> Result<()> {
     let mut mark = Vec::new();
@@ -246,11 +321,6 @@ fn split(
         let sql_path: Vec<u8> = row.get(0)?;
         let raw: Vec<u8> = row.get(1)?;
         let fields_map: BTreeMap<u8, Field<'_>> = fields(&raw)?.into_iter().collect();
-        let state = number(&fields_map, 2, None)?;
-        if state == 2 {
-            continue;
-        }
-        ensure!(state == 1, "unknown replica index state");
         let mut wire: RelativePath = Vec::new();
         for (tag, field) in fields(value_bytes(&fields_map, 0x20)?)? {
             if tag == 1 {
@@ -265,12 +335,30 @@ fn split(
             wire.join(&b'/') == sql_path,
             "database path differs from encrypted index"
         );
+        ensure!(
+            matches!(number(&fields_map, 4, None)?, 1 | 2 | 4 | 5),
+            "invalid replica index entry type"
+        );
+        let main = index_main(&fields_map, &wire, true)?;
+        let entry = dict([
+            ("main", main),
+            (
+                "sig",
+                bytes(
+                    value_bytes(&fields_map, 0x0d).context("missing replica manifest signature")?,
+                ),
+            ),
+        ]);
+        key.verify(&public, &entry)
+            .context("replica manifest signature did not verify")?;
+        let main = entry.field("main")?;
+        let state = main.num("state")?;
+        if state == 2 {
+            continue;
+        }
+        ensure!(state == 1, "unknown replica index state");
         let path = decrypt_path(&wire, &encryption)?;
-        let inner = decrypt_epart(
-            value_bytes(&fields_map, 0x0c)?,
-            number(&fields_map, 3, None)? as u32,
-            &encryption,
-        )?;
+        let inner = decrypt_epart(main.data("epart")?, main.num("time")? as u32, &encryption)?;
         let kind = inner.num("type")?;
         ensure!(
             matches!(
@@ -280,7 +368,7 @@ fn split(
             "invalid replica index entry type"
         );
         let kind = if kind == 4 { 1 } else { kind as usize };
-        let size = usize::try_from(number(&fields_map, 6, Some(0))?)?;
+        let size = usize::try_from(main.number_or("size", 0)?)?;
         ensure!(size <= i64::MAX as usize, "replica file size exceeds limit");
         let mut logical = dict([
             ("path", path_value(&path)),
@@ -293,7 +381,7 @@ fn split(
             }
         }
         let info = if kind == 1 && size != 0 {
-            let digest = value_bytes(&fields_map, 7)?;
+            let digest = main.data("hash")?;
             let metadata: Vec<u8> =
                 db.query_row("SELECT data FROM meta WHERE hash=?", [digest], |row| {
                     row.get(0)
@@ -303,10 +391,7 @@ fn split(
                 "encrypted piece metadata did not verify"
             );
             logical.put("hash", bytes(digest));
-            logical.put(
-                "npieces",
-                Value::Int(number(&fields_map, 8, None)?.try_into()?),
-            );
+            logical.put("npieces", Value::Int(main.num("npieces")?));
             Some(decode(&metadata)?.field("info")?.clone())
         } else {
             None

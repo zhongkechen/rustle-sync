@@ -13,32 +13,53 @@ from .filesystem import install_chunks, open_source, write_file
 from .protocol import MAX_RECORD
 
 
+class SourceMetadataMismatch(ValueError):
+    """A source uses a different piece layout than an in-memory cache."""
+
+
+_REQUIRED_INFO_FIELDS = frozenset((b"length", b"piece length", b"pieces"))
+_PLAIN_INFO_FIELDS = _REQUIRED_INFO_FIELDS | {b"rp"}
+
+
 def validate_metadata(main, info, *, encrypted=None, hash_fn=sha, digest_size=20):
+    if not isinstance(info, dict) or not _REQUIRED_INFO_FIELDS <= info.keys():
+        raise ValueError("Missing piece metadata fields")
     size, length, hashes = info[b"length"], info[b"piece length"], info[b"pieces"]
     is_encrypted = (b"epart" in main or b"epieces" in info) if encrypted is None else bool(encrypted)
-    if (not isinstance(length, int) or not 0 < length <= MAX_RECORD
-            or size != main[b"size"] or not isinstance(hashes, bytes)):
+    if (type(length) is not int or not 0 < length <= MAX_RECORD
+            or type(size) is not int or size <= 0 or size != main[b"size"]
+            or not isinstance(hashes, bytes)):
         raise ValueError("Metadata does not match the signed file")
     if is_encrypted:
         epieces = info.get(b"epieces")
         if (not isinstance(epieces, bytes) or len(epieces) < 32 or (len(epieces) - 16) % 16 != 0
                 or encrypted_meta_hash(info) != main[b"hash"]):
             raise ValueError("Encrypted metadata does not match the signed file")
-    elif hash_fn(hashes) != main[b"hash"]:
-        raise ValueError("Metadata does not match the signed file")
+    else:
+        if info.keys() - _PLAIN_INFO_FIELDS:
+            raise ValueError("Unexpected plain piece metadata fields")
+        if hash_fn(hashes) != main[b"hash"]:
+            raise ValueError("Metadata does not match the signed file")
     count = (size + length - 1) // length
     if len(hashes) != digest_size * count or main[b"npieces"] != count:
         raise ValueError("Invalid piece count")
+    if not is_encrypted and b"rp" in info:
+        checksums = info[b"rp"]
+        if not isinstance(checksums, bytes) or len(checksums) != 4 * count:
+            raise ValueError("Invalid rolling piece checksum length")
 
 
 class PieceCache:
-    def __init__(self, directory, entry, info, *, encrypted=None, hash_fn=sha, digest_size=20, baseline=None):
+    def __init__(self, directory, entry, info, *, encrypted=None, hash_fn=sha, digest_size=20,
+                 baseline=None, on_verified=None):
         main = entry[b"main"]
         validate_metadata(main, info, encrypted=encrypted, hash_fn=hash_fn, digest_size=digest_size)
         self.directory = directory
         self.entry = entry
-        self.info = info
+        self.info = info.copy()
         self.baseline = baseline
+        self.on_verified = on_verified
+        self.retired = False
         self.hash_fn = hash_fn
         self.digest_size = digest_size
         self.encrypted = (b"epart" in main or b"epieces" in info) if encrypted is None else bool(encrypted)
@@ -57,10 +78,22 @@ class PieceCache:
             self.pieces.add(index)
 
     def check_source(self, info):
+        validate_metadata(self.entry[b"main"], info, encrypted=self.encrypted,
+                          hash_fn=self.hash_fn, digest_size=self.digest_size)
         if (
             info[b"length"], info[b"piece length"], info[b"pieces"], info.get(b"epieces"),
         ) != (self.size, self.length, self.hashes, self.info.get(b"epieces")):
-            raise ValueError("Source metadata differs from the cached version")
+            raise SourceMetadataMismatch("Source metadata differs from the cached version")
+
+    def retire_unverified(self):
+        """An idle zero-progress layout can be replaced by another valid source."""
+        with self.lock:
+            if self.pieces or self.inflight:
+                return False
+            self.retired = True
+            # These prefixes were never verified under any layout.
+            shutil.rmtree(self.directory, ignore_errors=True)
+            return True
 
     def piece_size(self, index):
         return min(self.length, self.size - index * self.length)
@@ -109,6 +142,8 @@ class PieceCache:
 
     def claim(self, remote_available, *, peer_id=None, skip=()):
         with self.lock:
+            if self.retired:
+                return None
             bad = self.bad_peers.get(peer_id, ()) if peer_id is not None else ()
             for index in range(self.count):
                 if (index in self.pieces or index in self.inflight
@@ -144,10 +179,16 @@ class PieceCache:
         if not self.matches(index, data):
             return False
         with self.lock:
+            if self.retired:
+                return False
             write_file(self.directory, (str(index).encode("ascii"),), data)
             self.pieces.add(index)
             self.inflight.discard(index)
         self.discard_prefix(index)
+        # The callback may take the folder lock, so never hold the cache lock here.
+        on_verified = self.on_verified
+        if on_verified is not None:
+            on_verified(self)
         return True
 
     def verified(self, index):
@@ -200,7 +241,7 @@ class PieceCache:
         return install_chunks(
             output, target_path, stream,
             before_replace=before_replace, compare=compare,
-            perm=meta_main.get(b"perm") if preserve_metadata else None,
+            perm=meta_main.get(b"perm", 0o644) if preserve_metadata else None,
             mtime=meta_main.get(b"mtime") if preserve_metadata else None,
         )
 

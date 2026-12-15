@@ -22,7 +22,7 @@ use tempfile::NamedTempFile;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Dict, Value};
 use crate::crypto::{
-    path_value, random, read_path, safe_component, safe_link, RelativePath, ShareKey,
+    link_destination, path_value, random, read_path, safe_component, RelativePath, ShareKey,
 };
 use crate::transfer::{content_hash, make_info, Upload};
 use crate::wire::{Credential, PeerId};
@@ -72,7 +72,7 @@ pub(crate) fn visible_name(name: &[u8]) -> bool {
         && !name.ends_with(b".bts")
 }
 
-pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
+fn share_file_location<'a>(root: &Path, path: &'a [Vec<u8>]) -> Result<(OpenDirectory, &'a [u8])> {
     let (name, parents) = path.split_last().context("missing file name")?;
     let mut directory = OpenDirectory::root(root)?;
     for part in parents {
@@ -83,7 +83,17 @@ pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
         crate::crypto::safe_component(name),
         "unsafe source filename"
     );
+    Ok((directory, name))
+}
+
+pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
+    let (directory, name) = share_file_location(root, path)?;
     directory.open_file(name)
+}
+
+fn share_file_status(root: &Path, path: &[Vec<u8>]) -> Result<Option<Metadata>> {
+    let (directory, name) = share_file_location(root, path)?;
+    directory.status(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,11 +261,8 @@ impl Index {
         let mut entries = BTreeMap::new();
         for row in value.field("entries")?.list()? {
             let entry = row.field("entry")?.clone();
-            if let Err(error) = key.verify_entry(public.as_ref(), &entry) {
-                if key.advanced.is_some() {
-                    continue;
-                }
-                return Err(error);
+            if !verify_persisted_entry(key, public.as_ref(), &entry)? {
+                continue;
             }
             let path = entry_path(&entry, key)?;
             let previous = entries.insert(
@@ -299,6 +306,21 @@ impl Index {
                 })
                 .collect::<Result<_>>()?,
         })
+    }
+}
+
+// An advanced ACL may legitimately stop authorizing previously stored entries
+// after a write grant is revoked. Never use those entries on reload, but do not
+// treat them as fatal corruption of the whole daemon volume.
+fn verify_persisted_entry(
+    key: &ShareKey,
+    public: Option<&VerifyingKey>,
+    entry: &Value,
+) -> Result<bool> {
+    match key.verify_entry(public, entry) {
+        Ok(()) => Ok(true),
+        Err(_) if key.advanced.is_some() => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -351,7 +373,8 @@ pub(crate) fn newer(left: &Value, right: &Value, key: &ShareKey) -> Result<bool>
     if a.data("owner")? == b.data("owner")? && a_counter != 0 && b_counter != 0 {
         return Ok(a_counter > b_counter);
     }
-    if a.data("owner")? != b.data("owner")?
+    if a.num("time")? == b.num("time")?
+        && a.data("owner")? != b.data("owner")?
         && a.num("type")? == 1
         && b.num("type")? == 1
         && a.num("state")? != b.num("state")?
@@ -485,6 +508,17 @@ impl Tree {
         Ok((digest, bits))
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct RootUnavailable;
+
+impl std::fmt::Display for RootUnavailable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Shared directory identity could not be verified; restore the original mount")
+    }
+}
+
+impl std::error::Error for RootUnavailable {}
 
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
@@ -694,6 +728,10 @@ impl Folder {
         Ok(())
     }
 
+    pub(crate) fn registration_id(&self) -> Option<&str> {
+        self.stored.as_ref().map(|stored| stored.id.as_str())
+    }
+
     pub(crate) fn scan(&self) -> Result<()> {
         self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
     }
@@ -709,7 +747,24 @@ impl Folder {
         if !self.key.can_write() {
             return self.placeholders(&index, false);
         }
-        let root = OpenDirectory::root(&self.root)?;
+        let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
+        let identity = root.identity()?;
+        let store = self
+            .stored
+            .as_ref()
+            .map(|stored| crate::daemon::sqlite_store::SqliteStore::open(&stored.state))
+            .transpose()?;
+        let expected = match (&store, self.registration_id()) {
+            (Some(store), Some(id)) => store
+                .folder_config(id)?
+                .and_then(|config| config.get("root_identity").cloned())
+                .map(serde_json::from_value::<[u64; 2]>)
+                .transpose()?,
+            _ => None,
+        };
+        if expected.is_some_and(|previous| previous != identity) {
+            return Err(RootUnavailable.into());
+        }
         let rules = IgnoreRules::read(&root)?;
         let streams = self.stream_rules(&root)?;
         let mut scan = Scan {
@@ -719,8 +774,20 @@ impl Folder {
             index: &index,
             present: BTreeSet::new(),
             changes: BTreeMap::new(),
+            root_dev: identity[0],
+            root_witness: false,
         };
         scan.walk(&root, &mut Vec::new())?;
+        if store.is_some()
+            && expected.is_none()
+            && index
+                .entries
+                .values()
+                .any(|record| record.stamp.is_some() || record.attribute_stamp.is_some())
+            && !scan.root_witness
+        {
+            return Err(RootUnavailable.into());
+        }
         for (wire, record) in &index.entries {
             if scan.present.contains(wire)
                 || (record.stamp.is_none() && record.attribute_stamp.is_none())
@@ -750,6 +817,18 @@ impl Folder {
                     info: None,
                 },
             );
+        }
+        if OpenDirectory::root(&self.root)
+            .context(RootUnavailable)?
+            .identity()?
+            != identity
+        {
+            return Err(RootUnavailable.into());
+        }
+        if expected.is_none() {
+            if let (Some(mut store), Some(id)) = (store, self.registration_id()) {
+                store.bind_root_identity(id, identity)?;
+            }
         }
         if !scan.changes.is_empty() {
             let mut next = index.clone();
@@ -840,12 +919,13 @@ impl Folder {
                 } else if !self.key.can_write() && entry.number_or("have", 0)? > 0 {
                     let actual = self
                         .parent(&disk_path, false)
-                        .and_then(|(parent, name)| parent.status(name))
-                        .ok()
-                        .flatten()
-                        .as_ref()
-                        .map(stamp);
-                    if actual != item.stamp {
+                        .and_then(|(parent, name)| {
+                            parent.status(name)?.as_ref().map_or(Ok(false), |status| {
+                                self.matches_observation(item, &parent, name, status)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !actual {
                         entry.put("have", int(0));
                     }
                 }
@@ -930,6 +1010,37 @@ impl Folder {
         Ok((root, name))
     }
 
+    fn matches_observation(
+        &self,
+        record: &Record,
+        parent: &OpenDirectory,
+        name: &[u8],
+        status: &Metadata,
+    ) -> Result<bool> {
+        let Some(prior) = record.stamp else {
+            return Ok(false);
+        };
+        let current = stamp(status);
+        if status.is_symlink() {
+            if (prior.dev, prior.ino) != (current.dev, current.ino) {
+                return Ok(false);
+            }
+            let logical = self.key.logical(record.entry.field("main")?)?;
+            if logical.num("type")? != 3 {
+                return Ok(false);
+            }
+            return Ok(
+                fs::read_link(parent.path(name))?.as_os_str().as_bytes() == logical.data("link")?
+            );
+        }
+        if status.is_dir() {
+            return Ok(
+                (prior.dev, prior.ino, prior.mode) == (current.dev, current.ino, current.mode)
+            );
+        }
+        Ok(prior == current)
+    }
+
     fn plan(&self, entry: &Value, index: &Index) -> Result<Option<ApplyPlan>> {
         if let Some(advanced) = &self.key.advanced {
             advanced.verify(entry)?;
@@ -944,7 +1055,7 @@ impl Folder {
             || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
             || (logical.num("type")? == 3
                 && logical.num("state")? == 1
-                && !safe_link(logical.data("link")?))
+                && !safe_share_symlink(&self.root, &disk_path, logical.data("link")?)?)
         {
             return Ok(None);
         }
@@ -959,9 +1070,18 @@ impl Folder {
         }
         let previous = index.entries.get(&wire_path);
         self.remove_owned_marker(&disk_path)?;
-        let status = match self.parent(&disk_path, false) {
-            Ok((parent, name)) => parent.status(name)?,
-            Err(error) if missing_parent(&error) => None,
+        let (status, previous_matches) = match self.parent(&disk_path, false) {
+            Ok((parent, name)) => {
+                let status = parent.status(name)?;
+                let matches = match (previous, status.as_ref()) {
+                    (Some(record), Some(status)) => {
+                        self.matches_observation(record, &parent, name, status)?
+                    }
+                    _ => false,
+                };
+                (status, matches)
+            }
+            Err(error) if missing_parent(&error) => (None, false),
             Err(error) => return Err(error),
         };
         let initial = status.as_ref().map(stamp);
@@ -980,8 +1100,13 @@ impl Folder {
                 return Ok(None);
             }
         }
+        let matches_expected = if previous.and_then(|record| record.stamp).is_some() {
+            previous_matches
+        } else {
+            initial == baseline
+        };
         if (!read_only || initial.is_some() && !self.preferences().overwrite)
-            && initial != previous.and_then(|record| record.stamp).or(baseline)
+            && !matches_expected
             && !status.as_ref().is_some_and(Metadata::is_dir)
         {
             return Ok(None);
@@ -1051,8 +1176,9 @@ impl Folder {
                 .field("path")?,
         )?;
         let (parent, name) = self.parent(&disk, false)?;
-        let actual = parent.status(name)?.as_ref().map(stamp);
-        Ok(actual.is_some() && actual == record.stamp)
+        parent.status(name)?.as_ref().map_or(Ok(false), |status| {
+            self.matches_observation(record, &parent, name, status)
+        })
     }
 
     pub(crate) fn begin(&self, entry: &Value) -> Result<Option<Incoming>> {
@@ -1062,7 +1188,7 @@ impl Folder {
 
     pub(crate) fn finish(
         &self,
-        Incoming(plan): Incoming,
+        Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
     ) -> Result<()> {
@@ -1077,6 +1203,10 @@ impl Folder {
             &self.key,
             temporary.as_file_mut(),
         )?;
+        // The last source may only have a subset. Once assembly has verified
+        // every piece, advertise our complete copy without changing signed data.
+        let count = plan.entry.field("main")?.num("npieces")?;
+        plan.entry.put("have", Value::Int(count));
         metadata(temporary.as_file(), &plan.logical, false)?;
         temporary.as_file().sync_all()?;
         let mut index = self.index.lock().unwrap();
@@ -1169,6 +1299,15 @@ impl Folder {
         };
         let status = parent.status(name)?;
         let name_os = OsStr::from_bytes(name);
+        if !deleted && kind == 3 {
+            ensure!(
+                status.as_ref().map(stamp) == plan.initial,
+                "destination changed during symlink install"
+            );
+            if !safe_share_symlink(&self.root, &plan.disk_path, plan.logical.data("link")?)? {
+                return Ok(());
+            }
+        }
         if let Some(status) = &status {
             self.archive_existing(
                 &parent,
@@ -1203,7 +1342,19 @@ impl Folder {
                     &parent.0,
                     &staged,
                 )?;
-                if let Err(error) = unix::renameat(&parent.0, &staged, &parent.0, name_os) {
+                let renamed =
+                    if plan.initial.is_none() || status.as_ref().is_some_and(Metadata::is_dir) {
+                        unix::renameat_with(
+                            &parent.0,
+                            &staged,
+                            &parent.0,
+                            name_os,
+                            unix::RenameFlags::NOREPLACE,
+                        )
+                    } else {
+                        unix::renameat(&parent.0, &staged, &parent.0, name_os)
+                    };
+                if let Err(error) = renamed {
                     let _ = unix::unlinkat(&parent.0, &staged, unix::AtFlags::empty());
                     return Err(error.into());
                 }
@@ -1236,12 +1387,23 @@ fn missing_parent(error: &anyhow::Error) -> bool {
         .is_some_and(|err| matches!(*err, rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR))
 }
 
+fn permission_denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rustix::io::Errno>()
+        .is_some_and(|err| matches!(*err, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM))
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+}
+
 fn metadata(file: &File, logical: &Value, directory: bool) -> Result<()> {
-    let mode = logical.number_or("perm", if directory { 0o755 } else { 0o644 })? as u32 & 0o777;
+    let mode =
+        u32::try_from(logical.number_or("perm", if directory { 0o755 } else { 0o644 })?)? & 0o777;
     file.set_permissions(Permissions::from_mode(if directory {
         mode | 0o700
     } else {
-        mode
+        // Keep received content readable for verification and archiving.
+        mode | 0o400
     }))?;
     modification_time(file, logical)
 }
@@ -1268,6 +1430,11 @@ impl OpenDirectory {
             )?
             .into(),
         ))
+    }
+
+    fn identity(&self) -> Result<[u64; 2]> {
+        let metadata = self.0.metadata().context(RootUnavailable)?;
+        Ok([metadata.dev(), metadata.ino()])
     }
 
     pub(crate) fn child(&self, name: &[u8], create: bool) -> Result<Self> {
@@ -1319,6 +1486,45 @@ impl OpenDirectory {
     }
 }
 
+/// Validate present links without following their paths in the filesystem API.
+pub(crate) fn safe_share_symlink(root: &Path, link: &[Vec<u8>], target: &[u8]) -> Result<bool> {
+    let Some(mut wanted) = link_destination(link, target) else {
+        return Ok(false);
+    };
+    'follow: for _ in 0..=40 {
+        let mut directory = OpenDirectory::root(root)?;
+        for (index, name) in wanted.iter().enumerate() {
+            let current = &wanted[..=index];
+            if current == link {
+                return Ok(false);
+            }
+            let Some(status) = directory.status(name)? else {
+                return Ok(true); // A dangling target is safe if its known prefix is confined.
+            };
+            if status.is_symlink() {
+                let next = fs::read_link(directory.path(name))?;
+                let Some(mut next) = link_destination(current, next.as_os_str().as_bytes()) else {
+                    return Ok(false);
+                };
+                next.extend_from_slice(&wanted[index + 1..]);
+                if next.len() > 32 {
+                    return Ok(false);
+                }
+                wanted = next;
+                continue 'follow;
+            }
+            if !status.is_dir() {
+                return Ok(true);
+            }
+            if index + 1 < wanted.len() {
+                directory = directory.child(name, false)?;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 struct Scan<'a> {
     streams: &'a StreamRules,
     rules: &'a IgnoreRules,
@@ -1326,6 +1532,8 @@ struct Scan<'a> {
     index: &'a Index,
     present: BTreeSet<RelativePath>,
     changes: BTreeMap<RelativePath, Record>,
+    root_dev: u64,
+    root_witness: bool,
 }
 
 impl Scan<'_> {
@@ -1363,19 +1571,28 @@ impl Scan<'_> {
             self.walk(&dir.child(name, false)?, path)?;
         }
         if status.is_file() {
-            self.attributes(dir, path, name)?;
+            if let Err(error) = self.attributes(dir, path, name) {
+                if !permission_denied(&error) {
+                    return Err(error);
+                }
+            }
         }
         let previous = self.index.entries.get(&wire);
         let current = stamp(&status);
+        if current.dev == self.root_dev
+            && previous
+                .and_then(|record| record.stamp)
+                .is_some_and(|prior| prior.dev == current.dev && prior.ino == current.ino)
+        {
+            self.root_witness = true;
+        }
         if self.index.migration_baselines.get(&wire) == Some(&current) {
             return Ok(());
         }
-        if let Some(prior) = previous.and_then(|item| item.stamp) {
-            if prior == current
-                || (status.is_dir()
-                    && prior.mode == current.mode
-                    && prior.dev == current.dev
-                    && prior.ino == current.ino)
+        if let Some(record) = previous {
+            if self
+                .folder
+                .matches_observation(record, dir, name, &status)?
             {
                 return Ok(());
             }
@@ -1389,7 +1606,10 @@ impl Scan<'_> {
         let mut info = None;
         if status.is_symlink() {
             let target = fs::read_link(dir.path(name))?.into_os_string().into_vec();
-            if !safe_link(&target) {
+            if !matches!(
+                safe_share_symlink(&self.folder.root, path, &target),
+                Ok(true)
+            ) {
                 return Ok(());
             }
             main.put("type", int(3));
@@ -1401,8 +1621,16 @@ impl Scan<'_> {
             if status.is_file() {
                 main.put("size", int(current.size.try_into()?));
                 if current.size != 0 {
-                    let file = dir.open_file(name)?;
-                    let value = make_info(&file, current, &self.folder.key)?;
+                    let value = match dir
+                        .open_file(name)
+                        .and_then(|file| make_info(&file, current, &self.folder.key))
+                    {
+                        Ok(value) => value,
+                        // This path is present, not deleted. Continue with the
+                        // rest of the share rather than invalidating the scan.
+                        Err(error) if permission_denied(&error) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
                     main.put("hash", bytes(content_hash(&value, &self.folder.key)?));
                     main.put(
                         "npieces",
@@ -1547,4 +1775,40 @@ pub(crate) fn display_path(path: RelativePath) -> String {
     OsString::from_vec(path.join(&b'/'))
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod version_order_tests {
+    use super::*;
+
+    fn empty_file(owner: u8, time: usize, state: usize) -> Value {
+        dict([(
+            "main",
+            dict([
+                ("owner", bytes([owner; 20])),
+                ("time", int(time)),
+                ("type", int(1)),
+                ("state", int(state)),
+                ("size", int(0)),
+                ("perm", int(0o644)),
+            ]),
+        )])
+    }
+
+    #[test]
+    fn zero_length_deletion_only_wins_at_equal_time_or_when_newer() -> Result<()> {
+        let key = ShareKey::generate(Some(2), None)?;
+        let delete = empty_file(1, 20, 2);
+        let older = empty_file(2, 10, 1);
+        let simultaneous = empty_file(2, 20, 1);
+        let newer_file = empty_file(2, 30, 1);
+
+        for live in [&older, &simultaneous] {
+            assert!(newer(&delete, live, &key)?);
+            assert!(!newer(live, &delete, &key)?);
+        }
+        assert!(newer(&newer_file, &delete, &key)?);
+        assert!(!newer(&delete, &newer_file, &key)?);
+        Ok(())
+    }
 }

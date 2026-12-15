@@ -4,11 +4,12 @@
 
 import base64
 import struct
+from secrets import compare_digest
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .codec import decode, encode, sha
-from .filesystem import safe_name
+from .filesystem import safe_name, validate_metadata
 
 
 _KECCAK_RC = (
@@ -140,7 +141,7 @@ def decrypt_path(enc_parts: tuple[bytes, ...] | list[bytes], enc_key: bytes) -> 
         raise ValueError("Invalid encrypted root path component")
     iv8, ct0 = raw0[:8], raw0[8:]
     pt0 = pkcs7_unpad(aes_cbc_decrypt(ct0, enc_key, iv8 + bytes(8)))
-    if sha(pt0 + enc_key)[:8] != iv8 or not safe_name(pt0):
+    if not compare_digest(sha(pt0 + enc_key)[:8], iv8) or not safe_name(pt0):
         raise ValueError("Encrypted root path component failed verification")
     result = [pt0]
     iv_state = ct0[-16:]
@@ -231,7 +232,7 @@ def decrypt_epieces(info: dict, enc_key: bytes) -> bytes:
         raise ValueError("Invalid encrypted piece metadata (epieces)")
     iv16, ct = epieces[:16], epieces[16:]
     padded = aes_cbc_decrypt(ct, enc_key, iv16)
-    if sha(padded + enc_key)[:16] != iv16:
+    if not compare_digest(sha(padded + enc_key)[:16], iv16):
         raise ValueError("Encrypted piece metadata (epieces) failed authentication")
     pt_pieces = pkcs7_unpad(padded)
     if len(pt_pieces) != len(info[b"pieces"]):
@@ -248,7 +249,7 @@ def decrypt_file_data(ct_data: bytes, info: dict, enc_key: bytes) -> bytes:
         ct_piece = ct_data[offset:offset + piece_len]
         pt_hash = pt_pieces[20 * index:20 * (index + 1)]
         pt_piece = crypt_piece(ct_piece, enc_key, pt_hash, offset)
-        if sha(pt_piece) != pt_hash:
+        if not compare_digest(sha(pt_piece), pt_hash):
             raise ValueError("Decrypted piece hash mismatch")
         out.extend(pt_piece)
     return bytes(out)
@@ -263,10 +264,10 @@ def encrypt_file_data(pt_data: bytes, info: dict, enc_key: bytes) -> bytes:
     for index, offset in enumerate(range(0, len(pt_data), piece_len)):
         pt_piece = pt_data[offset:offset + piece_len]
         pt_hash = pt_pieces[20 * index:20 * (index + 1)]
-        if sha(pt_piece) != pt_hash:
+        if not compare_digest(sha(pt_piece), pt_hash):
             raise OSError("Plaintext data changed before encrypted transfer")
         ct_piece = crypt_piece(pt_piece, enc_key, pt_hash, offset)
-        if sha(ct_piece) != ct_pieces[20 * index:20 * (index + 1)]:
+        if not compare_digest(sha(ct_piece), ct_pieces[20 * index:20 * (index + 1)]):
             raise ValueError("Encrypted piece hash mismatch")
         out.extend(ct_piece)
     return bytes(out)
@@ -325,7 +326,8 @@ def decrypt_epart(epart: bytes, entry_time: int, enc_key: bytes) -> dict:
         raise ValueError("Invalid encrypted manifest epart")
     iv8, ct = epart[:8], epart[8:]
     raw = pkcs7_unpad(aes_cbc_decrypt(ct, enc_key, iv8 + bytes(8)))
-    if sha(raw + struct.pack("<I", entry_time & 0xFFFFFFFF) + enc_key)[:8] != iv8:
+    expected_iv = sha(raw + struct.pack("<I", entry_time & 0xFFFFFFFF) + enc_key)[:8]
+    if not compare_digest(expected_iv, iv8):
         raise ValueError("Encrypted manifest epart failed verification")
     inner = decode(raw)
     if not isinstance(inner, dict):
@@ -391,6 +393,7 @@ def decrypt_manifest_main(wire_main: dict, enc_key: bytes) -> dict:
         raise ValueError("Encrypted share manifest is missing epart")
     plain_path = list(decrypt_path(wire_main[b"path"], enc_key))
     inner = decrypt_epart(wire_main[b"epart"], wire_main[b"time"], enc_key)
+    validate_metadata(inner.get(b"perm"), inner.get(b"mtime"))
     real_type = inner.get(b"type")
     outer_type = wire_main[b"type"]
     if real_type in (1, 3) and outer_type != 1:
