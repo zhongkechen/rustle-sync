@@ -101,6 +101,12 @@ def main(argv=None):
     # Command adapters implement pair operations, not the three-node recovery fixture.
     if external:
         cases = tuple(case for case in cases if case.kind != "recovery")
+    if external or (fixture is not None and getattr(fixture, "SUPPORTS_ADVANCED_DENIAL", False) is not True):
+        # An approval-only endpoint cannot assert a durable explicit denial.
+        unavailable = tuple(case.name for case in cases if case.kind == "membership" and case.mode == "deny")
+        cases = tuple(case for case in cases if case.name not in unavailable)
+        if unavailable and not args.list and (not args.feature or "advanced" in args.feature):
+            print("Adapter does not declare advanced denial: " + ", ".join(unavailable), file=sys.stderr)
     workflows = [] if fixture is not None or external else select_workflows(args.profile)
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
     entries.extend((test_method(case).feature, case.id().rsplit(".", 1)[-1], "workflow", case)

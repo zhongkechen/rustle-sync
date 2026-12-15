@@ -50,7 +50,7 @@ class PeerRosterTests(DaemonTestCase):
             others.append((peer, peer.http("GET", "client")["peerid"], fid))
         return owner, regular["id"], separate["id"], others
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_share_peer_roster_keeps_names_and_isolates_shares(self):
         owner, fid, separate, others = self.standard_fixture()
         (laptop, pid, _), (_, second, _), (_, unnamed, _), (_, outside, _) = others
@@ -75,7 +75,7 @@ class PeerRosterTests(DaemonTestCase):
         laptop.start(10)
         wait_for("same Peer ID becomes online again", 25, named_roster)
 
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_share_peer_roster_uses_authenticated_name(self):
         owner = self.start_node("advanced-roster", device_name="Owner")
         member = self.start_node("advanced-member", command=self.peer_command, device_name="Member")
@@ -102,7 +102,7 @@ class PeerRosterTests(DaemonTestCase):
         self.assertEqual(self.roster(owner, fid)[pid]["name"], "Member")
 
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
-    @requires_version("rustle", feature="web")
+    @requires_version("v2", feature="web")
     def test_headless_chromium_peer_roster_updates_without_reopening(self):
         owner, fid, _, others = self.standard_fixture()
         (peer, pid, _), (_, second, _), (_, unnamed, _), (_, outside, _) = others

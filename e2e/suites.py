@@ -19,6 +19,8 @@ class SyncPair:
     report_initial: Callable[[bool], None] | None = None
     while_offline: Callable[[Endpoint, Callable[[], None]], None] | None = None
 
+    rescan_reader: Callable[[], None] | None = None
+
     def endpoints(self):
         if (self.target.role, self.peer.role) != ("target", "peer"):
             raise ValueError("Endpoint roles must be target and peer")
@@ -62,7 +64,8 @@ def build_suite(cases, *, open_sync=None, open_membership=None, recovery_sources
                                        while_offline=pair.while_offline, **options)
                     else:
                         reader = "target" if case.role == "peer" else "peer"
-                        run_read_only(target, peer, reader=reader, quiet_time=quiet_time, **options)
+                        run_read_only(target, peer, reader=reader, quiet_time=quiet_time,
+                                      rescan_reader=pair.rescan_reader, **options)
 
         return unittest.FunctionTestCase(check, description=f"[{case.tier}] {case.name}")
 

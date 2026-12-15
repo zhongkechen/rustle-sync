@@ -31,7 +31,7 @@ class FeatureRunnerTests(unittest.TestCase):
 
     def test_feature_and_profile_filter_are_independent(self):
         sync = {c.name for c in select_cases("v2") if c.feature == "sync"}
-        self.assertEqual(len(sync), 8)
+        self.assertEqual(len(sync), 13)
         archive = self.list_cases("--feature", "archive")
         self.assertIn("test_read_only_archive_persists_across_restart", archive)
         self.assertFalse(sync & archive)
@@ -50,8 +50,12 @@ class FeatureRunnerTests(unittest.TestCase):
         ):
             self.assertIn(case, baseline)
             self.assertNotIn(case, external)
+        self.assertIn("test_daemon_g_to_g_and_h_bidirectional_sync", baseline)
+        self.assertLess(baseline, extended)
+        self.assertEqual(extended, self.list_cases("--profile", "rustle"))
+        self.assertEqual(extended, self.list_cases("--profile", "all"))
         for case in (
-            "test_daemon_g_to_g_and_h_bidirectional_sync",
+            "test_browser_imports_and_reports_selective_sync",
             "test_dht_only_discovery_transfers_without_known_hosts",
         ):
             self.assertNotIn(case, baseline)
@@ -90,6 +94,22 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertIn("ab-read-write-target-creates", cases)
         self.assertEqual(peer_only, {case for case in cases if case.endswith("-peer-creates")})
 
+    def test_explicit_advanced_denial_capability(self):
+        denied = {"advanced-target-denies", "advanced-peer-denies"}
+        owns = {"advanced-target-owns", "advanced-peer-owns"}
+        self.assertTrue(denied <= self.list_cases("--profile", "v3", "--feature", "advanced"))
+        self.assertEqual(self.list_cases("--profile", "v3", "--feature", "advanced",
+                                         "--peer-adapter", "third-party"), owns)
+        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace()}):
+            args = ("--profile", "v3", "--fixture-module", "catalog_fixture")
+            self.assertEqual(self.list_cases(*args, "--feature", "advanced"), owns)
+            with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+                main([*args, "--case", "*-denies", "--list"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("no cases match", output.getvalue())
+        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace(SUPPORTS_ADVANCED_DENIAL=True)}):
+            self.assertEqual(self.list_cases(*args, "--feature", "advanced"), owns | denied)
+
     def test_obsolete_switches_are_rejected(self):
         for flag in ("--require-all", "--version", "--creators"):
             with self.subTest(flag=flag), redirect_stderr(StringIO()) as output, \
@@ -103,7 +123,7 @@ class FeatureRunnerTests(unittest.TestCase):
         cases = {
             "test_linked_device_disk_contract_and_restart": {"restart": target, "owner": peer},
             "test_ciphertext_replica_disk_contract_and_restart": {"restart": target, "owner": peer},
-            "test_lan_discovery_syncs_without_known_hosts": {"lan-sender": peer, "lan-receiver": target},
+            "lan_discovery_contract": {"target": target, "peer": peer},
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker": {
                 "tracker-sender": peer, "tracker-receiver": target,
             },
@@ -130,7 +150,7 @@ class FeatureRunnerTests(unittest.TestCase):
 
     def test_explicit_empty_selection_fails(self):
         result = subprocess.run([sys.executable, str(DIR / "run.py"), "--profile", "v2",
-                                 "--feature", "archive", "--list"], capture_output=True, text=True)
+                                 "--feature", "advanced", "--list"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("no cases for feature", result.stderr)
 

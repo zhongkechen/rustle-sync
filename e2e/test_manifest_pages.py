@@ -61,7 +61,7 @@ def saved_index(receiver, fid):
 class ManifestPageTests(DaemonTestCase):
     port_pairs = 4
 
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync")
     def test_large_standard_share_index_from_peer(self):
         owner = self.make_node("owner", command=self.peer_command)
         read_key, paths = create_share(owner)
@@ -72,7 +72,7 @@ class ManifestPageTests(DaemonTestCase):
                  lambda: {raw.decode() for raw, _ in saved_index(receiver, fid)} == want)
         self.assertFalse(any((receiver.share / path).is_file() for path in paths))
 
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync")
     def test_large_signed_manifest_pages(self):
         # Stock peers batch at 256; only this sender's test fixture forces wider pages.
         directory = str(Path(__file__).resolve().parent)

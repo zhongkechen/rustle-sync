@@ -83,10 +83,10 @@ class MountSafetyTests(DaemonTestCase):
         (owner.share / filename).unlink()
         wait_for("real deletion on restored root to reach peer", 12, lambda: not received.exists())
 
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_empty_replacement_root_does_not_publish_deletions_even_after_restart(self):
         self.mount_replacement(legacy=False)
 
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_legacy_volume_does_not_bind_an_empty_replacement_root(self):
         self.mount_replacement(legacy=True)

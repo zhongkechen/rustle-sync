@@ -10,7 +10,7 @@ from sync_scenarios import wait_for
 
 
 class InvitationLifecycleTests(DaemonTestCase):
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_invitation_expiry_and_revocation_survive_handoff(self):
         owner = self.start_node("lifecycle-owner")
         fid = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
