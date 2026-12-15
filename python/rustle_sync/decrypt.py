@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .codec import decode, sha
 from .encrypted import crypt_piece_slice, decrypt_epart, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash
-from .filesystem import open_source, safe_path, safe_symlink_target
+from .filesystem import link_destination, open_source, safe_path, safe_share_symlink, safe_symlink_target
 from .protocol import MAX_RECORD, StandardKey
 from .tree import is_sync_path
 
@@ -41,7 +41,7 @@ def _has_table(db, name):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def _rustle_entries(db, key, replica):
+def _rustle_entries(db, key, replica, public):
     folders = []
     for folder_id, raw in db.execute("SELECT id, config FROM folders"):
         config = json.loads(raw)
@@ -53,7 +53,6 @@ def _rustle_entries(db, key, replica):
     if len(choices) != 1:
         raise ValueError("Database must identify one matching ciphertext-only F replica")
     folder_id = choices[0]
-    public = key.public
     if public is None:
         row = db.execute("SELECT value FROM settings WHERE name=?", (f"public:{folder_id}",)).fetchone()
         if row is not None:
@@ -97,7 +96,37 @@ def _index_fields(blob):
         i += size
 
 
-def _reference_entries(db, db_path, key, replica):
+def _index_main(row, path, *, ciphertext_only):
+    kind = row[4]
+    main = {b"type": 1 if kind == 4 else kind, b"path": list(path), b"state": row[2],
+            b"time": row[3], b"owner": row[0x0B], b"otime": row.get(0x1F, 0)}
+    if ciphertext_only:
+        main[b"epart"] = row[0x0C]
+    if kind in (1, 4, 5):
+        size = row.get(6, 0)
+        main[b"size"] = size
+        if size:
+            main.update({b"hash": row[7], b"npieces": row[8]})
+    if kind in (1, 2, 4):
+        main[b"perm"] = row[0x0A]
+    if kind in (1, 4) and not ciphertext_only:
+        main[b"mtime"] = row[0x15] if 0x15 in row else row[5]
+    if kind == 3:
+        main[b"link"] = row[9]
+    if not ciphertext_only:
+        if row.get(0x2F, 2**64 - 1) != 2**64 - 1:
+            main[b"ctime"] = row[0x2F]
+        if row.get(0x2D):
+            main[b"etag"] = row[0x2D].split(b"\0", 1)[0]
+        if row.get(0x32, 0) & 3:
+            main[b"write_times"] = row[0x32] & 3
+    return main
+
+
+def _reference_entries(db, db_path, key, replica, public):
+    if public is None:
+        raise ValueError("Split replica recovery with an E key requires --public-key-file")
+    verifier = Ed25519PublicKey.from_public_bytes(public)
     with open_source(replica, (b".sync", b"ID")) as identity:
         mark = identity.read(29)
     if len(mark) != 28 or mark[:20] != key.share:
@@ -107,33 +136,38 @@ def _reference_entries(db, db_path, key, replica):
     with closing(_read_database(db_path.with_suffix(".files.db"))) as index:
         for sql_path, raw in index.execute("SELECT CAST(path AS BLOB), data FROM files"):
             row = dict(_index_fields(raw))
-            if row.get(2) == 2:
-                continue
-            if row.get(2) != 1:
-                raise ValueError("Unknown encrypted replica index state")
             wire = tuple(part for tag, part in _index_fields(row[0x20]) if tag == 1)
             wire = safe_path(wire)
-            if b"/".join(wire) != sql_path:
-                raise ValueError("Encrypted index path does not match the database path")
+            if b"/".join(wire) != sql_path or row[4] not in (1, 2, 4, 5):
+                raise ValueError("Incompatible encrypted index path or type")
+            main = _index_main(row, wire, ciphertext_only=True)
+            signature = row.get(0x0D)
+            if not isinstance(signature, bytes) or len(signature) != 64:
+                raise ValueError("Replica manifest signature is missing or malformed")
+            key.verify_manifest(verifier, signature, main)
+            if main[b"state"] == 2:
+                continue
+            if main[b"state"] != 1:
+                raise ValueError("Unknown encrypted replica index state")
             path = decrypt_path(wire, key.enc_key)
-            inner = decrypt_epart(row[0x0C], row[0x03], key.enc_key)
+            inner = decrypt_epart(main[b"epart"], main[b"time"], key.enc_key)
             kind = inner[b"type"]
             # Older index rows represent both masked symlinks and empty files as type 4.
             if (row[4], kind) not in {(1, 1), (2, 2), (4, 1), (4, 3), (4, 4), (5, 5)}:
                 raise ValueError("Encrypted representation disagrees with the index entry")
             if kind == 4:
                 kind = 1
-            size = row.get(6, 0)
+            size = main.get(b"size", 0)
             logical = {b"path": path, b"type": kind, b"size": size,
                        b"mtime": inner.get(b"mtime"), b"link": inner.get(b"link")}
             info = None
             if kind == 1 and size:
-                digest = row[7]
+                digest = main[b"hash"]
                 meta = db.execute("SELECT data FROM meta WHERE hash=?", (digest,)).fetchone()
                 if meta is None or sha(meta[0]) != digest:
                     raise ValueError("Missing or damaged encrypted piece metadata")
                 logical[b"hash"] = digest
-                logical[b"npieces"] = row[8]
+                logical[b"npieces"] = main[b"npieces"]
                 info = decode(meta[0])[b"info"]
             yield wire, logical, info
 
@@ -200,7 +234,9 @@ def _export(entries, key, replica, stage):
             link = logical.get(b"link")
             if not safe_symlink_target(link):
                 raise ValueError("Unsafe decrypted symbolic link")
-            links.append((target, os.fsdecode(link)))
+            if link_destination(path, link) is None:
+                raise ValueError("Decrypted symbolic link would point outside the restored directory")
+            links.append((path, target, link))
         elif kind == 1:
             with open_source(replica, wire) as src, target.open("xb") as dst:
                 os.fchmod(dst.fileno(), 0o600)
@@ -210,10 +246,10 @@ def _export(entries, key, replica, stage):
             count += 1
         else:
             raise ValueError("Unsupported decrypted entry")
-    for target, link in links:
-        target.symlink_to(link)
-    for target, link in links:
-        if not (target.parent / link).resolve().is_relative_to(stage):
+    for _, target, link in links:
+        target.symlink_to(os.fsdecode(link))
+    for path, _, link in links:
+        if not safe_share_symlink(stage, path, link):
             raise ValueError("Decrypted symbolic link would point outside the restored directory")
     for directory, mtime in sorted(directories, key=lambda item: -len(item[0].parts)):
         _mtime(directory, mtime)
@@ -225,7 +261,7 @@ def _mtime(path, mtime):
         os.utime(path, (mtime, mtime), follow_symlinks=False)
 
 
-def decrypt_replica(secret, database, encrypted_folder, output):
+def decrypt_replica(secret, database, encrypted_folder, output, *, public_key=None):
     """Restore a local stopped replica into a new or empty directory."""
     try:
         key = StandardKey(secret)
@@ -233,6 +269,9 @@ def decrypt_replica(secret, database, encrypted_folder, output):
         raise ValueError("Expected a valid D or E share key") from None
     if key.kind not in ("D", "E"):
         raise ValueError("Offline decryption requires a D or E share key; an F key cannot decrypt")
+    if public_key is not None and not key.verify_public(public_key):
+        raise ValueError("Public signing key does not match the replica share key")
+    public = key.public or public_key
     database = Path(database).resolve()
     if database.is_dir():
         database = (database / "rustle-sync.sqlite3").resolve()
@@ -247,9 +286,9 @@ def decrypt_replica(secret, database, encrypted_folder, output):
         raise ValueError("Output directory must be new or empty")
     with closing(_read_database(database)) as db:
         if _has_table(db, "folders") and _has_table(db, "files"):
-            entries = _rustle_entries(db, key, replica)
+            entries = _rustle_entries(db, key, replica, public)
         elif _has_table(db, "meta"):
-            entries = _reference_entries(db, database, key, replica)
+            entries = _reference_entries(db, database, key, replica, public)
         else:
             raise ValueError("Unrecognized encrypted replica database")
         with TemporaryDirectory(prefix=".rustle-restore-", dir=output.parent) as scratch:

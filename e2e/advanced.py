@@ -111,3 +111,40 @@ def run_advanced(owner, member, *, timeout, quiet_time):
     absent_through(member, owner, "revoked-new-content.txt", quiet_time)
     require(equal_file(member, "approved.txt", before), "Revocation erased the local copy")
     require(equal_file(owner, "member-wrote.bin", written), "Revocation erased previously accepted content")
+
+
+def run_advanced_denial(owner, member, *, timeout, quiet_time):
+    """Deny an ordinary request and confirm the outcome survives restart."""
+    owner.start(timeout)
+    member.start(timeout)
+    own = field(owner.control("advanced_create"), "id")
+    token = field(owner.control("advanced_invite", id=own, role="read",
+                                require_approval=True), "invite")
+    joined = field(member.control("advanced_join", invite=token, peer_host=LOOPBACK,
+                                  remote_port=owner.peer_port), "id")
+
+    def pending_requests():
+        result = owner.control("advanced_pending", id=own)
+        requests = result.get("requests") if isinstance(result, dict) else None
+        require(isinstance(requests, list) and len(requests) <= 1,
+                "Unexpected pending request set")
+        return requests
+
+    def role_is(expected):
+        return field(member.control("advanced_state", id=joined), "role") == expected
+
+    wait_for("owner to see the pending membership", timeout, pending_requests)
+    wait_for("member status to become pending", timeout, lambda: role_is("pending"))
+    request_id = field(pending_requests()[0], "id")
+    result = owner.control("advanced_set_member", id=own, member=request_id, action="deny")
+    require(field(result, "member") == request_id, "Denial returned the wrong member")
+    wait_for("owner to clear the pending request", timeout, lambda: not pending_requests())
+    wait_for("member to receive definitive denial", timeout, lambda: role_is("denied"))
+    member.stop()
+    owner.stop()
+    owner.start(timeout)
+    member.start(timeout)
+    wait_for("member to report denial after restart", timeout, lambda: role_is("denied"))
+    require(not pending_requests(), "Denied request reappeared after restart")
+    write(owner, "denied-content.txt", b"only the owner has access\n")
+    absent_through(member, owner, "denied-content.txt", quiet_time)

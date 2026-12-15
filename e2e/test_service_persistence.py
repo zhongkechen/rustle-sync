@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 
 from disk_contract import data, decode, verify_private_keys, verify_signed_acl
@@ -14,6 +15,7 @@ from sync_scenarios import wait_for
 
 
 from fixtures import DaemonTestCase
+from http_helpers import raw_request
 from profiles import requires_version
 
 
@@ -24,8 +26,9 @@ def ciphertext(path):
 def exercise(target_command, peer_command, feature):
     with TemporaryDirectory(prefix="rustle-feature-restart-") as tmp:
         root = Path(tmp)
-        node = RustleAdapter(target_command, "restart", root / "node", *allocate_ports(2))
-        peer = RustleAdapter(peer_command, "owner", root / "peer", *allocate_ports(2))
+        ports = allocate_ports(6)
+        node = RustleAdapter(target_command, "restart", root / "node", *ports[:2])
+        peer = RustleAdapter(peer_command, "owner", root / "peer", *ports[2:4])
         readers = []
         try:
             node.start(10)
@@ -90,7 +93,7 @@ def exercise(target_command, peer_command, feature):
             else:
                 peer.stop()
                 node.start(10)
-                reader = RustleAdapter(peer_command, "reader", root / "reader", *allocate_ports(2))
+                reader = RustleAdapter(peer_command, "reader", root / "reader", *ports[4:])
                 readers.append(reader)
                 reader.start(10)
                 joined = reader.add("def", master["rosecret"])
@@ -106,8 +109,9 @@ def exercise(target_command, peer_command, feature):
 def exercise_jobs(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-job-restart-") as tmp:
         root = Path(tmp)
-        sender = RustleAdapter(target_command, "sender", root / "sender", *allocate_ports(2))
-        receiver = RustleAdapter(peer_command, "receiver", root / "receiver", *allocate_ports(2))
+        ports = allocate_ports(4)
+        sender = RustleAdapter(target_command, "sender", root / "sender", *ports[:2])
+        receiver = RustleAdapter(peer_command, "receiver", root / "receiver", *ports[2:])
         payload = b"job survives restart" * 4096
         try:
             sender.start(10)
@@ -172,9 +176,12 @@ def exercise_jobs(target_command, peer_command):
 def exercise_advanced(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-advanced-restart-") as tmp:
         root = Path(tmp)
-        owner = RustleAdapter(target_command, "owner", root / "owner", *allocate_ports(2))
-        member = RustleAdapter(peer_command, "member", root / "member", *allocate_ports(2))
-        denied = RustleAdapter(peer_command, "denied", root / "denied", *allocate_ports(2))
+        # Reserve every fixture port together so no restarted daemon can
+        # masquerade as another fixture under a recycled loopback address.
+        ports = allocate_ports(6)
+        owner = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
+        member = RustleAdapter(peer_command, "member", root / "member", *ports[2:4])
+        denied = RustleAdapter(peer_command, "denied", root / "denied", *ports[4:])
         nodes = (owner, member, denied)
         identities = {}
         try:
@@ -258,8 +265,9 @@ def exercise_advanced(target_command, peer_command):
 def exercise_disconnected_advanced(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-disconnected-advanced-") as tmp:
         root = Path(tmp)
-        node = RustleAdapter(target_command, "owner", root / "owner", *allocate_ports(2))
-        peer = RustleAdapter(peer_command, "reader", root / "reader", *allocate_ports(2))
+        ports = allocate_ports(4)
+        node = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
+        peer = RustleAdapter(peer_command, "reader", root / "reader", *ports[2:])
         try:
             node.start(10)
             peer.start(10)
@@ -386,6 +394,18 @@ def exercise_diagnostics(target_command, peer_command):
             node.stop()
 
 class ServicePersistenceTests(DaemonTestCase):
+    @requires_version("rustle", feature="diagnostics")
+    def test_daemon_startup_reports_a_reserved_loopback_port(self):
+        with socket.socket() as listener:
+            listener.bind((LOOPBACK, 0))
+            listener.listen(1)
+            peer_port, = allocate_ports(1)
+            node = RustleAdapter(self.command, "startup-diagnostic", self.root / "startup",
+                                 peer_port, listener.getsockname()[1])
+            self.addCleanup(node.stop)
+            with self.assertRaisesRegex(RuntimeError, "loopback address already in use"):
+                node.start(10)
+
     @requires_version("rustle", feature="encrypted-replicas")
     def test_ciphertext_replica_disk_contract_and_restart(self):
         exercise(self.command, self.peer_command, "F")
@@ -393,6 +413,49 @@ class ServicePersistenceTests(DaemonTestCase):
     @requires_version("rustle", feature="devices")
     def test_linked_device_disk_contract_and_restart(self):
         exercise(self.command, self.peer_command, "master")
+
+    @requires_version("rustle", feature="devices")
+    def test_linked_device_management_preserves_records_after_restart(self):
+        target = self.start_node("target", device_name="Target device")
+        peer = self.start_node("peer", command=self.peer_command, device_name="Original device")
+        discovery = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
+        identity = peer.http("POST", "master", {"name": "Original identity", **discovery})
+        target.http("POST", "master", {
+            "secret": identity["secret"], "known_hosts": [f"{LOOPBACK}:{peer.peer_port}"],
+            **discovery,
+        })
+
+        def devices():
+            return target.http("GET", "master/devices")["devices"]
+
+        def names():
+            return {item["id"]: item["name"] for item in devices()}
+
+        wait_for("linked identity and both devices", 25, lambda:
+                 len(devices()) == 2 and target.http("GET", "master")["identity_name"] == "Original identity")
+        [other] = [item for item in devices() if not item["self"]]
+        [own] = [item for item in devices() if item["self"]]
+        self.assertEqual(other["name"], "Original device")
+        peer.stop()
+        route = f"master/devices/{other['id']}"
+        before = names()
+        for path, body in (("master", {"identity_name": ""}), (route, {"name": ""})):
+            with self.subTest(path=path):
+                status, _, _ = raw_request(target.http_port, "PATCH", f"/api/v2/{path}",
+                                           headers={"Content-Type": "application/json"}, body=json.dumps(body))
+                self.assertEqual(status, 400)
+        self.assertEqual(target.http("GET", "master")["identity_name"], "Original identity")
+        self.assertEqual(names(), before)
+
+        target.http("PATCH", "master", {"identity_name": "Renamed identity"})
+        updated = target.http("PATCH", route, {"name": "Renamed device"})
+        self.assertEqual((updated["id"], updated["name"]), (other["id"], "Renamed device"))
+        after = {own["id"]: own["name"], other["id"]: "Renamed device"}
+        self.assertEqual(names(), after)
+        target.stop()
+        target.start(10)
+        self.assertEqual(target.http("GET", "master")["identity_name"], "Renamed identity")
+        self.assertEqual(names(), after)
 
     @requires_version("rustle", feature="jobs")
     def test_transfer_job_disk_contract_and_restart(self):

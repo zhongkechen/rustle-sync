@@ -86,12 +86,16 @@ pub(crate) fn content_hash(info: &Value, key: &ShareKey) -> Result<Vec<u8>> {
     }
 }
 
+fn is_plain_info_field(name: &[u8]) -> bool {
+    matches!(name, b"length" | b"piece length" | b"pieces" | b"rp")
+}
+
 pub(crate) fn validate_info(info: &Value, entry: &Value, key: &ShareKey) -> Result<(usize, usize)> {
     let main = entry.field("main")?;
     let length = info.field("piece length")?.size()?;
     let size = info.field("length")?.size()?;
     ensure!(
-        (1..=MAX_RECORD).contains(&length) && size == main.field("size")?.size()?,
+        (1..=MAX_RECORD).contains(&length) && size > 0 && size == main.field("size")?.size()?,
         "invalid file or piece length"
     );
     let count = size.div_ceil(length);
@@ -100,6 +104,18 @@ pub(crate) fn validate_info(info: &Value, entry: &Value, key: &ShareKey) -> Resu
             && count.checked_mul(key.digest_size()) == Some(info.data("pieces")?.len()),
         "piece count differs from the signed manifest"
     );
+    if !key.encrypted() {
+        ensure!(
+            info.map()?.keys().all(|name| is_plain_info_field(name)),
+            "unexpected plain piece metadata fields"
+        );
+        if let Some(checksums) = info.get("rp") {
+            ensure!(
+                count.checked_mul(4) == Some(checksums.bytes()?.len()),
+                "invalid rolling piece checksum length"
+            );
+        }
+    }
     ensure!(
         !key.encrypted()
             || (info.data("epieces")?.len() >= 32 && (info.data("epieces")?.len() - 16) % 16 == 0),
@@ -553,9 +569,16 @@ fn download_from(
         let (info, max) = fetch_info(session, channel, &mut available)?;
         let max = session.download_chunk_size(max);
         let checked = VerifiedPieces::new(&info, entry, key)?;
-        if let Some(cache) = cache {
-            cache.metadata(entry, &info)?;
-        }
+        let mut metadata_saved = false;
+        let mut save_verified_metadata = || -> Result<()> {
+            if !metadata_saved {
+                if let Some(cache) = cache {
+                    cache.metadata(entry, &info)?;
+                    metadata_saved = true;
+                }
+            }
+            Ok(())
+        };
         if available.pieces.is_none() && entry.number_or("have", 0)? < count as i64 {
             for _ in 0..64 {
                 available.observe(&session.packet(channel)?)?;
@@ -574,6 +597,7 @@ fn download_from(
             let digest = checked.digest(index);
             if let Some(cache) = cache {
                 if cache.get(index, amount, digest, key)?.is_some() {
+                    save_verified_metadata()?;
                     continue;
                 }
             }
@@ -591,6 +615,7 @@ fn download_from(
                     continue;
                 };
                 if cache.get(index, amount, digest, key)?.is_some() {
+                    save_verified_metadata()?;
                     continue;
                 }
                 Some(claim)
@@ -637,6 +662,7 @@ fn download_from(
             if let Some(cache) = cache {
                 cache.put(index, &piece)?;
                 cache.clear_prefix(index)?;
+                save_verified_metadata()?;
             } else {
                 checked.decrypt(&mut piece, index, start)?;
                 output.write_all(&piece)?;
@@ -654,6 +680,7 @@ fn download_from(
                         incomplete = true;
                         break;
                     }
+                    save_verified_metadata()?;
                 }
             }
         }
@@ -727,6 +754,36 @@ pub(crate) fn assemble(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_info_schema_accepts_historical_metadata_with_or_without_checksums() {
+        let key = ShareKey::parse(&format!("B{}", "A".repeat(32))).unwrap();
+        let piece = b"verified historical metadata";
+        let hashes = key.hash(piece);
+        let mut info = dict([
+            ("length", int(piece.len())),
+            ("piece length", int(piece.len())),
+            ("pieces", bytes(&hashes)),
+        ]);
+        let entry = dict([(
+            "main",
+            dict([
+                ("size", int(piece.len())),
+                ("npieces", int(1)),
+                ("hash", bytes(key.hash(&hashes))),
+            ]),
+        )]);
+        assert_eq!(
+            validate_info(&info, &entry, &key).unwrap(),
+            (piece.len(), piece.len())
+        );
+        info.put("rp", bytes(rolling_checksum(piece)));
+        assert_eq!(
+            validate_info(&info, &entry, &key).unwrap(),
+            (piece.len(), piece.len())
+        );
+        assert!(!is_plain_info_field(b"extension"));
+    }
 
     #[test]
     fn file_login_matches_python_v2_and_extended_fields() {
