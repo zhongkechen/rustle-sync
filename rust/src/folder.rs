@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
-    Mutex, RwLock,
+    Arc, Mutex, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -183,6 +183,7 @@ struct Record {
 
 #[derive(Clone)]
 struct Index {
+    generation: u64,
     public: Option<VerifyingKey>,
     entries: BTreeMap<RelativePath, Record>,
     selected: BTreeSet<RelativePath>,
@@ -240,6 +241,7 @@ impl Index {
             Ok(data) => data,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Self {
+                    generation: 0,
                     public,
                     entries: BTreeMap::new(),
                     selected: BTreeSet::new(),
@@ -288,6 +290,7 @@ impl Index {
             items.iter().map(read_path).collect()
         };
         Ok(Self {
+            generation: 0,
             public,
             entries,
             selected: read_selection("selected")?,
@@ -520,6 +523,29 @@ impl std::fmt::Display for RootUnavailable {
 
 impl std::error::Error for RootUnavailable {}
 
+#[derive(PartialEq, Eq)]
+struct TreeCacheKey {
+    generation: u64,
+    acl_hash: Option<[u8; 20]>,
+    ignore_symlinks: bool,
+    ignore_digest: Option<[u8; 20]>,
+    streams_digest: Option<[u8; 20]>,
+}
+
+struct CachedTree {
+    key: TreeCacheKey,
+    tree: Arc<Tree>,
+    ro_checked: Vec<(RelativePath, RelativePath, bool)>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct PlaceholderState {
+    pub(super) generation: u64,
+    pub(super) selective: bool,
+    pub(super) placeholders: bool,
+    pub(super) ignore_digest: Option<[u8; 20]>,
+}
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -531,6 +557,8 @@ pub(crate) struct Folder {
     peer: PeerId,
     index: Mutex<Index>,
     stored: Option<StoredIndex>,
+    tree_cache: Mutex<Option<CachedTree>>,
+    placeholder_state: Mutex<Option<PlaceholderState>>,
 }
 
 struct ApplyPlan {
@@ -577,6 +605,8 @@ impl Folder {
             peer,
             index,
             stored: None,
+            tree_cache: Mutex::new(None),
+            placeholder_state: Mutex::new(None),
         })
     }
 
@@ -601,6 +631,8 @@ impl Folder {
             peer,
             index,
             stored: Some(stored),
+            tree_cache: Mutex::new(None),
+            placeholder_state: Mutex::new(None),
         })
     }
 
@@ -611,6 +643,7 @@ impl Folder {
             record.attribute_stamp = None;
         }
         index.migration_baselines.clear();
+        index.generation = index.generation.wrapping_add(1);
     }
 
     pub(crate) fn deactivate(&self) {
@@ -713,7 +746,7 @@ impl Folder {
         Ok(index.public)
     }
 
-    fn update(&self, index: &mut Index, next: Index) -> Result<()> {
+    fn update(&self, index: &mut Index, mut next: Index) -> Result<()> {
         ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
         if let Some(stored) = &self.stored {
             stored.save(&self.key, index, &next)?;
@@ -724,8 +757,48 @@ impl Folder {
                     .context("missing one-shot index path")?,
             )?;
         }
+        next.generation = index.generation.wrapping_add(1);
         *index = next;
         Ok(())
+    }
+
+    pub(super) fn record_entries(
+        &self,
+        index: &mut Index,
+        updates: Vec<(RelativePath, Record)>,
+        clear_baselines: bool,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
+        if let Some(stored) = &self.stored {
+            let changed: Vec<(&RelativePath, &Record)> = updates
+                .iter()
+                .filter(|(path, record)| index.entries.get(path) != Some(record))
+                .map(|(path, record)| (path, record))
+                .collect();
+            if !changed.is_empty() {
+                stored.save_delta(&self.key, &changed, index.public, None)?;
+            }
+            for (path, record) in updates {
+                if clear_baselines {
+                    index.migration_baselines.remove(&path);
+                }
+                index.entries.insert(path, record);
+            }
+            index.generation = index.generation.wrapping_add(1);
+            Ok(())
+        } else {
+            let mut next = index.clone();
+            for (path, record) in updates {
+                if clear_baselines {
+                    next.migration_baselines.remove(&path);
+                }
+                next.entries.insert(path, record);
+            }
+            self.update(index, next)
+        }
     }
 
     pub(crate) fn registration_id(&self) -> Option<&str> {
@@ -745,7 +818,7 @@ impl Folder {
         }
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
-            return self.placeholders(&index, false);
+            return self.reconcile_scan_markers(&index);
         }
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
         let identity = root.identity()?;
@@ -831,11 +904,10 @@ impl Folder {
             }
         }
         if !scan.changes.is_empty() {
-            let mut next = index.clone();
-            next.entries.extend(scan.changes);
-            self.update(&mut index, next)?;
+            let changes: Vec<_> = scan.changes.into_iter().collect();
+            self.record_entries(&mut index, changes, false)?;
         }
-        self.placeholders(&index, false)
+        self.reconcile_scan_markers(&index)
     }
 
     fn version(&self, main: &mut Value, previous: Option<&Record>, initial: i64) -> Result<()> {
@@ -879,9 +951,53 @@ impl Folder {
         }
     }
 
-    pub(crate) fn tree(&self) -> Result<Tree> {
+    pub(crate) fn tree(&self) -> Result<Arc<Tree>> {
         let index = self.index.lock().unwrap();
         let dir = OpenDirectory::root(&self.root)?;
+        let ignore_symlinks = self.preferences().ignore_symlinks;
+        let ignore_digest = if self.key.kind == b'F' {
+            None
+        } else {
+            sync_file_digest(&dir, b"IgnoreList")?
+        };
+        let streams_digest = if self.extended_attributes && self.key.kind != b'F' {
+            sync_file_digest(&dir, b"StreamsList")?
+        } else {
+            None
+        };
+        let partial_sources = self.partial_sources(&index)?;
+        let had_partials = !partial_sources.is_empty();
+        let key = TreeCacheKey {
+            generation: index.generation,
+            acl_hash: self.key.advanced.as_ref().map(|key| key.hash()),
+            ignore_symlinks,
+            ignore_digest,
+            streams_digest,
+        };
+        if !had_partials {
+            let cache = self.tree_cache.lock().unwrap();
+            if let Some(cached) = cache.as_ref().filter(|cached| cached.key == key) {
+                let ro_valid = cached.ro_checked.iter().all(|(wire, disk, was_actual)| {
+                    let actual = index
+                        .entries
+                        .get(wire)
+                        .and_then(|item| {
+                            self.parent(disk, false)
+                                .and_then(|(parent, name)| {
+                                    parent.status(name)?.as_ref().map_or(Ok(false), |status| {
+                                        self.matches_observation(item, &parent, name, status)
+                                    })
+                                })
+                                .ok()
+                        })
+                        .unwrap_or(false);
+                    actual == *was_actual
+                });
+                if ro_valid {
+                    return Ok(Arc::clone(&cached.tree));
+                }
+            }
+        }
         let rules = if self.key.kind == b'F' {
             IgnoreRules::default()
         } else {
@@ -889,6 +1005,8 @@ impl Folder {
         };
         let streams = self.stream_rules(&dir)?;
         let mut entries = BTreeMap::new();
+        let mut ro_checked = Vec::new();
+        let mut has_live_attributes = false;
         for (path, item) in &index.entries {
             if self
                 .key
@@ -899,7 +1017,7 @@ impl Folder {
                 continue;
             }
             let logical = self.key.logical(item.entry.field("main")?)?;
-            if logical.num("type")? == 3 && self.preferences().ignore_symlinks {
+            if logical.num("type")? == 3 && ignore_symlinks {
                 continue;
             }
             let disk_path = read_path(logical.field("path")?)?;
@@ -910,6 +1028,7 @@ impl Folder {
             {
                 let mut entry = item.entry.clone();
                 if is_attribute && entry.number_or("have", 0)? > 0 {
+                    has_live_attributes = true;
                     if self.attribute_upload(&disk_path, item).is_err() {
                         entry.put("have", int(0));
                     }
@@ -925,6 +1044,7 @@ impl Folder {
                             })
                         })
                         .unwrap_or(false);
+                    ro_checked.push((path.clone(), disk_path, actual));
                     if !actual {
                         entry.put("have", int(0));
                     }
@@ -933,7 +1053,7 @@ impl Folder {
             }
         }
         let mut partials = BTreeMap::new();
-        for (path, source) in self.partial_sources(&index)? {
+        for (path, source) in partial_sources {
             let logical = self.key.logical(source.entry.field("main")?)?;
             let disk_path = read_path(logical.field("path")?)?;
             if rules.excludes(&disk_path) || !source.have.iter().any(|present| *present) {
@@ -947,8 +1067,15 @@ impl Folder {
             partials.insert(path.clone(), source.have);
             entries.insert(path, source.entry);
         }
+        let cacheable = !had_partials && !has_live_attributes;
         let mut tree = Tree::new(entries, &self.key)?;
         tree.partials = partials;
+        let tree = Arc::new(tree);
+        *self.tree_cache.lock().unwrap() = cacheable.then(|| CachedTree {
+            key,
+            tree: Arc::clone(&tree),
+            ro_checked,
+        });
         Ok(tree)
     }
 
@@ -1042,6 +1169,15 @@ impl Folder {
     }
 
     fn plan(&self, entry: &Value, index: &Index) -> Result<Option<ApplyPlan>> {
+        self.plan_with_rules(entry, index, None)
+    }
+
+    pub(super) fn plan_with_rules(
+        &self,
+        entry: &Value,
+        index: &Index,
+        preloaded_rules: Option<&IgnoreRules>,
+    ) -> Result<Option<ApplyPlan>> {
         if let Some(advanced) = &self.key.advanced {
             advanced.verify(entry)?;
         }
@@ -1059,16 +1195,37 @@ impl Folder {
         {
             return Ok(None);
         }
-        let root = OpenDirectory::root(&self.root)?;
-        let rules = if self.key.kind == b'F' {
-            IgnoreRules::default()
-        } else {
-            IgnoreRules::read(&root)?
+        let owned_rules;
+        let rules = match preloaded_rules {
+            Some(rules) => rules,
+            None => {
+                let root = OpenDirectory::root(&self.root)?;
+                owned_rules = if self.key.kind == b'F' {
+                    IgnoreRules::default()
+                } else {
+                    IgnoreRules::read(&root)?
+                };
+                &owned_rules
+            }
         };
         if rules.excludes(&disk_path) {
             return Ok(None);
         }
         let previous = index.entries.get(&wire_path);
+        let read_only = !self.key.can_write();
+        let can_restore = if let Some(previous) = previous {
+            (read_only || previous.stamp.is_none())
+                && logical.num("state")? == 1
+                && self.wanted(index, &disk_path)
+                && entry.data("sig")? == previous.entry.data("sig")?
+        } else {
+            false
+        };
+        if let Some(previous) = previous {
+            if !can_restore && !newer(entry, &previous.entry, &self.key)? {
+                return Ok(None);
+            }
+        }
         self.remove_owned_marker(&disk_path)?;
         let (status, previous_matches) = match self.parent(&disk_path, false) {
             Ok((parent, name)) => {
@@ -1089,13 +1246,8 @@ impl Folder {
         if baseline.is_some() && baseline != initial {
             return Ok(None);
         }
-        let read_only = !self.key.can_write();
         if let Some(previous) = previous {
-            let restore = initial.is_none()
-                && (read_only || previous.stamp.is_none())
-                && logical.num("state")? == 1
-                && self.wanted(index, &disk_path)
-                && entry.data("sig")? == previous.entry.data("sig")?;
+            let restore = can_restore && initial.is_none();
             if !restore && !newer(entry, &previous.entry, &self.key)? {
                 return Ok(None);
             }
@@ -1248,18 +1400,19 @@ impl Folder {
         stamp: Option<Stamp>,
         info: Option<Value>,
     ) -> Result<()> {
-        let mut next = index.clone();
-        next.migration_baselines.remove(&plan.wire_path);
-        next.entries.insert(
-            plan.wire_path,
-            Record {
-                entry: plan.entry,
-                stamp,
-                attribute_stamp: None,
-                info,
-            },
-        );
-        self.update(index, next)
+        self.record_entries(
+            index,
+            vec![(
+                plan.wire_path,
+                Record {
+                    entry: plan.entry,
+                    stamp,
+                    attribute_stamp: None,
+                    info,
+                },
+            )],
+            true,
+        )
     }
 
     pub(crate) fn reset_directory_time(&self, entry: &Value) -> Result<()> {
@@ -1284,6 +1437,14 @@ impl Folder {
     }
 
     pub(crate) fn apply_without_data(&self, entry: &Value) -> Result<()> {
+        self.apply_without_data_inner(entry, true)
+    }
+
+    pub(crate) fn apply_without_data_deferred(&self, entry: &Value) -> Result<()> {
+        self.apply_without_data_inner(entry, false)
+    }
+
+    fn apply_without_data_inner(&self, entry: &Value, refresh_placeholders: bool) -> Result<()> {
         let mut index = self.index.lock().unwrap();
         let Some(plan) = self.plan(entry, &index)? else {
             return Ok(());
@@ -1377,8 +1538,25 @@ impl Folder {
             parent.status(name)?.as_ref().map(stamp)
         };
         self.record(&mut index, plan, current, None)?;
-        self.placeholders(&index, false)
+        if refresh_placeholders {
+            self.placeholders(&index, false)?;
+        }
+        Ok(())
     }
+}
+
+pub(super) fn sync_file_digest(root: &OpenDirectory, name: &[u8]) -> Result<Option<[u8; 20]>> {
+    let file = match root
+        .child(b".sync", false)
+        .and_then(|dir| dir.open_file(name))
+    {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    let mut content = Vec::new();
+    file.take(65537).read_to_end(&mut content)?;
+    ensure!(content.len() <= 65536, "sync rule file exceeds 64 KiB");
+    Ok(Some(crate::crypto::sha1(&[&content])))
 }
 
 fn missing_parent(error: &anyhow::Error) -> bool {
@@ -1809,6 +1987,191 @@ mod version_order_tests {
         }
         assert!(newer(&newer_file, &delete, &key)?);
         assert!(!newer(&delete, &newer_file, &key)?);
+        Ok(())
+    }
+
+    fn signed_file(key: &ShareKey, path: &[&[u8]], size: usize, have: usize) -> Result<Value> {
+        let relative: RelativePath = path.iter().map(|part| part.to_vec()).collect();
+        let mut main = dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&relative)),
+            ("time", int(10)),
+            ("otime", int(1)),
+            ("type", int(1)),
+            ("state", int(1)),
+            ("size", int(size)),
+            ("npieces", int(usize::from(size > 0))),
+            ("perm", int(0o644)),
+        ]);
+        if size > 0 {
+            main.put("hash", bytes(vec![0; key.digest_size()]));
+        }
+        let mut entry = key.sign(main)?;
+        entry.put("have", int(have));
+        Ok(entry)
+    }
+
+    #[test]
+    fn tree_cache_reuses_arc_and_invalidates_on_state_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("hello.txt"), b"hello")?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            key,
+            dir.path().join("index"),
+            [1; 20],
+            false,
+            Preferences::default(),
+        )?;
+        folder.scan()?;
+
+        let first = folder.tree()?;
+        let second = folder.tree()?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.entries.len(), 1);
+
+        let sync_dir = root.join(".sync");
+        fs::create_dir_all(&sync_dir)?;
+        fs::write(sync_dir.join("IgnoreList"), b"hello.txt\n")?;
+        let ignored = folder.tree()?;
+        assert!(!Arc::ptr_eq(&first, &ignored));
+        assert!(ignored.entries.is_empty());
+
+        // Same byte length written immediately must still invalidate the cache.
+        fs::write(sync_dir.join("IgnoreList"), b"other.txt\n")?;
+        let restored = folder.tree()?;
+        assert!(!Arc::ptr_eq(&ignored, &restored));
+        assert_eq!(restored.entries.len(), 1);
+
+        let mut prefs = folder.preferences();
+        prefs.ignore_symlinks = true;
+        folder.set_preferences(prefs);
+        let toggled = folder.tree()?;
+        assert!(!Arc::ptr_eq(&restored, &toggled));
+
+        fs::write(root.join("hello.txt"), b"updated content")?;
+        folder.scan()?;
+        let updated = folder.tree()?;
+        assert!(!Arc::ptr_eq(&toggled, &updated));
+        Ok(())
+    }
+
+    #[test]
+    fn tree_cache_tracks_read_only_local_file_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir_all(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro = ShareKey::parse(&rw.read_key())?;
+        let folder = Folder::new(
+            root.clone(),
+            ro,
+            dir.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let entry = signed_file(&rw, &[b"note.txt"], 5, 1)?;
+        let note = root.join("note.txt");
+        fs::write(&note, b"hello")?;
+        let observed = stamp(&fs::metadata(&note)?);
+        {
+            let mut index = folder.index.lock().unwrap();
+            folder.record_entries(
+                &mut index,
+                vec![(
+                    vec![b"note.txt".to_vec()],
+                    Record {
+                        entry,
+                        stamp: Some(observed),
+                        attribute_stamp: None,
+                        info: None,
+                    },
+                )],
+                false,
+            )?;
+        }
+
+        let present = folder.tree()?;
+        let cached = folder.tree()?;
+        assert!(Arc::ptr_eq(&present, &cached));
+        let have = present
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .number_or("have", 0)?;
+        assert_eq!(have, 1);
+
+        fs::remove_file(&note)?;
+        let missing = folder.tree()?;
+        assert!(!Arc::ptr_eq(&present, &missing));
+        let have = missing
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .number_or("have", 0)?;
+        assert_eq!(have, 0);
+        let missing_cached = folder.tree()?;
+        assert!(Arc::ptr_eq(&missing, &missing_cached));
+        Ok(())
+    }
+
+    #[test]
+    fn index_unselected_batch_reconciles_markers_on_unchanged_scans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir_all(root.join("sub"))?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro = ShareKey::parse(&rw.read_key())?;
+        let prefs = Preferences {
+            selective: true,
+            placeholders: true,
+            ..Preferences::default()
+        };
+        let folder = Folder::new(
+            root.clone(),
+            ro,
+            dir.path().join("index"),
+            [3; 20],
+            false,
+            prefs,
+        )?;
+        let a = signed_file(&rw, &[b"a.txt"], 5, 1)?;
+        let b = signed_file(&rw, &[b"sub", b"b.txt"], 5, 1)?;
+        let c = signed_file(&rw, &[b"missing", b"deep", b"c.txt"], 5, 1)?;
+
+        let handled = folder.index_unselected_batch(&[&a, &b, &c], false)?;
+        assert_eq!(handled, vec![true, true, true]);
+        assert_eq!(folder.tree()?.entries.len(), 3);
+
+        folder.scan()?;
+        assert!(root.join("a.txt.rsls").exists());
+        assert!(root.join("sub/b.txt.rsls").exists());
+
+        let marker = root.join("a.txt.rsls");
+        let contents = fs::read(&marker)?;
+        fs::remove_file(&marker)?;
+        // An event/peer refresh may skip the unchanged index; a normal scan
+        // must still check the local filesystem.
+        folder.refresh_markers_if_needed()?;
+        assert!(!marker.exists());
+        folder.scan()?;
+        assert_eq!(fs::read(&marker)?, contents);
+
+        // A local collision prevents creating the marker but must not be
+        // overwritten or prevent a later scan from retrying.
+        fs::remove_file(&marker)?;
+        fs::create_dir(&marker)?;
+        folder.scan()?;
+        assert!(marker.is_dir());
+        fs::remove_dir(&marker)?;
+        folder.scan()?;
+        assert_eq!(fs::read(&marker)?, contents);
         Ok(())
     }
 }

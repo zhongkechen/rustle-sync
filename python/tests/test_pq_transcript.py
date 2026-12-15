@@ -7,7 +7,8 @@ import unittest
 from rustle_sync.codec import decode, frame, pack
 from rustle_sync.pq_transcript import GREETING, SRP_DICTIONARY_LIMIT, Purpose, derive_psk, transcript_digest
 from rustle_sync.pq_transcript import (
-    NegotiatedTransport, NewShareProtocol, VerifiedRoute, meets_new_share_transport_floor,
+    NegotiatedTransport, NewShareProtocol, PskSelection, VerifiedRoute,
+    meets_new_share_transport_floor, verifies_srp_upgrade,
 )
 from rustle_sync.protocol import authenticate, authenticate_responder
 
@@ -33,6 +34,13 @@ class ScriptedWire:
 
 
 class PqTranscriptTest(unittest.TestCase):
+    def test_requires_the_actual_srp_external_psk_and_negotiated_parameters(self):
+        for name, version, group, suite, selected, early_data, accept in VECTORS["srp_upgrade"]:
+            with self.subTest(case=name):
+                self.assertEqual(verifies_srp_upgrade(
+                    version, group, suite, PskSelection(selected) if selected else None, early_data,
+                ), accept)
+
     def test_mandatory_per_share_transport_floor(self):
         for case in VECTORS["new_share_floor"]:
             with self.subTest(case=case["name"]):

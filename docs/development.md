@@ -32,7 +32,16 @@ Label an issue by the work it requests and a pull request (PR) by what its diff 
 | `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
 | `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
 
-Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels. Keep applicable labels such as `dependencies`, `rust`, and `accessibility`; they provide context and do not replace the primary label.
+Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels.
+
+Add auxiliary scope labels alongside the primary label when applicable; they provide context and do not replace the primary label.
+
+| Category | Labels | Issue | Pull request |
+| --- | --- | --- | --- |
+| Platform | `linux`, `macos`, `windows` | Apply when a bug, feature, or behavior is specific to one or more operating systems (for example, OS-specific file watching, packaging, or CI). Omit for platform-agnostic work. | Apply when the diff targets one or more specific operating systems. Omit for cross-platform changes. |
+| Implementation | `rust`, `python` | Apply `rust` or `python` when the issue is specific to that implementation, or both when it explicitly tracks work across both codebases. Omit for implementation-agnostic items such as shared protocol design, Web UI assets, E2E harness, or general docs. | Apply `rust` or `python` when the diff changes that implementation's directory (`rust/` or `python/`), dependencies, packaging, or CI, or both when it updates both implementations. Omit when neither implementation is changed. |
+
+Combine primary and auxiliary labels as needed—for example, `bug` + `windows` + `rust` for a Windows-specific bug in the Rust daemon, `enhancement` + `macos` + `rust` + `python` for macOS support across both implementations, or `documentation` + `linux` for a docs-only PR about Linux behavior. When the repository begins tracking work for another operating system, add a matching lowercase platform label. Keep other applicable auxiliary labels such as `dependencies` and `accessibility`.
 
 ## Test organization
 
@@ -106,11 +115,13 @@ legacy API transfer workflow tests the sender against a `--peer` receiver.
 
 Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
 
-| Profile | Coverage added at this tier |
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Cross-client portability (`--portable`, `--fixture-module`, `--*-adapter`) is an orthogonal filter rather than a profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. A workflow that creates a G/H share needs the `v3` tier, even if its main assertion is about discovery.
+
+| Profile | Capabilities added at this tier |
 | --- | --- |
-| `v2` | Standard A/B and encrypted D/E/F families. Online pairs use A/A, A/B, D/D and D/E. |
-| `v3` | SHA-256 standard shares (G/G and G/H) and advanced membership |
-| `rustle` or `all` (default) | Management, default shares, filesystem, offline ciphertext replicas, IPv4 LAN discovery, selective placeholders and link/Hub contracts |
+| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
+| `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include SHA-256 standard shares G/G and G/H, and Personal-enabled advanced sharing, linked devices (M), and selective sync. Selecting `v3` also runs all `v2` cases. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. Do not add cases here unless they require an extension. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -169,9 +180,10 @@ certificate verification. Only persist a remote rejection after verifying
 the root owner's identity and receiving an explicit revocation code or
 TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
 
-The built-in CLI runs include daemon workflows for the selected tier.
-The Rustle contracts exercise the installed CLI, HTTP API and filesystem
-without importing client code. CI also runs them against the installed wheel.
+The built-in CLI runs include daemon workflows and local contracts for the
+selected tier. Local contracts exercise the installed CLI, HTTP API and
+filesystem without importing client code. CI also runs them against the
+installed wheel.
 
 - **Management** checks API key rejection and acceptance, registration,
   unlinking without local deletion, and persistence of identity, pause
@@ -195,8 +207,8 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 For `v2` or `v3`, replace either CLI option with
 `--target-adapter "python3 /absolute/path/adapter.py"` or
 `--peer-adapter /absolute/path/adapter`. External endpoints run portable
-catalog cases. The full Rustle profile requires built-in endpoints for
-its local contracts. Adapters must preserve wire and share semantics even
+catalog cases. Local contracts and daemon workflows require built-in
+endpoints. Adapters must preserve wire and share semantics even
 when the management APIs differ.
 
 Each action starts a fresh process with the action name as its first
@@ -223,7 +235,7 @@ their invocations outside the repository.
 
 The same adapter handles both roles in `v3`. Use synthetic invitations
 over loopback without external discovery or an invitation service.
-The built-in Rustle profile runs the same lifecycle. Each endpoint acts
+Built-in endpoints run the same lifecycle. Each endpoint acts
 as owner in turn. Roles stay fixed across restart so the suite can verify
 read-only access and revocation after reopening.
 

@@ -71,7 +71,7 @@ def _build_parser():
     serve.add_argument("--link-domain", help="Legacy spelling of --link-url; a bare hostname uses HTTPS and /link")
     serve.add_argument("--http", "--webui.listen", help="Management HTTP host:port, default 127.0.0.1:8888")
     serve.add_argument("--listen", help="Peer TCP host:port, default 0.0.0.0:0")
-    serve.add_argument("--interval", type=float, help="Seconds between folder scans")
+    serve.add_argument("--interval", type=float, help="Seconds between periodic folder scans (default: 600)")
     serve.add_argument("--verbose", action="store_true")
 
     cli = top.add_parser("cli", help="Run one-shot direct share commands", description=__doc__)

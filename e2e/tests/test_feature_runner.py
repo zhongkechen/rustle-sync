@@ -35,6 +35,25 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertIn("test_read_only_archive_persists_across_restart", archive)
         self.assertFalse(sync & archive)
 
+    def test_standard_workflow_profiles_follow_the_share_protocol(self):
+        baseline = self.list_cases("--profile", "v2")
+        extended = self.list_cases("--profile", "v3")
+        portable = self.list_cases("--profile", "v2", "--portable")
+        for case in (
+            "test_utp_only_transfers_both_directions",
+            "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
+            "test_background_bidirectional_updates_large_file_and_delete",
+            "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
+        ):
+            self.assertIn(case, baseline)
+            self.assertNotIn(case, portable)
+        for case in (
+            "test_daemon_g_to_g_and_h_bidirectional_sync",
+            "test_dht_only_discovery_transfers_without_known_hosts",
+        ):
+            self.assertNotIn(case, baseline)
+            self.assertIn(case, extended)
+
     def test_list_does_not_filter_by_implementation_name(self):
         for options in (
             ("--profile", "v2", "--feature", "sync", "--creators", "peer"),

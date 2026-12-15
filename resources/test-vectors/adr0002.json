@@ -1,4 +1,15 @@
 {
+  "srp_upgrade": [
+    ["external PSK and hybrid DHE", 772, 4588, 4866, "external", false, true],
+    ["ticket is not external PSK", 772, 4588, 4866, "ticket", false, false],
+    ["certificate fallback", 772, 4588, 4866, "certificate", false, false],
+    ["unknown authentication", 772, 4588, 4866, null, false, false],
+    ["PSK without DHE", 772, 0, 4866, "external", false, false],
+    ["classical X25519", 772, 29, 4866, "external", false, false],
+    ["wrong cipher suite", 772, 4588, 4865, "external", false, false],
+    ["wrong TLS version", 771, 4588, 4866, "external", false, false],
+    ["early data", 772, 4588, 4866, "external", true, false]
+  ],
   "session": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627",
   "derivation": {
     "digest": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",

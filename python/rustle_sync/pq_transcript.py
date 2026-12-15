@@ -21,6 +21,24 @@ class Purpose(Enum):
     INVITE = b"invite"
 
 
+class PskSelection(Enum):
+    EXTERNAL = "external"
+    TICKET = "ticket"
+    CERTIFICATE = "certificate"
+
+
+def verifies_srp_upgrade(version: int, group: int, suite: int,
+                         selected: PskSelection | None, early_data: bool) -> bool:
+    """Check verified provider evidence before admitting the tunnel.
+
+    A provider's generic session-reused bit is not proof of a selected
+    single-use external PSK: some providers also set it for ticket resumption.
+    The caller must distinguish the connection's SRP-derived PSK.
+    """
+    return (version == 0x0304 and group == 0x11EC and suite == 0x1302
+            and selected is PskSelection.EXTERNAL and not early_data)
+
+
 class NewShareProtocol(Enum):
     V5 = "v5"
     ADVANCED_PQ = "advanced-pq"

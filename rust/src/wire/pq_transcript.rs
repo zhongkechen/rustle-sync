@@ -75,6 +75,32 @@ pub(super) fn derive_psk(
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PskSelection {
+    External,
+    Ticket,
+    Certificate,
+}
+
+/// Check verified provider evidence before admitting the tunnel. A generic
+/// session-reused bit is not proof of the connection's SRP-derived external
+/// PSK, since a provider can also set it for a resumed ticket.
+#[allow(dead_code)]
+pub(super) fn verifies_srp_upgrade(
+    version: u16,
+    group: u16,
+    suite: u16,
+    selected: Option<PskSelection>,
+    early_data: bool,
+) -> bool {
+    version == 0x0304
+        && group == 0x11ec
+        && suite == 0x1302
+        && selected == Some(PskSelection::External)
+        && !early_data
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NewShareProtocol {
     V5,
     AdvancedPq,
@@ -132,6 +158,26 @@ mod tests {
 
     fn bytes(value: &Value) -> Vec<u8> {
         hex::decode(value.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn requires_the_actual_srp_external_psk_and_negotiated_parameters() {
+        type Case = (String, u16, u16, u16, Option<String>, bool, bool);
+        let cases: Vec<Case> = serde_json::from_value(vectors()["srp_upgrade"].clone()).unwrap();
+        for (name, version, group, suite, selected, early_data, accept) in cases {
+            let selected = match selected.as_deref() {
+                Some("external") => Some(PskSelection::External),
+                Some("ticket") => Some(PskSelection::Ticket),
+                Some("certificate") => Some(PskSelection::Certificate),
+                None => None,
+                _ => panic!("invalid PSK selection"),
+            };
+            assert_eq!(
+                verifies_srp_upgrade(version, group, suite, selected, early_data),
+                accept,
+                "{name}"
+            );
+        }
     }
 
     #[test]
