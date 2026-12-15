@@ -21,6 +21,7 @@ from weakref import ReferenceType, ref
 from . import __version__
 from .codec import decode, encode, pack, sha, uint
 from .hub_io import BoundedTCPServer, ConnectionBudget, Output, keepalive, records
+from .udp_limits import ResponseBudget
 from .utp import UtpEndpoint
 
 
@@ -772,6 +773,7 @@ class TrackerServer(BoundedTCPServer):
         self._peer_counts = {}
         self._record_count = 0
         self._last_pruned = 0.0
+        self._udp_response_budget = ResponseBudget()
         self._sessions = set()
         self._received_requests = deque(maxlen=4096)
         self.utp: UtpEndpoint | None = None
@@ -838,19 +840,19 @@ class TrackerServer(BoundedTCPServer):
         udp = self.utp
         if not data.startswith(UDP_TRACKER_PREFIX) or udp is None or len(data) > MAX_TRACKER_REQUEST:
             return
+        if not self._udp_response_budget.allow(self.budget.key(peer_addr[0])):
+            return
         try:
             msg = decode(data[len(UDP_TRACKER_PREFIX):])
         except ValueError:
             return
         if not isinstance(msg, dict) or msg.get(b"m") != b"get_peers":
             return
-        reply, pushes = self.handle_get_peers(msg, peer_addr[0], peer_addr[1], transport="utp")
+        reply, _ = self.handle_get_peers(msg, peer_addr[0], peer_addr[1], transport="utp")
         if reply is not None:
             datagram = _tracker_datagram(reply, min(max(len(data) * 4, 512), 4096))
             if datagram is not None:
                 udp.send_datagram(datagram, peer_addr)
-        for target_session, push_msg in pushes:
-            target_session.send(push_msg)
 
     @property
     def port(self):
@@ -954,7 +956,7 @@ class TrackerServer(BoundedTCPServer):
             others = [item for pid, item in bucket.items() if pid != peer_id]
             changed = prev is None or self.format_peer_entry(prev) != self.format_peer_entry(new_peer)
             pushes = []
-            if changed:
+            if changed and session is not None:
                 push = {b"m": b"peers", b"share": share, b"peers": [self.format_peer_entry(new_peer)]}
                 for item in others:
                     if item.writer is not None:

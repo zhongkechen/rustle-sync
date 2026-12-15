@@ -8,6 +8,7 @@ import socket
 
 from client_adapters import HTTP, LOOPBACK
 from compat import allocate_ports
+from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
@@ -67,6 +68,26 @@ class DiscoveryTests(DaemonTestCase):
         tracker_port, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK) as origin:
+            # Plain UDP registration is a separate legacy Tracker path.
+            # Verify that bounded datagrams still register peers, not just look them up.
+            prefix = b"RESSN\0"
+            fixture_share = b"tracker-e2e-fixture!"
+            def announce(sock, identity):
+                request = prefix + encode({b"m": b"get_peers", b"peer": identity, b"share": fixture_share})
+                sock.sendto(request, (LOOPBACK, tracker_port))
+                reply, _ = sock.recvfrom(4096)
+                self.assertTrue(reply.startswith(prefix))
+                return decode(reply[len(prefix):])
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first, \
+                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
+                for sock in (first, second):
+                    sock.bind((LOOPBACK, 0))
+                    sock.settimeout(3)
+                first_id = b"a" * 20
+                self.assertEqual(announce(first, first_id)[b"peers"], [])
+                self.assertIn(first_id, [entry[b"p"] for entry in announce(second, b"b" * 20)[b"peers"]])
+
             config = {"tunnel_protocols": ["utp"], "tracker_protocols": ["utp"],
                       "enable_utp": True, "sync_conf_url": origin + "/sync.conf",
                       "tracker_refresh_interval": 1.0}

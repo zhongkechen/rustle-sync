@@ -38,6 +38,9 @@ rustle-sync hub \
 | Configuration and link landing pages | HTTP TCP 8080, loopback by default | Reach `/sync.conf` to fetch endpoints and the landing route to open public share links. |
 | Optional DHT bootstrap | UDP 6881 in this example | Add `--dht 0.0.0.0:6881` and allow UDP on that port only if you want DHT bootstrap. Nodes also need DHT enabled for the share. |
 
+Raw UDP Tracker registration and lookup remain supported. Datagram responses and DHT
+routes are limited per IP, so clients behind the same NAT share those limits.
+
 `--public-host` changes the host advertised in `/sync.conf`, not the bind address or port. Without it, a wildcard IPv4 listener is advertised as `127.0.0.1`. If using NAT or container port forwarding, make the advertised service ports reachable from peers; publishing HTTP through a reverse proxy does not expose the Tracker or Relay ports. Use `--public-host6` if peers also need an advertised IPv6 address. `--refresh` controls endpoint refresh (default 3600 seconds); `--peer-ttl` controls how long Tracker registrations last (default 600 seconds).
 
 ## Connect daemons to the Hub
