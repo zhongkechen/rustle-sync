@@ -60,9 +60,14 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
         with open_pair(case) as (target, peer):
             yield SyncPair(target, peer)
 
+    def recovery_sources(case):
+        from test_recovery import RecoverySources
+        target, peer = (tuple(spec[2]) for spec in specs)
+        return RecoverySources(target, peer, peer_primary=case.role == "primary")
+
     def run_contract(case):
         with open_pair(case) as (target, peer):
             getattr(contracts, case.name)(target, peer, timeout)
 
     return build_suite(cases, open_sync=open_sync, open_membership=open_membership,
-                        run_contract=run_contract, timeout=timeout, quiet_time=quiet_time)
+                        recovery_sources=recovery_sources, run_contract=run_contract, timeout=timeout, quiet_time=quiet_time)

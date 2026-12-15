@@ -28,6 +28,8 @@ class Case:
 
     @property
     def feature(self):
+        if self.kind == "recovery":
+            return "recovery"
         if self.kind == "transport":
             return "transport"
         if self.kind == "contract":
@@ -48,8 +50,10 @@ def _sync_cases(tier, formats):
 
 CATALOG = (
     *_sync_cases("v2", ("ab", "def")),
-    Case("ab-file-mtime-peer-creates", "v2", "sync", "peer", "ab", "read-only",
-         behavior="file-mtime"),
+    *(Case(f"ab-file-mtime-{role}-creates", "v2", "sync", role, "ab", "read-only",
+           behavior="file-mtime") for role in ("peer", "target")),
+    *(Case(f"ab-resume-peer-as-{source}", "v2", "recovery", source, "ab")
+      for source in ("primary", "backup")),
     Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write"),
     *_sync_cases("v3", ("gh",)),
     *(Case(f"advanced-{role}-owns", "v3", "membership", role)
