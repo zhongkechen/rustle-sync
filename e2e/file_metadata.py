@@ -8,30 +8,30 @@ from hashlib import sha256
 from sync_scenarios import wait_for, write
 
 
-def run_file_mtime(target, peer, *, timeout, report_initial=None):
-    """The read-only target receives bytes and whole-second mtimes from the writer."""
+def run_file_mtime(receiver, writer, *, timeout, report_initial=None):
+    """The read-only receiver receives bytes and whole-second mtimes from the writer."""
     # A nested path exercises normal directory materialization, without claiming
     # that the peer preserves directory mtimes or permission bits.
     name = "metadata/file.txt"
-    path = target.share / name
+    path = receiver.share / name
 
     for index, (payload, mtime) in enumerate((
         (b"first file revision\n", 1700000000),
         (b"second file revision\n", 1700000100),
     )):
         expected = sha256(payload).digest()
-        write(peer, name, payload, mtime=mtime)
+        write(writer, name, payload, mtime=mtime)
 
         def received():
-            target.alive()
-            peer.alive()
+            receiver.alive()
+            writer.alive()
             with suppress(FileNotFoundError):
                 return sha256(path.read_bytes()).digest() == expected
             return False
 
         delivered = False
         try:
-            wait_for(f"target to receive metadata revision {index + 1} (SHA-256)", timeout, received)
+            wait_for(f"{receiver.role} to receive metadata revision {index + 1} (SHA-256)", timeout, received)
             delivered = True
         finally:
             if index == 0 and report_initial is not None:
@@ -44,4 +44,4 @@ def run_file_mtime(target, peer, *, timeout, report_initial=None):
                 return path.stat().st_mtime_ns // 1_000_000_000 == mtime
             return False
 
-        wait_for(f"target to preserve file mtime for revision {index + 1}", timeout, matches_mtime)
+        wait_for(f"{receiver.role} to preserve file mtime for revision {index + 1}", timeout, matches_mtime)
