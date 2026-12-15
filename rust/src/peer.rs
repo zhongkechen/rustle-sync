@@ -773,11 +773,24 @@ impl Session {
                 }
             }
         }
-        for ((_, path, entry, logical), handled) in rest.into_iter().zip(unselected_handled) {
-            if handled {
+        let mut pending = rest.into_iter();
+        let mut handled = unselected_handled.into_iter();
+        while !pending.as_slice().is_empty() {
+            self.check_active()?;
+            if !self.strict && matches!(pending.as_slice().first(), Some(((4, _, _), ..))) {
+                let consumed = folder.apply_absent_tombstones(
+                    pending.as_slice().iter().map(|(_, _, entry, _)| entry),
+                )?;
+                if consumed != 0 {
+                    pending.nth(consumed - 1);
+                    handled.nth(consumed - 1);
+                    continue;
+                }
+            }
+            let (_, path, entry, logical) = pending.next().expect("pending entry");
+            if handled.next() == Some(true) {
                 continue;
             }
-            self.check_active()?;
             let main = entry.field("main")?;
             let deleted = logical.num("state")? == 2;
             let kind = logical.num("type")?;

@@ -208,6 +208,10 @@ impl Folder {
         }
     }
 
+    pub(super) fn remove_deleted_placeholder(&self, path: &RelativePath) {
+        let _ = self.remove_owned_marker(&marker_name(path));
+    }
+
     pub(crate) fn refresh_markers(&self, cleanup: bool) -> Result<()> {
         let index = self.index.lock().unwrap();
         self.placeholders(&index, cleanup)

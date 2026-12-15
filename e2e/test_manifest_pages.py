@@ -5,7 +5,7 @@
 from pathlib import Path
 import sys
 
-from disk_contract import data
+from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session
 from profiles import requires_version
@@ -134,3 +134,66 @@ class ManifestPageTests(DaemonTestCase):
                     for path, payload in paths.items()
                 ))
             receiver.stop()
+
+    @requires_version("rustle", feature="selective-sync")
+    def test_tombstone_index_import_preserves_selective_state_after_restart(self):
+        owner = self.make_node("history-owner", command=self.peer_command)
+        owner.start(10)
+        share = owner.add("ab")
+        history = {f"removed-{i:04d}" for i in range(270)}
+        live = {"keep": b"selectively downloaded", "other": b"still only a placeholder"}
+        for path in sorted(history):
+            (owner.share / path).write_bytes(b"before deletion")
+        for path, content in live.items():
+            (owner.share / path).write_bytes(content)
+
+        def states(node, fid):
+            return {path.decode(): decode(entry)[b"main"][b"state"]
+                    for path, entry in saved_index(node, fid)}
+
+        want = dict.fromkeys(history | set(live), 1)
+        wait_for("signed live history", 20, lambda: states(owner, share["id"]) == want)
+        for path in sorted(history):
+            (owner.share / path).unlink()
+            want[path] = 2
+        wait_for("signed deletion history", 20, lambda: states(owner, share["id"]) == want)
+
+        receiver = self.make_node("history-receiver")
+        receiver.start(10)
+        fid = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": share["read_key"], "selectivesync": True,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })["id"]
+        route = f"folders/{fid}"
+        receiver.http("PATCH", route + "/prefs", {"placeholders": True})
+        receiver.connect(fid, owner)
+        def indexed_with_responsive_management():
+            self.assertTrue(receiver.http("GET", "client")["peerid"])
+            self.assertIn("files", receiver.http("GET", route + "/files"))
+            return (states(receiver, fid) == want
+                    and {path.name for path in receiver.share.glob("*.rsls")}
+                    == {f"{name}.rsls" for name in live})
+
+        wait_for("full signed index and only live placeholders", 35,
+                 indexed_with_responsive_management)
+        before = saved_index(receiver, fid)
+        def signatures(rows):
+            return {path: (value[b"main"], value[b"sig"])
+                    for path, raw in rows for value in (decode(raw),)}
+        self.assertEqual(signatures(before), signatures(saved_index(owner, share["id"])))
+        self.assertTrue(set(live) <= {row["path"] for row in receiver.http("GET", route + "/files")["files"]})
+        receiver.stop()
+        owner.stop()
+        receiver.start(10)
+        self.assertEqual(saved_index(receiver, fid), before)
+
+        owner.start(10)
+        _, legacy = legacy_session(receiver)
+        status, _ = legacy("setfilemode", folderid=fid, path="keep", selected=1)
+        self.assertEqual(status, 200)
+        dest = receiver.share / "keep"
+        wait_for("download live file after initial history import and restart", 25,
+                 lambda: dest.is_file() and dest.read_bytes() == live["keep"])
+        self.assertFalse((receiver.share / "other").exists())
+        self.assertTrue((receiver.share / "other.rsls").is_file())
+        self.assertFalse(any((receiver.share / path).exists() for path in history))
