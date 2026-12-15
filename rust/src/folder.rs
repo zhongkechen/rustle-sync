@@ -91,7 +91,7 @@ pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
     directory.open_file(name)
 }
 
-fn share_file_status(root: &Path, path: &[Vec<u8>]) -> Result<Option<Metadata>> {
+fn share_file_status(root: &Path, path: &[Vec<u8>]) -> Result<Option<EntryMeta>> {
     let (directory, name) = share_file_location(root, path)?;
     directory.status(name)
 }
