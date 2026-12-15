@@ -38,17 +38,18 @@ class E2EProfileTests(unittest.TestCase):
         self.assertEqual({case.tier for case in profiles.select_cases("v2")}, {"v2"})
         self.assertEqual({case.tier for case in profiles.select_cases("v3")}, {"v2", "v3"})
 
-    def test_peer_creator_selection_does_not_change_ownership_coverage(self):
-        cases = profiles.select_cases("v3", creators=("peer",))
-        self.assertEqual(len(cases), 12)
-        self.assertEqual({case.role for case in cases if case.kind == "sync"}, {"peer"})
+    def test_default_catalog_covers_both_creators_and_owners(self):
+        cases = profiles.select_cases("v3")
+        self.assertEqual(len(cases), 19)
+        self.assertEqual({case.role for case in cases if case.kind == "sync"}, {"target", "peer"})
         self.assertEqual({case.role for case in cases if case.kind == "membership"}, {"target", "peer"})
         with self.assertRaisesRegex(ValueError, "No membership adapter"):
             suites.build_suite(cases, open_sync=lambda case: None, recovery_sources=lambda case: None)
 
     def test_sync_dispatch_preserves_roles_and_restart_hook(self):
-        cases = [case for case in profiles.select_cases("v2", creators=("peer",))
-                 if case.kind == "sync" and case.share_format == "ab" and case.behavior is None]
+        cases = [case for case in profiles.select_cases("v2")
+                 if case.kind == "sync" and case.share_format == "ab" and case.behavior is None
+                 and case.role == "peer"]
         self.pair.while_offline = lambda endpoint, write: None
 
         @contextmanager

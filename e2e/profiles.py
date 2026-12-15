@@ -64,16 +64,13 @@ CATALOG = (
 )
 
 
-def select_cases(profile, *, creators=("target", "peer")):
+def select_cases(profile):
     if profile == "all":
         profile = "rustle"
     if profile not in PROFILES:
         raise ValueError(f"Unknown E2E profile: {profile}")
-    if not creators or set(creators) - {"target", "peer"}:
-        raise ValueError("Creators must be target or peer")
     tiers = PROFILES[:PROFILES.index(profile) + 1]
-    return tuple(case for case in CATALOG
-                 if case.tier in tiers and (case.kind != "sync" or case.role in creators))
+    return tuple(case for case in CATALOG if case.tier in tiers)
 
 def requires_version(tier, *, feature=None):
     if tier not in PROFILES:

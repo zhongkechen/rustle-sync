@@ -260,10 +260,10 @@ the target command and factories for the source endpoints. The case's role
 indicates whether the configured peer is the primary or backup; the receiver
 remains the target. The public runner owns the test list and all assertions.
 The optional `environment()` sets up a suite-wide context. External fixtures
-do not run built-in daemon workflows or local CLI or disk contracts. Use
-`--creators peer` if the fixture only supports peer-created standard shares;
-this does not change advanced ownership or recovery source coverage. Use
-`--list` to inspect the selected cases. Keep private clients, logs and research
+do not run built-in daemon workflows or local CLI or disk contracts. By
+default, the catalog tests both endpoints as standard share creators. Use
+`--case "*-peer-creates"` to diagnose peer-created shares only, or
+`--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
 out of the public repository and out of the black-box test runner.
 
 ## Verify local storage
