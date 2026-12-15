@@ -22,6 +22,18 @@ cargo build --locked --manifest-path rust/Cargo.toml
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## GitHub issue 和 PR 标签
+
+按 issue **请求做什么**、PR **实际改了什么**分别分类。有合适的主标签时，选一个最能概括主要工作的标签。
+
+| 标签 | Issue | PR |
+| --- | --- | --- |
+| `bug` | 已有行为不正确，或发生回归。写清预期行为和实际结果。 | 修复已有行为，包括构建、CI 或测试运行器的故障。随修复添加回归测试，不改变主标签。 |
+| `enhancement` | 请求新增功能或扩展已有行为。 | 新增能力，例如支持新平台。附带的修复或文档更新不改变主标签。 |
+| `documentation` | 请求更正文档、补充说明或提出设计方案。 | 主要改文档，或仅提出 ADR 而不实现。若同时实现了 ADR，按代码实际交付的内容分类。 |
+
+不要直接照抄关联 issue 的标签。例如，PR 只补充某个 bug 的临时规避方法，应标 `documentation`，而不是 `bug`。纯依赖升级、打包整理或测试覆盖扩充，不必硬贴这三个标签之一。适用时保留 `dependencies`、`rust`、`accessibility` 等辅助标签；它们补充背景，不替代主标签。
+
 ## 测试组织
 
 - **共用黑盒测试：** 仓库只有一套共用的 E2E 黑盒测试集，位于 [`e2e/`](../e2e/)，从程序外部验证可观察的行为。新增测试优先写成黑盒测试。所有黑盒用例必须加入当前测试集，本地和 CI 均通过同一个入口 [`e2e/run.py`](../e2e/run.py) 运行。通过入口参数筛选用例和端点组合，不另建测试集、独立脚本或测试入口。
