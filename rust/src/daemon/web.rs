@@ -30,13 +30,44 @@ pub(super) struct Management {
 }
 
 impl Management {
-    pub(super) fn new(config: WebUi) -> Self {
-        Self {
+    pub(super) fn new(mut config: WebUi) -> Result<Self> {
+        ensure!(
+            config
+                .api_key
+                .as_deref()
+                .is_none_or(|key| !key.trim().is_empty()),
+            "Management API key must not be blank"
+        );
+        if config.login.is_some() || config.password.is_some() || config.password_hash.is_some() {
+            ensure!(
+                config
+                    .login
+                    .as_deref()
+                    .is_some_and(|name| !name.is_empty() && !name.contains(':'))
+                    && (config
+                        .password
+                        .as_deref()
+                        .is_some_and(|password| !password.is_empty())
+                        || config
+                            .password_hash
+                            .as_deref()
+                            .is_some_and(|digest| !digest.is_empty())),
+                "Basic management authentication requires a login and password or hash"
+            );
+            config.password_hash = config.password_hash.filter(|digest| !digest.is_empty());
+            if let Some(digest) = &config.password_hash {
+                ensure!(
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "Invalid Basic management password hash"
+                );
+            }
+        }
+        Ok(Self {
             config,
             cookie: format!("RUSTLE_GUID_{}", hex::encode(random::<8>())),
             sessions: Mutex::new(BTreeMap::new()),
             diagnostic_cursors: Mutex::new(BTreeMap::new()),
-        }
+        })
     }
 
     pub(super) fn configured(&self) -> bool {
@@ -48,20 +79,7 @@ impl Management {
     }
 
     fn has_basic(&self) -> bool {
-        self.config
-            .login
-            .as_ref()
-            .is_some_and(|name| !name.is_empty())
-            && (self
-                .config
-                .password
-                .as_ref()
-                .is_some_and(|password| !password.is_empty())
-                || self
-                    .config
-                    .password_hash
-                    .as_ref()
-                    .is_some_and(|digest| !digest.is_empty()))
+        self.config.login.is_some()
     }
 
     fn basic(&self, request: &Request) -> bool {
@@ -805,5 +823,53 @@ fn directory_action(node: &Node, action: &str, fields: &BTreeMap<String, String>
             }
             Ok(json!({"status": 200, "folders": folders, "files": files}))
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn key_only_is_a_valid_configuration() {
+        let auth = Management::new(WebUi {
+            api_key: Some("fixture-key".to_owned()),
+            ..WebUi::default()
+        })
+        .unwrap();
+        assert!(auth.configured());
+        assert!(!auth.has_basic());
+        for api_key in ["", " "] {
+            assert!(Management::new(WebUi {
+                api_key: Some(api_key.to_owned()),
+                ..WebUi::default()
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn basic_configuration_requires_complete_valid_credentials() {
+        let config = |login: Option<&str>, password: Option<&str>, hash: Option<&str>| WebUi {
+            login: login.map(str::to_owned),
+            password: password.map(str::to_owned),
+            password_hash: hash.map(str::to_owned),
+            ..WebUi::default()
+        };
+        for invalid in [
+            config(Some("user"), None, None),
+            config(None, Some("fixture-password"), None),
+            config(Some(""), Some("fixture-password"), None),
+            config(Some("user"), Some(""), None),
+            config(Some("user:other"), Some("fixture-password"), None),
+            config(Some("user"), None, Some("not-a-digest")),
+        ] {
+            assert!(Management::new(invalid).is_err());
+        }
+        let valid = config(Some("user"), Some("fixture-password"), None);
+        assert!(Management::new(valid).unwrap().has_basic());
+        let digest = hex::encode(Sha256::digest(b"fixture-password"));
+        let valid = config(Some("user"), None, Some(&digest));
+        assert!(Management::new(valid).unwrap().has_basic());
     }
 }

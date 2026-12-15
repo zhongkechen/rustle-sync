@@ -2397,7 +2397,7 @@ pub fn serve(options: Options) -> Result<()> {
         .to_socket_addrs()?
         .next()
         .context("HTTP listener has no address")?;
-    let auth = Arc::new(Management::new(web));
+    let auth = Arc::new(Management::new(web)?);
     ensure!(
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"

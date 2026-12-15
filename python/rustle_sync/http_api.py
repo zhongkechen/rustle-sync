@@ -125,17 +125,34 @@ def _is_loopback_host(host):
     return True
 
 
+def _management_credentials(config):
+    username = config.get("login")
+    password = config.get("password")
+    password_hash = config.get("password_hash_unified")
+    salt = config.get("password_hash_salt_unified")
+    api_key = config.get("api_key")
+    if any(value is not None and not isinstance(value, str)
+           for value in (username, password, password_hash, salt, api_key)):
+        raise ValueError("Management credentials must be strings")
+    if api_key is not None and not api_key.strip():
+        raise ValueError("Management API key must not be blank")
+    if any(value is not None for value in (username, password, password_hash)):
+        if not username or ":" in username or not (password or password_hash):
+            raise ValueError("Basic management authentication requires a login and password or hash")
+        if password_hash and not re.fullmatch(r"[0-9a-fA-F]{64}", password_hash):
+            raise ValueError("Invalid Basic management password hash")
+    return username, password, password_hash or None, salt or "", api_key or None
+
+
 class ManagementServer(ThreadingHTTPServer):
     max_requests = 16
     handshake_timeout = 5
 
     def __init__(self, address, node, config):
         self.node = node
-        self.username = config.get("login")
-        self.password = config.get("password")
-        self.password_hash = config.get("password_hash_unified")
-        self.salt = config.get("password_hash_salt_unified", "")
-        self.api_key = config.get("api_key")
+        self.username, self.password, self.password_hash, self.salt, self.api_key = (
+            _management_credentials(config)
+        )
         self._incoming = BoundedSemaphore(self.max_requests)
         self.session_lock = Lock()
         self.sessions = {}
@@ -222,7 +239,9 @@ class ManagementHandler(BaseHTTPRequestHandler):
 
     def basic(self):
         server = self.server
-        if server.username is None and server.password is None and server.password_hash is None:
+        if not self.basic_required():
+            if server.api_key:
+                return False
             hostname = urlsplit("//" + self.headers.get("Host", "")).hostname
             if hostname != "localhost":
                 try:
@@ -289,12 +308,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         return body
 
     def basic_required(self):
-        server = self.server
-        return (
-            server.username is not None
-            or server.password is not None
-            or server.password_hash is not None
-        )
+        return self.server.username is not None
 
     def serve_webui_asset(self, payload, content_type):
         if self.command != "GET":
