@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use ed25519_dalek::VerifyingKey;
 
 use crate::bencode::{bytes, decode, encode, Value};
-use crate::crypto::ShareKey;
+use crate::crypto::{RelativePath, ShareKey};
 use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
-use super::{entry_path, open_share_file, streams::AttributeStamp, Index, Record, Stamp};
+use super::{
+    entry_path, open_share_file, share_file_status, streams::AttributeStamp,
+    verify_persisted_entry, Index, Record, Stamp,
+};
 
 #[derive(Clone)]
 pub(crate) struct StoredIndex {
@@ -47,7 +52,9 @@ impl StoredIndex {
         let mut entries = std::collections::BTreeMap::new();
         for row in store.files(&self.id)? {
             let entry = decode(&row.entry)?;
-            key.verify_entry(public.as_ref(), &entry)?;
+            if !verify_persisted_entry(key, public.as_ref(), &entry)? {
+                continue;
+            }
             let path = entry_path(&entry, key)?;
             ensure!(
                 path.join(&b'/') == row.path,
@@ -86,9 +93,10 @@ impl StoredIndex {
                         });
                     }
                     let f = StoredFingerprint::decode(raw)?;
-                    let mode = open_share_file(root, &disk_path)
+                    let mode = share_file_status(root, &disk_path)
                         .ok()
-                        .and_then(|file| file.metadata().ok())
+                        .flatten()
+                        .filter(|status| status.is_file())
                         .map_or(0, |meta| std::os::unix::fs::MetadataExt::mode(&meta));
                     Ok(Stamp {
                         dev: f.dev,
@@ -161,9 +169,11 @@ impl StoredIndex {
             let Some(expected) = row.stamp.as_deref() else {
                 continue;
             };
-            let expected = StoredFingerprint::decode(expected)?;
             let entry = decode(&row.entry)?;
-            key.verify_entry(public.as_ref(), &entry)?;
+            if !verify_persisted_entry(key, public.as_ref(), &entry)? {
+                continue;
+            }
+            let expected = StoredFingerprint::decode(expected)?;
             let wire = entry_path(&entry, key)?;
             ensure!(wire.join(&b'/') == row.path, "v1 partial path mismatch");
             let logical = key.logical(entry.field("main")?)?;
@@ -176,6 +186,7 @@ impl StoredIndex {
             }
         }
         Ok(Index {
+            generation: 0,
             public,
             entries,
             selected: select("selected")?,
@@ -185,10 +196,25 @@ impl StoredIndex {
     }
 
     pub(super) fn save(&self, key: &ShareKey, prior: &Index, index: &Index) -> Result<()> {
-        let records = index
+        let changed: Vec<_> = index
             .entries
             .iter()
             .filter(|(path, record)| prior.entries.get(*path) != Some(*record))
+            .collect();
+        let selection = (prior.selected != index.selected || prior.excluded != index.excluded)
+            .then_some((&index.selected, &index.excluded));
+        self.save_delta(key, &changed, index.public, selection)
+    }
+
+    pub(super) fn save_delta(
+        &self,
+        key: &ShareKey,
+        changed: &[(&RelativePath, &Record)],
+        public: Option<VerifyingKey>,
+        selection: Option<(&BTreeSet<RelativePath>, &BTreeSet<RelativePath>)>,
+    ) -> Result<()> {
+        let records = changed
+            .iter()
             .map(|(path, record)| -> Result<_> {
                 let logical = key.logical(record.entry.field("main")?)?;
                 let stamp = record
@@ -222,43 +248,261 @@ impl StoredIndex {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut db = SqliteStore::open(&self.state)?;
-        if let Some(public) = index.public {
+        if let Some(public) = public {
             db.put_settings(&[(
                 &format!("public:{}", self.id),
                 hex::encode(public.as_bytes()),
             )])?;
         }
-        let finished = db
-            .partials(&self.id)?
-            .into_iter()
-            .filter_map(|partial| {
-                let row = records.iter().find(|row| row.path == partial.path)?;
-                let installed = decode(&row.entry).ok()?;
-                let previous = decode(&partial.entry).ok()?;
-                let state = installed.field("main").ok()?.num("state").ok()?;
-                if installed.data("sig").ok()? == previous.data("sig").ok()? || state == 2 {
-                    Some(partial.path)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        let convert = |paths: &std::collections::BTreeSet<crate::crypto::RelativePath>| -> Result<Vec<String>> {
-            paths.iter().map(|path| String::from_utf8(path.join(&b'/')).context("Python selection path is not UTF-8")).collect()
+        let finished = if records.is_empty() {
+            Vec::new()
+        } else {
+            let partials = db.partials(&self.id)?;
+            if partials.is_empty() {
+                Vec::new()
+            } else {
+                let by_path: HashMap<&[u8], &FileRow> = records
+                    .iter()
+                    .map(|row| (row.path.as_slice(), row))
+                    .collect();
+                partials
+                    .into_iter()
+                    .filter_map(|partial| {
+                        let row = by_path.get(partial.path.as_slice())?;
+                        let installed = decode(&row.entry).ok()?;
+                        let previous = decode(&partial.entry).ok()?;
+                        let state = installed.field("main").ok()?.num("state").ok()?;
+                        if installed.data("sig").ok()? == previous.data("sig").ok()? || state == 2 {
+                            Some(partial.path)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }
         };
-        let selected = convert(&index.selected)?;
-        let excluded = convert(&index.excluded)?;
-        let selection = (prior.selected != index.selected || prior.excluded != index.excluded)
-            .then_some((selected.as_slice(), excluded.as_slice()));
+        let convert = |paths: &BTreeSet<RelativePath>| -> Result<Vec<String>> {
+            paths
+                .iter()
+                .map(|path| {
+                    String::from_utf8(path.join(&b'/'))
+                        .context("Python selection path is not UTF-8")
+                })
+                .collect()
+        };
+        let converted = selection
+            .map(|(selected, excluded)| -> Result<_> {
+                Ok((convert(selected)?, convert(excluded)?))
+            })
+            .transpose()?;
+        let selection_slices = converted
+            .as_ref()
+            .map(|(selected, excluded)| (selected.as_slice(), excluded.as_slice()));
         db.put_index(
             &self.id,
             &records,
             &finished,
-            index
-                .public
-                .as_ref()
-                .map(|public| public.as_bytes().as_slice()),
-            selection,
+            public.as_ref().map(|public| public.as_bytes().as_slice()),
+            selection_slices,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::advanced::{AclStorage, Advanced, Identity};
+    use crate::bencode::{dict, int, Dict};
+    use crate::crypto::path_value;
+    use crate::folder::{now, stamp};
+    use rusqlite::{params, Connection};
+    use std::{fs, sync::Arc};
+
+    #[test]
+    fn reload_ignores_advanced_records_no_longer_authorized_by_acl() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("../daemon/storage_schema.sql"))?;
+        let id = "fixture-share";
+        db.execute("INSERT INTO folders VALUES (?1, '{}')", [id])?;
+        let local_peer = [1; 20];
+        let writer_peer = [2; 20];
+        let owner = Arc::new(Identity::create(b"Fixture owner")?);
+        let writer = Arc::new(Identity::create(b"Fixture writer")?);
+        let writer_id = writer.user;
+        let enrollment = owner.enroll_owner(local_peer)?;
+        let owner_record = dict([(
+            "members",
+            Value::Dict(Dict::from([(writer_id.to_vec(), writer.public())])),
+        )]);
+        db.execute(
+            "INSERT INTO advanced_shares VALUES (?1,?2)",
+            params![id, encode(&owner_record)],
+        )?;
+        drop(db);
+        let acl_storage = || AclStorage {
+            volume: state.path().to_owned(),
+            folder: id.to_owned(),
+        };
+        let owner = Arc::new(Advanced::load(
+            owner,
+            &enrollment,
+            None,
+            acl_storage(),
+            None,
+        )?);
+        let access = owner
+            .update_member(
+                local_peer,
+                writer_id,
+                "write",
+                Some(&writer.public()),
+                vec![],
+            )?
+            .context("owner did not issue a writer certificate")?;
+        let writer_enrollment = dict([
+            ("root_cert", enrollment.field("root_cert")?.clone()),
+            ("access_cert", bytes(access)),
+            ("acl", Value::List(owner.records())),
+        ]);
+        let writer = ShareKey::advanced(Arc::new(Advanced::load(
+            writer,
+            &writer_enrollment,
+            None,
+            acl_storage(),
+            None,
+        )?));
+        let key = ShareKey::advanced(Arc::clone(&owner));
+        let row = |key: &ShareKey, peer: &[u8], name: &[u8]| -> Result<FileRow> {
+            Ok(FileRow {
+                path: name.to_vec(),
+                entry: encode(&key.sign(dict([
+                    ("owner", bytes(peer)),
+                    ("path", path_value(&vec![name.to_vec()])),
+                    ("state", int(1)),
+                    ("time", Value::Int(now())),
+                    ("type", int(1)),
+                    ("size", int(0)),
+                ]))?),
+                stamp: None,
+                info: None,
+            })
+        };
+        let owner_file = row(&key, &local_peer, b"owner-file")?;
+        let writer_file = row(&writer, &writer_peer, b"writer-file")?;
+        let mut writer_partial = row(&writer, &writer_peer, b"writer-partial")?;
+        let share = tempfile::tempdir()?;
+        let destination = share.path().join("writer-partial");
+        fs::write(&destination, b"local predecessor fixture")?;
+        writer_partial.stamp = Some(encode_stamp(stamp(&fs::metadata(&destination)?))?);
+        writer_partial.info = Some(encode(&Value::Dict(Dict::new())));
+        let mut db = SqliteStore::open(state.path())?;
+        db.put_files(id, &[owner_file, writer_file], &[])?;
+        db.put_partial(id, &writer_partial)?;
+        let stored = StoredIndex {
+            state: state.path().to_owned(),
+            id: id.to_owned(),
+        };
+        let before = stored.load(share.path(), &key)?;
+        assert_eq!(before.entries.len(), 2);
+        assert_eq!(before.migration_baselines.len(), 1);
+
+        owner.update_member(local_peer, writer_id, "revoked", None, vec![])?;
+        let connection = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        let raw: Vec<u8> = connection.query_row(
+            "SELECT data FROM advanced_shares WHERE folder=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let saved = decode(&raw)?;
+        let acl = saved.field("acl")?;
+        let mut reopened_enrollment = enrollment.clone();
+        reopened_enrollment.put("acl", acl.field("entries")?.clone());
+        let reopened = ShareKey::advanced(Arc::new(Advanced::load(
+            Arc::clone(&owner.identity),
+            &reopened_enrollment,
+            None,
+            acl_storage(),
+            Some((acl.data("hash")?, false)),
+        )?));
+        let after = stored.load(share.path(), &reopened)?;
+        assert_eq!(after.entries.len(), 1);
+        assert!(after.entries.contains_key(&vec![b"owner-file".to_vec()]));
+        assert!(after.migration_baselines.is_empty());
+        assert_eq!(
+            db.files(id)?.len(),
+            2,
+            "reload must not rewrite stored history"
+        );
+        assert_eq!(db.partials(id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stored_index_delta_persists_batch_and_reloads() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("../daemon/storage_schema.sql"))?;
+        let id = "delta-share";
+        db.execute("INSERT INTO folders VALUES (?1, '{}')", [id])?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro_secret = rw.read_key();
+        let stored = StoredIndex {
+            state: state.path().to_owned(),
+            id: id.to_owned(),
+        };
+        let prefs = crate::folder::Preferences {
+            selective: true,
+            placeholders: true,
+            ..Default::default()
+        };
+        let folder = crate::folder::Folder::new_stored(
+            share.path().to_owned(),
+            ShareKey::parse(&ro_secret)?,
+            [4; 20],
+            false,
+            prefs.clone(),
+            stored.clone(),
+        )?;
+        folder.remember_public(rw.signer.as_ref().unwrap().verifying_key().as_bytes())?;
+        let make_entry = |name: &[u8]| -> Result<Value> {
+            let mut entry = rw.sign(dict([
+                ("owner", bytes([1; 20])),
+                ("path", path_value(&vec![name.to_vec()])),
+                ("time", int(10)),
+                ("otime", int(1)),
+                ("type", int(1)),
+                ("state", int(1)),
+                ("size", int(12)),
+                ("npieces", int(1)),
+                ("hash", bytes(vec![0; rw.digest_size()])),
+                ("perm", int(0o644)),
+            ]))?;
+            entry.put("have", int(1));
+            Ok(entry)
+        };
+        let first = make_entry(b"first.bin")?;
+        let second = make_entry(b"second.bin")?;
+        let handled = folder.index_unselected_batch(&[&first, &second], true)?;
+        assert_eq!(handled, vec![true, true]);
+        assert!(share.path().join("first.bin.rsls").exists());
+        assert!(share.path().join("second.bin.rsls").exists());
+
+        // Reloading from SQLite must see both delta-persisted rows and recreate
+        // a manually removed placeholder on the initial scan after restart.
+        fs::remove_file(share.path().join("first.bin.rsls"))?;
+        let reloaded = crate::folder::Folder::new_stored(
+            share.path().to_owned(),
+            ShareKey::parse(&ro_secret)?,
+            [4; 20],
+            false,
+            prefs,
+            stored,
+        )?;
+        assert_eq!(reloaded.tree()?.entries.len(), 2);
+        reloaded.scan()?;
+        assert!(share.path().join("first.bin.rsls").exists());
+        Ok(())
     }
 }

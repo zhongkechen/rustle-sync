@@ -4,10 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex, Weak,
-};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,13 +13,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::bencode::{bytes, decode, dict, encode, frame, int, Value};
 use crate::crypto::sha1;
+use crate::hub_io::{keepalive, ConnectionBudget, Output};
 use crate::udp_limits::ResponseBudget;
 use crate::utp;
 use crate::wire::{PeerId, Stream};
 
 const MAX_PACKET: usize = 1024 * 1024;
+const MAX_REQUEST: usize = 8 * 1024;
 const MAX_PEERS: usize = 128;
 const MAX_SHARES: usize = 4096;
+const MAX_RECORDS: usize = 8192;
+const MAX_RECORDS_PER_IP: usize = 512;
+const MAX_LOCAL_ADDRESSES: usize = 16;
+const MAX_SESSIONS: usize = 512;
+const MAX_SESSIONS_PER_IP: usize = 64;
 const DATAGRAM: &[u8] = b"RESSN\0";
 
 pub(crate) fn canonical_address(address: SocketAddr) -> SocketAddr {
@@ -168,10 +172,14 @@ pub(crate) fn expand(bytes: &[u8], port: Option<u16>) -> Option<SocketAddr> {
 }
 
 fn read(stream: &mut impl Read) -> Result<Option<Value>> {
+    read_with_limit(stream, MAX_PACKET)
+}
+
+fn read_with_limit(stream: &mut impl Read, limit: usize) -> Result<Option<Value>> {
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
-    ensure!(length <= MAX_PACKET, "oversized Tracker message");
+    ensure!(length <= limit, "oversized Tracker message");
     if length == 0 {
         return Ok(None);
     }
@@ -180,10 +188,14 @@ fn read(stream: &mut impl Read) -> Result<Option<Value>> {
     Ok(Some(decode(&data)?))
 }
 
-fn write(stream: &mut impl Write, message: &Value) -> Result<()> {
+fn packet(message: &Value) -> Result<Vec<u8>> {
     let payload = frame(message)?;
     ensure!(payload.len() <= MAX_PACKET + 4, "oversized Tracker reply");
-    stream.write_all(&payload)?;
+    Ok(payload)
+}
+
+fn write(stream: &mut impl Write, message: &Value) -> Result<()> {
+    stream.write_all(&packet(message)?)?;
     Ok(())
 }
 
@@ -343,15 +355,153 @@ fn candidates(response: &Value, peer: PeerId) -> Result<Vec<Candidate>> {
 
 struct Peer {
     last_seen: Instant,
+    ip: IpAddr,
     data: Value,
-    writer: Weak<Mutex<Stream>>,
+    writer: Weak<Output>,
 }
 
-type Peers = Mutex<BTreeMap<Vec<u8>, BTreeMap<PeerId, Peer>>>;
+#[derive(Default)]
+struct Registry {
+    shares: BTreeMap<Vec<u8>, BTreeMap<PeerId, Peer>>,
+    totals: BTreeMap<IpAddr, usize>,
+    record_count: usize,
+    last_pruned: Option<Instant>,
+}
+
+impl Registry {
+    fn decrease(&mut self, ip: IpAddr) {
+        self.record_count -= 1;
+        let count = self
+            .totals
+            .get_mut(&ip)
+            .expect("tracker registration quota is tracked");
+        *count -= 1;
+        if *count == 0 {
+            self.totals.remove(&ip);
+        }
+    }
+
+    fn prune(&mut self, share: &[u8], now: Instant, ttl: Duration) {
+        let mut expired = Vec::new();
+        let mut retain = |_: &PeerId, peer: &mut Peer| {
+            if now.duration_since(peer.last_seen) <= ttl {
+                return true;
+            }
+            expired.push(peer.ip);
+            false
+        };
+        let sweep = self
+            .last_pruned
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1));
+        if sweep {
+            self.shares.retain(|_, peers| {
+                peers.retain(&mut retain);
+                !peers.is_empty()
+            });
+            self.last_pruned = Some(now);
+        } else if let Some(bucket) = self.shares.get_mut(share) {
+            bucket.retain(&mut retain);
+            if bucket.is_empty() {
+                self.shares.remove(share);
+            }
+        }
+        for ip in expired {
+            self.decrease(ip);
+        }
+    }
+
+    fn insert(&mut self, share: &[u8], peer: PeerId, mut entry: Peer) -> Result<bool> {
+        let bucket = self.shares.get(share);
+        let prior = bucket.and_then(|peers| peers.get(&peer));
+        let prior_ip = prior.map(|record| record.ip);
+        ensure!(
+            prior.is_some() || self.record_count < MAX_RECORDS,
+            "too many tracker records"
+        );
+        ensure!(
+            bucket.is_some() || self.shares.len() < MAX_SHARES,
+            "too many tracker shares"
+        );
+        ensure!(
+            prior.is_some() || bucket.is_none_or(|peers| peers.len() < MAX_PEERS),
+            "too many tracker peers"
+        );
+        let ip = entry.ip;
+        if prior_ip != Some(ip) {
+            ensure!(
+                self.totals.get(&ip).copied().unwrap_or_default() < MAX_RECORDS_PER_IP,
+                "too many tracker records for this address"
+            );
+        }
+        let changed = prior.is_none_or(|record| record.data != entry.data);
+        if entry.writer.strong_count() == 0 && prior_ip == Some(ip) {
+            entry.writer = prior.unwrap().writer.clone();
+        }
+        if prior_ip != Some(ip) {
+            if let Some(old_ip) = prior_ip {
+                self.decrease(old_ip);
+            }
+            self.record_count += 1;
+            *self.totals.entry(ip).or_default() += 1;
+        }
+        self.shares
+            .entry(share.to_vec())
+            .or_default()
+            .insert(peer, entry);
+        Ok(changed)
+    }
+}
+
+type Peers = Mutex<Registry>;
+
+fn normalized_addresses(request: &Value, entry: &mut Value) {
+    let compact = |data: &[u8]| matches!(data.len(), 4 | 6 | 16 | 18);
+    if let Ok(data) = request.data("la") {
+        if compact(data) {
+            entry.put("la", bytes(data));
+        }
+    }
+    if let Ok(raw) = request.data("la_list") {
+        if raw.len() <= MAX_LOCAL_ADDRESSES * 22 + 2 {
+            if let Ok(value) = decode(raw) {
+                if let Ok(items) = value.list() {
+                    if items.len() <= MAX_LOCAL_ADDRESSES
+                        && items.iter().all(|item| item.bytes().is_ok_and(compact))
+                    {
+                        entry.put("la_list", bytes(encode(&value)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn datagram_reply(mut reply: Value, limit: usize) -> Option<Vec<u8>> {
+    let peers = match &mut reply {
+        Value::Dict(fields) => fields.insert(b"peers".to_vec(), Value::List(Vec::new()))?,
+        _ => return None,
+    };
+    let mut size = DATAGRAM.len() + encode(&reply).len();
+    if size > limit {
+        return None;
+    }
+    let mut selected = Vec::new();
+    if let Value::List(peers) = peers {
+        for entry in peers {
+            let extra = encode(&entry).len();
+            if size + extra <= limit {
+                selected.push(entry);
+                size += extra;
+            }
+        }
+    }
+    reply.put("peers", Value::List(selected));
+    Some([DATAGRAM, &encode(&reply)].concat())
+}
 
 pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<()> {
     let peers = Arc::new(Peers::default());
-    let sessions = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(ConnectionBudget::default());
     if udp {
         let endpoint = utp::Endpoint::bind(listener.local_addr()?)?;
         let peers = Arc::clone(&peers);
@@ -360,7 +510,11 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
         thread::spawn(move || {
             let responses = Mutex::new(ResponseBudget::default());
             let datagram: utp::DatagramHandler = Arc::new(move |data, remote| {
+                if data.len() > MAX_REQUEST {
+                    return None;
+                }
                 let message = data.strip_prefix(DATAGRAM)?;
+                let remote = canonical_address(remote);
                 if !responses.lock().unwrap().allow(remote.ip()) {
                     return None;
                 }
@@ -368,22 +522,16 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
                 if request.data("m").ok()? != b"get_peers" {
                     return None;
                 }
-                let mut reply = datagram_peers(&request, remote, &raw, ttl).ok()?;
-                let limit = data.len().saturating_mul(4).min(4096);
-                let mut peers = reply.field("peers").ok()?.list().ok()?.to_vec();
-                loop {
-                    let packet = [DATAGRAM, &encode(&reply)].concat();
-                    if packet.len() <= limit {
-                        return Some(packet);
-                    }
-                    peers.pop()?;
-                    reply.put("peers", Value::List(peers.clone()));
-                }
+                let (reply, _, _) =
+                    announce(&request, remote, &raw, ttl, true, Weak::new()).ok()?;
+                datagram_reply(reply, (data.len() * 4).clamp(512, 4096))
             });
             let _ = endpoint.run(
                 Some(Arc::new(move |stream, remote| {
-                    let active = sessions.fetch_add(1, Ordering::AcqRel);
-                    if active < 512 {
+                    let remote = canonical_address(remote);
+                    if let Some(_permit) =
+                        sessions.acquire(remote.ip(), MAX_SESSIONS, MAX_SESSIONS_PER_IP)
+                    {
                         let timeout = Some(Duration::from_secs(75));
                         if stream
                             .set_read_timeout(timeout)
@@ -402,7 +550,6 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
                             }
                         }
                     }
-                    sessions.fetch_sub(1, Ordering::AcqRel);
                 })),
                 Some(datagram),
             );
@@ -410,25 +557,24 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
     }
     for stream in listener.incoming() {
         let stream = stream?;
-        if sessions.fetch_add(1, Ordering::AcqRel) >= 512 {
-            sessions.fetch_sub(1, Ordering::AcqRel);
+        let remote = canonical_address(stream.peer_addr()?);
+        let Some(permit) = sessions.acquire(remote.ip(), MAX_SESSIONS, MAX_SESSIONS_PER_IP) else {
             continue;
-        }
+        };
         let peers = Arc::clone(&peers);
-        let sessions = Arc::clone(&sessions);
         thread::spawn(move || {
-            let _ = serve_tcp(stream, &peers, ttl);
-            sessions.fetch_sub(1, Ordering::AcqRel);
+            let _permit = permit;
+            let _ = serve_tcp(stream, remote, &peers, ttl);
         });
     }
     Ok(())
 }
 
-fn serve_tcp(stream: TcpStream, shares: &Peers, ttl: Duration) -> Result<()> {
+fn serve_tcp(stream: TcpStream, remote: SocketAddr, shares: &Peers, ttl: Duration) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(75)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.set_nodelay(true)?;
-    let remote = stream.peer_addr()?;
+    keepalive(&stream);
     let writer = stream.try_clone()?.into();
     serve_connection(stream.into(), writer, remote, shares, ttl, false)
 }
@@ -441,9 +587,9 @@ fn serve_connection(
     ttl: Duration,
     udp: bool,
 ) -> Result<()> {
-    let writer = Arc::new(Mutex::new(writer));
-    loop {
-        let Some(request) = read(&mut stream)? else {
+    let writer = Output::start(writer, 32)?;
+    let outcome = (|| loop {
+        let Some(request) = read_with_limit(&mut stream, MAX_REQUEST)? else {
             continue;
         };
         if request.data("m")? != b"get_peers" {
@@ -451,42 +597,24 @@ fn serve_connection(
         }
         let (reply, push, pushes) =
             announce(&request, remote, shares, ttl, udp, Arc::downgrade(&writer))?;
-        write(&mut *writer.lock().unwrap(), &reply)?;
-        for other in pushes {
-            if !Arc::ptr_eq(&other, &writer) {
-                let _ = write(&mut *other.lock().unwrap(), &push);
-            }
-        }
-    }
+        ensure!(writer.send(packet(&reply)?), "Tracker output is closed");
+        push_to(&push, pushes, &writer)?;
+    })();
+    writer.close();
+    outcome
 }
 
-fn datagram_peers(
-    request: &Value,
-    remote: SocketAddr,
-    shares: &Peers,
-    ttl: Duration,
-) -> Result<Value> {
-    let peer = PeerId::try_from(request.data("peer")?).context("invalid tracker peer ID")?;
-    let share = request.data("share")?;
-    ensure!(matches!(share.len(), 20 | 32), "invalid tracker share ID");
-    // A raw datagram does not establish return reachability. It may look up
-    // existing registrations, but may not publish, refresh or push one.
-    let peers = shares
-        .lock()
-        .unwrap()
-        .get(share)
-        .into_iter()
-        .flat_map(|bucket| bucket.iter())
-        .filter(|(id, item)| **id != peer && item.last_seen.elapsed() <= ttl)
-        .take(16)
-        .map(|(_, item)| item.data.clone())
-        .collect();
-    Ok(dict([
-        ("m", bytes(b"peers")),
-        ("share", bytes(share)),
-        ("ea", bytes(compact(remote))),
-        ("peers", Value::List(peers)),
-    ]))
+fn push_to(push: &Value, targets: Vec<Arc<Output>>, sender: &Arc<Output>) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let data = packet(push)?;
+    for target in targets {
+        if !Arc::ptr_eq(&target, sender) {
+            target.send(data.clone());
+        }
+    }
+    Ok(())
 }
 
 fn announce(
@@ -495,8 +623,8 @@ fn announce(
     shares: &Peers,
     ttl: Duration,
     udp: bool,
-    writer: Weak<Mutex<Stream>>,
-) -> Result<(Value, Value, Vec<Arc<Mutex<Stream>>>)> {
+    writer: Weak<Output>,
+) -> Result<(Value, Value, Vec<Arc<Output>>)> {
     let peer = PeerId::try_from(request.data("peer")?).context("invalid tracker peer ID")?;
     let share = request.data("share")?;
     ensure!(matches!(share.len(), 20 | 32), "invalid tracker share ID");
@@ -519,47 +647,28 @@ fn announce(
             Value::List(vec![bytes(compact(SocketAddr::new(remote.ip(), observed)))]),
         );
     }
-    for name in ["la", "la_list"] {
-        if let Some(data) = request.get(name) {
-            let data = data.bytes()?;
-            ensure!(data.len() <= 4096, "oversized local peer address list");
-            entry.put(name, bytes(data));
-        }
-    }
+    normalized_addresses(request, &mut entry);
+    let allow_push = writer.strong_count() != 0;
     let (others, pushes) = {
         let mut shares = shares.lock().unwrap();
         let now = Instant::now();
-        if shares.len() >= MAX_SHARES {
-            shares.retain(|_, peers| {
-                peers.retain(|_, peer| now.duration_since(peer.last_seen) <= ttl);
-                !peers.is_empty()
-            });
-        }
-        ensure!(
-            shares.contains_key(share) || shares.len() < MAX_SHARES,
-            "too many tracker shares"
-        );
-        let bucket = shares.entry(share.to_vec()).or_default();
-        bucket.retain(|_, peer| now.duration_since(peer.last_seen) <= ttl);
-        ensure!(
-            bucket.contains_key(&peer) || bucket.len() < MAX_PEERS,
-            "too many tracker peers"
-        );
-        let changed = bucket.get(&peer).is_none_or(|before| before.data != entry);
-        bucket.insert(
+        shares.prune(share, now, ttl);
+        let changed = shares.insert(
+            share,
             peer,
             Peer {
                 last_seen: now,
+                ip: remote.ip(),
                 data: entry.clone(),
                 writer,
             },
-        );
-        let peers = bucket.iter().filter(|(id, _)| **id != peer);
+        )?;
+        let peers = shares.shares[share].iter().filter(|(id, _)| **id != peer);
         let others = peers
             .clone()
             .map(|(_, item)| item.data.clone())
             .collect::<Vec<_>>();
-        let pushes = if changed {
+        let pushes = if changed && allow_push {
             peers
                 .filter_map(|(_, item)| item.writer.upgrade())
                 .collect::<Vec<_>>()
@@ -583,18 +692,31 @@ fn announce(
 }
 
 #[cfg(test)]
-mod datagram_policy_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn datagram_lookup_does_not_register_its_requester() {
-        let registry = Peers::default();
-        let share = [1_u8; 20];
-        let request = dict([("peer", bytes([2_u8; 20])), ("share", bytes(share))]);
-        let address = "127.0.0.1:3000".parse().unwrap();
-        let reply = datagram_peers(&request, address, &registry, Duration::from_secs(60)).unwrap();
-        assert_eq!(reply.data("share").unwrap(), share);
-        assert!(reply.field("peers").unwrap().list().unwrap().is_empty());
-        assert!(registry.lock().unwrap().is_empty());
+    fn datagram_budget_selects_whole_encoded_peer_records() {
+        let peers = (1..=8)
+            .map(|i| dict([("p", bytes([i; 20]))]))
+            .collect::<Vec<_>>();
+        let reply = dict([("m", bytes(b"peers")), ("peers", Value::List(peers))]);
+        let packet = datagram_reply(reply, 90).unwrap();
+        assert!(packet.len() <= 90);
+        let decoded = decode(&packet[DATAGRAM.len()..]).unwrap();
+        let selected = decoded.field("peers").unwrap().list().unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].data("p").unwrap(), [1; 20]);
+    }
+
+    #[test]
+    fn normalized_local_addresses_keep_compact_lists() {
+        let address = compact("127.0.0.1:4321".parse().unwrap());
+        let list = encode(&Value::List(vec![bytes(&address)]));
+        let request = dict([("la", bytes(&address)), ("la_list", bytes(&list))]);
+        let mut entry = dict([]);
+        normalized_addresses(&request, &mut entry);
+        assert_eq!(entry.data("la").unwrap(), address);
+        assert_eq!(entry.data("la_list").unwrap(), list);
     }
 }

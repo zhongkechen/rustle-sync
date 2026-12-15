@@ -22,6 +22,32 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 | Daemon, management API, and web interface | [daemon.py](../python/rustle_sync/daemon.py), [http_api.py](../python/rustle_sync/http_api.py), [webui.py](../python/rustle_sync/webui.py) |
 | Local state and indexes | [store.py](../python/rustle_sync/store.py), [index.py](../python/rustle_sync/index.py), [sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## GitHub issue and PR labels
+
+Label an issue by the work it requests and a pull request (PR) by what its diff actually delivers. Use one primary label when one applies.
+
+| Label | Issue | Pull request |
+| --- | --- | --- |
+| `bug` | Existing behavior is incorrect or has regressed. Include the expected behavior and what happened instead. | Corrects existing behavior, including a broken build, CI workflow, or test runner. A regression test that accompanies the fix does not change the label. |
+| `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
+| `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
+
+Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels.
+
+Add auxiliary scope labels alongside the primary label when applicable; they provide context and do not replace the primary label.
+
+| Category | Labels | Issue | Pull request |
+| --- | --- | --- | --- |
+| Platform | `linux`, `macos`, `windows` | Apply when a bug, feature, or behavior is specific to one or more operating systems (for example, OS-specific file watching, packaging, or CI). Omit for platform-agnostic work. | Apply when the diff targets one or more specific operating systems. Omit for cross-platform changes. |
+| Implementation | `rust`, `python` | Apply `rust` or `python` when the issue is specific to that implementation, or both when it explicitly tracks work across both codebases. Omit for implementation-agnostic items such as shared protocol design, Web UI assets, E2E harness, or general docs. | Apply `rust` or `python` when the diff changes that implementation's directory (`rust/` or `python/`), dependencies, packaging, or CI, or both when it updates both implementations. Omit when neither implementation is changed. |
+
+Combine primary and auxiliary labels as needed—for example, `bug` + `windows` + `rust` for a Windows-specific bug in the Rust daemon, `enhancement` + `macos` + `rust` + `python` for macOS support across both implementations, or `documentation` + `linux` for a docs-only PR about Linux behavior. When the repository begins tracking work for another operating system, add a matching lowercase platform label. Keep other applicable auxiliary labels such as `dependencies` and `accessibility`.
+
+## Test organization
+
+- **Shared black-box tests:** The repository has one E2E suite in [`e2e/`](../e2e/) for externally observable behavior. Prefer black-box coverage for new tests. Add every black-box case to this suite and run it through the same entry point, [`e2e/run.py`](../e2e/run.py), locally and in CI. Select cases or endpoint combinations with runner options instead of creating a separate suite, script, or test entry point.
+- **Implementation-specific white-box tests:** Use the existing Python or Rust suite when a check needs direct access to internal functions, state, or fault injection that the public behavior cannot exercise. Add cases to those suites, not to a new suite or entry point. A fixture or helper can support a case, but it is not a standalone test runner.
+
 ## Run implementation tests
 
 Run the Python and Rust suites from the repository root.
@@ -35,6 +61,8 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
+The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries); `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
+
 Run commands from the repository root on Linux with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
@@ -42,26 +70,29 @@ Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
 
 | Goal | Entry point |
 | --- | --- |
-| Run a single installed CLI against itself | [Unittest discovery](#discover-tests) |
+| Run a single installed CLI against itself | [Discover and run cases](#discover-tests) |
 | Select a feature and run a target/peer pairing | [Feature matrix](#select-a-profile) |
 | Drive a client with a different management API | [External adapters](#external-adapters) |
 | Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
 
 ### Discover tests
 
-The first command runs the catalog and workflow tests, including dashboard,
-management, discovery, transport, file sync, recovery and links. The next
-two select one case and run the harness unit tests respectively.
+Use the shared runner to list cases, run the full suite, or select a single
+case. For an installed CLI on `PATH`, both endpoints default to `rustle-sync`.
+Use `--target` and `--peer` to override those roles.
 
 ```sh
-python3 -m unittest discover -s e2e -v
-python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
-python3 -m unittest discover -s e2e/tests -v
+python3 e2e/run.py --list
+python3 e2e/run.py --profile all
+python3 e2e/run.py --case def-read-only-peer-creates
 ```
 
-The default executable is `rustle-sync` on `PATH`. Set
-`RUSTLE_SYNC_E2E_COMMAND` to choose another installed CLI. Keep protocol
-fixtures and Python-specific fault injection in [python/tests](../python/tests/).
+The existing harness unit tests are white-box tests of the runner and its
+adapters, not a second black-box suite:
+
+```sh
+python3 -m unittest discover -s e2e/tests -v
+```
 
 ### Select a profile
 
@@ -73,11 +104,22 @@ capability filter, not an implementation or a separate test suite.
 pairings. Tests that exercise only the target, such as invalid volume rejection,
 have the same assertion regardless of peer.
 
-| Profile | Coverage added at this tier |
+Choose the commands by role. In the CLI workflow, `--target` runs the CLI
+and `--peer` runs its server. In the linked-device and ciphertext-replica
+restart cases, the restarted node uses `--target`. The owner and any
+additional reader use `--peer`. The LAN and TCP tracker discovery workflows
+use `--peer` for the sender and `--target` for the receiver. The REST and
+legacy API transfer workflow tests the sender against a `--peer` receiver.
+
+Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
+
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Endpoint selection (`--fixture-module` or `--*-adapter`) is independent of the profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. A workflow that creates a G/H share needs the `v3` tier, even if its main assertion is about discovery.
+
+| Profile | Capabilities added at this tier |
 | --- | --- |
-| `v2` | Standard A/B and encrypted D/E/F families. Online pairs use A/A, A/B, D/D and D/E. |
-| `v3` | SHA-256 standard shares (G/G and G/H) and advanced membership |
-| `rustle` or `all` (default) | Management, default shares, filesystem, offline ciphertext replicas, IPv4 LAN discovery, selective placeholders and link/Hub contracts |
+| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
+| `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include SHA-256 standard shares G/G and G/H, and Personal-enabled advanced sharing, linked devices (M), and selective sync. Selecting `v3` also runs all `v2` cases. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. Do not add cases here unless they require an extension. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -92,6 +134,10 @@ python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs"
 python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
 python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
 ```
+
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+
+Use `--report-json /path/to/results.json` to record selected case names, feature and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
@@ -114,9 +160,28 @@ by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
 Read-only tests check exact receipt with B, H or E keys. Advanced tests also
 check that read-only members cannot publish changes.
 
-The built-in CLI runs include daemon workflows for the selected tier.
-The Rustle contracts exercise the installed CLI, HTTP API and filesystem
-without importing client code. CI also runs them against the installed wheel.
+For direct advanced shares, run both owner directions through approval,
+promotion, demotion and revocation. After restart the member must still
+report revocation, retain previously received files and receive no new ones.
+The Rust and Python unit tests share [synthetic invitation records](../resources/test-vectors/advanced-records.json)
+in hex, without the four-byte length prefix. They cover plain and zlib
+payloads, a truncated stream and trailing data.
+
+A separate `state_notify` can arrive before the merge stream's `id`.
+It grants no access. Check `peer` and `share` against the tunnel even when
+an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
+and write grants. Standard shares still require the public key.
+
+Members advertising `tunnel_revocation=1` can receive a tunnel rejection
+inside TLS. For other members the owner signals revocation during client
+certificate verification. Only persist a remote rejection after verifying
+the root owner's identity and receiving an explicit revocation code or
+TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
+
+The built-in CLI runs include daemon workflows and local contracts for the
+selected tier. Local contracts exercise the installed CLI, HTTP API and
+filesystem without importing client code. CI also runs them against the
+installed wheel.
 
 - **Management** checks API key rejection and acceptance, registration,
   unlinking without local deletion, and persistence of identity, pause
@@ -139,9 +204,9 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
 For `v2` or `v3`, replace either CLI option with
 `--target-adapter "python3 /absolute/path/adapter.py"` or
-`--peer-adapter /absolute/path/adapter`. External endpoints run portable
-catalog cases. The full Rustle profile requires built-in endpoints for
-its local contracts. Adapters must preserve wire and share semantics even
+`--peer-adapter /absolute/path/adapter`. External command adapters run the catalog cases supported by the pair
+adapter interface; three-node recovery requires a fixture. Local contracts
+and daemon workflows require built-in endpoints. Adapters must preserve wire and share semantics even
 when the management APIs differ.
 
 Each action starts a fresh process with the action name as its first
@@ -168,7 +233,7 @@ their invocations outside the repository.
 
 The same adapter handles both roles in `v3`. Use synthetic invitations
 over loopback without external discovery or an invitation service.
-The built-in Rustle profile runs the same lifecycle. Each endpoint acts
+Built-in endpoints run the same lifecycle. Each endpoint acts
 as owner in turn. Roles stay fixed across restart so the suite can verify
 read-only access and revocation after reopening.
 
@@ -183,21 +248,23 @@ read-only access and revocation after reopening.
 
 ### Reuse the catalog
 
-[profiles.py](../e2e/profiles.py) assigns a feature and tier to each portable
-scenario. Tag each CLI workflow with `@requires_version(tier, feature=...)`.
+[profiles.py](../e2e/profiles.py) assigns a feature and tier to each catalog scenario. Tag each CLI workflow with `@requires_version(tier, feature=...)`.
 Keep test inputs and assertions in the public scenario; a driver changes
 only client setup and operations. Do not fork an assertion for a client name.
 
 For an out-of-tree fixture, use `--fixture-module module` and set `PYTHONPATH`
-to its trusted directory. Supply `open_sync(case)` or
-`open_membership(case)` as needed, each yielding `SyncPair(target, peer)`.
-The optional `environment()` sets up a suite-wide context. Explicitly
-registered, feature-tagged `extra_cases(profile)` are fixture-specific tests,
-not portable coverage. External fixtures do not run Rustle-only CLI or disk
-contracts. Use `--creators peer` when a fixture only supports peer-created
-standard shares; this still runs both advanced ownership directions. Use
-`--portable` to select only the shared scenarios. Keep private clients, logs
-and original-client research out of the public repository.
+to its trusted directory. Supply `open_sync(case)` or `open_membership(case)`
+as needed, each yielding `SyncPair(target, peer)`. A three-node recovery
+fixture supplies `recovery_sources(case)`, returning `RecoverySources` with
+the target command and factories for the source endpoints. The case's role
+indicates whether the configured peer is the primary or backup; the receiver
+remains the target. The public runner owns the test list and all assertions.
+The optional `environment()` sets up a suite-wide context. External fixtures
+do not run built-in daemon workflows or local CLI or disk contracts. By
+default, the catalog tests both endpoints as standard share creators. Use
+`--case "*-peer-creates"` to diagnose peer-created shares only, or
+`--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
+out of the public repository and out of the black-box test runner.
 
 ## Verify local storage
 
@@ -213,9 +280,13 @@ own output is valid.
 | Feature | Examples of persisted-state assertions |
 | --- | --- |
 | Sync, metadata and recovery | Raw byte paths, signed tombstones, xattr fingerprints, canonical piece names/hashes, corrupt-piece negative control and resume |
-| Archive and selective sync | Archived bytes and ownership stamps; persistence and safe removal of owned placeholders |
-| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, transfer staging and completion, diagnostic events |
-| Migration and management | Persisted peer ID, volume locking and refusal to rewrite malformed or unsupported volumes |
+| Archive and selective sync | Archived bytes and ownership stamps, retention of signed deletions and legacy files during cleanup, safe removal of owned placeholders |
+| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, atomic job registration and rollback, transfer staging and completion, diagnostic events |
+| Migration and management | Persisted peer ID, volume locking, preservation of unknown folder fields and refusal to rewrite malformed or unsupported volumes |
+
+The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
+
+The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"`
 to combine network and applicable format checks. Restart the same target

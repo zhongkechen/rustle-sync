@@ -38,7 +38,15 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
     @contextmanager
     def open_sync(case):
         with open_pair(case) as (target, peer):
-            connect_pair(target, peer, case.role, case.share_format, case.mode, timeout)
+            if case.kind == "transport":
+                target.start(timeout)
+                peer.start(timeout)
+                owner = peer.add(case.share_format)
+                joined = target.add(case.share_format, owner["key"])
+                # The target must dial the listening endpoint, not the reverse.
+                target.connect(joined["id"], peer)
+            else:
+                connect_pair(target, peer, case.role, case.share_format, case.mode, timeout)
 
             def restart(endpoint, while_stopped):
                 endpoint.stop()
@@ -52,9 +60,14 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
         with open_pair(case) as (target, peer):
             yield SyncPair(target, peer)
 
+    def recovery_sources(case):
+        from test_recovery import RecoverySources
+        target, peer = (tuple(spec[2]) for spec in specs)
+        return RecoverySources(target, peer, peer_primary=case.role == "primary")
+
     def run_contract(case):
         with open_pair(case) as (target, peer):
             getattr(contracts, case.name)(target, peer, timeout)
 
     return build_suite(cases, open_sync=open_sync, open_membership=open_membership,
-                        run_contract=run_contract, timeout=timeout, quiet_time=quiet_time)
+                        recovery_sources=recovery_sources, run_contract=run_contract, timeout=timeout, quiet_time=quiet_time)

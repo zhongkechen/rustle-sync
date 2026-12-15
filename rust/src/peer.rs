@@ -9,19 +9,71 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::bencode::{bytes, decode, dict, frame, int, Dict, Value, MAX_RECORD};
+use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value, MAX_RECORD};
 use crate::crypto::{random, read_path, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
-use crate::wire::{inflate, ChannelId, MuxFrame, Tunnel, VERSION};
+use crate::wire::{decode_record, decode_record_sized, ChannelId, MuxFrame, Tunnel, VERSION};
 
 const MAX_CHANNELS: usize = 32;
+const MAX_PACKETS_PER_DISPATCH: usize = 128;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
-const MAX_PENDING: usize = 8;
+const OFFER_PAGE: usize = 128;
+const OFFER_WINDOW: usize = OFFER_PAGE * 2;
+const MAX_PENDING_OFFERS: usize = FILE_PAGE * 8;
+const MAX_PENDING_OFFER_BYTES: usize = MAX_RECORD * 8;
+
+#[derive(Default)]
+struct PendingOffers {
+    batches: VecDeque<(Vec<Value>, usize)>,
+    entries: usize,
+    bytes: usize,
+}
+
+impl PendingOffers {
+    fn check_capacity(&self, entries: usize, bytes: usize) -> Result<()> {
+        ensure!(
+            entries <= MAX_PENDING_OFFERS - self.entries
+                && bytes <= MAX_PENDING_OFFER_BYTES - self.bytes,
+            "too many pending offer entries or bytes"
+        );
+        Ok(())
+    }
+
+    fn push(&mut self, entries: &[Value], bytes: usize) -> Result<()> {
+        self.check_capacity(entries.len(), bytes)?;
+        if !entries.is_empty() {
+            self.entries += entries.len();
+            self.bytes += bytes;
+            self.batches.push_back((entries.to_vec(), bytes));
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Vec<Value>> {
+        let (entries, bytes) = self.batches.pop_front()?;
+        self.entries -= entries.len();
+        self.bytes -= bytes;
+        Some(entries)
+    }
+}
+
+// The sender's preferred page size is not a wire limit. Bound the whole pull.
+const MAX_MANIFEST_ENTRIES: usize = 2_097_152;
+const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
+type PeerNameCallback = Box<dyn Fn(&str) + Send>;
+
+fn peer_display_name(raw: &[u8]) -> Option<&str> {
+    if raw.len() > 256 {
+        return None;
+    }
+    let name = std::str::from_utf8(raw).ok()?.trim();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
 
 pub(crate) struct Session {
     tunnel: Tunnel,
@@ -32,11 +84,12 @@ pub(crate) struct Session {
     strict: bool,
     outbound: HashMap<ChannelId, Outbound>,
     inbound: HashMap<ChannelId, Inbound>,
-    offered: VecDeque<Vec<Value>>,
+    offered: PendingOffers,
     served: HashSet<RelativePath>,
     device_name: String,
     time_limit: u64,
     diagnostic: Option<DiagnosticCallback>,
+    peer_name: Option<PeerNameCallback>,
 }
 
 pub(crate) struct Published {
@@ -48,12 +101,12 @@ pub(crate) struct Published {
 struct Outbound {
     accepted: bool,
     closed: bool,
-    buffer: Vec<u8>,
+    buffer: ReceiveBuffer,
 }
 
 #[derive(Default)]
 struct Inbound {
-    buffer: Vec<u8>,
+    buffer: ReceiveBuffer,
     state: Option<State>,
     source: Option<Upload>,
     served: Option<RelativePath>,
@@ -62,7 +115,7 @@ struct Inbound {
 #[derive(Default)]
 struct State {
     seen_identity: bool,
-    tree: Option<Tree>,
+    tree: Option<Arc<Tree>>,
     files: VecDeque<Value>,
 }
 
@@ -82,16 +135,21 @@ impl Session {
             strict: false,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
-            offered: VecDeque::new(),
+            offered: PendingOffers::default(),
             served: HashSet::new(),
             device_name: "Rustle Sync".into(),
             time_limit: 0,
             diagnostic: None,
+            peer_name: None,
         }
     }
 
     pub(crate) fn diagnostics(&mut self, diagnostic: DiagnosticCallback) {
         self.diagnostic = Some(diagnostic);
+    }
+
+    pub(crate) fn on_peer_name(&mut self, callback: PeerNameCallback) {
+        self.peer_name = Some(callback);
     }
 
     pub(crate) fn policy(&mut self, name: String, max_time_diff: u64) {
@@ -200,9 +258,10 @@ impl Session {
     pub(crate) fn read_channel(&mut self, id: ChannelId, size: usize) -> Result<Vec<u8>> {
         ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
         loop {
+            self.check_active()?;
             let channel = self.outbound.get_mut(&id).context("unknown substream")?;
-            if channel.buffer.len() >= size {
-                return Ok(channel.buffer.drain(..size).collect());
+            if let Some(bytes) = channel.buffer.take(size) {
+                return Ok(bytes);
             }
             if channel.closed {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -218,7 +277,7 @@ impl Session {
 
     fn expect(&mut self, id: ChannelId, kind: &[u8]) -> Result<Value> {
         for _ in 0..32 {
-            let msg = record(&self.packet(id)?)?;
+            let msg = decode_record(&self.packet(id)?)?;
             let message = msg.data("m")?;
             if message == kind {
                 return Ok(msg);
@@ -238,7 +297,7 @@ impl Session {
         if let Some(channel) = self.outbound.get_mut(&id) {
             match op {
                 2 => channel.accepted = true,
-                3 => append(&mut channel.buffer, &payload)?,
+                3 => channel.buffer.append(&payload)?,
                 4 => channel.closed = true,
                 _ => {}
             }
@@ -253,7 +312,7 @@ impl Session {
             }
         } else if let Some(mut channel) = self.inbound.remove(&id) {
             if op == 3 {
-                append(&mut channel.buffer, &payload)?;
+                channel.buffer.append(&payload)?;
                 if self.process(id, &mut channel)? {
                     self.inbound.insert(id, channel);
                 }
@@ -270,23 +329,23 @@ impl Session {
 
     fn process(&mut self, id: ChannelId, channel: &mut Inbound) -> Result<bool> {
         if channel.state.is_none() && channel.source.is_none() && channel.served.is_none() {
-            if channel.buffer.first() == Some(&19) {
+            if channel.buffer.as_slice().first() == Some(&19) {
                 if channel.buffer.len() < V2.len() + 4 {
                     return Ok(true);
                 }
-                let version = channel.buffer[..V2.len()].to_vec();
+                let version = channel.buffer.as_slice()[..V2.len()].to_vec();
                 ensure!(
                     version == V2 || version == V3,
                     "unknown file substream protocol"
                 );
-                let size = read_u32(&channel.buffer[V2.len()..V2.len() + 4]);
+                let size = read_u32(&channel.buffer.as_slice()[V2.len()..V2.len() + 4]);
                 ensure!((1..=4096).contains(&size), "invalid file login length");
                 let end = V2.len() + 4 + size;
                 if channel.buffer.len() < end {
                     return Ok(true);
                 }
-                let login = decode(&channel.buffer[V2.len() + 4..end])?;
-                channel.buffer.drain(..end);
+                let login = decode(&channel.buffer.as_slice()[V2.len() + 4..end])?;
+                channel.buffer.consume(end);
                 match self.upload(&login, &version) {
                     Ok((path, upload)) => {
                         channel.served = Some(path);
@@ -308,9 +367,16 @@ impl Session {
                 channel.state = Some(State::default());
             }
         }
-        while let Some(data) = pop_packet(&mut channel.buffer)? {
+        // Mux may coalesce substream writes. Check cancellation for every
+        // packet and bound synchronous work before returning to the dispatcher.
+        for _ in 0..MAX_PACKETS_PER_DISPATCH {
+            self.check_active()?;
+            let Some(data) = channel.buffer.pop_packet()? else {
+                return Ok(true);
+            };
             if let Some(state) = &mut channel.state {
-                self.state(id, state, record(&data)?)?;
+                let (message, record_size) = decode_record_sized(&data)?;
+                self.state_sized(id, state, message, record_size)?;
             } else if let Some(upload) = &mut channel.source {
                 if let Some(reply) = upload.handle(&data)? {
                     if reply.get(4) == Some(&7) {
@@ -321,6 +387,10 @@ impl Session {
                 }
             }
         }
+        ensure!(
+            channel.buffer.packet_length()?.is_none(),
+            "too many packets in one dispatch"
+        );
         Ok(true)
     }
 
@@ -328,6 +398,13 @@ impl Session {
         ensure!(
             self.rates.upload.enabled(),
             "uploads are paused by the weekly schedule"
+        );
+        // Direct torrents on original encrypted sessions carry plaintext data
+        // only when both peers prove enc_key; type=4 ciphertext sessions refuse
+        // v3 so peers fall back to v2 without weakening F-key isolation.
+        ensure!(
+            !(version == V3 && self.folder.key.encrypted()),
+            "encrypted sessions do not support direct torrents"
         );
         let path: RelativePath = login
             .data("f")?
@@ -385,19 +462,48 @@ impl Session {
         ])
     }
 
-    fn check_identity(&self, msg: &Value) -> Result<()> {
+    fn check_identity(&self, msg: &Value) -> Result<Option<ed25519_dalek::VerifyingKey>> {
         ensure!(
             msg.data("peer")? == self.tunnel.remote && msg.data("share")? == self.tunnel.share,
             "state identity differs from authenticated tunnel"
         );
-        Ok(())
+        // Advanced manifests use the signer's ACL entry, not an id.pk.
+        let public = if self.folder.key.advanced.is_some() {
+            None
+        } else {
+            self.folder.remember_public(msg.data("pk")?)?
+        };
+        if let Some((name, callback)) = msg
+            .get("name")
+            .and_then(|value| value.bytes().ok())
+            .and_then(peer_display_name)
+            .zip(self.peer_name.as_ref())
+        {
+            callback(name);
+        }
+        Ok(public)
     }
 
+    #[cfg(test)]
     fn state(&mut self, id: ChannelId, state: &mut State, message: Value) -> Result<()> {
+        self.state_sized(id, state, message, 0)
+    }
+
+    fn state_sized(
+        &mut self,
+        id: ChannelId,
+        state: &mut State,
+        message: Value,
+        record_size: usize,
+    ) -> Result<()> {
         let kind = message.data("m")?;
+        // A separate notification stream can precede the merge stream.
+        // Periodic reconciliation handles the hint. It grants no access.
+        if kind == b"state_notify" {
+            return Ok(());
+        }
         let response = if kind == b"id" {
             self.check_identity(&message)?;
-            self.folder.remember_public(message.data("pk")?)?;
             state.seen_identity = true;
             self.identity()
         } else {
@@ -541,20 +647,21 @@ impl Session {
                     }
                     result
                 }
+                b"have_pieces" => {
+                    // Original peers push their own availability after
+                    // get_have_pieces during outgoing state sync.
+                    return Ok(());
+                }
                 b"files" => {
                     let items = message.field("files")?.list()?;
-                    ensure!(
-                        items.len() <= FILE_PAGE * 2 && self.offered.len() < MAX_PENDING,
-                        "too many pending offers"
-                    );
-                    if !items.is_empty() {
-                        let public = self.folder.public();
-                        for entry in items {
-                            entry_path(entry, &self.folder.key)?;
-                            self.folder.key.verify_entry(public.as_ref(), entry)?;
-                        }
-                        self.offered.push_back(items.to_vec());
+                    ensure!(items.len() <= FILE_PAGE * 2, "oversized offer page");
+                    self.offered.check_capacity(items.len(), record_size)?;
+                    let public = self.folder.public();
+                    for entry in items {
+                        entry_path(entry, &self.folder.key)?;
+                        self.folder.key.verify_entry(public.as_ref(), entry)?;
                     }
+                    self.offered.push(items, record_size)?;
                     return Ok(());
                 }
                 _ => bail!("unsupported state request"),
@@ -564,7 +671,7 @@ impl Session {
     }
 
     fn apply_offers(&mut self) -> Result<()> {
-        while let Some(entries) = self.offered.pop_front() {
+        while let Some(entries) = self.offered.pop() {
             self.apply(entries)?;
         }
         Ok(())
@@ -603,16 +710,49 @@ impl Session {
             sorted.push((order, path, entry, logical));
         }
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let split = sorted.partition_point(|(order, ..)| order.0 == 0);
+        let rest = sorted.split_off(split);
         let mut directories = Vec::new();
-        for (_, path, entry, logical) in sorted {
+        for (_, _, entry, logical) in sorted {
+            self.check_active()?;
+            match folder.apply_without_data_deferred(&entry) {
+                Ok(()) if logical.get("mtime").is_some() => directories.push(entry),
+                Ok(()) => {}
+                // A local type conflict or a concurrent edit can block one
+                // path without making the rest of this snapshot unusable.
+                Err(error) => self.file_error(error)?,
+            }
+        }
+        let mut unselected_handled = vec![false; rest.len()];
+        if folder.preferences().selective {
+            self.check_active()?;
+            let candidates: Vec<(usize, &Value)> = rest
+                .iter()
+                .enumerate()
+                .filter(|(_, (order, _, _, logical))| {
+                    order.0 == 1
+                        && logical.num("type").ok() == Some(1)
+                        && logical.num("state").ok() != Some(2)
+                })
+                .map(|(idx, (_, _, entry, _))| (idx, entry))
+                .collect();
+            if !candidates.is_empty() {
+                let entries: Vec<&Value> = candidates.iter().map(|(_, entry)| *entry).collect();
+                let results = folder.index_unselected_batch(&entries, false)?;
+                for ((slot, _), handled) in candidates.into_iter().zip(results) {
+                    unselected_handled[slot] = handled;
+                }
+            }
+        }
+        for ((_, path, entry, logical), handled) in rest.into_iter().zip(unselected_handled) {
+            if handled {
+                continue;
+            }
             self.check_active()?;
             let main = entry.field("main")?;
             let deleted = logical.num("state")? == 2;
             let kind = logical.num("type")?;
             let size = logical.number_or("size", 0)?;
-            if kind == 1 && !deleted && folder.index_unselected(&entry)? {
-                continue;
-            }
             if !deleted && size > 0 && !self.rates.download.enabled() {
                 continue;
             }
@@ -638,10 +778,7 @@ impl Session {
             }
             let no_data = kind != 1 || size == 0;
             if deleted || no_data {
-                match folder.apply_without_data(&entry) {
-                    Ok(()) if kind == 2 && !deleted && logical.get("mtime").is_some() => {
-                        directories.push(entry)
-                    }
+                match folder.apply_without_data_deferred(&entry) {
                     Ok(()) => {}
                     // A local type conflict or a concurrent edit can block one
                     // path without making the rest of this snapshot unusable.
@@ -672,6 +809,7 @@ impl Session {
                 }
             }
         }
+        folder.refresh_markers_if_needed()?;
         for directory in directories.iter().rev() {
             if let Err(error) = folder.reset_directory_time(directory) {
                 self.file_error(error)?;
@@ -715,22 +853,22 @@ impl Session {
         self.served.clear();
         let mut offers = Vec::new();
         let mut pending = HashSet::new();
-        for (path, entry) in local.entries {
-            let previous = remote.entries.get(&path);
+        for (path, entry) in &local.entries {
+            let previous = remote.entries.get(path);
             if let Some(previous) = previous {
                 let remote = previous.number_or("have", 0)?;
                 let local = entry.number_or("have", 0)?;
                 let count = entry.field("main")?.number_or("npieces", 0)?;
                 let gained_pieces = previous.data("sig")? == entry.data("sig")?
                     && (remote < local || (0 < local && local < count && remote < count));
-                if !gained_pieces && !newer(&entry, previous, &self.folder.key)? {
+                if !gained_pieces && !newer(entry, previous, &self.folder.key)? {
                     continue;
                 }
             }
             if entry.number_or("have", 0)? > 0 {
-                pending.insert(path);
+                pending.insert(path.clone());
             }
-            offers.push(entry);
+            offers.push(entry.clone());
         }
         self.send_offers(channel, &offers, pending)
     }
@@ -743,26 +881,27 @@ impl Session {
         Ok(())
     }
 
-    fn state_tree(&self) -> Result<Tree> {
+    fn state_tree(&self) -> Result<Arc<Tree>> {
         if let Some(published) = &self.published {
-            Tree::new(
+            Ok(Arc::new(Tree::new(
                 published
                     .iter()
                     .map(|(path, file)| (path.clone(), file.entry.clone()))
                     .collect(),
                 &self.folder.key,
-            )
+            )?))
         } else if self.strict {
-            Tree::new(BTreeMap::new(), &self.folder.key)
+            Ok(Arc::new(Tree::new(BTreeMap::new(), &self.folder.key)?))
         } else {
-            let mut tree = self.folder.tree()?;
+            let tree = self.folder.tree()?;
             if self.rates.upload.enabled() {
                 return Ok(tree);
             }
-            for entry in tree.entries.values_mut() {
+            let mut entries = tree.entries.clone();
+            for entry in entries.values_mut() {
                 entry.put("have", int(0));
             }
-            Tree::new(tree.entries, &self.folder.key)
+            Ok(Arc::new(Tree::new(entries, &self.folder.key)?))
         }
     }
 
@@ -835,8 +974,7 @@ impl Session {
         }
         self.tunnel.message(channel, &request)?;
         let identity = self.expect(channel, b"id")?;
-        self.check_identity(&identity)?;
-        let public = self.folder.remember_public(identity.data("pk")?)?;
+        let public = self.check_identity(&identity)?;
         let mut root_response = self.expect(channel, b"root")?;
         ensure!(
             self.clock_acceptable(&root_response),
@@ -945,34 +1083,119 @@ impl Session {
         offers: &[Value],
         pending: HashSet<RelativePath>,
     ) -> Result<()> {
-        for group in offers.chunks(128) {
-            self.tunnel.message(
-                channel,
-                &dict([
-                    ("m", bytes(b"files")),
-                    ("files", Value::List(group.to_vec())),
-                ]),
-            )?;
+        let mut windows = offers.chunks(OFFER_WINDOW).peekable();
+        while let Some(window) = windows.next() {
+            self.check_active()?;
+            let paths = window
+                .iter()
+                .map(|entry| entry_path(entry, &self.folder.key))
+                .collect::<Result<Vec<_>>>()?;
+            for group in window.chunks(OFFER_PAGE) {
+                self.tunnel.message(
+                    channel,
+                    &dict([
+                        ("m", bytes(b"files")),
+                        ("files", Value::List(group.to_vec())),
+                    ]),
+                )?;
+            }
+            self.serve_offered(&paths, &pending)?;
+
+            // Peers need not support a new acknowledgement message. Use a
+            // signed snapshot as the fence for an intermediate offer window:
+            // a control-channel reply alone doesn't prove the receiver has
+            // finished processing offers (it can reply during a download).
+            if windows.peek().is_some() && !self.confirm_offer_window(window, &paths, &pending)? {
+                self.close(channel)?;
+                ensure!(
+                    !self.strict,
+                    "remote peer did not commit the signed changes"
+                );
+                // Daemon sync can reconcile again on its next pass.
+                return Ok(());
+            }
         }
+        self.close(channel)
+    }
+
+    fn serve_offered(
+        &mut self,
+        paths: &[RelativePath],
+        pending: &HashSet<RelativePath>,
+    ) -> Result<()> {
         let mut deadline = Instant::now() + Duration::from_secs(2);
-        while pending.iter().any(|path| !self.served.contains(path)) {
+        while paths
+            .iter()
+            .any(|path| pending.contains(path) && !self.served.contains(path))
+        {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || !self.tunnel.ready(remaining)? {
                 break;
             }
+            let served = self.served.len();
             self.dispatch()?;
             if !self.strict {
                 self.apply_offers()?;
             }
-            if self
-                .inbound
-                .values()
-                .any(|channel| channel.served.is_some())
+            if self.served.len() != served
+                || self
+                    .inbound
+                    .values()
+                    .any(|channel| channel.served.is_some())
             {
                 deadline = Instant::now() + Duration::from_secs(2);
             }
         }
-        self.close(channel)
+        Ok(())
+    }
+
+    fn confirm_offer_window(
+        &mut self,
+        window: &[Value],
+        paths: &[RelativePath],
+        pending: &HashSet<RelativePath>,
+    ) -> Result<bool> {
+        let wait = if self.strict { 20 } else { 2 };
+        let idle = Duration::from_secs(wait);
+        let mut deadline = Instant::now() + idle;
+        let mut best = 0;
+        loop {
+            self.check_active()?;
+            let remote = self.snapshot()?;
+            let mut confirmed = 0;
+            for (entry, path) in window.iter().zip(paths) {
+                let Some(other) = remote.entries.get(path) else {
+                    continue;
+                };
+                if entry.get("sig") != other.get("sig") {
+                    if self.strict || !newer(other, entry, &self.folder.key)? {
+                        continue;
+                    }
+                } else if pending.contains(path)
+                    && !self.served.contains(path)
+                    && other.number_or("have", 0)? < entry.field("main")?.number_or("npieces", 0)?
+                {
+                    // The same signature may have been present before this
+                    // offer when we advertised additional available pieces.
+                    continue;
+                }
+                confirmed += 1;
+            }
+            if confirmed == window.len() {
+                return Ok(true);
+            }
+            if confirmed > best {
+                best = confirmed;
+                deadline = Instant::now() + idle;
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            if !self.strict {
+                self.apply_offers()?;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn fetch_tree(
@@ -994,10 +1217,12 @@ impl Session {
                     ("paths", Value::List(vec![bytes(b"/")])),
                 ]),
             )?;
+            let mut manifest_bytes = 0;
             for page in 0..MAX_PAGES {
                 let response = self.expect(channel, b"files")?;
                 let files = response.field("files")?.list()?;
-                ensure!(files.len() <= FILE_PAGE * 2, "oversized manifest page");
+                manifest_bytes += encode(&response).len();
+                check_manifest_budget(entries.len() + files.len(), manifest_bytes)?;
                 let more = response.number_or("more", 0)?;
                 ensure!(more >= 0, "invalid manifest page count");
                 for entry in files {
@@ -1029,12 +1254,12 @@ impl Session {
     }
 }
 
-fn record(data: &[u8]) -> Result<Value> {
-    if data.starts_with(b"x") {
-        decode(&inflate(data)?)
-    } else {
-        decode(data)
-    }
+fn check_manifest_budget(entries: usize, bytes: usize) -> Result<()> {
+    ensure!(
+        entries <= MAX_MANIFEST_ENTRIES && bytes <= MAX_MANIFEST_BYTES,
+        "manifest exceeds snapshot budget"
+    );
+    Ok(())
 }
 
 fn query_path(raw: &[u8]) -> RelativePath {
@@ -1044,29 +1269,276 @@ fn query_path(raw: &[u8]) -> RelativePath {
         .collect()
 }
 
-fn append(buffer: &mut Vec<u8>, data: &[u8]) -> Result<()> {
-    ensure!(
-        buffer.len() + data.len() <= MAX_RECORD + 64,
-        "substream buffer exceeds wire limit"
-    );
-    buffer.extend(data);
-    Ok(())
+/// Receive buffers account for unread bytes, advancing a cursor instead of
+/// moving the remaining data on each read.
+#[derive(Default)]
+struct ReceiveBuffer {
+    data: Vec<u8>,
+    start: usize,
 }
 
-fn pop_packet(buffer: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
-    if buffer.len() < 4 {
-        return Ok(None);
+impl ReceiveBuffer {
+    fn as_slice(&self) -> &[u8] {
+        &self.data[self.start..]
     }
-    let size = read_u32(&buffer[..4]);
-    ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
-    if buffer.len() < size + 4 {
-        return Ok(None);
+
+    fn len(&self) -> usize {
+        self.data.len() - self.start
     }
-    let packet = buffer[4..size + 4].to_vec();
-    buffer.drain(..size + 4);
-    Ok(Some(packet))
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        ensure!(
+            data.len() <= MAX_RECORD + 64 - self.len(),
+            "substream buffer exceeds wire limit"
+        );
+        self.data.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn consume(&mut self, size: usize) {
+        self.start += size;
+        let remaining = self.len();
+        if remaining == 0 {
+            self.data.clear();
+            self.start = 0;
+        } else if self.start >= remaining {
+            // Only move bytes after consuming at least as many as we move.
+            // The physical length never exceeds twice the unread limit.
+            self.data.copy_within(self.start.., 0);
+            self.data.truncate(remaining);
+            self.start = 0;
+        }
+    }
+
+    fn take(&mut self, size: usize) -> Option<Vec<u8>> {
+        let bytes = self.as_slice().get(..size)?.to_vec();
+        self.consume(size);
+        Some(bytes)
+    }
+
+    fn packet_length(&self) -> Result<Option<usize>> {
+        let Some(header) = self.as_slice().get(..4) else {
+            return Ok(None);
+        };
+        let size = read_u32(header);
+        ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
+        Ok((self.len() >= size + 4).then_some(size + 4))
+    }
+
+    fn pop_packet(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(end) = self.packet_length()? else {
+            return Ok(None);
+        };
+        let packet = self.as_slice()[4..end].to_vec();
+        self.consume(end);
+        Ok(Some(packet))
+    }
 }
 
 fn report_entry_error(error: &anyhow::Error) {
     eprintln!("File update deferred: {error:#}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ShareKey;
+
+    fn session(path: &std::path::Path, key: ShareKey) -> Result<(Session, Tunnel)> {
+        let (tunnel, peer) = crate::wire::test_tunnels(&key.share)?;
+        let folder = Folder::new(
+            path.into(),
+            key,
+            path.join("index"),
+            tunnel.local,
+            false,
+            Default::default(),
+        )?;
+        Ok((
+            Session::new(
+                tunnel,
+                Arc::new(folder),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Rates::new(0, 0)?),
+            ),
+            peer,
+        ))
+    }
+
+    fn peer_identity(session: &Session) -> Value {
+        dict([
+            ("m", bytes(b"id")),
+            ("peer", bytes(session.tunnel.remote)),
+            ("share", bytes(&session.tunnel.share)),
+        ])
+    }
+
+    #[test]
+    fn manifest_budget_checks_both_cumulative_limits() -> Result<()> {
+        check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES)?;
+        assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES + 1, MAX_MANIFEST_BYTES).is_err());
+        assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn standard_identity_requires_a_public_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (session, _peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+        assert!(session.check_identity(&peer_identity(&session)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_notification_does_not_replace_merge_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = crate::advanced::test_owner(dir.path().into())?;
+        let (mut session, _peer) = session(dir.path(), ShareKey::advanced(Arc::new(key)))?;
+        let mut state = State::default();
+        session.state([1; 4], &mut state, dict([("m", bytes(b"state_notify"))]))?;
+        assert!(!state.seen_identity);
+        assert!(session
+            .state([1; 4], &mut state, dict([("m", bytes(b"get_root"))]))
+            .is_err());
+
+        let identity = peer_identity(&session);
+        session.state([2; 4], &mut state, identity.clone())?;
+        assert!(state.seen_identity);
+        for field in ["peer", "share"] {
+            let mut modified = identity.clone();
+            modified.put(field, bytes(vec![0; identity.data(field)?.len()]));
+            assert!(session.check_identity(&modified).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn have_pieces_update_requires_identity_and_is_ignored_after_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let (mut session, _peer) = session(dir.path(), key)?;
+        let public = session
+            .folder
+            .public()
+            .context("standard write key has public key")?;
+        let mut state = State::default();
+        let update = dict([
+            ("m", bytes(b"have_pieces")),
+            ("hash", bytes([1_u8; 20])),
+            ("prev_hash", bytes([0_u8; 20])),
+        ]);
+        assert!(session.state([1; 4], &mut state, update.clone()).is_err());
+
+        let mut identity = peer_identity(&session);
+        identity.put("pk", bytes(public.to_bytes()));
+        session.state([1; 4], &mut state, identity)?;
+        assert!(state.seen_identity);
+        session.state([1; 4], &mut state, update)?;
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_session_rejects_v3_direct_torrent_uploads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share)?;
+        std::fs::write(share.join("small.txt"), b"encrypted small payload")?;
+        let key = ShareKey::generate(Some(3), Some(true))?;
+        let (tunnel, _peer) = crate::wire::test_tunnels(&key.share)?;
+        let folder = Folder::new(
+            share,
+            key,
+            dir.path().join("index"),
+            tunnel.local,
+            false,
+            Default::default(),
+        )?;
+        folder.scan()?;
+        let session = Session::new(
+            tunnel,
+            Arc::new(folder),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Rates::new(0, 0)?),
+        );
+        let tree = session.state_tree()?;
+        let entry = tree
+            .entries
+            .values()
+            .next()
+            .context("expected encrypted file entry")?;
+        let v3_login = transfer::login(entry, &session.folder.key, Some(session.tunnel.remote))?;
+        assert!(session.upload(&v3_login, V3).is_err());
+        let mut plain_login = v3_login.clone();
+        plain_login.put("f", bytes(b"small.txt"));
+        assert!(session.upload(&plain_login, V3).is_err());
+        let v2_login = transfer::login(entry, &session.folder.key, None)?;
+        assert!(session.upload(&v2_login, V2).is_ok());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod receive_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn receive_buffer_reads_small_frames_and_compacts_consumed_prefix() -> Result<()> {
+        let value = dict([("m", bytes(b"id"))]);
+        let packet = frame(&value)?;
+        let mut buffer = ReceiveBuffer::default();
+        buffer.append(&packet)?;
+        buffer.append(&packet)?;
+        buffer.append(&packet[..packet.len() - 1])?;
+
+        assert_eq!(decode_record(&buffer.pop_packet()?.unwrap())?, value);
+        assert_eq!(buffer.start, packet.len());
+        assert_eq!(decode_record(&buffer.pop_packet()?.unwrap())?, value);
+        assert_eq!(buffer.start, 0);
+        assert!(buffer.pop_packet()?.is_none());
+
+        buffer.append(&packet[packet.len() - 1..])?;
+        assert_eq!(decode_record(&buffer.pop_packet()?.unwrap())?, value);
+        assert!(buffer.is_empty());
+        assert!(buffer.data.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn receive_buffer_handles_segmented_exact_reads() -> Result<()> {
+        let mut buffer = ReceiveBuffer::default();
+        buffer.append(b"ab")?;
+        assert_eq!(buffer.take(3), None);
+        buffer.append(b"cdef")?;
+        assert_eq!(buffer.take(3).as_deref(), Some(b"abc".as_slice()));
+        assert_eq!(buffer.take(2).as_deref(), Some(b"de".as_slice()));
+        assert_eq!(buffer.take(1).as_deref(), Some(b"f".as_slice()));
+        assert!(buffer.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod offer_window_tests {
+    use super::*;
+
+    #[test]
+    fn pending_offer_accounting_tracks_entries_and_decoded_size() -> Result<()> {
+        let first = dict([("path", bytes(b"first.txt"))]);
+        let second = dict([("path", bytes(b"second.txt"))]);
+        let third = dict([("path", bytes(b"third.txt"))]);
+        let mut pending = PendingOffers::default();
+        pending.push(std::slice::from_ref(&first), 20)?;
+        pending.push(&[second.clone(), third.clone()], 45)?;
+        assert_eq!((pending.entries, pending.bytes), (3, 65));
+        assert_eq!(pending.pop(), Some(vec![first]));
+        assert_eq!((pending.entries, pending.bytes), (2, 45));
+        assert_eq!(pending.pop(), Some(vec![second, third]));
+        assert_eq!((pending.entries, pending.bytes), (0, 0));
+        assert!(pending.pop().is_none());
+        Ok(())
+    }
 }

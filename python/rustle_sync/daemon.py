@@ -31,14 +31,14 @@ from .dht import (
     DEFAULT_REFRESH_INTERVAL as DHT_REFRESH_INTERVAL,
     DhtNode, dht_info_hash, expand_bootstrap_nodes,
 )
-from .filesystem import destination
+from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
 from .index import Folder, disk_stamp
 from .jobs import (
     DEFAULT_SHARE_FILE_TTL, JOB_STATE_ERROR, JOB_STATE_EXPIRED, JOB_STATE_FINISHED,
     JOB_STATE_SEEDING, JOB_STATE_VERSION, JOB_STATE_WAITING_COMMIT, JOB_STATE_WORKING,
     JOB_TYPE_MASTER_SHARE_FILES, JOB_TYPE_SLAVE_SHARE_FILES, MAX_SHARE_FILE_TTL,
-    TransferJobRecord, deliver_received_files, encode_job_link, is_job_folder_id,
+    DeliveryError, TransferJobRecord, deliver_received_files, encode_job_link, is_job_folder_id,
     job_folder_id, job_id_from_folder_id, parse_job_link as parse_transfer_link,
     source_files_modified, stage_source_paths, verify_downloaded_file,
 )
@@ -48,7 +48,7 @@ from .lan import (
 )
 from .master import (
     MASTER_FOLDER_ID, build_device_info, build_folder_advertisement,
-    generate_identity, peer_id_base32, peer_id_from_base32,
+    generate_identity, local_folder_label, peer_id_base32, peer_id_from_base32,
     read_bencode_file, read_master_directory, write_bencode_atomic,
 )
 from .nat import DEFAULT_LEASE_DURATION, NATPMP_PORT, PortMapper, SSDP_MULTICAST
@@ -72,6 +72,8 @@ from .watch import DirectoryWatcher
 
 log = logging.getLogger(__name__)
 CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
+DEFAULT_RESCAN_INTERVAL = 600.0
+MAX_SYNC_INTERVAL = 3.0
 
 
 class ManagementError(ValueError):
@@ -222,9 +224,10 @@ class Node:
         self.sync_trash_ttl = retention_days(store.setting("sync_trash_ttl", config.get("sync_trash_ttl", DEFAULT_TTL)))
         self.archive_job = None
         self.next_archive_cleanup = 0
-        self.interval = float(config.get("folder_rescan_interval", 3))
+        self.interval = float(config.get("folder_rescan_interval", DEFAULT_RESCAN_INTERVAL))
         if not 0.1 <= self.interval <= 86400:
             raise ValueError("folder_rescan_interval must be between 0.1 and 86400 seconds")
+        self.sync_interval = min(MAX_SYNC_INTERVAL, self.interval)
         use_watcher = config.get("enable_file_system_notifications", True)
         if not isinstance(use_watcher, bool):
             raise ValueError("enable_file_system_notifications must be a boolean")
@@ -389,6 +392,7 @@ class Node:
         self.tracker_peers = {}
         self.dht_peers = {}
         self.next_scan = {}
+        self.next_sync = {}
         self.jobs = {}
         self.directory_root = Path(config.get("directory_root", "/")).resolve()
         self.peer_server = None
@@ -1113,7 +1117,7 @@ class Node:
         while not self.stopping.is_set():
             self.changed.clear()
             now = time.monotonic()
-            wait = min(1, self.interval)
+            wait = min(1, self.sync_interval)
             should_reload_network = False
             if self.network_check_interval > 0:
                 if now >= self._next_network_check:
@@ -1139,8 +1143,8 @@ class Node:
                             log.error("Folder worker failed", exc_info=job.exception())
                 if not self.paused:
                     for fid in self.advanced.configs.keys() - self.folders.keys() - self.jobs.keys():
-                        if self.advanced.state[fid].get(b"invite") and now >= self.next_scan.get(fid, 0):
-                            self.next_scan[fid] = now + self.interval
+                        if self.advanced.state[fid].get(b"invite") and now >= self.next_sync.get(fid, 0):
+                            self.next_sync[fid] = now + self.sync_interval
                             self.jobs[fid] = self.workers.submit(self.advanced.poll, fid)
                     active_pairs = list(self.folders.items())
                     if self.master_folder is not None:
@@ -1150,39 +1154,49 @@ class Node:
                     for fid, folder in active_pairs:
                         if not folder.config.path or folder.config.paused or fid in self.jobs:
                             continue
-                        remaining = self.next_scan.get(fid, 0) - now
-                        if remaining > 0:
-                            wait = min(wait, remaining)
+                        next_scan = self.next_scan.get(fid, 0)
+                        next_sync = self.next_sync.get(fid, 0)
+                        scan_due = now >= next_scan
+                        sync_due = now >= next_sync
+                        if not scan_due and not sync_due:
+                            wait = min(wait, min(next_scan, next_sync) - now)
                             continue
-                        self.next_scan[fid] = now + self.interval
-                        self.jobs[fid] = self.workers.submit(self.sync_folder, folder)
+                        if scan_due:
+                            self.next_scan[fid] = now + self.interval
+                        self.next_sync[fid] = now + self.sync_interval
+                        self.jobs[fid] = self.workers.submit(self.sync_folder, folder, scan=scan_due)
                 if self.job_folders:
                     wait = min(wait, 0.5)
             self._check_transfer_jobs()
             self.changed.wait(wait)
 
-    def sync_folder(self, folder):
+    def sync_folder(self, folder, *, scan=True):
         advanced = isinstance(folder.key, AdvancedKey)
         if advanced and (folder.key.revoked or not folder.key.active(folder.key.user)):
             return
-        try:
-            with folder.receive_lock:
-                config = folder.config
-                if not config.path or config.paused or self.paused or self.stopping.is_set():
-                    return
-                watcher = self.watcher
-                try:
-                    with watcher.scan(config.id) if watcher is not None else nullcontext() as watch:
-                        folder.scan(watch)
-                    if not self.paused and self.download.limit != 0:
-                        folder.finish_cached()
-                finally:
-                    if watcher is not None and (folder.config.path != config.path or folder.config.paused):
-                        watcher.forget(config.id)
-        except (OSError, ValueError) as error:
-            with folder.lock:
-                folder.error = str(error)
-            return
+        if scan:
+            try:
+                with folder.receive_lock:
+                    config = folder.config
+                    if not config.path or config.paused or self.paused or self.stopping.is_set():
+                        return
+                    watcher = self.watcher
+                    try:
+                        with watcher.scan(config.id) if watcher is not None else nullcontext() as watch:
+                            folder.scan(watch)
+                        if not self.paused and self.download.limit != 0:
+                            folder.finish_cached()
+                    finally:
+                        if watcher is not None and (folder.config.path != config.path or folder.config.paused):
+                            watcher.forget(config.id)
+            except (OSError, ValueError) as error:
+                with folder.lock:
+                    folder.error = str(error)
+                return
+        else:
+            config = folder.config
+            if not config.path or config.paused or self.paused or self.stopping.is_set():
+                return
         with self.lock:
             addresses = dict.fromkeys(config.hosts if config.usehosts else ())
             now = time.monotonic()
@@ -1250,7 +1264,8 @@ class Node:
                 log.debug("Peer %s: %s", host, err)
                 return False, err, None
             with folder.lock:
-                folder.peers[host] = {"id": peer, "online": True, "lastseen": int(time.time()), "transport": "tcp"}
+                folder.set_peer_endpoint(host, {"id": peer, "online": True, "lastseen": int(time.time()),
+                                                "transport": "tcp"})
                 folder.last_sync = int(time.time())
             self._retire_relayed_peer(folder, peer, direct_host=host)
             return True, "", peer
@@ -1370,9 +1385,9 @@ class Node:
                     error = err
                     continue
                 with folder.lock:
-                    folder.peers[utp_key] = {
+                    folder.set_peer_endpoint(utp_key, {
                         "id": peer, "online": True, "lastseen": int(time.time()), "transport": "utp",
-                    }
+                    })
                     folder.last_sync = int(time.time())
                 self._retire_relayed_peer(folder, peer, direct_host=utp_key)
                 direct_peer_ids.add(peer)
@@ -1413,7 +1428,7 @@ class Node:
                     first_seen = live_info["first_seen"]
                     direct_ok_at = live_info["direct_ok_at"]
                 if direct_ok_at > 0:
-                    direct_grace = max(self.relay_fallback_delay, self.interval * 3)
+                    direct_grace = max(self.relay_fallback_delay, self.sync_interval * 3)
                     if now - direct_ok_at < direct_grace:
                         continue
                 elif now - first_seen < self.relay_fallback_delay:
@@ -1452,10 +1467,10 @@ class Node:
                     error = err
                     continue
                 with folder.lock:
-                    folder.peers[relay_key] = {
+                    folder.set_peer_endpoint(relay_key, {
                         "id": peer, "online": True, "lastseen": int(time.time()),
                         "via": relay_ep.key, "transport": "relay",
-                    }
+                    })
                     folder.last_sync = int(time.time())
                 connected = True
 
@@ -1554,6 +1569,44 @@ class Node:
             if path.is_relative_to(other) or other.is_relative_to(path):
                 raise ManagementError("Shared directories overlap", code=202)
         return path
+
+    def available_folder_path(self, name, *, create=False):
+        """Pick a new child of the default directory without claiming existing data."""
+        validated = local_folder_label(name)
+        if validated is None or validated != name:
+            raise ManagementError("Invalid folder name")
+        with self.lock:
+            base = self.path(self.default_path, existing=True)
+            if base.is_relative_to(self.store.directory):
+                return None
+            configs = {**self.advanced.configs, **{fid: folder.config for fid, folder in self.folders.items()}}
+            mounted = [Path(config.path) for config in configs.values() if config.path]
+            if any(base.is_relative_to(path) for path in mounted):
+                return None
+            with open_directory(base, ()) as directory:
+                for suffix in range(10000):
+                    label = f"{name}-{suffix}" if suffix else name
+                    target = base / label
+                    if (os.path.lexists(target) or not target.resolve().is_relative_to(base)
+                            or self.store.directory.is_relative_to(target)
+                            or any(path.is_relative_to(target) for path in mounted)):
+                        continue
+                    if create:
+                        try:
+                            os.mkdir(label, mode=0o700, dir_fd=directory)
+                        except FileExistsError:
+                            continue
+                    return target
+            return None
+
+    def suggested_folder_path(self, raw_name):
+        name = local_folder_label(raw_name)
+        if name is None:
+            raise ManagementError("Invalid folder name")
+        result = self.available_folder_path(name)
+        if result is None:
+            raise ManagementError("No safe directory is available beneath the default folder path")
+        return result
 
     def add_folder(self, raw, key, *, name=None, hosts=(), force=False, **settings):
         with self.lock:
@@ -1742,7 +1795,7 @@ class Node:
             self.watcher.forget(fid)
         self.store.remove_folder(fid)
         self.folders.pop(fid, None)
-        for mapping in (self.next_scan, self.discoveries, self.tracker_peers, self.dht_peers):
+        for mapping in (self.next_scan, self.next_sync, self.discoveries, self.tracker_peers, self.dht_peers):
             mapping.pop(fid, None)
 
     def remove_folder_from_master(self, fid):
@@ -1800,39 +1853,34 @@ class Node:
             if key.is_master or key.share.hex() != share_hex:
                 continue
             raw_name = latest.get(b"name", b"")
-            folder_name = raw_name.decode("utf-8", "replace").strip() if isinstance(raw_name, bytes) else ""
-            folder_name = Path(folder_name).name if folder_name else share_hex[:12]
+            try:
+                folder_name = local_folder_label(raw_name.decode("utf-8"))
+            except (AttributeError, UnicodeError):
+                folder_name = None
+            folder_name = folder_name or share_hex[:12]
             with self.lock:
-                if any(f.key.share == key.share for f in self.folders.values()):
+                if self.master_folder is not master:
+                    return
+                if any(f.key.share == key.share for f in self.folders.values()) or self._master_share_removed(key):
                     continue
                 mode = self.default_sync_level
-                default_base = Path(self.default_path)
-            if mode == 0:
-                self._add_disconnected_folder(
-                    key, name=folder_name, hosts=master_cfg.hosts,
-                    searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
-                    usetracker=master_cfg.usetracker, relay=master_cfg.relay,
-                )
-            else:
-                target = default_base / folder_name
-                suffix = 1
-                while target.exists() and any(
-                    f.config.path and Path(f.config.path).resolve() == target.resolve()
-                    for f in self.folders.values()
-                ):
-                    target = default_base / f"{folder_name}-{suffix}"
-                    suffix += 1
+                options = dict(name=folder_name, hosts=master_cfg.hosts,
+                               searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
+                               usetracker=master_cfg.usetracker, relay=master_cfg.relay)
                 try:
-                    target.mkdir(parents=True, exist_ok=True)
-                    selective = (mode == 1) and not key.is_ciphertext_only
-                    self.add_folder(
-                        str(target), key, name=folder_name, hosts=master_cfg.hosts,
-                        force=True, selective=selective,
-                        searchlan=master_cfg.searchlan, searchdht=master_cfg.searchdht,
-                        usetracker=master_cfg.usetracker, relay=master_cfg.relay,
-                    )
+                    target = self.available_folder_path(folder_name, create=True) if mode else None
                 except (ManagementError, OSError, ValueError) as exc:
-                    log.warning("Could not auto-add linked share %s: %s", folder_name, exc)
+                    log.warning("Could not reserve a directory for linked share %s: %s", folder_name, exc)
+                    target = None
+                if target is None:
+                    self._add_disconnected_folder(key, **options)
+                else:
+                    try:
+                        self.add_folder(str(target), key, force=False,
+                                        selective=(mode == 1) and not key.is_ciphertext_only, **options)
+                    except (ManagementError, OSError, ValueError) as exc:
+                        log.warning("Could not auto-add linked share %s: %s", folder_name, exc)
+                        self._add_disconnected_folder(key, **options)
 
     def init_master_folder(
         self, secret=None, *, identity_name=None, hosts=(), searchlan=True,
@@ -1943,6 +1991,7 @@ class Node:
                 self.watcher.forget(MASTER_FOLDER_ID)
             self.master_folder = None
             self.next_scan.pop(MASTER_FOLDER_ID, None)
+            self.next_sync.pop(MASTER_FOLDER_ID, None)
             self.discoveries.pop(MASTER_FOLDER_ID, None)
             self.tracker_peers.pop(MASTER_FOLDER_ID, None)
             self.dht_peers.pop(MASTER_FOLDER_ID, None)
@@ -2062,17 +2111,30 @@ class Node:
                 raise ManagementError("Unknown transfer job", status=404)
             return job
 
+    def _forget_job_folder(self, job_id):
+        # Caller holds self.lock.
+        jfid = job_folder_id(job_id)
+        folder = self.job_folders.pop(job_id, None)
+        if self.watcher is not None:
+            self.watcher.forget(jfid)
+        self.next_scan.pop(jfid, None)
+        self.next_sync.pop(jfid, None)
+        self.discoveries.pop(jfid, None)
+        self.tracker_peers.pop(jfid, None)
+        self.dht_peers.pop(jfid, None)
+        return folder
+
+    @staticmethod
+    def _cleanup_job_staging(job):
+        if job is not None and job.staging_path:
+            with suppress(OSError):
+                shutil.rmtree(job.staging_path)
+
     def _detach_job_folder(self, job_id, *, cleanup_staging=False):
         jfid = job_folder_id(job_id)
         with self.lock:
-            folder = self.job_folders.pop(job_id, None)
+            folder = self._forget_job_folder(job_id)
             job = self.transfer_jobs.get(job_id)
-            if self.watcher is not None:
-                self.watcher.forget(jfid)
-            self.next_scan.pop(jfid, None)
-            self.discoveries.pop(jfid, None)
-            self.tracker_peers.pop(jfid, None)
-            self.dht_peers.pop(jfid, None)
         if folder is not None:
             with folder.receive_lock:
                 with folder.lock:
@@ -2080,21 +2142,30 @@ class Node:
                 self.store.remove_folder(jfid)
         else:
             self.store.remove_folder(jfid)
-        if cleanup_staging and job is not None and job.staging_path:
-            staging = Path(job.staging_path)
-            if staging.exists():
-                with suppress(OSError):
-                    shutil.rmtree(staging)
+        if cleanup_staging:
+            self._cleanup_job_staging(job)
         return folder
 
     def _expire_job(self, job_id, reason=""):
         with self.lock:
-            job = self.transfer_jobs.get(job_id)
-            if job is None or job.state in (JOB_STATE_FINISHED, JOB_STATE_EXPIRED):
-                return
-            updated = replace(job, state=JOB_STATE_EXPIRED, error=reason or job.error)
-            self._save_job(updated)
-        self._detach_job_folder(job_id, cleanup_staging=True)
+            folder = self.job_folders.get(job_id)
+        # Reconciliation also takes the receive lock before taking the node
+        # lock. An in-flight delivery must finish (or be expired) before the
+        # terminal job state is visible, not deliver to a detached folder.
+        with folder.receive_lock if folder is not None else nullcontext():
+            with self.lock:
+                job = self.transfer_jobs.get(job_id)
+                if (job is None or job.state in (JOB_STATE_FINISHED, JOB_STATE_EXPIRED)
+                        or self.job_folders.get(job_id) is not folder):
+                    return
+                updated = replace(job, state=JOB_STATE_EXPIRED, error=reason or job.error)
+                self.store.put_job(job_id, updated.to_dict(), detach_folder=True)
+                if folder is not None:
+                    with folder.lock:
+                        folder.config = replace(folder.config, path=None, paused=True)
+                self._forget_job_folder(job_id)
+                self.transfer_jobs[job_id] = updated
+        self._cleanup_job_staging(job)
 
     def _reconcile_job_folder(self, job_id):
         with self.lock:
@@ -2136,33 +2207,40 @@ class Node:
                     if rec.stamp is None or wire_p in folder.partials:
                         all_ready = False
                         break
-                    live_files.append((disk_p, size, expected_hash))
+                    live_files.append((disk_p, size, expected_hash, rec.stamp))
                 recv_root = Path(folder.config.path)
             if not live_files or not all_ready:
                 return
             if job.total_files > 0 and len(live_files) < job.total_files:
                 return
-            if self.transfer_job_verify_downloaded_files:
-                for disk_p, size, expected_hash in live_files:
-                    if size > 0 and not verify_downloaded_file(recv_root, disk_p, expected_hash, folder.key):
-                        log.warning("Transfer job %s verification failed for %s", job_id, disk_p)
-                        return
             try:
+                if job.total_files <= 0:
+                    raise ValueError("Transfer link must include a positive file count ('fc')")
+                if len(live_files) != job.total_files:
+                    raise ValueError("Transfer files do not match the advertised file count")
+                if job.total_size > 0 and sum(size for _, size, _, _ in live_files) != job.total_size:
+                    raise ValueError("Transfer files do not match the advertised total size")
+                if self.transfer_job_verify_downloaded_files:
+                    for disk_p, _, expected_hash, stamp in live_files:
+                        if not verify_downloaded_file(recv_root, disk_p, expected_hash, folder.key, stamp=stamp):
+                            raise ValueError("Transfer file failed verification before delivery")
                 delivered = deliver_received_files(
                     recv_root,
                     Path(job.dest_path),
-                    [(disk_p, size) for disk_p, size, _ in live_files],
+                    [(disk_p, size) for disk_p, size, _, _ in live_files],
+                    fingerprints={disk_p: stamp for disk_p, _, _, stamp in live_files},
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 with self.lock:
                     cur = self.transfer_jobs.get(job_id)
-                    if cur is not None:
-                        self._save_job(replace(cur, state=JOB_STATE_ERROR, error=str(exc)))
-                errored_now = True
+                    if cur is not None and cur.state == JOB_STATE_WORKING:
+                        completed = exc.delivered if isinstance(exc, DeliveryError) else ()
+                        self._save_job(replace(cur, state=JOB_STATE_ERROR, error=str(exc), delivered_files=completed))
+                        errored_now = True
             else:
                 with self.lock:
                     cur = self.transfer_jobs.get(job_id)
-                    if cur is not None:
+                    if cur is not None and cur.state == JOB_STATE_WORKING:
                         total_bytes = sum(item["size"] for item in delivered)
                         updated = replace(
                             cur,
@@ -2174,7 +2252,7 @@ class Node:
                             error="",
                         )
                         self._save_job(updated)
-                finished_now = True
+                        finished_now = True
         if finished_now:
             self._detach_job_folder(job_id, cleanup_staging=True)
         elif errored_now:
@@ -2514,10 +2592,13 @@ class Node:
         info = parse_transfer_link(raw_link)
         if info["expired"]:
             raise ManagementError("Transfer link has expired", status=410)
+        if info["files_count"] <= 0:
+            raise ManagementError("Transfer link must include a positive file count ('fc')", status=400)
         target_dir = self.path(dest_path or self.files_default_path)
         if target_dir.is_relative_to(self.store.directory) or self.store.directory.is_relative_to(target_dir):
             raise ManagementError("Destination path overlaps daemon storage", code=202)
-        target_dir.mkdir(parents=True, exist_ok=True)
+        with open_directory(target_dir.anchor, target_dir.parts[1:], create=True):
+            pass
         merged_hosts = host_list((*info["hosts"], *host_list(hosts)))
         with self.lock:
             jid = str(secrets.randbits(63))
@@ -2703,6 +2784,7 @@ class Node:
             self._refresh_transfer_policy()
             if not self.paused:
                 self.next_scan.clear()
+                self.next_sync.clear()
             self.changed.set()
 
     def pause_status(self):
@@ -2744,6 +2826,7 @@ class Node:
             self.interrupt_peers()
         if not paused and (self.paused or directions_changed):
             self.next_scan.clear()
+            self.next_sync.clear()
             self.changed.set()
         self.paused = paused
         self.download.set_limit(download)
@@ -2757,7 +2840,7 @@ class Node:
         relative = tuple(os.fsencode(part) for part in name.split("/"))
         if not is_sync_path(relative):
             raise ValueError("Invalid path in share")
-        with folder.lock:
+        with folder.receive_lock, folder.lock:
             config = folder.config
             if config.path is None or not config.selective:
                 raise ManagementError("File selection requires a connected selective folder")
@@ -2778,8 +2861,15 @@ class Node:
     def evict(self, folder, prefix=(), *, propagate=False):
         config = folder.config
         root = Path(config.path)
-        changes = {}
-        for wire_p, record in folder.records.items():
+        # The callers hold receive_lock before lock, so no scheduled scan or
+        # incoming file can interleave with the local eviction.
+        records = folder.records
+        attributes = {}
+        if not propagate:
+            for attr_path, record in records.items():
+                if record.entry[b"main"][b"type"] == 5 and record.stamp is not None:
+                    attributes.setdefault(attr_path[:-1], {})[attr_path] = FileRecord(record.entry)
+        for wire_p, record in records.items():
             logical = folder.logical_main(record.entry[b"main"])
             disk_p = tuple(logical[b"path"])
             if (disk_p[:len(prefix)] != prefix or record.stamp is None or logical[b"type"] != 1
@@ -2792,22 +2882,21 @@ class Node:
                 folder.archive_file(root, disk_p, record.stamp, "delete" if propagate else "evict")
                 if disk_stamp(target) != record.stamp:
                     raise OSError("File changed while archiving its current version")
-            target.unlink()
             if not propagate:
-                changes[wire_p] = FileRecord(record.entry)
-        if changes:
-            # Attributes have their own signed rows. Evict their observations in
-            # the same transaction so a missing parent cannot signal deletion.
-            for wire_p, record in folder.records.items():
-                if wire_p[:-1] in changes and record.entry[b"main"][b"type"] == 5:
-                    changes[wire_p] = FileRecord(record.entry)
-        folder.commit(changes)
+                # Persist the absence of a local observation before unlinking.
+                # An I/O failure or a crash after unlink must never leave a
+                # fingerprint that a later scan could mistake for a deletion.
+                # Attributes must lose their observations in the same commit.
+                folder.commit({wire_p: FileRecord(record.entry), **attributes.get(wire_p, {})})
+                if disk_stamp(target) != record.stamp:
+                    raise OSError("File changed before local eviction")
+            target.unlink()
 
     def set_selective(self, fid, enabled, *, clear=False):
         folder = self.folder(fid)
         if enabled and folder.key.is_ciphertext_only:
             raise ManagementError("Selective sync is unavailable for ciphertext-only F shares", status=400)
-        with folder.lock:
+        with folder.receive_lock, folder.lock:
             config = folder.config
             if config.path is None:
                 raise ManagementError("The folder is disconnected")

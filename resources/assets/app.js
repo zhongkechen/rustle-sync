@@ -21,9 +21,12 @@
     addMode: "create",
     masterMode: "create",
     activeFolderId: null,
+    fileRequest: null,
+    expandedFileFolders: new Map(),
     activeDetailTab: "keys",
     activeFolderDetail: null,
     activeFiles: [],
+    peerRequest: null,
     pollTimer: null,
   };
 
@@ -317,6 +320,7 @@
     if (id === "modal-detail") {
       state.activeFolderId = null;
       state.activeFolderDetail = null;
+      state.peerRequest = null;
     }
   }
 
@@ -372,7 +376,18 @@
   }
 
   async function openFolderDetail(folderId, tab = "keys") {
+    if (state.activeFolderId !== folderId) {
+      state.activeFiles = [];
+      state.activeFolderDetail = null;
+      state.fileRequest = null;
+      $("file-search").value = "";
+      $("files-list").replaceChildren();
+    }
     state.activeFolderId = folderId;
+    state.peerRequest = null;
+    $("detail-sync-mode").textContent = "—";
+    $("peers-list").replaceChildren();
+    $("peers-error").classList.add("hidden");
     $("btn-remove-linked-folder").classList.add("hidden");
     openModal("modal-detail");
     setDetailTab(tab);
@@ -383,6 +398,7 @@
       ]);
       if (state.activeFolderId !== folderId) return;
       state.activeFolderDetail = detail;
+      if (state.activeDetailTab === "files") renderFilesTable();
       api("GET", "/api/v2/master").then((master) => {
         if (state.activeFolderId === folderId) {
           $("btn-remove-linked-folder").classList.toggle("hidden", !master.active);
@@ -390,6 +406,8 @@
       }).catch(() => {});
       $("detail-title").textContent = detail.name || detail.id;
       $("detail-subtitle").textContent = detail.path || "(已断开)";
+      $("detail-sync-mode").textContent = !detail.path ? "已断开"
+        : detail.selectivesync ? "选择性同步" : "完整同步";
       $("key-type-label").textContent = KEY_LABELS[detail.type] || detail.type || "—";
       $("key-secret").textContent = detail.secret || "—";
       $("folder-link-options").classList.toggle("hidden",
@@ -428,6 +446,10 @@
   }
 
   function setDetailTab(tab) {
+    if (state.activeDetailTab !== tab) {
+      state.peerRequest = null;
+      state.fileRequest = null;
+    }
     state.activeDetailTab = tab;
     document.querySelectorAll("[data-detail-tab]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.detailTab === tab);
@@ -442,12 +464,13 @@
     if (!fid) return;
     try {
       if (tab === "files") {
+        const request = state.fileRequest = {};
         const res = await api("GET", `/api/v2/folders/${encodeURIComponent(fid)}/files`);
+        if (state.fileRequest !== request || state.activeFolderId !== fid || state.activeDetailTab !== "files") return;
         state.activeFiles = res.files || [];
         renderFilesTable();
       } else if (tab === "peers") {
-        const res = await api("GET", `/api/v2/folders/${encodeURIComponent(fid)}/peers`);
-        renderPeersTable(res.peers || []);
+        await refreshPeers();
       } else if (tab === "hosts") {
         const res = await api("GET", `/api/v2/folders/${encodeURIComponent(fid)}/knownhosts`);
         renderHostsTable(res.knownhosts || []);
@@ -456,15 +479,63 @@
         renderArchiveTable(res.versions || []);
       }
     } catch (err) {
-      toast(err.message, true);
+      if (state.activeFolderId === fid && state.activeDetailTab === tab) toast(err.message, true);
     }
+  }
+
+  function fileTreeRows(files, query, expanded) {
+    const nodes = new Map();
+    for (const item of files) if (item.path) nodes.set(item.path, item);
+    // Build missing ancestors even when the API returns only file entries.
+    for (const path of nodes.keys()) {
+      const slash = path.lastIndexOf("/");
+      if (slash < 0) continue;
+      const parent = path.slice(0, slash);
+      if (!nodes.has(parent)) nodes.set(parent, {path: parent, type: 2});
+    }
+
+    // Include ancestors of search matches without changing the saved tree.
+    const visible = new Set();
+    if (query) {
+      for (const path of nodes.keys()) {
+        if (!path.toLowerCase().includes(query)) continue;
+        for (let part = path; part && !visible.has(part); part = part.slice(0, Math.max(0, part.lastIndexOf("/")))) {
+          visible.add(part);
+        }
+      }
+    }
+    const children = new Map();
+    for (const [path, item] of nodes) {
+      if (query && !visible.has(path)) continue;
+      const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(item);
+    }
+    for (const list of children.values()) {
+      list.sort((a, b) => (b.type === 2) - (a.type === 2) || a.path.localeCompare(b.path));
+    }
+    const rows = [];
+    const stack = (children.get("") || []).map(item => ({item, depth: 0})).reverse();
+    while (stack.length) {
+      const row = stack.pop();
+      rows.push(row);
+      const nested = children.get(row.item.path);
+      if (nested && (query || expanded.has(row.item.path))) {
+        for (let i = nested.length - 1; i >= 0; i--) {
+          stack.push({item: nested[i], depth: row.depth + 1});
+        }
+      }
+    }
+    return rows;
   }
 
   function renderFilesTable() {
     const wrap = $("files-list");
     const q = $("file-search").value.trim().toLowerCase();
     const selective = Boolean(state.activeFolderDetail && state.activeFolderDetail.selectivesync);
-    const rows = state.activeFiles.filter((f) => !q || (f.path || "").toLowerCase().includes(q));
+    const fid = state.activeFolderId;
+    const expanded = state.expandedFileFolders.get(fid) || new Set();
+    const rows = fileTreeRows(state.activeFiles, q, expanded);
     wrap.replaceChildren();
     if (!rows.length) {
       const p = document.createElement("p");
@@ -487,11 +558,34 @@
 
     const tbody = document.createElement("tbody");
     const typeName = { 1: "文件", 2: "目录", 3: "符号链接" };
-    for (const item of rows) {
+    for (const {item, depth} of rows) {
       const tr = document.createElement("tr");
+      tr.dataset.filePath = item.path;
       const tdPath = document.createElement("td");
       tdPath.className = "mono break-all";
-      tdPath.textContent = item.link ? `${item.path} -> ${item.link}` : item.path;
+      tdPath.title = item.path;
+      tdPath.style.paddingInlineStart = `${0.65 + Math.min(depth, 20) * 0.9}rem`;
+      const name = item.path.slice(item.path.lastIndexOf("/") + 1);
+      if (item.type === 2 && !q) {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "btn ghost compact-btn file-expand";
+        toggle.setAttribute("aria-expanded", String(expanded.has(item.path)));
+        toggle.setAttribute("aria-label", item.path);
+        toggle.textContent = `${expanded.has(item.path) ? "▾" : "▸"} ${name}`;
+        toggle.addEventListener("click", () => {
+          if (expanded.has(item.path)) expanded.delete(item.path);
+          else expanded.add(item.path);
+          if (expanded.size) state.expandedFileFolders.set(fid, expanded);
+          else state.expandedFileFolders.delete(fid);
+          renderFilesTable();
+          Array.from(wrap.querySelectorAll(".file-expand"))
+            .find(button => button.closest("tr").dataset.filePath === item.path)?.focus();
+        });
+        tdPath.appendChild(toggle);
+      } else {
+        tdPath.textContent = item.link ? `${name} -> ${item.link}` : name;
+      }
 
       const tdType = document.createElement("td");
       tdType.textContent = typeName[item.type] || String(item.type);
@@ -523,14 +617,15 @@
           btn.className = "btn ghost compact-btn";
           btn.textContent = item.selectedfordownload ? "取消下载" : "下载";
           btn.addEventListener("click", async () => {
+            if (state.activeFolderId !== fid) return;
             try {
               await api(
                 "PATCH",
-                `/api/v2/folders/${encodeURIComponent(state.activeFolderId)}/files/${encodeURIComponent(item.id)}`,
+                `/api/v2/folders/${encodeURIComponent(fid)}/files/${encodeURIComponent(item.id)}`,
                 { download: !item.selectedfordownload },
               );
               toast(item.selectedfordownload ? "已取消选择" : "已加入下载");
-              await loadDetailTab("files");
+              if (state.activeFolderId === fid && state.activeDetailTab === "files") await loadDetailTab("files");
             } catch (err) {
               toast(err.message, true);
             }
@@ -545,48 +640,74 @@
     wrap.appendChild(table);
   }
 
+  async function refreshPeers() {
+    const fid = state.activeFolderId;
+    if (!fid || state.activeDetailTab !== "peers" || state.peerRequest) return;
+    const request = {};
+    state.peerRequest = request;
+    try {
+      const result = await api("GET", `/api/v2/folders/${encodeURIComponent(fid)}/peers`);
+      if (state.peerRequest === request) renderPeersTable(result.peers);
+    } catch (err) {
+      if (state.peerRequest === request) {
+        const error = $("peers-error");
+        error.textContent = `读取对端失败: ${err.message}`;
+        error.classList.remove("hidden");
+        $("peers-list").querySelector(".peers-empty")?.remove();
+      }
+    } finally {
+      if (state.peerRequest === request) state.peerRequest = null;
+    }
+  }
+
   function renderPeersTable(peers) {
     const wrap = $("peers-list");
-    wrap.replaceChildren();
+    $("peers-error").classList.add("hidden");
     if (!peers.length) {
       const p = document.createElement("p");
-      p.className = "muted";
+      p.className = "muted peers-empty";
       p.textContent = "暂无已知对端记录";
-      wrap.appendChild(p);
+      wrap.replaceChildren(p);
       return;
     }
-    const table = document.createElement("table");
-    table.className = "data-table";
-    const thead = document.createElement("thead");
-    const hr = document.createElement("tr");
-    ["状态", "地址", "传输", "Peer ID", "最近活跃"].forEach((t) => {
-      const th = document.createElement("th");
-      th.textContent = t;
-      hr.appendChild(th);
-    });
-    thead.appendChild(hr);
-    table.appendChild(thead);
-
-    const tbody = document.createElement("tbody");
-    for (const peer of peers) {
-      const tr = document.createElement("tr");
-      const tdSt = document.createElement("td");
-      tdSt.appendChild(makeBadge(peer.online ? "在线" : "离线", peer.online ? "ok" : "subtle"));
-      const tdAddr = document.createElement("td");
-      tdAddr.className = "mono";
-      tdAddr.textContent = peer.address || "—";
-      const tdTr = document.createElement("td");
-      tdTr.textContent = peer.transport || "tcp";
-      const tdId = document.createElement("td");
-      tdId.className = "mono";
-      tdId.textContent = peer.id ? `${peer.id.slice(0, 10)}…` : "—";
-      const tdSeen = document.createElement("td");
-      tdSeen.textContent = formatTime(peer.lastseen);
-      tr.append(tdSt, tdAddr, tdTr, tdId, tdSeen);
-      tbody.appendChild(tr);
+    let table = wrap.querySelector("table");
+    if (!table) {
+      table = document.createElement("table");
+      table.className = "data-table";
+      const head = table.createTHead().insertRow();
+      ["设备", "状态", "地址", "传输", "Peer ID", "最近活跃"].forEach((label) => {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = label;
+        head.appendChild(th);
+      });
+      table.createTBody();
+      wrap.replaceChildren(table);
     }
-    table.appendChild(tbody);
-    wrap.appendChild(table);
+    const body = table.tBodies[0];
+    const old = new Map(Array.from(body.rows, row => [row.dataset.peerId, row]));
+    for (const peer of peers) {
+      const row = old.get(peer.id) || body.insertRow();
+      old.delete(peer.id);
+      row.dataset.peerId = peer.id;
+      if (!row.cells.length) {
+        for (let index = 0; index < 6; index++) row.insertCell();
+        row.cells[1].appendChild(makeBadge(""));
+      }
+      const [name, status, address, transport, id, seen] = row.cells;
+      const shortId = `${peer.id.slice(0, 10)}…${peer.id.slice(-6)}`;
+      name.textContent = peer.name || shortId;
+      const badge = status.firstElementChild;
+      badge.textContent = peer.online ? "在线" : "离线";
+      badge.className = peer.online ? "badge ok" : "badge subtle";
+      address.className = "mono";
+      address.textContent = peer.address || "—";
+      transport.textContent = peer.transport || "—";
+      id.className = "mono break-all";
+      id.textContent = peer.id;
+      seen.textContent = formatTime(peer.lastseen);
+    }
+    for (const row of old.values()) row.remove();
   }
 
   function renderHostsTable(hosts) {
@@ -1676,6 +1797,7 @@
   state.pollTimer = setInterval(() => {
     if (!document.hidden && $("modal-auth").classList.contains("hidden")) {
       refreshAll(true);
+      refreshPeers();
     }
   }, 5000);
 })();

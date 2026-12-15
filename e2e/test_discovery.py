@@ -8,6 +8,7 @@ import socket
 
 from client_adapters import HTTP, LOOPBACK
 from compat import allocate_ports
+from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
@@ -62,11 +63,31 @@ class DiscoveryTests(DaemonTestCase):
         member = self.start_node("advanced-lan-member", command=self.peer_cli_command, **config)
         self.check_advanced_discovery(owner, member, tracker=False)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_python_peer_via_utp_tracker(self):
         tracker_port, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK) as origin:
+            # Plain UDP registration is a separate legacy Tracker path.
+            # Verify that bounded datagrams still register peers, not just look them up.
+            prefix = b"RESSN\0"
+            fixture_share = b"tracker-e2e-fixture!"
+            def announce(sock, identity):
+                request = prefix + encode({b"m": b"get_peers", b"peer": identity, b"share": fixture_share})
+                sock.sendto(request, (LOOPBACK, tracker_port))
+                reply, _ = sock.recvfrom(4096)
+                self.assertTrue(reply.startswith(prefix))
+                return decode(reply[len(prefix):])
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first, \
+                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
+                for sock in (first, second):
+                    sock.bind((LOOPBACK, 0))
+                    sock.settimeout(3)
+                first_id = b"a" * 20
+                self.assertEqual(announce(first, first_id)[b"peers"], [])
+                self.assertIn(first_id, [entry[b"p"] for entry in announce(second, b"b" * 20)[b"peers"]])
+
             config = {"tunnel_protocols": ["utp"], "tracker_protocols": ["utp"],
                       "enable_utp": True, "sync_conf_url": origin + "/sync.conf",
                       "tracker_refresh_interval": 1.0}
@@ -80,7 +101,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "from-utp-tracker.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=30)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_python_peer_on_ipv6_loopback(self):
         with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
             probe.bind(("::1", 0))
@@ -95,7 +116,7 @@ class DiscoveryTests(DaemonTestCase):
         received = receiver.share / "ip6.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_syncs_python_peer_over_utp_only(self):
         config = {"tunnel_protocols": ["utp"], "enable_utp": True}
         python = self.start_node("utp-python", command=self.peer_cli_command, **config)
@@ -111,7 +132,7 @@ class DiscoveryTests(DaemonTestCase):
         reply = python.share / "utp-out.bin"
         wait_until(lambda: reply.is_file() and reply.read_bytes() == payload, timeout=20)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_syncs_with_python_peer_over_tcp_relay(self):
         tracker_port, relay_port, hub_port = allocate_ports(3)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
@@ -128,7 +149,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "relayed.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=40)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_python_peer_via_dht_sync_conf(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind((LOOPBACK, 0))
@@ -148,7 +169,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "dht.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_dht_discovers_python_peer_on_shared_utp_socket(self):
         _, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",
@@ -181,7 +202,7 @@ class DiscoveryTests(DaemonTestCase):
             lan_port = probe.getsockname()[1]
         config = {"lan_discovery": True, "lan_port": lan_port,
                   "lan_discovery_mode": 2, "bind_interface": LOOPBACK}
-        sender = self.start_node("lan-sender", **config)
+        sender = self.start_node("lan-sender", command=self.peer_command, **config)
         receiver = self.start_node("lan-receiver", **config)
         (sender.share / "discovered.txt").write_bytes(b"found over udp lan")
         owner = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, "searchlan": True})
@@ -190,13 +211,13 @@ class DiscoveryTests(DaemonTestCase):
         received = receiver.share / "discovered.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == b"found over udp lan")
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):
         tracker_port, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK, "--refresh", "60") as origin:
             config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 1.0}
-            sender = self.start_node("tracker-sender", **config)
+            sender = self.start_node("tracker-sender", command=self.peer_command, **config)
             receiver = self.start_node("tracker-receiver", **config)
             content = b"discovered via tcp tracker!\n"
             (sender.share / "from_tracker.txt").write_bytes(content)

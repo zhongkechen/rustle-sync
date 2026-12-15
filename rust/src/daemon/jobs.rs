@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 
 use anyhow::{bail, ensure, Context, Result};
+use rustix::fs::{renameat_with, RenameFlags, CWD};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,7 +25,7 @@ use crate::folder::{
 use crate::links;
 use crate::transfer::{content_hash, make_info};
 
-use super::{file_views, KnownHost, Node, NotFound, Registered, Registration, RequestError, State};
+use super::{file_views, KnownHost, Node, NotFound, Registered, Registration, RequestError};
 
 const DRAFT: u8 = 1;
 const WORKING: u8 = 3;
@@ -408,13 +409,9 @@ impl Node {
         job.disk_stage(&self.storage)
     }
 
-    fn mount_job(&self, state: &mut State, job: &Job) -> Result<(String, Arc<Folder>)> {
+    fn open_job(&self, job: &Job) -> Result<(String, Registration, Arc<Folder>)> {
         let key = ShareKey::parse(&job.key)?;
         let id = hex::encode(&key.share);
-        ensure!(
-            !state.folders.contains_key(&id),
-            "a matching service share is already registered"
-        );
         let path = self.job_stage(job);
         fs::create_dir_all(&path)?;
         let entry = Registration {
@@ -440,16 +437,26 @@ impl Node {
             false,
             job.prefs.clone(),
         )?);
-        state.folders.insert(id.clone(), entry);
-        Ok((id, folder))
+        Ok((id, entry, folder))
     }
 
-    fn commit_job(
-        &self,
-        job: &mut Job,
-        registered: &mut Registered,
-        hosts: Vec<String>,
-    ) -> Result<()> {
+    fn register_job(&self, job: &Job) -> Result<Arc<Folder>> {
+        let (id, entry, folder) = self.open_job(job)?;
+        let mut registered = self.registered.lock().unwrap();
+        ensure!(
+            !registered.persisted.folders.contains_key(&id),
+            "a matching service share is already registered"
+        );
+        let mut next = registered.persisted.clone();
+        next.folders.insert(id.clone(), entry);
+        next.jobs.insert(job.id.clone(), job.clone());
+        self.persist(&next)?;
+        registered.persisted = next;
+        registered.folders.insert(id, Arc::clone(&folder));
+        Ok(folder)
+    }
+
+    fn commit_job(&self, job: &mut Job, hosts: Vec<String>) -> Result<()> {
         ensure!(
             job.master && job.state == DRAFT && !job.from.is_empty(),
             "job is not ready to send"
@@ -517,18 +524,15 @@ impl Node {
                     .checked_add(source.size)
                     .context("transfer size overflow")
             })?;
-        fs::rename(scratch.path(), &stage)?;
         job.state = SEEDING;
         job.set_ttl(job.ttl)?;
         job.advertised = hosts;
         job.link = job.link(self.link_url.as_ref(), None, &job.advertised)?;
-        let mut next = registered.persisted.clone();
-        let (id, folder) = self.mount_job(&mut next, job)?;
-        next.jobs.insert(job.id.clone(), job.clone());
-        self.persist(&next)?;
-        registered.persisted = next;
-        registered.folders.insert(id, Arc::clone(&folder));
-        folder.scan()?;
+        let folder = promote_job_stage(scratch.path(), &stage, || self.register_job(job))?;
+        // The job is durable now. A later scan can retry an indexing error;
+        // it must not be reported as a failed or rollback-worthy commit.
+        self.log(folder.scan());
+        self.wake_sync();
         Ok(())
     }
 
@@ -565,6 +569,10 @@ impl Node {
     }
 
     pub(super) fn jobs(&self, method: &Method, route: &[&str], body: Value) -> Result<Value> {
+        // Serialise job mutations without holding the shared registration lock
+        // while copying, hashing or delivering potentially large files.
+        let _operation = (*method != Method::Get && !matches!(route, ["parse"] | [_, "link"]))
+            .then(|| self.job_operations.lock().unwrap());
         let mut registered = self.registered.lock().unwrap();
         let configuration = registered
             .persisted
@@ -613,7 +621,8 @@ impl Node {
                         .map(host_list)
                         .transpose()?
                         .unwrap_or_else(|| job.hosts.clone());
-                    self.commit_job(&mut job, &mut registered, hosts)?;
+                    drop(registered);
+                    self.commit_job(&mut job, hosts)?;
                 } else {
                     self.save_job(&mut registered, job.clone())?;
                 }
@@ -624,6 +633,13 @@ impl Node {
                 let invitation = Invitation::parse(link)?;
                 if invitation.expiration != 0 && invitation.expiration < now() {
                     return Err(RequestError(410, "Transfer link has expired").into());
+                }
+                if invitation.files == 0 {
+                    return Err(RequestError(
+                        400,
+                        "Transfer link must include a positive file count ('fc')",
+                    )
+                    .into());
                 }
                 let mut job = Job::new(&self.folder_defaults);
                 job.state = WORKING;
@@ -648,12 +664,9 @@ impl Node {
                 )?;
                 job.link = link.to_owned();
                 job.prefs = job.prefs.update(&body)?;
-                let mut state = registered.persisted.clone();
-                let (share, folder) = self.mount_job(&mut state, &job)?;
-                state.jobs.insert(job.id.clone(), job.clone());
-                self.persist(&state)?;
-                registered.persisted = state;
-                registered.folders.insert(share, folder);
+                drop(registered);
+                self.register_job(&job)?;
+                self.wake_sync();
                 return Ok(job.view());
             }
             _ => {}
@@ -669,6 +682,8 @@ impl Node {
             (Method::Get, []) => return Ok(job.view()),
             (Method::Delete, []) => {
                 self.detach_job(&mut registered, &job, true)?;
+                drop(registered);
+                self.cleanup_job_stage(&job);
                 return Ok(json!({}));
             }
             (Method::Post, ["paths"]) => {
@@ -696,7 +711,8 @@ impl Node {
                         .map(host_list)
                         .transpose()?
                         .unwrap_or_else(|| job.hosts.clone());
-                    self.commit_job(&mut job, &mut registered, hosts)?;
+                    drop(registered);
+                    self.commit_job(&mut job, hosts)?;
                 }
                 return Ok(job.view());
             }
@@ -821,11 +837,13 @@ impl Node {
                 folder.active.store(false, Ordering::Release);
             }
         }
-        let stage = self.job_stage(job);
-        if let Some(directory) = stage.parent() {
+        Ok(())
+    }
+
+    fn cleanup_job_stage(&self, job: &Job) {
+        if let Some(directory) = self.job_stage(job).parent() {
             let _ = fs::remove_dir_all(directory);
         }
-        Ok(())
     }
 
     pub(super) fn check_jobs(&self) -> Result<()> {
@@ -840,13 +858,22 @@ impl Node {
             .map(|job| job.id.clone())
             .collect();
         for id in ids {
-            let mut registered = self.registered.lock().unwrap();
-            let Some(mut job) = registered.persisted.jobs.get(&id).cloned() else {
-                continue;
+            let Ok(_operation) = self.job_operations.try_lock() else {
+                // A job mutation is already in progress. Leave the scheduler
+                // free to service unrelated shares until the next sweep.
+                break;
             };
-            if !matches!(job.state, WORKING | SEEDING) {
-                continue;
-            }
+            let (mut job, folder) = {
+                let registered = self.registered.lock().unwrap();
+                let Some(job) = registered.persisted.jobs.get(&id).cloned() else {
+                    continue;
+                };
+                if !matches!(job.state, WORKING | SEEDING) {
+                    continue;
+                }
+                let folder = registered.folders.get(&job.identifier()?).cloned();
+                (job, folder)
+            };
             if job.expired()
                 || job.master
                     && job
@@ -869,25 +896,36 @@ impl Node {
             {
                 job.state = EXPIRED;
                 job.error = "Transfer expired or a source file changed".to_owned();
-                self.detach_job(&mut registered, &job, false)?;
+                self.detach_job(&mut self.registered.lock().unwrap(), &job, false)?;
+                self.cleanup_job_stage(&job);
                 continue;
             }
             if job.master {
                 continue;
             }
-            let Some(folder) = registered.folders.get(&job.identifier()?).cloned() else {
+            let Some(folder) = folder else {
                 continue;
             };
+            if job.files == 0 {
+                // Preserve legacy staging, but an undeclared file count can
+                // never establish completeness. A new, complete link is needed.
+                job.state = ERROR;
+                job.error = "Transfer link must include a positive file count ('fc')".to_owned();
+                self.detach_job(&mut self.registered.lock().unwrap(), &job, false)?;
+                continue;
+            }
             let tree = folder.tree()?;
+            let root = tree.root().to_vec();
+            let declared_size = (job.size > 0).then_some(job.size);
             let mut files = Vec::new();
             let mut complete = true;
             let mut size = 0_u64;
-            for (wire, entry) in tree.entries {
+            for (wire, entry) in &tree.entries {
                 let logical = folder.key.logical(entry.field("main")?)?;
                 if logical.num("state")? != 1 || logical.num("type")? != 1 {
                     continue;
                 }
-                if !folder.materialized(&wire, entry.data("sig")?)? {
+                if !folder.materialized(wire, entry.data("sig")?)? {
                     complete = false;
                     break;
                 }
@@ -897,48 +935,65 @@ impl Node {
                     .get("hash")
                     .map(crate::bencode::Value::bytes)
                     .transpose()?;
-                let verified = if let Some(expected) = expected.filter(|_| {
+                let file = open_share_file(&folder.root, &path)?;
+                let observed = stamp(&file.metadata()?);
+                if observed.size != file_size {
+                    complete = false;
+                    break;
+                }
+                if let Some(expected) = expected.filter(|_| {
                     self.verify_job_downloads && !folder.key.encrypted() && file_size > 0
                 }) {
-                    let file = open_share_file(&folder.root, &path)?;
-                    let observed = stamp(&file.metadata()?);
                     let info = make_info(&file, observed, &folder.key)?;
-                    if observed.size != file_size || content_hash(&info, &folder.key)? != expected {
+                    if content_hash(&info, &folder.key)? != expected {
                         complete = false;
                         break;
                     }
-                    Some(observed)
-                } else {
-                    None
-                };
+                }
                 size = size
                     .checked_add(file_size)
                     .context("transfer size overflow")?;
-                files.push((path, verified));
+                files.push((path, observed));
             }
-            if !complete || files.is_empty() || files.len() < job.files || size < job.size {
+            if !complete || files.len() < job.files {
                 continue;
             }
-            let final_files = files
-                .iter()
-                .map(|(path, verified)| {
-                    self.deliver_job_file(&folder.root, &job.destination, path, *verified)
-                })
-                .collect::<Result<Vec<_>>>();
-            match final_files {
-                Ok(files) => {
-                    job.state = FINISHED;
-                    job.finished = now();
-                    job.files = files.len();
-                    job.size = size;
-                    job.delivered = files;
-                }
-                Err(error) => {
-                    job.state = ERROR;
-                    job.error = error.to_string();
+            if !declared_complete(job.files, declared_size, files.len(), size) {
+                job.state = ERROR;
+                job.error = "Transfer files do not match the advertised file count or total size"
+                    .to_owned();
+                self.detach_job(&mut self.registered.lock().unwrap(), &job, false)?;
+                continue;
+            }
+            for (path, verified) in &files {
+                match self.deliver_job_file(&folder.root, &job.destination, path, *verified) {
+                    Ok(file) => job.delivered.push(file),
+                    Err(error) => {
+                        job.state = ERROR;
+                        job.error = error.to_string();
+                        break;
+                    }
                 }
             }
-            self.detach_job(&mut registered, &job, false)?;
+            if job.state != ERROR {
+                match folder.tree() {
+                    Ok(current) if current.root() == root => {
+                        job.state = FINISHED;
+                        job.finished = now();
+                        job.size = size;
+                    }
+                    _ => {
+                        job.state = ERROR;
+                        job.error = "Transfer manifest changed during delivery".to_owned();
+                    }
+                }
+            }
+            self.detach_job(&mut self.registered.lock().unwrap(), &job, false)?;
+            // Copies already delivered stay visible. A failed job retains its
+            // complete staging tree for recovery until an explicit deletion.
+            if job.state == FINISHED {
+                self.cleanup_job_stage(&job);
+            }
         }
         Ok(())
     }
@@ -948,7 +1003,7 @@ impl Node {
         source: &Path,
         destination: &Path,
         relative: &[Vec<u8>],
-        verified: Option<Stamp>,
+        verified: Stamp,
     ) -> Result<Value> {
         let mut file = open_share_file(source, relative)?;
         let size = file.metadata()?.len();
@@ -967,7 +1022,7 @@ impl Node {
             .tempfile_in(pinned.proc_path())?;
         let before = stamp(&file.metadata()?);
         ensure!(
-            verified.is_none_or(|verified| verified == before),
+            verified == before,
             "transfer file changed after verification"
         );
         io::copy(&mut file, temp.as_file_mut())?;
@@ -992,6 +1047,32 @@ impl Node {
             }
         };
         Ok(json!({"name": display_path(relative.to_vec()), "path": absolute, "size": size}))
+    }
+}
+
+fn declared_complete(
+    files: usize,
+    size: Option<u64>,
+    actual_files: usize,
+    actual_size: u64,
+) -> bool {
+    files > 0 && files == actual_files && size.is_none_or(|size| size == actual_size)
+}
+
+fn promote_job_stage<T>(
+    scratch: &Path,
+    stage: &Path,
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    renameat_with(CWD, scratch, CWD, stage, RenameFlags::NOREPLACE)?;
+    match commit() {
+        Ok(committed) => Ok(committed),
+        Err(error) => match renameat_with(CWD, stage, CWD, scratch, RenameFlags::NOREPLACE) {
+            Ok(()) => Err(error),
+            Err(restore) => Err(error.context(format!(
+                "transfer registration failed and staging could not be restored: {restore}"
+            ))),
+        },
     }
 }
 
@@ -1095,4 +1176,39 @@ fn stage_path(
         bail!("only regular files and directories can be staged");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod transfer_job_safety_tests {
+    use super::*;
+
+    #[test]
+    fn sender_can_retry_after_a_registration_io_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scratch = root.path().join("scratch");
+        let stage = root.path().join("stage");
+        fs::create_dir(&scratch)?;
+        fs::write(scratch.join("note.txt"), b"ordinary draft")?;
+        let failed = promote_job_stage(&scratch, &stage, || -> Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+        });
+        assert!(failed.is_err());
+        assert!(!stage.exists());
+        assert_eq!(fs::read(scratch.join("note.txt"))?, b"ordinary draft");
+        promote_job_stage(&scratch, &stage, || Ok(()))?;
+        assert_eq!(fs::read(stage.join("note.txt"))?, b"ordinary draft");
+        assert!(!scratch.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn completion_requires_exact_positive_declared_count() {
+        assert!(!declared_complete(0, None, 1, 12));
+        assert!(!declared_complete(2, Some(12), 1, 12));
+        assert!(!declared_complete(2, Some(12), 3, 12));
+        assert!(!declared_complete(2, Some(12), 2, 13));
+        assert!(declared_complete(2, None, 2, 0));
+        assert!(declared_complete(2, None, 2, 12));
+        assert!(declared_complete(2, Some(12), 2, 12));
+    }
 }

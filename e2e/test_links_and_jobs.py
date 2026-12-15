@@ -3,14 +3,18 @@
 """Hosted sharing links and one-time jobs."""
 
 import base64
+from contextlib import closing
 from hashlib import sha256
+import json
 import re
+import sqlite3
 import subprocess
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 from urllib.request import Request
 
 from client_adapters import HTTP, LOOPBACK
+from disk_contract import data
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from profiles import requires_version
@@ -21,6 +25,81 @@ JOB_STATE_FINISHED = 10
 
 
 class LinkAndJobTests(DaemonTestCase):
+    @requires_version("rustle", feature="jobs")
+    def test_receive_job_and_registration_commit_and_roll_back_together(self):
+        sender = self.start_node("job-owner", command=self.peer_command)
+        receiver = self.start_node("job-receiver")
+        source = sender.share / "transfer.txt"
+        source.write_bytes(b"pending transfer")
+        host = f"{LOOPBACK}:{sender.peer_port}"
+        sent = sender.http("POST", "jobs/send", {
+            "paths": [str(source)], "known_hosts": [host], "searchlan": False,
+        })
+        sender.stop()  # Keep the receive job active through the restart.
+        request = {"link": sent["link"], "path": str(receiver.share), "searchlan": False}
+        receiver.stop()
+        database = receiver.state / "rustle-sync.sqlite3"
+
+        def check_empty():
+            self.assertEqual(len(receiver.http("GET", "jobs")["jobs"]), 0)
+            self.assertEqual(data(receiver, "SELECT id FROM transfer_jobs"), [])
+            self.assertEqual(data(receiver, "SELECT id FROM folders WHERE id GLOB '__job_*'"), [])
+
+        # Fail the job write without depending on the order of the two inserts.
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("""CREATE TRIGGER reject_job AFTER INSERT ON transfer_jobs
+                          BEGIN SELECT RAISE(ABORT, 'test job write failed'); END""")
+        receiver.start(10)
+        status, _, body = raw_request(receiver.http_port, "POST", "/api/v2/jobs/receive",
+                                      headers={"Content-Type": "application/json"}, body=json.dumps(request))
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body), {"status": 500, "error": "Storage operation failed"})
+        check_empty()
+        receiver.stop()
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TRIGGER reject_job")
+
+        receiver.start(10)
+        check_empty()
+        job = receiver.http("POST", "jobs/receive", request)
+        jid = job["id"]
+        route = f"jobs/{jid}"
+        receiver.stop()
+
+        def persisted_job():
+            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (jid,))
+            [(registration,)] = data(receiver, "SELECT config FROM folders WHERE id=?", ("__job_" + jid,))
+            record, config = json.loads(raw), json.loads(registration)
+            self.assertEqual((record["id"], record["job_type"], record["state"]), (jid, 5, 3))
+            self.assertEqual(record["hosts"], [host])
+            self.assertIs(type(record["created_at"]), int)
+            self.assertTrue(config["service"])
+            self.assertEqual(config["path"], record["staging_path"])
+            self.assertTrue(config["key"] == record["key"], "job and registration keys differ")
+            return record
+
+        record = persisted_job()
+        record["future_extension"] = {"kept": True}
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE transfer_jobs SET data=? WHERE id=?", (json.dumps(record), jid))
+        receiver.start(10)
+        view = receiver.http("GET", route)
+        self.assertEqual(view["state"], 3)
+        self.assertNotIn("future_extension", view)
+        receiver.http("PATCH", f"{route}/prefs", {"usehosts": False})
+        receiver.stop()
+        saved = persisted_job()
+        self.assertFalse(saved["usehosts"])
+        self.assertEqual(saved["created_at"], record["created_at"])
+        self.assertEqual(saved["future_extension"], record["future_extension"])
+
+        receiver.start(10)
+        receiver.http("DELETE", route)
+        check_empty()
+        receiver.stop()
+        receiver.start(10)
+        check_empty()
+
     @requires_version("rustle", feature="links")
     def test_rest_and_legacy_http_api_workflows(self):
         root = self.root
@@ -30,7 +109,7 @@ class LinkAndJobTests(DaemonTestCase):
         f_legacy.write_text("via legacy /gui/?action=...", encoding="utf-8")
         f_rest.write_text("via REST /api/v2/jobs", encoding="utf-8")
         n1 = self.start_node("sender", files_default_path=str(root / "dest1"))
-        n2 = self.start_node("receiver", files_default_path=str(root / "dest2"))
+        n2 = self.start_node("receiver", command=self.peer_command, files_default_path=str(root / "dest2"))
         _, call = legacy_session(n1)
 
         def legacy1(action, **params):

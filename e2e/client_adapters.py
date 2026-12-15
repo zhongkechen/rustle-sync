@@ -8,7 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
-from sync_scenarios import wait_for
+from sync_scenarios import progress, wait_for
 
 
 LOOPBACK = "127.0.0.1"
@@ -37,11 +37,34 @@ class ProcessAdapter:
         }
 
     def start(self, timeout):
+        progress(f"START node {self.role}")
         command = self.launch_command()
         with self.log.open("ab") as log:
+            start_log = log.tell()
             self.process = subprocess.Popen(command, cwd=self.root, stdout=log, stderr=log,
                                             stdin=subprocess.DEVNULL)
-        wait_for(f"{self.role} readiness", timeout, self.ready)
+        try:
+            wait_for(f"{self.role} readiness", timeout, self.ready)
+        except RuntimeError as error:
+            if self.process.poll() is None:
+                raise
+            # Share only a bounded, recognized reason, not raw application
+            # logs that can contain credentials or private adapter details.
+            with self.log.open("rb") as log:
+                end = log.seek(0, 2)
+                log.seek(max(start_log, end - 8192))
+                tail = log.read(8192).lower()
+            if b"address already in use" in tail:
+                detail = "loopback address already in use"
+            elif b"permission denied" in tail:
+                detail = "permission denied"
+            elif b"missing peer id" in tail:
+                detail = "missing persisted device ID"
+            else:
+                detail = "startup reason not recognized"
+            raise RuntimeError(
+                f"{error}; startup with sync port {self.peer_port}, management port {self.http_port}: {detail}"
+            ) from None
 
     def alive(self):
         if self.process.poll() is not None:
@@ -49,12 +72,15 @@ class ProcessAdapter:
 
     def stop(self):
         if self.process is not None and self.process.poll() is None:
+            progress(f"STOP node {self.role} pid={self.process.pid}")
             self.process.terminate()
             try:
                 self.process.wait(timeout=8)
             except subprocess.TimeoutExpired:
+                progress(f"KILL node {self.role} after 8s")
                 self.process.kill()
                 self.process.wait()
+            progress(f"STOPPED node {self.role} status={self.process.returncode}")
 
     def launch_command(self):
         raise NotImplementedError
