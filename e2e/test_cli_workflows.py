@@ -47,7 +47,7 @@ class CLIWorkflowTests(DaemonTestCase):
 
     @requires_version("rustle", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
-        daemon = self.start_node("cli-peer")
+        daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
         name = "nested/large.bin"
         write(daemon, name, fixture)
@@ -98,8 +98,9 @@ class CLIWorkflowTests(DaemonTestCase):
                     expected = "legacy rust"
                 else:
                     old = v1
-                    with closing(sqlite3.connect(old)) as db:
+                    with closing(sqlite3.connect(old)) as db, db:
                         db.execute("CREATE TABLE marker (val TEXT)")
+                        db.execute("INSERT INTO marker VALUES ('unchanged')")
                         if old_format == "future-sqlite":
                             db.execute("PRAGMA application_id = 1381190739")
                             db.execute("PRAGMA user_version = 99")

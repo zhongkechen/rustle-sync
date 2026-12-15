@@ -298,14 +298,22 @@ must leave that checkpoint and the live working tree untouched.
    Enable foreign keys. Run the shared initialization SQL only on a new
    volume. Restrict private state to the service account.
 3. Check both `application_id = 0x52534c53` (1381190739) and
-   `user_version = 1`. Reject unknown formats and invalid or unsupported
-   records without replacing or rewriting them. Validate all required tables,
-   registrations, references and job states before cleanup or ordinary writes.
+   `user_version = 1` when opening v1. A newer daemon may migrate a recognized
+   stable format only through the upgrade procedure below. Reject unknown
+   formats and invalid or unsupported records without replacing or rewriting
+   them. Validate all required tables, registrations, references and job states
+   before cleanup or ordinary writes.
 4. Commit related updates in one transaction. Preserve extension fields
    outside the writer's scope. In JSON, use UTF-8 strings and JSON booleans.
    Object order and whitespace have no significance.
 
 ## Identity and folder registrations
+
+A connected writable registration can persist a local root identity in
+`folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
+This is local observation state, not part of the signed network history.
+A missing or different root must not produce deletions. An explicit reconnect
+can clear this observation together with the earlier root's file fingerprints.
 
 Persist device settings, pause state, folder preferences, selections and
 exclusions across handoffs. In this document, `settings.peer_id` means
@@ -459,6 +467,8 @@ a concurrent local edit.
 
 ### Partial downloads
 
+Before storing peer-supplied metadata in `partial_files`, verify at least one complete piece. An unfinished prefix is not evidence of a valid piece layout. For unencrypted files, accept only `length`, `piece length`, `pieces`, and optional `rp` (four bytes per signed piece).
+
 Each `partial_files` row carries the signed entry, bencoded piece metadata
 and an optional `baseline` fingerprint for the predecessor file. Store
 verified pieces for current share families relative to the volume root
@@ -570,6 +580,13 @@ protocol.
   original signed encodings. Verify the chain and signed ACL on reopen.
   Never infer access from missing fields or a cached role, or reconstruct
   signatures with a new local key.
+- `invite_expiry` maps the same invitation IDs as `invites` to integer Unix
+  expiry timestamps. Entries without an expiry are inactive, as are expired
+  entries. `invite_ids` maps the same wire routing IDs to separate random
+  20-byte handles for the management API. Entries from development builds that
+  recorded an expiry but no management handle are inactive and must be
+  reissued; the invitation link and wire identifier formats do not change. Revocation removes all three records without changing ACLs or
+  membership records.
 - Owners index `invites` by SHA-1 of the raw invitation secret and `members`
   by Keccak-256 of the bencoded public-key dictionary. Each member has a
   name and `public_keys` for the same three key slots. Optional fields are
@@ -697,15 +714,45 @@ tables when initializing a volume.
 
 - Protection is part of v1 from creation. A matching `user_version = 1`
   in a development database confers no support. Refuse incompatible state
-  unchanged. Do not probe older layouts, upgrade them or require a converter.
+  unchanged. No probing, migration or converter is required for development
+  or prerelease volumes.
 - The independent `migrate` workflow imports supported, stopped Resilio Sync
   state into a new volume. Its source mapping is outside this format.
 - Before freezing v1, align the SQL for the additional records and verify
   the byte encodings, resource limits and positive and negative fixtures
   using the [protection checks](../development.md#local-protection-checks)
   in both directions. After a stable release, incompatible field semantics require
-  a new format version even if the SQL layout stays the same.
+  a new version of the affected format even if the SQL layout stays the same.
 - A matching header alone cannot establish safe interchange. Use separate
   volumes until the deployed builds pass the [handoff checklist](../development.md#handoff-checklist).
   Run the [storage checks](../development.md#verify-local-storage) with
   disposable data.
+
+### Stable-volume upgrades
+
+- Starting with the first official stable release, each newer stable release
+  must open a volume from the immediately preceding stable release in place
+  (with the same mounts and credentials). This covers features released as
+  non-experimental. Preserve device and share identities, registrations,
+  permissions and revocations, snapshot history and checkpoints, and resumable
+  transfers, including verified pieces. Do not require users to rejoin shares
+  or re-download data that is already verified. Existing shares keep their
+  behavior unless the user explicitly opts into a new share format or feature
+  that changes it. A share protocol migration is a separate operation.
+- When a later ADR adds required tables or records, use an explicit, repeatable
+  migration under the exclusive volume lock, after authenticating and
+  validating the known source format. Do not rerun new-volume initialization
+  on existing state. Commit related database changes and their completion
+  marker together. If a migration also touches files, record durable progress
+  and keep the prior complete state until the new state is durable. After an
+  interruption either implementation must be able to retry or resume without
+  data loss. Finish migration and validation before starting normal sync.
+- Use the applicable format or record version for incompatible changes even
+  if the SQL schema is unchanged. Do not promise downgrade: an older daemon
+  that cannot safely interpret the upgraded state must reject it without writes.
+- Before release, test with disposable volumes created by both implementations
+  of the preceding stable release. Upgrade with each new implementation,
+  interrupt and resume with the other, verify preserved state and that existing
+  shares still sync, and verify Python-to-Rust and Rust-to-Python handoffs after
+  upgrade. Check that an older daemon refuses unsupported state without
+  changing it.

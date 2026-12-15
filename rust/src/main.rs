@@ -43,6 +43,9 @@ enum Command {
     Decrypt {
         #[arg(long)]
         key_file: PathBuf,
+        /// Hex Ed25519 signing public key (required for E-key split replicas).
+        #[arg(long)]
+        public_key_file: Option<PathBuf>,
         /// V1 daemon state directory, v1 database, or supported external SQLite database.
         database: PathBuf,
         encrypted_folder: PathBuf,
@@ -77,11 +80,18 @@ fn main() -> Result<()> {
         }),
         Command::Decrypt {
             key_file,
+            public_key_file,
             database,
             encrypted_folder,
             output,
         } => {
-            let report = decrypt::offline(&key_file, &database, &encrypted_folder, &output)?;
+            let report = decrypt::offline_with_public_key(
+                &key_file,
+                public_key_file.as_deref(),
+                &database,
+                &encrypted_folder,
+                &output,
+            )?;
             println!(
                 "Restored {} file(s), {} directory entries, and {} symbolic link(s).",
                 report.files, report.directories, report.symlinks
