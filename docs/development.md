@@ -22,6 +22,23 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 | Daemon, management API, and web interface | [daemon.py](../python/rustle_sync/daemon.py), [http_api.py](../python/rustle_sync/http_api.py), [webui.py](../python/rustle_sync/webui.py) |
 | Local state and indexes | [store.py](../python/rustle_sync/store.py), [index.py](../python/rustle_sync/index.py), [sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## GitHub issue and PR labels
+
+Label an issue by the work it requests and a pull request (PR) by what its diff actually delivers. Use one primary label when one applies.
+
+| Label | Issue | Pull request |
+| --- | --- | --- |
+| `bug` | Existing behavior is incorrect or has regressed. Include the expected behavior and what happened instead. | Corrects existing behavior, including a broken build, CI workflow, or test runner. A regression test that accompanies the fix does not change the label. |
+| `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
+| `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
+
+Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels. Keep applicable labels such as `dependencies`, `rust`, and `accessibility`; they provide context and do not replace the primary label.
+
+## Test organization
+
+- **Shared black-box tests:** The repository has one E2E suite in [`e2e/`](../e2e/) for externally observable behavior. Prefer black-box coverage for new tests. Add every black-box case to this suite and run it through the same entry point, [`e2e/run.py`](../e2e/run.py), locally and in CI. Select cases or endpoint combinations with runner options instead of creating a separate suite, script, or test entry point.
+- **Implementation-specific white-box tests:** Use the existing Python or Rust suite when a check needs direct access to internal functions, state, or fault injection that the public behavior cannot exercise. Add cases to those suites, not to a new suite or entry point. A fixture or helper can support a case, but it is not a standalone test runner.
+
 ## Run implementation tests
 
 Run the Python and Rust suites from the repository root.
@@ -33,9 +50,11 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-The [ADR 0005 grant-cutoff vectors](../resources/vectors/adr0005-cutoff.json) check both implementations against the same authenticated-history inputs. A match admits historical evidence only; missing or over-budget history defers the decision. These component tests do not exercise credentials, authorization on a live connection, or file installation. The [ACL history vectors](../resources/vectors/adr0005-acl.json) check that signed revision gaps defer, replays do not roll back, and forks require an explicit resolution. This tests classification of authenticated inputs, not signature verification or applying ACL changes. The [invitation vectors](../resources/vectors/adr0005-invitation.json) check decisions after authentication, including first reservation, bound retries and terminal denial. A separate SQLite component test races two conditional invitation-record updates against the same stored bytes, checks rollback and reopens the same database. It uses the existing v1 table with synthetic data; it does not exercise protected-volume enrollment, signed decisions or network authentication. The future advanced-to-advanced-pq transition stays within storage v1; neither it nor importing stopped Resilio data is exercised by these vectors.
+The [ADR 0005 grant-cutoff vectors](../resources/vectors/adr0005-cutoff.json) check both implementations against the same authenticated-history inputs. A match admits historical evidence only; missing or over-budget history defers the decision. These component tests do not exercise credentials, authorization on a live connection, or file installation. The [ACL history vectors](../resources/vectors/adr0005-acl.json) check that signed revision gaps defer, replays do not roll back, and forks require an explicit resolution. This tests classification of authenticated inputs, not signature verification or applying ACL changes. The [invitation vectors](../resources/vectors/adr0005-invitation.json) check decisions after authentication, including first reservation, bound retries and terminal denial. A separate SQLite component test races two conditional invitation-record updates against the same stored bytes, checks rollback and reopens the same database. It uses the existing v1 table with synthetic data, including an ordinary advanced share whose record must remain unchanged; it does not exercise protected-volume enrollment, signed decisions or network authentication. The future advanced-to-advanced-pq transition stays within storage v1; neither it nor importing stopped Resilio data is exercised by these vectors.
 
 ## End-to-end tests
+
+The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries); `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 Run commands from the repository root on Linux with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
@@ -44,26 +63,29 @@ Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
 
 | Goal | Entry point |
 | --- | --- |
-| Run a single installed CLI against itself | [Unittest discovery](#discover-tests) |
+| Run a single installed CLI against itself | [Discover and run cases](#discover-tests) |
 | Select a feature and run a target/peer pairing | [Feature matrix](#select-a-profile) |
 | Drive a client with a different management API | [External adapters](#external-adapters) |
 | Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
 
 ### Discover tests
 
-The first command runs the catalog and workflow tests, including dashboard,
-management, discovery, transport, file sync, recovery and links. The next
-two select one case and run the harness unit tests respectively.
+Use the shared runner to list cases, run the full suite, or select a single
+case. For an installed CLI on `PATH`, both endpoints default to `rustle-sync`.
+Use `--target` and `--peer` to override those roles.
 
 ```sh
-python3 -m unittest discover -s e2e -v
-python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
-python3 -m unittest discover -s e2e/tests -v
+python3 e2e/run.py --list
+python3 e2e/run.py --profile all
+python3 e2e/run.py --case def-read-only-peer-creates
 ```
 
-The default executable is `rustle-sync` on `PATH`. Set
-`RUSTLE_SYNC_E2E_COMMAND` to choose another installed CLI. Keep protocol
-fixtures and Python-specific fault injection in [python/tests](../python/tests/).
+The existing harness unit tests are white-box tests of the runner and its
+adapters, not a second black-box suite:
+
+```sh
+python3 -m unittest discover -s e2e/tests -v
+```
 
 ### Select a profile
 
@@ -81,6 +103,8 @@ restart cases, the restarted node uses `--target`. The owner and any
 additional reader use `--peer`. The LAN and TCP tracker discovery workflows
 use `--peer` for the sender and `--target` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer` receiver.
+
+Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
 
 | Profile | Coverage added at this tier |
 | --- | --- |
@@ -103,6 +127,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 ```
 
 Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+
+Use `--report-json /path/to/results.json` to record selected case names, feature and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
@@ -242,9 +268,13 @@ own output is valid.
 | Feature | Examples of persisted-state assertions |
 | --- | --- |
 | Sync, metadata and recovery | Raw byte paths, signed tombstones, xattr fingerprints, canonical piece names/hashes, corrupt-piece negative control and resume |
-| Archive and selective sync | Archived bytes and ownership stamps; persistence and safe removal of owned placeholders |
-| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, transfer staging and completion, diagnostic events |
-| Migration and management | Persisted peer ID, volume locking and refusal to rewrite malformed or unsupported volumes |
+| Archive and selective sync | Archived bytes and ownership stamps, retention of signed deletions and legacy files during cleanup, safe removal of owned placeholders |
+| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, atomic job registration and rollback, transfer staging and completion, diagnostic events |
+| Migration and management | Persisted peer ID, volume locking, preservation of unknown folder fields and refusal to rewrite malformed or unsupported volumes |
+
+The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
+
+The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"`
 to combine network and applicable format checks. Restart the same target

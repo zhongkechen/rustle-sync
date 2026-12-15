@@ -71,13 +71,14 @@ class InvitationRecordTests(unittest.TestCase):
             return encode({b"protocol": protocol, b"version": 1, b"fixture": state})
 
         unused, pending_a, pending_b, denied = map(record, (b"unused", b"a", b"b", b"denied"))
+        legacy = record(b"ordinary", b"advanced")
         schema = Path(__file__).resolve().parents[2] / "resources/sql/storage-v1.sql"
         with TemporaryDirectory() as tmp:
             db = Path(tmp) / "state.db"
             with closing(sqlite3.connect(db)) as c, c:
                 c.executescript(schema.read_text(encoding="utf-8"))
                 c.execute("INSERT INTO folders VALUES ('one', '{}'), ('two', '{}')")
-                c.execute("INSERT INTO advanced_shares VALUES ('one', ?), ('two', ?)", (unused, unused))
+                c.execute("INSERT INTO advanced_shares VALUES ('one', ?), ('two', ?)", (unused, legacy))
             start = Barrier(2)
 
             def claim(next_value):
@@ -97,7 +98,7 @@ class InvitationRecordTests(unittest.TestCase):
 
             with closing(sqlite3.connect(db)) as c:
                 self.assertEqual(read(c, "one"), winner)
-                self.assertEqual(read(c, "two"), unused)
+                self.assertEqual(read(c, "two"), legacy)
                 with self.assertRaises(ValueError):
                     stage_verified_record(c, "one", expected=winner, replacement=denied)
                 c.execute("BEGIN IMMEDIATE")
@@ -108,6 +109,9 @@ class InvitationRecordTests(unittest.TestCase):
                 ):
                     with self.assertRaises(ValueError):
                         stage_verified_record(c, "one", expected=winner, replacement=rejected)
+                self.assertFalse(stage_verified_record(c, "two", expected=unused, replacement=denied))
+                with self.assertRaises(ValueError):
+                    stage_verified_record(c, "two", expected=legacy, replacement=denied)
                 self.assertTrue(stage_verified_record(c, "one", expected=winner, replacement=denied))
                 c.rollback()
             with closing(sqlite3.connect(db)) as c:
@@ -117,5 +121,6 @@ class InvitationRecordTests(unittest.TestCase):
                     self.assertTrue(stage_verified_record(c, "one", expected=winner, replacement=denied))
             with closing(sqlite3.connect(db)) as c:
                 self.assertEqual(read(c, "one"), denied)
+                self.assertEqual(read(c, "two"), legacy)
                 c.execute("BEGIN IMMEDIATE")
                 self.assertFalse(stage_verified_record(c, "one", expected=winner, replacement=unused))

@@ -5,12 +5,14 @@
 from contextlib import closing
 import json
 import sqlite3
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from client_adapters import LOOPBACK
 from compat import allocate_ports
 from fixtures import DaemonTestCase
 from profiles import requires_version
+from sync_scenarios import wait_for
 
 
 class AdvancedInviteConfigTests(DaemonTestCase):
@@ -31,6 +33,11 @@ class AdvancedInviteConfigTests(DaemonTestCase):
                 [(raw,)] = db.execute("SELECT config FROM folders WHERE id=?", (fid,))
                 return json.loads(raw)
 
+        # Take the baseline after the scanner records the writable root, not
+        # while a normal first scan can still write observation state.
+        root = Path(folder_config()["path"]).stat()
+        wait_for("initial writable root identity to persist", 15,
+                 lambda: folder_config().get("root_identity") == [root.st_dev, root.st_ino])
         original = folder_config()
         self.assertEqual(original["name"], "Custom owner display name")
         self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])

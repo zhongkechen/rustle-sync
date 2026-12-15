@@ -164,6 +164,7 @@ fn guarded_reservation_survives_contention_rollback_and_reopen() {
     let pending_a = record("a");
     let pending_b = record("b");
     let denied = record("denied");
+    let legacy = b"d7:fixture8:ordinary8:protocol8:advanced7:versioni1ee".to_vec();
     {
         let c = connect();
         c.execute_batch(include_str!("../../resources/sql/storage-v1.sql"))
@@ -174,8 +175,8 @@ fn guarded_reservation_survives_contention_rollback_and_reopen() {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO advanced_shares VALUES ('one', ?1), ('two', ?1)",
-            params![unused],
+            "INSERT INTO advanced_shares VALUES ('one', ?1), ('two', ?2)",
+            params![unused, legacy],
         )
         .unwrap();
     }
@@ -208,9 +209,8 @@ fn guarded_reservation_survives_contention_rollback_and_reopen() {
     {
         let mut c = connect();
         assert_eq!(read(&c, "one"), *winner);
-        assert_eq!(read(&c, "two"), unused);
+        assert_eq!(read(&c, "two"), legacy);
         let tx = c.transaction().unwrap();
-        let legacy = b"d7:fixture6:legacy8:protocol8:advanced7:versioni1ee".to_vec();
         let trailing = [denied.as_slice(), b"e"].concat();
         let overflow =
             b"d7:fixturei9223372036854775808e8:protocol11:advanced-pq7:versioni1ee".to_vec();
@@ -220,9 +220,11 @@ fn guarded_reservation_survives_contention_rollback_and_reopen() {
             "e".repeat(33)
         )
         .into_bytes();
-        for rejected in [legacy, trailing, winner.clone(), overflow, deep] {
+        for rejected in [legacy.clone(), trailing, winner.clone(), overflow, deep] {
             assert!(stage_verified_record(&tx, "one", winner, &rejected).is_err());
         }
+        assert!(!stage_verified_record(&tx, "two", &unused, &denied).unwrap());
+        assert!(stage_verified_record(&tx, "two", &legacy, &denied).is_err());
         assert!(stage_verified_record(&tx, "one", winner, &denied).unwrap());
         tx.rollback().unwrap();
     }
@@ -235,6 +237,7 @@ fn guarded_reservation_survives_contention_rollback_and_reopen() {
     }
     let mut c = connect();
     assert_eq!(read(&c, "one"), denied);
+    assert_eq!(read(&c, "two"), legacy);
     let tx = c.transaction().unwrap();
     assert!(!stage_verified_record(&tx, "one", winner, &unused).unwrap());
 }

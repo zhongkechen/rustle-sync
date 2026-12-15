@@ -22,6 +22,23 @@ cargo build --locked --manifest-path rust/Cargo.toml
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## GitHub issue 和 PR 标签
+
+按 issue **请求做什么**、PR **实际改了什么**分别分类。有合适的主标签时，选一个最能概括主要工作的标签。
+
+| 标签 | Issue | PR |
+| --- | --- | --- |
+| `bug` | 已有行为不正确，或发生回归。写清预期行为和实际结果。 | 修复已有行为，包括构建、CI 或测试运行器的故障。随修复添加回归测试，不改变主标签。 |
+| `enhancement` | 请求新增功能或扩展已有行为。 | 新增能力，例如支持新平台。附带的修复或文档更新不改变主标签。 |
+| `documentation` | 请求更正文档、补充说明或提出设计方案。 | 主要改文档，或仅提出 ADR 而不实现。若同时实现了 ADR，按代码实际交付的内容分类。 |
+
+不要直接照抄关联 issue 的标签。例如，PR 只补充某个 bug 的临时规避方法，应标 `documentation`，而不是 `bug`。纯依赖升级、打包整理或测试覆盖扩充，不必硬贴这三个标签之一。适用时保留 `dependencies`、`rust`、`accessibility` 等辅助标签；它们补充背景，不替代主标签。
+
+## 测试组织
+
+- **共用黑盒测试：** 仓库只有一套共用的 E2E 黑盒测试集，位于 [`e2e/`](../e2e/)，从程序外部验证可观察的行为。新增测试优先写成黑盒测试。所有黑盒用例必须加入当前测试集，本地和 CI 均通过同一个入口 [`e2e/run.py`](../e2e/run.py) 运行。通过入口参数筛选用例和端点组合，不另建测试集、独立脚本或测试入口。
+- **实现专属白盒测试：** 必须直接访问内部函数、状态，或需要公开接口无法覆盖的故障注入时，将用例加入该实现现有的 Python 或 Rust 白盒测试集，不另建测试集或入口。夹具和辅助代码可以服务于现有用例，但不能作为独立的测试入口。
+
 ## 运行实现测试
 
 在仓库根目录分别运行 Python 和 Rust 测试。
@@ -33,34 +50,42 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
-[ADR 0005 写授权截止点测试向量](../resources/vectors/adr0005-cutoff.json)用同一份已验证的历史数据检查两种实现。匹配仅表示可接受历史证据；历史缺失或超出处理上限时，推迟判定。这些是组件测试，不验证凭据、实际连接的授权或文件落盘。[ACL 历史向量](../resources/vectors/adr0005-acl.json)检查缺失修订时推迟判定、重放不回滚、分叉须显式解决。测试只对已认证的输入分类，不验证签名或实际应用 ACL 变更。[邀请向量](../resources/vectors/adr0005-invitation.json)检查认证后的首次预留、绑定重试和终止拒绝。独立的 SQLite 组件测试让两个邀请记录更新同时竞争同一份磁盘记录，并检查事务回滚和重新打开后的结果。它使用 v1 的现有表和合成数据，不验证保护卷入组、签名决定或网络认证。未来从 advanced 切换到 advanced-pq 仍使用存储 v1；这些向量不验证该切换，也不验证从已停机的 Resilio 节点导入。
+[ADR 0005 写授权截止点测试向量](../resources/vectors/adr0005-cutoff.json)用同一份已验证的历史数据检查两种实现。匹配仅表示可接受历史证据；历史缺失或超出处理上限时，推迟判定。这些是组件测试，不验证凭据、实际连接的授权或文件落盘。[ACL 历史向量](../resources/vectors/adr0005-acl.json)检查缺失修订时推迟判定、重放不回滚、分叉须显式解决。测试只对已认证的输入分类，不验证签名或实际应用 ACL 变更。[邀请向量](../resources/vectors/adr0005-invitation.json)检查认证后的首次预留、绑定重试和终止拒绝。独立的 SQLite 组件测试让两个邀请记录更新同时竞争同一份磁盘记录，并检查事务回滚和重新打开后的结果。它使用 v1 的现有表和合成数据，并验证普通高级共享的记录不受影响；不验证保护卷入组、签名决定或网络认证。未来从 advanced 切换到 advanced-pq 仍使用存储 v1；这些向量不验证该切换，也不验证从已停机的 Resilio 节点导入。
 
 ## 端到端测试
+
+签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513）；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
 
 在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。高级共享磁盘契约还需要 OpenSSL 命令行工具。
 
 | 测试目标 | 入口 |
 | --- | --- |
-| 用同一个程序启动两端 | [用 unittest 选择测试](#用-unittest-选择测试) |
+| 用同一个程序启动两端 | [查找和运行用例](#查找和运行用例) |
 | 按功能选择被测端与对端组合 | [选择测试范围](#选择测试范围) |
 | 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
 | 核对功能的磁盘格式契约 | [验证本地存储](#验证本地存储) |
 
-### 用 unittest 选择测试
+### 查找和运行用例
 
-第一条命令运行用例目录和工作流测试，涵盖界面、管理、发现、传输、文件同步、故障恢复和链接。第二条只运行一个用例，第三条运行测试框架自身的单元测试。
+使用共用入口列出用例、运行整个测试集或选择单个用例。默认两端均使用 `PATH` 中的 `rustle-sync`，可用 `--target` 和 `--peer` 分别指定。
 
 ```sh
-python3 -m unittest discover -s e2e -v
-python3 -m unittest discover -s e2e -k test_def_read_only_peer_creates -v
-python3 -m unittest discover -s e2e/tests -v
+python3 e2e/run.py --list
+python3 e2e/run.py --profile all
+python3 e2e/run.py --case def-read-only-peer-creates
 ```
 
-默认使用 `PATH` 中的 `rustle-sync`。设置 `RUSTLE_SYNC_E2E_COMMAND` 可指定其他已安装的程序。协议夹具和 Python 实现内部的故障注入测试放在 [python/tests](../python/tests/)。
+现有的测试框架单元测试用于白盒验证运行器及其适配器，不是另一套黑盒测试：
+
+```sh
+python3 -m unittest discover -s e2e/tests -v
+```
 
 ### 选择测试范围
 
 矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target` 为被测实现，`--peer` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。`--version` 是 `--profile` 的别名。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
+
+用例的选择只取决于指定的功能、累加能力档位、共享创建角色和夹具能力，不取决于可执行文件或对端实现的名称。不要添加 `supported_peers` 列表，也不要按实现名称排除失败的组合。只需要被测端的用例应明确声明这一点。已选用例所需的操作若未由适配器或夹具提供，必须报错，不能静默跳过。
 
 按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
 
@@ -82,6 +107,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 ```
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
+
+可用 `--report-json /path/to/results.json` 记录选中的用例名、功能和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
 
 可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
@@ -148,9 +175,13 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 | 功能 | 磁盘契约示例 |
 | --- | --- |
 | 同步、元数据、恢复 | 原始字节路径、签名删除记录、扩展属性指纹、分片命名和哈希、坏分片反例和续传 |
-| 归档、选择性同步 | 归档内容和指纹，已拥有占位符的持久化和安全清理 |
-| 高级共享、设备、任务、诊断 | ACL、PKCS#8 身份、设备关联、传输暂存及交付、诊断历史 |
-| 迁移和管理 | 已保存的设备 ID、数据卷锁、拒绝改写无效或不受支持的卷 |
+| 归档、选择性同步 | 归档内容和指纹、过期清理后保留签名删除记录和旧文件、已拥有占位符的持久化和安全清理 |
+| 高级共享、设备、任务、诊断 | ACL、PKCS#8 身份、设备关联、任务与服务目录的原子登记及回滚、传输暂存及交付、诊断历史 |
+| 迁移和管理 | 已保存的设备 ID、数据卷锁、保留未知文件夹字段、拒绝改写无效或不受支持的卷 |
+
+同步用例在守护进程运行时修改 `.sync/IgnoreList`，确认对端更新和删除不会破坏本地已忽略的文件，同时验证普通文件的更新和删除仍能正常同步。
+
+互补分片恢复用例使用真实下载中断后保存的签名元数据。在两个停机来源上分别准备偶数片和奇数片，保持原始发布端离线。被测端收到一半后重启，仅从另一个来源补齐文件，再次重启后仍应报告 100%。
 
 例如 `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
 
