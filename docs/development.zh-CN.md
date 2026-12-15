@@ -175,7 +175,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 [profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
-外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。只支持由对端创建标准共享时用 `--creators peer`，它不影响高级共享所有者或续传来源的选择。用 `--list` 查看最终清单。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
+外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。默认覆盖两端分别创建标准共享。若只需诊断对端创建的共享，用 `--case "*-peer-creates"`；用 `--list` 查看最终清单。选中的用例被跳过会导致运行失败。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
 
 ## 验证本地存储
 

@@ -59,7 +59,7 @@ class FeatureRunnerTests(unittest.TestCase):
 
     def test_list_does_not_filter_by_implementation_name(self):
         for options in (
-            ("--profile", "v2", "--feature", "sync", "--creators", "peer"),
+            ("--profile", "v2", "--feature", "sync", "--case", "*-peer-creates"),
             ("--profile", "all", "--case", "test_*"),
         ):
             expected = self.list_cases(*options)
@@ -75,15 +75,28 @@ class FeatureRunnerTests(unittest.TestCase):
                         expected,
                     )
 
-    def test_creator_filter_does_not_drop_membership(self):
+    def test_default_fixture_coverage_and_explicit_single_creator_filter(self):
         with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace()}):
-            cases = self.list_cases("--profile", "v3", "--fixture-module", "catalog_fixture", "--creators", "peer")
+            args = ("--profile", "v3", "--fixture-module", "catalog_fixture")
+            cases = self.list_cases(*args)
+            peer_only = self.list_cases(*args, "--case", "*-peer-creates")
         self.assertIn("advanced-target-owns", cases)
         self.assertIn("advanced-peer-owns", cases)
         self.assertIn("ab-resume-peer-as-primary", cases)
         self.assertIn("ab-resume-peer-as-backup", cases)
         self.assertIn("ab-file-mtime-peer-creates", cases)
-        self.assertFalse(any(case.endswith("-target-creates") for case in cases))
+        self.assertIn("ab-file-mtime-target-creates", cases)
+        self.assertIn("ab-read-write-peer-creates", cases)
+        self.assertIn("ab-read-write-target-creates", cases)
+        self.assertEqual(peer_only, {case for case in cases if case.endswith("-peer-creates")})
+
+    def test_obsolete_switches_are_rejected(self):
+        for flag in ("--require-all", "--version", "--creators"):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()) as output, \
+                    self.assertRaises(SystemExit) as error:
+                main([flag, "--list"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(f"unrecognized arguments: {flag}", output.getvalue())
 
     def test_workflow_daemons_use_the_selected_endpoint_commands(self):
         target, peer = ["target-cli"], ["peer-cli"]

@@ -68,13 +68,10 @@ class VerboseResult(unittest.TextTestResult):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", "--version", choices=(*PROFILES, "all"), default="all",
+    parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
-    parser.add_argument("--creators", choices=("both", "target", "peer"), default="both",
-                        help="Select the share creator for standard sync only")
     parser.add_argument("--fixture-module", help="Import an explicitly selected external pair fixture module")
-    parser.add_argument("--require-all", action="store_true", help="Fail if any selected test is skipped (default)")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
@@ -96,8 +93,7 @@ def main(argv=None):
         parser.error("An external fixture configures its own endpoints and logging")
     fixture = import_module(args.fixture_module) if args.fixture_module else None
     external = args.target_adapter is not None or args.peer_adapter is not None
-    creators = ("target", "peer") if args.creators == "both" else (args.creators,)
-    cases = select_cases(args.profile, creators=creators)
+    cases = select_cases(args.profile)
     if fixture is not None or external:
         cases = tuple(case for case in cases if case.kind != "contract")
     if args.target_adapter is not None:
