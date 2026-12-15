@@ -22,6 +22,18 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 | Daemon, management API, and web interface | [daemon.py](../python/rustle_sync/daemon.py), [http_api.py](../python/rustle_sync/http_api.py), [webui.py](../python/rustle_sync/webui.py) |
 | Local state and indexes | [store.py](../python/rustle_sync/store.py), [index.py](../python/rustle_sync/index.py), [sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## GitHub issue and PR labels
+
+Label an issue by the work it requests and a pull request (PR) by what its diff actually delivers. Use one primary label when one applies.
+
+| Label | Issue | Pull request |
+| --- | --- | --- |
+| `bug` | Existing behavior is incorrect or has regressed. Include the expected behavior and what happened instead. | Corrects existing behavior, including a broken build, CI workflow, or test runner. A regression test that accompanies the fix does not change the label. |
+| `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
+| `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
+
+Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels. Keep applicable labels such as `dependencies`, `rust`, and `accessibility`; they provide context and do not replace the primary label.
+
 ## Test organization
 
 - **Shared black-box tests:** The repository has one E2E suite in [`e2e/`](../e2e/) for externally observable behavior. Prefer black-box coverage for new tests. Add every black-box case to this suite and run it through the same entry point, [`e2e/run.py`](../e2e/run.py), locally and in CI. Select cases or endpoint combinations with runner options instead of creating a separate suite, script, or test entry point.

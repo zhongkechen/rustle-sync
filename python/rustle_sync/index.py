@@ -26,7 +26,7 @@ from .filesystem import (
     validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
-from .pieces import PieceCache
+from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .protocol import StandardKey
 from .store import FileRecord
@@ -35,6 +35,19 @@ from .tree import Tree, is_sync_path, newer
 
 
 log = logging.getLogger(__name__)
+
+
+ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
+
+
+def root_identity(root):
+    try:
+        status = root.stat(follow_symlinks=False)
+    except OSError:
+        raise OSError(ROOT_UNAVAILABLE) from None
+    if not stat.S_ISDIR(status.st_mode):
+        raise OSError(ROOT_UNAVAILABLE)
+    return [status.st_dev, status.st_ino]
 
 
 def disk_stamp(path):
@@ -304,6 +317,12 @@ class Folder:
         if config.path is None or config.paused:
             return
         root = Path(config.path)
+        identity = expected = None
+        if self.key.signer is not None:
+            identity = root_identity(root)
+            expected = self.store.root_identity(config.id)
+            if expected is not None and expected != identity:
+                raise OSError(ROOT_UNAVAILABLE)
         if watch is not None:
             watch(root)
             if not self.key.is_ciphertext_only:
@@ -335,7 +354,19 @@ class Folder:
         enc_key = self.key.enc_key
         hash_fn = self.key.hash_fn
         digest_size = self.key.digest_size
-        if self.key.signer is not None:
+        if identity is not None:
+            if root_identity(root) != identity:
+                raise OSError(ROOT_UNAVAILABLE)
+            if expected is None and any(record.stamp for record in records.values()):
+                # Before binding a legacy volume, require a path whose saved
+                # device and inode still match on the root filesystem.
+                if not any(
+                    kind != "xattr" and status.st_dev == identity[0]
+                    and (record := records.get(self.wire_path(path))) is not None
+                    and record.stamp and record.stamp[:2] == (status.st_dev, status.st_ino)
+                    for path, (kind, status, _, _) in present_disk.items()
+                ):
+                    raise OSError(ROOT_UNAVAILABLE)
             for disk_p, (kind, status, stamp, payload) in present_disk.items():
                 wire_p = self.wire_path(disk_p)
                 previous = records.get(wire_p)
@@ -420,6 +451,11 @@ class Folder:
                 changes[wire_p] = FileRecord(self.sign(wire_main))
         with self.lock:
             if self.config == config and self.records is records and self.partials is partials:
+                if identity is not None:
+                    if root_identity(root) != identity:
+                        raise OSError(ROOT_UNAVAILABLE)
+                    if expected is None:
+                        self.store.bind_root_identity(config.id, identity)
                 self.present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
                 self.commit(changes)
                 if self._placeholders_enabled() or markers:
@@ -545,22 +581,40 @@ class Folder:
                     or not self.remote_wins(entry)):
                 raise OSError("Folder or file changed while opening the piece cache")
             previous = self.partials.get(wire_p)
-            if previous is not None and previous.entry[b"sig"] == entry[b"sig"]:
-                previous.check_source(info)
-                return previous
+            same_version = previous is not None and previous.entry[b"sig"] == entry[b"sig"]
+            if same_version:
+                try:
+                    previous.check_source(info)
+                except SourceMetadataMismatch:
+                    if not previous.retire_unverified():
+                        raise
+                else:
+                    publish = previous.on_verified
+                    if publish is not None and previous.available():
+                        publish(previous)
+                    return previous
             baseline = previous.baseline if previous is not None else None
+
+            def persist_verified(cache):
+                with self.lock:
+                    if self.partials.get(wire_p) is cache and cache.on_verified is not None:
+                        self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
+                        cache.on_verified = None
+
             cached = PieceCache(
                 self.cache_dir / entry[b"sig"].hex(), entry, info,
                 encrypted=self.key.encrypted,
                 hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
+                on_verified=persist_verified,
             )
             # Earlier daemon caches used the content hash as the directory name.
             legacy = self.cache_dir / entry[b"main"][b"hash"].hex()
             cached.import_verified(legacy)
-            self.store.put_partial_file(config.id, entry, info, baseline=baseline)
             self.partials = {**self.partials, wire_p: cached}
+            if cached.available():
+                persist_verified(cached)
             shutil.rmtree(legacy, ignore_errors=True)
-            if previous is not None:
+            if previous is not None and not same_version:
                 previous.discard()
             return cached
 
@@ -629,9 +683,13 @@ class Folder:
         if not config.selective:
             return True
         decoded = os.fsdecode(b"/".join(path))
-        includes = any(decoded == name or decoded.startswith(name + "/") for name in config.selected)
-        excludes = any(decoded == name or decoded.startswith(name + "/") for name in config.excluded)
-        return includes and not excludes
+        # Longer component-aligned matches are more specific. Keep an
+        # exact tie excluded, matching the Rust daemon.
+        included = max((len(name) for name in config.selected
+                        if decoded == name or decoded.startswith(name + "/")), default=-1)
+        excluded = max((len(name) for name in config.excluded
+                        if decoded == name or decoded.startswith(name + "/")), default=-1)
+        return included > excluded
 
     def remote_wins(self, entry):
         path = tuple(entry[b"main"][b"path"])
