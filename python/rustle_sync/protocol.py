@@ -31,12 +31,34 @@ MODULUS = bytes.fromhex(
     "ea04187fd27c1bd9c7958cd40ce7067a9c024f9b7c5a0b4f5003686161f0605b"
 )
 MAX_RECORD = 16 * 1024 * 1024
+MAX_SUBSTREAM_BUFFER = MAX_RECORD + 64
+SESSION_BUFFER_BUDGET = 2 * MAX_SUBSTREAM_BUFFER
+OPERATION_TIMEOUT = 180.0
 VERSION = b"3.1.3"
 HEARTBEAT_INTERVAL = 20.0
 DEFAULT_COMPRESS_DELAY_SIZE = 102400
 DEFAULT_COMPRESS_DELAY_TIME = 10000  # microseconds (10 ms)
 _SRP_CIPHERTEXT_ONLY = 4
 ADVANCED_ACCESS_REVOKED = 0x8010
+
+
+def check_substream_budget(length, added, total):
+    if length + added > MAX_SUBSTREAM_BUFFER:
+        raise ValueError("Substream buffer exceeds the size limit")
+    if total + added > SESSION_BUFFER_BUDGET:
+        raise ValueError("Session substream buffer budget exceeded")
+
+
+def mux_frame_length(header):
+    length = uint(header[1:5])
+    if header[0] != 2 or not 10 <= length <= MAX_RECORD + 10:
+        raise ValueError("Invalid tunnel frame")
+    opcode = header[5]
+    if opcode not in range(1, 7):
+        raise ValueError("Unknown multiplexed opcode")
+    if opcode in (3, 6) and length == 10:
+        raise ValueError("Multiplexed data frame made no progress")
+    return length
 
 
 class AdvancedAccessRevoked(ValueError):
@@ -48,16 +70,17 @@ class Wire:
         self.incoming = incoming
         self.outgoing = outgoing
 
-    def read(self, size):
+    def read(self, size, *, deadline=None):
         if not 0 <= size <= MAX_RECORD:
             raise ValueError("Record exceeds prototype size limit")
         result = bytearray()
-        deadline = time.monotonic() + 15
+        own_deadline = time.monotonic() + 15
+        deadline = own_deadline if deadline is None else min(deadline, own_deadline)
         while len(result) < size:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self.incoming], [], [], remaining)[0]:
                 raise TimeoutError("Timed out waiting for peer bytes")
-            chunk = self.incoming.read1(size - len(result))
+            chunk = self.incoming.read1(min(size - len(result), IO_CHUNK))
             if not chunk:
                 raise EOFError("Peer closed the connection")
             result.extend(chunk)
@@ -84,19 +107,20 @@ class SocketWire:
         limiter = self.upload if uploading else self.download
         return limiter.limit if limiter is not None else -1
 
-    def read(self, size):
+    def read(self, size, *, deadline=None):
         if not 0 <= size <= MAX_RECORD:
             raise ValueError("Record exceeds the size limit")
         limiter = self.download if self.authenticated else None
         data = bytearray(self.prefix[:size])
         self.prefix = self.prefix[size:]
-        deadline = time.monotonic() + self.timeout
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout
         while len(data) < size:
-            remaining = self.timeout if self.authenticated else deadline - time.monotonic()
+            remaining = min(self.timeout, deadline - time.monotonic())
             if remaining <= 0:
                 raise TimeoutError("Timed out waiting for peer bytes")
             self.sock.settimeout(remaining)
-            amount = size - len(data)
+            amount = min(size - len(data), IO_CHUNK)
             chunk = self.sock.recv(min(amount, limiter.chunk_size()) if limiter is not None else amount)
             if not chunk:
                 raise EOFError("Peer closed the connection")
@@ -231,6 +255,10 @@ def read_dictionary(read, *, limit):
 
 
 def decode_record(raw):
+    return decode_record_sized(raw)[0]
+
+
+def decode_record_sized(raw):
     if raw.startswith(b"x"):
         inflater = zlib.decompressobj()
         raw = inflater.decompress(raw, MAX_RECORD)
@@ -239,7 +267,7 @@ def decode_record(raw):
     value = decode(raw)
     if not isinstance(value, dict):
         raise ValueError("Expected bencode dictionary")
-    return value
+    return value, len(raw)
 
 
 class Tunnel:
@@ -250,6 +278,7 @@ class Tunnel:
     _tx_mux_buf = None
     _tx_mux_since = 0.0
     _rx_mux_buf = None
+    extra_buffered = None
     compressed_tx_frames = 0
     compressed_rx_frames = 0
     compressed_tx_raw_bytes = 0
@@ -306,6 +335,7 @@ class Tunnel:
             raise ValueError("Expected tunnel_accept")
         self.remote_peer = hello[b"p"]
         self.pending = {}
+        self.extra_buffered = None
         if verbose:
             print("tunnel_accept decoded", flush=True)
 
@@ -324,6 +354,7 @@ class Tunnel:
         tunnel.verbose = False
         tunnel.on_unmatched = None
         tunnel.pending = {}
+        tunnel.extra_buffered = None
         tunnel.last_tx = time.monotonic()
         tunnel.compress_stream = bool(compress_stream)
         tunnel.compress_delay_size = max(1, int(compress_delay_size))
@@ -362,9 +393,26 @@ class Tunnel:
         self.wire.write(payload if self.tx is None else self.tx.apply(payload))
         self.last_tx = time.monotonic()
 
-    def read(self, size):
-        data = self.wire.read(size)
+    def read(self, size, *, deadline=None):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Tunnel receive deadline exceeded")
+        if deadline is not None and isinstance(self.wire, (Wire, SocketWire)):
+            data = self.wire.read(size, deadline=deadline)
+        else:
+            data = self.wire.read(size)
         return data if self.rx is None else self.rx.apply(data)
+
+    def substream_buffer(self, channel):
+        if channel not in self.pending and len(self.pending) >= 32:
+            raise ValueError("Too many buffered outgoing substreams")
+        return self.pending.setdefault(channel, bytearray())
+
+    def append_substream(self, buffer, data):
+        total = sum(map(len, self.pending.values()))
+        if self.extra_buffered is not None:
+            total += self.extra_buffered()
+        check_substream_budget(len(buffer), len(data), total)
+        buffer.extend(data)
 
     def has_buffered_rx(self):
         return bool(self._rx_mux_buf) or (self.rx is None and bool(self.wire.sock.pending()))
@@ -386,10 +434,23 @@ class Tunnel:
             self.send(raw)
 
     def mux(self, op, channel, payload=b""):
+        if op == 4:
+            self.pending.pop(channel, None)
+        if len(payload) > MAX_RECORD + 4:
+            raise ValueError("Multiplexed payload exceeds the size limit")
+        if len(payload) > MAX_RECORD:
+            self.mux(op, channel, payload[:MAX_RECORD])
+            self.mux(op, channel, payload[MAX_RECORD:])
+            return
         raw_frame = b"\x02" + pack(10 + len(payload)) + bytes([op]) + channel + payload
         if not self.compress_stream or op == 5:
             if self._tx_mux_buf:
                 self.flush_compressed()
+            self.send(raw_frame)
+            return
+        if self._tx_mux_buf and len(self._tx_mux_buf) + len(raw_frame) > MAX_RECORD:
+            self.flush_compressed()
+        if len(raw_frame) > MAX_RECORD:
             self.send(raw_frame)
             return
         if self._tx_mux_buf is None:
@@ -419,13 +480,16 @@ class Tunnel:
         self.receive(channel, 2)
         return channel
 
-    def receive(self, channel, operation):
+    def receive(self, channel, operation, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + OPERATION_TIMEOUT
         for _ in range(256):
-            op, source, payload = self.read_frame()
+            op, source, payload = self.read_frame(deadline=deadline)
             if source == channel:
                 if op == operation:
                     return payload
                 if op == 4:
+                    self.pending.pop(channel, None)
                     raise EOFError("Peer closed the requested substream")
             if self.on_unmatched is not None:
                 self.on_unmatched(op, source, payload)
@@ -433,28 +497,21 @@ class Tunnel:
                 self.mux(2, source)
         raise ValueError("No matching tunnel frame")
 
-    def _fill_rx_mux(self, min_bytes):
+    def _fill_rx_mux(self, min_bytes, deadline):
         if self._rx_mux_buf is None:
             self._rx_mux_buf = bytearray()
-        heartbeats = 0
-        while len(self._rx_mux_buf) < min_bytes:
-            header = self.read(10)
-            length = uint(header[1:5])
-            if header[0] != 2 or length < 10 or length > MAX_RECORD + 10:
-                raise ValueError("Invalid tunnel frame")
+        for _ in range(64):
+            if len(self._rx_mux_buf) >= min_bytes:
+                return
+            header = self.read(10, deadline=deadline)
+            length = mux_frame_length(header)
             op = header[5]
-            payload = self.read(length - 10)
+            payload = self.read(length - 10, deadline=deadline)
             if op == 5:
-                heartbeats += 1
-                if heartbeats >= 64:
-                    raise ValueError("Too many consecutive tunnel heartbeats")
                 continue
-            heartbeats = 0
             if op == 6:
                 if not self.allow_compressed_rx:
                     raise ValueError("Compressed tunnel frame (0x06) received without compressor")
-                if not payload:
-                    raise ValueError("Empty compressed tunnel frame")
                 inflater = zlib.decompressobj()
                 try:
                     decompressed = inflater.decompress(payload, MAX_RECORD)
@@ -462,25 +519,34 @@ class Tunnel:
                     raise ValueError(f"Invalid compressed tunnel frame: {exc}") from None
                 if not inflater.eof or inflater.unused_data:
                     raise ValueError("Compressed tunnel frame exceeds size limit or has trailing data")
+                if not decompressed:
+                    raise ValueError("Compressed tunnel frame made no progress")
+                if len(self._rx_mux_buf) + len(decompressed) > MAX_RECORD + 10:
+                    raise ValueError("Tunnel frame buffer exceeds the size limit")
                 self.compressed_rx_frames += 1
                 self._rx_mux_buf.extend(decompressed)
             else:
+                if len(self._rx_mux_buf) + length > MAX_RECORD + 10:
+                    raise ValueError("Tunnel frame buffer exceeds the size limit")
                 self._rx_mux_buf.extend(header)
                 self._rx_mux_buf.extend(payload)
+        raise ValueError("Too many fragmented frames or tunnel heartbeats")
 
-    def read_frame(self):
+    def read_frame(self, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + OPERATION_TIMEOUT
         if self._tx_mux_buf:
             self.flush_compressed()
         for _ in range(64):
-            self._fill_rx_mux(10)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Tunnel receive deadline exceeded")
+            self._fill_rx_mux(10, deadline)
             header = bytes(self._rx_mux_buf[:10])
-            length = uint(header[1:5])
-            if header[0] != 2 or length < 10 or length > MAX_RECORD + 10:
-                raise ValueError("Invalid tunnel frame")
+            length = mux_frame_length(header)
             op, channel = header[5], header[6:10]
             if op == 6:
                 raise ValueError("Nested compressed tunnel frame (0x06) is invalid")
-            self._fill_rx_mux(length)
+            self._fill_rx_mux(length, deadline)
             payload = bytes(self._rx_mux_buf[10:length])
             del self._rx_mux_buf[:length]
             if op == 5:
@@ -492,14 +558,17 @@ class Tunnel:
         self.mux(3, channel, frame(value))
 
     def raw_record(self, channel):
-        buf = self.pending.setdefault(channel, bytearray())
+        buf = self.substream_buffer(channel)
+        deadline = time.monotonic() + OPERATION_TIMEOUT
         while len(buf) < 4 or len(buf) < 4 + uint(buf[:4]):
-            buf.extend(self.receive(channel, 3))
+            self.append_substream(buf, self.receive(channel, 3, deadline=deadline))
             if len(buf) > MAX_RECORD + 4 or (len(buf) >= 4 and uint(buf[:4]) > MAX_RECORD):
                 raise ValueError("Invalid record length")
         end = 4 + uint(buf[:4])
         raw = bytes(buf[4:end])
         del buf[:end]
+        if not buf:
+            self.pending.pop(channel, None)
         return raw
 
     def record(self, channel):

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{bail, ensure, Context, Result};
 
 pub(crate) const MAX_RECORD: usize = 16 * 1024 * 1024;
+const MAX_DECODED_NODES: usize = 256 * 1024;
 pub(crate) type Dict = BTreeMap<Vec<u8>, Value>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +130,10 @@ pub(crate) fn encode(value: &Value) -> Vec<u8> {
 }
 
 pub(crate) fn decode_prefix(input: &mut &[u8]) -> Result<Value> {
+    decode_prefix_with_limit(input, MAX_DECODED_NODES)
+}
+
+fn decode_prefix_with_limit(input: &mut &[u8], mut nodes: usize) -> Result<Value> {
     fn token<'a>(input: &mut &'a [u8], delimiter: u8, max: usize) -> Result<&'a str> {
         let end = input
             .iter()
@@ -140,8 +145,11 @@ pub(crate) fn decode_prefix(input: &mut &[u8]) -> Result<Value> {
         Ok(value)
     }
 
-    fn parse(input: &mut &[u8], depth: usize) -> Result<Value> {
+    fn parse(input: &mut &[u8], depth: usize, nodes: &mut usize) -> Result<Value> {
         ensure!(depth <= 40, "bencode nesting exceeds limit");
+        *nodes = nodes
+            .checked_sub(1)
+            .context("bencode node limit exceeded")?;
         match input.first().copied().context("truncated bencode value")? {
             b'i' => {
                 *input = &input[1..];
@@ -151,7 +159,7 @@ pub(crate) fn decode_prefix(input: &mut &[u8]) -> Result<Value> {
                 *input = &input[1..];
                 let mut items = Vec::new();
                 while input.first() != Some(&b'e') {
-                    items.push(parse(input, depth + 1)?);
+                    items.push(parse(input, depth + 1, nodes)?);
                 }
                 *input = &input[1..];
                 Ok(Value::List(items))
@@ -164,10 +172,10 @@ pub(crate) fn decode_prefix(input: &mut &[u8]) -> Result<Value> {
                         input.first().is_some_and(u8::is_ascii_digit),
                         "invalid dictionary key"
                     );
-                    let Value::Bytes(key) = parse(input, depth + 1)? else {
+                    let Value::Bytes(key) = parse(input, depth + 1, nodes)? else {
                         unreachable!()
                     };
-                    let value = parse(input, depth + 1)?;
+                    let value = parse(input, depth + 1, nodes)?;
                     ensure!(
                         fields.insert(key, value).is_none(),
                         "duplicate dictionary key"
@@ -188,7 +196,7 @@ pub(crate) fn decode_prefix(input: &mut &[u8]) -> Result<Value> {
         }
     }
 
-    parse(input, 0)
+    parse(input, 0, &mut nodes)
 }
 
 pub(crate) fn decode(mut input: &[u8]) -> Result<Value> {
@@ -212,6 +220,17 @@ mod tests {
         let value = dict([("z", bytes([0xff])), ("a", Value::List(vec![int(5)]))]);
         assert_eq!(encode(&value), b"d1:ali5ee1:z1:\xffe");
         assert_eq!(decode(&encode(&value)).unwrap(), value);
+    }
+
+    #[test]
+    fn decoded_budget_counts_dictionary_keys_and_nested_values() {
+        let value = dict([("list", Value::List(vec![int(7)]))]);
+        let encoded = encode(&value);
+        assert_eq!(
+            decode_prefix_with_limit(&mut encoded.as_slice(), 4).unwrap(),
+            value
+        );
+        assert!(decode_prefix_with_limit(&mut encoded.as_slice(), 3).is_err());
     }
 
     #[test]

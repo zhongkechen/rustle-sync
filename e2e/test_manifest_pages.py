@@ -18,10 +18,10 @@ def serve_fixture():
 
     ordinary = PeerSession.state
 
-    def state(self, chan, channel, message):
+    def state(self, chan, channel, message, record_size):
         kind = message[b"m"]
         if kind not in (b"get_files", b"get_files_next"):
-            return ordinary(self, chan, channel, message)
+            return ordinary(self, chan, channel, message, record_size)
         if kind == b"get_files":
             channel.files = self.tree.query(message[b"paths"])
             channel.offset = 0
