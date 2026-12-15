@@ -98,7 +98,7 @@ python3 -m unittest discover -s e2e/tests -v
 
 按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
 
-档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。是否可跨外部客户端运行由可移植性参数（`--portable`、`--fixture-module`、`--*-adapter`）控制，与 `rustle` 档位正交。
+档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。端点选择（`--fixture-module` 或 `--*-adapter`）独立于能力档位。
 
 | 级别 | 本级新增覆盖的能力 |
 | --- | --- |
@@ -146,7 +146,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 ### 外部适配器
 
-在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部适配器运行可移植的目录用例。本地合约测试和守护进程工作流需要内置驱动。管理接口可以不同，但线上协议和共享语义必须一致。
+在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部命令适配器运行其双端接口支持的用例；三节点续传需要 fixture。本地合约测试和守护进程工作流需要内置驱动。管理接口可以不同，但线上协议和共享语义必须一致。
 
 每个动作启动一个新进程，首个参数是动作名。守护进程的状态在调用之间保留。所有动作都接收 `host`、`peer_port`、`http_port`、`state_dir` 和 `share_dir`。`start` 将 JSON 对象作为单独的第二个参数传入。其余动作从标准输入读取 JSON，除下表另有说明外，将 JSON 写入标准输出。
 
@@ -177,7 +177,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 [profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
-外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）及可选的 `environment()`。可通过 `extra_cases(profile)` 显式登记带功能标签的专用探针，它们不计入通用覆盖。外部适配器不运行 Rustle 专属命令行或磁盘契约。只支持由对端创建标准共享时用 `--creators peer`；高级共享仍轮流担任所有者。`--portable` 只选通用场景。原版客户端细节、日志和私有研究不进入公开仓库。
+外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。只支持由对端创建标准共享时用 `--creators peer`，它不影响高级共享所有者或续传来源的选择。用 `--list` 查看最终清单。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
 
 ## 验证本地存储
 

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
-    from test_recovery import matching_ciphertext
+    from test_recovery import replica_file_sizes
 
 
 class RecoveryObservationTests(unittest.TestCase):
@@ -21,9 +21,10 @@ class RecoveryObservationTests(unittest.TestCase):
             block.write_bytes(b"test")
             (nested / ".rustle-sync-kUa33s").write_bytes(b"temporary bytes")
             (nested / ".rustle-sync-000000000000000000000000.tmp").write_bytes(b"temporary bytes")
-            self.assertEqual(matching_ciphertext(root, [4]), {block: b"test"})
-            (nested / "UNEXPECTED").write_bytes(b"other")
-            self.assertIsNone(matching_ciphertext(root, [4]))
+            self.assertEqual(replica_file_sizes(root), {block: 4})
+            extra = nested / "UNEXPECTED"
+            extra.write_bytes(b"other")
+            self.assertEqual(replica_file_sizes(root), {block: 4, extra: 5})
 
     def test_disappearing_published_path_requires_a_new_observation(self):
         with TemporaryDirectory() as tmp:
@@ -38,5 +39,5 @@ class RecoveryObservationTests(unittest.TestCase):
                 return stat(path, *args, **kwargs)
 
             with patch.object(Path, "stat", publish_on_stat):
-                self.assertIsNone(matching_ciphertext(root, [4]))
-            self.assertEqual(matching_ciphertext(root, [4]), {new: b"test"})
+                self.assertIsNone(replica_file_sizes(root))
+            self.assertEqual(replica_file_sizes(root), {new: 4})
