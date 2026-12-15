@@ -57,6 +57,8 @@ bash packaging/macos/build-dmg.sh
 
 脚本会在 `dist/` 下生成 `rustle-sync-<version>-macos-arm64.dmg` 及 `.sha256` 校验文件。将 `Rustle Sync.app` 拖入「应用程序」即可使用；内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。发布 GitHub Release 时，`macOS DMG (Apple Silicon)` workflow 也会自动构建并上传该 `.dmg` 安装包。
 
+菜单栏应用的管理端口只绑定回环地址。如需自定义端口，在其 `config.json` 中设置 `webui.listen`，然后从菜单重启守护进程。
+
 ### 守护进程模式
 
 启动常驻同步节点，然后打开 [Web 管理界面](http://127.0.0.1:8888/gui/)：

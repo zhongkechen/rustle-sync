@@ -21,6 +21,8 @@
     addMode: "create",
     masterMode: "create",
     activeFolderId: null,
+    fileRequest: null,
+    expandedFileFolders: new Map(),
     activeDetailTab: "keys",
     activeFolderDetail: null,
     activeFiles: [],
@@ -374,6 +376,13 @@
   }
 
   async function openFolderDetail(folderId, tab = "keys") {
+    if (state.activeFolderId !== folderId) {
+      state.activeFiles = [];
+      state.activeFolderDetail = null;
+      state.fileRequest = null;
+      $("file-search").value = "";
+      $("files-list").replaceChildren();
+    }
     state.activeFolderId = folderId;
     state.peerRequest = null;
     $("detail-sync-mode").textContent = "—";
@@ -389,6 +398,7 @@
       ]);
       if (state.activeFolderId !== folderId) return;
       state.activeFolderDetail = detail;
+      if (state.activeDetailTab === "files") renderFilesTable();
       api("GET", "/api/v2/master").then((master) => {
         if (state.activeFolderId === folderId) {
           $("btn-remove-linked-folder").classList.toggle("hidden", !master.active);
@@ -436,7 +446,10 @@
   }
 
   function setDetailTab(tab) {
-    if (state.activeDetailTab !== tab) state.peerRequest = null;
+    if (state.activeDetailTab !== tab) {
+      state.peerRequest = null;
+      state.fileRequest = null;
+    }
     state.activeDetailTab = tab;
     document.querySelectorAll("[data-detail-tab]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.detailTab === tab);
@@ -451,7 +464,9 @@
     if (!fid) return;
     try {
       if (tab === "files") {
+        const request = state.fileRequest = {};
         const res = await api("GET", `/api/v2/folders/${encodeURIComponent(fid)}/files`);
+        if (state.fileRequest !== request || state.activeFolderId !== fid || state.activeDetailTab !== "files") return;
         state.activeFiles = res.files || [];
         renderFilesTable();
       } else if (tab === "peers") {
@@ -464,15 +479,63 @@
         renderArchiveTable(res.versions || []);
       }
     } catch (err) {
-      toast(err.message, true);
+      if (state.activeFolderId === fid && state.activeDetailTab === tab) toast(err.message, true);
     }
+  }
+
+  function fileTreeRows(files, query, expanded) {
+    const nodes = new Map();
+    for (const item of files) if (item.path) nodes.set(item.path, item);
+    // Build missing ancestors even when the API returns only file entries.
+    for (const path of nodes.keys()) {
+      const slash = path.lastIndexOf("/");
+      if (slash < 0) continue;
+      const parent = path.slice(0, slash);
+      if (!nodes.has(parent)) nodes.set(parent, {path: parent, type: 2});
+    }
+
+    // Include ancestors of search matches without changing the saved tree.
+    const visible = new Set();
+    if (query) {
+      for (const path of nodes.keys()) {
+        if (!path.toLowerCase().includes(query)) continue;
+        for (let part = path; part && !visible.has(part); part = part.slice(0, Math.max(0, part.lastIndexOf("/")))) {
+          visible.add(part);
+        }
+      }
+    }
+    const children = new Map();
+    for (const [path, item] of nodes) {
+      if (query && !visible.has(path)) continue;
+      const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(item);
+    }
+    for (const list of children.values()) {
+      list.sort((a, b) => (b.type === 2) - (a.type === 2) || a.path.localeCompare(b.path));
+    }
+    const rows = [];
+    const stack = (children.get("") || []).map(item => ({item, depth: 0})).reverse();
+    while (stack.length) {
+      const row = stack.pop();
+      rows.push(row);
+      const nested = children.get(row.item.path);
+      if (nested && (query || expanded.has(row.item.path))) {
+        for (let i = nested.length - 1; i >= 0; i--) {
+          stack.push({item: nested[i], depth: row.depth + 1});
+        }
+      }
+    }
+    return rows;
   }
 
   function renderFilesTable() {
     const wrap = $("files-list");
     const q = $("file-search").value.trim().toLowerCase();
     const selective = Boolean(state.activeFolderDetail && state.activeFolderDetail.selectivesync);
-    const rows = state.activeFiles.filter((f) => !q || (f.path || "").toLowerCase().includes(q));
+    const fid = state.activeFolderId;
+    const expanded = state.expandedFileFolders.get(fid) || new Set();
+    const rows = fileTreeRows(state.activeFiles, q, expanded);
     wrap.replaceChildren();
     if (!rows.length) {
       const p = document.createElement("p");
@@ -495,11 +558,34 @@
 
     const tbody = document.createElement("tbody");
     const typeName = { 1: "文件", 2: "目录", 3: "符号链接" };
-    for (const item of rows) {
+    for (const {item, depth} of rows) {
       const tr = document.createElement("tr");
+      tr.dataset.filePath = item.path;
       const tdPath = document.createElement("td");
       tdPath.className = "mono break-all";
-      tdPath.textContent = item.link ? `${item.path} -> ${item.link}` : item.path;
+      tdPath.title = item.path;
+      tdPath.style.paddingInlineStart = `${0.65 + Math.min(depth, 20) * 0.9}rem`;
+      const name = item.path.slice(item.path.lastIndexOf("/") + 1);
+      if (item.type === 2 && !q) {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "btn ghost compact-btn file-expand";
+        toggle.setAttribute("aria-expanded", String(expanded.has(item.path)));
+        toggle.setAttribute("aria-label", item.path);
+        toggle.textContent = `${expanded.has(item.path) ? "▾" : "▸"} ${name}`;
+        toggle.addEventListener("click", () => {
+          if (expanded.has(item.path)) expanded.delete(item.path);
+          else expanded.add(item.path);
+          if (expanded.size) state.expandedFileFolders.set(fid, expanded);
+          else state.expandedFileFolders.delete(fid);
+          renderFilesTable();
+          Array.from(wrap.querySelectorAll(".file-expand"))
+            .find(button => button.closest("tr").dataset.filePath === item.path)?.focus();
+        });
+        tdPath.appendChild(toggle);
+      } else {
+        tdPath.textContent = item.link ? `${name} -> ${item.link}` : name;
+      }
 
       const tdType = document.createElement("td");
       tdType.textContent = typeName[item.type] || String(item.type);
@@ -531,14 +617,15 @@
           btn.className = "btn ghost compact-btn";
           btn.textContent = item.selectedfordownload ? "取消下载" : "下载";
           btn.addEventListener("click", async () => {
+            if (state.activeFolderId !== fid) return;
             try {
               await api(
                 "PATCH",
-                `/api/v2/folders/${encodeURIComponent(state.activeFolderId)}/files/${encodeURIComponent(item.id)}`,
+                `/api/v2/folders/${encodeURIComponent(fid)}/files/${encodeURIComponent(item.id)}`,
                 { download: !item.selectedfordownload },
               );
               toast(item.selectedfordownload ? "已取消选择" : "已加入下载");
-              await loadDetailTab("files");
+              if (state.activeFolderId === fid && state.activeDetailTab === "files") await loadDetailTab("files");
             } catch (err) {
               toast(err.message, true);
             }

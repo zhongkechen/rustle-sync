@@ -22,7 +22,7 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
   "directory_root": "/path/to/shares",
   "listening_address": "127.0.0.1",
   "listening_port": 36481,
-  "folder_rescan_interval": 3,
+  "folder_rescan_interval": 600,
   "download_limit": 0,
   "upload_limit": 0,
   "webui": {"listen": "127.0.0.1:8888"}

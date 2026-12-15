@@ -204,6 +204,11 @@ def serve_file(tunnel, name, manifest, data, info, pieces=None, *, v2_server=ser
                     else:
                         v2_server(tunnel, channel, login, buf[end:], data, info, pieces)
                     return 2
+                if b"epart" in manifest[b"main"]:
+                    # Encrypted sessions refuse direct torrents so peers fall back to v2.
+                    tunnel.mux(4, channel)
+                    del pending[channel]
+                    continue
                 if pieces is not None:
                     raise ValueError("Partial offers require a v2 data substream")
                 expected = {**common, b"p": tunnel.remote_peer, b"s": tunnel.share}
@@ -319,6 +324,12 @@ def serve_files(tunnel, items, *, hash_fn=sha, digest_size=20):
                 drain_v2(upload, rest)
                 v2_uploads[channel] = (info_hash, upload, rest)
             else:
+                if b"epart" in manifest[b"main"]:
+                    # Encrypted sessions refuse direct torrents so peers fall back to v2.
+                    tunnel.mux(4, channel)
+                    del pending[channel]
+                    idle = 0
+                    continue
                 expected = {**common, b"p": tunnel.remote_peer, b"s": tunnel.share}
                 if login != expected:
                     raise ValueError("v3 request does not match the signed manifest")

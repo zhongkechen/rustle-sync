@@ -3,17 +3,52 @@
 import Cocoa
 import Darwin
 
+private struct ManagementEndpoint {
+    let port: Int
+    let https: Bool
+
+    init(config: Data?) {
+        let json = config.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        let web = json?["webui"] as? [String: Any]
+        let listen = web?["listen"] as? String
+        let parsed = listen.flatMap { URLComponents(string: "http://\($0)")?.port }
+        port = parsed.flatMap { (1...65535).contains($0) ? $0 : nil } ?? 8888
+        https = web?["force_https"] as? Bool == true
+    }
+
+    // Do not expose the menu bar app's management endpoint off loopback.
+    var bind: String { "127.0.0.1:\(port)" }
+    var url: URL { URL(string: "\(https ? "https" : "http")://\(bind)/gui/")! }
+    var arguments: [String] { ["--http", bind] }
+}
+
+private final class ReadinessResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ready = false
+
+    func markReady() {
+        lock.lock()
+        defer { lock.unlock() }
+        ready = true
+    }
+
+    var isReady: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ready
+    }
+}
+
 final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var daemon: Process?
+    private var activeEndpoint: ManagementEndpoint?
     private var logHandle: FileHandle?
     private var stopping = false
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
 
-    private let httpHost = "127.0.0.1"
-    private let httpPort = 8888
     private let listenAddress = "0.0.0.0:36481"
 
     private var storageDirectory: URL {
@@ -34,11 +69,12 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         logDirectory.appendingPathComponent("daemon.log")
     }
 
+    private func managementEndpoint() -> ManagementEndpoint {
+        ManagementEndpoint(config: try? Data(contentsOf: configFile))
+    }
+
     private var webUIURL: URL {
-        if let custom = customWebUIURL() {
-            return custom
-        }
-        return URL(string: "http://\(httpHost):\(httpPort)/gui/")!
+        (activeEndpoint ?? managementEndpoint()).url
     }
 
     private var daemonBinaryURL: URL {
@@ -144,25 +180,8 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func customWebUIURL() -> URL? {
-        guard let data = try? Data(contentsOf: configFile),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let webui = json["webui"] as? [String: Any],
-              let listen = webui["listen"] as? String,
-              !listen.isEmpty
-        else {
-            return nil
-        }
-        let scheme = (webui["force_https"] as? Bool == true) ? "https" : "http"
-        let hostPort = listen.hasPrefix("0.0.0.0:")
-            ? "127.0.0.1:" + listen.dropFirst("0.0.0.0:".count)
-            : listen
-        return URL(string: "\(scheme)://\(hostPort)/gui/")
-    }
-
     private func startDaemon(openBrowserOnReady: Bool) {
         if let existing = daemon, existing.isRunning {
-            updateStatus("Rustle Sync: Running")
             if openBrowserOnReady {
                 openWebUI()
             }
@@ -188,14 +207,14 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let endpoint = managementEndpoint()
         let process = Process()
         process.executableURL = daemonBinaryURL
         var arguments = [
             "serve",
             "--storage", storageDirectory.path,
             "--listen", listenAddress,
-            "--http", "\(httpHost):\(httpPort)",
-        ]
+        ] + endpoint.arguments
         if FileManager.default.fileExists(atPath: configFile.path) {
             arguments.append(contentsOf: ["--config", configFile.path])
         }
@@ -205,10 +224,9 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         process.standardInput = FileHandle.nullDevice
         process.terminationHandler = { [weak self] finished in
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                if self.daemon === finished {
-                    self.daemon = nil
-                }
+                guard let self = self, self.daemon === finished else { return }
+                self.daemon = nil
+                self.activeEndpoint = nil
                 if !self.stopping {
                     self.updateStatus("Rustle Sync: Stopped (exit \(finished.terminationStatus))")
                 }
@@ -218,38 +236,41 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         do {
             try process.run()
             daemon = process
+            activeEndpoint = endpoint
             updateStatus("Rustle Sync: Starting…")
-            waitForDaemonReady(process: process, openBrowser: openBrowserOnReady)
+            waitForDaemonReady(process: process, targetURL: endpoint.url, openBrowser: openBrowserOnReady)
         } catch {
             updateStatus("Rustle Sync: Failed to start")
             showAlert(title: "Failed to start rustle-sync daemon", message: error.localizedDescription)
         }
     }
 
-    private func waitForDaemonReady(process: Process, openBrowser: Bool) {
-        let targetURL = webUIURL
+    private func waitForDaemonReady(process: Process, targetURL: URL, openBrowser: Bool) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let deadline = Date().addingTimeInterval(10.0)
             let sessionConfig = URLSessionConfiguration.ephemeral
             sessionConfig.timeoutIntervalForRequest = 0.5
             let session = URLSession(configuration: sessionConfig)
+            defer { session.invalidateAndCancel() }
 
             while Date() < deadline && process.isRunning {
                 let semaphore = DispatchSemaphore(value: 0)
-                var ready = false
+                let result = ReadinessResult()
                 let task = session.dataTask(with: targetURL) { _, response, _ in
                     if let http = response as? HTTPURLResponse,
-                       (200..<500).contains(http.statusCode)
+                       (200..<400).contains(http.statusCode) || [401, 403].contains(http.statusCode)
                     {
-                        ready = true
+                        result.markReady()
                     }
                     semaphore.signal()
                 }
                 task.resume()
-                _ = semaphore.wait(timeout: .now() + 0.6)
-                if ready {
+                let completed = semaphore.wait(timeout: .now() + 0.6) == .success
+                task.cancel()
+                if completed && result.isReady {
                     DispatchQueue.main.async {
-                        self?.updateStatus("Rustle Sync: Running")
+                        guard let self = self, self.daemon === process, process.isRunning else { return }
+                        self.updateStatus("Rustle Sync: Running")
                         if openBrowser {
                             NSWorkspace.shared.open(targetURL)
                         }
@@ -260,13 +281,8 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
             }
 
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                if process.isRunning {
-                    self.updateStatus("Rustle Sync: Running")
-                    if openBrowser {
-                        NSWorkspace.shared.open(targetURL)
-                    }
-                }
+                guard let self = self, self.daemon === process, process.isRunning else { return }
+                self.updateStatus("Rustle Sync: Web UI not ready")
             }
         }
     }
@@ -285,6 +301,7 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         daemon = nil
+        activeEndpoint = nil
         try? logHandle?.close()
         logHandle = nil
     }
@@ -329,8 +346,20 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if LAUNCH_CONFIG_CHECK
+private let fallback = ManagementEndpoint(config: nil)
+precondition(fallback.arguments == ["--http", "127.0.0.1:8888"])
+precondition(fallback.url.absoluteString == "http://127.0.0.1:8888/gui/")
+let config = Data(#"{"webui":{"listen":"0.0.0.0:19090","force_https":true}}"#.utf8)
+private let custom = ManagementEndpoint(config: config)
+precondition(custom.arguments == ["--http", "127.0.0.1:19090"])
+precondition(custom.url.absoluteString == "https://127.0.0.1:19090/gui/")
+private let invalid = ManagementEndpoint(config: Data(#"{"webui":{"listen":"localhost:0"}}"#.utf8))
+precondition(invalid.port == 8888)
+#else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let delegate = RustleSyncAppDelegate()
 app.delegate = delegate
 app.run()
+#endif

@@ -405,16 +405,16 @@ impl Folder {
             }
         };
         let after = stamp(&current.parent.metadata()?);
-        let mut next = index.clone();
-        if let Some(parent) = next
-            .entries
-            .get_mut(&current.wire[..current.wire.len() - 1])
-        {
+        let mut updates = Vec::with_capacity(2);
+        let parent_wire = &current.wire[..current.wire.len() - 1];
+        if let Some(parent) = index.entries.get(parent_wire) {
             if parent.stamp == Some(current.before) && current.before.same_file_content(after) {
-                parent.stamp = Some(after);
+                let mut updated = parent.clone();
+                updated.stamp = Some(after);
+                updates.push((parent_wire.to_vec(), updated));
             }
         }
-        next.entries.insert(
+        updates.push((
             current.wire,
             Record {
                 entry: current.entry,
@@ -422,8 +422,8 @@ impl Folder {
                 attribute_stamp,
                 info,
             },
-        );
-        self.update(&mut index, next)
+        ));
+        self.record_entries(&mut index, updates, false)
     }
 
     pub(super) fn attribute_upload(&self, path: &RelativePath, record: &Record) -> Result<Upload> {

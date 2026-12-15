@@ -2,6 +2,7 @@
 
 """TCP Tracker client, lightweight Tracker server, and sync.conf endpoint selection."""
 
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address
@@ -15,9 +16,11 @@ import struct
 from threading import Event, Lock, RLock, Thread
 import time
 import urllib.request
+from weakref import ReferenceType, ref
 
 from . import __version__
 from .codec import decode, encode, pack, sha, uint
+from .hub_io import BoundedTCPServer, ConnectionBudget, Output, keepalive, records
 from .utp import UtpEndpoint
 
 
@@ -31,6 +34,12 @@ DEFAULT_CONFIG_REFRESH = 3600.0
 UNPARSED_CONFIG_RETRY = 30.0
 DEFAULT_PEER_TTL = 600.0
 MAX_TRACKER_RECORD = 1024 * 1024
+MAX_TRACKER_REQUEST = 8 * 1024
+MAX_TRACKER_PEERS = 128
+MAX_TRACKER_SHARES = 4096
+MAX_TRACKER_RECORDS = 8192
+MAX_TRACKER_RECORDS_PER_IP = 512
+MAX_LOCAL_ADDRESSES = 16
 
 
 @dataclass(frozen=True)
@@ -685,34 +694,66 @@ class _RegisteredPeer:
     local_addr: bytes | None
     local_addrs: bytes | None
     last_seen: float
+    writer: ReferenceType | None = None
 
 
 class _TrackerClientSession:
-    def __init__(self, sock: socket.socket):
-        self.sock = sock
-        self.send_lock = Lock()
-        self.peer_id: bytes | None = None
-        self.shares: set[bytes] = set()
+    def __init__(self, sock):
+        self.output = Output(sock, 32)
 
-    def send(self, msg: dict) -> None:
-        with self.send_lock:
-            send_tracker_message(self.sock, msg)
+    def send(self, msg):
+        body = encode(msg)
+        if len(body) > MAX_TRACKER_RECORD:
+            raise ValueError("Tracker message exceeds size limit")
+        return self.output.send(pack(len(body)) + body)
+
+
+def _tracker_record_size(buffer):
+    size = uint(bytes(buffer[:4]))
+    if size > MAX_TRACKER_REQUEST:
+        raise ValueError("Tracker request exceeds size limit")
+    return size + 4
+
+
+def _normalize_local_addresses(msg):
+    lengths = (4, 6, 16, 18)
+    addr = msg.get(b"la")
+    if not isinstance(addr, bytes) or len(addr) not in lengths:
+        addr = None
+    raw = msg.get(b"la_list")
+    addrs = None
+    if isinstance(raw, bytes) and len(raw) <= MAX_LOCAL_ADDRESSES * 22 + 2:
+        try:
+            decoded = decode(raw)
+        except ValueError:
+            decoded = None
+        if (isinstance(decoded, list) and len(decoded) <= MAX_LOCAL_ADDRESSES
+                and all(isinstance(item, bytes) and len(item) in lengths for item in decoded)):
+            addrs = encode(decoded)
+    return addr, addrs
+
+
+def _tracker_datagram(reply, limit):
+    base = {**reply, b"peers": []}
+    size = len(UDP_TRACKER_PREFIX) + len(encode(base))
+    if size > limit:
+        return None
+    for peer in reply[b"peers"]:
+        length = len(encode(peer))
+        if size + length <= limit:
+            base[b"peers"].append(peer)
+            size += length
+    return UDP_TRACKER_PREFIX + encode(base)
 
 
 class _TrackerRequestHandler(socketserver.BaseRequestHandler):
     def handle(self):
         server: TrackerServer = self.server  # type: ignore[assignment]
         raw_ip, remote_port = self.client_address[:2]
-        try:
-            ip_obj = ip_address(raw_ip.split("%", 1)[0])
-            ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
-            remote_ip = str(ip_obj)
-        except ValueError:
-            remote_ip = raw_ip
-        server.serve_stream(self.request, remote_ip, remote_port, transport="tcp")
+        server.serve_stream(self.request, raw_ip, remote_port, transport="tcp")
 
 
-class TrackerServer(socketserver.ThreadingTCPServer):
+class TrackerServer(BoundedTCPServer):
     """Lightweight self-hosted tracker server for TCP and uTP."""
 
     allow_reuse_address = True
@@ -725,10 +766,14 @@ class TrackerServer(socketserver.ThreadingTCPServer):
         self.peer_ttl = float(peer_ttl)
         self.client_timeout = float(client_timeout)
         self.stopping = Event()
+        self.budget = ConnectionBudget(512, 64)
         self._lock = RLock()
         self._shares: dict[bytes, dict[bytes, _RegisteredPeer]] = {}
-        self._sessions: set[_TrackerClientSession] = set()
-        self.received_requests: list[dict] = []
+        self._peer_counts = {}
+        self._record_count = 0
+        self._last_pruned = 0.0
+        self._sessions = set()
+        self._received_requests = deque(maxlen=4096)
         self.utp: UtpEndpoint | None = None
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
@@ -754,36 +799,44 @@ class TrackerServer(socketserver.ThreadingTCPServer):
         sock.settimeout(self.client_timeout)
         with suppress(OSError):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        keepalive(sock)
         session = _TrackerClientSession(sock)
+        with self._lock:
+            self._sessions.add(session)
         try:
-            while not self.stopping.is_set():
-                try:
-                    msg = read_tracker_message(sock)
-                except TimeoutError:
+            for data in records(sock, self.stopping, session.output, 4, _tracker_record_size,
+                                idle=75, initial=75):
+                if len(data) == 4:
                     continue
-                if msg is None:
-                    continue
-                if msg.get(b"m") != b"get_peers":
+                msg = decode(data[4:])
+                if not isinstance(msg, dict) or msg.get(b"m") != b"get_peers":
                     continue
                 reply, pushes = self.handle_get_peers(
                     msg, remote_ip, remote_port, session=session, transport=transport,
                 )
-                if reply is not None:
-                    session.send(reply)
+                if reply is not None and not session.send(reply):
+                    return
                 for target_session, push_msg in pushes:
-                    with suppress(OSError):
-                        target_session.send(push_msg)
+                    target_session.send(push_msg)
         except (EOFError, OSError, ValueError):
             pass
         finally:
-            self.disconnect_session(session)
+            session.output.close()
+            with self._lock:
+                self._sessions.discard(session)
 
     def _handle_utp_stream(self, sock: socket.socket, peer_addr: tuple[str, int]) -> None:
         with sock:
-            self.serve_stream(sock, peer_addr[0], peer_addr[1], transport="utp")
+            if not self.budget.acquire(peer_addr[0]):
+                return
+            try:
+                self.serve_stream(sock, peer_addr[0], peer_addr[1], transport="utp")
+            finally:
+                self.budget.release(peer_addr[0])
 
     def _handle_udp_datagram(self, data: bytes, peer_addr: tuple[str, int]) -> None:
-        if not data.startswith(UDP_TRACKER_PREFIX) or self.utp is None:
+        udp = self.utp
+        if not data.startswith(UDP_TRACKER_PREFIX) or udp is None or len(data) > MAX_TRACKER_REQUEST:
             return
         try:
             msg = decode(data[len(UDP_TRACKER_PREFIX):])
@@ -793,14 +846,20 @@ class TrackerServer(socketserver.ThreadingTCPServer):
             return
         reply, pushes = self.handle_get_peers(msg, peer_addr[0], peer_addr[1], transport="utp")
         if reply is not None:
-            self.utp.send_datagram(UDP_TRACKER_PREFIX + encode(reply), peer_addr)
+            datagram = _tracker_datagram(reply, min(max(len(data) * 4, 512), 4096))
+            if datagram is not None:
+                udp.send_datagram(datagram, peer_addr)
         for target_session, push_msg in pushes:
-            with suppress(OSError):
-                target_session.send(push_msg)
+            target_session.send(push_msg)
 
     @property
-    def port(self) -> int:
+    def port(self):
         return self.server_address[1]
+
+    @property
+    def received_requests(self):
+        with self._lock:
+            return list(self._received_requests)
 
     def format_peer_entry(self, item: _RegisteredPeer) -> dict:
         entry: dict = {b"p": item.peer_id}
@@ -820,77 +879,99 @@ class TrackerServer(socketserver.ThreadingTCPServer):
             entry[b"la_list"] = item.local_addrs
         return entry
 
-    def disconnect_session(self, session: _TrackerClientSession) -> None:
-        with self._lock:
-            self._sessions.discard(session)
+    def _decrease(self, ip):
+        self._record_count -= 1
+        self._peer_counts[ip] -= 1
+        if not self._peer_counts[ip]:
+            del self._peer_counts[ip]
 
-    def handle_get_peers(
-        self, msg: dict, remote_ip: str, remote_port: int, *,
-        session: _TrackerClientSession | None = None, transport: str = "tcp",
-    ) -> tuple[dict | None, list[tuple[_TrackerClientSession, dict]]]:
+    def _prune(self, share, now):
+        if now - self._last_pruned >= 1.0:
+            buckets = tuple(self._shares)
+            self._last_pruned = now
+        else:
+            buckets = (share,)
+        for key in buckets:
+            bucket = self._shares.get(key)
+            if bucket is None:
+                continue
+            expired = [pid for pid, item in bucket.items() if now - item.last_seen > self.peer_ttl]
+            for peer_id in expired:
+                self._decrease(bucket.pop(peer_id).remote_ip)
+            if not bucket:
+                del self._shares[key]
+
+    def handle_get_peers(self, msg, remote_ip, remote_port, *, session=None, transport="tcp"):
         peer_id = msg.get(b"peer")
         share = msg.get(b"share")
         if not isinstance(peer_id, bytes) or len(peer_id) != 20:
             return None, []
         if not isinstance(share, bytes) or len(share) not in (20, 32):
             return None, []
-        lp = msg.get(b"lp", 0)
-        up = msg.get(b"up", 0)
+        try:
+            remote_ip = str(self.budget.key(remote_ip))
+        except ValueError:
+            return None, []
+        lp, up = msg.get(b"lp", 0), msg.get(b"up", 0)
         lp = lp if isinstance(lp, int) and 0 <= lp <= 65535 else 0
         up = up if isinstance(up, int) and 0 <= up <= 65535 else 0
-        raw_la = msg.get(b"la") if isinstance(msg.get(b"la"), bytes) else None
-        raw_la_list = msg.get(b"la_list") if isinstance(msg.get(b"la_list"), bytes) else None
+        raw_la, raw_la_list = _normalize_local_addresses(msg)
         udp_ext_port = remote_port if transport == "utp" else 0
 
         now = time.monotonic()
         new_peer = _RegisteredPeer(
-            peer_id=peer_id,
-            remote_ip=remote_ip,
-            remote_port=remote_port,
-            listen_port=lp,
-            udp_port=up,
-            udp_external_port=udp_ext_port,
-            local_addr=raw_la,
-            local_addrs=raw_la_list,
-            last_seen=now,
+            peer_id=peer_id, remote_ip=remote_ip, remote_port=remote_port,
+            listen_port=lp, udp_port=up, udp_external_port=udp_ext_port,
+            local_addr=raw_la, local_addrs=raw_la_list, last_seen=now,
+            writer=ref(session) if session is not None else None,
         )
-        pushes: list[tuple[_TrackerClientSession, dict]] = []
         with self._lock:
-            self.received_requests.append(dict(msg))
-            bucket = self._shares.setdefault(share, {})
-            expired = [pid for pid, item in bucket.items() if now - item.last_seen > self.peer_ttl]
-            for pid in expired:
-                bucket.pop(pid, None)
-            prev = bucket.get(peer_id)
-            changed = prev is None or (
-                prev.remote_ip, prev.listen_port, prev.udp_port, prev.udp_external_port,
-                prev.local_addr, prev.local_addrs,
-            ) != (remote_ip, lp, up, udp_ext_port, raw_la, raw_la_list)
+            self._prune(share, now)
+            bucket = self._shares.get(share)
+            prev = bucket.get(peer_id) if bucket is not None else None
+            if ((bucket is None and len(self._shares) >= MAX_TRACKER_SHARES)
+                    or (prev is None and self._record_count >= MAX_TRACKER_RECORDS)
+                    or (prev is None and bucket is not None and len(bucket) >= MAX_TRACKER_PEERS)
+                    or ((prev is None or prev.remote_ip != remote_ip)
+                        and self._peer_counts.get(remote_ip, 0) >= MAX_TRACKER_RECORDS_PER_IP)):
+                return None, []
+            if prev is None or prev.remote_ip != remote_ip:
+                if prev is not None:
+                    self._decrease(prev.remote_ip)
+                self._record_count += 1
+                self._peer_counts[remote_ip] = self._peer_counts.get(remote_ip, 0) + 1
+            if prev is not None and prev.remote_ip == remote_ip and session is None:
+                new_peer.writer = prev.writer
+            if bucket is None:
+                bucket = self._shares[share] = {}
             bucket[peer_id] = new_peer
-            if session is not None:
-                session.peer_id = peer_id
-                session.shares.add(share)
-                self._sessions.add(session)
+            debug = {b"m": b"get_peers", b"peer": peer_id, b"share": share, b"lp": lp, b"up": up}
+            if raw_la is not None:
+                debug[b"la"] = raw_la
+            if raw_la_list is not None:
+                debug[b"la_list"] = raw_la_list
+            self._received_requests.append(debug)
             others = [item for pid, item in bucket.items() if pid != peer_id]
+            changed = prev is None or self.format_peer_entry(prev) != self.format_peer_entry(new_peer)
+            pushes = []
             if changed:
-                peer_entry = self.format_peer_entry(new_peer)
-                push_msg = {b"m": b"peers", b"share": share, b"peers": [peer_entry]}
-                for other_sess in self._sessions:
-                    if other_sess is not session and other_sess.peer_id != peer_id and share in other_sess.shares:
-                        pushes.append((other_sess, push_msg))
+                push = {b"m": b"peers", b"share": share, b"peers": [self.format_peer_entry(new_peer)]}
+                for item in others:
+                    if item.writer is not None:
+                        target = item.writer()
+                        if target is not None and target is not session:
+                            pushes.append((target, push))
 
-        peer_entries = [self.format_peer_entry(item) for item in others]
-        reply: dict = {
-            b"m": b"peers",
-            b"share": share,
-            b"peers": peer_entries,
-        }
+        reply = {b"m": b"peers", b"share": share, b"peers": [self.format_peer_entry(item) for item in others]}
         with suppress(ValueError):
             reply[b"ea"] = encode_compact_addr(remote_ip, remote_port)
         return reply, pushes
 
     def shutdown(self):
         self.stopping.set()
+        with self._lock:
+            for session in self._sessions:
+                session.output.close()
         if self.utp is not None:
             self.utp.close()
             self.utp = None

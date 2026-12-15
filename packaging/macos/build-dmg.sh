@@ -133,6 +133,11 @@ trap cleanup EXIT
 APP_DIR="$WORK_DIR/stage/Rustle Sync.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
+echo "Checking Apple Silicon launcher management address..."
+swiftc -D LAUNCH_CONFIG_CHECK -target arm64-apple-macos11.0 -framework Cocoa \
+    "$SCRIPT_DIR/RustleSyncApp.swift" -o "$WORK_DIR/launcher-config-check"
+"$WORK_DIR/launcher-config-check"
+
 echo "Compiling Apple Silicon menu bar launcher..."
 swiftc -O -target arm64-apple-macos11.0 -framework Cocoa \
     "$SCRIPT_DIR/RustleSyncApp.swift" \

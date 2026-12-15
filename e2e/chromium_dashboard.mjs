@@ -19,7 +19,8 @@ const roster = process.env.RUSTLE_PEER_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_PEER_BROWSER_CASE) : null;
 const selective = process.env.RUSTLE_SELECTIVE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_SELECTIVE_BROWSER_CASE) : null;
-const deadline = Date.now() + (advanced || roster || selective ? 75_000 : 45_000);
+const fileTree = process.env.RUSTLE_FILE_TREE_BROWSER_CASE === "1";
+const deadline = Date.now() + (advanced || roster || selective || fileTree ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
 const pageErrors = [];
@@ -302,6 +303,55 @@ async function selectiveImport() {
     }
 }
 
+async function fileTreeWorkflow() {
+    const row = path => `[...document.querySelectorAll("#files-list tr")].find(e => e.dataset.filePath === ${JSON.stringify(path)})`;
+    const action = (path, selector) => `${row(path)}?.querySelector(${JSON.stringify(selector)})`;
+    const has = path => `!!${row(path)}`;
+    const click = async control => {
+        await until("browser control is ready: " + control, `!!(${control})`);
+        await evaluate(`(${control}).click()`);
+    };
+    const open = async name => {
+        await click(`[...document.querySelectorAll(".folder-name")].find(e => e.textContent === ${JSON.stringify(name)})?.closest(".folder-row").querySelector(".folder-actions button:last-child")`);
+        await until("selected share detail", `document.querySelector("#detail-title").textContent === ${JSON.stringify(name)}`);
+        await click(`document.querySelector('[data-detail-tab="files"]')`);
+    };
+    const query = value => evaluate(`(() => {
+        const input = document.querySelector("#file-search");
+        input.value = ${JSON.stringify(value)};
+        input.dispatchEvent(new Event("input"));
+    })()`);
+    await open("Tree fixture");
+    await until("only root rows visible", `${has("alpha")} && ${has("beta")} && ${has("root.txt")} && !(${has("alpha/nested")})`);
+    await click(action("alpha", ".file-expand"));
+    await click(action("alpha/nested", ".file-expand"));
+    await until("expanded nested file", `${has("alpha/nested/report.txt")} && !(${has("beta/report.txt")})`);
+    await click(action("alpha", ".file-expand"));
+    await until("collapsing hides descendants", `!(${has("alpha/nested")}) && !(${has("alpha/nested/report.txt")})`);
+    await click(action("alpha", ".file-expand"));
+    await until("reopening restores nested expansion", has("alpha/nested/report.txt"));
+    await query("beta/report");
+    await until("search shows only the matching path and its ancestors",
+        `${has("beta")} && ${has("beta/report.txt")} && !(${has("alpha")})`);
+    await query("");
+    await until("clearing search restores expansion", `${has("alpha/nested/report.txt")} && !(${has("beta/report.txt")})`);
+    await click(action("beta", ".file-expand"));
+    await until("duplicate names distinguished by full relative path",
+        `${row("alpha/nested/report.txt")}?.cells[0].textContent === "report.txt" &&
+          ${row("beta/report.txt")}?.cells[0].title === "beta/report.txt"`);
+    await click('document.querySelector("#btn-reload-files")');
+    await until("refresh keeps expansion and browsing does not select files",
+        `${action("alpha/nested/report.txt", "button")}?.textContent === "下载" &&
+          ${action("beta/report.txt", "button")}?.textContent === "下载"`);
+    await click(action("beta/report.txt", "button"));
+    await until("only the chosen row selected after refresh",
+        `${action("beta/report.txt", "button")}?.textContent === "取消下载" &&
+          ${action("alpha/nested/report.txt", "button")}?.textContent === "下载"`);
+    await click(`document.querySelector('[data-close="modal-detail"]')`);
+    await open("Another fixture");
+    await until("expansion is separate across shares", `${has("alpha")} && !(${has("alpha/nested")})`);
+}
+
 let lastText = "";
 try {
     const {targetId} = await call("Target.createTarget", {url: "about:blank"});
@@ -318,6 +368,7 @@ try {
         if (navigation.errorText) throw new Error(navigation.errorText);
         if (roster) await peerRosterWorkflow();
         if (selective) await selectiveImport();
+        if (fileTree) await fileTreeWorkflow();
         while (Date.now() < deadline) {
             const evaluated = await call("Runtime.evaluate", {
                 expression: "document.body?.innerText ?? ''", returnByValue: true,

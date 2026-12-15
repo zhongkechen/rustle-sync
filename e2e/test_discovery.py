@@ -64,7 +64,7 @@ class DiscoveryTests(DaemonTestCase):
         member = self.start_node("advanced-lan-member", command=self.peer_cli_command, **config)
         self.check_advanced_discovery(owner, member, tracker=False)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_python_peer_via_utp_tracker(self):
         tracker_port, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
@@ -82,7 +82,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "from-utp-tracker.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=30)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_python_peer_on_ipv6_loopback(self):
         with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
             probe.bind(("::1", 0))
@@ -97,7 +97,7 @@ class DiscoveryTests(DaemonTestCase):
         received = receiver.share / "ip6.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_syncs_python_peer_over_utp_only(self):
         config = {"tunnel_protocols": ["utp"], "enable_utp": True}
         python = self.start_node("utp-python", command=self.peer_cli_command, **config)
@@ -113,7 +113,7 @@ class DiscoveryTests(DaemonTestCase):
         reply = python.share / "utp-out.bin"
         wait_until(lambda: reply.is_file() and reply.read_bytes() == payload, timeout=20)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_syncs_with_python_peer_over_tcp_relay(self):
         tracker_port, relay_port, hub_port = allocate_ports(3)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
@@ -130,7 +130,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "relayed.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=40)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_python_peer_via_dht_sync_conf(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind((LOOPBACK, 0))
@@ -150,7 +150,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "dht.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_dht_discovers_python_peer_on_shared_utp_socket(self):
         self.check_dht_on_shared_utp_socket(listen_host="::")
 
@@ -211,7 +211,7 @@ class DiscoveryTests(DaemonTestCase):
         received = receiver.share / "discovered.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == b"found over udp lan")
 
-    @requires_version("v3", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):
         tracker_port, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",

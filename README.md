@@ -57,6 +57,8 @@ bash packaging/macos/build-dmg.sh
 
 The script outputs `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. Drag `Rustle Sync.app` to `Applications`; the bundled CLI is also available at `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`. GitHub Releases also attach the Apple Silicon `.dmg` built by the `macOS DMG (Apple Silicon)` workflow.
 
+The menu bar app keeps management on loopback. Set a custom port in `webui.listen` in its `config.json`, then restart the daemon from the menu to use that port for the Web UI.
+
 ### Daemon Mode
 
 Start a persistent sync node, then open the [Web UI](http://127.0.0.1:8888/gui/):
