@@ -113,7 +113,7 @@ legacy API transfer workflow tests the sender against a `--peer` receiver.
 
 Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
 
-Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Cross-client portability (`--portable`, `--fixture-module`, `--*-adapter`) is an orthogonal filter rather than a profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. A workflow that creates a G/H share needs the `v3` tier, even if its main assertion is about discovery.
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Endpoint selection (`--fixture-module` or `--*-adapter`) is independent of the profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. A workflow that creates a G/H share needs the `v3` tier, even if its main assertion is about discovery.
 
 | Profile | Capabilities added at this tier |
 | --- | --- |
@@ -204,9 +204,9 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
 For `v2` or `v3`, replace either CLI option with
 `--target-adapter "python3 /absolute/path/adapter.py"` or
-`--peer-adapter /absolute/path/adapter`. External endpoints run portable
-catalog cases. Local contracts and daemon workflows require built-in
-endpoints. Adapters must preserve wire and share semantics even
+`--peer-adapter /absolute/path/adapter`. External command adapters run the catalog cases supported by the pair
+adapter interface; three-node recovery requires a fixture. Local contracts
+and daemon workflows require built-in endpoints. Adapters must preserve wire and share semantics even
 when the management APIs differ.
 
 Each action starts a fresh process with the action name as its first
@@ -248,21 +248,23 @@ read-only access and revocation after reopening.
 
 ### Reuse the catalog
 
-[profiles.py](../e2e/profiles.py) assigns a feature and tier to each portable
-scenario. Tag each CLI workflow with `@requires_version(tier, feature=...)`.
+[profiles.py](../e2e/profiles.py) assigns a feature and tier to each catalog scenario. Tag each CLI workflow with `@requires_version(tier, feature=...)`.
 Keep test inputs and assertions in the public scenario; a driver changes
 only client setup and operations. Do not fork an assertion for a client name.
 
 For an out-of-tree fixture, use `--fixture-module module` and set `PYTHONPATH`
-to its trusted directory. Supply `open_sync(case)` or
-`open_membership(case)` as needed, each yielding `SyncPair(target, peer)`.
-The optional `environment()` sets up a suite-wide context. Explicitly
-registered, feature-tagged `extra_cases(profile)` are fixture-specific tests,
-not portable coverage. External fixtures do not run Rustle-only CLI or disk
-contracts. Use `--creators peer` when a fixture only supports peer-created
-standard shares; this still runs both advanced ownership directions. Use
-`--portable` to select only the shared scenarios. Keep private clients, logs
-and original-client research out of the public repository.
+to its trusted directory. Supply `open_sync(case)` or `open_membership(case)`
+as needed, each yielding `SyncPair(target, peer)`. A three-node recovery
+fixture supplies `recovery_sources(case)`, returning `RecoverySources` with
+the target command and factories for the source endpoints. The case's role
+indicates whether the configured peer is the primary or backup; the receiver
+remains the target. The public runner owns the test list and all assertions.
+The optional `environment()` sets up a suite-wide context. External fixtures
+do not run built-in daemon workflows or local CLI or disk contracts. Use
+`--creators peer` if the fixture only supports peer-created standard shares;
+this does not change advanced ownership or recovery source coverage. Use
+`--list` to inspect the selected cases. Keep private clients, logs and research
+out of the public repository and out of the black-box test runner.
 
 ## Verify local storage
 
