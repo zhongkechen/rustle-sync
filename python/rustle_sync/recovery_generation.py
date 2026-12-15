@@ -126,6 +126,16 @@ def stage_ciphertext_block(share_root: Path, source, length: int, digest: bytes)
         os.fsync(blocks)
 
 
+def _require_current(recovery, expected):
+    try:
+        with _regular_file("CURRENT", recovery) as selector:
+            current = bytes.fromhex(_generation(_read_bounded(selector, 65)))
+    except FileNotFoundError:
+        current = None
+    if current != expected:
+        raise ValueError("Recovery selector changed")
+
+
 def publish_recovery_generation(
     share_root: Path,
     generation: bytes,
@@ -147,13 +157,7 @@ def publish_recovery_generation(
         raise ValueError("Invalid recovery generation ID")
     _validate_reference(*index)
     with _recovery_directory(share_root) as (recovery, directory, metadata, root):
-        try:
-            with _regular_file("CURRENT", recovery) as selector:
-                current = bytes.fromhex(_generation(_read_bounded(selector, 65)))
-        except FileNotFoundError:
-            current = None
-        if current != expected_current:
-            raise ValueError("Recovery selector changed")
+        _require_current(recovery, expected_current)
         staged = directory(generation.hex(), recovery)
         with _regular_file("index", staged) as stream:
             _verify_ciphertext_stream(stream, *index)
@@ -178,6 +182,8 @@ def publish_recovery_generation(
                 stream.write(generation.hex().encode("ascii") + b"\n")
                 stream.flush()
                 os.fsync(stream.fileno())
+            # Retain the exclusive lock; detect drift during verification.
+            _require_current(recovery, expected_current)
             os.replace(temporary, "CURRENT", src_dir_fd=recovery, dst_dir_fd=recovery)
             os.fsync(recovery)
         finally:

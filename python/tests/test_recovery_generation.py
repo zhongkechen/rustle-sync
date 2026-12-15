@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import json
+import os
 from io import BytesIO
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, stage_ciphertext_block, verify_ciphertext_block
 
@@ -150,6 +152,22 @@ class RecoveryGenerationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 publish(new, old["id"], known_index=b"x" * len(new["index"]))
             self.assertEqual(verify_selected(), old["id"])
+            third = b"c" * 64 + b"\n"
+            fsync = os.fsync
+
+            def change_current_after_pointer_sync(fd):
+                fsync(fd)
+                if list(recovery.glob(".CURRENT-*")):
+                    competing = recovery / ".competing"
+                    competing.write_bytes(third)
+                    competing.replace(current)
+
+            with patch("rustle_sync.recovery_generation.os.fsync", side_effect=change_current_after_pointer_sync):
+                with self.assertRaisesRegex(ValueError, "selector changed"):
+                    publish(new, old["id"])
+            self.assertEqual(current.read_bytes(), third)
+            self.assertFalse(list(recovery.glob(".CURRENT-*")))
+            current.write_bytes((old["id"] + "\n").encode("ascii"))
             publish(new, old["id"])
             self.assertEqual(verify_selected(), new["id"])
             self.assertFalse(list(recovery.glob(".CURRENT-*")))

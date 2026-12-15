@@ -32,7 +32,16 @@ cargo build --locked --manifest-path rust/Cargo.toml
 | `enhancement` | 请求新增功能或扩展已有行为。 | 新增能力，例如支持新平台。附带的修复或文档更新不改变主标签。 |
 | `documentation` | 请求更正文档、补充说明或提出设计方案。 | 主要改文档，或仅提出 ADR 而不实现。若同时实现了 ADR，按代码实际交付的内容分类。 |
 
-不要直接照抄关联 issue 的标签。例如，PR 只补充某个 bug 的临时规避方法，应标 `documentation`，而不是 `bug`。纯依赖升级、打包整理或测试覆盖扩充，不必硬贴这三个标签之一。适用时保留 `dependencies`、`rust`、`accessibility` 等辅助标签；它们补充背景，不替代主标签。
+不要直接照抄关联 issue 的标签。例如，PR 只补充某个 bug 的临时规避方法，应标 `documentation`，而不是 `bug`。纯依赖升级、打包整理或测试覆盖扩充，不必硬贴这三个标签之一。
+
+适用时在主标签之外补充范围和辅助标签；它们提供上下文，不替代主标签。
+
+| 类别 | 标签 | Issue | PR |
+| --- | --- | --- | --- |
+| 平台 | `linux`、`macos`、`windows` | 当 bug、功能或行为特定于一个或多个操作系统（例如特定系统的文件监控、打包或 CI）时添加。跨平台或平台无关的问题不加平台标签。 | 当改动针对一个或多个特定操作系统时添加。跨平台改动不加平台标签。 |
+| 实现 | `rust`、`python` | 问题仅涉及某一实现时加 `rust` 或 `python`；明确同时跟踪两种实现的工作时两者都加。与具体实现无关的事项（如共享协议设计、Web UI 资源、E2E 测试框架或通用文档）不加实现标签。 | 改动涉及对应实现目录（`rust/` 或 `python/`）及其依赖、打包或 CI 时加 `rust` 或 `python`，同时改动两端时两者都加。未改动任一实现时不加。 |
+
+按需组合主标签与辅助标签，例如：Rust 守护进程的 Windows 专属缺陷标 `bug`、`windows`、`rust`；两端新增 macOS 支持标 `enhancement`、`macos`、`rust`、`python`；仅补充 Linux 行为说明的文档 PR 标 `documentation`、`linux`。当仓库开始跟踪其他操作系统的专属工作时，按同样的小写命名方式新增对应平台标签。适用时继续保留 `dependencies`、`accessibility` 等其他辅助标签。
 
 ## 测试组织
 
@@ -87,11 +96,13 @@ python3 -m unittest discover -s e2e/tests -v
 
 按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
 
-| 级别 | 本级新增覆盖范围 |
+档位严格按**协议支持的功能**划分，而不按用例是否检查本地存储格式、管理 HTTP API、命令行或 Web UI 来划分。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。是否可跨外部客户端运行由可移植性参数（`--portable`、`--fixture-module`、`--*-adapter`）控制，与 `rustle` 档位正交。
+
+| 级别 | 本级新增覆盖的协议能力 |
 | --- | --- |
-| `v2` | 标准共享 A/B 和加密共享 D/E/F 系列。在线配对使用 A/A、A/B、D/D 和 D/E。 |
-| `v3` | SHA-256 标准共享 G/G、G/H 和高级共享成员的完整授权流程 |
-| `rustle` 或 `all`（默认） | 管理、默认共享、文件系统、所有者离线时的密文副本、IPv4 局域网发现、选择性同步占位符、链接和 Hub |
+| `v2` | Resilio Sync 2.8.1 协议即可支持的功能（例如标准共享 A/B、加密共享 D/E/F、传输与发现、元数据、归档、恢复、迁移及对应的本地管理与存储校验）。 |
+| `v3` | Resilio Sync 3.1.3 才支持的功能（例如 SHA-256 标准共享 G/G、G/H 及其他 3.x 新增协议能力）。选择 `v3` 也会同时运行全部 `v2` 用例。 |
+| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。在实现扩展协议之前，本级本身应为空；选择 `rustle` 或 `all` 仍会累加执行全部 `v2` + `v3` 用例。 |
 
 先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target` 与 `--peer` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
@@ -122,7 +133,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 声明 `tunnel_revocation=1` 的成员可以在 TLS 内接收隧道拒绝应答。对其他成员，拥有者在验证客户端证书时通知撤销。只有验证了根拥有者的身份并收到明确的撤销错误码或 TLS `certificate_revoked` 告警，才可依据远端拒绝持久化撤销状态。单独断线无法证明撤销。
 
-使用内置命令行程序时，还会运行所选级别的守护进程工作流。Rustle 级别的合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
+使用内置命令行程序时，还会运行所选级别的守护进程工作流与本地合约测试。本地合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
 
 - **管理** 验证 API 密钥的拒绝与接受、共享登记、断开后本地文件保留，以及身份、暂停状态和已知主机的持久化。
 - **本地文件** 验证 `.sync/IgnoreList`，在重启前后对照 HTTP 列表和 `.sync/Archive` 的实际内容，恢复历史版本并确认版本同步回对端。
@@ -133,7 +144,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 ### 外部适配器
 
-在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部适配器运行可移植的目录用例。完整的 Rustle 级别需要内置驱动来执行本地合约测试。管理接口可以不同，但线上协议和共享语义必须一致。
+在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部适配器运行可移植的目录用例。本地合约测试和守护进程工作流需要内置驱动。管理接口可以不同，但线上协议和共享语义必须一致。
 
 每个动作启动一个新进程，首个参数是动作名。守护进程的状态在调用之间保留。所有动作都接收 `host`、`peer_port`、`http_port`、`state_dir` 和 `share_dir`。`start` 将 JSON 对象作为单独的第二个参数传入。其余动作从标准输入读取 JSON，除下表另有说明外，将 JSON 写入标准输出。
 
@@ -149,7 +160,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 #### 高级共享成员操作
 
-`v3` 的所有者和成员使用同一个适配器命令。仅在回环地址上使用合成邀请，不使用外部发现或邀请服务。内置 Rustle 级别也执行相同流程。两端轮流担任所有者，每轮重启前后角色保持不变，以验证只读权限和撤销状态的持久化。
+`v3` 的所有者和成员使用同一个适配器命令。仅在回环地址上使用合成邀请，不使用外部发现或邀请服务。内置驱动也执行相同流程。两端轮流担任所有者，每轮重启前后角色保持不变，以验证只读权限和撤销状态的持久化。
 
 | 动作 | 附加输入 | JSON 结果 |
 | --- | --- | --- |

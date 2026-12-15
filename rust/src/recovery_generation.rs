@@ -181,6 +181,30 @@ pub fn stage_ciphertext_block(
     Ok(())
 }
 
+fn require_current(recovery: &OwnedFd, expected_current: Option<&[u8; 32]>) -> Result<()> {
+    let current = match file(recovery, "CURRENT", 65) {
+        Ok(raw) => Some(generation(&raw)?.to_owned()),
+        Err(e) if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) => None,
+        Err(e) => return Err(e),
+    };
+    ensure!(
+        current == expected_current.map(hex::encode),
+        "Recovery selector changed"
+    );
+    Ok(())
+}
+
+fn replace_selector(
+    recovery: &OwnedFd,
+    temporary: &str,
+    expected_current: Option<&[u8; 32]>,
+) -> Result<()> {
+    // Retain the exclusive lock; detect drift during verification.
+    require_current(recovery, expected_current)?;
+    renameat(recovery, temporary, recovery, "CURRENT")?;
+    Ok(())
+}
+
 /// Select a staged generation after verifying and syncing its files.
 ///
 /// The caller holds the exclusive share lock, checked freshness, and
@@ -197,15 +221,7 @@ pub fn publish_recovery_generation(
     let root = open(share_root, directory_flags(), Mode::empty())?;
     let metadata = directory(&root, ".sync")?;
     let recovery = directory(&metadata, "Recovery")?;
-    let current = match file(&recovery, "CURRENT", 65) {
-        Ok(raw) => Some(generation(&raw)?.to_owned()),
-        Err(e) if e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) => None,
-        Err(e) => return Err(e),
-    };
-    ensure!(
-        current == expected_current.map(hex::encode),
-        "Recovery selector changed"
-    );
+    require_current(&recovery, expected_current)?;
 
     let id = hex::encode(id);
     let staged = directory(&recovery, &id)?;
@@ -239,7 +255,7 @@ pub fn publish_recovery_generation(
         let mut pointer = File::from(fd);
         writeln!(pointer, "{id}")?;
         pointer.sync_all()?;
-        renameat(&recovery, temporary.as_str(), &recovery, "CURRENT")?;
+        replace_selector(&recovery, temporary.as_str(), expected_current)?;
         fsync(&recovery)?;
         Ok(())
     })();
@@ -357,6 +373,26 @@ mod tests {
         symlink(&unrelated, &target)?;
         assert!(verify_ciphertext_block(root.path(), length, &digest).is_err());
         assert_eq!(fs::read(&unrelated)?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn final_publication_check_preserves_changed_selector() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let recovery = root.path().join(".sync/Recovery");
+        fs::create_dir_all(&recovery)?;
+        let fd = recovery_directory(root.path())?;
+        let old = [0xaa; 32];
+        let third = format!("{}\n", "c".repeat(64));
+        fs::write(recovery.join("CURRENT"), format!("{}\n", hex::encode(old)))?;
+        require_current(&fd, Some(&old))?;
+        let staged = ".CURRENT-test";
+        fs::write(recovery.join(staged), format!("{}\n", "b".repeat(64)))?;
+        fs::write(recovery.join(".competing"), &third)?;
+        fs::rename(recovery.join(".competing"), recovery.join("CURRENT"))?;
+        assert!(replace_selector(&fd, staged, Some(&old)).is_err());
+        assert_eq!(fs::read(recovery.join("CURRENT"))?, third.as_bytes());
+        assert!(recovery.join(staged).is_file());
         Ok(())
     }
 
