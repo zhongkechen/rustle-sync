@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .codec import decode, encode, sha
 from .daemon import CONFIG_COMMENT, host_list
-from .decrypt import _has_table, _index_fields, _read_database
+from .decrypt import _has_table, _index_fields, _index_main, _read_database
 from .encrypted import crypt_piece, decrypt_epieces, decrypt_manifest_main, encrypt_manifest_main, encrypted_meta_hash
 from .filesystem import destination, open_source, safe_path, safe_symlink_target
 from .index import disk_stamp
@@ -82,39 +82,12 @@ def _layout(state, share, folder):
     return db_path
 
 
-def _index_main(row, path, key):
-    kind = row[4]
-    main = {b"type": 1 if kind == 4 else kind, b"path": list(path), b"state": row[2],
-            b"time": row[3], b"owner": row[0x0B], b"otime": row.get(0x1F, 0)}
-    if key.is_ciphertext_only:
-        main[b"epart"] = row[0x0C]
-    if kind in (1, 4, 5):
-        size = row.get(6, 0)
-        main[b"size"] = size
-        if size:
-            main.update({b"hash": row[7], b"npieces": row[8]})
-    if kind in (1, 2, 4):
-        main[b"perm"] = row[0x0A]
-    if kind in (1, 4) and not key.is_ciphertext_only:
-        main[b"mtime"] = row[0x15] if 0x15 in row else row[5]
-    if kind == 3:
-        main[b"link"] = row[9]
-    if not key.is_ciphertext_only:
-        if row.get(0x2F, 2**64 - 1) != 2**64 - 1:
-            main[b"ctime"] = row[0x2F]
-        if row.get(0x2D):
-            main[b"etag"] = row[0x2D].split(b"\0", 1)[0]
-        if row.get(0x32, 0) & 3:
-            main[b"write_times"] = row[0x32] & 3
-    return main
-
-
 def _verified_entry(raw, sql_path, key, verifier):
     row = dict(_index_fields(raw))
     path = tuple(part for tag, part in _index_fields(row[0x20]) if tag == 1)
     if not is_sync_path(path) or b"/".join(path) != sql_path or row[4] not in (1, 2, 3, 4, 5):
         raise ValueError("Incompatible index path or type")
-    logical = _index_main(row, path, key)
+    logical = _index_main(row, path, ciphertext_only=key.is_ciphertext_only)
     main = encrypt_manifest_main(logical, key.enc_key) if key.enc_key is not None else logical
     digest = row.get(0x1E) if key.enc_key is not None else row.get(0x1D)
     if digest is not None and key.hash_fn(encode(main)) != digest:

@@ -88,8 +88,9 @@ def run_read_write(target: Endpoint, peer: Endpoint, *, creator: str, timeout: f
     forward, reverse = "nested/跨端.bin", "reverse.txt"
     payload = hashlib.shake_256(b"sync-e2e-multipiece").digest(2 * 1024 * 1024 + 19)
     _first_delivery(writer, reader, forward, payload, timeout, report_initial)
-    write(reader, reverse, b"reverse direction\n")
-    _expect_file(writer, reader, reverse, b"reverse direction\n", timeout)
+    reverse_payload = hashlib.shake_256(b"sync-e2e-reverse-multipiece").digest(len(payload))
+    write(reader, reverse, reverse_payload)
+    _expect_file(writer, reader, reverse, reverse_payload, timeout)
     for sender, receiver, path in ((writer, reader, forward), (reader, writer, reverse)):
         new = f"replacement from {sender.role}\n".encode()
         write(sender, path, new)
@@ -109,12 +110,56 @@ def run_read_write(target: Endpoint, peer: Endpoint, *, creator: str, timeout: f
         wait_for(f"deletion by {sender.role} to reach {receiver.role}", timeout, deleted)
 
 
-def run_read_only(target: Endpoint, peer: Endpoint, *, reader: str, timeout: float,
+def run_read_only(target: Endpoint, peer: Endpoint, *, reader: str, timeout: float, quiet_time: float = 5,
                   report_initial: Callable[[bool], None] | None = None):
-    """Check that a read-only recipient materializes the owner's exact file."""
+    """Read-only receives owner updates but cannot publish local changes."""
     if reader not in {"target", "peer"}:
         raise ValueError("Unknown reader role")
     receiver, owner = (target, peer) if reader == "target" else (peer, target)
     path = "nested/只读.bin"
     payload = bytes(range(256)) * 8193
     _first_delivery(owner, receiver, path, payload, timeout, report_initial)
+
+    deleted = "nested/read-only-delete.txt"
+    control = "owner-control.txt"
+    added = "reader-local-only.txt"
+    original_delete = b"owner version that must survive a reader deletion\n"
+    original_control = b"owner control before edits\n"
+    updated_control = b"owner control after edits\n"
+    write(owner, deleted, original_delete)
+    write(owner, control, original_control)
+    _expect_file(receiver, owner, deleted, original_delete, timeout)
+    _expect_file(receiver, owner, control, original_control, timeout)
+
+    write(receiver, added, b"reader-local addition\n")
+    write(receiver, path, b"reader-local replacement\n")
+    (receiver.share / deleted).unlink()
+    write(owner, control, updated_control)
+
+    def owner_unchanged():
+        owner.alive()
+        receiver.alive()
+        if (owner.share / added).exists():
+            raise AssertionError("Read-only addition appeared on the owner")
+        for name, expected in ((path, payload), (deleted, original_delete)):
+            try:
+                actual = (owner.share / name).read_bytes()
+            except FileNotFoundError as exc:
+                raise AssertionError(f"Read-only deletion reached the owner: {name}") from exc
+            if actual != expected:
+                raise AssertionError(f"Read-only overwrite reached the owner: {name}")
+
+    def control_arrived():
+        owner_unchanged()
+        with suppress(FileNotFoundError, PermissionError):
+            return (receiver.share / control).read_bytes() == updated_control
+        return False
+
+    wait_for("legitimate owner update after read-only edits", timeout, control_arrived)
+    deadline = time.monotonic() + quiet_time
+    while True:
+        owner_unchanged()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 0.1))

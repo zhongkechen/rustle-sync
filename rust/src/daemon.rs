@@ -342,6 +342,7 @@ struct Node {
     network_reloads: AtomicUsize,
     changes: (Mutex<u64>, Condvar),
     registered: Mutex<Registered>,
+    job_operations: Mutex<()>,
     folder_defaults: Preferences,
     verify_job_downloads: bool,
     advanced: Mutex<advanced::Shares>,
@@ -351,7 +352,7 @@ struct Node {
     direct_upgrade_interval: Duration,
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
-    peer_history: Mutex<BTreeMap<(Vec<u8>, PeerId), PeerStatus>>,
+    peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
     sync_max_time_diff: u64,
     relay_clients: Mutex<Vec<Arc<relay::Client>>>,
@@ -381,7 +382,10 @@ struct CompressionConfig {
     delay_micros: u64,
 }
 
+type PeerHistory = BTreeMap<(Vec<u8>, PeerId), PeerStatus>;
+
 struct PeerStatus {
+    name: Option<String>,
     sessions: usize,
     last_seen: i64,
     transport: &'static str,
@@ -498,6 +502,7 @@ impl Node {
             network_reloads: AtomicUsize::new(0),
             changes: (Mutex::new(0), Condvar::new()),
             registered: Mutex::new(Registered { persisted, folders }),
+            job_operations: Mutex::new(()),
             folder_defaults: Preferences {
                 searchlan: true,
                 searchdht: config
@@ -517,7 +522,7 @@ impl Node {
             direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
-            peer_history: Mutex::new(BTreeMap::new()),
+            peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
             relay_clients: Mutex::new(Vec::new()),
             tracker_configured: config.sync_conf_url.is_some()
@@ -812,7 +817,6 @@ impl Node {
                 self.schedule_advanced();
                 self.log(self.refresh_master());
             }
-            self.log(self.check_jobs());
             let guard = self.changes.0.lock().unwrap();
             let _wait = self
                 .changes
@@ -825,7 +829,7 @@ impl Node {
     fn wake_sync(&self) {
         let mut generation = self.changes.0.lock().unwrap();
         *generation = generation.wrapping_add(1);
-        self.changes.1.notify_one();
+        self.changes.1.notify_all();
     }
 
     fn watch_network(self: Arc<Self>, interval: Duration) {
@@ -1227,6 +1231,7 @@ impl Node {
             }
             if peers.len() < 4096 || peers.contains_key(&id) {
                 let status = peers.entry(id.clone()).or_insert(PeerStatus {
+                    name: None,
                     sessions: 0,
                     last_seen: 0,
                     transport: tunnel.transport(),
@@ -1269,6 +1274,15 @@ impl Node {
             Arc::clone(&self.rates),
         );
         session.policy(device, self.sync_max_time_diff);
+        let history = Arc::clone(&self.peer_history);
+        let peer_key = id.clone();
+        session.on_peer_name(Box::new(move |name| {
+            if let Some(status) = history.lock().unwrap().get_mut(&peer_key) {
+                if status.name.as_deref() != Some(name) {
+                    status.name = Some(name.to_owned());
+                }
+            }
+        }));
         if inspect_files {
             let diagnostics = Arc::clone(&self.diagnostics);
             let fid = local_id.clone().expect("a user share has a local ID");
@@ -1291,10 +1305,10 @@ impl Node {
         result
     }
 
-    fn peer_statuses(&self, share: &[u8]) -> Vec<Value> {
-        self.peer_history.lock().unwrap().iter().filter(|((id, _), _)| id == share).map(|((_, peer), data)| {
+    fn peer_statuses(&self, share: &[u8], unavailable: bool) -> Vec<Value> {
+        self.peer_history.lock().unwrap().iter().filter(|((id, peer), _)| id == share && peer != &self.peer).map(|((_, peer), data)| {
             let online = data.sessions > 0 || (crate::folder::now() - data.last_seen) < 5;
-            json!({"id": hex::encode(peer), "online": online && !self.paused.load(Ordering::Acquire),
+            json!({"id": hex::encode(peer), "name": data.name, "online": online && !unavailable && !self.paused.load(Ordering::Acquire),
                 "transport": data.transport, "address": data.address.map(|addr| addr.to_string()), "lastseen": data.last_seen})
         }).collect()
     }
@@ -1504,6 +1518,9 @@ fn handle(request: Request, node: &Node, auth: &Management) {
         Ok(value) => reply(request, 200, value),
         Err(error) if error.is::<NotFound>() => reply(request, 404, json!(error.to_string())),
         Err(error) if error.is::<Forbidden>() => reply(request, 403, json!(error.to_string())),
+        Err(error) if error.is::<rusqlite::Error>() => {
+            reply(request, 500, json!("Storage operation failed"))
+        }
         Err(error) => {
             let status = error
                 .downcast_ref::<RequestError>()
@@ -1583,10 +1600,17 @@ fn route_request_internal(
                 .as_ref()
                 .expect("settings initialized")
                 .directory;
-            let name = Path::new(body["foldername"].as_str().context("missing folder name")?)
-                .file_name()
-                .context("invalid folder name")?;
-            Ok(json!({"path": dir.join(name)}))
+            let name = body["foldername"]
+                .as_str()
+                .and_then(master::local_folder_label)
+                .ok_or(RequestError(400, "Invalid folder name"))?;
+            let target =
+                master::available_folder_path(node, &state.persisted.folders, dir, name, false)?
+                    .ok_or(RequestError(
+                        400,
+                        "No safe directory is available beneath the default folder path",
+                    ))?;
+            Ok(json!({"path": target}))
         }
         (Method::Get | Method::Patch | Method::Put, ["client"]) => {
             if method != &Method::Get {
@@ -1867,6 +1891,26 @@ fn known_hosts_request(
     Ok(json!({"knownhosts": hosts.iter().map(KnownHost::view).collect::<Vec<_>>()}))
 }
 
+fn folder_peer_response(
+    node: &Node,
+    key: &ShareKey,
+    registration: &Registration,
+    peer: &[&str],
+) -> Result<Value> {
+    let statuses = node.peer_statuses(
+        &key.share,
+        registration.disconnected || registration.prefs.paused,
+    );
+    match peer {
+        [] => Ok(json!({"peers": statuses})),
+        [id] => statuses
+            .into_iter()
+            .find(|status| status["id"] == *id)
+            .ok_or_else(|| NotFound.into()),
+        _ => Err(NotFound.into()),
+    }
+}
+
 fn folder_request(
     node: &Node,
     method: &Method,
@@ -1987,15 +2031,7 @@ fn folder_request(
         return Ok(response);
     }
     if let (Method::Get, ["peers", peer @ ..]) = (method, tail) {
-        let statuses = node.peer_statuses(&key.share);
-        return match peer {
-            [] => Ok(json!({"peers": statuses})),
-            [id] => statuses
-                .into_iter()
-                .find(|status| status["id"] == *id)
-                .ok_or_else(|| NotFound.into()),
-            _ => Err(NotFound.into()),
-        };
+        return folder_peer_response(node, &key, details, peer);
     }
     if matches!((method, tail), (Method::Delete, [])) {
         let flag = |name: &str| {
@@ -2109,6 +2145,9 @@ fn folder_request(
         }
         (Method::Post, ["archive", version, "restore"]) => {
             drop(registered);
+            if !folder.key.can_write() {
+                return Err(RequestError(403, "Restoring requires the read/write key").into());
+            }
             let replace = body
                 .get("replace")
                 .and_then(Value::as_bool)
@@ -2481,6 +2520,19 @@ pub fn serve(options: Options) -> Result<()> {
     }
     let scheduler = Arc::clone(&node);
     thread::spawn(move || scheduler.schedule(interval));
+    let job_scheduler = Arc::clone(&node);
+    thread::spawn(move || {
+        while !job_scheduler.stopping.load(Ordering::Acquire) {
+            let generation = *job_scheduler.changes.0.lock().unwrap();
+            job_scheduler.log(job_scheduler.check_jobs());
+            let guard = job_scheduler.changes.0.lock().unwrap();
+            let _wait = job_scheduler
+                .changes
+                .1
+                .wait_timeout_while(guard, interval, |observed| *observed == generation)
+                .unwrap();
+        }
+    });
     if network_check > 0.0 {
         let state = Arc::clone(&node);
         thread::spawn(move || state.watch_network(Duration::from_secs_f64(network_check.max(0.1))));
