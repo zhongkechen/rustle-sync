@@ -10,6 +10,8 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 `--listen` sets the address peers use for syncing. The example only accepts local connections; to sync across hosts, bind to an interface you control. `--http` sets the management API and Web UI address, which defaults to `127.0.0.1:8888`. Open `http://127.0.0.1:8888/gui/` to manage shares, view peers, and restore older versions. Keep the management interface on loopback rather than exposing it directly to the internet. Reuse the same `--storage` directory after a restart and restrict read and write access to the service account.
 
+For writable shares, the daemon remembers the actual directory behind the configured path. If a drive is unmounted or a different directory appears at the same path, the daemon stops scanning that share instead of propagating deletions. Restore the original mount to resume. If you intentionally moved the data to a new directory or filesystem, verify the files there before disconnecting and reconnecting the share to the new root.
+
 ## Startup configuration
 
 Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration. Replace the placeholder paths with directories you have permission to use:
@@ -28,6 +30,8 @@ Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration
 ```
 
 Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
+
+Management requests are handled with bounded application concurrency. The Rust listener applies a socket write timeout. The HTTP transport's own connection handling, including reads and TLS handshakes, is separate from the application limit. Use a trusted network or a rate-limited reverse proxy if remote management is required.
 
 ## Choose how peers connect
 
