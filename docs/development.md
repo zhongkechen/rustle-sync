@@ -113,13 +113,13 @@ legacy API transfer workflow tests the sender against a `--peer` receiver.
 
 Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
 
-Profiles are assigned strictly by **protocol capability**, not by whether a test checks local storage, management HTTP APIs, CLI commands, or the Web UI. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Cross-client portability (`--portable`, `--fixture-module`, `--*-adapter`) is an orthogonal filter rather than a profile tier.
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Cross-client portability (`--portable`, `--fixture-module`, `--*-adapter`) is an orthogonal filter rather than a profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. A workflow that creates a G/H share needs the `v3` tier, even if its main assertion is about discovery.
 
-| Profile | Protocol capabilities added at this tier |
+| Profile | Capabilities added at this tier |
 | --- | --- |
-| `v2` | Features supported by the Resilio Sync 2.8.1 protocol (e.g., standard A/B and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
-| `v3` | Features newly supported in Resilio Sync 3.1.3 (e.g., SHA-256 standard shares G/G and G/H, and 3.x-only protocol features). Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. Until an extension protocol is implemented, this tier adds no cases of its own; selecting `rustle` or `all` runs the full cumulative `v2` + `v3` suite. |
+| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
+| `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include SHA-256 standard shares G/G and G/H, and Personal-enabled advanced sharing, linked devices (M), and selective sync. Selecting `v3` also runs all `v2` cases. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. Do not add cases here unless they require an extension. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the

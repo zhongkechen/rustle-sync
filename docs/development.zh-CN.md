@@ -96,13 +96,13 @@ python3 -m unittest discover -s e2e/tests -v
 
 按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
 
-档位严格按**协议支持的功能**划分，而不按用例是否检查本地存储格式、管理 HTTP API、命令行或 Web UI 来划分。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。是否可跨外部客户端运行由可移植性参数（`--portable`、`--fixture-module`、`--*-adapter`）控制，与 `rustle` 档位正交。
+档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。是否可跨外部客户端运行由可移植性参数（`--portable`、`--fixture-module`、`--*-adapter`）控制，与 `rustle` 档位正交。
 
-| 级别 | 本级新增覆盖的协议能力 |
+| 级别 | 本级新增覆盖的能力 |
 | --- | --- |
-| `v2` | Resilio Sync 2.8.1 协议即可支持的功能（例如标准共享 A/B、加密共享 D/E/F、传输与发现、元数据、归档、恢复、迁移及对应的本地管理与存储校验）。 |
-| `v3` | Resilio Sync 3.1.3 才支持的功能（例如 SHA-256 标准共享 G/G、G/H 及其他 3.x 新增协议能力）。选择 `v3` 也会同时运行全部 `v2` 用例。 |
-| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。在实现扩展协议之前，本级本身应为空；选择 `rustle` 或 `all` 仍会累加执行全部 `v2` + `v3` 用例。 |
+| `v2` | Resilio Sync 2.8.1 Personal/Free（个人免费版）授权下可用的功能（例如标准共享 A/B、加密共享 D/E/F、传输与发现、元数据、归档、恢复、迁移及对应的本地管理与存储校验）。 |
+| `v3` | Resilio Sync 3.1.3 Personal（个人版）授权下可用、但 `v2` 基线不可用的功能，例如采用 SHA-256 的标准共享 G/G、G/H，以及个人版可用的高级共享、设备关联（M）和选择性同步。选择 `v3` 也会同时运行全部 `v2` 用例。 |
+| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。只有确实需要扩展协议的用例才能加入本级。选择 `rustle` 或 `all` 仍包含 `v2` 和 `v3` 的用例。 |
 
 先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target` 与 `--peer` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
@@ -173,7 +173,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 ### 在其他测试框架中复用用例
 
-[profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
+[profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
 外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）及可选的 `environment()`。可通过 `extra_cases(profile)` 显式登记带功能标签的专用探针，它们不计入通用覆盖。外部适配器不运行 Rustle 专属命令行或磁盘契约。只支持由对端创建标准共享时用 `--creators peer`；高级共享仍轮流担任所有者。`--portable` 只选通用场景。原版客户端细节、日志和私有研究不进入公开仓库。
 
