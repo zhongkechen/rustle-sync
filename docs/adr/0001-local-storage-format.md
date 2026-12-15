@@ -354,6 +354,12 @@ must leave that checkpoint and the live working tree untouched.
 
 ## Identity and folder registrations
 
+A connected writable registration can persist a local root identity in
+`folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
+This is local observation state, not part of the signed network history.
+A missing or different root must not produce deletions. An explicit reconnect
+can clear this observation together with the earlier root's file fingerprints.
+
 Persist device settings, pause state, folder preferences, selections and
 exclusions across handoffs. In this document, `settings.peer_id` means
 the JSON value in the `settings` row whose `name` is `peer_id`. Keep these
@@ -505,6 +511,8 @@ restore a missing attribute from the same signed version without replacing
 a concurrent local edit.
 
 ### Partial downloads
+
+Before storing peer-supplied metadata in `partial_files`, verify at least one complete piece. An unfinished prefix is not evidence of a valid piece layout. For unencrypted files, accept only `length`, `piece length`, `pieces`, and optional `rp` (four bytes per signed piece).
 
 Each `partial_files` row carries the signed entry, bencoded piece metadata
 and an optional `baseline` fingerprint for the predecessor file. Store

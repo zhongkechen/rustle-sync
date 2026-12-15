@@ -22,6 +22,7 @@ from rustle_sync.jobs import (
     JOB_STATE_WORKING,
     deliver_received_files,
     encode_job_link,
+    job_folder_id,
     parse_job_link,
     source_files_modified,
     stage_source_paths,
@@ -327,6 +328,62 @@ class TransferJobDaemonTests(unittest.TestCase):
                 s1.close()
                 s2.close()
                 bootstrap.stop()
+
+    def test_expiry_publishes_terminal_state_and_detaches_registration_together(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.txt"
+            source.write_bytes(b"ordinary transfer content")
+            store = Store(root / "state")
+            node = Node(store, self._base_cfg())
+            try:
+                draft = node.add_master_job(searchlan=False, ttl=3600)
+                jid = draft["id"]
+                node.add_path_to_job(jid, str(source))
+                node.commit_master_job(jid)
+                jfid = job_folder_id(jid)
+                folder = node.job_folders[jid]
+                self.assertIn(jfid, {config.id for config in store.folders()})
+
+                saved = store.put_job
+                persisted = []
+
+                def observe_commit(*args, **kwargs):
+                    saved(*args, **kwargs)
+                    # This is the first possible persisted snapshot after
+                    # the write, not a poll that may miss the split state.
+                    persisted.append((
+                        next(job["state"] for job in store.jobs() if job["id"] == jid),
+                        jfid in {config.id for config in store.folders()},
+                    ))
+
+                first_publication = []
+                original_lock = node.lock
+
+                class ObserveUnlock:
+                    def __enter__(self):
+                        return original_lock.__enter__()
+
+                    def __exit__(self, *exc):
+                        result = original_lock.__exit__(*exc)
+                        if (not first_publication
+                                and node.transfer_jobs[jid].state == JOB_STATE_EXPIRED):
+                            first_publication.append(jid in node.job_folders)
+                        return result
+
+                with patch.object(store, "put_job", side_effect=observe_commit), \
+                        patch.object(node, "lock", ObserveUnlock()):
+                    node._expire_job(jid, "Transfer link expired")
+                self.assertEqual(persisted, [(JOB_STATE_EXPIRED, False)])
+                self.assertEqual(first_publication, [False])
+                self.assertEqual(node.get_job(jid)["state"], JOB_STATE_EXPIRED)
+                self.assertEqual(node.get_job(jid)["peers_online"], 0)
+                self.assertIsNone(folder.config.path)
+                self.assertTrue(folder.config.paused)
+                self.assertEqual(source.read_bytes(), b"ordinary transfer content")
+            finally:
+                node.close()
+                store.close()
 
     def test_source_modification_and_ttl_expiration_invalidate_job(self):
         with TemporaryDirectory() as tmp:

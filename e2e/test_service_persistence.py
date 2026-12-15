@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 
 from disk_contract import data, decode, verify_private_keys, verify_signed_acl
@@ -25,8 +26,9 @@ def ciphertext(path):
 def exercise(target_command, peer_command, feature):
     with TemporaryDirectory(prefix="rustle-feature-restart-") as tmp:
         root = Path(tmp)
-        node = RustleAdapter(target_command, "restart", root / "node", *allocate_ports(2))
-        peer = RustleAdapter(peer_command, "owner", root / "peer", *allocate_ports(2))
+        ports = allocate_ports(6)
+        node = RustleAdapter(target_command, "restart", root / "node", *ports[:2])
+        peer = RustleAdapter(peer_command, "owner", root / "peer", *ports[2:4])
         readers = []
         try:
             node.start(10)
@@ -91,7 +93,7 @@ def exercise(target_command, peer_command, feature):
             else:
                 peer.stop()
                 node.start(10)
-                reader = RustleAdapter(peer_command, "reader", root / "reader", *allocate_ports(2))
+                reader = RustleAdapter(peer_command, "reader", root / "reader", *ports[4:])
                 readers.append(reader)
                 reader.start(10)
                 joined = reader.add("def", master["rosecret"])
@@ -107,8 +109,9 @@ def exercise(target_command, peer_command, feature):
 def exercise_jobs(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-job-restart-") as tmp:
         root = Path(tmp)
-        sender = RustleAdapter(target_command, "sender", root / "sender", *allocate_ports(2))
-        receiver = RustleAdapter(peer_command, "receiver", root / "receiver", *allocate_ports(2))
+        ports = allocate_ports(4)
+        sender = RustleAdapter(target_command, "sender", root / "sender", *ports[:2])
+        receiver = RustleAdapter(peer_command, "receiver", root / "receiver", *ports[2:])
         payload = b"job survives restart" * 4096
         try:
             sender.start(10)
@@ -267,8 +270,9 @@ def exercise_advanced(target_command, peer_command):
 def exercise_disconnected_advanced(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-disconnected-advanced-") as tmp:
         root = Path(tmp)
-        node = RustleAdapter(target_command, "owner", root / "owner", *allocate_ports(2))
-        peer = RustleAdapter(peer_command, "reader", root / "reader", *allocate_ports(2))
+        ports = allocate_ports(4)
+        node = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
+        peer = RustleAdapter(peer_command, "reader", root / "reader", *ports[2:])
         try:
             node.start(10)
             peer.start(10)
@@ -395,6 +399,18 @@ def exercise_diagnostics(target_command, peer_command):
             node.stop()
 
 class ServicePersistenceTests(DaemonTestCase):
+    @requires_version("rustle", feature="diagnostics")
+    def test_daemon_startup_reports_a_reserved_loopback_port(self):
+        with socket.socket() as listener:
+            listener.bind((LOOPBACK, 0))
+            listener.listen(1)
+            peer_port, = allocate_ports(1)
+            node = RustleAdapter(self.command, "startup-diagnostic", self.root / "startup",
+                                 peer_port, listener.getsockname()[1])
+            self.addCleanup(node.stop)
+            with self.assertRaisesRegex(RuntimeError, "loopback address already in use"):
+                node.start(10)
+
     @requires_version("rustle", feature="encrypted-replicas")
     def test_ciphertext_replica_disk_contract_and_restart(self):
         exercise(self.command, self.peer_command, "F")
