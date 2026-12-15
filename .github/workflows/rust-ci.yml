@@ -82,3 +82,11 @@ jobs:
           if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
           if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
           "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all --target "$target" --peer "$peer"
+
+      - name: Verify signed split-replica recovery with D and E keys
+        if: matrix.target == 'rust' && matrix.peer == 'python'
+        env:
+          RUSTLE_SYNC_DECRYPT_TEST_COMMAND: rust/target/debug/rustle-sync
+        run: |
+          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_restore_split
+          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_e_requires

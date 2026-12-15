@@ -204,7 +204,7 @@ def list_xattrs(target, rules):
     try:
         names = _listxattr(target, follow_symlinks=False)
     except OSError as error:
-        if error.errno in (errno.ENOENT, errno.ENOTDIR) or _xattr_unsupported(error):
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES) or _xattr_unsupported(error):
             return {}
         raise
     result = {}
@@ -215,7 +215,7 @@ def list_xattrs(target, rules):
         try:
             value = _getxattr(target, raw_name, follow_symlinks=False)
         except OSError as error:
-            if error.errno == errno.ENOENT or error.errno in _NO_XATTR_ERRNOS or _xattr_unsupported(error):
+            if error.errno in (errno.ENOENT, errno.EACCES) or error.errno in _NO_XATTR_ERRNOS or _xattr_unsupported(error):
                 continue
             raise
         if value:

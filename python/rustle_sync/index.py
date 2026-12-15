@@ -23,7 +23,7 @@ from .encrypted import (
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
     apply_metadata, destination, install_chunks, open_source, safe_share_symlink, safe_symlink_target,
-    write_symlink,
+    validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache
@@ -348,14 +348,19 @@ class Folder:
                 main = self.local_version(disk_p, status, partials.get(wire_p, previous), kind=kind, payload=payload)
                 info = None
                 if kind == "file" and main.get(b"size", 0):
-                    with open_source(root, disk_p) as file:
-                        src = FileSource(file, stamp)
-                        if enc_key is not None:
-                            info = encrypt_piece_metadata(src.read_at, src.size, piece_length(src.size), enc_key)
-                            content_hash = encrypted_meta_hash(info)
-                        else:
-                            info = src.metadata(hash_fn=hash_fn)
-                            content_hash = hash_fn(info[b"pieces"])
+                    try:
+                        with open_source(root, disk_p) as file:
+                            src = FileSource(file, stamp)
+                            if enc_key is not None:
+                                info = encrypt_piece_metadata(src.read_at, src.size, piece_length(src.size), enc_key)
+                                content_hash = encrypted_meta_hash(info)
+                            else:
+                                info = src.metadata(hash_fn=hash_fn)
+                                content_hash = hash_fn(info[b"pieces"])
+                    except PermissionError:
+                        # The entry was observed, but its contents cannot be read.
+                        # Keep its existing signed record and scan other files.
+                        continue
                     main.update({b"hash": content_hash, b"npieces": len(info[b"pieces"]) // digest_size})
                 elif kind == "xattr" and payload:
                     plen = piece_length(len(payload))
@@ -570,7 +575,7 @@ class Folder:
 
             def install(root, check_install, c=cached, dp=disk_p, lm=logical):
                 c.install(
-                    root, before_replace=check_install,
+                    root, before_replace=check_install, preserve_metadata=True,
                     enc_key=self.key.enc_key, disk_path=dp, logical_main=lm,
                 )
                 return c.info
@@ -788,6 +793,7 @@ class Folder:
         logical = self.logical_main(main)
         disk_p = tuple(logical[b"path"])
         entry_type = logical[b"type"]
+        validate_metadata(logical.get(b"perm"), logical.get(b"mtime"))
         if entry_type == 5:
             return self._apply_xattr(entry, fetch)
         if entry_type not in (1, 2, 3):
@@ -871,7 +877,8 @@ class Folder:
         elif entry_type == 3:
             write_symlink(root, disk_p, logical[b"link"], before_replace=check_install)
         elif logical[b"size"] == 0:
-            install_chunks(root, disk_p, (), before_replace=check_install)
+            install_chunks(root, disk_p, (), before_replace=check_install,
+                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
         elif entry.get(b"have", 0) > 0:
             info = fetch(root, check_install)
             if info is None:
@@ -884,10 +891,7 @@ class Folder:
                 return False
             stamp = None
             if logical[b"state"] == 1:
-                if entry_type == 1:
-                    apply_metadata(target, perm=logical.get(b"perm", 0o644),
-                                   mtime=logical.get(b"mtime"), zero_mode=0)
-                elif entry_type == 2:
+                if entry_type == 2:
                     apply_metadata(target, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"), is_dir=True)
                 stamp = disk_stamp(target)
             self.commit({wire_p: FileRecord(entry, stamp, info)})

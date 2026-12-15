@@ -11,7 +11,8 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from disk_contract import decode, verify_schema
+from disk_contract import data, decode, verify_schema
+from http_helpers import raw_request
 
 from client_adapters import RustleAdapter
 from compat import allocate_ports
@@ -154,6 +155,8 @@ def inspect_backend(command, peer_command):
                            for item in files)
 
             wait_for("partially persisted download", 20, partial_ready)
+            # Freeze the transfer before graceful shutdown can finish it.
+            receiver.http("PATCH", "client", {"paused": True})
         finally:
             receiver.stop()
             source.stop()
@@ -163,6 +166,55 @@ def inspect_backend(command, peer_command):
 
 
 class ArchiveAndPieceContractTests(DaemonTestCase):
+    @requires_version("rustle", feature="archive")
+    def test_archive_retention_preserves_tombstones_and_legacy_files(self):
+        owner = self.start_node("owner", command=self.peer_command)
+        reader = self.start_node("reader", sync_trash_ttl=0)
+        share = owner.add("ab")
+        fid = reader.add("ab", share["read_key"])["id"]
+        reader.connect(fid, owner)
+        original = owner.share / "expired"
+        replica = reader.share / original.name
+        original.write_bytes(b"managed old copy")
+        wait_for("file before deletion", 20, replica.is_file)
+        original.unlink()
+        wait_for("remote deletion", 20, lambda: not replica.exists())
+        owner.stop()
+        reader.stop()
+
+        def tombstone():
+            [(entry,)] = data(reader, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, b"expired"))
+            signed = decode(entry)
+            self.assertEqual(signed[b"main"][b"state"], 2)
+            return signed[b"sig"]
+
+        signature = tombstone()
+        legacy = reader.share / ".sync" / "Archive" / "legacy.txt"
+        legacy.write_bytes(b"pre-upgrade copy")
+        os.utime(legacy, (1, 1))
+        # Age only the managed archive entry without waiting for a real day.
+        with closing(sqlite3.connect(reader.state / "rustle-sync.sqlite3")) as db, db:
+            self.assertEqual(db.execute("UPDATE archives SET archived_at=1 WHERE folder=? AND path=?",
+                                        (fid, b"expired")).rowcount, 1)
+        reader.start(10)
+        archive = f"folders/{fid}/archive"
+        [item] = [row for row in reader.http("GET", archive)["versions"] if row["path"] == "expired"]
+        managed = Path(item["archive_path"])
+        self.assertEqual(managed.read_bytes(), b"managed old copy")
+        status, _, body = raw_request(reader.http_port, "POST", f"/api/v2/{archive}/{item['id']}/restore")
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body), {"status": 403, "error": "Restoring requires the read/write key"})
+        reader.http("PATCH", "client/settings", {"sync_trash_ttl": 1})
+        reader.stop()
+        reader.start(10)
+        self.assertEqual(reader.http("GET", "client/settings")["sync_trash_ttl"], 1)
+        wait_for("expiration of the managed archive", 15, lambda: not managed.exists())
+        reader.stop()
+        self.assertEqual(data(reader, "SELECT id FROM archives WHERE folder=? AND path=?", (fid, b"expired")), [])
+        self.assertEqual(legacy.read_bytes(), b"pre-upgrade copy")
+        self.assertEqual(tombstone(), signature)
+        self.assertFalse(replica.exists())
+
     @requires_version("rustle", feature="recovery")
     def test_archive_tombstone_and_partial_piece_disk_contract(self):
         inspect_backend(self.command, self.peer_command)

@@ -18,7 +18,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from .advanced import AdvancedKey
 from .codec import decode, encode, sha, uint
 from .download import download_file
-from .filesystem import apply_metadata, destination, install_chunks, safe_name, safe_symlink_target
+from .filesystem import (
+    apply_metadata, destination, install_chunks, safe_name, safe_symlink_target, validate_metadata,
+)
 from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
@@ -49,6 +51,7 @@ def entry_path(entry, *, digest_size=20):
     if not 1 <= len(path) <= 32 or any(not safe_name(part) for part in path):
         raise ValueError("Invalid path in the peer manifest")
     entry_type = main[b"type"]
+    validate_metadata(main.get(b"perm"), main.get(b"mtime"))
     if (main[b"state"] not in (1, 2) or entry_type not in (1, 2, 3, 5)
             or len(main[b"owner"]) != 20 or len(entry[b"sig"]) != 64):
         raise ValueError("Invalid signed entry")
@@ -353,7 +356,8 @@ def apply_entries(folder, tunnel, verifier, entries):
                 encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
                 hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
             )
-            install_chunks(root, disk_path, (data,), before_replace=check_install)
+            install_chunks(root, disk_path, (data,), before_replace=check_install,
+                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
             return info
 
         use_v2 = (
@@ -383,7 +387,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                         still_authorized(cached.entry)
                         def install_cached(target_root, check_install):
                             cached.install(
-                                target_root, before_replace=check_install,
+                                target_root, before_replace=check_install, preserve_metadata=True,
                                 enc_key=folder.key.enc_key, disk_path=disk_path, logical_main=logical,
                             )
                             return cached.info

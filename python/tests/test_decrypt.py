@@ -5,13 +5,18 @@
 from contextlib import closing
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from cryptography.exceptions import InvalidSignature
 
 from rustle_sync.codec import encode
+from rustle_sync.decrypt import decrypt_replica
 from rustle_sync.encrypted import encrypt_file_data, encrypt_manifest_main, encrypt_piece_metadata, encrypted_meta_hash
 from rustle_sync.protocol import StandardKey
 
@@ -32,12 +37,17 @@ class OfflineDecryptTests(unittest.TestCase):
         self.key = StandardKey.generate(encrypted=True)
         self.key_file = self.root / "key"
         self.key_file.write_text(self.key.read_key)
+        self.public_key_file = self.root / "signing-public"
+        self.public_key_file.write_text(self.key.public.hex())
         self.db = self.root / "share.db"
         self.output = self.root / "restored"
 
-    def cli(self):
+    def cli(self, *, with_public=True):
+        command = os.environ.get("RUSTLE_SYNC_DECRYPT_TEST_COMMAND")
+        prefix = shlex.split(command) if command else [sys.executable, "-m", "rustle_sync"]
+        public = ["--public-key-file", str(self.public_key_file)] if with_public else []
         return subprocess.run(
-            [sys.executable, "-m", "rustle_sync", "decrypt", "--key-file", str(self.key_file),
+            [*prefix, "decrypt", "--key-file", str(self.key_file), *public,
              str(self.db), str(self.replica), str(self.output)],
             capture_output=True, text=True, timeout=20,
         )
@@ -79,7 +89,11 @@ class OfflineDecryptTests(unittest.TestCase):
                 nested = b"1SFE\0" + b"".join(index_field(1, part) for part in parts)
                 disk_kind = 4 if kind == 3 or kind == 1 and not payload else kind
                 fields = [(2, state, 1), (3, m[b"time"], 8), (4, disk_kind, 1),
-                          (0x0C, wire[b"epart"], 1), (0x20, nested, 1)]
+                          (0x0B, wire[b"owner"], 1), (0x0C, wire[b"epart"], 1),
+                          (0x0D, self.key.sign_manifest(wire), 1),
+                          (0x1F, wire[b"otime"], 8), (0x20, nested, 1)]
+                if b"perm" in wire:
+                    fields += [(0x0A, wire[b"perm"], 4)]
                 if info:
                     fields += [(6, len(payload), 8), (7, m[b"hash"], 1), (8, m[b"npieces"], 8)]
                 index.execute("INSERT INTO files VALUES (?, ?)", (b"/".join(parts).decode(),
@@ -95,7 +109,7 @@ class OfflineDecryptTests(unittest.TestCase):
             self.key_file.write_text(secret)
             self.output = self.root / directory
             self.output.mkdir()
-            result = self.cli()
+            result = self.cli(with_public=secret.startswith("E"))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((self.output / "nested/机密.bin").read_bytes(), data)
             self.assertEqual((self.output / "empty").read_bytes(), b"")
@@ -105,6 +119,32 @@ class OfflineDecryptTests(unittest.TestCase):
         for p, value in before.items():
             if p != self.key_file:
                 self.assertEqual(p.read_bytes(), value)
+
+    def test_e_requires_a_share_bound_public_key_for_split_index(self):
+        self.fixture()
+        result = self.cli(with_public=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--public-key-file", result.stderr)
+        self.assertFalse(self.output.exists())
+
+        self.public_key_file.write_text(StandardKey.generate(encrypted=True).public.hex())
+        result = self.cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_verifier_failure_is_propagated_before_decryption(self):
+        self.fixture()
+        # Use a genuinely signed replica and inject a verifier failure. Check the
+        # control-flow contract without constructing an altered replica.
+        with patch.object(StandardKey, "verify_manifest", side_effect=InvalidSignature) as verify:
+            with patch("rustle_sync.decrypt.decrypt_path") as decrypt:
+                with self.assertRaises(InvalidSignature):
+                    decrypt_replica(self.key.key, self.db, self.replica, self.output)
+                verify.assert_called_once()
+                decrypt.assert_not_called()
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.root.glob(".rustle-restore-*")))
 
     def test_f_and_mismatched_keys_and_corrupt_data_do_not_export(self):
         self.fixture()
