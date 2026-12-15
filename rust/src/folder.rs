@@ -818,7 +818,7 @@ impl Folder {
         }
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
-            return self.placeholders_if_needed(&index);
+            return self.reconcile_scan_markers(&index);
         }
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
         let identity = root.identity()?;
@@ -907,7 +907,7 @@ impl Folder {
             let changes: Vec<_> = scan.changes.into_iter().collect();
             self.record_entries(&mut index, changes, false)?;
         }
-        self.placeholders_if_needed(&index)
+        self.reconcile_scan_markers(&index)
     }
 
     fn version(&self, main: &mut Value, previous: Option<&Record>, initial: i64) -> Result<()> {
@@ -2122,7 +2122,7 @@ mod version_order_tests {
     }
 
     #[test]
-    fn index_unselected_batch_and_placeholder_gating() -> Result<()> {
+    fn index_unselected_batch_reconciles_markers_on_unchanged_scans() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("share");
         fs::create_dir_all(root.join("sub"))?;
@@ -2153,14 +2153,25 @@ mod version_order_tests {
         assert!(root.join("a.txt.rsls").exists());
         assert!(root.join("sub/b.txt.rsls").exists());
 
-        // Subsequent unchanged scans skip redundant placeholder walks.
-        fs::remove_file(root.join("a.txt.rsls"))?;
+        let marker = root.join("a.txt.rsls");
+        let contents = fs::read(&marker)?;
+        fs::remove_file(&marker)?;
+        // An event/peer refresh may skip the unchanged index; a normal scan
+        // must still check the local filesystem.
+        folder.refresh_markers_if_needed()?;
+        assert!(!marker.exists());
         folder.scan()?;
-        assert!(!root.join("a.txt.rsls").exists());
+        assert_eq!(fs::read(&marker)?, contents);
 
-        // Explicit refresh (and startup with empty state) reconciles markers.
-        folder.refresh_markers(false)?;
-        assert!(root.join("a.txt.rsls").exists());
+        // A local collision prevents creating the marker but must not be
+        // overwritten or prevent a later scan from retrying.
+        fs::remove_file(&marker)?;
+        fs::create_dir(&marker)?;
+        folder.scan()?;
+        assert!(marker.is_dir());
+        fs::remove_dir(&marker)?;
+        folder.scan()?;
+        assert_eq!(fs::read(&marker)?, contents);
         Ok(())
     }
 }

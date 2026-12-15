@@ -218,7 +218,18 @@ impl Folder {
         self.placeholders_if_needed(&index)
     }
 
-    pub(super) fn placeholders_if_needed(&self, index: &Index) -> Result<()> {
+    pub(super) fn reconcile_scan_markers(&self, index: &Index) -> Result<()> {
+        let preferences = self.preferences();
+        if preferences.selective && preferences.placeholders {
+            // Local removal, a collision, or a failed write need not change
+            // the share index or settings. Normal scans must retry creation.
+            self.placeholders(index, false)
+        } else {
+            self.placeholders_if_needed(index)
+        }
+    }
+
+    fn placeholders_if_needed(&self, index: &Index) -> Result<()> {
         let preferences = self.preferences();
         let root = OpenDirectory::root(&self.root)?;
         let ignore_digest = super::sync_file_digest(&root, b"IgnoreList")?;
