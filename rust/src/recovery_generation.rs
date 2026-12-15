@@ -409,6 +409,13 @@ mod tests {
         };
         assert!(publish(new, Some(old), new.index.as_bytes()).is_err());
         assert_eq!(verify_selected()?, old.id);
+        // A full-length but corrupted staged block must also leave CURRENT alone.
+        fs::write(blocks.join(&new.digest), vec![b'X'; new.block.len()])?;
+        assert!(publish(new, Some(old), new.index.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        assert_eq!(verify_selected()?, old.id);
         fs::write(blocks.join(&new.digest), &new.block)?;
         assert!(publish(new, None, new.index.as_bytes())
             .unwrap_err()

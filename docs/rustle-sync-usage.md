@@ -26,13 +26,17 @@ All routes below are under `/api/v2` and require the daemon’s management authe
 | Operation | Method and path | Request fields |
 | --- | --- | --- |
 | Create a share as owner | `POST /advanced` | `path` |
-| Create an invitation | `POST /advanced/{id}/invites` | Empty object |
+| Create an invitation | `POST /advanced/{id}/invites` | Optional `ttl` in seconds (default 24 hours, maximum 7 days); returns the link, invitation ID, and expiry |
+| List active invitations | `GET /advanced/{id}/invites` | Returns invitation IDs and expiry times, not links or protocol routing identifiers |
+| Revoke an invitation | `DELETE /advanced/{id}/invites/{invite_id}` | Does not change access for already approved members |
 | Join using an invitation | `POST /advanced` | `path` to an empty directory, `invite`; optional `address` (owner’s TCP sync address), `searchlan`, `usetracker` |
 | List local advanced shares | `GET /advanced` | Returns shares and their roles, including pending joins |
 | List approved members | `GET /advanced/{id}/members` | Owner only; returns member names, IDs, and current permissions |
 | Get a share's role | `GET /advanced/{id}` | Returns `owner`, `pending`, `denied`, `read`, `write`, or `revoked` in `role` |
 | List requests | `GET /advanced/{id}/requests` | Returns request IDs in `requests` |
 | Approve, deny, or change membership | `POST /advanced/{id}/members` | `member` ID, `action` of `approve`, `deny`, `role`, or `revoke`, and `role` of `read` or `write` for approval and role changes |
+
+Expired or revoked invitations can no longer be used to join. After upgrading, reissue any old invitations without an expiration time and any development-build invitations without a management ID. The invitation link format is unchanged. Approved members do not need to rejoin. Each share can have up to 256 active invitations and 256 pending requests; the stored membership table is limited to 4,096 identities.
 
 When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address as a known host on the other. If that client still shows pending after approval, restart it without clearing its state so it can retrieve the access certificate. The daemon persists the share identity and grants. See the [E2E adapter guide](development.md#advanced-membership-actions).
 
@@ -54,6 +58,8 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 - To download only selected files, enable **Selective sync** when adding the share, then use the **Files** tab to download what you need. Removing a local copy through selective sync is different from deleting the shared file in the filesystem. With a read/write share, an ordinary deletion can propagate to other devices.
 
 Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
+
+After clearing local copies, selecting a nested file downloads that file only, even if its parent folder was excluded. Other files in that folder stay remote-only until selected.
 
 ### Show placeholders for selective downloads
 

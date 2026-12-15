@@ -17,7 +17,7 @@ import socket
 import sqlite3
 import ssl
 import time
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__ as VERSION
@@ -126,6 +126,9 @@ def _is_loopback_host(host):
 
 
 class ManagementServer(ThreadingHTTPServer):
+    max_requests = 16
+    handshake_timeout = 5
+
     def __init__(self, address, node, config):
         self.node = node
         self.username = config.get("login")
@@ -133,6 +136,7 @@ class ManagementServer(ThreadingHTTPServer):
         self.password_hash = config.get("password_hash_unified")
         self.salt = config.get("password_hash_salt_unified", "")
         self.api_key = config.get("api_key")
+        self._incoming = BoundedSemaphore(self.max_requests)
         self.session_lock = Lock()
         self.sessions = {}
         self.legacy_diagnostic_cursors = {}
@@ -146,10 +150,32 @@ class ManagementServer(ThreadingHTTPServer):
         if config.get("force_https"):
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(config["ssl_certificate"], config["ssl_private_key"])
+        self._tls = tls
         super().__init__(address, ManagementHandler)
-        if tls is not None:
-            self.socket = tls.wrap_socket(self.socket, server_side=True)
         self.cookie = f"GUID_{secrets.token_hex(8)}_{self.server_port}"
+
+    def process_request(self, request, address):
+        if not self._incoming.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self._incoming.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            if self._tls is not None:
+                try:
+                    request.settimeout(self.handshake_timeout)
+                    request = self._tls.wrap_socket(request, server_side=True)
+                except OSError:
+                    self.shutdown_request(request)
+                    return
+            super().process_request_thread(request, address)
+        finally:
+            self._incoming.release()
 
     def issue(self):
         cookie, token = secrets.token_hex(24), secrets.token_hex(24)
@@ -998,13 +1024,17 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if len(path) == 2:
             fid, resource = path
             if resource == "invites" and self.command == "POST":
-                return service.invite(fid)
+                return service.invite(fid, params["ttl"]) if "ttl" in params else service.invite(fid)
+            if resource == "invites" and self.command == "GET":
+                return service.invites(fid)
             if resource == "requests" and self.command == "GET":
                 return service.pending(fid)
             if resource == "members" and self.command == "GET":
                 return service.members(fid)
             if resource == "members" and self.command == "POST":
                 return service.set_member(fid, params["member"], params["action"], params.get("role"))
+        if len(path) == 3 and path[1] == "invites" and self.command == "DELETE":
+            return service.revoke_invite(path[0], path[2])
         raise ManagementError("Unknown advanced share endpoint", status=404)
 
     def rest_jobs(self, tail, params):

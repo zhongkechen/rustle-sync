@@ -139,6 +139,11 @@ class RecoveryGenerationTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 publish(new, old["id"])
             self.assertEqual(verify_selected(), old["id"])
+            # A full-length but corrupted staged block must also leave CURRENT alone.
+            (blocks / new["digest"]).write_bytes(b"X" * len(new["block"]))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                publish(new, old["id"])
+            self.assertEqual(verify_selected(), old["id"])
             (blocks / new["digest"]).write_bytes(new["block"].encode("ascii"))
             with self.assertRaisesRegex(ValueError, "selector changed"):
                 publish(new, None)
