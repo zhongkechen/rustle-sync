@@ -72,7 +72,7 @@ pub(crate) fn visible_name(name: &[u8]) -> bool {
         && !name.ends_with(b".bts")
 }
 
-pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
+fn share_file_location<'a>(root: &Path, path: &'a [Vec<u8>]) -> Result<(OpenDirectory, &'a [u8])> {
     let (name, parents) = path.split_last().context("missing file name")?;
     let mut directory = OpenDirectory::root(root)?;
     for part in parents {
@@ -83,7 +83,17 @@ pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
         crate::crypto::safe_component(name),
         "unsafe source filename"
     );
+    Ok((directory, name))
+}
+
+pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
+    let (directory, name) = share_file_location(root, path)?;
     directory.open_file(name)
+}
+
+fn share_file_status(root: &Path, path: &[Vec<u8>]) -> Result<Option<Metadata>> {
+    let (directory, name) = share_file_location(root, path)?;
+    directory.status(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1122,7 +1132,7 @@ impl Folder {
 
     pub(crate) fn finish(
         &self,
-        Incoming(plan): Incoming,
+        Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
     ) -> Result<()> {
@@ -1137,6 +1147,10 @@ impl Folder {
             &self.key,
             temporary.as_file_mut(),
         )?;
+        // The last source may only have a subset. Once assembly has verified
+        // every piece, advertise our complete copy without changing signed data.
+        let count = plan.entry.field("main")?.num("npieces")?;
+        plan.entry.put("have", Value::Int(count));
         metadata(temporary.as_file(), &plan.logical, false)?;
         temporary.as_file().sync_all()?;
         let mut index = self.index.lock().unwrap();
@@ -1317,12 +1331,23 @@ fn missing_parent(error: &anyhow::Error) -> bool {
         .is_some_and(|err| matches!(*err, rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR))
 }
 
+fn permission_denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rustix::io::Errno>()
+        .is_some_and(|err| matches!(*err, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM))
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+}
+
 fn metadata(file: &File, logical: &Value, directory: bool) -> Result<()> {
-    let mode = logical.number_or("perm", if directory { 0o755 } else { 0o644 })? as u32 & 0o777;
+    let mode =
+        u32::try_from(logical.number_or("perm", if directory { 0o755 } else { 0o644 })?)? & 0o777;
     file.set_permissions(Permissions::from_mode(if directory {
         mode | 0o700
     } else {
-        mode
+        // Keep received content readable for verification and archiving.
+        mode | 0o400
     }))?;
     modification_time(file, logical)
 }
@@ -1483,7 +1508,11 @@ impl Scan<'_> {
             self.walk(&dir.child(name, false)?, path)?;
         }
         if status.is_file() {
-            self.attributes(dir, path, name)?;
+            if let Err(error) = self.attributes(dir, path, name) {
+                if !permission_denied(&error) {
+                    return Err(error);
+                }
+            }
         }
         let previous = self.index.entries.get(&wire);
         let current = stamp(&status);
@@ -1522,8 +1551,16 @@ impl Scan<'_> {
             if status.is_file() {
                 main.put("size", int(current.size.try_into()?));
                 if current.size != 0 {
-                    let file = dir.open_file(name)?;
-                    let value = make_info(&file, current, &self.folder.key)?;
+                    let value = match dir
+                        .open_file(name)
+                        .and_then(|file| make_info(&file, current, &self.folder.key))
+                    {
+                        Ok(value) => value,
+                        // This path is present, not deleted. Continue with the
+                        // rest of the share rather than invalidating the scan.
+                        Err(error) if permission_denied(&error) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
                     main.put("hash", bytes(content_hash(&value, &self.folder.key)?));
                     main.put(
                         "npieces",
