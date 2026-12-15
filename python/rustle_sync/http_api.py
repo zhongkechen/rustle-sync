@@ -125,6 +125,16 @@ def _is_loopback_host(host):
     return True
 
 
+def _same_origin(headers, secure):
+    origins = headers.get_all("Origin") or []
+    if not origins:
+        return True
+    hosts = headers.get_all("Host") or []
+    scheme = "https" if secure else "http"
+    return (len(origins) == len(hosts) == 1 and bool(hosts[0])
+            and origins[0] == f"{scheme}://{hosts[0]}")
+
+
 def _management_credentials(config):
     username = config.get("login")
     password = config.get("password")
@@ -194,24 +204,27 @@ class ManagementServer(ThreadingHTTPServer):
         finally:
             self._incoming.release()
 
-    def issue(self):
+    def issue(self, *, legacy):
         cookie, token = secrets.token_hex(24), secrets.token_hex(24)
         now = time.monotonic()
         with self.session_lock:
             self.sessions = {key: pair for key, pair in self.sessions.items() if pair[1] > now}
             if len(self.sessions) >= 256:
                 self.sessions.pop(next(iter(self.sessions)))
-            self.sessions[cookie] = token, now + 1800
+            self.sessions[cookie] = token, now + 1800, legacy
         return cookie, token
 
-    def valid_session(self, cookie, token, *, require_cookie):
+    def valid_session(self, cookie, token):
+        if not token or not token.isascii():
+            return False
         with self.session_lock:
             now = time.monotonic()
-            if require_cookie:
+            if cookie is not None:
                 pair = self.sessions.get(cookie)
-                return pair is not None and pair[1] > now and secrets.compare_digest(pair[0], token)
-            return any(expires > now and secrets.compare_digest(actual, token)
-                       for actual, expires in self.sessions.values())
+                return (pair is not None and pair[2] and pair[1] > now
+                        and secrets.compare_digest(pair[0], token))
+            return any(not legacy and expires > now and secrets.compare_digest(actual, token)
+                       for actual, expires, legacy in self.sessions.values())
 
 
 class ManagementHandler(BaseHTTPRequestHandler):
@@ -232,6 +245,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        headers.setdefault("Referrer_Policy", "no-referrer")
         for name, content in headers.items():
             self.send_header(name.replace("_", "-"), content)
         self.end_headers()
@@ -273,28 +287,32 @@ class ManagementHandler(BaseHTTPRequestHandler):
         except CookieError:
             return ""
 
-    def api_authorized(self, params):
+    def bearer(self):
         scheme, _, token = self.headers.get("Authorization", "").partition(" ")
-        bearer = token if scheme.lower() == "bearer" else params.get("token", "")
+        return token if scheme.lower() == "bearer" else ""
+
+    def primary_authorized(self):
         api_key = self.server.api_key
-        supplied = self.headers.get("X-Api-Key", params.get("api_key", bearer))
-        return (self.basic() or bool(api_key and secrets.compare_digest(api_key.encode(), supplied.encode()))
-                or bool(bearer.isascii() and self.server.valid_session(self.cookie(), bearer, require_cookie=False)))
+        supplied = self.headers.get("X-Api-Key", self.bearer())
+        return self.basic() or bool(api_key and secrets.compare_digest(api_key.encode(), supplied.encode()))
+
+    def api_authorized(self, _params=None):
+        return self.primary_authorized() or self.server.valid_session(None, self.bearer())
 
     def unauthorized(self):
         self.respond(401, {"status": 401, "error": "Authentication required"},
                      WWW_Authenticate='Basic realm="Rustle Sync"')
 
     def issued(self, legacy):
-        cookie, token = self.server.issue()
-        header = {"Set_Cookie": f"{self.server.cookie}={cookie}; Path=/; HttpOnly; SameSite=Strict"}
-        if isinstance(self.connection, ssl.SSLSocket):
-            header["Set_Cookie"] += "; Secure"
+        cookie, token = self.server.issue(legacy=legacy)
         if legacy:
+            header = {"Set_Cookie": f"{self.server.cookie}={cookie}; Path=/; HttpOnly; SameSite=Strict"}
+            if isinstance(self.connection, ssl.SSLSocket):
+                header["Set_Cookie"] += "; Secure"
             html = f"<!doctype html><div id='token' style='display:none'>{token}</div>".encode()
             self.respond(200, html, "text/html; charset=utf-8", **header)
         else:
-            self.respond(200, data({"token": token}), **header)
+            self.respond(200, data({"token": token}))
 
     def body(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -322,11 +340,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         try:
-            origin = self.headers.get("Origin")
-            if origin:
-                scheme = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
-                if origin != f'{scheme}://{self.headers.get("Host", "")}':
-                    raise ManagementError("Cross-origin management request", status=403)
+            if not _same_origin(self.headers, isinstance(self.connection, ssl.SSLSocket)):
+                raise ManagementError("Cross-origin management request", status=403)
             params = {key: values[-1] for key, values in parse_qs(
                 url.query, keep_blank_values=True, max_num_fields=128,
             ).items()}
@@ -351,16 +366,19 @@ class ManagementHandler(BaseHTTPRequestHandler):
                     self.unauthorized()
                     return
                 token = params.get("token", "")
-                if not token.isascii() or not self.server.valid_session(self.cookie(), token, require_cookie=True):
+                if not self.server.valid_session(self.cookie(), token):
                     self.respond(400, b"invalid request", "text/plain; charset=utf-8")
                     return
                 self.respond(200, self.legacy(params.pop("action"), params))
             elif url.path.startswith("/api/v2/"):
-                if not self.api_authorized(params):
+                path = tuple(url.path[8:].strip("/").split("/"))
+                # Minting a new short-lived token requires primary credentials,
+                # not an existing session token.
+                mint = path == ("token",) and self.command in ("GET", "POST")
+                if not (self.primary_authorized() if mint else self.api_authorized()):
                     self.unauthorized()
                     return
-                path = tuple(url.path[8:].strip("/").split("/"))
-                if path == ("token",) and self.command == "GET":
+                if mint:
                     self.issued(legacy=False)
                 else:
                     if self.command in ("POST", "PUT", "PATCH", "DELETE"):

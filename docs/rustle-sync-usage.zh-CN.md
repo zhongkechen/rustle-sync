@@ -121,6 +121,8 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 curl -fsS http://127.0.0.1:8888/api/v2/folders
 ```
 
+请用 `X-Api-Key` 请求头传入配置的 API 密钥（不要放在 URL 中），或使用已配置的 Basic 认证。用主凭据请求 `GET /api/v2/token` 可生成一个有效期为 30 分钟、不可续期的独立 API 令牌，通过 `Authorization: Bearer …` 发送。旧版 `/gui/` 接口令牌与 Cookie 绑定，不能用于 REST 请求。
+
 | REST 路径 | 用途 |
 | --- | --- |
 | `/api/v2/folders` | 列举或创建共享。 |
