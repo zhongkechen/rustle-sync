@@ -920,12 +920,12 @@ impl Node {
             let mut files = Vec::new();
             let mut complete = true;
             let mut size = 0_u64;
-            for (wire, entry) in tree.entries {
+            for (wire, entry) in &tree.entries {
                 let logical = folder.key.logical(entry.field("main")?)?;
                 if logical.num("state")? != 1 || logical.num("type")? != 1 {
                     continue;
                 }
-                if !folder.materialized(&wire, entry.data("sig")?)? {
+                if !folder.materialized(wire, entry.data("sig")?)? {
                     complete = false;
                     break;
                 }
