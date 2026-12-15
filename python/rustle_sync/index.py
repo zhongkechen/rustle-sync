@@ -629,9 +629,13 @@ class Folder:
         if not config.selective:
             return True
         decoded = os.fsdecode(b"/".join(path))
-        includes = any(decoded == name or decoded.startswith(name + "/") for name in config.selected)
-        excludes = any(decoded == name or decoded.startswith(name + "/") for name in config.excluded)
-        return includes and not excludes
+        # Longer component-aligned matches are more specific. Keep an
+        # exact tie excluded, matching the Rust daemon.
+        included = max((len(name) for name in config.selected
+                        if decoded == name or decoded.startswith(name + "/")), default=-1)
+        excluded = max((len(name) for name in config.excluded
+                        if decoded == name or decoded.startswith(name + "/")), default=-1)
+        return included > excluded
 
     def remote_wins(self, entry):
         path = tuple(entry[b"main"][b"path"])
