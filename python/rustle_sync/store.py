@@ -266,16 +266,18 @@ class Store:
                 raise ValueError("Persisted transfer job ID does not match its row")
             yield data
 
-    def put_job(self, job_id, data, *, folder=None):
+    def put_job(self, job_id, data, *, folder=None, detach_folder=False):
         if (data.get("id") != job_id or not valid_folder_id(job_id) or len(job_id) > 120):
             raise ValueError("Invalid transfer job ID")
-        if folder is not None and (not folder.service or folder.id != "__job_" + job_id
+        if folder is not None and (detach_folder or not folder.service or folder.id != "__job_" + job_id
                                    or folder.path != data["staging_path"]
                                    or folder.key != data["key"]):
             raise ValueError("Transfer job registration does not match its record")
         with self.transaction() as db:
             if folder is not None:
                 self._put_folder(db, folder)
+            if detach_folder:
+                db.execute("DELETE FROM folders WHERE id = ?", ("__job_" + job_id,))
             previous = db.execute("SELECT data FROM transfer_jobs WHERE id = ?", (job_id,)).fetchone()
             row = json.loads(previous[0]) if previous else {}
             row.update(data)
