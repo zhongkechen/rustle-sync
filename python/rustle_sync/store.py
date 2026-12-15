@@ -147,6 +147,8 @@ class Store:
             raise ValueError("Invalid persisted folder ID")
         saved = db.execute("SELECT config FROM folders WHERE id = ?", (config.id,)).fetchone()
         row = json.loads(saved[0]) if saved else {}
+        if (config.path is not None and row.get("path") != config.path) or row.get("key") != config.key:
+            row.pop("root_identity", None)
         row.update(write_record(config, FOLDER_FIELDS, arrays=_FOLDER_ARRAYS))
         db.execute(
             "INSERT INTO folders VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config",
@@ -163,6 +165,19 @@ class Store:
                 db.execute("UPDATE files SET stamp = NULL WHERE folder = ?", (config.id,))
             if reset_index or reset_observations:
                 db.execute("DELETE FROM partial_files WHERE folder = ?", (config.id,))
+
+    def root_identity(self, folder_id):
+        with self.transaction() as db:
+            row = db.execute("SELECT config FROM folders WHERE id=?", (folder_id,)).fetchone()
+        return json.loads(row[0]).get("root_identity") if row else None
+
+    def bind_root_identity(self, folder_id, identity):
+        with self.transaction() as db:
+            row = db.execute("SELECT config FROM folders WHERE id=?", (folder_id,)).fetchone()
+            if row is not None:
+                data = json.loads(row[0])
+                data["root_identity"] = identity
+                db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(data), folder_id))
 
     def advanced_share(self, folder_id):
         with self.transaction() as db:

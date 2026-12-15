@@ -878,8 +878,24 @@ impl Node {
                 if changed || active != roots || std::time::Instant::now() >= next {
                     let expire = std::time::Instant::now() >= cleanup;
                     for folder in folders {
-                        self.log(folder.scan().and_then(|_| folder.finish_cached()));
-                        if expire {
+                        let scan = folder.scan();
+                        let suspect_root = scan
+                            .as_ref()
+                            .is_err_and(|error| error.is::<crate::folder::RootUnavailable>());
+                        if let Some(id) = folder.registration_id() {
+                            if let Err(error) = &scan {
+                                if error.is::<crate::folder::RootUnavailable>() {
+                                    self.diagnostics
+                                        .observe_folder_error(id.into(), Some(error));
+                                }
+                            } else if self.diagnostics.folder_error(id)
+                                == json!(crate::folder::RootUnavailable.to_string())
+                            {
+                                self.diagnostics.clear_folder(id);
+                            }
+                        }
+                        self.log(scan.and_then(|_| folder.finish_cached()));
+                        if expire && !suspect_root {
                             self.log(folder.expire_archive(retention));
                         }
                     }
