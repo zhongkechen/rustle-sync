@@ -2,8 +2,10 @@
 
 """Synchronization and user-visible filesystem workflows."""
 
+from contextlib import closing
 from hashlib import shake_256
 import os
+import sqlite3
 import time
 
 from fixtures import DaemonTestCase
@@ -13,6 +15,44 @@ from sync_scenarios import wait_for, write
 
 
 class SyncWorkflowTests(DaemonTestCase):
+    @requires_version("rustle", feature="sync")
+    def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
+        owner = self.start_node("owner", command=self.peer_command)
+        reader = self.start_node("reader")
+        share = owner.add("ab")
+        fid = reader.add("ab", share["read_key"])["id"]
+        route = f"folders/{fid}"
+        reader.http("PATCH", route + "/prefs", {"override": True})
+        reader.connect(fid, owner)
+        write(owner, "protected.txt", b"initial")
+        write(owner, "tree/shared.txt", b"shared")
+        protected = reader.share / "protected.txt"
+        shared = reader.share / "tree/shared.txt"
+        wait_for("initial files", 20, lambda: protected.is_file() and shared.is_file())
+
+        write(reader, ".sync/IgnoreList", b"protected.txt\n*.drop\n")
+        reader.http("POST", route + "/rescan")
+        wait_for("updated ignore rules", 15, lambda: "protected.txt" not in {
+            row["path"] for row in reader.http("GET", route + "/files")["files"]
+        })
+        write(reader, "tree/local.drop", b"local")
+        write(owner, "protected.txt", b"remote replacement")
+        write(owner, "incoming.drop", b"ignored")
+        write(owner, "control.txt", b"ordinary update")
+        control = reader.share / "control.txt"
+        wait_for("ordinary update after rule change", 20, control.is_file)
+        self.assertEqual(protected.read_bytes(), b"initial")
+        self.assertFalse((reader.share / "incoming.drop").exists())
+
+        (owner.share / "protected.txt").unlink()
+        (owner.share / "tree/shared.txt").unlink()
+        (owner.share / "tree").rmdir()
+        (owner.share / "control.txt").unlink()
+        wait_for("ordinary file deletions", 20, lambda: not shared.exists() and not control.exists())
+        self.assertEqual(protected.read_bytes(), b"initial")
+        self.assertEqual((reader.share / "tree/local.drop").read_bytes(), b"local")
+        self.assertFalse((reader.share / "incoming.drop").exists())
+
     @requires_version("v2", feature="sync")
     def test_b_key_keeps_local_mutations_from_the_writer(self):
         self.check_read_only_isolation("ab")
@@ -90,6 +130,52 @@ class SyncWorkflowTests(DaemonTestCase):
         wait_until(lambda: (left / "sub" / "child").is_file())
 
     @requires_version("v3", feature="metadata")
+    def test_read_only_symlinks_accept_updates_and_deletions_after_restart(self):
+        self.check_symlink_restart(writable=False)
+
+    @requires_version("v3", feature="metadata")
+    def test_writable_symlinks_keep_their_signed_versions_after_restart(self):
+        self.check_symlink_restart(writable=True)
+
+    def check_symlink_restart(self, *, writable):
+        owner = self.start_node("symlink-owner", command=self.peer_command)
+        receiver = self.start_node("symlink-receiver")
+        created = owner.add("ab")
+        joined = receiver.add("ab", created["key"] if writable else created["read_key"])
+        fid = joined["id"]
+        receiver.connect(fid, owner)
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"override": False})
+
+        (owner.share / "updated").symlink_to("old-target")
+        (owner.share / "removed").symlink_to("discarded-target")
+        updated = receiver.share / "updated"
+        removed = receiver.share / "removed"
+        wait_until(lambda: updated.is_symlink() and removed.is_symlink())
+
+        def signed_entry():
+            uri = (receiver.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                return db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
+                                  (fid, b"updated")).fetchone()[0]
+
+        before = signed_entry()
+        receiver.stop()
+        receiver.start(10)
+        if writable:
+            marker = b"confirmed receiver rescan after restart"
+            write(receiver, "scan-marker", marker)
+            wait_until(lambda: (owner.share / "scan-marker").is_file()
+                       and (owner.share / "scan-marker").read_bytes() == marker)
+            self.assertEqual(signed_entry(), before, "unchanged symlink was signed again")
+
+        replacement = owner.share / "replacement"
+        replacement.symlink_to("new-target")
+        os.replace(replacement, owner.share / "updated")
+        (owner.share / "removed").unlink()
+        wait_until(lambda: updated.is_symlink() and os.readlink(updated) == "new-target"
+                   and not removed.is_symlink())
+
+    @requires_version("v3", feature="metadata")
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
         sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
         left, right = sender.share, receiver.share
@@ -103,10 +189,11 @@ class SyncWorkflowTests(DaemonTestCase):
         data_file.write_bytes(b"hello xattr")
         os.setxattr(data_file, b"user.rsl_fixture", b"v1-attr", follow_symlinks=False)
         os.chmod(sub, 0o750)
-        os.utime(sub, (1700005000, 1700005000))
         os.symlink(b"nested/data.txt", left / "rel_link")
-        os.symlink(b"../dangling.dat", left / "dangling_link")
-        os.symlink(b"/etc/hosts", left / "abs_link")
+        os.symlink(b"rel_link", left / "chain")
+        os.symlink(b"../dangling.dat", left / "nested" / "dangling_link")
+        os.symlink(data_file, left / "abs_link")
+        os.utime(sub, (1700005000, 1700005000))
 
         share = sender.add("ab")
         joined = receiver.add("ab", share["read_key"])
@@ -114,14 +201,16 @@ class SyncWorkflowTests(DaemonTestCase):
 
         wait_until(lambda: (
             (right / "rel_link").is_symlink()
-            and (right / "dangling_link").is_symlink()
+            and (right / "nested" / "dangling_link").is_symlink()
             and (right / "nested" / "data.txt").is_file()
+            and (right / "chain").is_symlink()
             and b"user.rsl_fixture" in {
                 os.fsencode(name) for name in os.listxattr(right / "nested" / "data.txt", follow_symlinks=False)
             }
         ))
         self.assertEqual(os.readlink(os.fsencode(right / "rel_link")), b"nested/data.txt")
-        self.assertEqual(os.readlink(os.fsencode(right / "dangling_link")), b"../dangling.dat")
+        self.assertEqual((right / "chain").read_bytes(), b"hello xattr")
+        self.assertEqual(os.readlink(os.fsencode(right / "nested" / "dangling_link")), b"../dangling.dat")
         self.assertFalse((right / "abs_link").is_symlink())
         self.assertEqual(
             os.getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
@@ -135,12 +224,12 @@ class SyncWorkflowTests(DaemonTestCase):
         os.symlink(b"nested/other.txt", tmp_link)
         tmp_link.replace(left / "rel_link")
         os.removexattr(data_file, b"user.rsl_fixture", follow_symlinks=False)
-        (left / "dangling_link").unlink()
+        (left / "nested" / "dangling_link").unlink()
 
         wait_until(lambda: (
             (right / "rel_link").is_symlink()
             and os.readlink(os.fsencode(right / "rel_link")) == b"nested/other.txt"
-            and not (right / "dangling_link").is_symlink()
+            and not (right / "nested" / "dangling_link").is_symlink()
             and b"user.rsl_fixture" not in {
                 os.fsencode(name) for name in os.listxattr(right / "nested" / "data.txt", follow_symlinks=False)
             }

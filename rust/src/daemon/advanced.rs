@@ -310,6 +310,12 @@ impl Shares {
         }
     }
 
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.shares.values().any(|share| {
+            !share.registration.disconnected && path.starts_with(&share.registration.path)
+        })
+    }
+
     pub(super) fn overlaps(&self, path: &Path) -> bool {
         self.shares
             .values()
@@ -368,6 +374,9 @@ impl Shares {
                 ))
             }
             (Method::Get, ["prefs"]) => return Ok(serde_json::to_value(&previous.prefs)?),
+            (Method::Get, ["peers", peer @ ..]) => {
+                return super::folder_peer_response(node, &share_key, previous, peer);
+            }
             (_, ["knownhosts", ..]) => {
                 let result = super::known_hosts_request(method, tail, body, &mut next.hosts)?;
                 if method != &Method::Get {

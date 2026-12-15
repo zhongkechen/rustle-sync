@@ -42,6 +42,10 @@ When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address 
 
 Advanced shares use a root certificate, an access certificate for each approved identity, and a signed access control list (ACL). The invitation grants permission to request access. Once the owner approves the request, the member checks that the root matches the invitation and that the access certificate matches the member's keys. The peers use mutual TLS for file transfers and reconcile their signed ACLs before processing manifests. A manifest requires a valid signature and a matching write grant.
 
+## Automatically add folders on linked devices
+
+When automatic sync is enabled for My Devices, a linked folder gets a new directory inside the device's default folder location. An existing directory is never reused: Rustle Sync tries a numbered suffix instead. If the default location lies inside another share, the new share stays disconnected until you choose a separate location.
+
 ## Remove a folder from My Devices
 
 On devices linked by the same M key, open the folder’s settings and choose **从所有关联设备移除** (Remove from all linked devices). This removes the folder from the sync list and stops syncing it on those devices. An offline device applies the removal after it reconnects. Already downloaded files stay in place. To stop syncing only on this device, choose **断开共享** (Disconnect) instead.
@@ -53,6 +57,8 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 - A/B and G/H are standard share families. For an encrypted D/E/F share, D allows reading and writing, E allows reading and decryption, and F stores and forwards ciphertext without decryption. Use F for a host that should not have plaintext access. The M key links your own devices; do not send it as a folder invitation.
 - To download only selected files, enable **Selective sync** when adding the share, then use the **Files** tab to download what you need. Removing a local copy through selective sync is different from deleting the shared file in the filesystem. With a read/write share, an ordinary deletion can propagate to other devices.
 
+Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
+
 ### Show placeholders for selective downloads
 
 For a selective share, open its **Sync preferences** in the Web UI, enable **Show .rsls placeholders**, and save. A remote file such as `reports/budget.pdf` that is not on this device appears next to its intended location as `reports/budget.pdf.rsls`. Select **Download** in the Web UI to get the real file; opening the placeholder itself only shows instructions. The placeholder disappears after download and returns if you remove the local copy through selective sync. Deleting the placeholder by hand neither deletes the shared file nor cancels its download; Rustle Sync recreates it while the real file is absent. The extension does not imply compatibility with other clients’ placeholders.
@@ -63,7 +69,13 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 
 - If a share stalls, check whether a peer is online, then use **Files** to see whether the file is unselected, waiting for a source, or downloading. Known peer addresses use peer ports, not Web UI ports. If you use Tracker or Relay, see [Hub troubleshooting](rustle-sync-hub.md#connect-daemons-to-the-hub).
 - Use the top-level pause button to pause syncing globally. To pause one share, enable **Pause this share** in its sync preferences and save. If a transfer does not restart, check both pause settings and the weekly bandwidth schedule.
-- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Before restoring an archived file, check whether the restored version will sync to other peers.
+- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Restoring an archived file requires write access. A read-only share returns HTTP 403. Check whether the restored version will sync to other peers.
+
+### See a share's peers
+
+Open **Manage → Peers** for a standard or advanced share. The list updates while it is open, with one row per remote Peer ID known to this node for that share. It keeps the last reported device name when a peer goes offline; an unnamed peer shows a short Peer ID. The full ID distinguishes devices with identical names. The list is runtime connection history, not the advanced membership list or the list of configured addresses that have never connected. Restarting the local daemon clears that history.
+
+`GET /api/v2/folders/{id}/peers` returns the same share-scoped rows, including the device-reported `name` (or `null`), `id`, `online`, `address`, `transport`, and `lastseen`. A device name is a label, not an identity or permission.
 
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
@@ -74,6 +86,7 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 ## File transfers, archives, and recovery
 
 - Use the Web UI's file sending feature to create a temporary link with an expiration date without setting up a persistent share. The link grants access to the files, so share it only with intended recipients. Before receiving files, check the link, destination, and available disk space.
+- A receive link must include a positive file count (`fc`). Ask the sender to generate a new link if an older one omits it. The receiver keeps downloaded staging files if delivery fails; do not remove a failed job before recovering any files you still need.
 - When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. `sync_trash_ttl` controls archive retention in days. An archive isn't a separate backup.
 
 ## Status and diagnostics
@@ -111,6 +124,8 @@ curl -fsS http://127.0.0.1:8888/api/v2/folders
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
 
+If a SQLite error reaches the management API, the server returns HTTP 500 with `Storage operation failed`. A failed receive-job registration leaves neither an active job nor a service folder in the database.
+
 See the [management API source](../python/rustle_sync/http_api.py) for details. Responses can contain share keys, so don't paste raw responses into issues.
 
 ## Verify sync with two local nodes
@@ -143,6 +158,8 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | Large files and recovery | Distinguish ordinary downloads, reconnects, process restarts, and actual piece reuse. |
 | Discovery and relay | Distinguish known addresses, LAN discovery, Tracker, DHT, and Relay. Verify the route actually used so fallback doesn't hide a failure. |
 | Third-party clients | Record the exact version, platform, share type, and direction. Report only what you observed. |
+
+Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link.
 
 When opening an issue, include minimal reproduction steps, expected and actual results, and log excerpts with real keys, private addresses, and personal file names removed. Don't submit third-party binaries, state databases, licenses, or raw packet captures. For automated checks and adapter usage, see [development and tests](development.md).
 This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, relay, or third-party client compatibility.
