@@ -47,6 +47,9 @@ class ManagementTlsTests(DaemonTestCase):
 
         node.ready = ready
         node.start(10)
+        # A configured key is required even for this loopback client.
+        self.assertEqual(request("GET", "/api/v2/client")[0], 401)
+        self.assertEqual(request("GET", "/api/v2/token")[0], 401)
         status, referrer, response = request("PATCH", "/api/v2/client",
                                             headers={"X-Api-Key": key, "Content-Type": "application/json"},
                                             body='{"paused":true}')

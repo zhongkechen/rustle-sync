@@ -68,15 +68,10 @@ class VerboseResult(unittest.TextTestResult):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", "--version", choices=(*PROFILES, "all"), default="all",
+    parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
-    parser.add_argument("--creators", choices=("both", "target", "peer"), default="both",
-                        help="Select the share creator for standard sync only")
     parser.add_argument("--fixture-module", help="Import an explicitly selected external pair fixture module")
-    parser.add_argument("--portable", action="store_true",
-                        help="Select only the shared sync and membership scenarios")
-    parser.add_argument("--require-all", action="store_true", help="Fail if any selected test is skipped (default)")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
@@ -98,26 +93,18 @@ def main(argv=None):
         parser.error("An external fixture configures its own endpoints and logging")
     fixture = import_module(args.fixture_module) if args.fixture_module else None
     external = args.target_adapter is not None or args.peer_adapter is not None
-    creators = ("target", "peer") if args.creators == "both" else (args.creators,)
-    cases = select_cases(args.profile, creators=creators)
-    if fixture is not None or args.portable:
+    cases = select_cases(args.profile)
+    if fixture is not None or external:
         cases = tuple(case for case in cases if case.kind != "contract")
-    # External command adapters have no target management HTTP interface.
-    if args.target_adapter is not None or args.portable:
+    if args.target_adapter is not None:
         cases = tuple(case for case in cases if case.kind != "transport")
-    workflows = [] if fixture is not None or external or args.portable else select_workflows(args.profile)
-    extensions = []
-    if fixture is not None and not args.portable and hasattr(fixture, "extra_cases"):
-        extensions = list(fixture.extra_cases(args.profile))
-    # Extensions contribute only explicit feature-tagged TestCases; they do not
-    # get to redefine or replace public catalog scenarios.
+    # Command adapters implement pair operations, not the three-node recovery fixture.
+    if external:
+        cases = tuple(case for case in cases if case.kind != "recovery")
+    workflows = [] if fixture is not None or external else select_workflows(args.profile)
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
     entries.extend((test_method(case).feature, case.id().rsplit(".", 1)[-1], "workflow", case)
                    for case in workflows)
-    entries.extend((feature, case.id().rsplit(".", 1)[-1], "extension", case)
-                   for feature, case in extensions)
-    if any(feature not in FEATURES for feature, _, _, _ in entries):
-        parser.error("A fixture contains an unknown feature")
     names = [name for _, name, _, _ in entries]
     if len(set(names)) != len(names):
         parser.error("Duplicate test case names in the selected profile and fixture")
@@ -145,9 +132,6 @@ def main(argv=None):
         for role in ("target", "peer"):
             adapter = getattr(args, role + "_adapter")
             builtin = getattr(args, role) or os.environ.get("RUSTLE_SYNC_E2E_COMMAND", "rustle-sync")
-            if adapter is not None and any(kind == "catalog" and case.kind == "contract"
-                                           for _, _, kind, case in entries):
-                parser.error("Local contracts require built-in CLI endpoints; select --portable")
             try:
                 command = command_prefix(adapter if adapter is not None else builtin)
             except ValueError as error:
@@ -166,6 +150,7 @@ def main(argv=None):
             else:
                 tests = build_suite((case,), open_sync=getattr(fixture, "open_sync", None),
                                     open_membership=getattr(fixture, "open_membership", None),
+                                    recovery_sources=getattr(fixture, "recovery_sources", None),
                                     timeout=args.timeout, quiet_time=args.quiet_time)
         else:
             if kind == "workflow":
