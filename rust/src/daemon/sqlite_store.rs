@@ -338,6 +338,7 @@ impl SqliteStore {
         {
             tx.execute("DELETE FROM files WHERE folder=?1", [id])?;
             tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+            data.remove("root_identity");
             tx.execute(
                 "DELETE FROM settings WHERE name=?1",
                 [format!("public:{id}")],
@@ -352,6 +353,7 @@ impl SqliteStore {
             // Only the signed history belongs to the share rather than its root.
             tx.execute("UPDATE files SET stamp=NULL WHERE folder=?1", [id])?;
             tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+            data.remove("root_identity");
         }
         write_disk_preferences(&mut data, &entry.prefs);
         for (key, value) in [
@@ -666,6 +668,27 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(crate) fn bind_root_identity(&mut self, id: &str, identity: [u64; 2]) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row("SELECT config FROM folders WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(raw) = raw {
+            let mut config: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+            config.insert("root_identity".into(), json!(identity));
+            tx.execute(
+                "UPDATE folders SET config=?1 WHERE id=?2",
+                params![serde_json::to_string(&config)?, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn peer_id(&self) -> Result<Option<PeerId>> {
         self.setting::<String>("peer_id")?
             .map(|text| {
@@ -919,6 +942,7 @@ impl SqliteStore {
         &mut self,
         folder: &str,
         records: &[FileRow],
+        public: Option<&[u8]>,
         finished: impl Fn(&FileRow, &[u8]) -> bool,
     ) -> Result<()> {
         let tx = self
@@ -939,6 +963,12 @@ impl SqliteStore {
                     delete.execute(params![folder, row.path])?;
                 }
             }
+        }
+        if let Some(public) = public {
+            tx.execute(
+                "INSERT INTO settings(name,value) VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                params![format!("public:{folder}"), serde_json::to_string(&hex::encode(public))?],
+            )?;
         }
         tx.commit()?;
         Ok(())

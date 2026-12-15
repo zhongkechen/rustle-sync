@@ -43,6 +43,9 @@ enum Command {
     Decrypt {
         #[arg(long)]
         key_file: PathBuf,
+        /// Hex Ed25519 signing public key (required for E-key split replicas).
+        #[arg(long)]
+        public_key_file: Option<PathBuf>,
         /// V1 daemon state directory, v1 database, or supported external SQLite database.
         database: PathBuf,
         encrypted_folder: PathBuf,
@@ -50,7 +53,27 @@ enum Command {
     },
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator() {
+    // Peer sessions run on short-lived threads; glibc's default arena cap
+    // (8 * nproc) can otherwise retain many sparse per-thread arenas.
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        const M_ARENA_MAX: libc::c_int = -8;
+        extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: mallopt(M_ARENA_MAX, 2) is a standard glibc tuning call.
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, 2);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator() {}
+
 fn main() -> Result<()> {
+    configure_allocator();
     match Cli::parse().command {
         Command::Cli(options) => cli::run(options),
         Command::Hub(options) => hub::serve(options),
@@ -77,11 +100,18 @@ fn main() -> Result<()> {
         }),
         Command::Decrypt {
             key_file,
+            public_key_file,
             database,
             encrypted_folder,
             output,
         } => {
-            let report = decrypt::offline(&key_file, &database, &encrypted_folder, &output)?;
+            let report = decrypt::offline_with_public_key(
+                &key_file,
+                public_key_file.as_deref(),
+                &database,
+                &encrypted_folder,
+                &output,
+            )?;
             println!(
                 "Restored {} file(s), {} directory entries, and {} symbolic link(s).",
                 report.files, report.directories, report.symlinks

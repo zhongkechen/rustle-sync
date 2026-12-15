@@ -11,6 +11,8 @@ Open the Web UI at `http://127.0.0.1:8888/gui/` on the machine where the daemon 
 3. On the receiving node, select **Add folder → Join by key or link**, paste it, and set a different absolute directory on that node. Keep LAN discovery enabled for a local network, or enter a reachable peer's **sync** address under **Known hosts**. To use a configured Hub, explicitly enable Tracker and Relay in the form or share preferences.
 4. Write one test file on the first node. Open the share's **Peers** and **Files** tabs to check the connection and whether the file has been indexed and downloaded. For a read/write share, test a change in the other direction before relying on it.
 
+In a share’s **Files** tab, use the arrows to expand or collapse folders. Hover over a name to see its full relative path. Search matches the full path and shows the matching entries with their parent folders. Clearing search restores your previous view. Browsing the tree does not select or download files.
+
 ## Advanced sharing
 
 Use advanced sharing to approve members individually, change one member’s permissions, or revoke their access. An invitation lets the recipient request access; it does not grant access to files. In the Python daemon’s Web UI, open **高级共享** (Advanced sharing) in the top bar. Members connect to the owner over TCP. Enter an address or leave it blank to discover the owner over LAN or a self-hosted Tracker configured on both nodes. Discovery does not grant access. Use **刷新状态** (Refresh status) to check for new requests or approval.
@@ -26,13 +28,17 @@ All routes below are under `/api/v2` and require the daemon’s management authe
 | Operation | Method and path | Request fields |
 | --- | --- | --- |
 | Create a share as owner | `POST /advanced` | `path` |
-| Create an invitation | `POST /advanced/{id}/invites` | Empty object |
+| Create an invitation | `POST /advanced/{id}/invites` | Optional `ttl` in seconds (default 24 hours, maximum 7 days); returns the link, invitation ID, and expiry |
+| List active invitations | `GET /advanced/{id}/invites` | Returns invitation IDs and expiry times, not links or protocol routing identifiers |
+| Revoke an invitation | `DELETE /advanced/{id}/invites/{invite_id}` | Does not change access for already approved members |
 | Join using an invitation | `POST /advanced` | `path` to an empty directory, `invite`; optional `address` (owner’s TCP sync address), `searchlan`, `usetracker` |
 | List local advanced shares | `GET /advanced` | Returns shares and their roles, including pending joins |
 | List approved members | `GET /advanced/{id}/members` | Owner only; returns member names, IDs, and current permissions |
 | Get a share's role | `GET /advanced/{id}` | Returns `owner`, `pending`, `denied`, `read`, `write`, or `revoked` in `role` |
 | List requests | `GET /advanced/{id}/requests` | Returns request IDs in `requests` |
 | Approve, deny, or change membership | `POST /advanced/{id}/members` | `member` ID, `action` of `approve`, `deny`, `role`, or `revoke`, and `role` of `read` or `write` for approval and role changes |
+
+Expired or revoked invitations can no longer be used to join. After upgrading, reissue any old invitations without an expiration time and any development-build invitations without a management ID. The invitation link format is unchanged. Approved members do not need to rejoin. Each share can have up to 256 active invitations and 256 pending requests; the stored membership table is limited to 4,096 identities.
 
 When interoperating with Resilio Sync 3.1.3, set each peer’s TCP sync address as a known host on the other. If that client still shows pending after approval, restart it without clearing its state so it can retrieve the access certificate. The daemon persists the share identity and grants. See the [E2E adapter guide](development.md#advanced-membership-actions).
 
@@ -55,6 +61,8 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 
 Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
 
+After clearing local copies, selecting a nested file downloads that file only, even if its parent folder was excluded. Other files in that folder stay remote-only until selected.
+
 ### Show placeholders for selective downloads
 
 For a selective share, open its **Sync preferences** in the Web UI, enable **Show .rsls placeholders**, and save. A remote file such as `reports/budget.pdf` that is not on this device appears next to its intended location as `reports/budget.pdf.rsls`. Select **Download** in the Web UI to get the real file; opening the placeholder itself only shows instructions. The placeholder disappears after download and returns if you remove the local copy through selective sync. Deleting the placeholder by hand neither deletes the shared file nor cancels its download; Rustle Sync recreates it while the real file is absent. The extension does not imply compatibility with other clients’ placeholders.
@@ -65,7 +73,7 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 
 - If a share stalls, check whether a peer is online, then use **Files** to see whether the file is unselected, waiting for a source, or downloading. Known peer addresses use peer ports, not Web UI ports. If you use Tracker or Relay, see [Hub troubleshooting](rustle-sync-hub.md#connect-daemons-to-the-hub).
 - Use the top-level pause button to pause syncing globally. To pause one share, enable **Pause this share** in its sync preferences and save. If a transfer does not restart, check both pause settings and the weekly bandwidth schedule.
-- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Before restoring an archived file, check whether the restored version will sync to other peers.
+- Disconnecting a share is different from pausing it. Pause if you want to stop temporarily without selecting the local directory again. Restoring an archived file requires write access. A read-only share returns HTTP 403. Check whether the restored version will sync to other peers.
 
 ### See a share's peers
 
@@ -119,6 +127,8 @@ curl -fsS http://127.0.0.1:8888/api/v2/folders
 | `/api/v2/folders/{id}/files`, `/api/v2/folders/{id}/prefs`, `/api/v2/folders/{id}/knownhosts` | View files, manage preferences, and manage known peer addresses. |
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
+
+If a SQLite error reaches the management API, the server returns HTTP 500 with `Storage operation failed`. A failed receive-job registration leaves neither an active job nor a service folder in the database.
 
 See the [management API source](../python/rustle_sync/http_api.py) for details. Responses can contain share keys, so don't paste raw responses into issues.
 

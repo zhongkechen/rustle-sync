@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::BTreeMap;
+use std::io;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 
+use crate::hub_io::{keepalive, ConnectionBudget, Output};
+use crate::tracker::canonical_address;
 use crate::wire::PeerId;
 
 mod client;
@@ -33,7 +33,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn read(socket: &mut TcpStream) -> Result<Self> {
+    fn read(socket: &mut impl Read) -> Result<Self> {
         let mut header = [0; HEADER];
         socket.read_exact(&mut header)?;
         let total = u16::from_be_bytes(header[..2].try_into().unwrap()) as usize;
@@ -53,7 +53,7 @@ impl Frame {
         })
     }
 
-    fn send(&self, socket: &mut TcpStream) -> Result<()> {
+    fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(HEADER + self.payload.len());
         bytes.extend(((HEADER + self.payload.len()) as u16).to_be_bytes());
         bytes.extend([1, self.op]);
@@ -61,7 +61,11 @@ impl Frame {
         bytes.extend(self.peer);
         bytes.extend(self.conn.to_be_bytes());
         bytes.extend(&self.payload);
-        socket.write_all(&bytes)?;
+        bytes
+    }
+
+    fn send(&self, socket: &mut TcpStream) -> Result<()> {
+        socket.write_all(&self.encode())?;
         Ok(())
     }
 
@@ -75,129 +79,269 @@ impl Frame {
     }
 }
 
-type Writer = Arc<Mutex<TcpStream>>;
+const MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS_PER_IP: usize = 64;
+const MAX_ROUTES: usize = 4096;
+const MAX_ROUTES_PER_PEER: usize = 128;
+const ROUTE_TTL: Duration = Duration::from_secs(15);
+const RECORD_TTL: Duration = Duration::from_secs(15);
 type Route = (PeerId, PeerId, u32);
+
+struct RouteState {
+    initiator: PeerId,
+    expiry: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Routes {
+    entries: BTreeMap<Route, RouteState>,
+    totals: BTreeMap<PeerId, usize>,
+}
+
+impl Routes {
+    fn add(&mut self, route: Route, initiator: PeerId, now: Instant) -> bool {
+        if self.entries.len() >= MAX_ROUTES
+            || [route.0, route.1].iter().any(|peer| {
+                self.totals.get(peer).copied().unwrap_or_default() >= MAX_ROUTES_PER_PEER
+            })
+            || self.entries.contains_key(&route)
+        {
+            return false;
+        }
+        for peer in [route.0, route.1] {
+            *self.totals.entry(peer).or_default() += 1;
+        }
+        self.entries.insert(
+            route,
+            RouteState {
+                initiator,
+                expiry: Some(now + ROUTE_TTL),
+            },
+        );
+        true
+    }
+
+    fn accept(&mut self, route: Route, initiator: PeerId, now: Instant) -> bool {
+        if let Some(state) = self.entries.get_mut(&route) {
+            if state.initiator == initiator && state.expiry.is_some_and(|expiry| now < expiry) {
+                state.expiry = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove(&mut self, route: Route) -> bool {
+        if self.entries.remove(&route).is_none() {
+            return false;
+        }
+        for peer in [route.0, route.1] {
+            let count = self.totals.get_mut(&peer).expect("route quota is tracked");
+            *count -= 1;
+            if *count == 0 {
+                self.totals.remove(&peer);
+            }
+        }
+        true
+    }
+
+    fn expired(&self, now: Instant) -> Vec<Route> {
+        self.entries
+            .iter()
+            .filter_map(|(route, state)| {
+                state.expiry.filter(|expiry| *expiry <= now).map(|_| *route)
+            })
+            .collect()
+    }
+}
 
 #[derive(Default)]
 struct Relay {
-    peers: BTreeMap<PeerId, Writer>,
-    routes: BTreeMap<Route, (PeerId, bool)>,
+    peers: BTreeMap<PeerId, Arc<Output>>,
+    routes: Routes,
 }
 
 impl Relay {
-    fn route(&mut self, local: PeerId, frame: &Frame) -> Option<Writer> {
+    fn forward(&mut self, local: PeerId, frame: Frame) {
         let remote = frame.peer;
-        if remote == local {
-            return None;
-        }
-        let target = Arc::clone(self.peers.get(&remote)?);
-        let route = (local.min(remote), local.max(remote), frame.conn);
-        match frame.op {
-            CONNECT if self.routes.len() < 4096 && !self.routes.contains_key(&route) => {
-                self.routes.insert(route, (local, false));
+        let id = frame.conn;
+        let op = frame.op;
+        let route = (local.min(remote), local.max(remote), id);
+        let target = self.peers.get(&remote);
+        let allowed = remote != local
+            && target.is_some()
+            && match op {
+                CONNECT => self.routes.add(route, local, Instant::now()),
+                ACCEPT => self.routes.accept(route, remote, Instant::now()),
+                DATA => self
+                    .routes
+                    .entries
+                    .get(&route)
+                    .is_some_and(|state| state.expiry.is_none()),
+                CLOSE => self.routes.remove(route),
+                _ => false,
+            };
+        if allowed {
+            if target.unwrap().send(
+                Frame {
+                    peer: local,
+                    ..frame
+                }
+                .encode(),
+            ) {
+                return;
             }
-            ACCEPT if self.routes.get(&route) == Some(&(remote, false)) => {
-                self.routes.insert(route, (remote, true));
-            }
-            DATA if self
-                .routes
-                .get(&route)
-                .is_some_and(|(_, accepted)| *accepted) => {}
-            CLOSE if self.routes.remove(&route).is_some() => {}
-            _ => return None,
+            self.routes.remove(route);
         }
-        Some(target)
+        if op != CLOSE {
+            if let Some(sender) = self.peers.get(&local) {
+                sender.send(Frame::close(remote, id).encode());
+            }
+        }
+    }
+
+    fn expire(&mut self) {
+        for (first, second, id) in self.routes.expired(Instant::now()) {
+            self.routes.remove((first, second, id));
+            for (local, remote) in [(first, second), (second, first)] {
+                if let Some(target) = self.peers.get(&local) {
+                    target.send(Frame::close(remote, id).encode());
+                }
+            }
+        }
+    }
+
+    fn unregister(&mut self, peer: PeerId) {
+        self.peers.remove(&peer);
+        let routes: Vec<_> = self
+            .routes
+            .entries
+            .keys()
+            .filter(|(first, second, _)| *first == peer || *second == peer)
+            .copied()
+            .collect();
+        for (first, second, id) in routes {
+            self.routes.remove((first, second, id));
+            if let Some(target) = self
+                .peers
+                .get(&(if first == peer { second } else { first }))
+            {
+                target.send(Frame::close(peer, id).encode());
+            }
+        }
+    }
+}
+
+/// An idle registered socket stays compatible with peers that do not send
+/// protocol keepalives. Once a record starts, its remaining bytes have a deadline.
+struct RecordReader<'a> {
+    socket: &'a mut TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for RecordReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let timeout = self
+            .deadline
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        if timeout == Some(Duration::ZERO) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.socket.set_read_timeout(timeout)?;
+        let n = self.socket.read(out)?;
+        if n != 0 && self.deadline.is_none() {
+            self.deadline = Some(Instant::now() + RECORD_TTL);
+        }
+        Ok(n)
     }
 }
 
 pub(crate) fn serve(listener: TcpListener) -> Result<()> {
-    let sessions = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(ConnectionBudget::default());
     let relay = Arc::new(Mutex::new(Relay::default()));
+    let weak = Arc::downgrade(&relay);
+    thread::spawn(move || {
+        while let Some(relay) = weak.upgrade() {
+            relay.lock().unwrap().expire();
+            drop(relay);
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
     for stream in listener.incoming() {
         let stream = stream?;
-        if sessions.fetch_add(1, Ordering::AcqRel) >= 1024 {
-            sessions.fetch_sub(1, Ordering::AcqRel);
+        let ip = canonical_address(stream.peer_addr()?).ip();
+        let Some(permit) = sessions.acquire(ip, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP) else {
             continue;
-        }
+        };
         let relay = Arc::clone(&relay);
-        let sessions = Arc::clone(&sessions);
         thread::spawn(move || {
+            let _permit = permit;
             let _ = serve_connection(stream, &relay);
-            sessions.fetch_sub(1, Ordering::AcqRel);
         });
     }
     Ok(())
 }
 
 fn serve_connection(mut socket: TcpStream, relay: &Mutex<Relay>) -> Result<()> {
-    socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     socket.set_nodelay(true)?;
-    let registration = Frame::read(&mut socket)?;
+    keepalive(&socket);
+    let registration = Frame::read(&mut RecordReader {
+        socket: &mut socket,
+        deadline: Some(Instant::now() + RECORD_TTL),
+    })?;
     ensure!(
         registration.op == REGISTER && registration.payload.is_empty(),
         "expected relay registration"
     );
-    let writer = Arc::new(Mutex::new(socket.try_clone()?));
     let peer = registration.peer;
-    let previous = relay
-        .lock()
-        .unwrap()
-        .peers
-        .insert(peer, Arc::clone(&writer));
-    if let Some(previous) = previous {
-        let _ = previous.lock().unwrap().shutdown(Shutdown::Both);
-    }
-    socket.set_read_timeout(None)?;
+    let writer = {
+        let mut state = relay.lock().unwrap();
+        ensure!(
+            !state.peers.contains_key(&peer),
+            "relay registration is already active"
+        );
+        // Claim ownership once, until this connection and its route state
+        // are cleaned up together. This is not authentication of vacant IDs.
+        let writer = Output::start(socket.try_clone()?.into(), 256)?;
+        state.peers.insert(peer, Arc::clone(&writer));
+        writer
+    };
     let result = loop {
-        let incoming = match Frame::read(&mut socket) {
+        let incoming = match Frame::read(&mut RecordReader {
+            socket: &mut socket,
+            deadline: None,
+        }) {
             Ok(frame) => frame,
             Err(error) => break Err(error),
         };
-        let target = relay.lock().unwrap().route(peer, &incoming);
-        let remote = incoming.peer;
-        let id = incoming.conn;
-        let op = incoming.op;
-        let sent = target.is_some_and(|target| {
-            Frame { peer, ..incoming }
-                .send(&mut target.lock().unwrap())
-                .is_ok()
-        });
-        if !sent && op != CLOSE {
-            if let Err(error) = Frame::close(remote, id).send(&mut writer.lock().unwrap()) {
-                break Err(error);
-            }
-        }
+        relay.lock().unwrap().forward(peer, incoming);
     };
-    let mut peers = relay.lock().unwrap();
-    let mut close = Vec::new();
-    if peers
-        .peers
-        .get(&peer)
-        .is_some_and(|current| Arc::ptr_eq(current, &writer))
-    {
-        peers.peers.remove(&peer);
-        peers.routes.retain(|&(first, second, id), _| {
-            if first == peer || second == peer {
-                close.push((if first == peer { second } else { first }, id));
-                false
-            } else {
-                true
-            }
-        });
-    }
-    let close: Vec<_> = close
-        .into_iter()
-        .filter_map(|(remote, id)| {
-            peers
-                .peers
-                .get(&remote)
-                .map(|target| (Arc::clone(target), id))
-        })
-        .collect();
-    drop(peers);
-    for (target, id) in close {
-        let _ = Frame::close(peer, id).send(&mut target.lock().unwrap());
-    }
+    writer.close();
+    relay.lock().unwrap().unregister(peer);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_book_releases_expired_and_closed_entries() {
+        let left = [1; 20];
+        let right = [2; 20];
+        let route = (left, right, 7);
+        let time = Instant::now();
+        let mut book = Routes::default();
+        assert!(book.add(route, left, time));
+        assert!(book.expired(time).is_empty());
+        assert_eq!(book.expired(time + ROUTE_TTL), [route]);
+        assert!(book.remove(route));
+        assert!(book.totals.is_empty());
+        assert!(book.add(route, left, time));
+        assert!(book.accept(route, left, time));
+        assert!(book.expired(time + ROUTE_TTL).is_empty());
+        assert!(book.remove(route));
+        assert!(book.totals.is_empty());
+    }
 }

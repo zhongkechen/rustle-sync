@@ -2,6 +2,7 @@
 
 """TCP Relay client, logical socket multiplexer, and lightweight Relay server."""
 
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 import logging
@@ -13,6 +14,7 @@ import struct
 from threading import Event, Lock, RLock, Thread
 import time
 
+from .hub_io import BoundedTCPServer, ConnectionBudget, Output, keepalive, records
 from .tracker import ServiceEndpoint, normalize_endpoints, parse_host_port, relay_selection_key, select_endpoint
 
 
@@ -540,17 +542,61 @@ class RelayPool:
             conn.close()
 
 
-class _RelayClientSession:
-    def __init__(self, sock: socket.socket):
-        self.sock = sock
-        self.send_lock = Lock()
-        self.peer_id: bytes | None = None
-        self.routes: set[tuple[bytes, int]] = set()
+RELAY_ROUTE_TTL = 15.0
+MAX_RELAY_ROUTES = 4096
+MAX_RELAY_ROUTES_PER_PEER = 128
 
-    def send_frame(self, opcode: int, peer_id: bytes, conn_id: int, payload: bytes = b"") -> None:
-        raw = pack_relay_frame(opcode, peer_id, conn_id, payload)
-        with self.send_lock:
-            self.sock.sendall(raw)
+
+class _RouteBook:
+    def __init__(self):
+        self.entries = {}
+        self.counts = {}
+
+    def add(self, route, initiator, now):
+        if (route in self.entries or len(self.entries) >= MAX_RELAY_ROUTES
+                or any(self.counts.get(peer, 0) >= MAX_RELAY_ROUTES_PER_PEER for peer in route[:2])):
+            return False
+        for peer in route[:2]:
+            self.counts[peer] = self.counts.get(peer, 0) + 1
+        self.entries[route] = initiator, now + RELAY_ROUTE_TTL
+        return True
+
+    def accept(self, route, initiator, now):
+        entry = self.entries.get(route)
+        if entry is None or entry[0] != initiator or entry[1] is None or entry[1] <= now:
+            return False
+        self.entries[route] = initiator, None
+        return True
+
+    def remove(self, route):
+        if self.entries.pop(route, None) is None:
+            return False
+        for peer in route[:2]:
+            self.counts[peer] -= 1
+            if not self.counts[peer]:
+                del self.counts[peer]
+        return True
+
+    def expired(self, now):
+        return [route for route, (_, deadline) in self.entries.items()
+                if deadline is not None and deadline <= now]
+
+
+class _RelayClientSession:
+    def __init__(self, sock):
+        self.output = Output(sock, 256)
+        self.peer_id = None
+
+    def send_frame(self, opcode, peer_id, conn_id, payload=b""):
+        return self.output.send(pack_relay_frame(opcode, peer_id, conn_id, payload))
+
+
+def _relay_record_size(buffer):
+    size, version, opcode, *_ = HEADER_STRUCT.unpack_from(buffer)
+    if (version != RELAY_VERSION or not OP_REGISTER <= opcode <= OP_CLOSE
+            or not RELAY_HEADER_SIZE <= size <= RELAY_HEADER_SIZE + RELAY_MAX_PAYLOAD):
+        raise ValueError("Invalid Relay frame")
+    return size
 
 
 class _RelayServerHandler(socketserver.BaseRequestHandler):
@@ -560,21 +606,21 @@ class _RelayServerHandler(socketserver.BaseRequestHandler):
         sock.settimeout(server.client_timeout)
         with suppress(OSError):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        keepalive(sock)
         session = _RelayClientSession(sock)
         try:
-            while not server.stopping.is_set():
-                try:
-                    frame = read_relay_frame(sock)
-                except TimeoutError:
-                    continue
+            for data in records(sock, server.stopping, session.output,
+                                RELAY_HEADER_SIZE, _relay_record_size):
+                frame = unpack_relay_frame(bytearray(data))
                 server.route_frame(session, frame)
         except (EOFError, OSError, ValueError):
             pass
         finally:
+            session.output.close()
             server.unregister(session)
 
 
-class RelayServer(socketserver.ThreadingTCPServer):
+class RelayServer(BoundedTCPServer):
     """Lightweight self-hosted TCP relay server."""
 
     allow_reuse_address = True
@@ -583,9 +629,11 @@ class RelayServer(socketserver.ThreadingTCPServer):
     def __init__(self, server_address, *, client_timeout: float = 1.0):
         self.client_timeout = float(client_timeout)
         self.stopping = Event()
+        self.budget = ConnectionBudget(1024, 64)
         self._lock = RLock()
         self._peers: dict[bytes, _RelayClientSession] = {}
-        self.observed_frames: list[tuple[int, bytes, int, int, bytes]] = []
+        self._routes = _RouteBook()
+        self._observed_frames = deque(maxlen=4096)
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(server_address, _RelayServerHandler)
@@ -597,56 +645,72 @@ class RelayServer(socketserver.ThreadingTCPServer):
         super().server_bind()
 
     @property
-    def port(self) -> int:
+    def port(self):
         return self.server_address[1]
 
-    def route_frame(self, sender: _RelayClientSession, frame: RelayFrame) -> None:
+    @property
+    def observed_frames(self):
         with self._lock:
-            self.observed_frames.append((frame.opcode, frame.peer_id, frame.conn_id, len(frame.payload), frame.reserved))
-            if frame.opcode == OP_REGISTER:
+            return list(self._observed_frames)
+
+    def route_frame(self, sender, frame):
+        with self._lock:
+            self._observed_frames.append((frame.opcode, frame.peer_id, frame.conn_id, len(frame.payload), frame.reserved))
+            if sender.peer_id is None:
+                if frame.opcode != OP_REGISTER or frame.payload or frame.peer_id in self._peers:
+                    raise ValueError("Expected an available Relay registration")
+                # Never replace an active owner; legacy registration does not
+                # authenticate a device that claims an unoccupied ID.
                 sender.peer_id = frame.peer_id
                 self._peers[frame.peer_id] = sender
                 return
-            if sender.peer_id is None:
-                return
-            target = self._peers.get(frame.peer_id)
-            if target is None:
-                if frame.opcode != OP_CLOSE:
-                    with suppress(OSError):
-                        sender.send_frame(OP_CLOSE, frame.peer_id, frame.conn_id)
-                return
-            if frame.opcode in (OP_CONNECT, OP_ACCEPT):
-                sender.routes.add((frame.peer_id, frame.conn_id))
-                target.routes.add((sender.peer_id, frame.conn_id))
-            elif frame.opcode == OP_CLOSE:
-                sender.routes.discard((frame.peer_id, frame.conn_id))
-                target.routes.discard((sender.peer_id, frame.conn_id))
-            sender_id = sender.peer_id
-        try:
-            target.send_frame(frame.opcode, sender_id, frame.conn_id, frame.payload)
-        except OSError:
+            local, remote, conn_id = sender.peer_id, frame.peer_id, frame.conn_id
+            target = self._peers.get(remote)
+            route = min(local, remote), max(local, remote), conn_id
+            allowed = False
+            if target is not None and local != remote:
+                if frame.opcode == OP_CONNECT:
+                    allowed = self._routes.add(route, local, time.monotonic())
+                elif frame.opcode == OP_ACCEPT:
+                    allowed = self._routes.accept(route, remote, time.monotonic())
+                elif frame.opcode == OP_DATA:
+                    state = self._routes.entries.get(route)
+                    allowed = state is not None and state[1] is None
+                elif frame.opcode == OP_CLOSE:
+                    allowed = self._routes.remove(route)
+            if allowed:
+                if target.send_frame(frame.opcode, local, conn_id, frame.payload):
+                    return
+                self._routes.remove(route)
             if frame.opcode != OP_CLOSE:
-                with suppress(OSError):
-                    sender.send_frame(OP_CLOSE, frame.peer_id, frame.conn_id)
+                sender.send_frame(OP_CLOSE, remote, conn_id)
 
-    def unregister(self, session: _RelayClientSession) -> None:
+    def service_actions(self):
+        with self._lock:
+            for first, second, conn_id in self._routes.expired(time.monotonic()):
+                self._routes.remove((first, second, conn_id))
+                for local, remote in ((first, second), (second, first)):
+                    target = self._peers.get(local)
+                    if target is not None:
+                        target.send_frame(OP_CLOSE, remote, conn_id)
+
+    def unregister(self, session):
         with self._lock:
             peer_id = session.peer_id
-            if peer_id is not None and self._peers.get(peer_id) is session:
-                del self._peers[peer_id]
-            routes = list(session.routes)
-            session.routes.clear()
-            notify = []
-            if peer_id is not None:
-                for remote_id, conn_id in routes:
-                    target = self._peers.get(remote_id)
-                    if target is not None:
-                        target.routes.discard((peer_id, conn_id))
-                        notify.append((target, peer_id, conn_id))
-        for target, pid, conn_id in notify:
-            with suppress(OSError):
-                target.send_frame(OP_CLOSE, pid, conn_id)
+            if peer_id is None or self._peers.get(peer_id) is not session:
+                return
+            del self._peers[peer_id]
+            for first, second, conn_id in list(self._routes.entries):
+                if peer_id not in (first, second):
+                    continue
+                self._routes.remove((first, second, conn_id))
+                target = self._peers.get(second if peer_id == first else first)
+                if target is not None:
+                    target.send_frame(OP_CLOSE, peer_id, conn_id)
 
     def shutdown(self):
         self.stopping.set()
+        with self._lock:
+            for session in self._peers.values():
+                session.output.close()
         super().shutdown()

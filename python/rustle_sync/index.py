@@ -23,10 +23,10 @@ from .encrypted import (
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
     apply_metadata, destination, install_chunks, open_source, safe_share_symlink, safe_symlink_target,
-    write_symlink,
+    validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
-from .pieces import PieceCache
+from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .protocol import StandardKey
 from .store import FileRecord
@@ -35,6 +35,19 @@ from .tree import Tree, is_sync_path, newer
 
 
 log = logging.getLogger(__name__)
+
+
+ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
+
+
+def root_identity(root):
+    try:
+        status = root.stat(follow_symlinks=False)
+    except OSError:
+        raise OSError(ROOT_UNAVAILABLE) from None
+    if not stat.S_ISDIR(status.st_mode):
+        raise OSError(ROOT_UNAVAILABLE)
+    return [status.st_dev, status.st_ino]
 
 
 def disk_stamp(path):
@@ -304,6 +317,12 @@ class Folder:
         if config.path is None or config.paused:
             return
         root = Path(config.path)
+        identity = expected = None
+        if self.key.signer is not None:
+            identity = root_identity(root)
+            expected = self.store.root_identity(config.id)
+            if expected is not None and expected != identity:
+                raise OSError(ROOT_UNAVAILABLE)
         if watch is not None:
             watch(root)
             if not self.key.is_ciphertext_only:
@@ -335,7 +354,19 @@ class Folder:
         enc_key = self.key.enc_key
         hash_fn = self.key.hash_fn
         digest_size = self.key.digest_size
-        if self.key.signer is not None:
+        if identity is not None:
+            if root_identity(root) != identity:
+                raise OSError(ROOT_UNAVAILABLE)
+            if expected is None and any(record.stamp for record in records.values()):
+                # Before binding a legacy volume, require a path whose saved
+                # device and inode still match on the root filesystem.
+                if not any(
+                    kind != "xattr" and status.st_dev == identity[0]
+                    and (record := records.get(self.wire_path(path))) is not None
+                    and record.stamp and record.stamp[:2] == (status.st_dev, status.st_ino)
+                    for path, (kind, status, _, _) in present_disk.items()
+                ):
+                    raise OSError(ROOT_UNAVAILABLE)
             for disk_p, (kind, status, stamp, payload) in present_disk.items():
                 wire_p = self.wire_path(disk_p)
                 previous = records.get(wire_p)
@@ -348,14 +379,19 @@ class Folder:
                 main = self.local_version(disk_p, status, partials.get(wire_p, previous), kind=kind, payload=payload)
                 info = None
                 if kind == "file" and main.get(b"size", 0):
-                    with open_source(root, disk_p) as file:
-                        src = FileSource(file, stamp)
-                        if enc_key is not None:
-                            info = encrypt_piece_metadata(src.read_at, src.size, piece_length(src.size), enc_key)
-                            content_hash = encrypted_meta_hash(info)
-                        else:
-                            info = src.metadata(hash_fn=hash_fn)
-                            content_hash = hash_fn(info[b"pieces"])
+                    try:
+                        with open_source(root, disk_p) as file:
+                            src = FileSource(file, stamp)
+                            if enc_key is not None:
+                                info = encrypt_piece_metadata(src.read_at, src.size, piece_length(src.size), enc_key)
+                                content_hash = encrypted_meta_hash(info)
+                            else:
+                                info = src.metadata(hash_fn=hash_fn)
+                                content_hash = hash_fn(info[b"pieces"])
+                    except PermissionError:
+                        # The entry was observed, but its contents cannot be read.
+                        # Keep its existing signed record and scan other files.
+                        continue
                     main.update({b"hash": content_hash, b"npieces": len(info[b"pieces"]) // digest_size})
                 elif kind == "xattr" and payload:
                     plen = piece_length(len(payload))
@@ -415,6 +451,11 @@ class Folder:
                 changes[wire_p] = FileRecord(self.sign(wire_main))
         with self.lock:
             if self.config == config and self.records is records and self.partials is partials:
+                if identity is not None:
+                    if root_identity(root) != identity:
+                        raise OSError(ROOT_UNAVAILABLE)
+                    if expected is None:
+                        self.store.bind_root_identity(config.id, identity)
                 self.present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
                 self.commit(changes)
                 if self._placeholders_enabled() or markers:
@@ -540,22 +581,40 @@ class Folder:
                     or not self.remote_wins(entry)):
                 raise OSError("Folder or file changed while opening the piece cache")
             previous = self.partials.get(wire_p)
-            if previous is not None and previous.entry[b"sig"] == entry[b"sig"]:
-                previous.check_source(info)
-                return previous
+            same_version = previous is not None and previous.entry[b"sig"] == entry[b"sig"]
+            if same_version:
+                try:
+                    previous.check_source(info)
+                except SourceMetadataMismatch:
+                    if not previous.retire_unverified():
+                        raise
+                else:
+                    publish = previous.on_verified
+                    if publish is not None and previous.available():
+                        publish(previous)
+                    return previous
             baseline = previous.baseline if previous is not None else None
+
+            def persist_verified(cache):
+                with self.lock:
+                    if self.partials.get(wire_p) is cache and cache.on_verified is not None:
+                        self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
+                        cache.on_verified = None
+
             cached = PieceCache(
                 self.cache_dir / entry[b"sig"].hex(), entry, info,
                 encrypted=self.key.encrypted,
                 hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
+                on_verified=persist_verified,
             )
             # Earlier daemon caches used the content hash as the directory name.
             legacy = self.cache_dir / entry[b"main"][b"hash"].hex()
             cached.import_verified(legacy)
-            self.store.put_partial_file(config.id, entry, info, baseline=baseline)
             self.partials = {**self.partials, wire_p: cached}
+            if cached.available():
+                persist_verified(cached)
             shutil.rmtree(legacy, ignore_errors=True)
-            if previous is not None:
+            if previous is not None and not same_version:
                 previous.discard()
             return cached
 
@@ -570,7 +629,7 @@ class Folder:
 
             def install(root, check_install, c=cached, dp=disk_p, lm=logical):
                 c.install(
-                    root, before_replace=check_install,
+                    root, before_replace=check_install, preserve_metadata=True,
                     enc_key=self.key.enc_key, disk_path=dp, logical_main=lm,
                 )
                 return c.info
@@ -624,9 +683,13 @@ class Folder:
         if not config.selective:
             return True
         decoded = os.fsdecode(b"/".join(path))
-        includes = any(decoded == name or decoded.startswith(name + "/") for name in config.selected)
-        excludes = any(decoded == name or decoded.startswith(name + "/") for name in config.excluded)
-        return includes and not excludes
+        # Longer component-aligned matches are more specific. Keep an
+        # exact tie excluded, matching the Rust daemon.
+        included = max((len(name) for name in config.selected
+                        if decoded == name or decoded.startswith(name + "/")), default=-1)
+        excluded = max((len(name) for name in config.excluded
+                        if decoded == name or decoded.startswith(name + "/")), default=-1)
+        return included > excluded
 
     def remote_wins(self, entry):
         path = tuple(entry[b"main"][b"path"])
@@ -788,6 +851,7 @@ class Folder:
         logical = self.logical_main(main)
         disk_p = tuple(logical[b"path"])
         entry_type = logical[b"type"]
+        validate_metadata(logical.get(b"perm"), logical.get(b"mtime"))
         if entry_type == 5:
             return self._apply_xattr(entry, fetch)
         if entry_type not in (1, 2, 3):
@@ -871,7 +935,8 @@ class Folder:
         elif entry_type == 3:
             write_symlink(root, disk_p, logical[b"link"], before_replace=check_install)
         elif logical[b"size"] == 0:
-            install_chunks(root, disk_p, (), before_replace=check_install)
+            install_chunks(root, disk_p, (), before_replace=check_install,
+                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
         elif entry.get(b"have", 0) > 0:
             info = fetch(root, check_install)
             if info is None:
@@ -884,10 +949,7 @@ class Folder:
                 return False
             stamp = None
             if logical[b"state"] == 1:
-                if entry_type == 1:
-                    apply_metadata(target, perm=logical.get(b"perm", 0o644),
-                                   mtime=logical.get(b"mtime"), zero_mode=0)
-                elif entry_type == 2:
+                if entry_type == 2:
                     apply_metadata(target, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"), is_dir=True)
                 stamp = disk_stamp(target)
             self.commit({wire_p: FileRecord(entry, stamp, info)})

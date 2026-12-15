@@ -10,6 +10,8 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 `--listen` 是对端同步地址。示例只允许本机连接；跨主机同步时改为你控制的网卡地址。`--http` 是管理接口和 Web UI 地址，默认是 `127.0.0.1:8888`。打开 `http://127.0.0.1:8888/gui/` 可以管理共享、查看对端和恢复历史版本。管理接口建议保持回环监听，不直接暴露到公网。重启时复用 `--storage`，并确保状态目录仅服务账户可读写。
 
+对于可写共享，守护进程会记录配置路径实际对应的目录。若磁盘卸载，或同一路径下出现了另一个目录，守护进程会停止扫描该共享，不会传播删除。恢复原挂载后可继续同步。如果是有意将数据迁移到新目录或文件系统，请先确认文件完整，再断开共享并重新连接到新目录。
+
 ## 启动配置
 
 使用 `rustle-sync serve --config /path/to/config.json` 加载 JSON。以下路径为占位符，请换成你有权访问的目录：
@@ -20,7 +22,7 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
   "directory_root": "/path/to/shares",
   "listening_address": "127.0.0.1",
   "listening_port": 36481,
-  "folder_rescan_interval": 3,
+  "folder_rescan_interval": 600,
   "download_limit": 0,
   "upload_limit": 0,
   "webui": {"listen": "127.0.0.1:8888"}
@@ -28,6 +30,8 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 ```
 
 若需要非回环监听，须配置管理认证。可配置 `webui.login` 与密码，或为 REST 使用 `webui.api_key`；跨主机管理应使用 TLS 或受控隧道。不要将真实凭据提交到仓库。
+
+管理请求的应用层处理有并发上限。Rust 监听器对套接字写入设有超时。HTTP 传输层的连接管理（包括读取和 TLS 握手）不受应用层并发上限约束。需要远程管理时，请使用受信网络或配置了限流的反向代理。
 
 ## 选择对端连接方式
 

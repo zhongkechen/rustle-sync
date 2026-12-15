@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use ed25519_dalek::VerifyingKey;
 
 use crate::bencode::{bytes, decode, encode, Value};
 use crate::crypto::{RelativePath, ShareKey};
 use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
 
 use super::{
-    entry_path, open_share_file, streams::AttributeStamp, verify_persisted_entry, Index, Record,
-    Stamp,
+    entry_path, open_share_file, share_file_status, streams::AttributeStamp,
+    verify_persisted_entry, Index, Record, Stamp,
 };
 
 #[derive(Clone)]
@@ -92,9 +93,10 @@ impl StoredIndex {
                         });
                     }
                     let f = StoredFingerprint::decode(raw)?;
-                    let mode = open_share_file(root, &disk_path)
+                    let mode = share_file_status(root, &disk_path)
                         .ok()
-                        .and_then(|file| file.metadata().ok())
+                        .flatten()
+                        .filter(|status| status.is_file())
                         .map_or(0, |meta| std::os::unix::fs::MetadataExt::mode(&meta));
                     Ok(Stamp {
                         dev: f.dev,
@@ -184,6 +186,7 @@ impl StoredIndex {
             }
         }
         Ok(Index {
+            generation: 0,
             public,
             entries,
             selected: select("selected")?,
@@ -192,104 +195,134 @@ impl StoredIndex {
         })
     }
 
-    fn row(key: &ShareKey, path: &RelativePath, record: &Record) -> Result<FileRow> {
-        let logical = key.logical(record.entry.field("main")?)?;
-        let stamp = record
-            .stamp
-            .map(|s| -> Result<_> {
-                let kind = logical.num("type")?;
-                if kind == 2 || kind == 3 {
-                    let third = if kind == 2 {
-                        Value::Int(s.mode.into())
-                    } else {
-                        bytes(logical.data("link")?)
-                    };
-                    return Ok(encode(&Value::List(vec![
-                        Value::Int(s.dev.try_into()?),
-                        Value::Int(s.ino.try_into()?),
-                        third,
-                    ])));
-                }
-                encode_stamp(s)
-            })
-            .transpose()?;
-        Ok(FileRow {
-            path: path.join(&b'/'),
-            entry: encode(&record.entry),
-            stamp: match record.attribute_stamp {
-                Some(observation) => Some(encode(&observation.value()?)),
-                None => stamp,
-            },
-            info: record.info.as_ref().map(encode),
-        })
-    }
-
-    /// Persist a known set of changed paths without walking the index or selection.
-    pub(super) fn save_records(
-        &self,
-        key: &ShareKey,
-        changes: &BTreeMap<RelativePath, Record>,
-    ) -> Result<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let records = changes
-            .iter()
-            .map(|(path, record)| Self::row(key, path, record))
-            .collect::<Result<Vec<_>>>()?;
-        SqliteStore::open(&self.state)?.put_index_records(&self.id, &records, |row, partial| {
-            decode(&row.entry)
-                .and_then(|entry| Self::finished_partial(&entry, partial))
-                .unwrap_or(false)
-        })
-    }
-
-    fn finished_partial(installed: &Value, partial: &[u8]) -> Result<bool> {
-        let previous = decode(partial)?;
-        let state = installed.field("main")?.num("state")?;
-        Ok(installed.data("sig")? == previous.data("sig")? || state == 2)
-    }
-
     pub(super) fn save(&self, key: &ShareKey, prior: &Index, index: &Index) -> Result<()> {
-        let records = index
+        let changed: Vec<_> = index
             .entries
             .iter()
             .filter(|(path, record)| prior.entries.get(*path) != Some(*record))
-            .map(|(path, record)| Self::row(key, path, record))
+            .collect();
+        let selection = (prior.selected != index.selected || prior.excluded != index.excluded)
+            .then_some((&index.selected, &index.excluded));
+        self.save_delta(key, &changed, index.public, selection)
+    }
+
+    pub(super) fn save_delta(
+        &self,
+        key: &ShareKey,
+        changed: &[(&RelativePath, &Record)],
+        public: Option<VerifyingKey>,
+        selection: Option<(&BTreeSet<RelativePath>, &BTreeSet<RelativePath>)>,
+    ) -> Result<()> {
+        let records = changed
+            .iter()
+            .map(|(path, record)| -> Result<_> {
+                let logical = key.logical(record.entry.field("main")?)?;
+                let stamp = record
+                    .stamp
+                    .map(|s| -> Result<_> {
+                        let kind = logical.num("type")?;
+                        if kind == 2 || kind == 3 {
+                            let third = if kind == 2 {
+                                Value::Int(s.mode.into())
+                            } else {
+                                bytes(logical.data("link")?)
+                            };
+                            return Ok(encode(&Value::List(vec![
+                                Value::Int(s.dev.try_into()?),
+                                Value::Int(s.ino.try_into()?),
+                                third,
+                            ])));
+                        }
+                        encode_stamp(s)
+                    })
+                    .transpose()?;
+                Ok(FileRow {
+                    path: path.join(&b'/'),
+                    entry: encode(&record.entry),
+                    stamp: match record.attribute_stamp {
+                        Some(observation) => Some(encode(&observation.value()?)),
+                        None => stamp,
+                    },
+                    info: record.info.as_ref().map(encode),
+                })
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut db = SqliteStore::open(&self.state)?;
-        if let Some(public) = index.public {
-            db.put_settings(&[(
-                &format!("public:{}", self.id),
-                hex::encode(public.as_bytes()),
-            )])?;
+        if selection.is_none() {
+            return db.put_index_records(
+                &self.id,
+                &records,
+                public.as_ref().map(|key| key.as_bytes().as_slice()),
+                |row, previous| {
+                    let Ok(installed) = decode(&row.entry) else {
+                        return false;
+                    };
+                    let Ok(previous) = decode(previous) else {
+                        return false;
+                    };
+                    let Ok(state) = installed.field("main").and_then(|main| main.num("state"))
+                    else {
+                        return false;
+                    };
+                    state == 2
+                        || installed
+                            .data("sig")
+                            .ok()
+                            .zip(previous.data("sig").ok())
+                            .is_some_and(|(installed, previous)| installed == previous)
+                },
+            );
         }
-        let finished = db
-            .partials(&self.id)?
-            .into_iter()
-            .filter_map(|partial| {
-                let row = records.iter().find(|row| row.path == partial.path)?;
-                Self::finished_partial(&decode(&row.entry).ok()?, &partial.entry)
-                    .ok()?
-                    .then_some(partial.path)
-            })
-            .collect::<Vec<_>>();
-        let convert = |paths: &std::collections::BTreeSet<crate::crypto::RelativePath>| -> Result<Vec<String>> {
-            paths.iter().map(|path| String::from_utf8(path.join(&b'/')).context("Python selection path is not UTF-8")).collect()
+        let finished = if records.is_empty() {
+            Vec::new()
+        } else {
+            let partials = db.partials(&self.id)?;
+            if partials.is_empty() {
+                Vec::new()
+            } else {
+                let by_path: HashMap<&[u8], &FileRow> = records
+                    .iter()
+                    .map(|row| (row.path.as_slice(), row))
+                    .collect();
+                partials
+                    .into_iter()
+                    .filter_map(|partial| {
+                        let row = by_path.get(partial.path.as_slice())?;
+                        let installed = decode(&row.entry).ok()?;
+                        let previous = decode(&partial.entry).ok()?;
+                        let state = installed.field("main").ok()?.num("state").ok()?;
+                        if installed.data("sig").ok()? == previous.data("sig").ok()? || state == 2 {
+                            Some(partial.path)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }
         };
-        let selected = convert(&index.selected)?;
-        let excluded = convert(&index.excluded)?;
-        let selection = (prior.selected != index.selected || prior.excluded != index.excluded)
-            .then_some((selected.as_slice(), excluded.as_slice()));
+        let convert = |paths: &BTreeSet<RelativePath>| -> Result<Vec<String>> {
+            paths
+                .iter()
+                .map(|path| {
+                    String::from_utf8(path.join(&b'/'))
+                        .context("Python selection path is not UTF-8")
+                })
+                .collect()
+        };
+        let converted = selection
+            .map(|(selected, excluded)| -> Result<_> {
+                Ok((convert(selected)?, convert(excluded)?))
+            })
+            .transpose()?;
+        let selection_slices = converted
+            .as_ref()
+            .map(|(selected, excluded)| (selected.as_slice(), excluded.as_slice()));
         db.put_index(
             &self.id,
             &records,
             &finished,
-            index
-                .public
-                .as_ref()
-                .map(|public| public.as_bytes().as_slice()),
-            selection,
+            public.as_ref().map(|public| public.as_bytes().as_slice()),
+            selection_slices,
         )
     }
 }
@@ -421,6 +454,74 @@ mod tests {
             "reload must not rewrite stored history"
         );
         assert_eq!(db.partials(id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stored_index_delta_persists_batch_and_reloads() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("../daemon/storage_schema.sql"))?;
+        let id = "delta-share";
+        db.execute("INSERT INTO folders VALUES (?1, '{}')", [id])?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro_secret = rw.read_key();
+        let stored = StoredIndex {
+            state: state.path().to_owned(),
+            id: id.to_owned(),
+        };
+        let prefs = crate::folder::Preferences {
+            selective: true,
+            placeholders: true,
+            ..Default::default()
+        };
+        let folder = crate::folder::Folder::new_stored(
+            share.path().to_owned(),
+            ShareKey::parse(&ro_secret)?,
+            [4; 20],
+            false,
+            prefs.clone(),
+            stored.clone(),
+        )?;
+        folder.remember_public(rw.signer.as_ref().unwrap().verifying_key().as_bytes())?;
+        let make_entry = |name: &[u8]| -> Result<Value> {
+            let mut entry = rw.sign(dict([
+                ("owner", bytes([1; 20])),
+                ("path", path_value(&vec![name.to_vec()])),
+                ("time", int(10)),
+                ("otime", int(1)),
+                ("type", int(1)),
+                ("state", int(1)),
+                ("size", int(12)),
+                ("npieces", int(1)),
+                ("hash", bytes(vec![0; rw.digest_size()])),
+                ("perm", int(0o644)),
+            ]))?;
+            entry.put("have", int(1));
+            Ok(entry)
+        };
+        let first = make_entry(b"first.bin")?;
+        let second = make_entry(b"second.bin")?;
+        let handled = folder.index_unselected_batch(&[&first, &second], true)?;
+        assert_eq!(handled, vec![true, true]);
+        assert!(share.path().join("first.bin.rsls").exists());
+        assert!(share.path().join("second.bin.rsls").exists());
+
+        // Reloading from SQLite must see both delta-persisted rows and recreate
+        // a manually removed placeholder on the initial scan after restart.
+        fs::remove_file(share.path().join("first.bin.rsls"))?;
+        let reloaded = crate::folder::Folder::new_stored(
+            share.path().to_owned(),
+            ShareKey::parse(&ro_secret)?,
+            [4; 20],
+            false,
+            prefs,
+            stored,
+        )?;
+        assert_eq!(reloaded.tree()?.entries.len(), 2);
+        reloaded.scan()?;
+        assert!(share.path().join("first.bin.rsls").exists());
         Ok(())
     }
 }

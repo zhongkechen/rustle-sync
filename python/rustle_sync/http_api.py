@@ -17,7 +17,7 @@ import socket
 import sqlite3
 import ssl
 import time
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__ as VERSION
@@ -125,14 +125,35 @@ def _is_loopback_host(host):
     return True
 
 
+def _management_credentials(config):
+    username = config.get("login")
+    password = config.get("password")
+    password_hash = config.get("password_hash_unified")
+    salt = config.get("password_hash_salt_unified")
+    api_key = config.get("api_key")
+    if any(value is not None and not isinstance(value, str)
+           for value in (username, password, password_hash, salt, api_key)):
+        raise ValueError("Management credentials must be strings")
+    if api_key is not None and not api_key.strip():
+        raise ValueError("Management API key must not be blank")
+    if any(value is not None for value in (username, password, password_hash)):
+        if not username or ":" in username or not (password or password_hash):
+            raise ValueError("Basic management authentication requires a login and password or hash")
+        if password_hash and not re.fullmatch(r"[0-9a-fA-F]{64}", password_hash):
+            raise ValueError("Invalid Basic management password hash")
+    return username, password, password_hash or None, salt or "", api_key or None
+
+
 class ManagementServer(ThreadingHTTPServer):
+    max_requests = 16
+    handshake_timeout = 5
+
     def __init__(self, address, node, config):
         self.node = node
-        self.username = config.get("login")
-        self.password = config.get("password")
-        self.password_hash = config.get("password_hash_unified")
-        self.salt = config.get("password_hash_salt_unified", "")
-        self.api_key = config.get("api_key")
+        self.username, self.password, self.password_hash, self.salt, self.api_key = (
+            _management_credentials(config)
+        )
+        self._incoming = BoundedSemaphore(self.max_requests)
         self.session_lock = Lock()
         self.sessions = {}
         self.legacy_diagnostic_cursors = {}
@@ -146,10 +167,32 @@ class ManagementServer(ThreadingHTTPServer):
         if config.get("force_https"):
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(config["ssl_certificate"], config["ssl_private_key"])
+        self._tls = tls
         super().__init__(address, ManagementHandler)
-        if tls is not None:
-            self.socket = tls.wrap_socket(self.socket, server_side=True)
         self.cookie = f"GUID_{secrets.token_hex(8)}_{self.server_port}"
+
+    def process_request(self, request, address):
+        if not self._incoming.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self._incoming.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            if self._tls is not None:
+                try:
+                    request.settimeout(self.handshake_timeout)
+                    request = self._tls.wrap_socket(request, server_side=True)
+                except OSError:
+                    self.shutdown_request(request)
+                    return
+            super().process_request_thread(request, address)
+        finally:
+            self._incoming.release()
 
     def issue(self):
         cookie, token = secrets.token_hex(24), secrets.token_hex(24)
@@ -196,7 +239,9 @@ class ManagementHandler(BaseHTTPRequestHandler):
 
     def basic(self):
         server = self.server
-        if server.username is None and server.password is None and server.password_hash is None:
+        if not self.basic_required():
+            if server.api_key:
+                return False
             hostname = urlsplit("//" + self.headers.get("Host", "")).hostname
             if hostname != "localhost":
                 try:
@@ -263,12 +308,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         return body
 
     def basic_required(self):
-        server = self.server
-        return (
-            server.username is not None
-            or server.password is not None
-            or server.password_hash is not None
-        )
+        return self.server.username is not None
 
     def serve_webui_asset(self, payload, content_type):
         if self.command != "GET":
@@ -335,6 +375,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 self.respond(200, value({"error": error.code, "message": str(error)}))
             else:
                 self.respond(error.status, {"status": error.status, "error": str(error)})
+        except sqlite3.Error:
+            self.respond(500, {"status": 500, "error": "Storage operation failed"})
         except (ValueError, KeyError, TypeError, AttributeError, OSError, OverflowError) as error:
             self.respond(400, {"status": 400, "error": str(error)})
 
@@ -996,13 +1038,17 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if len(path) == 2:
             fid, resource = path
             if resource == "invites" and self.command == "POST":
-                return service.invite(fid)
+                return service.invite(fid, params["ttl"]) if "ttl" in params else service.invite(fid)
+            if resource == "invites" and self.command == "GET":
+                return service.invites(fid)
             if resource == "requests" and self.command == "GET":
                 return service.pending(fid)
             if resource == "members" and self.command == "GET":
                 return service.members(fid)
             if resource == "members" and self.command == "POST":
                 return service.set_member(fid, params["member"], params["action"], params.get("role"))
+        if len(path) == 3 and path[1] == "invites" and self.command == "DELETE":
+            return service.revoke_invite(path[0], path[2])
         raise ManagementError("Unknown advanced share endpoint", status=404)
 
     def rest_jobs(self, tail, params):

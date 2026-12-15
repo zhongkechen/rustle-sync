@@ -22,6 +22,27 @@ cargo build --locked --manifest-path rust/Cargo.toml
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## GitHub issue 和 PR 标签
+
+按 issue **请求做什么**、PR **实际改了什么**分别分类。有合适的主标签时，选一个最能概括主要工作的标签。
+
+| 标签 | Issue | PR |
+| --- | --- | --- |
+| `bug` | 已有行为不正确，或发生回归。写清预期行为和实际结果。 | 修复已有行为，包括构建、CI 或测试运行器的故障。随修复添加回归测试，不改变主标签。 |
+| `enhancement` | 请求新增功能或扩展已有行为。 | 新增能力，例如支持新平台。附带的修复或文档更新不改变主标签。 |
+| `documentation` | 请求更正文档、补充说明或提出设计方案。 | 主要改文档，或仅提出 ADR 而不实现。若同时实现了 ADR，按代码实际交付的内容分类。 |
+
+不要直接照抄关联 issue 的标签。例如，PR 只补充某个 bug 的临时规避方法，应标 `documentation`，而不是 `bug`。纯依赖升级、打包整理或测试覆盖扩充，不必硬贴这三个标签之一。
+
+适用时在主标签之外补充范围和辅助标签；它们提供上下文，不替代主标签。
+
+| 类别 | 标签 | Issue | PR |
+| --- | --- | --- | --- |
+| 平台 | `linux`、`macos`、`windows` | 当 bug、功能或行为特定于一个或多个操作系统（例如特定系统的文件监控、打包或 CI）时添加。跨平台或平台无关的问题不加平台标签。 | 当改动针对一个或多个特定操作系统时添加。跨平台改动不加平台标签。 |
+| 实现 | `rust`、`python` | 问题仅涉及某一实现时加 `rust` 或 `python`；明确同时跟踪两种实现的工作时两者都加。与具体实现无关的事项（如共享协议设计、Web UI 资源、E2E 测试框架或通用文档）不加实现标签。 | 改动涉及对应实现目录（`rust/` 或 `python/`）及其依赖、打包或 CI 时加 `rust` 或 `python`，同时改动两端时两者都加。未改动任一实现时不加。 |
+
+按需组合主标签与辅助标签，例如：Rust 守护进程的 Windows 专属缺陷标 `bug`、`windows`、`rust`；两端新增 macOS 支持标 `enhancement`、`macos`、`rust`、`python`；仅补充 Linux 行为说明的文档 PR 标 `documentation`、`linux`。当仓库开始跟踪其他操作系统的专属工作时，按同样的小写命名方式新增对应平台标签。适用时继续保留 `dependencies`、`accessibility` 等其他辅助标签。
+
 ## 测试组织
 
 - **共用黑盒测试：** 仓库只有一套共用的 E2E 黑盒测试集，位于 [`e2e/`](../e2e/)，从程序外部验证可观察的行为。新增测试优先写成黑盒测试。所有黑盒用例必须加入当前测试集，本地和 CI 均通过同一个入口 [`e2e/run.py`](../e2e/run.py) 运行。通过入口参数筛选用例和端点组合，不另建测试集、独立脚本或测试入口。
@@ -75,11 +96,13 @@ python3 -m unittest discover -s e2e/tests -v
 
 按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
 
-| 级别 | 本级新增覆盖范围 |
+档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。端点选择（`--fixture-module` 或 `--*-adapter`）独立于能力档位。
+
+| 级别 | 本级新增覆盖的能力 |
 | --- | --- |
-| `v2` | 标准共享 A/B 和加密共享 D/E/F 系列。在线配对使用 A/A、A/B、D/D 和 D/E。 |
-| `v3` | SHA-256 标准共享 G/G、G/H 和高级共享成员的完整授权流程 |
-| `rustle` 或 `all`（默认） | 管理、默认共享、文件系统、所有者离线时的密文副本、IPv4 局域网发现、选择性同步占位符、链接和 Hub |
+| `v2` | Resilio Sync 2.8.1 Personal/Free（个人免费版）授权下可用的功能（例如标准共享 A/B、加密共享 D/E/F、传输与发现、元数据、归档、恢复、迁移及对应的本地管理与存储校验）。 |
+| `v3` | Resilio Sync 3.1.3 Personal（个人版）授权下可用、但 `v2` 基线不可用的功能，例如采用 SHA-256 的标准共享 G/G、G/H，以及个人版可用的高级共享、设备关联（M）和选择性同步。选择 `v3` 也会同时运行全部 `v2` 用例。 |
+| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。只有确实需要扩展协议的用例才能加入本级。选择 `rustle` 或 `all` 仍包含 `v2` 和 `v3` 的用例。 |
 
 先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target` 与 `--peer` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
@@ -110,7 +133,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 声明 `tunnel_revocation=1` 的成员可以在 TLS 内接收隧道拒绝应答。对其他成员，拥有者在验证客户端证书时通知撤销。只有验证了根拥有者的身份并收到明确的撤销错误码或 TLS `certificate_revoked` 告警，才可依据远端拒绝持久化撤销状态。单独断线无法证明撤销。
 
-使用内置命令行程序时，还会运行所选级别的守护进程工作流。Rustle 级别的合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
+使用内置命令行程序时，还会运行所选级别的守护进程工作流与本地合约测试。本地合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
 
 - **管理** 验证 API 密钥的拒绝与接受、共享登记、断开后本地文件保留，以及身份、暂停状态和已知主机的持久化。
 - **本地文件** 验证 `.sync/IgnoreList`，在重启前后对照 HTTP 列表和 `.sync/Archive` 的实际内容，恢复历史版本并确认版本同步回对端。
@@ -121,7 +144,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 ### 外部适配器
 
-在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部适配器运行可移植的目录用例。完整的 Rustle 级别需要内置驱动来执行本地合约测试。管理接口可以不同，但线上协议和共享语义必须一致。
+在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部命令适配器运行其双端接口支持的用例；三节点续传需要 fixture。本地合约测试和守护进程工作流需要内置驱动。管理接口可以不同，但线上协议和共享语义必须一致。
 
 每个动作启动一个新进程，首个参数是动作名。守护进程的状态在调用之间保留。所有动作都接收 `host`、`peer_port`、`http_port`、`state_dir` 和 `share_dir`。`start` 将 JSON 对象作为单独的第二个参数传入。其余动作从标准输入读取 JSON，除下表另有说明外，将 JSON 写入标准输出。
 
@@ -137,7 +160,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 #### 高级共享成员操作
 
-`v3` 的所有者和成员使用同一个适配器命令。仅在回环地址上使用合成邀请，不使用外部发现或邀请服务。内置 Rustle 级别也执行相同流程。两端轮流担任所有者，每轮重启前后角色保持不变，以验证只读权限和撤销状态的持久化。
+`v3` 的所有者和成员使用同一个适配器命令。仅在回环地址上使用合成邀请，不使用外部发现或邀请服务。内置驱动也执行相同流程。两端轮流担任所有者，每轮重启前后角色保持不变，以验证只读权限和撤销状态的持久化。
 
 | 动作 | 附加输入 | JSON 结果 |
 | --- | --- | --- |
@@ -150,9 +173,9 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 ### 在其他测试框架中复用用例
 
-[profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
+[profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
-外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）及可选的 `environment()`。可通过 `extra_cases(profile)` 显式登记带功能标签的专用探针，它们不计入通用覆盖。外部适配器不运行 Rustle 专属命令行或磁盘契约。只支持由对端创建标准共享时用 `--creators peer`；高级共享仍轮流担任所有者。`--portable` 只选通用场景。原版客户端细节、日志和私有研究不进入公开仓库。
+外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。默认覆盖两端分别创建标准共享。若只需诊断对端创建的共享，用 `--case "*-peer-creates"`；用 `--list` 查看最终清单。选中的用例被跳过会导致运行失败。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
 
 ## 验证本地存储
 
@@ -161,9 +184,13 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 | 功能 | 磁盘契约示例 |
 | --- | --- |
 | 同步、元数据、恢复 | 原始字节路径、签名删除记录、扩展属性指纹、分片命名和哈希、坏分片反例和续传 |
-| 归档、选择性同步 | 归档内容和指纹，已拥有占位符的持久化和安全清理 |
-| 高级共享、设备、任务、诊断 | ACL、PKCS#8 身份、设备关联、传输暂存及交付、诊断历史 |
-| 迁移和管理 | 已保存的设备 ID、数据卷锁、拒绝改写无效或不受支持的卷 |
+| 归档、选择性同步 | 归档内容和指纹、过期清理后保留签名删除记录和旧文件、已拥有占位符的持久化和安全清理 |
+| 高级共享、设备、任务、诊断 | ACL、PKCS#8 身份、设备关联、任务与服务目录的原子登记及回滚、传输暂存及交付、诊断历史 |
+| 迁移和管理 | 已保存的设备 ID、数据卷锁、保留未知文件夹字段、拒绝改写无效或不受支持的卷 |
+
+同步用例在守护进程运行时修改 `.sync/IgnoreList`，确认对端更新和删除不会破坏本地已忽略的文件，同时验证普通文件的更新和删除仍能正常同步。
+
+互补分片恢复用例使用真实下载中断后保存的签名元数据。在两个停机来源上分别准备偶数片和奇数片，保持原始发布端离线。被测端收到一半后重启，仅从另一个来源补齐文件，再次重启后仍应报告 100%。
 
 例如 `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
 

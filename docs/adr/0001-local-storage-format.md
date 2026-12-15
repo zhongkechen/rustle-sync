@@ -309,6 +309,12 @@ must leave that checkpoint and the live working tree untouched.
 
 ## Identity and folder registrations
 
+A connected writable registration can persist a local root identity in
+`folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
+This is local observation state, not part of the signed network history.
+A missing or different root must not produce deletions. An explicit reconnect
+can clear this observation together with the earlier root's file fingerprints.
+
 Persist device settings, pause state, folder preferences, selections and
 exclusions across handoffs. In this document, `settings.peer_id` means
 the JSON value in the `settings` row whose `name` is `peer_id`. Keep these
@@ -461,6 +467,8 @@ a concurrent local edit.
 
 ### Partial downloads
 
+Before storing peer-supplied metadata in `partial_files`, verify at least one complete piece. An unfinished prefix is not evidence of a valid piece layout. For unencrypted files, accept only `length`, `piece length`, `pieces`, and optional `rp` (four bytes per signed piece).
+
 Each `partial_files` row carries the signed entry, bencoded piece metadata
 and an optional `baseline` fingerprint for the predecessor file. Store
 verified pieces for current share families relative to the volume root
@@ -572,6 +580,13 @@ protocol.
   original signed encodings. Verify the chain and signed ACL on reopen.
   Never infer access from missing fields or a cached role, or reconstruct
   signatures with a new local key.
+- `invite_expiry` maps the same invitation IDs as `invites` to integer Unix
+  expiry timestamps. Entries without an expiry are inactive, as are expired
+  entries. `invite_ids` maps the same wire routing IDs to separate random
+  20-byte handles for the management API. Entries from development builds that
+  recorded an expiry but no management handle are inactive and must be
+  reissued; the invitation link and wire identifier formats do not change. Revocation removes all three records without changing ACLs or
+  membership records.
 - Owners index `invites` by SHA-1 of the raw invitation secret and `members`
   by Keccak-256 of the bencoded public-key dictionary. Each member has a
   name and `public_keys` for the same three key slots. Optional fields are

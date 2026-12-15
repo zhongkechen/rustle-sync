@@ -3,13 +3,15 @@
 """Recovery from an interrupted transfer and from a ciphertext-only replica."""
 
 from contextlib import suppress
-from hashlib import sha256, shake_256
+from dataclasses import dataclass
+from hashlib import sha1, sha256, shake_256
 from select import select
 import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from stat import S_ISREG
 import subprocess
 from threading import Thread
+from typing import Callable
 
 from client_adapters import LOOPBACK
 from disk_contract import data, decode
@@ -42,15 +44,134 @@ def count_downstream_from(backup_port):
     return server, chunks
 
 
+class PartialSourcesTests(DaemonTestCase):
+    port_pairs = 4
+
+    @requires_version("rustle", feature="recovery")
+    def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
+        publisher = self.start_node("original", command=self.peer_command)
+        sources = [self.start_node(name, command=self.peer_command, download_limit=256)
+                   for name in ("even", "odd")]
+        name = "sparse.bin"
+        payload = shake_256(b"complementary pieces").digest(2 * 1024 * 1024)
+        write(publisher, name, payload)
+        share = publisher.add("ab")
+        ids = [source.add("ab", share["read_key"])["id"] for source in sources]
+
+        def percentage(node, fid):
+            files = node.http("GET", f"folders/{fid}/files")["files"]
+            return next((row["progress"] for row in files if row["path"] == name), 0)
+
+        def cache(node, fid):
+            [(entry, info)] = data(node, "SELECT entry,info FROM partial_files WHERE folder=? AND path=?",
+                                   (fid, name.encode()))
+            signature = decode(entry)[b"sig"]
+            return node.state / "pieces" / fid / signature.hex(), decode(info)
+
+        # Obtain real signed partial rows through the protocol. The complete
+        # publisher must be offline before the receiving node ever starts.
+        for source, fid in zip(sources, ids):
+            source.connect(fid, publisher)
+            wait_for(f"{source.role} to start receiving", 20, lambda: 0 < percentage(source, fid) < 100)
+            source.stop()
+            self.assertFalse((source.share / name).exists())
+        publisher.stop()
+
+        # Only adjust disposable, stopped source caches. Leave their signed
+        # metadata intact and never write to the target's volume.
+        even, odd = sources
+        first, metadata = cache(even, ids[0])
+        second, other = cache(odd, ids[1])
+        self.assertEqual(first.name, second.name)
+        self.assertEqual(metadata, other)
+        length = metadata[b"piece length"]
+        pieces = [payload[i:i + length] for i in range(0, len(payload), length)]
+        self.assertGreaterEqual(len(pieces), 4)
+        self.assertEqual(len(pieces) % 2, 0)
+        self.assertEqual(metadata[b"pieces"], b"".join(sha1(piece).digest() for piece in pieces))
+        for parity, directory in enumerate((first, second)):
+            for path in directory.iterdir():
+                if path.name.isdecimal() or path.suffix == ".partial":
+                    path.unlink()
+            for index in range(parity, len(pieces), 2):
+                (directory / str(index)).write_bytes(pieces[index])
+
+        even.start(10)
+        self.assertEqual(percentage(even, ids[0]), 50)
+        receiver = self.start_node("receiver")
+        fid = receiver.add("ab", share["read_key"])["id"]
+        destination = receiver.share / name
+        receiver.connect(fid, even)
+        wait_for("all even pieces", 20, lambda: percentage(receiver, fid) == 50)
+        self.assertFalse(destination.exists())
+        even.stop()
+        receiver.stop()
+        saved, _ = cache(receiver, fid)
+        self.assertEqual(saved.name, first.name)
+        self.assertEqual({p.name for p in saved.iterdir() if p.name.isdecimal()},
+                         {str(i) for i in range(0, len(pieces), 2)})
+        for i in range(0, len(pieces), 2):
+            self.assertEqual((saved / str(i)).read_bytes(), pieces[i])
+
+        receiver.start(10)
+        self.assertEqual(percentage(receiver, fid), 50)
+        self.assertFalse(destination.exists())
+        odd.start(10)
+        self.assertEqual(percentage(odd, ids[1]), 50)
+        receiver.connect(fid, odd)
+        wait_for("only the odd source to complete the file", 20,
+                 lambda: destination.is_file() and percentage(receiver, fid) == 100)
+        self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())
+        odd.stop()
+        receiver.stop()
+        self.assertEqual(data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)), [])
+        [(entry,)] = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, name.encode()))
+        completed = decode(entry)
+        self.assertEqual(completed[b"sig"].hex(), first.name)
+        self.assertEqual(completed[b"have"], len(pieces))
+        receiver.start(10)
+        self.assertEqual(percentage(receiver, fid), 100)
+        self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())
+
+
+@dataclass(frozen=True)
+class RecoverySources:
+    """Endpoint factories only; the receiver and assertions stay in the shared suite."""
+
+    target_command: tuple[str, ...]
+    peer_command: tuple[str, ...] | None = None
+    peer_primary: bool = False
+    start_primary: Callable | None = None
+    start_backup: Callable | None = None
+
+
+def run_recovery(sources):
+    case = RecoveryTests("check_interrupted_download")
+    case.cli_command = sources.target_command
+    case.peer_cli_command = sources.peer_command or sources.target_command
+    case.sources = sources
+    try:
+        case.debug()
+    finally:
+        # debug() propagates failures before calling registered cleanups.
+        case.doCleanups()
+
+
 class RecoveryTests(DaemonTestCase):
     def start_primary(self, name, payload):
-        primary = self.start_node("primary", command=self.peer_command)
+        if self.sources.start_primary is not None:
+            return self.sources.start_primary(self, name, payload)
+        command = self.peer_command if self.sources.peer_primary else self.command
+        primary = self.start_node("primary", command=command)
         write(primary, name, payload)
         return primary, primary.add("ab")["read_key"], primary.stop
 
-    @requires_version("rustle", feature="recovery")
-    def test_interrupted_download_resumes_from_backup_without_refetching_verified_data(self):
-        backup = self.start_node("backup", command=self.peer_command)
+    def check_interrupted_download(self):
+        if self.sources.start_backup is not None:
+            backup = self.sources.start_backup(self)
+        else:
+            command = self.command if self.sources.peer_primary else self.peer_command
+            backup = self.start_node("backup", command=command)
         receiver = self.start_node("receiver", download_limit=2048)
         name = "payload.bin"
         payload = shake_256(b"interrupted sync").digest(16 * 1024 * 1024)

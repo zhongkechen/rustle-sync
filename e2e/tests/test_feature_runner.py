@@ -19,6 +19,7 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
     from fixtures import DaemonTestCase
     from run import main
     from sync_scenarios import wait_for
+    from profiles import select_cases
 
 
 class FeatureRunnerTests(unittest.TestCase):
@@ -29,15 +30,36 @@ class FeatureRunnerTests(unittest.TestCase):
         return set(output.getvalue().splitlines())
 
     def test_feature_and_profile_filter_are_independent(self):
-        sync = self.list_cases("--profile", "v2", "--feature", "sync", "--portable")
+        sync = {c.name for c in select_cases("v2") if c.feature == "sync"}
         self.assertEqual(len(sync), 8)
         archive = self.list_cases("--feature", "archive")
         self.assertIn("test_read_only_archive_persists_across_restart", archive)
         self.assertFalse(sync & archive)
 
+    def test_standard_workflow_profiles_follow_the_share_protocol(self):
+        baseline = self.list_cases("--profile", "v2")
+        extended = self.list_cases("--profile", "v3")
+        fixture = SimpleNamespace()
+        with patch.dict(sys.modules, {"catalog_fixture": fixture}):
+            external = self.list_cases("--profile", "v2", "--fixture-module", "catalog_fixture")
+        for case in (
+            "test_utp_only_transfers_both_directions",
+            "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
+            "test_background_bidirectional_updates_large_file_and_delete",
+            "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
+        ):
+            self.assertIn(case, baseline)
+            self.assertNotIn(case, external)
+        for case in (
+            "test_daemon_g_to_g_and_h_bidirectional_sync",
+            "test_dht_only_discovery_transfers_without_known_hosts",
+        ):
+            self.assertNotIn(case, baseline)
+            self.assertIn(case, extended)
+
     def test_list_does_not_filter_by_implementation_name(self):
         for options in (
-            ("--profile", "v2", "--feature", "sync", "--creators", "peer"),
+            ("--profile", "v2", "--feature", "sync", "--case", "*-peer-creates"),
             ("--profile", "all", "--case", "test_*"),
         ):
             expected = self.list_cases(*options)
@@ -53,12 +75,28 @@ class FeatureRunnerTests(unittest.TestCase):
                         expected,
                     )
 
-    def test_creator_filter_does_not_drop_membership(self):
-        cases = self.list_cases("--profile", "v3", "--portable", "--creators", "peer")
-        self.assertEqual(len(cases), 9)
+    def test_default_fixture_coverage_and_explicit_single_creator_filter(self):
+        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace()}):
+            args = ("--profile", "v3", "--fixture-module", "catalog_fixture")
+            cases = self.list_cases(*args)
+            peer_only = self.list_cases(*args, "--case", "*-peer-creates")
         self.assertIn("advanced-target-owns", cases)
         self.assertIn("advanced-peer-owns", cases)
-        self.assertTrue(all(case.endswith("-peer-creates") for case in cases if not case.startswith("advanced")))
+        self.assertIn("ab-resume-peer-as-primary", cases)
+        self.assertIn("ab-resume-peer-as-backup", cases)
+        self.assertIn("ab-file-mtime-peer-creates", cases)
+        self.assertIn("ab-file-mtime-target-creates", cases)
+        self.assertIn("ab-read-write-peer-creates", cases)
+        self.assertIn("ab-read-write-target-creates", cases)
+        self.assertEqual(peer_only, {case for case in cases if case.endswith("-peer-creates")})
+
+    def test_obsolete_switches_are_rejected(self):
+        for flag in ("--require-all", "--version", "--creators"):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()) as output, \
+                    self.assertRaises(SystemExit) as error:
+                main([flag, "--list"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(f"unrecognized arguments: {flag}", output.getvalue())
 
     def test_workflow_daemons_use_the_selected_endpoint_commands(self):
         target, peer = ["target-cli"], ["peer-cli"]
@@ -96,30 +134,31 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("no cases for feature", result.stderr)
 
-    def test_external_fixture_can_register_private_assertions_without_starting_clients(self):
-        class Extension(unittest.TestCase):
-            def test_extension(self):
-                self.fail("listing must not run cases")
+    def test_external_fixture_uses_the_public_cases_and_has_no_extension_entrypoint(self):
+        def unused(*args):
+            self.fail("listing must not call fixture hooks")
 
-        def environment():
-            self.fail("listing must not start endpoints")
-
-        fixture = SimpleNamespace(extra_cases=lambda _: [("metadata", Extension("test_extension"))],
-                                  environment=environment)
+        fixture = SimpleNamespace(extra_cases=unused, environment=unused)
         with patch.dict(sys.modules, {"fixture_for_tests": fixture}):
-            args = ("--profile", "v3", "--fixture-module", "fixture_for_tests", "--creators", "peer")
-            self.assertIn("test_extension", self.list_cases(*args))
-            self.assertNotIn("test_extension", self.list_cases(*args, "--portable"))
-            self.assertEqual(self.list_cases(*args, "--feature", "metadata"), {"test_extension", "ab-file-mtime-peer-creates"})
+            args = ("--profile", "v2", "--fixture-module", "fixture_for_tests")
+            self.assertEqual(self.list_cases(*args, "--feature", "metadata"),
+                             {"ab-file-mtime-peer-creates", "ab-file-mtime-target-creates"})
+            self.assertEqual(self.list_cases(*args, "--feature", "recovery"),
+                             {"ab-resume-peer-as-primary", "ab-resume-peer-as-backup"})
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+            main(["--portable", "--list"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("unrecognized arguments: --portable", output.getvalue())
 
     def test_verbose_traces_waits_and_cancels_watchdog_even_on_failure(self):
-        class Extension(unittest.TestCase):
-            def test_wait(self):
-                wait_for("sample readiness", 1, lambda: True)
-                self.fail("intentional failure")
+        @contextmanager
+        def open_pair(case):
+            wait_for("sample readiness", 1, lambda: True)
+            self.fail("intentional failure")
+            yield
 
-        fixture = SimpleNamespace(extra_cases=lambda _: [("metadata", Extension("test_wait"))])
-        args = ["--fixture-module", "trace_fixture", "--case", "test_wait"]
+        fixture = SimpleNamespace(open_sync=open_pair)
+        args = ["--fixture-module", "trace_fixture", "--case", "ab-file-mtime-peer-creates"]
         for flags in ([], ["--verbose"]):
             output = StringIO()
             with patch.dict(sys.modules, {"trace_fixture": fixture}), redirect_stderr(output), \
@@ -136,45 +175,43 @@ class FeatureRunnerTests(unittest.TestCase):
                 watchdog.dump_traceback_later.assert_not_called()
 
     def test_report_records_pass_error_and_skip_without_copying_diagnostics(self):
-        class Extension(unittest.TestCase):
-            def test_ok(self):
-                pass
+        names = ("ab-file-mtime-peer-creates", "ab-file-mtime-target-creates", "ab-read-only-peer-creates")
 
-            def test_error(self):
+        @contextmanager
+        def open_pair(case):
+            if case.name == names[1]:
                 raise RuntimeError("synthetic confidential diagnostic")
+            if case.name == names[2]:
+                raise unittest.SkipTest("synthetic confidential diagnostic")
+            yield SimpleNamespace(endpoints=lambda: (object(), object()), report_initial=None)
 
-            def test_skipped(self):
-                self.skipTest("synthetic confidential diagnostic")
-
-        names = ("test_ok", "test_error", "test_skipped")
-        fixture = SimpleNamespace(extra_cases=lambda _: [("metadata", Extension(name)) for name in names])
+        fixture = SimpleNamespace(open_sync=open_pair)
         with patch.dict(sys.modules, {"report_fixture": fixture}), TemporaryDirectory() as root, \
-                redirect_stderr(StringIO()), patch("run.faulthandler"):
+                redirect_stderr(StringIO()), patch("run.faulthandler"), patch("suites.run_file_mtime"):
             path = Path(root) / "report.json"
             for flags in ([], ["--verbose"]):
-                args = ["--fixture-module", "report_fixture", "--case", "test_*", "--report-json", str(path)]
+                args = ["--fixture-module", "report_fixture", "--report-json", str(path)]
+                for name in names:
+                    args += ["--case", name]
                 self.assertEqual(main(args + flags), 1)
                 report = path.read_text()
                 self.assertNotIn("confidential", report)
                 self.assertEqual({row["name"]: row["result"] for row in json.loads(report)["cases"]},
-                                 {"test_ok": "passed", "test_error": "error", "test_skipped": "skipped"})
+                                 dict(zip(names, ("passed", "error", "skipped"))))
 
     def test_report_marks_fixture_setup_failure_as_not_run(self):
-        class Extension(unittest.TestCase):
-            def test_unreached(self):
-                self.fail("fixture setup should stop this case")
-
         @contextmanager
         def fail_setup():
             raise RuntimeError("fixture does not start")
             yield
 
-        fixture = SimpleNamespace(extra_cases=lambda _: [("metadata", Extension("test_unreached"))],
+        fixture = SimpleNamespace(open_sync=lambda case: self.fail("fixture setup should stop this case"),
                                   environment=fail_setup)
         with patch.dict(sys.modules, {"report_fixture": fixture}), TemporaryDirectory() as root:
             path = Path(root) / "report.json"
             with self.assertRaisesRegex(RuntimeError, "fixture does not start"):
-                main(["--fixture-module", "report_fixture", "--case", "test_unreached", "--report-json", str(path)])
+                main(["--fixture-module", "report_fixture", "--case", "ab-file-mtime-peer-creates",
+                      "--report-json", str(path)])
             self.assertEqual(json.loads(path.read_text())["cases"][0]["result"], "not-run")
 
     def test_missing_fixture_handler_is_an_error_not_a_skip(self):
