@@ -207,6 +207,8 @@ class PeerSession:
         limit = self.tunnel.wire.content_limit(uploading=True)
         if limit == 0:
             raise ValueError("File uploads are paused")
+        if magic == V3 and self.folder.key.encrypted:
+            raise ValueError("Encrypted sessions do not support direct torrents")
         path = tuple(login[b"f"].split(b"/"))
         if not is_sync_path(path):
             raise ValueError("Invalid requested file path")
@@ -298,6 +300,10 @@ class PeerSession:
             if bits and availability != message.get(b"prev_hash"):
                 response[b"bitlist"] = bits
             send(channel_id, response)
+        elif kind in (b"state_notify", b"have_pieces"):
+            # Original peers send state notifications on separate channels and
+            # push their own have_pieces summary during outgoing state sync.
+            return
         elif kind == b"files" and self.incoming and (self.advanced is not None or self.folder.public is not None):
             if len(self.offers) >= 32:
                 raise ValueError("Too many outstanding peer offers")
