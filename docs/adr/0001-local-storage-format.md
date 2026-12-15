@@ -467,6 +467,8 @@ a concurrent local edit.
 
 ### Partial downloads
 
+Before storing peer-supplied metadata in `partial_files`, verify at least one complete piece. An unfinished prefix is not evidence of a valid piece layout. For unencrypted files, accept only `length`, `piece length`, `pieces`, and optional `rp` (four bytes per signed piece).
+
 Each `partial_files` row carries the signed entry, bencoded piece metadata
 and an optional `baseline` fingerprint for the predecessor file. Store
 verified pieces for current share families relative to the volume root
