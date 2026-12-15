@@ -16,7 +16,7 @@ from http_helpers import raw_request
 
 from client_adapters import RustleAdapter
 from compat import allocate_ports
-from sync_scenarios import wait_for
+from sync_scenarios import wait_for, write
 from fixtures import DaemonTestCase
 from profiles import requires_version
 
@@ -141,7 +141,7 @@ def inspect_backend(command, peer_command):
             path = source.share / os.fsdecode(OLD_NAME)
             target = receiver.share / path.name
             for content in PAST:
-                path.write_bytes(content)
+                write(source, path.name, content)
                 wait_for("new archived fixture payload", 20,
                          lambda: target.is_file() and target.read_bytes() == content)
             path.unlink()

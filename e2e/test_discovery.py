@@ -160,12 +160,19 @@ class DiscoveryTests(DaemonTestCase):
             config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"],
                       "dht_refresh_interval": 1.0, "dht_query_timeout": 0.5,
                       "folder_defaults": {"use_dht": True}, "folder_config": {"dht_nodes": dht_nodes}}
-            sender = self.start_node("dht-utp-python", command=self.peer_cli_command, listen_host="::", **config)
+            sender = self.make_node("dht-utp-sender", command=self.peer_cli_command, listen_host="::", **config)
+            # TCP and UDP are distinct namespaces. Exercise the UDP fallback
+            # deterministically rather than depending on runner port usage.
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as occupied:
+                occupied.bind(("::", sender.peer_port))
+                sender.start(10)
             receiver = self.start_node("dht-utp-target", listen_host="::", **config)
             for node in (sender, receiver):
                 settings = node.http("GET", "client/settings")
                 self.assertGreater(settings["dht_port"], 0)
-                self.assertEqual(settings["dht_port"], settings.get("udp_port", node.peer_port))
+                self.assertEqual(settings["dht_port"], settings["udp_port"])
+                if node == sender:
+                    self.assertNotEqual(settings["udp_port"], settings["listeningport"])
             payload = b"IPv4 DHT discovered a dual-stack uTP peer"
             (sender.share / "dht-utp.txt").write_bytes(payload)
             created = sender.http("POST", "folders", {"path": str(sender.share), "force": True,

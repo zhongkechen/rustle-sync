@@ -470,6 +470,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 "sync_trash_ttl": node.sync_trash_ttl,
                 "use_upnp": bool(getattr(node, "use_upnp", False)),
                 "dht_port": int(getattr(node, "dht_port", 0)),
+                "udp_port": int(getattr(node, "udp_port", 0)),
                 "dht_nodes_count": node.dht.routing.size() if getattr(node, "dht", None) is not None else 0,
                 "dht_bootstrap_nodes": list(node.dht.bootstrap_nodes) if getattr(node, "dht", None) is not None else [],
                 "tunnel_compress_stream": bool(getattr(node, "tunnel_compress_stream", False)),
