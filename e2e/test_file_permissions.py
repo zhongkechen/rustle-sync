@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Received permissions must keep managed files readable on Linux."""
+
+import os
+from pathlib import Path
+from stat import S_IMODE
+
+from fixtures import DaemonTestCase
+from profiles import requires_version
+from sync_scenarios import wait_for
+
+
+class FilePermissionTests(DaemonTestCase):
+    port_pairs = 4
+
+    @requires_version("rustle", feature="metadata")
+    def test_received_file_remains_readable_and_archivable_after_restart(self):
+        for share_format in ("ab", "def"):
+            with self.subTest(format=share_format):
+                self.check_permissions(share_format)
+
+    def check_permissions(self, share_format):
+        owner = self.start_node(f"permission-owner-{share_format}", command=self.peer_cli_command)
+        receiver = self.start_node(f"permission-receiver-{share_format}")
+        source = owner.share / "file.dat"
+        target = receiver.share / source.name
+        source.touch()
+        # An empty file with a restrictive local mode needs no content reads
+        # on the publisher and retains its mode as ordinary signed metadata.
+        source.chmod(0)
+        for directory in (owner.share, receiver.share):
+            (directory / ".sync").mkdir()
+            (directory / ".sync" / "StreamsList").write_bytes(b"user.fixture\n")
+        # This separate local file must remain local, even when scanning its
+        # contents or xattrs is not permitted under the daemon's account.
+        local_only = owner.share / "not-readable"
+        local_only.write_bytes(b"local data must remain untouched")
+        local_only.chmod(0)
+        self.addCleanup(local_only.chmod, 0o600)
+        self.addCleanup(lambda: source.chmod(0o600) if source.exists() else None)
+
+        created = owner.add(share_format)
+        joined = receiver.add(share_format, created["key"])
+        route = f"folders/{joined['id']}"
+        receiver.connect(joined["id"], owner)
+        wait_for("restrictive empty file to synchronize", 15, target.is_file)
+        self.assertEqual(S_IMODE(target.stat().st_mode), 0o400)
+        self.assertEqual(target.read_bytes(), b"")
+        self.assertEqual(S_IMODE(local_only.stat().st_mode), 0)
+        if not os.access(local_only, os.R_OK):
+            self.assertFalse((receiver.share / local_only.name).exists())
+
+        indexed = receiver.share / "indexed-before-restart"
+        indexed.write_bytes(b"an unrelated local file")
+        owner_copy = owner.share / indexed.name
+        wait_for("local file to be indexed and synced before restart", 15,
+                 lambda: owner_copy.is_file() and owner_copy.read_bytes() == b"an unrelated local file")
+
+        receiver.stop()
+        indexed.chmod(0)
+        self.addCleanup(indexed.chmod, 0o600)
+        receiver.start(10)
+        receiver.http("POST", f"{route}/rescan")
+        (receiver.share / "after-restart").write_bytes(b"receiver can still publish")
+        wait_for("receiver scans another file after restart", 15,
+                 lambda: any(item["path"] == "after-restart"
+                             for item in receiver.http("GET", f"{route}/files")["files"]))
+        self.assertEqual(S_IMODE(indexed.stat().st_mode), 0)
+        self.assertEqual(owner_copy.read_bytes(), b"an unrelated local file")
+        indexed.chmod(0o644)
+        source.chmod(0o640)
+        payload = b"replacement with preserved owner/group permissions" * 256
+        source.write_bytes(payload)
+        wait_for("replacement to synchronize after restart", 15,
+                 lambda: target.is_file() and target.read_bytes() == payload)
+        self.assertEqual(S_IMODE(target.stat().st_mode), 0o640)
+
+        def archived_bytes(reason, expected):
+            records = receiver.http("GET", f"{route}/archive")["versions"]
+            return any(record["reason"] == reason and
+                       Path(record["archive_path"]).read_bytes() == expected
+                       for record in records)
+
+        self.assertTrue(archived_bytes("replace", b""))
+        source.unlink()
+        wait_for("remote delete to archive and remove active file", 15,
+                 lambda: not target.exists() and archived_bytes("delete", payload))
+        self.assertEqual(S_IMODE(local_only.stat().st_mode), 0)
+        owner.stop()
+        receiver.stop()

@@ -351,6 +351,9 @@ impl Management {
                 data.to_string().into_bytes(),
                 &[],
             ),
+            Err(error) if error.is::<rusqlite::Error>() => {
+                reply(request, 500, json!("Storage operation failed"))
+            }
             Err(error) => {
                 let status = error
                     .downcast_ref::<RequestError>()

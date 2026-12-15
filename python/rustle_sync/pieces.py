@@ -200,7 +200,7 @@ class PieceCache:
         return install_chunks(
             output, target_path, stream,
             before_replace=before_replace, compare=compare,
-            perm=meta_main.get(b"perm") if preserve_metadata else None,
+            perm=meta_main.get(b"perm", 0o644) if preserve_metadata else None,
             mtime=meta_main.get(b"mtime") if preserve_metadata else None,
         )
 

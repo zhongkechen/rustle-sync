@@ -18,8 +18,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from .advanced import AdvancedKey
 from .codec import decode, encode, sha, uint
 from .download import download_file
-from .filesystem import apply_metadata, destination, install_chunks, safe_name, safe_symlink_target
-from .manifest import manifest_entries, node_children
+from .filesystem import (
+    apply_metadata, destination, install_chunks, safe_name, safe_symlink_target, validate_metadata,
+)
+from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
@@ -49,6 +51,7 @@ def entry_path(entry, *, digest_size=20):
     if not 1 <= len(path) <= 32 or any(not safe_name(part) for part in path):
         raise ValueError("Invalid path in the peer manifest")
     entry_type = main[b"type"]
+    validate_metadata(main.get(b"perm"), main.get(b"mtime"))
     if (main[b"state"] not in (1, 2) or entry_type not in (1, 2, 3, 5)
             or len(main[b"owner"]) != 20 or len(entry[b"sig"]) != 64):
         raise ValueError("Invalid signed entry")
@@ -128,6 +131,9 @@ class PeerSession:
     def peer_record(self):
         return {b"m": b"id", b"peer": self.tunnel.peer, b"name": self.name, b"share": self.tunnel.share,
                 b"pk": self.folder.public or bytes(32), b"v": VERSION, b"tags": []}
+
+    def remember_identity(self, record):
+        self.folder.remember_peer_name(self.tunnel.remote_peer.hex(), record.get(b"name"))
 
     def refresh_tree(self):
         self.tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
@@ -236,6 +242,7 @@ class PeerSession:
                 raise ValueError("Peer identity differs from the authenticated tunnel")
             if self.advanced is None:
                 self.folder.remember_public(message[b"pk"])
+            self.remember_identity(message)
             send(channel_id, self.peer_record())
         elif kind == b"get_root":
             now = int(time.time())
@@ -297,12 +304,13 @@ class PeerSession:
             verifier = self.advanced or Ed25519PublicKey.from_public_bytes(self.folder.public)
             for entry in message[b"files"]:
                 entry_path(entry, digest_size=self.folder.key.digest_size)
+                # Authenticate all ciphertext fields before interpreting encrypted metadata.
+                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
                 if self.folder.key.encrypted:
                     if not isinstance(entry[b"main"].get(b"epart"), bytes):
                         raise ValueError("Encrypted share offer is missing epart")
                     if self.folder.key.enc_key is not None:
                         self.folder.logical_main(entry[b"main"])
-                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
             # File frames can arrive while another transfer holds the folder's receive lock.
             self.offers.append((verifier, message[b"files"]))
 
@@ -348,7 +356,8 @@ def apply_entries(folder, tunnel, verifier, entries):
                 encrypted=folder.key.encrypted, enc_key=folder.key.enc_key,
                 hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
             )
-            install_chunks(root, disk_path, (data,), before_replace=check_install)
+            install_chunks(root, disk_path, (data,), before_replace=check_install,
+                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
             return info
 
         use_v2 = (
@@ -378,7 +387,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                         still_authorized(cached.entry)
                         def install_cached(target_root, check_install):
                             cached.install(
-                                target_root, before_replace=check_install,
+                                target_root, before_replace=check_install, preserve_metadata=True,
                                 enc_key=folder.key.enc_key, disk_path=disk_path, logical_main=logical,
                             )
                             return cached.info
@@ -405,8 +414,9 @@ def apply_entries(folder, tunnel, verifier, entries):
 def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20, sign_raw=False):
     names = sorted(node_children(tunnel, channel, (), root, hash_fn=hash_fn, digest_size=digest_size))
     entries = {}
+    budget = ManifestBudget()
     for start in range(0, len(names), 256):
-        for entry in manifest_entries(tunnel, channel, names[start:start + 256]):
+        for entry in manifest_entries(tunnel, channel, names[start:start + 256], budget=budget):
             path = entry_path(entry, digest_size=digest_size)
             if path in entries:
                 raise ValueError("Duplicate path in the peer manifest")
@@ -425,6 +435,7 @@ def reconcile(session):
         tunnel, public, folder.key.password, session.tree.root,
         share_public=folder.public, verify_public=folder.key.verify_public if session.advanced is None else None,
         name=session.name, max_time_diff=session.max_time_diff, advanced_key=session.advanced,
+        on_identity=session.remember_identity,
     )
     if session.advanced is None:
         folder.remember_public(verifier.public_bytes_raw())
@@ -608,7 +619,7 @@ def accept_peer(
             peer_address = "relay"
     peer = {"id": pid, "address": peer_address, "online": True, "lastseen": age, "transport": transport}
     with folder.lock:
-        folder.peers[f"incoming:{pid}"] = peer
+        folder.set_peer_endpoint(f"incoming:{pid}", peer)
     try:
         with PeerSession(tunnel, folder, name, incoming=True, max_time_diff=max_time_diff) as session:
             next_poll = time.monotonic() + 1

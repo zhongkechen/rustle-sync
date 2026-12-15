@@ -24,14 +24,17 @@ class Case:
     role: str | None = None
     share_format: str | None = None
     mode: str | None = None
+    behavior: str | None = None
 
     @property
     def feature(self):
+        if self.kind == "transport":
+            return "transport"
         if self.kind == "contract":
             return CONTRACT_FEATURES[self.name]
         if self.kind == "membership":
             return "advanced"
-        return "sync"
+        return "metadata" if self.behavior == "file-mtime" else "sync"
 
 
 def _sync_cases(tier, formats):
@@ -45,8 +48,13 @@ def _sync_cases(tier, formats):
 
 CATALOG = (
     *_sync_cases("v2", ("ab", "def")),
+    Case("ab-file-mtime-peer-creates", "v2", "sync", "peer", "ab", "read-only",
+         behavior="file-mtime"),
+    Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write"),
     *_sync_cases("v3", ("gh",)),
     *(Case(f"advanced-{role}-owns", "v3", "membership", role)
+      for role in ("target", "peer")),
+    *(Case(f"advanced-{role}-denies", "rustle", "membership", role, mode="deny")
       for role in ("target", "peer")),
     *(Case(name, "rustle", "contract") for name in CONTRACT_FEATURES),
 )

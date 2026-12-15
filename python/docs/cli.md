@@ -47,6 +47,12 @@ files and directories, including empty files, and relative symlinks that stay
 inside the output. It does not restore deleted versions, incomplete files or
 extended attributes. An F key alone cannot decrypt.
 
+Recovery verifies each split index entry's Ed25519 manifest signature. A D key supplies
+the signing public key. For an E key with a split database, pass
+`--public-key-file ./signing-public.hex` with the share's 32-byte Ed25519 signing public
+key as 64 hexadecimal characters. It must match the E key's share identity. A v1 database
+can still supply its stored public key. Unsigned split indexes cannot be restored. A valid
+signature does not establish that the snapshot is complete or current.
 
 ## Migrate a stopped client's state
 

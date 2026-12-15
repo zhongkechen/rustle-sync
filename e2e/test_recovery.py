@@ -3,7 +3,7 @@
 """Recovery from an interrupted transfer and from a ciphertext-only replica."""
 
 from contextlib import suppress
-from hashlib import sha256, shake_256
+from hashlib import sha1, sha256, shake_256
 from select import select
 import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
@@ -11,9 +11,10 @@ import subprocess
 from threading import Thread
 
 from client_adapters import LOOPBACK
+from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for, write
+from sync_scenarios import progress, wait_for, write
 
 
 def count_downstream_from(backup_port):
@@ -40,40 +41,133 @@ def count_downstream_from(backup_port):
     return server, chunks
 
 
+class PartialSourcesTests(DaemonTestCase):
+    port_pairs = 4
+
+    @requires_version("rustle", feature="recovery")
+    def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
+        publisher = self.start_node("original", command=self.peer_command)
+        sources = [self.start_node(name, command=self.peer_command, download_limit=256)
+                   for name in ("even", "odd")]
+        name = "sparse.bin"
+        payload = shake_256(b"complementary pieces").digest(2 * 1024 * 1024)
+        write(publisher, name, payload)
+        share = publisher.add("ab")
+        ids = [source.add("ab", share["read_key"])["id"] for source in sources]
+
+        def percentage(node, fid):
+            files = node.http("GET", f"folders/{fid}/files")["files"]
+            return next((row["progress"] for row in files if row["path"] == name), 0)
+
+        def cache(node, fid):
+            [(entry, info)] = data(node, "SELECT entry,info FROM partial_files WHERE folder=? AND path=?",
+                                   (fid, name.encode()))
+            signature = decode(entry)[b"sig"]
+            return node.state / "pieces" / fid / signature.hex(), decode(info)
+
+        # Obtain real signed partial rows through the protocol. The complete
+        # publisher must be offline before the receiving node ever starts.
+        for source, fid in zip(sources, ids):
+            source.connect(fid, publisher)
+            wait_for(f"{source.role} to start receiving", 20, lambda: 0 < percentage(source, fid) < 100)
+            source.stop()
+            self.assertFalse((source.share / name).exists())
+        publisher.stop()
+
+        # Only adjust disposable, stopped source caches. Leave their signed
+        # metadata intact and never write to the target's volume.
+        even, odd = sources
+        first, metadata = cache(even, ids[0])
+        second, other = cache(odd, ids[1])
+        self.assertEqual(first.name, second.name)
+        self.assertEqual(metadata, other)
+        length = metadata[b"piece length"]
+        pieces = [payload[i:i + length] for i in range(0, len(payload), length)]
+        self.assertGreaterEqual(len(pieces), 4)
+        self.assertEqual(len(pieces) % 2, 0)
+        self.assertEqual(metadata[b"pieces"], b"".join(sha1(piece).digest() for piece in pieces))
+        for parity, directory in enumerate((first, second)):
+            for path in directory.iterdir():
+                if path.name.isdecimal() or path.suffix == ".partial":
+                    path.unlink()
+            for index in range(parity, len(pieces), 2):
+                (directory / str(index)).write_bytes(pieces[index])
+
+        even.start(10)
+        self.assertEqual(percentage(even, ids[0]), 50)
+        receiver = self.start_node("receiver")
+        fid = receiver.add("ab", share["read_key"])["id"]
+        destination = receiver.share / name
+        receiver.connect(fid, even)
+        wait_for("all even pieces", 20, lambda: percentage(receiver, fid) == 50)
+        self.assertFalse(destination.exists())
+        even.stop()
+        receiver.stop()
+        saved, _ = cache(receiver, fid)
+        self.assertEqual(saved.name, first.name)
+        self.assertEqual({p.name for p in saved.iterdir() if p.name.isdecimal()},
+                         {str(i) for i in range(0, len(pieces), 2)})
+        for i in range(0, len(pieces), 2):
+            self.assertEqual((saved / str(i)).read_bytes(), pieces[i])
+
+        receiver.start(10)
+        self.assertEqual(percentage(receiver, fid), 50)
+        self.assertFalse(destination.exists())
+        odd.start(10)
+        self.assertEqual(percentage(odd, ids[1]), 50)
+        receiver.connect(fid, odd)
+        wait_for("only the odd source to complete the file", 20,
+                 lambda: destination.is_file() and percentage(receiver, fid) == 100)
+        self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())
+        odd.stop()
+        receiver.stop()
+        self.assertEqual(data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)), [])
+        [(entry,)] = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, name.encode()))
+        completed = decode(entry)
+        self.assertEqual(completed[b"sig"].hex(), first.name)
+        self.assertEqual(completed[b"have"], len(pieces))
+        receiver.start(10)
+        self.assertEqual(percentage(receiver, fid), 100)
+        self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())
+
+
 class RecoveryTests(DaemonTestCase):
+    def start_primary(self, name, payload):
+        primary = self.start_node("primary", command=self.peer_command)
+        write(primary, name, payload)
+        return primary, primary.add("ab")["read_key"], primary.stop
+
     @requires_version("rustle", feature="recovery")
     def test_interrupted_download_resumes_from_backup_without_refetching_verified_data(self):
-        primary = self.start_node("primary", command=self.peer_command)
         backup = self.start_node("backup", command=self.peer_command)
         receiver = self.start_node("receiver", download_limit=2048)
         name = "payload.bin"
         payload = shake_256(b"interrupted sync").digest(16 * 1024 * 1024)
         expected = sha256(payload).digest()
-        write(primary, name, payload)
-        owned = primary.add("ab")
-        seeded = backup.add("ab", owned["read_key"])
+        primary, read_key, stop_primary = self.start_primary(name, payload)
+        seeded = backup.add("ab", read_key)
         backup.connect(seeded["id"], primary)
         wait_for("backup to hold the complete signed version", 25,
                  lambda: (backup.share / name).is_file()
                  and sha256((backup.share / name).read_bytes()).digest() == expected)
 
-        joined = receiver.add("ab", owned["read_key"])
+        joined = receiver.add("ab", read_key)
         receiver.connect(joined["id"], primary)
         route = f"folders/{joined['id']}"
 
-        def progress():
+        def download_percent():
             files = receiver.http("GET", f"{route}/files")["files"]
             return next((item["progress"] for item in files if item["path"] == name), 0)
 
-        wait_for("receiver to verify at least 40% of the file", 20, lambda: progress() >= 40)
-        checkpoint = progress()
+        wait_for("receiver to verify at least 40% of the file", 20, lambda: download_percent() >= 40)
+        checkpoint = download_percent()
         self.assertGreaterEqual(checkpoint, 40)
         self.assertLess(checkpoint, 100)
         self.assertFalse((receiver.share / name).exists())
-        primary.stop()
+        stop_primary()
         receiver.stop()
         receiver.start(10)
-        retained = progress()
+        retained = download_percent()
         self.assertGreaterEqual(retained, checkpoint)
         self.assertLess(retained, 100)
         self.assertFalse((receiver.share / name).exists())
@@ -86,7 +180,7 @@ class RecoveryTests(DaemonTestCase):
                 receiver.http("POST", f"{route}/knownhosts", {"host": LOOPBACK, "port": proxy.server_address[1]})
                 received = receiver.share / name
                 wait_for("receiver to complete the file using the backup", 30,
-                         lambda: progress() == 100 and received.is_file()
+                         lambda: download_percent() == 100 and received.is_file()
                          and sha256(received.read_bytes()).digest() == expected)
             finally:
                 receiver.stop()
@@ -97,6 +191,9 @@ class RecoveryTests(DaemonTestCase):
         # metadata on top of that upper bound for the remaining file data.
         transferred = sum(chunks)
         remaining = len(payload) * (100 - retained) // 100
+        progress(f"Recovery evidence: checkpoint={checkpoint}%, retained={retained}%, "
+                 f"backup downstream={transferred} bytes, "
+                 f"remaining payload upper bound={remaining} bytes")
         self.assertGreater(transferred, 0)
         self.assertLessEqual(transferred, remaining + 512 * 1024)
 
@@ -123,6 +220,19 @@ class RecoveryTests(DaemonTestCase):
 
         wait_for("ciphertext replica to contain all three files", 25,
                  lambda: sorted(path.stat().st_size for path in replica_files()) == encrypted_sizes)
+        # Publish a new file while the ciphertext endpoint is stopped.
+        replica.stop()
+        delayed = "nested/offline-update.bin"
+        payloads[delayed] = shake_256(b"offline replica update").digest(2 * 1024 * 1024 + 29)
+        write(source, delayed, payloads[delayed])
+        wait_for("writer to advertise the offline update", 20, lambda: any(
+            entry["path"] == delayed
+            for entry in source.http("GET", f"folders/{owner['id']}/files")["files"]
+        ))
+        replica.start(10)
+        encrypted_sizes = sorted(len(data) for data in payloads.values())
+        wait_for("restarted F endpoint to catch up", 25,
+                 lambda: sorted(path.stat().st_size for path in replica_files()) == encrypted_sizes)
         for name in payloads:
             self.assertFalse((replica.share / name).exists())
         ciphertext = {path: path.read_bytes() for path in replica_files()}
@@ -147,11 +257,13 @@ class RecoveryTests(DaemonTestCase):
         output = self.root / "recovered"
         command = [*self.command, "decrypt", "--key-file", str(key_file),
                    str(replica.state), str(replica.share), str(output)]
+        progress("Offline decrypt: reject ciphertext-only key (timeout=20s)")
         rejected = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertFalse(output.exists())
 
         key_file.write_text(owner["rosecret"])
+        progress("Offline decrypt: restore with read-only key (timeout=20s)")
         restored = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual({path.relative_to(output).as_posix(): path.read_bytes()
