@@ -399,6 +399,13 @@ impl Session {
             self.rates.upload.enabled(),
             "uploads are paused by the weekly schedule"
         );
+        // Direct torrents on original encrypted sessions carry plaintext data
+        // only when both peers prove enc_key; type=4 ciphertext sessions refuse
+        // v3 so peers fall back to v2 without weakening F-key isolation.
+        ensure!(
+            !(version == V3 && self.folder.key.encrypted()),
+            "encrypted sessions do not support direct torrents"
+        );
         let path: RelativePath = login
             .data("f")?
             .split(|&byte| byte == b'/')
@@ -639,6 +646,11 @@ impl Session {
                         result.put("bitlist", bytes(bits));
                     }
                     result
+                }
+                b"have_pieces" => {
+                    // Original peers push their own availability after
+                    // get_have_pieces during outgoing state sync.
+                    return Ok(());
                 }
                 b"files" => {
                     let items = message.field("files")?.list()?;
@@ -1369,6 +1381,70 @@ mod tests {
             modified.put(field, bytes(vec![0; identity.data(field)?.len()]));
             assert!(session.check_identity(&modified).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn have_pieces_update_requires_identity_and_is_ignored_after_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let (mut session, _peer) = session(dir.path(), key)?;
+        let public = session
+            .folder
+            .public()
+            .context("standard write key has public key")?;
+        let mut state = State::default();
+        let update = dict([
+            ("m", bytes(b"have_pieces")),
+            ("hash", bytes([1_u8; 20])),
+            ("prev_hash", bytes([0_u8; 20])),
+        ]);
+        assert!(session.state([1; 4], &mut state, update.clone()).is_err());
+
+        let mut identity = peer_identity(&session);
+        identity.put("pk", bytes(public.to_bytes()));
+        session.state([1; 4], &mut state, identity)?;
+        assert!(state.seen_identity);
+        session.state([1; 4], &mut state, update)?;
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_session_rejects_v3_direct_torrent_uploads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share)?;
+        std::fs::write(share.join("small.txt"), b"encrypted small payload")?;
+        let key = ShareKey::generate(Some(3), Some(true))?;
+        let (tunnel, _peer) = crate::wire::test_tunnels(&key.share)?;
+        let folder = Folder::new(
+            share,
+            key,
+            dir.path().join("index"),
+            tunnel.local,
+            false,
+            Default::default(),
+        )?;
+        folder.scan()?;
+        let session = Session::new(
+            tunnel,
+            Arc::new(folder),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Rates::new(0, 0)?),
+        );
+        let tree = session.state_tree()?;
+        let entry = tree
+            .entries
+            .values()
+            .next()
+            .context("expected encrypted file entry")?;
+        let v3_login = transfer::login(entry, &session.folder.key, Some(session.tunnel.remote))?;
+        assert!(session.upload(&v3_login, V3).is_err());
+        let mut plain_login = v3_login.clone();
+        plain_login.put("f", bytes(b"small.txt"));
+        assert!(session.upload(&plain_login, V3).is_err());
+        let v2_login = transfer::login(entry, &session.folder.key, None)?;
+        assert!(session.upload(&v2_login, V2).is_ok());
         Ok(())
     }
 }
