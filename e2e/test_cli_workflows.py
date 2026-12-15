@@ -98,8 +98,9 @@ class CLIWorkflowTests(DaemonTestCase):
                     expected = "legacy rust"
                 else:
                     old = v1
-                    with closing(sqlite3.connect(old)) as db:
+                    with closing(sqlite3.connect(old)) as db, db:
                         db.execute("CREATE TABLE marker (val TEXT)")
+                        db.execute("INSERT INTO marker VALUES ('unchanged')")
                         if old_format == "future-sqlite":
                             db.execute("PRAGMA application_id = 1381190739")
                             db.execute("PRAGMA user_version = 99")
