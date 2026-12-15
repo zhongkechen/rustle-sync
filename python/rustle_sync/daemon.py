@@ -72,6 +72,8 @@ from .watch import DirectoryWatcher
 
 log = logging.getLogger(__name__)
 CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
+DEFAULT_RESCAN_INTERVAL = 600.0
+MAX_SYNC_INTERVAL = 3.0
 
 
 class ManagementError(ValueError):
@@ -222,9 +224,10 @@ class Node:
         self.sync_trash_ttl = retention_days(store.setting("sync_trash_ttl", config.get("sync_trash_ttl", DEFAULT_TTL)))
         self.archive_job = None
         self.next_archive_cleanup = 0
-        self.interval = float(config.get("folder_rescan_interval", 3))
+        self.interval = float(config.get("folder_rescan_interval", DEFAULT_RESCAN_INTERVAL))
         if not 0.1 <= self.interval <= 86400:
             raise ValueError("folder_rescan_interval must be between 0.1 and 86400 seconds")
+        self.sync_interval = min(MAX_SYNC_INTERVAL, self.interval)
         use_watcher = config.get("enable_file_system_notifications", True)
         if not isinstance(use_watcher, bool):
             raise ValueError("enable_file_system_notifications must be a boolean")
@@ -389,6 +392,7 @@ class Node:
         self.tracker_peers = {}
         self.dht_peers = {}
         self.next_scan = {}
+        self.next_sync = {}
         self.jobs = {}
         self.directory_root = Path(config.get("directory_root", "/")).resolve()
         self.peer_server = None
@@ -1113,7 +1117,7 @@ class Node:
         while not self.stopping.is_set():
             self.changed.clear()
             now = time.monotonic()
-            wait = min(1, self.interval)
+            wait = min(1, self.sync_interval)
             should_reload_network = False
             if self.network_check_interval > 0:
                 if now >= self._next_network_check:
@@ -1139,8 +1143,8 @@ class Node:
                             log.error("Folder worker failed", exc_info=job.exception())
                 if not self.paused:
                     for fid in self.advanced.configs.keys() - self.folders.keys() - self.jobs.keys():
-                        if self.advanced.state[fid].get(b"invite") and now >= self.next_scan.get(fid, 0):
-                            self.next_scan[fid] = now + self.interval
+                        if self.advanced.state[fid].get(b"invite") and now >= self.next_sync.get(fid, 0):
+                            self.next_sync[fid] = now + self.sync_interval
                             self.jobs[fid] = self.workers.submit(self.advanced.poll, fid)
                     active_pairs = list(self.folders.items())
                     if self.master_folder is not None:
@@ -1150,39 +1154,49 @@ class Node:
                     for fid, folder in active_pairs:
                         if not folder.config.path or folder.config.paused or fid in self.jobs:
                             continue
-                        remaining = self.next_scan.get(fid, 0) - now
-                        if remaining > 0:
-                            wait = min(wait, remaining)
+                        next_scan = self.next_scan.get(fid, 0)
+                        next_sync = self.next_sync.get(fid, 0)
+                        scan_due = now >= next_scan
+                        sync_due = now >= next_sync
+                        if not scan_due and not sync_due:
+                            wait = min(wait, min(next_scan, next_sync) - now)
                             continue
-                        self.next_scan[fid] = now + self.interval
-                        self.jobs[fid] = self.workers.submit(self.sync_folder, folder)
+                        if scan_due:
+                            self.next_scan[fid] = now + self.interval
+                        self.next_sync[fid] = now + self.sync_interval
+                        self.jobs[fid] = self.workers.submit(self.sync_folder, folder, scan=scan_due)
                 if self.job_folders:
                     wait = min(wait, 0.5)
             self._check_transfer_jobs()
             self.changed.wait(wait)
 
-    def sync_folder(self, folder):
+    def sync_folder(self, folder, *, scan=True):
         advanced = isinstance(folder.key, AdvancedKey)
         if advanced and (folder.key.revoked or not folder.key.active(folder.key.user)):
             return
-        try:
-            with folder.receive_lock:
-                config = folder.config
-                if not config.path or config.paused or self.paused or self.stopping.is_set():
-                    return
-                watcher = self.watcher
-                try:
-                    with watcher.scan(config.id) if watcher is not None else nullcontext() as watch:
-                        folder.scan(watch)
-                    if not self.paused and self.download.limit != 0:
-                        folder.finish_cached()
-                finally:
-                    if watcher is not None and (folder.config.path != config.path or folder.config.paused):
-                        watcher.forget(config.id)
-        except (OSError, ValueError) as error:
-            with folder.lock:
-                folder.error = str(error)
-            return
+        if scan:
+            try:
+                with folder.receive_lock:
+                    config = folder.config
+                    if not config.path or config.paused or self.paused or self.stopping.is_set():
+                        return
+                    watcher = self.watcher
+                    try:
+                        with watcher.scan(config.id) if watcher is not None else nullcontext() as watch:
+                            folder.scan(watch)
+                        if not self.paused and self.download.limit != 0:
+                            folder.finish_cached()
+                    finally:
+                        if watcher is not None and (folder.config.path != config.path or folder.config.paused):
+                            watcher.forget(config.id)
+            except (OSError, ValueError) as error:
+                with folder.lock:
+                    folder.error = str(error)
+                return
+        else:
+            config = folder.config
+            if not config.path or config.paused or self.paused or self.stopping.is_set():
+                return
         with self.lock:
             addresses = dict.fromkeys(config.hosts if config.usehosts else ())
             now = time.monotonic()
@@ -1414,7 +1428,7 @@ class Node:
                     first_seen = live_info["first_seen"]
                     direct_ok_at = live_info["direct_ok_at"]
                 if direct_ok_at > 0:
-                    direct_grace = max(self.relay_fallback_delay, self.interval * 3)
+                    direct_grace = max(self.relay_fallback_delay, self.sync_interval * 3)
                     if now - direct_ok_at < direct_grace:
                         continue
                 elif now - first_seen < self.relay_fallback_delay:
@@ -1781,7 +1795,7 @@ class Node:
             self.watcher.forget(fid)
         self.store.remove_folder(fid)
         self.folders.pop(fid, None)
-        for mapping in (self.next_scan, self.discoveries, self.tracker_peers, self.dht_peers):
+        for mapping in (self.next_scan, self.next_sync, self.discoveries, self.tracker_peers, self.dht_peers):
             mapping.pop(fid, None)
 
     def remove_folder_from_master(self, fid):
@@ -1977,6 +1991,7 @@ class Node:
                 self.watcher.forget(MASTER_FOLDER_ID)
             self.master_folder = None
             self.next_scan.pop(MASTER_FOLDER_ID, None)
+            self.next_sync.pop(MASTER_FOLDER_ID, None)
             self.discoveries.pop(MASTER_FOLDER_ID, None)
             self.tracker_peers.pop(MASTER_FOLDER_ID, None)
             self.dht_peers.pop(MASTER_FOLDER_ID, None)
@@ -2103,6 +2118,7 @@ class Node:
         if self.watcher is not None:
             self.watcher.forget(jfid)
         self.next_scan.pop(jfid, None)
+        self.next_sync.pop(jfid, None)
         self.discoveries.pop(jfid, None)
         self.tracker_peers.pop(jfid, None)
         self.dht_peers.pop(jfid, None)
@@ -2768,6 +2784,7 @@ class Node:
             self._refresh_transfer_policy()
             if not self.paused:
                 self.next_scan.clear()
+                self.next_sync.clear()
             self.changed.set()
 
     def pause_status(self):
@@ -2809,6 +2826,7 @@ class Node:
             self.interrupt_peers()
         if not paused and (self.paused or directions_changed):
             self.next_scan.clear()
+            self.next_sync.clear()
             self.changed.set()
         self.paused = paused
         self.download.set_limit(download)

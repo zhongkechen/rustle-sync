@@ -120,7 +120,9 @@ fn observe_with(
         .ok()?;
         dirs.push(File::from(opened));
     }
-    let result = observe(dirs.last().unwrap_or(root), OsStr::from_bytes(leaf))?;
+    let leaf_parent = dirs.last().unwrap_or(root);
+    let leaf = OsStr::from_bytes(leaf);
+    let result = observe(leaf_parent, leaf)?;
     for (index, (child, part)) in dirs.iter().zip(ancestors).enumerate().rev() {
         let parent = if index == 0 { root } else { &dirs[index - 1] };
         let opened = fstat(child).ok()?;
@@ -131,7 +133,21 @@ fn observe_with(
             return None;
         }
     }
-    Some(result)
+    // The leaf may have changed while rechecking the parent chain.
+    match (
+        &result,
+        statat(leaf_parent, leaf, AtFlags::SYMLINK_NOFOLLOW),
+    ) {
+        (Observation::Absent, Err(rustix::io::Errno::NOENT)) => Some(result),
+        (
+            Observation::Regular {
+                fingerprint: observed,
+                ..
+            },
+            Ok(info),
+        ) if *observed == fingerprint(&info) => Some(result),
+        _ => None,
+    }
 }
 
 /// Unknown observations never match, even against unknown records.
@@ -218,6 +234,13 @@ mod tests {
         }
         assert!(observe(&("a/".repeat(256) + "leaf")).is_none());
         assert!(observe(&"x".repeat(4096)).is_none());
+        let evidence = observe_with(&root, OsStr::new("parent/leaf"), |parent, leaf| {
+            let evidence = observe_regular_leaf(parent, leaf, 16);
+            fs::write(path.join("parent/leaf"), b"new").unwrap();
+            evidence
+        });
+        assert!(evidence.is_none());
+        assert_eq!(fs::read(path.join("parent/leaf")).unwrap(), b"new");
         fs::write(path.join("parent/leaf"), b"old").unwrap();
         assert!(matches!(
             observe("parent/leaf"),

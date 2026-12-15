@@ -84,7 +84,9 @@ def observe_regular_path(root_fd: int, path: bytes, *, byte_limit: int):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             chain.append((parent, part, child))
             parent = child
-        result = observe_regular_leaf(parent, parts[-1], byte_limit=byte_limit)
+        leaf_parent = parent
+        leaf = parts[-1]
+        result = observe_regular_leaf(leaf_parent, leaf, byte_limit=byte_limit)
         if result is None:
             return None
         for parent, part, child in reversed(chain):
@@ -93,7 +95,14 @@ def observe_regular_path(root_fd: int, path: bytes, *, byte_limit: int):
             if (not stat.S_ISDIR(named.st_mode)
                     or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
                 return None
-        return result
+        # The leaf may have changed while rechecking the parent chain.
+        try:
+            final = os.stat(leaf, dir_fd=leaf_parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return ABSENT if result == ABSENT else None
+        if isinstance(result, Regular) and _fingerprint(final) == result.fingerprint:
+            return result
+        return None
     except OSError:
         return None
     finally:

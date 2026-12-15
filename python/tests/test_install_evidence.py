@@ -60,6 +60,15 @@ class InstallEvidenceTests(unittest.TestCase):
                              b"a/" * 256 + b"leaf", b"x" * 4096, b"nul\x00/leaf"):
                     with self.subTest(path=path[:30]):
                         self.assertIsNone(observe(path))
+                def recreate_leaf(parent, leaf, **kwargs):
+                    result = observe_regular_leaf(parent, leaf, **kwargs)
+                    (root / "parent" / "leaf").write_bytes(b"new")
+                    return result
+
+                with patch("rustle_sync.install_evidence.observe_regular_leaf", side_effect=recreate_leaf):
+                    self.assertIsNone(observe(b"parent/leaf"))
+                self.assertEqual((root / "parent" / "leaf").read_bytes(), b"new")
+
                 (root / "parent" / "leaf").write_bytes(b"old")
                 self.assertIsNotNone(observe(b"parent/leaf"))
 
