@@ -686,3 +686,48 @@ class DaemonTests(unittest.TestCase):
         resources.close()
         receiver, _ = self.start_node("receiver", sync_trash_ttl=0)
         self.assertEqual(receiver.sync_trash_ttl, 1)
+
+    def test_default_rescan_interval_is_600s_and_decoupled_from_peer_sync(self):
+        store = Store(self.root / "defaults-state")
+        self.addCleanup(store.close)
+        default_node = Node(store, {"directory_root": str(self.root), "lan_discovery": False, "enable_dht": False,
+                                    "enable_utp": False, "enable_file_system_notifications": False})
+        self.assertEqual(default_node.interval, 600.0)
+        self.assertEqual(default_node.sync_interval, 3.0)
+
+        fast_store = Store(self.root / "fast-state")
+        self.addCleanup(fast_store.close)
+        fast_node = Node(fast_store, {"directory_root": str(self.root), "folder_rescan_interval": 0.25,
+                                      "lan_discovery": False, "enable_dht": False, "enable_utp": False,
+                                      "enable_file_system_notifications": False})
+        self.assertEqual(fast_node.interval, 0.25)
+        self.assertEqual(fast_node.sync_interval, 0.25)
+
+        sender, _ = self.start_node("decoupled-sender", folder_rescan_interval=0.2,
+                                    enable_file_system_notifications=False)
+        receiver, _ = self.start_node("decoupled-receiver", folder_rescan_interval=600,
+                                      enable_file_system_notifications=False)
+        receiver.sync_interval = 0.2
+        source, output = self.root / "decoupled-src", self.root / "decoupled-dst"
+        source.mkdir()
+        output.mkdir()
+        key = StandardKey.generate(version=2)
+        sender.add_folder(str(source), key, searchlan=False)
+        folder = receiver.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
+                                     hosts=[f"127.0.0.1:{sender.peer_port}"])
+        scan_count = 0
+        original_scan = folder.scan
+
+        def counted_scan(*args, **kwargs):
+            nonlocal scan_count
+            scan_count += 1
+            return original_scan(*args, **kwargs)
+
+        folder.scan = counted_scan
+        self.eventually(lambda: scan_count >= 1)
+        initial_scans = scan_count
+        (source / "late.txt").write_bytes(b"arrived via decoupled sync")
+        self.eventually(lambda: (output / "late.txt").is_file()
+                        and (output / "late.txt").read_bytes() == b"arrived via decoupled sync")
+        # Periodic peer sync pulled the remote file without triggering extra full directory scans.
+        self.assertEqual(scan_count, initial_scans)

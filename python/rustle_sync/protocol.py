@@ -255,6 +255,10 @@ def read_dictionary(read, *, limit):
 
 
 def decode_record(raw):
+    return decode_record_sized(raw)[0]
+
+
+def decode_record_sized(raw):
     if raw.startswith(b"x"):
         inflater = zlib.decompressobj()
         raw = inflater.decompress(raw, MAX_RECORD)
@@ -263,7 +267,7 @@ def decode_record(raw):
     value = decode(raw)
     if not isinstance(value, dict):
         raise ValueError("Expected bencode dictionary")
-    return value
+    return value, len(raw)
 
 
 class Tunnel:

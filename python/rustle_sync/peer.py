@@ -26,7 +26,7 @@ from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
-    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, Tunnel, decode_record, open_state,
+    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, Tunnel, decode_record_sized, open_state,
 )
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
@@ -106,6 +106,41 @@ class Channel:
     resources: ExitStack = field(default_factory=ExitStack)
 
 
+# These bounds apply to unsolicited file offers, not requested manifest pages.
+# Keep the limits aligned with PendingOffers in rust/src/peer.rs.
+MAX_OFFER_PAGE = 512
+MAX_PENDING_OFFER_ENTRIES = 2048
+MAX_PENDING_OFFER_BYTES = MAX_RECORD * 8
+
+
+class PendingOffers:
+    def __init__(self):
+        self.batches = deque()
+        self.entries = 0
+        self.bytes = 0
+
+    def check_capacity(self, entries, size):
+        if (entries > MAX_PENDING_OFFER_ENTRIES - self.entries
+                or size > MAX_PENDING_OFFER_BYTES - self.bytes):
+            raise ValueError("Too many pending offer entries or bytes")
+
+    def push(self, verifier, entries, size):
+        self.check_capacity(len(entries), size)
+        if entries:
+            self.batches.append((verifier, entries, size))
+            self.entries += len(entries)
+            self.bytes += size
+
+    def pop(self):
+        verifier, entries, size = self.batches.popleft()
+        self.entries -= len(entries)
+        self.bytes -= size
+        return verifier, entries
+
+    def __bool__(self):
+        return bool(self.batches)
+
+
 class PeerSession:
     def __init__(self, tunnel, folder, name, *, incoming, max_time_diff=0):
         self.tunnel = tunnel
@@ -118,7 +153,7 @@ class PeerSession:
         self.refresh_tree()
         self.channels = {}
         self.served = set()
-        self.offers = deque()
+        self.offers = PendingOffers()
         self.tunnel.on_unmatched = self.frame
         self.tunnel.extra_buffered = self.buffered_bytes
 
@@ -151,7 +186,7 @@ class PeerSession:
 
     def apply_offers(self):
         while self.offers:
-            verifier, entries = self.offers.popleft()
+            verifier, entries = self.offers.pop()
             apply_entries(self.folder, self.tunnel, verifier, entries)
             self.refresh_tree()
 
@@ -205,7 +240,8 @@ class PeerSession:
             if channel.upload is not None:
                 channel.upload.packet(packet)
             elif channel.kind == "state":
-                self.state(channel_id, channel, decode_record(packet))
+                message, size = decode_record_sized(packet)
+                self.state(channel_id, channel, message, size)
 
     def start_upload(self, channel_id, channel, magic, login):
         limit = self.tunnel.wire.content_limit(uploading=True)
@@ -240,7 +276,7 @@ class PeerSession:
                 max_request=request_size(limit, 131072), digest_size=self.folder.key.digest_size,
             )
 
-    def state(self, channel_id, channel, message):
+    def state(self, channel_id, channel, message, record_size):
         kind = message.get(b"m")
         send = self.tunnel.message
         if kind == b"id":
@@ -310,8 +346,9 @@ class PeerSession:
             return
         elif kind == b"files" and self.incoming and (self.advanced is not None or self.folder.public is not None):
             files = message[b"files"]
-            if not isinstance(files, list) or len(files) > 512 or len(self.offers) >= 8:
-                raise ValueError("Too many outstanding peer offers")
+            if not isinstance(files, list) or len(files) > MAX_OFFER_PAGE:
+                raise ValueError("Oversized offer page")
+            self.offers.check_capacity(len(files), record_size)
             verifier = self.advanced or Ed25519PublicKey.from_public_bytes(self.folder.public)
             for entry in files:
                 entry_path(entry, digest_size=self.folder.key.digest_size)
@@ -323,7 +360,7 @@ class PeerSession:
                     if self.folder.key.enc_key is not None:
                         self.folder.logical_main(entry[b"main"])
             # File frames can arrive while another transfer holds the folder's receive lock.
-            self.offers.append((verifier, files))
+            self.offers.push(verifier, files, record_size)
 
 
 def apply_entries(folder, tunnel, verifier, entries):

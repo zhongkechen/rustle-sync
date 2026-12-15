@@ -28,6 +28,8 @@ class Case:
 
     @property
     def feature(self):
+        if self.kind == "recovery":
+            return "recovery"
         if self.kind == "transport":
             return "transport"
         if self.kind == "contract":
@@ -48,8 +50,10 @@ def _sync_cases(tier, formats):
 
 CATALOG = (
     *_sync_cases("v2", ("ab", "def")),
-    Case("ab-file-mtime-peer-creates", "v2", "sync", "peer", "ab", "read-only",
-         behavior="file-mtime"),
+    *(Case(f"ab-file-mtime-{role}-creates", "v2", "sync", role, "ab", "read-only",
+           behavior="file-mtime") for role in ("peer", "target")),
+    *(Case(f"ab-resume-peer-as-{source}", "v2", "recovery", source, "ab")
+      for source in ("primary", "backup")),
     Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write"),
     *_sync_cases("v3", ("gh",)),
     *(Case(f"advanced-{role}-owns", "v3", "membership", role)
@@ -60,16 +64,13 @@ CATALOG = (
 )
 
 
-def select_cases(profile, *, creators=("target", "peer")):
+def select_cases(profile):
     if profile == "all":
         profile = "rustle"
     if profile not in PROFILES:
         raise ValueError(f"Unknown E2E profile: {profile}")
-    if not creators or set(creators) - {"target", "peer"}:
-        raise ValueError("Creators must be target or peer")
     tiers = PROFILES[:PROFILES.index(profile) + 1]
-    return tuple(case for case in CATALOG
-                 if case.tier in tiers and (case.kind != "sync" or case.role in creators))
+    return tuple(case for case in CATALOG if case.tier in tiers)
 
 def requires_version(tier, *, feature=None):
     if tier not in PROFILES:

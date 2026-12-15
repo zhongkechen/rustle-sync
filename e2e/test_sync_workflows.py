@@ -15,7 +15,7 @@ from sync_scenarios import wait_for, write
 
 
 class SyncWorkflowTests(DaemonTestCase):
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
         owner = self.start_node("owner", command=self.peer_command)
         reader = self.start_node("reader")
@@ -99,7 +99,7 @@ class SyncWorkflowTests(DaemonTestCase):
 
         wait_for("read-only mutations to stay local across sync cycles", 4, owner_unchanged)
 
-    @requires_version("v3", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_background_bidirectional_updates_large_file_and_delete(self):
         a, b = self.start_node("a"), self.start_node("b", command=self.peer_command)
         left, right = a.share, b.share
@@ -129,11 +129,11 @@ class SyncWorkflowTests(DaemonTestCase):
         (right / "sub" / "child").write_bytes(b"file replaced with directory")
         wait_until(lambda: (left / "sub" / "child").is_file())
 
-    @requires_version("v3", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_read_only_symlinks_accept_updates_and_deletions_after_restart(self):
         self.check_symlink_restart(writable=False)
 
-    @requires_version("v3", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_writable_symlinks_keep_their_signed_versions_after_restart(self):
         self.check_symlink_restart(writable=True)
 
@@ -175,7 +175,7 @@ class SyncWorkflowTests(DaemonTestCase):
         wait_until(lambda: updated.is_symlink() and os.readlink(updated) == "new-target"
                    and not removed.is_symlink())
 
-    @requires_version("v3", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
         sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
         left, right = sender.share, receiver.share

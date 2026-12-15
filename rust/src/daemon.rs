@@ -52,7 +52,24 @@ pub use migrate::{migrate_state, Migration};
 const MAX_CONNECTIONS: usize = 32;
 const MAX_FOLDERS: usize = 256;
 const MAX_HOSTS: usize = 64;
+const DEFAULT_RESCAN_INTERVAL_SECONDS: f64 = 600.0;
+const MAX_SYNC_INTERVAL: Duration = Duration::from_secs(3);
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+fn rescan_interval(option: Option<f64>, configured: Option<f64>) -> Result<Duration> {
+    let seconds = option
+        .or(configured)
+        .unwrap_or(DEFAULT_RESCAN_INTERVAL_SECONDS);
+    ensure!(
+        (0.1..=86400.0).contains(&seconds),
+        "invalid folder_rescan_interval"
+    );
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+fn sync_interval(rescan: Duration) -> Duration {
+    rescan.min(MAX_SYNC_INTERVAL)
+}
 
 extern "C" fn stop_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
@@ -2380,7 +2397,7 @@ pub fn serve(options: Options) -> Result<()> {
         .to_socket_addrs()?
         .next()
         .context("HTTP listener has no address")?;
-    let auth = Arc::new(Management::new(web));
+    let auth = Arc::new(Management::new(web)?);
     ensure!(
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
@@ -2409,15 +2426,8 @@ pub fn serve(options: Options) -> Result<()> {
     let server = Server::from_listener(listener, tls)
         .map_err(|error| anyhow!("cannot start management listener: {error}"))?;
     let peer_endpoint = peer.local_addr()?;
-    let seconds = options
-        .interval
-        .or(config.folder_rescan_interval)
-        .unwrap_or(1.0);
-    ensure!(
-        (0.1..=86400.0).contains(&seconds),
-        "invalid folder_rescan_interval"
-    );
-    let interval = Duration::from_secs_f64(seconds);
+    let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
+    let sync = sync_interval(rescan);
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
@@ -2487,7 +2497,7 @@ pub fn serve(options: Options) -> Result<()> {
         &config,
         dht.as_ref(),
         dht_bootstrap,
-        interval,
+        sync,
         utp,
     )?);
     node.configure_shares(&config)?;
@@ -2557,7 +2567,7 @@ pub fn serve(options: Options) -> Result<()> {
         });
     }
     let scheduler = Arc::clone(&node);
-    thread::spawn(move || scheduler.schedule(interval));
+    thread::spawn(move || scheduler.schedule(sync));
     let job_scheduler = Arc::clone(&node);
     thread::spawn(move || {
         while !job_scheduler.stopping.load(Ordering::Acquire) {
@@ -2567,7 +2577,7 @@ pub fn serve(options: Options) -> Result<()> {
             let _wait = job_scheduler
                 .changes
                 .1
-                .wait_timeout_while(guard, interval, |observed| *observed == generation)
+                .wait_timeout_while(guard, sync, |observed| *observed == generation)
                 .unwrap();
         }
     });
@@ -2577,7 +2587,7 @@ pub fn serve(options: Options) -> Result<()> {
     }
     let scanner = Arc::clone(&node);
     let notifications = config.enable_file_system_notifications.unwrap_or(true);
-    thread::spawn(move || scanner.scan_folders(interval, notifications));
+    thread::spawn(move || scanner.scan_folders(rescan, notifications));
     for (ipv6, first) in lan {
         let discovery = Arc::clone(&node);
         let lan_bind = lan_bind.clone();
@@ -2791,6 +2801,25 @@ mod management_io_tests {
         tls.read_exact(&mut response)?;
         assert_eq!(&response, b"ok");
         server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rescan_interval_defaults_to_600s_and_decouples_sync_interval() -> Result<()> {
+        let default_rescan = rescan_interval(None, None)?;
+        assert_eq!(default_rescan, Duration::from_secs(600));
+        assert_eq!(sync_interval(default_rescan), MAX_SYNC_INTERVAL);
+
+        let long_rescan = rescan_interval(None, Some(3600.0))?;
+        assert_eq!(long_rescan, Duration::from_secs(3600));
+        assert_eq!(sync_interval(long_rescan), MAX_SYNC_INTERVAL);
+
+        let fast_rescan = rescan_interval(Some(0.25), Some(600.0))?;
+        assert_eq!(fast_rescan, Duration::from_millis(250));
+        assert_eq!(sync_interval(fast_rescan), Duration::from_millis(250));
+
+        assert!(rescan_interval(Some(0.05), None).is_err());
+        assert!(rescan_interval(None, Some(90000.0)).is_err());
         Ok(())
     }
 }
