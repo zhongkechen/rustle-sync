@@ -13,7 +13,7 @@ from sync_scenarios import wait_for, write
 
 
 class LifecycleTests(DaemonTestCase):
-    @requires_version("rustle", feature="devices")
+    @requires_version("v3", feature="devices")
     def test_master_link_automatically_syncs_new_shares_to_linked_devices(self):
         owner = self.start_node("master-owner", command=self.peer_command)
         follower = self.start_node("master-follower")
@@ -70,7 +70,7 @@ class LifecycleTests(DaemonTestCase):
         self.assertFalse(follower.http("GET", "master")["active"])
         self.assertEqual(received.read_bytes(), expected)
 
-    @requires_version("rustle", feature="jobs")
+    @requires_version("v3", feature="jobs")
     def test_one_time_job_can_be_received_after_sender_restart(self):
         sender = self.start_node("job-source", share_file_ttl=120)
         receiver = self.start_node("job-destination", command=self.peer_cli_command)
@@ -100,7 +100,7 @@ class LifecycleTests(DaemonTestCase):
         wait_for("received job to report completion", 10,
                  lambda: receiver.http("GET", f"jobs/{received['id']}")["progress"] == 100)
 
-    @requires_version("rustle", feature="jobs")
+    @requires_version("v3", feature="jobs")
     def test_expired_one_time_link_is_rejected_without_creating_receive_job(self):
         sender = self.start_node("job-source")
         receiver = self.start_node("job-destination", command=self.peer_command, api_key="fixture-key")
@@ -117,7 +117,7 @@ class LifecycleTests(DaemonTestCase):
         self.assertEqual(receiver.http("GET", "jobs")["jobs"], [])
         self.assertFalse((receiver.share / source.name).exists())
 
-    @requires_version("rustle", feature="recovery")
+    @requires_version("v2", feature="recovery")
     def test_rate_limited_transfer_stops_when_paused_and_completes_after_resume(self):
         sender = self.start_node("rate-source", command=self.peer_command)
         receiver = self.start_node("rate-recipient")

@@ -234,26 +234,26 @@ def resume_restart(target_command, peer_command, initial):
             sender.stop()
 
 class VolumeRestartTests(DaemonTestCase):
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_standard_share_restarts_preserve_identity_and_pause_ab(self):
         restart(self.command, self.peer_command, "A/B")
 
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_standard_share_restarts_preserve_identity_and_pause_gh(self):
         restart(self.command, self.peer_command, "G/H", fmt="gh")
 
-    @requires_version("rustle", feature="encrypted-replicas")
+    @requires_version("v2", feature="encrypted-replicas")
     def test_encrypted_share_restart_preserves_identity_and_pause(self):
         restart(self.command, self.peer_command, "D/E", fmt="def")
 
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_reconnect_to_empty_root_preserves_signed_history(self):
         reconnect_restart(self.command, self.peer_command, "target")
 
-    @requires_version("rustle", feature="archive")
+    @requires_version("v2", feature="archive")
     def test_read_only_archive_persists_across_restart(self):
         receiving_restart(self.command, self.peer_command, "target")
 
-    @requires_version("rustle", feature="recovery")
+    @requires_version("v2", feature="recovery")
     def test_partial_download_resumes_after_restart(self):
         resume_restart(self.command, self.peer_command, "target")

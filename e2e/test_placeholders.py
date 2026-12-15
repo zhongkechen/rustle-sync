@@ -13,7 +13,7 @@ from sync_scenarios import wait_for
 class PlaceholderPersistenceTests(DaemonTestCase):
     port_pairs = 4
 
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync")
     def test_removed_placeholder_returns_without_restart_or_peer(self):
         owner = self.start_node("owner", command=self.peer_command)
         receiver = self.start_node("receiver")
@@ -36,7 +36,7 @@ class PlaceholderPersistenceTests(DaemonTestCase):
         self.assertEqual(marker.read_bytes(), original)
         self.assertFalse((receiver.share / "remote.txt").exists())
 
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync")
     def test_placeholder_ownership_survives_restart(self):
         names = ("ordinary", "legacy-rust", "edited", "foreign", "changed")
         owner = self.start_node("owner", command=self.peer_command)
