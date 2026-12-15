@@ -11,6 +11,7 @@ from client_adapters import LOOPBACK
 from compat import allocate_ports
 from fixtures import DaemonTestCase
 from profiles import requires_version
+from sync_scenarios import wait_for
 
 
 class AdvancedInviteConfigTests(DaemonTestCase):
@@ -31,6 +32,12 @@ class AdvancedInviteConfigTests(DaemonTestCase):
                 [(raw,)] = db.execute("SELECT config FROM folders WHERE id=?", (fid,))
                 return json.loads(raw)
 
+        # The first writable scan binds the root after registration. Take
+        # the baseline only once that independent state update has settled.
+        root = node.share.stat()
+        expected_root = [root.st_dev, root.st_ino]
+        wait_for("writable share root to be bound", 15,
+                 lambda: folder_config().get("root_identity") == expected_root)
         original = folder_config()
         self.assertEqual(original["name"], "Custom owner display name")
         self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])
@@ -41,6 +48,7 @@ class AdvancedInviteConfigTests(DaemonTestCase):
             self.assertEqual(node.http("GET", "client")["peerid"], identity)
             [share] = node.http("GET", "advanced")["shares"]
             self.assertEqual(share["name"], original["name"])
+            self.assertEqual(folder_config(), original, "restart rewrote folder configuration")
             link = node.control("advanced_invite", id=fid)["invite"]
             self.assertEqual(parse_qs(urlsplit(link).fragment)["f"], [original["name"]])
             hosts = node.http("GET", f"folders/{fid}/knownhosts")["knownhosts"]
