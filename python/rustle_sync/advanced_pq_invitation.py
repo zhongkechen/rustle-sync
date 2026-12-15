@@ -22,6 +22,10 @@ class Decision(Enum):
     REJECT = "reject"
 
 
+def _valid_applicant(applicant: bytes | None) -> bool:
+    return isinstance(applicant, bytes) and len(applicant) == 32
+
+
 @dataclass(frozen=True)
 class Invitation:
     phase: Phase
@@ -30,6 +34,8 @@ class Invitation:
     def __post_init__(self):
         if (self.phase is Phase.UNUSED) != (self.applicant is None):
             raise ValueError("Invalid invitation state")
+        if self.applicant is not None and not _valid_applicant(self.applicant):
+            raise ValueError("Invalid applicant identifier")
 
 
 def request(state: Invitation, verified_applicant: bytes | None, *, proves_secret: bool, expired: bool) -> Decision:
@@ -40,7 +46,7 @@ def request(state: Invitation, verified_applicant: bytes | None, *, proves_secre
     An authenticated, bound retry may read the decision without consuming
     another use or disclosing the decision to any other applicant.
     """
-    if verified_applicant is None:
+    if not _valid_applicant(verified_applicant):
         return Decision.REJECT
     if state.phase is Phase.UNUSED:
         return Decision.RESERVE if proves_secret and not expired else Decision.REJECT
@@ -59,7 +65,7 @@ def owner_decision(state: Invitation, bound_applicant: bytes | None, *, approve:
     A successful result still requires atomic persistence and consumption.
     APPROVE is not authorization to serve files.
     """
-    if state.phase is not Phase.PENDING or bound_applicant is None or bound_applicant != state.applicant:
+    if state.phase is not Phase.PENDING or not _valid_applicant(bound_applicant) or bound_applicant != state.applicant:
         return Decision.REJECT
     if approve:
         return Decision.REJECT if expired else Decision.APPROVE

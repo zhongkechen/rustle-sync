@@ -40,6 +40,20 @@ class ClosedGrantCutoffTests(unittest.TestCase):
                 )
                 self.assertEqual(verdict.value, expected)
 
+    def test_invitation_rejects_malformed_applicant_identifiers(self):
+        unused = Invitation(Phase.UNUSED)
+        pending = Invitation(Phase.PENDING, snapshot(1))
+        for malformed in (b"", bytes(31), bytes(33), bytearray(snapshot(1)), "x" * 32):
+            with self.subTest(applicant=malformed):
+                with self.assertRaises(ValueError):
+                    Invitation(Phase.PENDING, malformed)
+                self.assertEqual(
+                    request(unused, malformed, proves_secret=True, expired=False).value, "reject",
+                )
+                self.assertEqual(
+                    owner_decision(pending, malformed, approve=True, expired=False).value, "reject",
+                )
+
     def test_invitation_vectors(self):
         vectors = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-invitation.json"
         for name, action, phase, saved, actor, flag, expired, expected in json.loads(

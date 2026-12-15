@@ -4,6 +4,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import ipaddress
 import os
 from pathlib import Path
 import socket
@@ -23,7 +24,10 @@ from rustle_sync.encrypted import (
 )
 from rustle_sync.filedata import FileSource
 from rustle_sync.hub import HubServer
-from rustle_sync.protocol import SocketWire, StandardKey, authenticate, authenticate_responder
+from rustle_sync.manifest import node_children, snapshot_entries
+from rustle_sync.protocol import SocketWire, StandardKey, Tunnel, authenticate, authenticate_responder, open_share
+from rustle_sync.publish import V2, V3, serve_file, serve_files
+from rustle_sync.resume import download_v2
 from rustle_sync.store import Store
 
 
@@ -596,6 +600,139 @@ class EncryptedShareIntegrationTests(unittest.TestCase):
                 for node, store in ((n_e, s_e), (n_d2, s_d2), (n_d1, s_d1)):
                     node.close()
                     store.close()
+
+    def test_encrypted_daemon_ignores_pushed_have_pieces_and_refuses_v3(self):
+        """Incoming have_pieces keeps the tunnel open; encrypted v3 uploads close only the substream."""
+        key_d = StandardKey.generate(encrypted=True)
+        key_e = StandardKey(key_d.read_key)
+        payload = b"small encrypted payload for v3 refusal check"
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_dir = root / "srv"
+            out_dir = root / "out"
+            cache_dir = root / "cache"
+            for directory in (srv_dir, out_dir, cache_dir):
+                directory.mkdir()
+            (srv_dir / "small.txt").write_bytes(payload)
+
+            store, node = self._start_node(root, "v3-refuse-d")
+            try:
+                folder = node.add_folder(str(srv_dir), key_d, searchlan=False, force=True)
+                self.assertTrue(wait_until(lambda: len(folder.records) == 1, timeout=10))
+
+                with socket.create_connection(("127.0.0.1", node.peer_port), timeout=5) as conn:
+                    wire = SocketWire(conn, timeout=5)
+                    tunnel, state_ch, verifier, tree_hash = open_share(
+                        wire, ipaddress.ip_address("127.0.0.1"), node.peer_port, key_e.key,
+                    )
+                    # Push our own have_pieces on the active state substream as peers do during outgoing sync.
+                    tunnel.message(state_ch, {
+                        b"m": b"have_pieces", b"hash": bytes([1] * 20), b"prev_hash": bytes(20),
+                    })
+                    tunnel.message(state_ch, {b"m": b"get_root", b"time": int(time.time()), b"extra": {}})
+                    self.assertEqual(tunnel.expect(state_ch, b"root")[b"hash"], tree_hash)
+
+                    children = node_children(tunnel, state_ch, (), tree_hash)
+                    entries = list(snapshot_entries(tunnel, state_ch, children))
+                    self.assertEqual(len(entries), 1)
+                    wire_path, entry, _ = entries[0]
+                    main = entry[b"main"]
+                    info_hash = sha(tunnel.share + b"\0".join(wire_path) + main[b"hash"])
+
+                    # Both encrypted-path and plaintext-path v3 logins must close only the v3 substream.
+                    for requested_f in (b"/".join(wire_path), b"small.txt"):
+                        v3_ch = tunnel.open()
+                        v3_login = {
+                            b"f": requested_f, b"i": info_hash,
+                            b"p": tunnel.peer, b"s": tunnel.share, b"sig": entry[b"sig"],
+                        }
+                        tunnel.mux(3, v3_ch, V3 + frame(v3_login))
+                        op, ch, _ = tunnel.read_frame()
+                        self.assertEqual((op, ch), (4, v3_ch))
+
+                    # The same tunnel remains usable for v2 fallback.
+                    logical = decrypt_manifest_main(main, key_e.enc_key)
+                    downloaded = download_v2(
+                        tunnel, entry, out_dir, cache_dir,
+                        enc_key=key_e.enc_key, disk_path=tuple(logical[b"path"]), logical_main=logical,
+                    )
+                    self.assertIsNotNone(downloaded)
+                    self.assertEqual((out_dir / "small.txt").read_bytes(), payload)
+            finally:
+                node.close()
+                store.close()
+
+    def test_publish_servers_refuse_encrypted_v3_and_allow_v2_fallback(self):
+        """serve_file and serve_files close encrypted v3 substreams instead of failing the tunnel."""
+        key_d = StandardKey.generate(encrypted=True)
+        payload = b"publish encrypted v3 refusal payload"
+        wire_path = encrypt_path((b"small.txt",), key_d.enc_key)
+        wire_name = b"/".join(wire_path)
+        info = encrypt_piece_metadata(lambda off, sz: payload[off:off + sz], len(payload), 32768, key_d.enc_key)
+        plain_main = {
+            b"path": [b"small.txt"], b"type": 1, b"state": 1,
+            b"size": len(payload), b"npieces": 1, b"hash": encrypted_meta_hash(info),
+            b"time": 1700000100, b"otime": 1700000100, b"mtime": 1700000100,
+            b"perm": 0o644, b"owner": b"O" * 20, b"write_times": [1700000100],
+        }
+        wire_main = encrypt_manifest_main(plain_main, key_d.enc_key)
+        manifest = {b"main": wire_main, b"sig": key_d.sign_manifest(wire_main)}
+        info_hash = sha(key_d.share + b"\0".join(wire_path) + wire_main[b"hash"])
+        ct_data = encrypt_file_data(payload, info, key_d.enc_key)
+
+        class _FakeTunnel:
+            def __init__(self, frames):
+                self.share = key_d.share
+                self.remote_peer = b"R" * 20
+                self.verbose = False
+                self._frames = iter(frames)
+                self.sent = []
+
+            def read_frame(self):
+                return next(self._frames)
+
+            def mux(self, op, channel, payload=b""):
+                self.sent.append((op, channel, payload))
+
+            def message(self, channel, record):
+                self.sent.append((3, channel, frame(record)))
+
+        v3_ch = b"\x00\x00\x00\x01"
+        v2_ch = b"\x00\x00\x00\x02"
+        v3_login = {b"f": b"small.txt", b"i": info_hash, b"p": b"R" * 20, b"s": key_d.share, b"sig": manifest[b"sig"]}
+        v2_login = {b"f": wire_name, b"i": info_hash, b"sig": manifest[b"sig"]}
+
+        # serve_file: refuses v3 (mux op=4), then serves v2 on the next substream.
+        v2_called = []
+        tunnel = _FakeTunnel([
+            (1, v3_ch, b""),
+            (3, v3_ch, V3 + frame(v3_login)),
+            (1, v2_ch, b""),
+            (3, v2_ch, V2 + frame(v2_login)),
+        ])
+        mode = serve_file(
+            tunnel, wire_name, manifest, ct_data, info,
+            v2_server=lambda _t, ch, login, *_a: v2_called.append((ch, login)),
+        )
+        self.assertEqual(mode, 2)
+        self.assertIn((4, v3_ch, b""), tunnel.sent)
+        self.assertEqual(v2_called, [(v2_ch, v2_login)])
+
+        # serve_files: refuses v3 (mux op=4) without aborting, then completes v2 upload.
+        ext_hello = b"\x14\x00" + encode({b"m": {b"ut_metadata": 2}})
+        piece_req = b"\x06" + (0).to_bytes(4, "big") + (0).to_bytes(4, "big") + len(ct_data).to_bytes(4, "big")
+        tunnel2 = _FakeTunnel([
+            (1, v3_ch, b""),
+            (3, v3_ch, V3 + frame(v3_login)),
+            (1, v2_ch, b""),
+            (3, v2_ch, V2 + frame(v2_login)),
+            (3, v2_ch, len(ext_hello).to_bytes(4, "big") + ext_hello),
+            (3, v2_ch, len(piece_req).to_bytes(4, "big") + piece_req),
+            (4, v2_ch, b""),
+        ])
+        serve_files(tunnel2, [(wire_name, manifest, ct_data, info)])
+        self.assertIn((4, v3_ch, b""), tunnel2.sent)
 
 
 if __name__ == "__main__":

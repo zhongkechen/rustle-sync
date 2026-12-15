@@ -115,7 +115,7 @@ struct Inbound {
 #[derive(Default)]
 struct State {
     seen_identity: bool,
-    tree: Option<Tree>,
+    tree: Option<Arc<Tree>>,
     files: VecDeque<Value>,
 }
 
@@ -399,6 +399,13 @@ impl Session {
             self.rates.upload.enabled(),
             "uploads are paused by the weekly schedule"
         );
+        // Direct torrents on original encrypted sessions carry plaintext data
+        // only when both peers prove enc_key; type=4 ciphertext sessions refuse
+        // v3 so peers fall back to v2 without weakening F-key isolation.
+        ensure!(
+            !(version == V3 && self.folder.key.encrypted()),
+            "encrypted sessions do not support direct torrents"
+        );
         let path: RelativePath = login
             .data("f")?
             .split(|&byte| byte == b'/')
@@ -640,6 +647,11 @@ impl Session {
                     }
                     result
                 }
+                b"have_pieces" => {
+                    // Original peers push their own availability after
+                    // get_have_pieces during outgoing state sync.
+                    return Ok(());
+                }
                 b"files" => {
                     let items = message.field("files")?.list()?;
                     ensure!(items.len() <= FILE_PAGE * 2, "oversized offer page");
@@ -698,16 +710,49 @@ impl Session {
             sorted.push((order, path, entry, logical));
         }
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let split = sorted.partition_point(|(order, ..)| order.0 == 0);
+        let rest = sorted.split_off(split);
         let mut directories = Vec::new();
-        for (_, path, entry, logical) in sorted {
+        for (_, _, entry, logical) in sorted {
+            self.check_active()?;
+            match folder.apply_without_data_deferred(&entry) {
+                Ok(()) if logical.get("mtime").is_some() => directories.push(entry),
+                Ok(()) => {}
+                // A local type conflict or a concurrent edit can block one
+                // path without making the rest of this snapshot unusable.
+                Err(error) => self.file_error(error)?,
+            }
+        }
+        let mut unselected_handled = vec![false; rest.len()];
+        if folder.preferences().selective {
+            self.check_active()?;
+            let candidates: Vec<(usize, &Value)> = rest
+                .iter()
+                .enumerate()
+                .filter(|(_, (order, _, _, logical))| {
+                    order.0 == 1
+                        && logical.num("type").ok() == Some(1)
+                        && logical.num("state").ok() != Some(2)
+                })
+                .map(|(idx, (_, _, entry, _))| (idx, entry))
+                .collect();
+            if !candidates.is_empty() {
+                let entries: Vec<&Value> = candidates.iter().map(|(_, entry)| *entry).collect();
+                let results = folder.index_unselected_batch(&entries, false)?;
+                for ((slot, _), handled) in candidates.into_iter().zip(results) {
+                    unselected_handled[slot] = handled;
+                }
+            }
+        }
+        for ((_, path, entry, logical), handled) in rest.into_iter().zip(unselected_handled) {
+            if handled {
+                continue;
+            }
             self.check_active()?;
             let main = entry.field("main")?;
             let deleted = logical.num("state")? == 2;
             let kind = logical.num("type")?;
             let size = logical.number_or("size", 0)?;
-            if kind == 1 && !deleted && folder.index_unselected(&entry)? {
-                continue;
-            }
             if !deleted && size > 0 && !self.rates.download.enabled() {
                 continue;
             }
@@ -733,10 +778,7 @@ impl Session {
             }
             let no_data = kind != 1 || size == 0;
             if deleted || no_data {
-                match folder.apply_without_data(&entry) {
-                    Ok(()) if kind == 2 && !deleted && logical.get("mtime").is_some() => {
-                        directories.push(entry)
-                    }
+                match folder.apply_without_data_deferred(&entry) {
                     Ok(()) => {}
                     // A local type conflict or a concurrent edit can block one
                     // path without making the rest of this snapshot unusable.
@@ -767,6 +809,7 @@ impl Session {
                 }
             }
         }
+        folder.refresh_markers_if_needed()?;
         for directory in directories.iter().rev() {
             if let Err(error) = folder.reset_directory_time(directory) {
                 self.file_error(error)?;
@@ -810,22 +853,22 @@ impl Session {
         self.served.clear();
         let mut offers = Vec::new();
         let mut pending = HashSet::new();
-        for (path, entry) in local.entries {
-            let previous = remote.entries.get(&path);
+        for (path, entry) in &local.entries {
+            let previous = remote.entries.get(path);
             if let Some(previous) = previous {
                 let remote = previous.number_or("have", 0)?;
                 let local = entry.number_or("have", 0)?;
                 let count = entry.field("main")?.number_or("npieces", 0)?;
                 let gained_pieces = previous.data("sig")? == entry.data("sig")?
                     && (remote < local || (0 < local && local < count && remote < count));
-                if !gained_pieces && !newer(&entry, previous, &self.folder.key)? {
+                if !gained_pieces && !newer(entry, previous, &self.folder.key)? {
                     continue;
                 }
             }
             if entry.number_or("have", 0)? > 0 {
-                pending.insert(path);
+                pending.insert(path.clone());
             }
-            offers.push(entry);
+            offers.push(entry.clone());
         }
         self.send_offers(channel, &offers, pending)
     }
@@ -838,26 +881,27 @@ impl Session {
         Ok(())
     }
 
-    fn state_tree(&self) -> Result<Tree> {
+    fn state_tree(&self) -> Result<Arc<Tree>> {
         if let Some(published) = &self.published {
-            Tree::new(
+            Ok(Arc::new(Tree::new(
                 published
                     .iter()
                     .map(|(path, file)| (path.clone(), file.entry.clone()))
                     .collect(),
                 &self.folder.key,
-            )
+            )?))
         } else if self.strict {
-            Tree::new(BTreeMap::new(), &self.folder.key)
+            Ok(Arc::new(Tree::new(BTreeMap::new(), &self.folder.key)?))
         } else {
-            let mut tree = self.folder.tree()?;
+            let tree = self.folder.tree()?;
             if self.rates.upload.enabled() {
                 return Ok(tree);
             }
-            for entry in tree.entries.values_mut() {
+            let mut entries = tree.entries.clone();
+            for entry in entries.values_mut() {
                 entry.put("have", int(0));
             }
-            Tree::new(tree.entries, &self.folder.key)
+            Ok(Arc::new(Tree::new(entries, &self.folder.key)?))
         }
     }
 
@@ -1369,6 +1413,70 @@ mod tests {
             modified.put(field, bytes(vec![0; identity.data(field)?.len()]));
             assert!(session.check_identity(&modified).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn have_pieces_update_requires_identity_and_is_ignored_after_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let (mut session, _peer) = session(dir.path(), key)?;
+        let public = session
+            .folder
+            .public()
+            .context("standard write key has public key")?;
+        let mut state = State::default();
+        let update = dict([
+            ("m", bytes(b"have_pieces")),
+            ("hash", bytes([1_u8; 20])),
+            ("prev_hash", bytes([0_u8; 20])),
+        ]);
+        assert!(session.state([1; 4], &mut state, update.clone()).is_err());
+
+        let mut identity = peer_identity(&session);
+        identity.put("pk", bytes(public.to_bytes()));
+        session.state([1; 4], &mut state, identity)?;
+        assert!(state.seen_identity);
+        session.state([1; 4], &mut state, update)?;
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_session_rejects_v3_direct_torrent_uploads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share)?;
+        std::fs::write(share.join("small.txt"), b"encrypted small payload")?;
+        let key = ShareKey::generate(Some(3), Some(true))?;
+        let (tunnel, _peer) = crate::wire::test_tunnels(&key.share)?;
+        let folder = Folder::new(
+            share,
+            key,
+            dir.path().join("index"),
+            tunnel.local,
+            false,
+            Default::default(),
+        )?;
+        folder.scan()?;
+        let session = Session::new(
+            tunnel,
+            Arc::new(folder),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Rates::new(0, 0)?),
+        );
+        let tree = session.state_tree()?;
+        let entry = tree
+            .entries
+            .values()
+            .next()
+            .context("expected encrypted file entry")?;
+        let v3_login = transfer::login(entry, &session.folder.key, Some(session.tunnel.remote))?;
+        assert!(session.upload(&v3_login, V3).is_err());
+        let mut plain_login = v3_login.clone();
+        plain_login.put("f", bytes(b"small.txt"));
+        assert!(session.upload(&plain_login, V3).is_err());
+        let v2_login = transfer::login(entry, &session.folder.key, None)?;
+        assert!(session.upload(&v2_login, V2).is_ok());
         Ok(())
     }
 }
