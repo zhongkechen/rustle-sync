@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 """Process control adapters; shared assertions live in sync_scenarios."""
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,9 @@ import sys
 from urllib.request import ProxyHandler, build_opener
 
 from sync_scenarios import progress, wait_for
+
+
+adapter_timeout = ContextVar("adapter_timeout", default=5.0)
 
 
 LOOPBACK = "127.0.0.1"
@@ -115,7 +119,7 @@ class CommandAdapter:
         try:
             result = subprocess.run([*self.command, action], cwd=self.root, text=True,
                                     input=json.dumps(self.options() | fields),
-                                    capture_output=True, timeout=5)
+                                    capture_output=True, timeout=adapter_timeout.get())
         except (OSError, subprocess.TimeoutExpired, UnicodeError):
             raise RuntimeError(f"{self.role}: adapter {action} could not complete") from None
         if action == "ready" and result.returncode == 1:

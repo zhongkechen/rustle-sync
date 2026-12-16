@@ -85,4 +85,8 @@ jobs:
         shell: bash
         run: |
           cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
-          "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --profile all --target "$cli" --peer "$cli"
+          adapter() {
+            PYTHONPATH="$PWD/e2e" "$RUNNER_TEMP/rustle-venv/bin/python" -c 'import shlex, sys; from client_adapters import rustle_command; print(shlex.join(rustle_command(sys.argv[1:])))' "$@"
+          }
+          "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --profile all \
+            --target-adapter "$(adapter "$cli")" --peer-adapter "$(adapter "$cli")"

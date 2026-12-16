@@ -78,13 +78,11 @@ Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
 ### Discover tests
 
 Use the shared runner to list cases, run the full suite, or select a single
-case. For an installed CLI on `PATH`, both endpoints default to `rustle-sync`.
-Use `--target` and `--peer` to override those roles.
+case. Listing does not require endpoints; execution requires two explicit adapters.
 
 ```sh
 python3 e2e/run.py --list
-python3 e2e/run.py --profile all
-python3 e2e/run.py --case def-read-only-peer-creates
+python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
 
 The existing harness unit tests are white-box tests of the runner and its
@@ -98,18 +96,18 @@ python3 -m unittest discover -s e2e/tests -v
 
 The E2E matrix has two axes: **feature** (e.g. sync, advanced sharing, archive,
 recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
-(`--target` under test, `--peer` assisting). A profile is a cumulative
+(`--target-adapter` under test, `--peer-adapter` assisting). A profile is a cumulative
 capability filter, not an implementation or a separate test suite.
-`--version` is an alias for `--profile`. Public CI runs the four Python/Rust
+Public CI runs the four Python/Rust
 pairings. Tests that exercise only the target, such as invalid volume rejection,
 have the same assertion regardless of peer.
 
-Choose the commands by role. In the CLI workflow, `--target` runs the CLI
-and `--peer` runs its server. In the linked-device and ciphertext-replica
-restart cases, the restarted node uses `--target`. The owner and any
-additional reader use `--peer`. The LAN and TCP tracker discovery workflows
-use `--peer` for the sender and `--target` for the receiver. The REST and
-legacy API transfer workflow tests the sender against a `--peer` receiver.
+Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
+and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica
+restart cases, the restarted node uses `--target-adapter`. The owner and any
+additional reader use `--peer-adapter`. The LAN and TCP tracker discovery workflows
+use `--peer-adapter` for the sender and `--target-adapter` for the receiver. The REST and
+legacy API transfer workflow tests the sender against a `--peer-adapter` receiver.
 
 Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.
 
@@ -128,11 +126,14 @@ for a smoke test, or pair different builds to check for regressions.
 
 ```sh
 python3 e2e/run.py --profile all --feature recovery --list
-py="$PWD/.venv/bin/rustle-sync"
-rs="$PWD/rust/target/debug/rustle-sync"
-python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs" --peer "$py"
-python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
-python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
+adapter() {
+  PYTHONPATH="$PWD/e2e" python3 -c 'import shlex, sys; from client_adapters import rustle_command; print(shlex.join(rustle_command(sys.argv[1:])))' "$@"
+}
+py="$(adapter "$PWD/.venv/bin/rustle-sync")"
+rs="$(adapter "$PWD/rust/target/debug/rustle-sync")"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$rs" --peer-adapter "$py"
+python3 e2e/run.py --profile v3 --target-adapter "$py" --peer-adapter "$rs"
+python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$rs" --peer-adapter "$py"
 ```
 
 Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
@@ -143,7 +144,8 @@ Use repeatable `--feature` to choose features, then use the names printed by `--
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. `--timeout` sets
 the wait per readiness or transfer check. `--quiet-time` controls how long
-to watch for an unwanted transfer.
+to watch for an unwanted transfer. Use `--adapter-timeout` to bound each
+adapter action subprocess (default 5 seconds).
 
 The bundled command adapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
@@ -202,11 +204,9 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
 ### External adapters
 
-Replace either endpoint with
-`--target-adapter "python3 /absolute/path/adapter.py"` or
-`--peer-adapter /absolute/path/adapter`. The ordinary `--target` and `--peer`
-options wrap the chosen CLI in the bundled [Rustle Sync command adapter](../e2e/rustle_command.py).
-Both paths use the same foreground process and action protocol, including three-node
+Pass both `--target-adapter` and `--peer-adapter` explicitly. Use the bundled
+[Rustle Sync command adapter](../e2e/rustle_command.py) or supply your own commands.
+All adapters use the same foreground process and action protocol, including three-node
 recovery, daemon workflows and local contracts. External adapters are not required
 to implement every operation, but a selected case that uses a missing operation
 fails. Use an explicit `--case`, `--feature` or profile to request narrower
@@ -319,7 +319,7 @@ The sync cases change `.sync/IgnoreList` while the daemon is running and check t
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
-Run `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"`
+Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$rs" --peer-adapter "$py"`
 to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.

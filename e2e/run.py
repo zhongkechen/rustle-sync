@@ -6,13 +6,12 @@
 import argparse
 import faulthandler
 from fnmatch import fnmatchcase
-import os
 from pathlib import Path
 import sys
 import time
 import unittest
 
-from client_adapters import rustle_command
+from client_adapters import adapter_timeout
 from compat import command_prefix
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
@@ -64,7 +63,7 @@ class VerboseResult(unittest.TextTestResult):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
@@ -72,6 +71,8 @@ def main(argv=None):
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
+    parser.add_argument("--adapter-timeout", type=float, default=5,
+                        help="Seconds allowed per adapter action command")
     parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
@@ -79,12 +80,12 @@ def main(argv=None):
     parser.add_argument("--report-json", type=Path, metavar="FILE",
                         help="Write selected cases and observed outcomes (no endpoint logs)")
     for role in ("target", "peer"):
-        group = parser.add_mutually_exclusive_group()
-        group.add_argument(f"--{role}")
-        group.add_argument(f"--{role}-adapter")
+        parser.add_argument(f"--{role}-adapter", help=f"Explicit {role} adapter command; required to run tests")
     args = parser.parse_args(argv)
     if not 0 < args.quiet_time <= args.timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
+    if not 0 < args.adapter_timeout < float("inf"):
+        parser.error("expected 0 < adapter-timeout < infinity")
     cases = select_cases(args.profile)
     workflows = select_workflows(args.profile)
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
@@ -115,12 +116,13 @@ def main(argv=None):
     specs = []
     for role in ("target", "peer"):
         adapter = getattr(args, role + "_adapter")
-        builtin = getattr(args, role) or os.environ.get("RUSTLE_SYNC_E2E_COMMAND", "rustle-sync")
+        if adapter is None:
+            parser.error(f"--{role}-adapter is required to run tests")
         try:
-            command = command_prefix(adapter if adapter is not None else builtin)
+            command = command_prefix(adapter)
         except ValueError as error:
             parser.error(f"{role}: {error}")
-        specs.append((role, tuple(command) if adapter is not None else rustle_command(command)))
+        specs.append((role, tuple(command)))
     if args.logs:
         args.logs.mkdir(parents=True, exist_ok=True)
 
@@ -143,10 +145,12 @@ def main(argv=None):
     cls = VerboseResult if args.verbose else unittest.TextTestResult
     if report is not None:
         cls = result_type(cls, report)
+    token = adapter_timeout.set(args.adapter_timeout)
     try:
         runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
         result = runner.run(selected)
     finally:
+        adapter_timeout.reset(token)
         if report is not None:
             report.write(args.report_json)
     return int(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != size or

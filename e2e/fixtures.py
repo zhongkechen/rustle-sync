@@ -11,13 +11,9 @@ import unittest
 from uuid import uuid4
 from urllib.error import URLError
 
-from compat import allocate_ports, command_prefix
-from client_adapters import HTTP, LOOPBACK, CommandAdapter, cli_invocation, rustle_command
+from compat import allocate_ports
+from client_adapters import HTTP, LOOPBACK, CommandAdapter, cli_invocation
 from sync_scenarios import wait_for
-
-
-def default_command():
-    return rustle_command(command_prefix(os.environ.get("RUSTLE_SYNC_E2E_COMMAND", "rustle-sync")))
 
 
 class DaemonTestCase(unittest.TestCase):
@@ -27,11 +23,13 @@ class DaemonTestCase(unittest.TestCase):
     logs = None
 
     def setUp(self):
+        if not self.cli_command or not self.peer_cli_command:
+            raise RuntimeError("Explicit adapter commands required; run through e2e/run.py")
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.command = self.cli_command or default_command()
-        self.peer_command = self.peer_cli_command or self.command
+        self.command = self.cli_command
+        self.peer_command = self.peer_cli_command
         ports = allocate_ports(2 * self.port_pairs)
         self.ports = iter(zip(ports[::2], ports[1::2]))
 

@@ -68,9 +68,12 @@ python3 -m venv .venv
 .venv/bin/python -m pip install ./python
 cargo test --locked --manifest-path rust/Cargo.toml
 cargo build --locked --manifest-path rust/Cargo.toml
+adapter() {
+  PYTHONPATH="$PWD/e2e" python3 -c 'import shlex, sys; from client_adapters import rustle_command; print(shlex.join(rustle_command(sys.argv[1:])))' "$@"
+}
 python3 e2e/run.py --profile all \
-  --target "$PWD/rust/target/debug/rustle-sync" \
-  --peer "$PWD/.venv/bin/rustle-sync"
+  --target-adapter "$(adapter "$PWD/rust/target/debug/rustle-sync")" \
+  --peer-adapter "$(adapter "$PWD/.venv/bin/rustle-sync")"
 ```
 
 The suite starts separate daemon processes and drives their public APIs. It
