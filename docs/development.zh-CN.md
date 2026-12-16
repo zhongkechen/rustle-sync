@@ -177,6 +177,19 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。模块声明 `SUPPORTS_ADVANCED_DENIAL = True` 后，两项 v3 拒绝用例才会加入外部测试：所有者须支持 `advanced_set_member(action="deny")`，申请方重启后仍须在 `advanced_state` 返回 `role="denied"`，且双方都能轮流担任所有者。内置端点默认运行这两项；普通命令适配器和未声明能力的模块不选择它们。显式指定不支持的拒绝用例会报错，而不是跳过。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。默认覆盖两端分别创建标准共享。若只需诊断对端创建的共享，用 `--case "*-peer-creates"`；用 `--list` 查看最终清单。选中的用例被跳过会导致运行失败。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
 
+### 对比大型已签名历史的导入性能
+
+这个按需基准使用回环网络和临时文件，先由真实发送端创建并删除文件，再让启用选择性同步及占位符的空接收端导入。使用 release 构建，前后两轮保持发送端和文件系统相同：
+
+```sh
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
+```
+
+默认测 1,000、5,000 和 20,000 条删除记录。每行 JSON 包含观察到首行和导入完成的耗时、可获得的 Linux 进程峰值内存与存储写入量，以及健康检查和文件列表请求的延迟及错误数。测试会在发送端离线时重启接收端，比较签名条目，并验证按需下载。写入量不是 SQLite 事务次数；脚本也不统计全索引扫描次数。`--entries 32` 仅用于冒烟验证，不能作为性能结论。
+
 ## 验证本地存储
 
 存储检查是功能用例中的断言，不是独立测试集，也不让一个客户端的输出为另一个客户端定义正确格式。对每个被测实现，统一按 [v1 设计文档](adr/0001-local-storage-format.zh-CN.md)和 [SQL 定义](../resources/sql/storage-v1.sql)验收。先通过网络、命令行或 API 触发行为，再通过 SQLite、文件系统和独立解码器检查磁盘结果，不依赖被测实现的存储代码判断自己的输出。
