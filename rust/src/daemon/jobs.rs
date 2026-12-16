@@ -924,12 +924,12 @@ impl Node {
             let mut files = Vec::new();
             let mut complete = true;
             let mut size = 0_u64;
-            for (wire, entry) in tree.entries {
+            for (wire, entry) in &tree.entries {
                 let logical = folder.key.logical(entry.field("main")?)?;
                 if logical.num("state")? != 1 || logical.num("type")? != 1 {
                     continue;
                 }
-                if !folder.materialized(&wire, entry.data("sig")?)? {
+                if !folder.materialized(wire, entry.data("sig")?)? {
                     complete = false;
                     break;
                 }
@@ -1021,9 +1021,7 @@ impl Node {
             parent.push(OsStr::from_bytes(name));
             pinned = pinned.child(name, true)?;
         }
-        let mut temp = tempfile::Builder::new()
-            .prefix(".rustle-transfer-")
-            .tempfile_in(pinned.proc_path())?;
+        let mut temp = pinned.create_temp(".rustle-transfer-")?;
         let before = stamp(&file.metadata()?);
         ensure!(
             verified == before,
@@ -1042,7 +1040,7 @@ impl Node {
                 "too many destination filename conflicts"
             );
             let name = unique_name(&mut seen, OsStr::from_bytes(name));
-            match temp.persist_noclobber(pinned.path(name.as_bytes())) {
+            match temp.persist_noclobber(&pinned, name.as_bytes()) {
                 Ok(_) => break parent.join(name),
                 Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                     temp = error.file

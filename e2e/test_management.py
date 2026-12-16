@@ -15,7 +15,7 @@ from profiles import requires_version
 
 
 class ManagementTests(DaemonTestCase):
-    @requires_version("rustle", feature="diagnostics")
+    @requires_version("v2", feature="diagnostics")
     def test_diagnostics_history_events_and_preferences(self):
         from concurrent.futures import ThreadPoolExecutor
         node = self.start_node("diagnostics")
@@ -54,7 +54,7 @@ class ManagementTests(DaemonTestCase):
         self.assertGreater(jobs["removed"], 0)
         self.assertFalse(node.http("GET", "client/history?kind=management&q=settings")["history"])
 
-    @requires_version("rustle", feature="diagnostics")
+    @requires_version("v2", feature="diagnostics")
     def test_diagnostics_file_history_filters_verified_download(self):
         sender = self.start_node("history-source", command=self.peer_cli_command)
         receiver = self.start_node("history-target")
@@ -71,7 +71,7 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(all(event["folder"] == followed["id"] for event in events))
         self.assertNotIn(owner["key"], json.dumps(events))
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_folder_status_reports_sync_activity_and_preferences(self):
         sender = self.start_node("folder-status-source", command=self.peer_cli_command)
         receiver = self.start_node("folder-status-target")
@@ -102,7 +102,7 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(current["paused"])
         self.assertTrue(current["selectivesync"])
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_legacy_folder_preferences_accept_share_key_and_name(self):
         node = self.start_node("legacy-folder-lookup")
         folder = node.http("POST", "folders", {"path": str(node.share), "version": 2,
@@ -116,7 +116,7 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertTrue(node.http("GET", f"folders/{fid}/prefs")["searchlan"])
 
-    @requires_version("rustle", feature="diagnostics")
+    @requires_version("v2", feature="diagnostics")
     def test_session_reports_and_resets_compressed_bytes(self):
         sender = self.start_node("compression-stats-source", tunnel_compress_stream=True,
                                  tunnel_compress_delay_size=2048, tunnel_compress_delay_time=15000)
@@ -143,7 +143,7 @@ class ManagementTests(DaemonTestCase):
             self.assertEqual(reset[field], 0)
             self.assertEqual(sender.http("GET", "client/session")[field], 0)
 
-    @requires_version("rustle", feature="diagnostics")
+    @requires_version("v2", feature="diagnostics")
     def test_diagnostics_alert_acknowledges_and_marks_notification_read(self):
         node = self.start_node("diagnostic-alert")
         from compat import allocate_ports
@@ -198,15 +198,15 @@ class ManagementTests(DaemonTestCase):
         self.assertFalse(list(applicant.share.iterdir()))
         self.assertFalse(owner.http("GET", route + "/requests")["requests"])
 
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_owner_denies_pending_enrollment(self):
         self.check_advanced_denial(peer_owns=False)
 
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_peer_owner_denies_pending_enrollment(self):
         self.check_advanced_denial(peer_owns=True)
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_weekly_schedule_pauses_and_survives_restart(self):
         node = self.start_node("weekly-schedule", api_key="fixture-key")
         rules = [{"day": day, "start": 0, "end": 24, "down_limit": 0, "up_limit": 0} for day in range(7)]
@@ -231,8 +231,8 @@ class ManagementTests(DaemonTestCase):
         self.assertFalse(node.http("GET", "client")["paused"])
         self.assertEqual(legacy("getstatuses")[1]["value"], {"loading": False, "paused": False, "sources": []})
 
-    @requires_version("rustle", feature="devices")
-    def test_m_key_discovers_linked_python_device_and_folder(self):
+    @requires_version("v3", feature="devices")
+    def test_m_key_discovers_linked_peer_and_folder(self):
         destination = self.root / "linked-folders"
         destination.mkdir()
         owner = self.start_node("identity", command=self.peer_cli_command)
@@ -249,7 +249,7 @@ class ManagementTests(DaemonTestCase):
         received = destination / "Advertised" / "advertised.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=20)
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_folder_patch_rejects_invalid_preferences_without_saving_other_fields(self):
         node = self.start_node("folder-update", api_key="fixture-key")
         entry = node.http("POST", "folders", {"path": str(node.share), "name": "Before", "version": 2})
@@ -287,7 +287,7 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(saved["name"], "After")
         self.assertEqual(saved["future_extension"], {"kept": True})
 
-    @requires_version("rustle", feature="devices")
+    @requires_version("v3", feature="devices")
     def test_m_key_rest_and_legacy_http_api(self):
         node = self.start_node("api-m", api_key="m-tok")
         api = node.http
@@ -332,7 +332,7 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(legacy("useridentity")["username"], "RestIdentity")
         self.assertFalse(legacy("disconnectmf")["active"])
 
-    @requires_version("rustle", feature="devices")
+    @requires_version("v3", feature="devices")
     def test_remove_folder_from_my_devices_preserves_files_after_offline_rejoin(self):
         owner = self.start_node("m-owner", folder_rescan_interval=0.25)
         member_storage = self.root / "member-folders"
@@ -402,7 +402,7 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertFalse(shares(owner))
 
-    @requires_version("rustle", feature="encrypted-replicas")
+    @requires_version("v3", feature="encrypted-replicas")
     def test_http_api_encrypted_share_creation_secrets_and_f_constraints(self):
         node = self.start_node("api-enc", api_key="testkey")
         d_dir, f_dir = node.share, node.root / "f_share"
@@ -469,7 +469,7 @@ class ManagementTests(DaemonTestCase):
                 if kind == "D":
                     self.assertTrue(legacy_sec["encryptsecret"].startswith("F"))
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v3", feature="management")
     def test_http_api_dht_prefs_settings_and_zero_unsolicited_default(self):
         node = self.start_node("dht", enable_dht=True,
                                enable_file_system_notifications=False)
@@ -500,7 +500,7 @@ class ManagementTests(DaemonTestCase):
         master2 = call("PATCH", "master", {"searchdht": False})
         self.assertFalse(master2["searchdht"])
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_http_api_toggles_usetracker_and_relay_prefs(self):
         node = self.start_node("tracker")
         fid = node.add("ab")["id"]
@@ -516,7 +516,7 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(response["value"]["usetracker"])
         self.assertTrue(response["value"]["relay"])
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_management_sessions_share_state_and_restart(self):
         node = self.start_node("state", api_key="state-api-key")
         auth = "Basic " + base64.b64encode(f"fixture:{node.http_password}".encode()).decode()

@@ -14,9 +14,13 @@ use crate::crypto::{random, read_path, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
-use crate::wire::{decode_record, decode_record_sized, ChannelId, MuxFrame, Tunnel, VERSION};
+use crate::wire::{
+    decode_record, decode_record_sized, ChannelId, MuxFrame, Tunnel, OPERATION_TIMEOUT, VERSION,
+};
 
 const MAX_CHANNELS: usize = 32;
+const MAX_SUBSTREAM_BUFFER: usize = MAX_RECORD + 64;
+const SESSION_BUFFER_BUDGET: usize = 2 * MAX_SUBSTREAM_BUFFER;
 const MAX_PACKETS_PER_DISPATCH: usize = 128;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
@@ -115,7 +119,7 @@ struct Inbound {
 #[derive(Default)]
 struct State {
     seen_identity: bool,
-    tree: Option<Tree>,
+    tree: Option<Arc<Tree>>,
     files: VecDeque<Value>,
 }
 
@@ -235,13 +239,14 @@ impl Session {
         );
         self.outbound.insert(id, Outbound::default());
         self.tunnel.mux(1, id, &[])?;
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
         for _ in 0..256 {
             let channel = self.outbound.get(&id).context("unknown substream")?;
             ensure!(!channel.closed, "peer closed substream during open");
             if channel.accepted {
                 return Ok(id);
             }
-            self.dispatch()?;
+            self.dispatch_before(deadline)?;
         }
         bail!("peer did not accept substream")
     }
@@ -256,6 +261,15 @@ impl Session {
     }
 
     pub(crate) fn read_channel(&mut self, id: ChannelId, size: usize) -> Result<Vec<u8>> {
+        self.read_channel_before(id, size, Instant::now() + OPERATION_TIMEOUT)
+    }
+
+    fn read_channel_before(
+        &mut self,
+        id: ChannelId,
+        size: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
         ensure!(size <= MAX_RECORD, "substream packet exceeds wire limit");
         loop {
             self.check_active()?;
@@ -266,13 +280,14 @@ impl Session {
             if channel.closed {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
-            self.dispatch()?;
+            self.dispatch_before(deadline)?;
         }
     }
 
     pub(crate) fn packet(&mut self, id: ChannelId) -> Result<Vec<u8>> {
-        let length = read_u32(&self.read_channel(id, 4)?);
-        self.read_channel(id, length)
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let length = read_u32(&self.read_channel_before(id, 4, deadline)?);
+        self.read_channel_before(id, length, deadline)
     }
 
     fn expect(&mut self, id: ChannelId, kind: &[u8]) -> Result<Value> {
@@ -288,16 +303,30 @@ impl Session {
     }
 
     fn dispatch(&mut self) -> Result<()> {
+        self.dispatch_before(Instant::now() + OPERATION_TIMEOUT)
+    }
+
+    fn dispatch_before(&mut self, deadline: Instant) -> Result<()> {
         self.check_active()?;
         let MuxFrame {
             op,
             channel: id,
             payload,
-        } = self.tunnel.receive()?;
+        } = self.tunnel.receive_before(deadline)?;
+        let allocated = self
+            .outbound
+            .values()
+            .map(|channel| channel.buffer.capacity())
+            .chain(
+                self.inbound
+                    .values()
+                    .map(|channel| channel.buffer.capacity()),
+            )
+            .sum();
         if let Some(channel) = self.outbound.get_mut(&id) {
             match op {
                 2 => channel.accepted = true,
-                3 => channel.buffer.append(&payload)?,
+                3 => channel.buffer.append_budgeted(&payload, allocated)?,
                 4 => channel.closed = true,
                 _ => {}
             }
@@ -312,7 +341,7 @@ impl Session {
             }
         } else if let Some(mut channel) = self.inbound.remove(&id) {
             if op == 3 {
-                channel.buffer.append(&payload)?;
+                channel.buffer.append_budgeted(&payload, allocated)?;
                 if self.process(id, &mut channel)? {
                     self.inbound.insert(id, channel);
                 }
@@ -710,16 +739,62 @@ impl Session {
             sorted.push((order, path, entry, logical));
         }
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let split = sorted.partition_point(|(order, ..)| order.0 == 0);
+        let rest = sorted.split_off(split);
         let mut directories = Vec::new();
-        for (_, path, entry, logical) in sorted {
+        for (_, _, entry, logical) in sorted {
             self.check_active()?;
+            match folder.apply_without_data_deferred(&entry) {
+                Ok(()) if logical.get("mtime").is_some() => directories.push(entry),
+                Ok(()) => {}
+                // A local type conflict or a concurrent edit can block one
+                // path without making the rest of this snapshot unusable.
+                Err(error) => self.file_error(error)?,
+            }
+        }
+        let mut unselected_handled = vec![false; rest.len()];
+        if folder.preferences().selective {
+            self.check_active()?;
+            let candidates: Vec<(usize, &Value)> = rest
+                .iter()
+                .enumerate()
+                .filter(|(_, (order, _, _, logical))| {
+                    order.0 == 1
+                        && logical.num("type").ok() == Some(1)
+                        && logical.num("state").ok() != Some(2)
+                })
+                .map(|(idx, (_, _, entry, _))| (idx, entry))
+                .collect();
+            if !candidates.is_empty() {
+                let entries: Vec<&Value> = candidates.iter().map(|(_, entry)| *entry).collect();
+                let results = folder.index_unselected_batch(&entries, false)?;
+                for ((slot, _), handled) in candidates.into_iter().zip(results) {
+                    unselected_handled[slot] = handled;
+                }
+            }
+        }
+        let mut pending = rest.into_iter();
+        let mut handled = unselected_handled.into_iter();
+        while !pending.as_slice().is_empty() {
+            self.check_active()?;
+            if !self.strict && matches!(pending.as_slice().first(), Some(((4, _, _), ..))) {
+                let consumed = folder.apply_absent_tombstones(
+                    pending.as_slice().iter().map(|(_, _, entry, _)| entry),
+                )?;
+                if consumed != 0 {
+                    pending.nth(consumed - 1);
+                    handled.nth(consumed - 1);
+                    continue;
+                }
+            }
+            let (_, path, entry, logical) = pending.next().expect("pending entry");
+            if handled.next() == Some(true) {
+                continue;
+            }
             let main = entry.field("main")?;
             let deleted = logical.num("state")? == 2;
             let kind = logical.num("type")?;
             let size = logical.number_or("size", 0)?;
-            if kind == 1 && !deleted && folder.index_unselected(&entry)? {
-                continue;
-            }
             if !deleted && size > 0 && !self.rates.download.enabled() {
                 continue;
             }
@@ -745,10 +820,7 @@ impl Session {
             }
             let no_data = kind != 1 || size == 0;
             if deleted || no_data {
-                match folder.apply_without_data(&entry) {
-                    Ok(()) if kind == 2 && !deleted && logical.get("mtime").is_some() => {
-                        directories.push(entry)
-                    }
+                match folder.apply_without_data_deferred(&entry) {
                     Ok(()) => {}
                     // A local type conflict or a concurrent edit can block one
                     // path without making the rest of this snapshot unusable.
@@ -779,6 +851,7 @@ impl Session {
                 }
             }
         }
+        folder.refresh_markers_if_needed()?;
         for directory in directories.iter().rev() {
             if let Err(error) = folder.reset_directory_time(directory) {
                 self.file_error(error)?;
@@ -822,22 +895,22 @@ impl Session {
         self.served.clear();
         let mut offers = Vec::new();
         let mut pending = HashSet::new();
-        for (path, entry) in local.entries {
-            let previous = remote.entries.get(&path);
+        for (path, entry) in &local.entries {
+            let previous = remote.entries.get(path);
             if let Some(previous) = previous {
                 let remote = previous.number_or("have", 0)?;
                 let local = entry.number_or("have", 0)?;
                 let count = entry.field("main")?.number_or("npieces", 0)?;
                 let gained_pieces = previous.data("sig")? == entry.data("sig")?
                     && (remote < local || (0 < local && local < count && remote < count));
-                if !gained_pieces && !newer(&entry, previous, &self.folder.key)? {
+                if !gained_pieces && !newer(entry, previous, &self.folder.key)? {
                     continue;
                 }
             }
             if entry.number_or("have", 0)? > 0 {
-                pending.insert(path);
+                pending.insert(path.clone());
             }
-            offers.push(entry);
+            offers.push(entry.clone());
         }
         self.send_offers(channel, &offers, pending)
     }
@@ -850,26 +923,27 @@ impl Session {
         Ok(())
     }
 
-    fn state_tree(&self) -> Result<Tree> {
+    fn state_tree(&self) -> Result<Arc<Tree>> {
         if let Some(published) = &self.published {
-            Tree::new(
+            Ok(Arc::new(Tree::new(
                 published
                     .iter()
                     .map(|(path, file)| (path.clone(), file.entry.clone()))
                     .collect(),
                 &self.folder.key,
-            )
+            )?))
         } else if self.strict {
-            Tree::new(BTreeMap::new(), &self.folder.key)
+            Ok(Arc::new(Tree::new(BTreeMap::new(), &self.folder.key)?))
         } else {
-            let mut tree = self.folder.tree()?;
+            let tree = self.folder.tree()?;
             if self.rates.upload.enabled() {
                 return Ok(tree);
             }
-            for entry in tree.entries.values_mut() {
+            let mut entries = tree.entries.clone();
+            for entry in entries.values_mut() {
                 entry.put("have", int(0));
             }
-            Tree::new(tree.entries, &self.folder.key)
+            Ok(Arc::new(Tree::new(entries, &self.folder.key)?))
         }
     }
 
@@ -1091,17 +1165,20 @@ impl Session {
         paths: &[RelativePath],
         pending: &HashSet<RelativePath>,
     ) -> Result<()> {
+        let hard_deadline = Instant::now() + OPERATION_TIMEOUT;
         let mut deadline = Instant::now() + Duration::from_secs(2);
         while paths
             .iter()
             .any(|path| pending.contains(path) && !self.served.contains(path))
         {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline
+                .min(hard_deadline)
+                .saturating_duration_since(Instant::now());
             if remaining.is_zero() || !self.tunnel.ready(remaining)? {
                 break;
             }
             let served = self.served.len();
-            self.dispatch()?;
+            self.dispatch_before(hard_deadline)?;
             if !self.strict {
                 self.apply_offers()?;
             }
@@ -1258,20 +1335,44 @@ impl ReceiveBuffer {
         self.len() == 0
     }
 
-    fn append(&mut self, data: &[u8]) -> Result<()> {
+    fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    fn append_budgeted(&mut self, data: &[u8], allocated: usize) -> Result<()> {
         ensure!(
-            data.len() <= MAX_RECORD + 64 - self.len(),
+            data.len() <= MAX_SUBSTREAM_BUFFER - self.len(),
             "substream buffer exceeds wire limit"
         );
+        let physical = self.data.len() + data.len();
+        let capacity = self.capacity();
+        if physical > capacity {
+            let limit = capacity + SESSION_BUFFER_BUDGET.saturating_sub(allocated);
+            ensure!(
+                physical <= limit,
+                "session substream buffer budget exceeded"
+            );
+            let wanted = physical.max(capacity.saturating_mul(2).min(limit));
+            self.data.try_reserve_exact(wanted - self.data.len())?;
+        }
         self.data.extend_from_slice(data);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        self.append_budgeted(data, self.capacity())
     }
 
     fn consume(&mut self, size: usize) {
         self.start += size;
         let remaining = self.len();
         if remaining == 0 {
-            self.data.clear();
+            if self.capacity() > 64 * 1024 {
+                self.data = Vec::new();
+            } else {
+                self.data.clear();
+            }
             self.start = 0;
         } else if self.start >= remaining {
             // Only move bytes after consuming at least as many as we move.
@@ -1315,6 +1416,21 @@ fn report_entry_error(error: &anyhow::Error) {
 mod tests {
     use super::*;
     use crate::crypto::ShareKey;
+
+    #[test]
+    fn substream_allocation_counts_other_channels_and_reuses_capacity() -> Result<()> {
+        let mut buffer = ReceiveBuffer {
+            data: Vec::with_capacity(16),
+            start: 0,
+        };
+        buffer.append_budgeted(&[0; 16], SESSION_BUFFER_BUDGET)?;
+        buffer.consume(2);
+        assert!(buffer.append_budgeted(b"x", SESSION_BUFFER_BUDGET).is_err());
+        buffer.append_budgeted(b"x", SESSION_BUFFER_BUDGET - 1)?;
+        assert_eq!(buffer.capacity(), 17);
+        assert_eq!(buffer.len(), 15);
+        Ok(())
+    }
 
     fn session(path: &std::path::Path, key: ShareKey) -> Result<(Session, Tunnel)> {
         let (tunnel, peer) = crate::wire::test_tunnels(&key.share)?;

@@ -13,7 +13,7 @@ from sync_scenarios import wait_for
 
 
 class DirectCliTests(DaemonTestCase):
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_direct_cli_lists_through_internal_docker_bridge(self):
         server = self.start_node("bridge-peer", command=self.peer_cli_command)
         created = server.add("ab")
@@ -66,7 +66,7 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("internal", rejected.stderr)
 
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_direct_cli_publishes_lists_downloads_and_deletes(self):
         server = self.start_node("server", command=self.peer_cli_command)
         created = server.add("ab")

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::bencode::{int, Value};
 use crate::crypto::{random, read_path, sha1, RelativePath};
 
-use super::{stamp, Folder, IgnoreRules, Index, OpenDirectory, Record, Stamp};
+use super::{
+    stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState, Record, Stamp,
+    INDEX_IMPORT_BATCH,
+};
 
 pub(super) const SUFFIX: &[u8] = b".rsls";
 const PREVIOUS_SUFFIX: &[u8] = b".rustlelink";
@@ -118,6 +121,36 @@ fn marker_name(path: &RelativePath) -> RelativePath {
     marker
 }
 
+fn parent_present(
+    root: &OpenDirectory,
+    cache: &mut HashMap<RelativePath, bool>,
+    parent: &[Vec<u8>],
+) -> bool {
+    if parent.is_empty() {
+        return true;
+    }
+    if let Some(&present) = cache.get(parent) {
+        return present;
+    }
+    if parent.len() > 1 && !parent_present(root, cache, &parent[..parent.len() - 1]) {
+        cache.insert(parent.to_vec(), false);
+        return false;
+    }
+    let mut directory = None;
+    let mut present = true;
+    for part in parent {
+        match directory.as_ref().unwrap_or(root).child(part, false) {
+            Ok(child) => directory = Some(child),
+            Err(_) => {
+                present = false;
+                break;
+            }
+        }
+    }
+    cache.insert(parent.to_vec(), present);
+    present
+}
+
 impl Folder {
     fn marker_tag_for(&self, id: &str) -> [u8; 64] {
         let mut digest = Sha256::new();
@@ -164,17 +197,19 @@ impl Folder {
         if parent.status(name)?.is_some() || name.len() > 255 {
             return Ok(());
         }
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rustle-sync-")
-            .tempfile_in(parent.proc_path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
         temporary.write_all(HEADER)?;
         temporary.write_all(&self.marker_tag())?;
         temporary.write_all(b"\n")?;
-        match temporary.persist_noclobber(parent.path(name)) {
+        match temporary.persist_noclobber(&parent, name) {
             Ok(_) => Ok(()),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(super) fn remove_deleted_placeholder(&self, path: &RelativePath) {
+        let _ = self.remove_owned_marker(&marker_name(path));
     }
 
     pub(crate) fn refresh_markers(&self, cleanup: bool) -> Result<()> {
@@ -182,11 +217,45 @@ impl Folder {
         self.placeholders(&index, cleanup)
     }
 
+    pub(crate) fn refresh_markers_if_needed(&self) -> Result<()> {
+        let index = self.index.lock().unwrap();
+        self.placeholders_if_needed(&index)
+    }
+
+    pub(super) fn reconcile_scan_markers(&self, index: &Index) -> Result<()> {
+        let preferences = self.preferences();
+        if preferences.selective && preferences.placeholders {
+            // Local removal, a collision, or a failed write need not change
+            // the share index or settings. Normal scans must retry creation.
+            self.placeholders(index, false)
+        } else {
+            self.placeholders_if_needed(index)
+        }
+    }
+
+    fn placeholders_if_needed(&self, index: &Index) -> Result<()> {
+        let preferences = self.preferences();
+        let root = OpenDirectory::root(&self.root)?;
+        let ignore_digest = super::sync_file_digest(&root, b"IgnoreList")?;
+        let state = PlaceholderState {
+            generation: index.generation,
+            selective: preferences.selective,
+            placeholders: preferences.placeholders,
+            ignore_digest,
+        };
+        if self.placeholder_state.lock().unwrap().as_ref() == Some(&state) {
+            return Ok(());
+        }
+        self.placeholders(index, false)
+    }
+
     pub(super) fn placeholders(&self, index: &Index, cleanup: bool) -> Result<()> {
         let preferences = self.preferences();
         let enable = !cleanup && preferences.selective && preferences.placeholders;
         let root = OpenDirectory::root(&self.root)?;
+        let ignore_digest = super::sync_file_digest(&root, b"IgnoreList")?;
         let rules = IgnoreRules::read(&root)?;
+        let mut parents = HashMap::new();
         for record in index.entries.values() {
             let logical = self.key.logical(record.entry.field("main")?)?;
             let kind = logical.num("type")?;
@@ -194,6 +263,9 @@ impl Folder {
                 continue;
             }
             let path = read_path(logical.field("path")?)?;
+            if !parent_present(&root, &mut parents, &path[..path.len() - 1]) {
+                continue;
+            }
             let marker = marker_name(&path);
             if kind != 1 {
                 // A directory or symlink can replace a file in a single scan.
@@ -223,6 +295,13 @@ impl Folder {
                 let _ = self.remove_owned_marker(&marker);
             }
         }
+        let state = PlaceholderState {
+            generation: index.generation,
+            selective: preferences.selective,
+            placeholders: preferences.placeholders,
+            ignore_digest,
+        };
+        *self.placeholder_state.lock().unwrap() = (!cleanup).then_some(state);
         Ok(())
     }
 
@@ -337,7 +416,7 @@ impl Folder {
             return Err(error);
         }
         if let Some((parent, backup, _)) = moved {
-            fs::remove_file(parent.path(backup.as_bytes()))?;
+            parent.remove_file(backup.as_bytes())?;
         }
         self.placeholders(&index, false)?;
         drop(index);
@@ -347,24 +426,72 @@ impl Folder {
         Ok(true)
     }
 
-    pub(crate) fn index_unselected(&self, entry: &Value) -> Result<bool> {
-        let mut index = self.index.lock().unwrap();
-        let Some(plan) = self.plan(entry, &index)? else {
-            return Ok(false);
-        };
-        if self.wanted(&index, &plan.disk_path)
-            || index
-                .entries
-                .get(&plan.wire_path)
-                .is_some_and(|existing| existing.stamp.is_some())
+    pub(crate) fn index_unselected_batch(
+        &self,
+        entries: &[&Value],
+        refresh_placeholders: bool,
+    ) -> Result<Vec<bool>> {
+        let mut handled = vec![false; entries.len()];
+        for (batch, result) in entries
+            .chunks(INDEX_IMPORT_BATCH)
+            .zip(handled.chunks_mut(INDEX_IMPORT_BATCH))
         {
-            return Ok(false);
+            // Drop the index guard after each committed batch. Concurrent
+            // management requests can change selection before the next one.
+            self.index_unselected_chunk(batch, result)?;
         }
-        let mut plan = plan;
-        // Availability describes the local copy and is not part of the signature.
-        plan.entry.put("have", int(0));
-        self.record(&mut index, plan, None, None)?;
-        self.placeholders(&index, false)?;
-        Ok(true)
+        if refresh_placeholders && handled.iter().any(|&handled| handled) {
+            self.refresh_markers_if_needed()?;
+        }
+        Ok(handled)
+    }
+
+    fn index_unselected_chunk(&self, entries: &[&Value], handled: &mut [bool]) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        if !self.running() || !self.preferences().selective {
+            return Ok(());
+        }
+        let rules = if self.key.kind == b'F' {
+            IgnoreRules::default()
+        } else {
+            IgnoreRules::read(&OpenDirectory::root(&self.root)?)?
+        };
+        let mut updates: Vec<(RelativePath, Record)> = Vec::new();
+        let mut pending: HashSet<RelativePath> = HashSet::new();
+        for (slot, entry) in entries.iter().enumerate() {
+            if !pending.is_empty() {
+                if let Ok(wire) = super::entry_path(entry, &self.key) {
+                    if pending.contains(&wire) {
+                        self.record_entries(&mut index, std::mem::take(&mut updates), true)?;
+                        pending.clear();
+                    }
+                }
+            }
+            let Some(mut plan) = self.plan_with_rules(entry, &index, Some(&rules))? else {
+                continue;
+            };
+            if self.wanted(&index, &plan.disk_path)
+                || index
+                    .entries
+                    .get(&plan.wire_path)
+                    .is_some_and(|existing| existing.stamp.is_some())
+            {
+                continue;
+            }
+            // Availability describes the local copy and is not part of the signature.
+            plan.entry.put("have", int(0));
+            pending.insert(plan.wire_path.clone());
+            updates.push((
+                plan.wire_path,
+                Record {
+                    entry: plan.entry,
+                    stamp: None,
+                    attribute_stamp: None,
+                    info: None,
+                },
+            ));
+            handled[slot] = true;
+        }
+        self.record_entries(&mut index, updates, true)
     }
 }

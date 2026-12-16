@@ -13,7 +13,30 @@ from sync_scenarios import wait_for
 class PlaceholderPersistenceTests(DaemonTestCase):
     port_pairs = 4
 
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync")
+    def test_removed_placeholder_returns_without_restart_or_peer(self):
+        owner = self.start_node("owner", command=self.peer_command)
+        receiver = self.start_node("receiver")
+        share = owner.add("ab")
+        folder = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": share["read_key"],
+            "selectivesync": True, "searchlan": False, "searchdht": False,
+            "usetracker": False, "relay": False,
+        })
+        fid = folder["id"]
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"placeholders": True})
+        receiver.connect(fid, owner)
+        (owner.share / "remote.txt").write_bytes(b"remote-only contents")
+        marker = receiver.share / "remote.txt.rsls"
+        wait_for("initial managed placeholder", 15, marker.is_file)
+        owner.stop()
+        original = marker.read_bytes()
+        marker.unlink()
+        wait_for("placeholder recreated without an index update", 15, marker.is_file)
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertFalse((receiver.share / "remote.txt").exists())
+
+    @requires_version("v3", feature="selective-sync")
     def test_placeholder_ownership_survives_restart(self):
         names = ("ordinary", "legacy-rust", "edited", "foreign", "changed")
         owner = self.start_node("owner", command=self.peer_command)

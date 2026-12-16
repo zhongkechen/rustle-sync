@@ -32,7 +32,16 @@ Label an issue by the work it requests and a pull request (PR) by what its diff 
 | `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
 | `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
 
-Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels. Keep applicable labels such as `dependencies`, `rust`, and `accessibility`; they provide context and do not replace the primary label.
+Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels.
+
+Add auxiliary scope labels alongside the primary label when applicable; they provide context and do not replace the primary label.
+
+| Category | Labels | Issue | Pull request |
+| --- | --- | --- | --- |
+| Platform | `linux`, `macos`, `windows` | Apply when a bug, feature, or behavior is specific to one or more operating systems (for example, OS-specific file watching, packaging, or CI). Omit for platform-agnostic work. | Apply when the diff targets one or more specific operating systems. Omit for cross-platform changes. |
+| Implementation | `rust`, `python` | Apply `rust` or `python` when the issue is specific to that implementation, or both when it explicitly tracks work across both codebases. Omit for implementation-agnostic items such as shared protocol design, Web UI assets, E2E harness, or general docs. | Apply `rust` or `python` when the diff changes that implementation's directory (`rust/` or `python/`), dependencies, packaging, or CI, or both when it updates both implementations. Omit when neither implementation is changed. |
+
+Combine primary and auxiliary labels as needed—for example, `bug` + `windows` + `rust` for a Windows-specific bug in the Rust daemon, `enhancement` + `macos` + `rust` + `python` for macOS support across both implementations, or `documentation` + `linux` for a docs-only PR about Linux behavior. When the repository begins tracking work for another operating system, add a matching lowercase platform label. Keep other applicable auxiliary labels such as `dependencies` and `accessibility`.
 
 ## Test organization
 
@@ -56,10 +65,10 @@ ADR 0001 component tests compare the exact bencoded bytes of protected object re
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries); `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
-Run commands from the repository root on Linux with Python 3.10 or later.
+Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
-Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
+Chromium (or Google Chrome) and Node.js. The advanced-sharing disk contract uses OpenSSL 3 (`brew install openssl@3` on macOS).
 
 | Goal | Entry point |
 | --- | --- |
@@ -104,13 +113,15 @@ additional reader use `--peer`. The LAN and TCP tracker discovery workflows
 use `--peer` for the sender and `--target` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer` receiver.
 
-Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
+Case eligibility depends on the requested feature, cumulative profile and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
 
-| Profile | Coverage added at this tier |
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Endpoint selection (`--fixture-module` or `--*-adapter`) is independent of the profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
+
+| Profile | Capabilities added at this tier |
 | --- | --- |
-| `v2` | Standard A/B and encrypted D/E/F families. Online pairs use A/A, A/B, D/D and D/E. |
-| `v3` | SHA-256 standard shares (G/G and G/H) and advanced membership |
-| `rustle` or `all` (default) | Management, default shares, filesystem, offline ciphertext replicas, IPv4 LAN discovery, selective placeholders and link/Hub contracts |
+| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
+| `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. There are currently no incremental cases here. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -169,9 +180,10 @@ certificate verification. Only persist a remote rejection after verifying
 the root owner's identity and receiving an explicit revocation code or
 TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
 
-The built-in CLI runs include daemon workflows for the selected tier.
-The Rustle contracts exercise the installed CLI, HTTP API and filesystem
-without importing client code. CI also runs them against the installed wheel.
+The built-in CLI runs include daemon workflows and local contracts for the
+selected tier. Local contracts exercise the installed CLI, HTTP API and
+filesystem without importing client code. CI also runs them against the
+installed wheel.
 
 - **Management** checks API key rejection and acceptance, registration,
   unlinking without local deletion, and persistence of identity, pause
@@ -194,9 +206,9 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
 For `v2` or `v3`, replace either CLI option with
 `--target-adapter "python3 /absolute/path/adapter.py"` or
-`--peer-adapter /absolute/path/adapter`. External endpoints run portable
-catalog cases. The full Rustle profile requires built-in endpoints for
-its local contracts. Adapters must preserve wire and share semantics even
+`--peer-adapter /absolute/path/adapter`. External command adapters run the catalog cases supported by the pair
+adapter interface; three-node recovery requires a fixture. Local contracts
+and daemon workflows require built-in endpoints. Adapters must preserve wire and share semantics even
 when the management APIs differ.
 
 Each action starts a fresh process with the action name as its first
@@ -223,7 +235,7 @@ their invocations outside the repository.
 
 The same adapter handles both roles in `v3`. Use synthetic invitations
 over loopback without external discovery or an invitation service.
-The built-in Rustle profile runs the same lifecycle. Each endpoint acts
+Built-in endpoints run the same lifecycle. Each endpoint acts
 as owner in turn. Roles stay fixed across restart so the suite can verify
 read-only access and revocation after reopening.
 
@@ -233,26 +245,62 @@ read-only access and revocation after reopening.
 | `advanced_invite` | `id`, `role: "read"`, `require_approval: true` | `{"invite":"opaque invitation"}` |
 | `advanced_join` | `invite`, `peer_host`, `remote_port` | `{"id":"local share ID"}`. Enroll only, leaving approval to the owner. |
 | `advanced_pending` | Owner share `id` | `{"requests":[{"id":"opaque request ID"}]}` |
-| `advanced_state` | Member share `id` | Return an object such as `{"role":"read"}`. Valid roles are `pending`, `read`, `write` and `revoked`. A timeout or zero peers cannot establish revocation. |
-| `advanced_set_member` | Owner share `id`, `member` (request or member ID), `action` (`approve`, `role`, `revoke`), plus `role` for approval or role changes | Approval returns `{"member":"opaque approved member ID"}`. Other actions may return `{}`. |
+| `advanced_state` | Member share `id` | Return an object such as `{"role":"read"}`. Valid roles are `pending`, `read`, `write`, `revoked`, and `denied` for a rejected pending request. A timeout or zero peers does not prove denial or revocation. |
+| `advanced_set_member` | Owner share `id`, `member` (request or member ID), `action` (`approve`, `role`, `revoke`, or `deny` for a pending request), plus `role` for approval or role changes | Approval returns `{"member":"opaque approved member ID"}`. Other actions may return `{}`. |
 
 ### Reuse the catalog
 
-[profiles.py](../e2e/profiles.py) assigns a feature and tier to each portable
-scenario. Tag each CLI workflow with `@requires_version(tier, feature=...)`.
+[profiles.py](../e2e/profiles.py) assigns a feature and tier to each catalog scenario. Tag each CLI workflow with `@requires_version(tier, feature=...)`.
 Keep test inputs and assertions in the public scenario; a driver changes
 only client setup and operations. Do not fork an assertion for a client name.
 
 For an out-of-tree fixture, use `--fixture-module module` and set `PYTHONPATH`
-to its trusted directory. Supply `open_sync(case)` or
-`open_membership(case)` as needed, each yielding `SyncPair(target, peer)`.
-The optional `environment()` sets up a suite-wide context. Explicitly
-registered, feature-tagged `extra_cases(profile)` are fixture-specific tests,
-not portable coverage. External fixtures do not run Rustle-only CLI or disk
-contracts. Use `--creators peer` when a fixture only supports peer-created
-standard shares; this still runs both advanced ownership directions. Use
-`--portable` to select only the shared scenarios. Keep private clients, logs
-and original-client research out of the public repository.
+to its trusted directory. Supply `open_sync(case)` or `open_membership(case)`
+as needed, each yielding `SyncPair(target, peer)`. A three-node recovery
+fixture supplies `recovery_sources(case)`, returning `RecoverySources` with
+the target command and factories for the source endpoints. The case's role
+indicates whether the configured peer is the primary or backup; the receiver
+remains the target. The public runner owns the test list and all assertions.
+The optional `environment()` sets up a suite-wide context. A module can declare
+`SUPPORTS_ADVANCED_DENIAL = True` to opt into the two v3 denial scenarios.
+Its owner must implement `advanced_set_member(action="deny")` and its applicant
+must report the definitive `advanced_state.role == "denied"` across restart
+in both endpoint directions. Built-in endpoints always run those cases;
+plain command adapters and modules without the declaration do not select them.
+An explicit selection of an unsupported denial case fails rather than skipping. External fixtures
+do not run built-in daemon workflows or local CLI or disk contracts. By
+default, the catalog tests both endpoints as standard share creators. Use
+`--case "*-peer-creates"` to diagnose peer-created shares only, or
+`--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
+out of the public repository and out of the black-box test runner.
+
+### Compare large signed-history imports
+
+This opt-in benchmark creates and deletes disposable files through a real
+loopback sender, then imports into an empty selective Rustle receiver with
+placeholders enabled. Use release builds and the same sender and filesystem
+for both runs. The default sizes are 1,000, 5,000 and 20,000 tombstones.
+
+```sh
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
+```
+
+Each JSON line includes observed time to first indexed row and completed
+import, Linux process peak RSS and storage writes when available, and
+sampled health/file-list latency and errors. It compares signed entries
+before and after a receiver restart with the sender offline, then checks
+on-demand download. It does not count individual transactions or full scans;
+the reported writes are process-level storage I/O, not SQLite transaction
+counts. Use `--entries 32` for a smoke check, not a performance comparison.
+To reproduce the tombstone-heavy workload in issue #103 more closely, pass
+`--live-entries 66` in both runs. Rust imports absent tombstones and unselected
+live-file metadata in transactions of at most 128 candidates, releasing the
+folder index lock between batches. Placeholder reconciliation is coalesced
+across the incoming update, rather than repeated for each row.
+
 
 ## Verify local storage
 

@@ -5,9 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -52,7 +50,24 @@ pub use migrate::{migrate_state, Migration};
 const MAX_CONNECTIONS: usize = 32;
 const MAX_FOLDERS: usize = 256;
 const MAX_HOSTS: usize = 64;
+const DEFAULT_RESCAN_INTERVAL_SECONDS: f64 = 600.0;
+const MAX_SYNC_INTERVAL: Duration = Duration::from_secs(3);
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+fn rescan_interval(option: Option<f64>, configured: Option<f64>) -> Result<Duration> {
+    let seconds = option
+        .or(configured)
+        .unwrap_or(DEFAULT_RESCAN_INTERVAL_SECONDS);
+    ensure!(
+        (0.1..=86400.0).contains(&seconds),
+        "invalid folder_rescan_interval"
+    );
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+fn sync_interval(rescan: Duration) -> Duration {
+    rescan.min(MAX_SYNC_INTERVAL)
+}
 
 extern "C" fn stop_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
@@ -833,11 +848,11 @@ impl Node {
     }
 
     fn watch_network(self: Arc<Self>, interval: Duration) {
-        let mut routes = fs::read("/proc/net/route").ok();
+        let mut routes = route_snapshot();
         while !self.stopping.load(Ordering::Acquire) {
             thread::sleep(interval);
             let snapshot = crate::lan::interfaces();
-            let current_routes = fs::read("/proc/net/route").ok();
+            let current_routes = route_snapshot();
             let mut current = self.network.lock().unwrap();
             if *current != snapshot || routes != current_routes {
                 *current = snapshot;
@@ -1433,7 +1448,8 @@ fn reply(request: Request, status: u16, value: Value) {
     let response = Response::from_string(body.to_string())
         .with_status_code(status)
         .with_header(Header::from_bytes("Content-Type", "application/json").expect("valid header"))
-        .with_header(Header::from_bytes("Cache-Control", "no-store").expect("valid header"));
+        .with_header(Header::from_bytes("Cache-Control", "no-store").expect("valid header"))
+        .with_header(Header::from_bytes("Referrer-Policy", "no-referrer").expect("valid header"));
     let _ = request.respond(response);
 }
 
@@ -2358,11 +2374,13 @@ pub fn serve(options: Options) -> Result<()> {
     let peer = if config.enable_ipv6.unwrap_or(true) {
         if let Ok(SocketAddr::V4(ip)) = address.parse::<SocketAddr>() {
             if ip.ip().is_unspecified() {
-                TcpListener::bind((Ipv6Addr::UNSPECIFIED, ip.port()))
+                bind_tcp_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, ip.port())))
                     .or_else(|_| TcpListener::bind(&address))
             } else {
                 TcpListener::bind(&address)
             }
+        } else if let Ok(addr) = address.parse::<SocketAddr>() {
+            bind_tcp_listener(addr)
         } else {
             TcpListener::bind(&address)
         }
@@ -2380,7 +2398,7 @@ pub fn serve(options: Options) -> Result<()> {
         .to_socket_addrs()?
         .next()
         .context("HTTP listener has no address")?;
-    let auth = Arc::new(Management::new(web));
+    let auth = Arc::new(Management::new(web)?);
     ensure!(
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
@@ -2409,15 +2427,8 @@ pub fn serve(options: Options) -> Result<()> {
     let server = Server::from_listener(listener, tls)
         .map_err(|error| anyhow!("cannot start management listener: {error}"))?;
     let peer_endpoint = peer.local_addr()?;
-    let seconds = options
-        .interval
-        .or(config.folder_rescan_interval)
-        .unwrap_or(1.0);
-    ensure!(
-        (0.1..=86400.0).contains(&seconds),
-        "invalid folder_rescan_interval"
-    );
-    let interval = Duration::from_secs_f64(seconds);
+    let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
+    let sync = sync_interval(rescan);
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
@@ -2454,7 +2465,7 @@ pub fn serve(options: Options) -> Result<()> {
         );
         let socket = match utp.as_ref().filter(|_| shared_udp) {
             Some(endpoint) => endpoint.socket()?,
-            None => UdpSocket::bind(SocketAddr::new(
+            None => utp::bind_udp(SocketAddr::new(
                 peer_endpoint.ip(),
                 config.dht_port.unwrap_or(0),
             ))?,
@@ -2487,7 +2498,7 @@ pub fn serve(options: Options) -> Result<()> {
         &config,
         dht.as_ref(),
         dht_bootstrap,
-        interval,
+        sync,
         utp,
     )?);
     node.configure_shares(&config)?;
@@ -2557,7 +2568,7 @@ pub fn serve(options: Options) -> Result<()> {
         });
     }
     let scheduler = Arc::clone(&node);
-    thread::spawn(move || scheduler.schedule(interval));
+    thread::spawn(move || scheduler.schedule(sync));
     let job_scheduler = Arc::clone(&node);
     thread::spawn(move || {
         while !job_scheduler.stopping.load(Ordering::Acquire) {
@@ -2567,7 +2578,7 @@ pub fn serve(options: Options) -> Result<()> {
             let _wait = job_scheduler
                 .changes
                 .1
-                .wait_timeout_while(guard, interval, |observed| *observed == generation)
+                .wait_timeout_while(guard, sync, |observed| *observed == generation)
                 .unwrap();
         }
     });
@@ -2577,7 +2588,7 @@ pub fn serve(options: Options) -> Result<()> {
     }
     let scanner = Arc::clone(&node);
     let notifications = config.enable_file_system_notifications.unwrap_or(true);
-    thread::spawn(move || scanner.scan_folders(interval, notifications));
+    thread::spawn(move || scanner.scan_folders(rescan, notifications));
     for (ipv6, first) in lan {
         let discovery = Arc::clone(&node);
         let lan_bind = lan_bind.clone();
@@ -2719,6 +2730,40 @@ pub fn serve(options: Options) -> Result<()> {
     result
 }
 
+fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
+    if let SocketAddr::V6(v6) = address {
+        if v6.ip().is_unspecified() {
+            let fd = rustix::net::socket(
+                rustix::net::AddressFamily::INET6,
+                rustix::net::SocketType::STREAM,
+                None,
+            )?;
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+            let _ = rustix::net::sockopt::set_socket_reuseaddr(&fd, true);
+            let _ = rustix::net::sockopt::set_ipv6_v6only(&fd, false);
+            rustix::net::bind(&fd, &address)?;
+            rustix::net::listen(&fd, 128)?;
+            return Ok(TcpListener::from(fd));
+        }
+    }
+    TcpListener::bind(address)
+}
+
+fn route_snapshot() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read("/proc/net/route").ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        nat::default_gateway().map(|ip| ip.octets().to_vec())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
@@ -2736,7 +2781,7 @@ mod management_io_tests {
     }
 
     #[test]
-    fn accepted_plaintext_and_tls_streams_inherit_write_timeout() -> Result<()> {
+    fn accepted_plaintext_and_tls_stream_timeout_policy() -> Result<()> {
         use openssl::{
             asn1::Asn1Time,
             hash::MessageDigest,
@@ -2747,6 +2792,9 @@ mod management_io_tests {
         };
         let check = |socket: &TcpStream| -> io::Result<()> {
             assert_eq!(socket.read_timeout()?, None);
+            // Darwin does not inherit SO_SNDTIMEO on accept. Keep covering
+            // its plaintext and TLS paths without asserting the Linux policy.
+            #[cfg(target_os = "linux")]
             assert_eq!(socket.write_timeout()?, Some(MANAGEMENT_WRITE_TIMEOUT));
             Ok(())
         };
@@ -2791,6 +2839,25 @@ mod management_io_tests {
         tls.read_exact(&mut response)?;
         assert_eq!(&response, b"ok");
         server.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rescan_interval_defaults_to_600s_and_decouples_sync_interval() -> Result<()> {
+        let default_rescan = rescan_interval(None, None)?;
+        assert_eq!(default_rescan, Duration::from_secs(600));
+        assert_eq!(sync_interval(default_rescan), MAX_SYNC_INTERVAL);
+
+        let long_rescan = rescan_interval(None, Some(3600.0))?;
+        assert_eq!(long_rescan, Duration::from_secs(3600));
+        assert_eq!(sync_interval(long_rescan), MAX_SYNC_INTERVAL);
+
+        let fast_rescan = rescan_interval(Some(0.25), Some(600.0))?;
+        assert_eq!(fast_rescan, Duration::from_millis(250));
+        assert_eq!(sync_interval(fast_rescan), Duration::from_millis(250));
+
+        assert!(rescan_interval(Some(0.05), None).is_err());
+        assert!(rescan_interval(None, Some(90000.0)).is_err());
         Ok(())
     }
 }

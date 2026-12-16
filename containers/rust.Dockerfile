@@ -18,6 +18,7 @@ COPY --from=build /src/rust/target/release/rustle-sync /usr/local/bin/rustle-syn
 RUN useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /usr/sbin/nologin rustle \
     && install -d -o rustle -g rustle -m 0750 /data
 ENV HOME=/data
+ENV MALLOC_ARENA_MAX=2
 WORKDIR /data
 USER 10001:10001
 VOLUME ["/data"]

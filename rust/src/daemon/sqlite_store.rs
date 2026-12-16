@@ -182,6 +182,11 @@ pub(crate) struct SqliteStore {
     storage: PathBuf,
 }
 
+fn database_path(storage: &Path) -> PathBuf {
+    let dir = fs::canonicalize(storage).unwrap_or_else(|_| storage.to_path_buf());
+    dir.join("rustle-sync.sqlite3")
+}
+
 impl SqliteStore {
     fn reject_protected_volume(storage: &Path) -> Result<()> {
         match fs::symlink_metadata(storage.join("volume.key")) {
@@ -194,7 +199,7 @@ impl SqliteStore {
     pub(super) fn initialize(storage: &Path, initial_peer: Option<PeerId>) -> Result<Self> {
         Self::reject_protected_volume(storage)?;
         use std::os::unix::fs::OpenOptionsExt;
-        let path = storage.join("rustle-sync.sqlite3");
+        let path = database_path(storage);
         if !path.exists() {
             let _file = fs::OpenOptions::new()
                 .write(true)
@@ -691,7 +696,7 @@ impl SqliteStore {
     /// Never silently creates a second or empty volume at this path.
     pub(crate) fn open(storage: &Path) -> Result<Self> {
         Self::reject_protected_volume(storage)?;
-        let path = storage.join("rustle-sync.sqlite3");
+        let path = database_path(storage);
         let metadata = fs::symlink_metadata(&path).context("opening shared state database")?;
         ensure!(
             metadata.is_file(),
@@ -974,6 +979,16 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn partial_entry(&self, folder: &str, path: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT entry FROM partial_files WHERE folder = ?1 AND path = ?2")?;
+        Ok(stmt
+            .query_row(params![folder, path], |row| row.get(0))
+            .optional()?)
+    }
+
     pub(crate) fn put_partial(&self, folder: &str, row: &FileRow) -> Result<()> {
         self.db.execute(
             "INSERT INTO partial_files(folder,path,entry,info,baseline) VALUES(?1,?2,?3,?4,?5)
@@ -995,6 +1010,58 @@ impl SqliteStore {
         self.put_index(folder, rows, finished, None, None)
     }
 
+    fn upsert_files(
+        tx: &rusqlite::Transaction<'_>,
+        folder: &str,
+        records: &[FileRow],
+    ) -> Result<()> {
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO files (folder, path, entry, stamp, info) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(folder, path) DO UPDATE SET entry = excluded.entry,
+                stamp = excluded.stamp, info = excluded.info",
+        )?;
+        for row in records {
+            upsert.execute(params![folder, row.path, row.entry, row.stamp, row.info])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put_index_records(
+        &mut self,
+        folder: &str,
+        records: &[FileRow],
+        public: Option<&[u8]>,
+        finished: impl Fn(&FileRow, &[u8]) -> bool,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::upsert_files(&tx, folder, records)?;
+        {
+            let mut get = tx.prepare_cached(
+                "SELECT entry FROM partial_files WHERE folder = ?1 AND path = ?2",
+            )?;
+            let mut delete =
+                tx.prepare_cached("DELETE FROM partial_files WHERE folder = ?1 AND path = ?2")?;
+            for row in records {
+                let partial: Option<Vec<u8>> = get
+                    .query_row(params![folder, row.path], |r| r.get(0))
+                    .optional()?;
+                if partial.is_some_and(|part| finished(row, &part)) {
+                    delete.execute(params![folder, row.path])?;
+                }
+            }
+        }
+        if let Some(public) = public {
+            tx.execute(
+                "INSERT INTO settings(name,value) VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                params![format!("public:{folder}"), serde_json::to_string(&hex::encode(public))?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn put_index(
         &mut self,
         folder: &str,
@@ -1004,14 +1071,7 @@ impl SqliteStore {
         selection: Option<(&[String], &[String])>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
-        for row in records {
-            tx.execute(
-                "INSERT INTO files (folder, path, entry, stamp, info) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(folder, path) DO UPDATE SET entry = excluded.entry,
-                    stamp = excluded.stamp, info = excluded.info",
-                params![folder, row.path, row.entry, row.stamp, row.info],
-            )?;
-        }
+        Self::upsert_files(&tx, folder, records)?;
         for path in finished {
             tx.execute(
                 "DELETE FROM partial_files WHERE folder = ?1 AND path = ?2",

@@ -9,7 +9,7 @@ from sync_scenarios import wait_for
 
 
 class TransferDeliveryFailureTests(DaemonTestCase):
-    @requires_version("rustle", feature="jobs")
+    @requires_version("v3", feature="jobs")
     def test_failed_delivery_preserves_undelivered_stage_and_existing_file(self):
         sender = self.start_node("delivery-sender", command=self.peer_cli_command)
         receiver = self.start_node("delivery-receiver")
@@ -44,7 +44,7 @@ class TransferDeliveryFailureTests(DaemonTestCase):
         self.assertEqual((stage / "nested" / "b.txt").read_bytes(), second)
 
 
-    @requires_version("rustle", feature="jobs")
+    @requires_version("v3", feature="jobs")
     def test_zero_byte_transfer_with_positive_file_count_finishes(self):
         sender = self.start_node("empty-sender", command=self.peer_cli_command)
         receiver = self.start_node("empty-receiver")

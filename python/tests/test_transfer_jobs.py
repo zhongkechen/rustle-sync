@@ -85,7 +85,7 @@ class TransferJobCodecAndStageTests(unittest.TestCase):
 
     def test_conflict_safe_delivery_and_source_modification_detection(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             dest = root / "downloads"
             dest.mkdir()
             (dest / "report.pdf").write_text("existing", encoding="utf-8")
@@ -151,7 +151,7 @@ class TransferJobDaemonTests(unittest.TestCase):
     def test_end_to_end_multifile_and_large_v2_transfer_with_conflict_numbering(self):
         """Send small UTF-8 file, 1.5 MiB v2 file, and nested directory; verify conflict-safe delivery & cleanup."""
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             for name in ("s1", "s2", "src", "src/bundle", "src/bundle/sub", "dest"):
                 (root / name).mkdir(parents=True, exist_ok=True)
 
@@ -294,7 +294,7 @@ class TransferJobDaemonTests(unittest.TestCase):
     def test_transfer_job_discovered_purely_via_dht(self):
         """One-time Send Files link with NO hosts, NO LAN, NO Tracker, NO Relay transfers via DHT."""
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             for name in ("s1", "s2", "dest"):
                 (root / name).mkdir()
             src = root / "dht_note.txt"
@@ -387,7 +387,7 @@ class TransferJobDaemonTests(unittest.TestCase):
 
     def test_source_modification_and_ttl_expiration_invalidate_job(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             (root / "s1").mkdir()
             (root / "dest").mkdir()
             f1 = root / "mutable.txt"
@@ -431,7 +431,7 @@ class TransferJobDaemonTests(unittest.TestCase):
 
     def test_sender_job_persists_across_daemon_restart(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             for name in ("s1", "s2", "dest"):
                 (root / name).mkdir()
             src = root / "persist.txt"

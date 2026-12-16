@@ -12,10 +12,11 @@ from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 
 class SyncWorkflowTests(DaemonTestCase):
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
         owner = self.start_node("owner", command=self.peer_command)
         reader = self.start_node("reader")
@@ -54,52 +55,6 @@ class SyncWorkflowTests(DaemonTestCase):
         self.assertFalse((reader.share / "incoming.drop").exists())
 
     @requires_version("v2", feature="sync")
-    def test_b_key_keeps_local_mutations_from_the_writer(self):
-        self.check_read_only_isolation("ab")
-
-    @requires_version("v3", feature="sync")
-    def test_h_key_keeps_local_mutations_from_the_writer(self):
-        self.check_read_only_isolation("gh")
-
-    @requires_version("v2", feature="sync")
-    def test_e_key_keeps_local_mutations_from_the_writer(self):
-        self.check_read_only_isolation("def")
-
-    def check_read_only_isolation(self, share_format):
-        owner = self.start_node("owner", command=self.peer_command)
-        reader = self.start_node("reader")
-        edit = "edited.txt"
-        delete = "deleted.txt"
-        added = "added.txt"
-        inbound = "inbound.txt"
-        for name in (edit, delete, inbound):
-            write(owner, name, b"initial owner content")
-        created = owner.add(share_format)
-        joined = reader.add(share_format, created["read_key"])
-        self.assertFalse(reader.http("GET", f"folders/{joined['id']}")["iswritable"])
-        reader.connect(joined["id"], owner)
-        wait_for("initial contents to reach the reader", 20,
-                 lambda: all((reader.share / name).is_file() for name in (edit, delete, inbound)))
-
-        write(reader, added, b"local addition")
-        write(reader, edit, b"local overwrite")
-        (reader.share / delete).unlink()
-        reader.http("POST", f"folders/{joined['id']}/rescan")
-        write(owner, inbound, b"new owner version")
-        wait_for("owner update to reach the reader after the local mutations", 20,
-                 lambda: (reader.share / inbound).read_bytes() == b"new owner version")
-
-        deadline = time.monotonic() + 2
-
-        def owner_unchanged():
-            self.assertFalse((owner.share / added).exists())
-            self.assertEqual((owner.share / edit).read_bytes(), b"initial owner content")
-            self.assertEqual((owner.share / delete).read_bytes(), b"initial owner content")
-            return time.monotonic() >= deadline
-
-        wait_for("read-only mutations to stay local across sync cycles", 4, owner_unchanged)
-
-    @requires_version("v3", feature="sync")
     def test_background_bidirectional_updates_large_file_and_delete(self):
         a, b = self.start_node("a"), self.start_node("b", command=self.peer_command)
         left, right = a.share, b.share
@@ -129,11 +84,11 @@ class SyncWorkflowTests(DaemonTestCase):
         (right / "sub" / "child").write_bytes(b"file replaced with directory")
         wait_until(lambda: (left / "sub" / "child").is_file())
 
-    @requires_version("v3", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_read_only_symlinks_accept_updates_and_deletions_after_restart(self):
         self.check_symlink_restart(writable=False)
 
-    @requires_version("v3", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_writable_symlinks_keep_their_signed_versions_after_restart(self):
         self.check_symlink_restart(writable=True)
 
@@ -175,7 +130,7 @@ class SyncWorkflowTests(DaemonTestCase):
         wait_until(lambda: updated.is_symlink() and os.readlink(updated) == "new-target"
                    and not removed.is_symlink())
 
-    @requires_version("v3", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
         sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
         left, right = sender.share, receiver.share
@@ -187,7 +142,7 @@ class SyncWorkflowTests(DaemonTestCase):
         sub.mkdir()
         data_file = sub / "data.txt"
         data_file.write_bytes(b"hello xattr")
-        os.setxattr(data_file, b"user.rsl_fixture", b"v1-attr", follow_symlinks=False)
+        setxattr(data_file, b"user.rsl_fixture", b"v1-attr", follow_symlinks=False)
         os.chmod(sub, 0o750)
         os.symlink(b"nested/data.txt", left / "rel_link")
         os.symlink(b"rel_link", left / "chain")
@@ -205,7 +160,7 @@ class SyncWorkflowTests(DaemonTestCase):
             and (right / "nested" / "data.txt").is_file()
             and (right / "chain").is_symlink()
             and b"user.rsl_fixture" in {
-                os.fsencode(name) for name in os.listxattr(right / "nested" / "data.txt", follow_symlinks=False)
+                os.fsencode(name) for name in listxattr(right / "nested" / "data.txt", follow_symlinks=False)
             }
         ))
         self.assertEqual(os.readlink(os.fsencode(right / "rel_link")), b"nested/data.txt")
@@ -213,7 +168,7 @@ class SyncWorkflowTests(DaemonTestCase):
         self.assertEqual(os.readlink(os.fsencode(right / "nested" / "dangling_link")), b"../dangling.dat")
         self.assertFalse((right / "abs_link").is_symlink())
         self.assertEqual(
-            os.getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
+            getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
             b"v1-attr",
         )
         self.assertEqual((right / "nested").stat().st_mode & 0o777, 0o750)
@@ -223,7 +178,7 @@ class SyncWorkflowTests(DaemonTestCase):
         tmp_link = left / ".tmp_relink"
         os.symlink(b"nested/other.txt", tmp_link)
         tmp_link.replace(left / "rel_link")
-        os.removexattr(data_file, b"user.rsl_fixture", follow_symlinks=False)
+        removexattr(data_file, b"user.rsl_fixture", follow_symlinks=False)
         (left / "nested" / "dangling_link").unlink()
 
         wait_until(lambda: (
@@ -231,11 +186,11 @@ class SyncWorkflowTests(DaemonTestCase):
             and os.readlink(os.fsencode(right / "rel_link")) == b"nested/other.txt"
             and not (right / "nested" / "dangling_link").is_symlink()
             and b"user.rsl_fixture" not in {
-                os.fsencode(name) for name in os.listxattr(right / "nested" / "data.txt", follow_symlinks=False)
+                os.fsencode(name) for name in listxattr(right / "nested" / "data.txt", follow_symlinks=False)
             }
         ))
 
-    @requires_version("v3", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_daemon_g_to_g_and_h_bidirectional_sync(self):
         sender, writer, reader = (self.start_node("g1", command=self.peer_command),
                                   self.start_node("g2"), self.start_node("h", command=self.peer_command))

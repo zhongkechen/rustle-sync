@@ -3,13 +3,14 @@
 """v2 piece transfers with pipelined requests and a verified local resume cache."""
 
 from contextlib import suppress
+import time
 
 from .codec import decode, decode_prefix, encode, frame, pack, rolling_checksum, sha, uint
 from .encrypted import decrypt_file_data, encrypt_path
 from .filesystem import safe_name, safe_path
 from .manifest import verify_entry
 from .pieces import PieceCache, validate_metadata
-from .protocol import MAX_RECORD, StandardKey, open_share
+from .protocol import MAX_RECORD, OPERATION_TIMEOUT, StandardKey, open_share
 
 
 MAGIC = b"\x13BitTorrent proto v2"
@@ -26,7 +27,7 @@ class PieceStream:
     def __init__(self, tunnel, login, count):
         self.tunnel = tunnel
         self.channel = tunnel.open()
-        self.buffer = bytearray()
+        self.buffer = tunnel.substream_buffer(self.channel)
         self.verbose = True
         self.request_size = 8192
         self.max_request = 32768
@@ -45,8 +46,10 @@ class PieceStream:
     def read(self, size):
         if not 0 <= size <= MAX_RECORD:
             raise ValueError("Unsupported v2 record length")
+        deadline = time.monotonic() + OPERATION_TIMEOUT
         while len(self.buffer) < size:
-            self.buffer.extend(self.tunnel.receive(self.channel, 3))
+            frame_data = self.tunnel.receive(self.channel, 3, deadline=deadline)
+            self.tunnel.append_substream(self.buffer, frame_data)
             if len(self.buffer) > MAX_RECORD:
                 raise ValueError("v2 buffer exceeds prototype limit")
         result = bytes(self.buffer[:size])

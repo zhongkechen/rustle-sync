@@ -49,24 +49,24 @@ class InvalidVolumeTests(DaemonTestCase):
         if not settings_only:
             self.assertEqual((node.share / "one").read_bytes(), payload)
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_refuses_populated_v1_volume_without_peer_id(self):
         self.check_volume(
             "DELETE FROM settings WHERE name='peer_id'", "missing peer id",
         )
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_refuses_v1_index_path_that_differs_from_signed_path(self):
         self.check_volume(
             "UPDATE files SET path=x'6f74686572' WHERE path=x'6f6e65'",
             "file index path mismatch",
         )
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_refuses_v1_settings_without_peer_id_even_before_first_share(self):
         self.check_volume("DELETE FROM settings WHERE name='peer_id'", "missing peer id", settings_only=True)
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_refuses_v1_path_mismatch_while_disconnected(self):
         self.check_volume(
             "UPDATE files SET path=x'6f74686572' WHERE path=x'6f6e65'",

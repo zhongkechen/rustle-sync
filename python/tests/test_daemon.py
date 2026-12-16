@@ -24,6 +24,8 @@ from rustle_sync.protocol import StandardKey
 from rustle_sync.publish import metadata
 from rustle_sync.resume import PieceStream
 from rustle_sync.store import Store
+from rustle_sync.streams import _listxattr, _setxattr
+from rustle_sync.watch import FSEVENT_FLAG_HISTORY_DONE, FSEVENT_FLAG_ROOT_CHANGED, _match_fsevents
 
 
 AUTH = "Basic " + base64.b64encode(b"admin:fixture-password").decode()
@@ -57,7 +59,7 @@ class DaemonTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.root = Path(self.stack.enter_context(TemporaryDirectory()))
+        self.root = Path(self.stack.enter_context(TemporaryDirectory())).resolve()
 
     def start_node(self, name, **config):
         resources = self.stack.enter_context(ExitStack())
@@ -117,7 +119,7 @@ class DaemonTests(unittest.TestCase):
     def test_filesystem_notifications_detect_nested_changes_and_rule_updates(self):
         node, resources = self.start_node("state", folder_rescan_interval=3600)
         if node.watcher is None:
-            self.skipTest("inotify is unavailable")
+            self.skipTest("filesystem watcher is unavailable")
         root = self.root / "share"
         root.mkdir()
         folder = node.add_folder(str(root), StandardKey.generate(version=2), searchlan=False)
@@ -156,6 +158,24 @@ class DaemonTests(unittest.TestCase):
         replacement.unlink()
         self.eventually(lambda: renamed not in indexed())
         self.assertEqual(folder.records[(b"moved", b"nested", b"renamed")].entry[b"main"][b"state"], 2)
+
+    def test_fsevents_matcher_filters_visible_and_rule_files(self):
+        roots = {"f1": b"/private/tmp/share"}
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/hello.txt", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/nested/file.txt", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.sync/IgnoreList", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.sync/StreamsList", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.sync/Archive/old.txt", 0)], roots), set())
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.rustle-sync-tmp", 0)], roots), set())
+        self.assertEqual(_match_fsevents([(b"/private/tmp/other/hello.txt", 0)], roots), set())
+        self.assertEqual(
+            _match_fsevents([(b"/private/tmp/share/hello.txt", FSEVENT_FLAG_HISTORY_DONE)], roots),
+            set(),
+        )
+        self.assertEqual(
+            _match_fsevents([(b"/private/tmp/share", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            {"f1"},
+        )
 
     def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
         a, _ = self.start_node("owner", enable_file_system_notifications=False)
@@ -471,7 +491,7 @@ class DaemonTests(unittest.TestCase):
 
         source = left / "note.txt"
         source.write_bytes(b"original payload")
-        os.setxattr(source, b"user.rsl_fixture", b"attr-v1", follow_symlinks=False)
+        _setxattr(source, b"user.rsl_fixture", b"attr-v1", follow_symlinks=False)
 
         sender, _ = self.start_node("rw-sender")
         receiver, _ = self.start_node("rw-receiver")
@@ -485,7 +505,7 @@ class DaemonTests(unittest.TestCase):
         self.eventually(lambda: (
             (right / "note.txt").is_file()
             and b"user.rsl_fixture" in {
-                os.fsencode(name) for name in os.listxattr(right / "note.txt", follow_symlinks=False)
+                os.fsencode(name) for name in _listxattr(right / "note.txt", follow_symlinks=False)
             }
         ))
         original_sig = sender_folder.records[(b"note.txt",)].entry[b"sig"]
@@ -686,3 +706,48 @@ class DaemonTests(unittest.TestCase):
         resources.close()
         receiver, _ = self.start_node("receiver", sync_trash_ttl=0)
         self.assertEqual(receiver.sync_trash_ttl, 1)
+
+    def test_default_rescan_interval_is_600s_and_decoupled_from_peer_sync(self):
+        store = Store(self.root / "defaults-state")
+        self.addCleanup(store.close)
+        default_node = Node(store, {"directory_root": str(self.root), "lan_discovery": False, "enable_dht": False,
+                                    "enable_utp": False, "enable_file_system_notifications": False})
+        self.assertEqual(default_node.interval, 600.0)
+        self.assertEqual(default_node.sync_interval, 3.0)
+
+        fast_store = Store(self.root / "fast-state")
+        self.addCleanup(fast_store.close)
+        fast_node = Node(fast_store, {"directory_root": str(self.root), "folder_rescan_interval": 0.25,
+                                      "lan_discovery": False, "enable_dht": False, "enable_utp": False,
+                                      "enable_file_system_notifications": False})
+        self.assertEqual(fast_node.interval, 0.25)
+        self.assertEqual(fast_node.sync_interval, 0.25)
+
+        sender, _ = self.start_node("decoupled-sender", folder_rescan_interval=0.2,
+                                    enable_file_system_notifications=False)
+        receiver, _ = self.start_node("decoupled-receiver", folder_rescan_interval=600,
+                                      enable_file_system_notifications=False)
+        receiver.sync_interval = 0.2
+        source, output = self.root / "decoupled-src", self.root / "decoupled-dst"
+        source.mkdir()
+        output.mkdir()
+        key = StandardKey.generate(version=2)
+        sender.add_folder(str(source), key, searchlan=False)
+        folder = receiver.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
+                                     hosts=[f"127.0.0.1:{sender.peer_port}"])
+        scan_count = 0
+        original_scan = folder.scan
+
+        def counted_scan(*args, **kwargs):
+            nonlocal scan_count
+            scan_count += 1
+            return original_scan(*args, **kwargs)
+
+        folder.scan = counted_scan
+        self.eventually(lambda: scan_count >= 1)
+        initial_scans = scan_count
+        (source / "late.txt").write_bytes(b"arrived via decoupled sync")
+        self.eventually(lambda: (output / "late.txt").is_file()
+                        and (output / "late.txt").read_bytes() == b"arrived via decoupled sync")
+        # Periodic peer sync pulled the remote file without triggering extra full directory scans.
+        self.assertEqual(scan_count, initial_scans)
