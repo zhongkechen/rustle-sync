@@ -722,8 +722,15 @@ impl Tunnel {
     }
 
     pub(crate) fn read_record(&mut self, channel: ChannelId) -> Result<Value> {
+        self.read_record_before(channel, Instant::now() + OPERATION_TIMEOUT)
+    }
+
+    pub(crate) fn read_record_before(
+        &mut self,
+        channel: ChannelId,
+        deadline: Instant,
+    ) -> Result<Value> {
         let mut data = Vec::new();
-        let deadline = Instant::now() + OPERATION_TIMEOUT;
         for _ in 0..256 {
             let segment = self.receive_before(deadline)?;
             ensure!(

@@ -145,12 +145,12 @@ def exercise_local_copy(target_command, peer_command, *, remount):
             writer.start(10)
             reader.start(10)
             enable(writer.share)
-            enable(reader.share)
             owner = writer.add("ab")
             route = f"folders/{owner['id']}"
             if not remount:
                 writer.http("PATCH", route, {"synclevel": 1})
             joined = reader.add("ab", owner["read_key"])
+            enable(reader.share)
             reader.connect(joined["id"], writer)
             source = writer.share / "one"
             replica = reader.share / "one"

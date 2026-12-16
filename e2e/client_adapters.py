@@ -31,13 +31,57 @@ def mark_case_failed(endpoints):
             endpoint.mark_case_failed()
 
 
+PEER_ACTIONS = frozenset({
+    "create", "join", "connect", "ready", "rescan_read_only",
+    "share_create", "share_join", "share_rescan", "share_remove", "share_ready", "share_link", "share_list",
+    "device_identity", "master_create", "master_join", "job_send", "job_receive",
+    "advanced_create", "advanced_join", "advanced_invite", "advanced_pending", "advanced_state",
+    "advanced_set_member",
+})
+
+
+class PeerProxy:
+    """Expose only the assisting capabilities, even for target-capable adapters."""
+
+    __slots__ = ("__node", "spec")
+    _surface = frozenset({
+        "start", "stop", "alive", "ready", "after_approval", "mark_case_failed",
+        "role", "root", "share", "peer_port", "log", "config", "add", "connect", "rescan_read_only",
+    })
+
+    def __init__(self, node, spec):
+        self.__node = node
+        self.spec = spec
+
+    def __getattr__(self, name):
+        if name in self._surface:
+            return getattr(self.__node, name)
+        raise AttributeError(f"Peer interface does not expose {name}")
+
+    def control(self, action, /, **fields):
+        if action not in PEER_ACTIONS:
+            raise ValueError(f"Not an assisting peer action: {action}")
+        return self.__node.control(action, **fields)
+
+
 @dataclass(frozen=True)
-class AdapterSpec:
+class PeerSpec:
     adapter: type
     options: dict
 
+    def _make(self, *args, **kwargs):
+        return self.adapter(*args, options=deepcopy(self.options), **kwargs)
+
     def make(self, *args, **kwargs):
-        node = self.adapter(*args, options=deepcopy(self.options), **kwargs)
+        return PeerProxy(self._make(*args, **kwargs), self)
+
+
+@dataclass(frozen=True)
+class AdapterSpec(PeerSpec):
+    """Target factory. PeerSpec intentionally has no CLI entry point."""
+
+    def make(self, *args, **kwargs):
+        node = self._make(*args, **kwargs)
         node.spec = self
         return node
 
@@ -49,8 +93,8 @@ def cli_invocation(spec, *args):
     return spec.cli(*args)
 
 
-class Adapter:
-    """Common in-process endpoint interface for shared black-box workflows."""
+class PeerAdapter:
+    """Lifecycle, observations and semantic actions needed by an assisting client."""
 
     def __init__(self, role, root, peer_port, http_port, *,
                  options=None, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):
@@ -58,18 +102,75 @@ class Adapter:
         self.role = role
         self.root = Path(root).resolve()
         self.peer_port = peer_port
-        self.http_port = http_port
+        self._http_port = http_port
         self.share = self.root / "share"
         self._state = self.root / "state"
         self.log = self.root / "daemon.log"
         self.process = None
-        self.api_key = api_key
+        self._api_key = api_key
         self.config = dict(config or {})
-        self.serve_args = tuple(serve_args)
+        self._serve_args = tuple(serve_args)
         self.listen_host = listen_host
-        self.http_password = secrets.token_urlsafe(24) if api_key is not None else None
         self.share.mkdir(parents=True, exist_ok=True)
         self._state.mkdir(exist_ok=True)
+
+    def start(self, timeout):
+        raise NotImplementedError("This adapter does not implement daemon startup")
+
+    def alive(self):
+        if self.process is None or self.process.poll() is not None:
+            raise RuntimeError(f"{self.role} is not running")
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            progress(f"STOP node {self.role} pid={self.process.pid}")
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                progress(f"KILL node {self.role} after 8s")
+                self.process.kill()
+                self.process.wait()
+            progress(f"STOPPED node {self.role} status={self.process.returncode}")
+
+    @classmethod
+    def suite_context(cls, options):
+        """Optional suite-scoped resources, entered once per class and options."""
+        return nullcontext()
+
+    def control(self, action, /, **fields):
+        raise NotImplementedError(f"Adapter does not support {action}")
+
+    def mark_case_failed(self):
+        """Optional marker to retain local diagnostics during the next cleanup."""
+
+    def ready(self):
+        self.alive()
+        return self.control("ready")
+
+    def add(self, share_format, key=None):
+        if key is None:
+            return self.control("create", share_format=share_format)
+        return self.control("join", share_format=share_format, key=key)
+
+    def after_approval(self, timeout):
+        """Optional member recovery before the common approval assertions."""
+
+    def rescan_read_only(self, folder_id):
+        self.control("rescan_read_only", id=folder_id)
+
+    def connect(self, folder_id, other):
+        self.control("connect", id=folder_id, peer_host=LOOPBACK, remote_port=other.peer_port)
+
+class TargetAdapter(PeerAdapter):
+    """Native management, storage and CLI of the implementation under test."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.http_port = self._http_port
+        self.api_key = self._api_key
+        self.serve_args = self._serve_args
+        self.http_password = secrets.token_urlsafe(24) if self.api_key is not None else None
 
     @property
     def state(self):
@@ -106,39 +207,12 @@ class Adapter:
                 f"{error}; startup with sync port {self.peer_port}, management port {self.http_port}: {detail}"
             ) from None
 
-    def alive(self):
-        if self.process is None or self.process.poll() is not None:
-            raise RuntimeError(f"{self.role} is not running")
-
-    def stop(self):
-        if self.process is not None and self.process.poll() is None:
-            progress(f"STOP node {self.role} pid={self.process.pid}")
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                progress(f"KILL node {self.role} after 8s")
-                self.process.kill()
-                self.process.wait()
-            progress(f"STOPPED node {self.role} status={self.process.returncode}")
-
-    @classmethod
-    def suite_context(cls, options):
-        """Optional suite-scoped resources, entered once per class and options."""
-        return nullcontext()
-
     def launch_command(self):
         raise NotImplementedError("This adapter does not expose daemon launch arguments")
 
     @classmethod
     def cli_command(cls, options, *args):
         raise NotImplementedError("This adapter does not expose this CLI")
-
-    def control(self, action, /, **fields):
-        raise NotImplementedError(f"Adapter does not support {action}")
-
-    def mark_case_failed(self):
-        """Optional marker to retain local diagnostics during the next cleanup."""
 
     def http(self, method, path, payload=None):
         response = self.control("http", method=method, path=path, payload=payload)
@@ -149,21 +223,3 @@ class Adapter:
             if "data" not in response and type(status) is int and 400 <= status <= 599:
                 raise AdapterHTTPError(self.role, method, path, status)
         raise RuntimeError(f"{self.role}: adapter http did not return a valid response envelope")
-
-    def ready(self):
-        self.alive()
-        return self.control("ready")
-
-    def add(self, share_format, key=None):
-        if key is None:
-            return self.control("create", share_format=share_format)
-        return self.control("join", share_format=share_format, key=key)
-
-    def after_approval(self, timeout):
-        """Optional member recovery before the common approval assertions."""
-
-    def rescan_read_only(self, folder_id):
-        self.control("rescan_read_only", id=folder_id)
-
-    def connect(self, folder_id, other):
-        self.control("connect", id=folder_id, peer_host=LOOPBACK, remote_port=other.peer_port)

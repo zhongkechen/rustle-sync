@@ -21,7 +21,6 @@ from profiles import requires_version
 
 
 JOB_STATE_SEEDING = 7
-JOB_STATE_FINISHED = 10
 
 
 class LinkAndJobTests(DaemonTestCase):
@@ -32,7 +31,7 @@ class LinkAndJobTests(DaemonTestCase):
         source = sender.share / "transfer.txt"
         source.write_bytes(b"pending transfer")
         host = f"{LOOPBACK}:{sender.peer_port}"
-        sent = sender.http("POST", "jobs/send", {
+        sent = sender.control("job_send", **{
             "paths": [str(source)], "known_hosts": [host], "searchlan": False,
         })
         sender.stop()  # Keep the receive job active through the restart.
@@ -167,18 +166,18 @@ class LinkAndJobTests(DaemonTestCase):
         self.assertTrue(sent["link"].startswith("rslsync://"))
         self.assertTrue(parse_qs(sent["link"].removeprefix("rslsync://"))["s"][0].startswith("H"))
 
-        parsed_rest = n2.http("POST", "jobs/parse", {"link": sent["link"]})
+        parsed_rest = n1.http("POST", "jobs/parse", {"link": sent["link"]})
         self.assertEqual(parsed_rest["name"], "rest.txt")
 
-        recvd = n2.http("POST", "jobs/receive", {
+        n2.control("job_receive", **{
             "link": sent["link"],
             "path": str(root / "dest2"),
             "searchlan": False,
         })
-        self.assertTrue(
-            wait_until(lambda: n2.http("GET", f"jobs/{recvd['id']}")["state"] == JOB_STATE_FINISHED, timeout=15.0)
-        )
-        self.assertEqual((root / "dest2" / "rest.txt").read_text(encoding="utf-8"), "via REST /api/v2/jobs")
+        received = root / "dest2" / "rest.txt"
+        self.assertTrue(wait_until(
+            lambda: received.is_file() and received.read_bytes() == f_rest.read_bytes(), timeout=15.0,
+        ))
 
         # Client settings exposes files_default_path & share_file_ttl
         cset = n1.http("GET", "client/settings")

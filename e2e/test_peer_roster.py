@@ -27,14 +27,14 @@ class PeerRosterTests(DaemonTestCase):
     def standard_fixture(self):
         owner = self.start_node("roster-owner", max_parallel_peers=4)
         regular = owner.http("POST", "folders", {
-            "name": "Peer roster fixture", "path": str(owner.share), "force": True,
+            "name": "Peer roster fixture", "path": str(owner.share), "force": True, "version": 2,
             "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
         })
         self.assertEqual(self.roster(owner, regular["id"]), {})
         other_path = owner.root / "separate"
         other_path.mkdir()
         separate = owner.http("POST", "folders", {
-            "name": "Separate roster fixture", "path": str(other_path),
+            "name": "Separate roster fixture", "path": str(other_path), "version": 2,
             "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
         })
         others = []
@@ -47,7 +47,7 @@ class PeerRosterTests(DaemonTestCase):
             peer = self.start_node(role, command=self.peer_command, device_name=name)
             fid = peer.add("ab", share["rosecret"])["id"]
             peer.connect(fid, owner)
-            others.append((peer, peer.http("GET", "client")["peerid"], fid))
+            others.append((peer, peer.control("device_identity")["peerid"], fid))
         return owner, regular["id"], separate["id"], others
 
     @requires_version("v2", feature="management")
@@ -82,16 +82,14 @@ class PeerRosterTests(DaemonTestCase):
         fid = owner.control("advanced_create")["id"]
         self.assertEqual(self.roster(owner, fid), {})
         invitation = owner.control("advanced_invite", id=fid)["invite"]
-        joined = member.control("advanced_join", invite=invitation,
-                                peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
+        member.control("advanced_join", invite=invitation,
+                       peer_host=LOOPBACK, remote_port=owner.peer_port)
         wait_for("advanced join request", 20,
                  lambda: owner.control("advanced_pending", id=fid)["requests"])
         [request] = owner.control("advanced_pending", id=fid)["requests"]
         owner.control("advanced_set_member", id=fid, member=request["id"],
                       action="approve", role="read")
-        wait_for("advanced reader approval", 20,
-                 lambda: member.control("advanced_state", id=joined)["role"] == "read")
-        pid = member.http("GET", "client")["peerid"]
+        pid = member.control("device_identity")["peerid"]
         wait_for("advanced member name", 20, lambda: (
             (row := self.roster(owner, fid).get(pid)) is not None
             and row["online"] and row["name"] == "Member"

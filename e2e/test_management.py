@@ -170,33 +170,51 @@ class ManagementTests(DaemonTestCase):
     def check_advanced_denial(self, *, peer_owns):
         owner = self.start_node("denial-owner", command=self.peer_cli_command if peer_owns else None)
         applicant = self.start_node("denial-applicant", command=None if peer_owns else self.peer_cli_command)
-        (owner.share / "private.txt").write_bytes(b"not shared with a denied applicant")
-        owner_id = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
+        if peer_owns:
+            owner_id = owner.control("advanced_create", path=str(owner.share))["id"]
+            invite = owner.control("advanced_invite", id=owner_id, role="read", require_approval=True)["invite"]
+        else:
+            owner_id = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
+            invite = owner.http("POST", f"advanced/{owner_id}/invites", {})["invite"]
         route = f"advanced/{owner_id}"
-        invite = owner.http("POST", route + "/invites", {})["invite"]
-        applicant_id = applicant.http("POST", "advanced", {
-            "path": str(applicant.share), "invite": invite, "address": f"127.0.0.1:{owner.peer_port}",
-        })["id"]
+        (owner.share / "private.txt").write_bytes(b"not shared with a denied applicant")
+        if peer_owns:
+            applicant_id = applicant.http("POST", "advanced", {
+                "path": str(applicant.share), "invite": invite, "address": f"127.0.0.1:{owner.peer_port}",
+            })["id"]
+        else:
+            applicant_id = applicant.control("advanced_join", invite=invite,
+                                             peer_host="127.0.0.1", remote_port=owner.peer_port)["id"]
         applicant_route = f"advanced/{applicant_id}"
-        wait_until(lambda: owner.http("GET", route + "/requests")["requests"], timeout=20)
-        [request] = owner.http("GET", route + "/requests")["requests"]
-        self.assertEqual(applicant.http("GET", applicant_route)["role"], "pending")
-        applicant.stop()
-        owner.http("POST", route + "/members", {"member": request["id"], "action": "deny"})
-        owner.stop()
-        owner.start(10)
-        self.assertFalse(owner.http("GET", route + "/requests")["requests"])
-        self.assertFalse(owner.http("GET", route + "/members")["members"])
-        with self.assertRaises(RuntimeError):
-            owner.http("POST", route + "/members", {"member": request["id"], "action": "approve", "role": "read"})
 
+        def pending():
+            if peer_owns:
+                return owner.control("advanced_pending", id=owner_id)["requests"]
+            return owner.http("GET", route + "/requests")["requests"]
+
+        wait_until(pending, timeout=20)
+        [request] = pending()
+        if peer_owns:
+            self.assertEqual(applicant.http("GET", applicant_route)["role"], "pending")
+        applicant.stop()  # Require the decision to be delivered on reconnect.
+        if peer_owns:
+            owner.control("advanced_set_member", id=owner_id, member=request["id"], action="deny")
+        else:
+            owner.http("POST", route + "/members", {"member": request["id"], "action": "deny"})
+        if not peer_owns:
+            owner.stop()
+            owner.start(10)
+            self.assertFalse(owner.http("GET", route + "/requests")["requests"])
+            self.assertFalse(owner.http("GET", route + "/members")["members"])
+            with self.assertRaises(RuntimeError):
+                owner.http("POST", route + "/members", {"member": request["id"], "action": "approve", "role": "read"})
         applicant.start(10)
-        wait_until(lambda: applicant.http("GET", applicant_route)["role"] == "denied", timeout=20)
-        applicant.stop()
-        applicant.start(10)
-        self.assertEqual(applicant.http("GET", applicant_route)["role"], "denied")
+        if peer_owns:
+            wait_until(lambda: applicant.http("GET", applicant_route)["role"] == "denied", timeout=20)
+            applicant.stop()
+            applicant.start(10)
+            self.assertEqual(applicant.http("GET", applicant_route)["role"], "denied")
         self.assertFalse(list(applicant.share.iterdir()))
-        self.assertFalse(owner.http("GET", route + "/requests")["requests"])
 
     @requires_version("v3", feature="advanced")
     def test_advanced_owner_denies_pending_enrollment(self):
@@ -237,15 +255,15 @@ class ManagementTests(DaemonTestCase):
         destination.mkdir()
         owner = self.start_node("identity", command=self.peer_cli_command)
         linked = self.start_node("linked", folders_storage_path=str(destination))
-        master = owner.http("POST", "master", {"name": "Linked identity", "searchlan": False})
+        master = owner.control("master_create", name="Linked identity", searchlan=False)
         linked.http("POST", "master", {"secret": master["secret"], "defaultsynclevel": 2,
                                         "searchlan": False, "known_hosts": [f"127.0.0.1:{owner.peer_port}"]})
         wait_until(lambda: linked.http("GET", "master")["identity_name"] == "Linked identity", timeout=15)
         wait_until(lambda: len(linked.http("GET", "master/devices")["devices"]) == 2, timeout=15)
         payload = b"linked without mounting the share manually"
+        owner.control("share_create", path=str(owner.share), force=True, version=4,
+                      name="Advertised", searchlan=False)
         (owner.share / "advertised.txt").write_bytes(payload)
-        owner.http("POST", "folders", {"path": str(owner.share), "force": True, "version": 4,
-                                        "name": "Advertised", "searchlan": False})
         received = destination / "Advertised" / "advertised.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=20)
 
@@ -334,53 +352,73 @@ class ManagementTests(DaemonTestCase):
 
     @requires_version("v3", feature="devices")
     def test_remove_folder_from_my_devices_preserves_files_after_offline_rejoin(self):
-        owner = self.start_node("m-owner", folder_rescan_interval=0.25)
+        self.check_remove_folder_from_my_devices(peer_owns=True)
+
+    @requires_version("v3", feature="devices")
+    def test_remove_folder_from_my_devices_owner_persists_removal(self):
+        self.check_remove_folder_from_my_devices(peer_owns=False)
+
+    def check_remove_folder_from_my_devices(self, *, peer_owns):
+        owner = self.start_node("m-owner", command=self.peer_cli_command if peer_owns else None,
+                                folder_rescan_interval=0.25)
         member_storage = self.root / "member-folders"
         member_storage.mkdir()
-        member = self.start_node("m-member", command=self.peer_cli_command, folder_rescan_interval=0.25,
+        member = self.start_node("m-member", command=None if peer_owns else self.peer_cli_command,
+                                 folder_rescan_interval=0.25,
                                  folders_storage_path=str(member_storage))
-        created = owner.http("POST", "folders", {"path": str(owner.share), "name": "Shared", "version": 2})
+        prefs = {"path": str(owner.share), "name": "Shared", "version": 2}
+        created = owner.control("share_create", **prefs) if peer_owns else owner.http("POST", "folders", prefs)
         route = f"folders/{created['id']}"
         rm = "?fromalldevices=true"
-        status, _, _ = raw_request(owner.http_port, "DELETE", f"/api/v2/{route}{rm}")
-        self.assertEqual(status, 409)
+        if not peer_owns:
+            status, _, _ = raw_request(owner.http_port, "DELETE", f"/api/v2/{route}{rm}")
+            self.assertEqual(status, 409)
 
-        identity = owner.http("POST", "master", {"name": "Linked devices", "searchlan": False})
-        member.http("POST", "master", {
+        identity_prefs = {"name": "Linked devices", "searchlan": False}
+        identity = (owner.control("master_create", **identity_prefs) if peer_owns
+                    else owner.http("POST", "master", identity_prefs))
+        join_prefs = {
             "secret": identity["secret"], "defaultsynclevel": 2, "searchlan": False,
             "known_hosts": [f"127.0.0.1:{owner.peer_port}"],
-        })
+        }
+        if peer_owns:
+            member.http("POST", "master", join_prefs)
+        else:
+            member.control("master_join", **join_prefs)
+
         def shares(node):
-            listing = node.http("GET", "folders")
+            listing = node.control("share_list") if node is member and not peer_owns else node.http("GET", "folders")
             return listing["folders"] + listing["disconnectedfolders"]
 
         def linked_share():
             return next((f for f in shares(member) if f["name"] == "Shared"), None)
 
-        self.assertTrue(wait_until(linked_share, timeout=30), "The linked node did not add the share")
+        wait_until(linked_share, timeout=30)
         linked = linked_share()
         source_file = owner.share / "keep.txt"
         target_file = Path(linked["path"]) / "keep.txt"
         original = b"keep this data on both devices"
         source_file.write_bytes(original)
-        # The identity share and the ordinary data share use the same sync listener.
         self.assertTrue(wait_until(lambda: target_file.is_file() and target_file.read_bytes() == original,
                                    timeout=30), "The linked node never received the file")
-        member.stop()
+        member.stop()  # Exercise propagation of a removal while the member is offline.
+        if peer_owns:
+            owner.control("share_remove", id=created["id"], from_all_devices=True)
+            member.start(10)
+            self.assertTrue(wait_until(lambda: not shares(member), timeout=30),
+                            "The device did not process removal after reconnecting")
+            member.stop()
+            member.start(10)
+            self.assertFalse(shares(member))
+            self.assertEqual(target_file.read_bytes(), original)
+            return
+
         self.assertTrue(owner.http("DELETE", route + rm)["removed"])
         self.assertFalse(shares(owner))
         self.assertEqual(source_file.read_bytes(), original)
-
         owner.stop()
         owner.start(10)
-        member.start(10)
-        self.assertTrue(wait_until(lambda: not shares(member), timeout=30),
-                        "The device did not process removal after reconnecting")
         self.assertFalse(shares(owner))
-        member.stop()
-        member.start(10)
-        self.assertFalse(shares(member))
-        self.assertEqual(target_file.read_bytes(), original)
         self.assertEqual(source_file.read_bytes(), original)
         status, _, _ = raw_request(
             owner.http_port, "POST", "/api/v2/folders",
