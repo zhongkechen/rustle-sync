@@ -272,6 +272,28 @@ default, the catalog tests both endpoints as standard share creators. Use
 `--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
 out of the public repository and out of the black-box test runner.
 
+### Compare large signed-history imports
+
+This opt-in benchmark creates and deletes disposable files through a real
+loopback sender, then imports into an empty selective Rustle receiver with
+placeholders enabled. Use release builds and the same sender and filesystem
+for both runs. The default sizes are 1,000, 5,000 and 20,000 tombstones.
+
+```sh
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
+```
+
+Each JSON line includes observed time to first indexed row and completed
+import, Linux process peak RSS and storage writes when available, and
+sampled health/file-list latency and errors. It compares signed entries
+before and after a receiver restart with the sender offline, then checks
+on-demand download. It does not count individual transactions or full scans;
+the reported writes are process-level storage I/O, not SQLite transaction
+counts. Use `--entries 32` for a smoke check, not a performance comparison.
+
 ## Verify local storage
 
 Storage is an assertion within a feature, not a separate suite or a

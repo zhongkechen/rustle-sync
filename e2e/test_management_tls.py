@@ -13,7 +13,7 @@ from profiles import requires_version
 
 
 class ManagementTlsTests(DaemonTestCase):
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_tls_same_origin_management_update_and_rest_session(self):
         certificate, private_key = self.root / "localhost.pem", self.root / "localhost.key"
         subprocess.run([
