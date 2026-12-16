@@ -198,7 +198,9 @@ class DhtProtocolTests(unittest.TestCase):
         try:
             # Relay registers with Bootstrap so Bootstrap knows Relay
             self.assertEqual(relay.ping(("127.0.0.1", bootstrap.port)), bootstrap.node_id)
-            self.assertGreaterEqual(bootstrap.routing.size(), 1)
+            self.assertTrue(wait_until(
+                lambda: bootstrap.routing.verified_address(("127.0.0.1", relay.port)), timeout=3.0,
+            ), "bootstrap did not verify the relay before lookup")
 
             # PeerA bootstraps via Bootstrap, discovers Relay, and announces port 45678 for target_ih
             peer_a.bootstrap()
