@@ -110,12 +110,25 @@ fn denial_message(share: &[u8], invite_id: &[u8], user: &UserId) -> Vec<u8> {
     .concat()
 }
 
-pub(crate) fn verify_denial(
+pub(crate) fn verified_enrollment_denial(
     reply: &Value,
     share: &[u8],
     secret: &[u8],
     user: &UserId,
-) -> Result<()> {
+) -> Result<bool> {
+    let message = reply.data("m")?;
+    if message != b"denied"
+        && !(message == b"access" && matches!(reply.data("status"), Ok(b"rejected")))
+    {
+        return Ok(false);
+    }
+    // An invitation-authenticated session does not prove owner authority.
+    // Never fall back to an unsigned decision after failed verification.
+    verify_denial(reply, share, secret, user)?;
+    Ok(true)
+}
+
+fn verify_denial(reply: &Value, share: &[u8], secret: &[u8], user: &UserId) -> Result<()> {
     let root = reply.data("root_cert")?;
     ensure!(
         keccak(root).as_slice() == share,
@@ -670,6 +683,58 @@ mod tests {
     use std::io::Read;
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn enrollment_denial_envelope_decisions() -> Result<()> {
+        let owner = Identity::create(b"owner")?;
+        let applicant = Identity::create(b"applicant")?;
+        let enrollment = owner.enroll_owner([1; 20])?;
+        let root = enrollment.data("root_cert")?;
+        let share = keccak(root);
+        let secret = [b'a'; 20];
+        let signed = owner.denial(root, &sha1(&[&secret]), &applicant.user)?;
+        for line in include_str!("advanced_denial_cases.tsv").lines() {
+            let values: Vec<_> = line.split('\t').collect();
+            let [name, message, status, proof, expected] = values.as_slice() else {
+                panic!("invalid test row");
+            };
+            let mut response = if *proof != "missing" {
+                signed.clone()
+            } else {
+                dict([("m", bytes(b"placeholder"))])
+            };
+            response.put("m", bytes(message.as_bytes()));
+            if *status != "-" {
+                response.put("status", bytes(status.as_bytes()));
+            }
+            if *proof == "invalid" {
+                let length = signed.data("signature")?.len();
+                response.put("signature", bytes(&vec![b'x'; length]));
+            }
+            let share = if *proof == "wrong-share" {
+                [b'x'; 32]
+            } else {
+                share
+            };
+            let secret = if *proof == "wrong-invite" {
+                [b'b'; 20]
+            } else {
+                secret
+            };
+            let user = if *proof == "wrong-member" {
+                &owner.user
+            } else {
+                &applicant.user
+            };
+            let outcome = verified_enrollment_denial(&response, &share, &secret, user);
+            if *expected == "error" {
+                assert!(outcome.is_err(), "{name}");
+            } else {
+                assert_eq!(outcome?, *expected == "true", "{name}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn revoked_leaf_reports_an_explicit_tls_alert() -> Result<()> {

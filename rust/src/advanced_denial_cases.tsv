@@ -1,0 +1,10 @@
+native	denied	-	valid	true
+compat	access	rejected	valid	true
+unsigned	access	rejected	missing	error
+tampered	access	rejected	invalid	error
+wrong-invite	access	rejected	wrong-invite	error
+wrong-member	access	rejected	wrong-member	error
+wrong-share	access	rejected	wrong-share	error
+pending	pending	-	missing	false
+approved	access	approved	valid	false
+revoked	access	revoked	valid	false
