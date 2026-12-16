@@ -501,6 +501,19 @@ class AdvancedKey:
         return secure
 
 
+def verified_enrollment_denial(response, invitation, identity):
+    """Recognize both envelopes, but never trust an unsigned rejection."""
+    message = response.get(b"m")
+    if message != b"denied" and not (
+        message == b"access" and response.get(b"status") == b"rejected"
+    ):
+        return False
+    if b"root_cert" not in response or b"signature" not in response:
+        raise ValueError("The enrollment denial has no owner proof")
+    verify_denial(response, invitation, identity)
+    return True
+
+
 @contextmanager
 def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
     """Keep an authenticated invitation request open until approval or cancellation."""
@@ -518,8 +531,7 @@ def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
             response = tunnel.record(channel)
             if response.get(b"m") == b"pending":
                 return None
-            if response.get(b"m") == b"denied":
-                verify_denial(response, invitation, identity)
+            if verified_enrollment_denial(response, invitation, identity):
                 raise InvitationDenied("The owner declined the request")
             if response.get(b"m") != b"access" or response.get(b"status") not in (b"approved", b"revoked"):
                 raise ValueError("The invitation request was refused")

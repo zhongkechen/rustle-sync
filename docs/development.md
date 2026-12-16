@@ -119,7 +119,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | --- | --- |
 | `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. There are currently no incremental cases here. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. This includes verifying a signed denial delivered over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -151,6 +151,19 @@ for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
 Only run trusted clients and adapters.
+
+### Advanced-share denial interoperability
+
+An explicit denial is authenticated separately from invitation transport. An
+invitation SRP session only proves possession of the invitation secret; it
+does not identify the owner. Rustle Sync verifies the pinned owner certificate
+and a signature bound to the share, invitation, and applicant before saving
+a definitive denial. This also applies to the compatibility response format.
+
+A Rustle owner can return its signed decision in the format understood by a
+Resilio Sync 3.1.3 applicant. A stock Resilio Sync 3.1.3 owner sends an
+unsigned rejection. A Rustle applicant does not save that as definitive
+denial. A timeout, disconnect, expiry, or missing request is not a denial.
 
 ### What a profile verifies
 
