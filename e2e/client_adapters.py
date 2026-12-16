@@ -1,41 +1,80 @@
 # SPDX-License-Identifier: MPL-2.0
 
 """Process control adapters; shared assertions live in sync_scenarios."""
-import json
+from contextlib import nullcontext, suppress
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 import secrets
 import subprocess
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, build_opener
 
 from sync_scenarios import progress, wait_for
 
 
 LOOPBACK = "127.0.0.1"
 HTTP = build_opener(ProxyHandler({}))
-FORMATS = {"ab": {"version": 2}, "gh": {"version": 4}, "def": {"encrypted": True}}
 
 
-class ProcessAdapter:
-    def __init__(self, command, role, root, peer_port, http_port):
-        self.command = command
+class AdapterHTTPError(RuntimeError):
+    """A status from a real management HTTP response (without its body)."""
+
+    def __init__(self, role, method, path, status):
+        self.status = status
+        super().__init__(f"{role}: {method} {path}: HTTP {status}")
+
+
+def mark_case_failed(endpoints):
+    for endpoint in endpoints:
+        # Optional diagnostics must not mask the original failure.
+        with suppress(Exception):
+            endpoint.mark_case_failed()
+
+
+@dataclass(frozen=True)
+class AdapterSpec:
+    adapter: type
+    options: dict
+
+    def make(self, *args, **kwargs):
+        node = self.adapter(*args, options=deepcopy(self.options), **kwargs)
+        node.spec = self
+        return node
+
+    def cli(self, *args):
+        return self.adapter.cli_command(deepcopy(self.options), *args)
+
+
+def cli_invocation(spec, *args):
+    return spec.cli(*args)
+
+
+class Adapter:
+    """Common in-process endpoint interface for shared black-box workflows."""
+
+    def __init__(self, role, root, peer_port, http_port, *,
+                 options=None, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):
+        self.options = dict(options or {})
         self.role = role
         self.root = Path(root).resolve()
         self.peer_port = peer_port
         self.http_port = http_port
         self.share = self.root / "share"
-        self.state = self.root / "state"
+        self._state = self.root / "state"
         self.log = self.root / "daemon.log"
         self.process = None
-        self.share.mkdir(parents=True)
-        self.state.mkdir()
+        self.api_key = api_key
+        self.config = dict(config or {})
+        self.serve_args = tuple(serve_args)
+        self.listen_host = listen_host
+        self.http_password = secrets.token_urlsafe(24) if api_key is not None else None
+        self.share.mkdir(parents=True, exist_ok=True)
+        self._state.mkdir(exist_ok=True)
 
-    def options(self):
-        return {
-            "host": LOOPBACK, "peer_port": self.peer_port, "http_port": self.http_port,
-            "state_dir": str(self.state), "share_dir": str(self.share),
-        }
+    @property
+    def state(self):
+        """Internal storage path for adapters that expose an on-disk contract."""
+        return self._state
 
     def start(self, timeout):
         progress(f"START node {self.role}")
@@ -68,8 +107,8 @@ class ProcessAdapter:
             ) from None
 
     def alive(self):
-        if self.process.poll() is not None:
-            raise RuntimeError(f"{self.role} exited with status {self.process.returncode}")
+        if self.process is None or self.process.poll() is not None:
+            raise RuntimeError(f"{self.role} is not running")
 
     def stop(self):
         if self.process is not None and self.process.poll() is None:
@@ -83,107 +122,33 @@ class ProcessAdapter:
                 self.process.wait()
             progress(f"STOPPED node {self.role} status={self.process.returncode}")
 
-    def launch_command(self):
-        raise NotImplementedError
-
-    def ready(self):
-        raise NotImplementedError
-
-
-class RustleAdapter(ProcessAdapter):
-    def __init__(self, *args, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):
-        super().__init__(*args)
-        self.api_key = api_key
-        self.config = dict(config or {})
-        self.serve_args = tuple(serve_args)
-        self.listen_host = listen_host
-        self.http_password = secrets.token_urlsafe(24) if api_key is not None else None
+    @classmethod
+    def suite_context(cls, options):
+        """Optional suite-scoped resources, entered once per class and options."""
+        return nullcontext()
 
     def launch_command(self):
-        config = self.root / "config.json"
-        config.write_text(json.dumps({
-            "directory_root": str(self.root), "folder_rescan_interval": 0.25,
-            "lan_discovery": False, "enable_dht": False, "enable_utp": False,
-            "use_upnp": False, "tunnel_protocols": ["tcp"],
-            **({"webui": {"login": "fixture", "password": self.http_password, "api_key": self.api_key}}
-               if self.api_key is not None else {}),
-            **self.config,
-        }), encoding="utf-8")
-        host = f"[{self.listen_host}]" if ":" in self.listen_host else self.listen_host
-        return [*self.command, "serve", "--config", str(config),
-                   "--storage", str(self.state), "--listen", f"{host}:{self.peer_port}",
-                   "--http", f"{LOOPBACK}:{self.http_port}", *self.serve_args]
+        raise NotImplementedError("This adapter does not expose daemon launch arguments")
+
+    @classmethod
+    def cli_command(cls, options, *args):
+        raise NotImplementedError("This adapter does not expose this CLI")
+
+    def control(self, action, /, **fields):
+        raise NotImplementedError(f"Adapter does not support {action}")
+
+    def mark_case_failed(self):
+        """Optional marker to retain local diagnostics during the next cleanup."""
 
     def http(self, method, path, payload=None):
-        url = f"http://{LOOPBACK}:{self.http_port}/api/v2/{path}"
-        body = None if payload is None else json.dumps(payload).encode()
-        headers = {"Content-Type": "application/json"}
-        if self.api_key is not None:
-            headers["X-Api-Key"] = self.api_key
-        req = Request(url, body, headers, method=method)
-        try:
-            with HTTP.open(req, timeout=3) as reply:
-                return json.load(reply)["data"]
-        except HTTPError as exc:
-            raise RuntimeError(f"{self.role}: {method} {path}: HTTP {exc.code}") from None
-
-    def ready(self):
-        self.alive()
-        try:
-            self.http("GET", "client")
-            return True
-        except (URLError, TimeoutError):
-            return False
-
-    def add(self, share_format, key=None):
-        payload = {"path": str(self.share), "force": True, "searchlan": False,
-                   "searchdht": False, "usetracker": False, "relay": False}
-        payload.update(FORMATS[share_format] if key is None else {"secret": key})
-        details = self.http("POST", "folders", payload)
-        result = {"id": details["id"]}
-        if key is None:
-            result.update(key=details["secret"], read_key=details["rosecret"])
-        return result
-
-    def connect(self, folder_id, other):
-        self.http("POST", f"folders/{quote(str(folder_id), safe='')}/knownhosts",
-                  {"host": LOOPBACK, "port": other.peer_port})
-
-    def control(self, action, /, **fields):
-        if action == "advanced_create":
-            return self.http("POST", "advanced", {"path": str(self.share)})
-        if action == "advanced_join":
-            return self.http("POST", "advanced", {
-                "path": str(self.share), "invite": fields["invite"],
-                "address": f'{fields["peer_host"]}:{fields["remote_port"]}',
-            })
-        path = f'advanced/{quote(str(fields["id"]), safe="")}'
-        if action == "advanced_state":
-            return self.http("GET", path)
-        if action == "advanced_invite":
-            return self.http("POST", path + "/invites", {})
-        if action == "advanced_pending":
-            return self.http("GET", path + "/requests")
-        if action == "advanced_set_member":
-            payload = {key: value for key, value in fields.items() if key != "id"}
-            return self.http("POST", path + "/members", payload)
-        raise ValueError("Unsupported advanced adapter action")
-
-
-class CommandAdapter(ProcessAdapter):
-    def launch_command(self):
-        return [*self.command, "start", json.dumps(self.options())]
-
-    def control(self, action, /, **fields):
-        result = subprocess.run([*self.command, action], cwd=self.root, text=True,
-                                input=json.dumps(self.options() | fields),
-                                capture_output=True, timeout=5)
-        if action == "ready" and result.returncode == 1:
-            return False
-        if result.returncode:
-            # Adapter output can contain generated keys; do not emit it to CI logs.
-            raise RuntimeError(f"{self.role}: adapter {action} exited {result.returncode}")
-        return True if action == "ready" else json.loads(result.stdout)
+        response = self.control("http", method=method, path=path, payload=payload)
+        if isinstance(response, dict):
+            if "data" in response and "http_error" not in response:
+                return response["data"]
+            status = response.get("http_error")
+            if "data" not in response and type(status) is int and 400 <= status <= 599:
+                raise AdapterHTTPError(self.role, method, path, status)
+        raise RuntimeError(f"{self.role}: adapter http did not return a valid response envelope")
 
     def ready(self):
         self.alive()
@@ -193,6 +158,12 @@ class CommandAdapter(ProcessAdapter):
         if key is None:
             return self.control("create", share_format=share_format)
         return self.control("join", share_format=share_format, key=key)
+
+    def after_approval(self, timeout):
+        """Optional member recovery before the common approval assertions."""
+
+    def rescan_read_only(self, folder_id):
+        self.control("rescan_read_only", id=folder_id)
 
     def connect(self, folder_id, other):
         self.control("connect", id=folder_id, peer_host=LOOPBACK, remote_port=other.peer_port)
