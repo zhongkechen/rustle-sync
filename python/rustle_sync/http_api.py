@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import socketserver
 import sqlite3
 import ssl
 import time
@@ -180,6 +181,12 @@ class ManagementServer(ThreadingHTTPServer):
         self._tls = tls
         super().__init__(address, ManagementHandler)
         self.cookie = f"GUID_{secrets.token_hex(8)}_{self.server_port}"
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
     def process_request(self, request, address):
         if not self._incoming.acquire(blocking=False):
@@ -521,6 +528,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 "sync_trash_ttl": node.sync_trash_ttl,
                 "use_upnp": bool(getattr(node, "use_upnp", False)),
                 "dht_port": int(getattr(node, "dht_port", 0)),
+                "udp_port": int(getattr(node, "udp_port", 0)),
                 "dht_nodes_count": node.dht.routing.size() if getattr(node, "dht", None) is not None else 0,
                 "dht_bootstrap_nodes": list(node.dht.bootstrap_nodes) if getattr(node, "dht", None) is not None else [],
                 "tunnel_compress_stream": bool(getattr(node, "tunnel_compress_stream", False)),

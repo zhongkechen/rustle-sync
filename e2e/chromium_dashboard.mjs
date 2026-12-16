@@ -10,8 +10,9 @@ const browser = spawn(chromium, [
     "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
     "--disable-background-networking", "--disable-component-update",
     "--no-first-run", "--no-default-browser-check", "--remote-debugging-pipe",
+    ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
     "--user-data-dir=" + profile, "--no-startup-window",
-], {stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], detached: true});
+], {stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], detached: process.platform !== "darwin"});
 const advanced = process.env.RUSTLE_ADVANCED_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_ADVANCED_BROWSER_CASE) : null;
 const roster = process.env.RUSTLE_PEER_BROWSER_CASE
@@ -417,8 +418,11 @@ try {
     process.exitCode = 1;
 } finally {
     if (browser.pid) {
-        try { process.kill(-browser.pid, "SIGKILL"); } catch (error) {
-            if (error.code !== "ESRCH") throw error;
+        try {
+            if (process.platform === "darwin") browser.kill("SIGKILL");
+            else process.kill(-browser.pid, "SIGKILL");
+        } catch (error) {
+            if (error.code !== "ESRCH" && error.code !== "EPERM") throw error;
         }
     }
     browser.stdio[3].destroy();

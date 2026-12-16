@@ -4,7 +4,7 @@ English | [简体中文](rustle-sync-hub.zh-CN.md)
 
 Run `rustle-sync hub` on a host that your sync nodes can reach. A Hub helps peers find each other and can relay traffic when they cannot connect directly. The [daemon](rustle-sync-daemon.md) still runs on each device that holds shared files. The Hub does not create folders or store copies of your files, and same-LAN or known-address sync can work without it.
 
-The Tracker and Relay limit connections, pending routes, stored discovery records, and output queues. The Relay protects an active registration from being replaced, but the legacy protocol does not authenticate claims on an unused peer ID. Restrict these services to trusted networks or a VPN rather than treating the limits as an access-control boundary.
+The Tracker and Relay limit connections, pending routes, stored discovery records, and output queues. The Relay protects an active registration from being replaced, but the legacy protocol does not authenticate claims on an unused peer ID. Restrict these services to trusted networks or a VPN rather than treating the limits as an access-control boundary. A raw UDP Tracker announcement may refresh an active registration from the same IP address, but only a stream registration can move it to a different address before it expires.
 
 ## Try it locally
 

@@ -716,6 +716,11 @@ def _tracker_record_size(buffer):
     return size + 4
 
 
+def _permits_registration(prior, incoming, *, datagram):
+    # A raw datagram cannot establish reachability at a new source address.
+    return not datagram or prior is None or prior == incoming
+
+
 def _normalize_local_addresses(msg):
     lengths = (4, 6, 16, 18)
     addr = msg.get(b"la")
@@ -852,7 +857,7 @@ class TrackerServer(BoundedTCPServer):
             return
         if not isinstance(msg, dict) or msg.get(b"m") != b"get_peers":
             return
-        reply, _ = self.handle_get_peers(msg, peer_addr[0], peer_addr[1], transport="utp")
+        reply, _ = self.handle_get_peers(msg, peer_addr[0], peer_addr[1], transport="utp", datagram=True)
         if reply is not None:
             datagram = _tracker_datagram(reply, _datagram_response_limit(len(data)))
             if datagram is not None:
@@ -907,7 +912,7 @@ class TrackerServer(BoundedTCPServer):
             if not bucket:
                 del self._shares[key]
 
-    def handle_get_peers(self, msg, remote_ip, remote_port, *, session=None, transport="tcp"):
+    def handle_get_peers(self, msg, remote_ip, remote_port, *, session=None, transport="tcp", datagram=False):
         peer_id = msg.get(b"peer")
         share = msg.get(b"share")
         if not isinstance(peer_id, bytes) or len(peer_id) != 20:
@@ -935,6 +940,9 @@ class TrackerServer(BoundedTCPServer):
             self._prune(share, now)
             bucket = self._shares.get(share)
             prev = bucket.get(peer_id) if bucket is not None else None
+            if not _permits_registration(prev.remote_ip if prev is not None else None,
+                                         remote_ip, datagram=datagram):
+                return None, []
             if ((bucket is None and len(self._shares) >= MAX_TRACKER_SHARES)
                     or (prev is None and self._record_count >= MAX_TRACKER_RECORDS)
                     or (prev is None and bucket is not None and len(bucket) >= MAX_TRACKER_PEERS)

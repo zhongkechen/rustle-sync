@@ -15,6 +15,7 @@ from sync_scenarios import wait_for
 
 from fixtures import DaemonTestCase
 from profiles import requires_version
+from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 
 def records(node, folder_id):
@@ -36,7 +37,7 @@ def exercise(target_command, fmt):
             (node.share / ".sync" / "StreamsList").write_text(name + "\n")
             parent = node.share / "parent"
             parent.write_bytes(b"file remains unchanged")
-            os.setxattr(parent, name, value)
+            setxattr(parent, name, value)
             status = parent.stat()
             expected = [b"xattr", status.st_dev, status.st_ino, sha1(value).digest()]
 
@@ -66,7 +67,7 @@ def exercise(target_command, fmt):
                 )
 
             node.stop()
-            os.removexattr(parent, name)
+            removexattr(parent, name)
 
             node.start(10)
             scan_with_probe(2)
@@ -93,7 +94,7 @@ def exercise_remount(command):
             (node.share / ".sync" / "StreamsList").write_text(name + "\n")
             parent = node.share / "parent"
             parent.write_bytes(b"original file")
-            os.setxattr(parent, name, b"original attribute")
+            setxattr(parent, name, b"original attribute")
             attribute_path = b"parent/" + name.encode()
 
             def stored_attribute():
@@ -118,7 +119,7 @@ def exercise_remount(command):
             assert stored_attribute() == (attribute_path, signed_entry, None), (
                 "remount inferred a deletion from the old root's attribute fingerprint"
             )
-            assert os.getxattr(parent, name) == b"original attribute"
+            assert getxattr(parent, name) == b"original attribute"
         finally:
             node.stop()
 
@@ -138,8 +139,8 @@ def exercise_local_copy(target_command, peer_command, *, remount):
             (root / ".sync" / "StreamsList").write_text(name + "\n")
 
         def complete(path):
-            return (path.is_file() and path.read_bytes() == payload and name in os.listxattr(path)
-                    and os.getxattr(path, name) == value)
+            return (path.is_file() and path.read_bytes() == payload and name in listxattr(path)
+                    and getxattr(path, name) == value)
 
         try:
             writer.start(10)
@@ -158,7 +159,7 @@ def exercise_local_copy(target_command, peer_command, *, remount):
                 (writer.share / "empty").touch()
                 wait_for("empty file", 15, (reader.share / "empty").is_file)
             source.write_bytes(payload)
-            os.setxattr(source, name, value)
+            setxattr(source, name, value)
             wait_for("initial signed attribute", 15, lambda: complete(replica))
             reader.stop()
             if remount:

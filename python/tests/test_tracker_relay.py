@@ -43,6 +43,15 @@ class TrackerRelayUnitTests(unittest.TestCase):
         self.assertEqual(_datagram_response_limit(100), 400)
         self.assertEqual(_datagram_response_limit(2048), 4096)
 
+    def test_tracker_address_change_policy_distinguishes_streams(self):
+        from rustle_sync.tracker import _permits_registration
+
+        first, second = "192.0.2.1", "192.0.2.2"
+        self.assertTrue(_permits_registration(None, first, datagram=True))
+        self.assertTrue(_permits_registration(first, first, datagram=True))
+        self.assertFalse(_permits_registration(first, second, datagram=True))
+        self.assertTrue(_permits_registration(first, second, datagram=False))
+
     def test_compact_addresses_and_endpoint_selection(self):
         self.assertEqual(decode_compact_addr(encode_compact_addr("192.0.2.10")), ("192.0.2.10", 0))
         self.assertEqual(decode_compact_addr(encode_compact_addr("192.0.2.10", 3838)), ("192.0.2.10", 3838))
