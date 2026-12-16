@@ -31,7 +31,23 @@ class AdvancedInviteConfigTests(DaemonTestCase):
                 [(raw,)] = db.execute("SELECT config FROM folders WHERE id=?", (fid,))
                 return json.loads(raw)
 
-        original = folder_config()
+        # The daemon may record the mount identity asynchronously on its
+        # first scan. It is not an invitation setting, but once bound it
+        # must match the real root and survive subsequent reads/restarts.
+        root = node.share.stat()
+        bound_identity = None
+
+        def user_config():
+            nonlocal bound_identity
+            config = folder_config()
+            if "root_identity" in config:
+                bound_identity = config.pop("root_identity")
+                self.assertEqual(bound_identity, [root.st_dev, root.st_ino])
+            else:
+                self.assertIsNone(bound_identity, "folder root identity was removed")
+            return config
+
+        original = user_config()
         self.assertEqual(original["name"], "Custom owner display name")
         self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])
 
@@ -45,6 +61,6 @@ class AdvancedInviteConfigTests(DaemonTestCase):
             self.assertEqual(parse_qs(urlsplit(link).fragment)["f"], [original["name"]])
             hosts = node.http("GET", f"folders/{fid}/knownhosts")["knownhosts"]
             self.assertEqual([f"{h['host']}:{h['port']}" for h in hosts], original["hosts"])
-            self.assertEqual(folder_config(), original, "invitation rewrote folder configuration")
+            self.assertEqual(user_config(), original, "invitation rewrote folder configuration")
 
         self.assertEqual(node.http("GET", f"folders/{fid}")["name"], original["name"])
