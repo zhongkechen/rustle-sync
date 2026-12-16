@@ -140,6 +140,51 @@ async function advancedWorkflow() {
     const waitRow = (container, role, refresh = false) => until("member role " + role,
         (refresh ? "document.querySelector('#advanced-refresh').click();" : "") +
         "!!document.querySelector(" + JSON.stringify("#advanced-" + container + " [data-member][data-role=" + role + "]") + ")");
+    if (advanced.ownerApi) {
+        // The peer supplies invitations and membership changes; all UI
+        // assertions below are on the target's member dashboard.
+        const peer = async (path, data) => {
+            const response = await fetch(advanced.ownerApi + path, data === undefined ? {} : {
+                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data),
+            });
+            if (!response.ok) throw new Error("Could not stage owner action: " + response.status);
+            return (await response.json()).data;
+        };
+        const {id} = await peer("", {path: advanced.ownerPath});
+        const {invite} = await peer("/" + id + "/invites", {});
+        const joinAsTarget = async path => {
+            await value("#advanced-mode", "join");
+            await value("#advanced-path", path);
+            await value("#advanced-invite-input", invite);
+            await value("#advanced-address", advanced.ownerAddress);
+            await click("#advanced-submit");
+            await waitRole("pending");
+            for (;;) {
+                const {requests} = await peer("/" + id + "/requests");
+                if (requests.length) return requests[0].id;
+                if (Date.now() >= deadline) throw new Error("Peer has no request to act on");
+                await sleep(100);
+            }
+        };
+        await go(url);
+        const member = await joinAsTarget(advanced.memberPath);
+        const act = (action, role) => peer("/" + id + "/members", {member, action, role});
+        await act("approve", "read");
+        await waitRole("read", true);
+        if (await evaluate("!document.querySelector('#advanced-owner').classList.contains('hidden')")) {
+            throw new Error("Member must not see owner actions");
+        }
+        await act("role", "write");
+        await waitRole("write", true);
+        await act("role", "read");
+        await waitRole("read", true);
+        await act("revoke");
+        await waitRole("revoked", true);
+        const denied = await joinAsTarget(advanced.deniedPath);
+        await peer("/" + id + "/members", {member: denied, action: "deny"});
+        await waitRole("denied", true);
+        return;
+    }
     await go(url);
     await value("#advanced-path", advanced.ownerPath);
     await click("#advanced-submit");
@@ -148,59 +193,31 @@ async function advancedWorkflow() {
     await until("invitation generated", "document.querySelector('#advanced-invite-output').value.length > 0");
     const invite = await evaluate("document.querySelector('#advanced-invite-output').value");
 
-    await go(advanced.memberUrl);
-    await value("#advanced-mode", "join");
-    await value("#advanced-path", advanced.memberPath);
-    await value("#advanced-invite-input", invite);
-    await value("#advanced-address", advanced.ownerAddress);
-    await click("#advanced-submit");
-    await waitRole("pending");
+    // Use the assisting member's API to stage applications. Only the
+    // target owner's dashboard is under test in this workflow.
+    const join = async path => {
+        const response = await fetch(advanced.memberApi, {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({path, invite, address: advanced.ownerAddress}),
+        });
+        if (!response.ok) throw new Error("Could not stage membership application: " + response.status);
+    };
 
-    await go(url);
+    await join(advanced.memberPath);
     await waitRow("requests", "pending", true);
     await click("#advanced-requests button[data-action=approve][data-role=read]");
     await waitRow("members", "read");
-    await go(advanced.memberUrl);
-    await waitRole("read", true);
-    if (await evaluate("!document.querySelector('#advanced-owner').classList.contains('hidden')")) {
-        throw new Error("Member must not see owner actions");
-    }
-
-    await go(url);
-    await waitRow("members", "read");
     await click("#advanced-members button[data-action=role][data-role=write]");
-    await waitRow("members", "write");
-    await go(advanced.memberUrl);
-    await waitRole("write", true);
-
-    await go(url);
     await waitRow("members", "write");
     await click("#advanced-members button[data-action=role][data-role=read]");
     await waitRow("members", "read");
-    await go(advanced.memberUrl);
-    await waitRole("read", true);
-
-    await go(url);
-    await waitRow("members", "read");
     await click("#advanced-members button[data-action=revoke]");
     await waitRow("members", "revoked");
-    await go(advanced.memberUrl);
-    await waitRole("revoked", true);
-    await value("#advanced-mode", "join");
-    await value("#advanced-path", advanced.deniedPath);
-    await value("#advanced-invite-input", invite);
-    await value("#advanced-address", advanced.ownerAddress);
-    await click("#advanced-submit");
-    await waitRole("pending");
-    await go(url);
+    await join(advanced.deniedPath);
     await waitRow("requests", "pending", true);
     await click("#advanced-requests button[data-action=deny]");
     await until("denied request removed", "!document.querySelector('#advanced-requests [data-member]')");
-    await go(advanced.memberUrl);
-    const deniedId = await evaluate("Array.from(document.querySelector('#advanced-shares').options)" +
-        ".find(option => option.textContent === " + JSON.stringify(advanced.deniedPath) + ").value");
-    await value("#advanced-shares", deniedId);
-    await waitRole("denied", true);
     if (acceptedDialogs !== 3) throw new Error("Promotion, revocation and denial must require confirmation");
 }
 
