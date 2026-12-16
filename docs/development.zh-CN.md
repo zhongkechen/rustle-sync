@@ -89,7 +89,7 @@ python3 -m unittest discover -s e2e/tests -v
 
 ### 选择测试范围
 
-矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
+矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 在 Linux 上运行 Python 与 Rust 的四种组合，在 macOS 上只运行 Rust → Python 和 Python → Rust 两组；macOS 上仍运行各实现的测试并构建 DMG。拒绝非法卷等只操作目标端的测试不受对端选择影响。
 
 用例只按指定的档位、功能和名称筛选，不能因选择某个端点命令而被移除。不要用 `supported_peers` 或实现名称隐藏失败。只需要 target 的用例可以不启动 peer。已选用例需要的操作如果不受支持，该用例须失败并保留在报告中。
 
@@ -119,7 +119,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
 
-可用 `--report-json /path/to/results.json` 记录选中的用例名、功能和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
+可用 `--report-json /path/to/results.json` 记录选中的用例名、功能、耗时和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
+Python 和 Rust CI 的 **Summary** 页面会为每个端到端任务展示此表；只要生成了报告，失败和未运行的用例也会列出。
 
 可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
