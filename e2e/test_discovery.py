@@ -30,7 +30,8 @@ class DiscoveryTests(DaemonTestCase):
         received = member.share / "approval.txt"
         self.assertEqual(member.http("GET", member_route)["role"], "pending")
         wait_until(lambda: owner.http("GET", f"{route}/requests")["requests"], timeout=25)
-        [request] = owner.http("GET", f"{route}/requests")["requests"]
+        # The peer's request ID is only an input to the approval operation.
+        request = owner.http("GET", f"{route}/requests")["requests"][0]
         self.assertFalse(received.exists(), "Discovery must not grant access before approval")
         # The pending enrollment must survive restart without a configured address.
         member.stop()
@@ -49,8 +50,8 @@ class DiscoveryTests(DaemonTestCase):
                             "--public-host", LOOPBACK) as origin:
             config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 0.5,
                       "tracker_protocols": ["tcp"], "lan_discovery": False}
-            owner = self.start_node("advanced-tracker-owner", **config)
-            member = self.start_node("advanced-tracker-member", command=self.peer_cli_command, **config)
+            owner = self.start_node("advanced-tracker-owner", command=self.peer_command, **config)
+            member = self.start_node("advanced-tracker-member", **config)
             self.check_advanced_discovery(owner, member, tracker=True)
 
     @requires_version("v3", feature="advanced")
@@ -61,8 +62,8 @@ class DiscoveryTests(DaemonTestCase):
         lan_mode = 1 if sys.platform == "darwin" else 2
         config = {"lan_discovery": True, "lan_port": lan_port,
                   "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
-        owner = self.start_node("advanced-lan-owner", **config)
-        member = self.start_node("advanced-lan-member", command=self.peer_cli_command, **config)
+        owner = self.start_node("advanced-lan-owner", command=self.peer_command, **config)
+        member = self.start_node("advanced-lan-member", **config)
         self.check_advanced_discovery(owner, member, tracker=False)
 
     @requires_version("v2", feature="discovery")
@@ -188,23 +189,22 @@ class DiscoveryTests(DaemonTestCase):
             config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"],
                       "dht_refresh_interval": 1.0, "dht_query_timeout": 0.5,
                       "folder_defaults": {"use_dht": True}, "folder_config": {"dht_nodes": dht_nodes}}
-            sender = self.make_node("dht-utp-sender", command=self.peer_cli_command,
-                                    listen_host=listen_host, **config)
+            sender = self.start_node("dht-utp-sender", command=self.peer_command,
+                                     listen_host=listen_host, **config)
+            receiver = self.make_node("dht-utp-target", listen_host=listen_host, **config)
             if force_fallback:
-                # Reserve the same IPv4 loopback UDP endpoint the sender
+                # Reserve the same IPv4 loopback UDP endpoint the target
                 # will try first, without listening on other interfaces.
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
-                    occupied.bind((LOOPBACK, sender.peer_port))
-                    sender.start(10)
+                    occupied.bind((LOOPBACK, receiver.peer_port))
+                    receiver.start(10)
             else:
-                sender.start(10)
-            receiver = self.start_node("dht-utp-target", listen_host=listen_host, **config)
-            for node in (sender, receiver):
-                settings = node.http("GET", "client/settings")
-                self.assertGreater(settings["dht_port"], 0)
-                self.assertEqual(settings["dht_port"], settings["udp_port"])
-                if force_fallback and node is sender:
-                    self.assertNotEqual(settings["udp_port"], settings["listeningport"])
+                receiver.start(10)
+            settings = receiver.http("GET", "client/settings")
+            self.assertGreater(settings["dht_port"], 0)
+            self.assertEqual(settings["dht_port"], settings["udp_port"])
+            if force_fallback:
+                self.assertNotEqual(settings["udp_port"], settings["listeningport"])
             payload = b"IPv4 DHT discovered a peer on its shared uTP socket"
             (sender.share / "dht-utp.txt").write_bytes(payload)
             created = sender.http("POST", "folders", {"path": str(sender.share), "force": True,

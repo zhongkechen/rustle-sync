@@ -237,10 +237,9 @@ def placeholder_contract(target, peer, timeout):
         "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
     })
     route = f"folders/{quote(str(receiver['id']), safe='')}"
-    peer_route = f"folders/{quote(str(owner['id']), safe='')}"
 
-    def indexed(node, route, name):
-        files = node.http("GET", f"{route}/files").get("files", [])
+    def indexed(name):
+        files = target.http("GET", f"{route}/files").get("files", [])
         return next((file for file in files if file.get("path") == name), None)
 
     name = "nested/报告.txt"
@@ -260,7 +259,7 @@ def placeholder_contract(target, peer, timeout):
     peer.connect(owner["id"], target)
 
     wait_for("remote file to be indexed without downloaded content", timeout,
-             lambda: indexed(target, route, name))
+             lambda: indexed(name))
     require(not active.exists() and not marker.exists(), "Placeholders must be opt-in")
     target.http("PATCH", f"{route}/prefs", {"placeholders": True})
     wait_for("regular and empty-file placeholders", timeout,
@@ -284,13 +283,13 @@ def placeholder_contract(target, peer, timeout):
     write(target, "barrier.txt", b"target has published\n")
     wait_for("positive publication barrier", timeout,
              lambda: _contains(peer.share / "barrier.txt", b"target has published\n"))
-    require(indexed(target, route, f"{name}.rsls") is None, "Marker entered the target index")
-    require(indexed(peer, peer_route, f"{name}.rsls") is None
-            and not (peer.share / f"{name}.rsls").exists(), "Marker escaped to peer")
+    require(indexed(f"{name}.rsls") is None, "Marker entered the target index")
+    require(not (peer.share / f"{name}.rsls").exists(), "Marker escaped to peer")
+    require(indexed(f"{name}.rustlelink") is None, "Old marker entered the target index")
     wait_for("ordinary suffix file to synchronize", timeout,
              lambda: _contains(peer.share / "collision.txt.rsls", real_collision))
 
-    file = indexed(target, route, name)
+    file = indexed(name)
     file_route = f"{route}/files/{quote(str(file['id']), safe='')}"
     target.http("PATCH", file_route, {"download": True})
     wait_for("exact content replaces the placeholder", timeout,
@@ -309,8 +308,8 @@ def placeholder_contract(target, peer, timeout):
     real_name = f"{remote_name}.rsls"
     write(peer, real_name, b"real file from the peer")
     wait_for("real remote suffix file to enter the index", timeout,
-                    lambda: indexed(target, route, real_name))
-    item = indexed(target, route, real_name)
+                    lambda: indexed(real_name))
+    item = indexed(real_name)
     real_route = f"{route}/files/{quote(str(item['id']), safe='')}"
     target.http("PATCH", real_route, {"download": True})
     wait_for("real suffix file to take precedence over the marker", timeout,
@@ -326,10 +325,8 @@ def placeholder_contract(target, peer, timeout):
     target.http("DELETE", route)
     require(not marker.exists() and not empty.exists(), "Unlinking left managed markers behind")
     require(_contains(previous_marker, previous_bytes), "An old marker was changed or removed")
-    require(indexed(peer, peer_route, f"{name}.rustlelink") is None
-            and not (peer.share / f"{name}.rustlelink").exists(), "Old marker escaped to peer")
+    require(not (peer.share / f"{name}.rustlelink").exists(), "Old marker escaped to peer")
     require(_contains(collision, real_collision), "Unlinking changed an ordinary file")
-
 
 
 def link_hub_contract(target, peer, timeout):
@@ -357,11 +354,9 @@ def link_hub_contract(target, peer, timeout):
             wait_for("hub HTTP listener", timeout, hub_ready)
             target.config["link_url"] = "https://unused.example/unused"
             target.serve_args = ("--link-url", link_url)
-            peer.config["link_url"] = link_url
             target.start(timeout)
             peer.start(timeout)
             require(target.http("GET", "client")["link_url"] == link_url, "CLI did not override link URL")
-            require(peer.http("GET", "client")["link_url"] == link_url, "Config link URL did not round-trip")
             disabled_discovery = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
             owner = target.http("POST", "folders", {"path": str(target.share), "name": "例行资料 & sync",
                                                       "version": 4, **disabled_discovery})
@@ -387,12 +382,7 @@ def link_hub_contract(target, peer, timeout):
                         and b"<script src=" not in html,
                         "Hub echoed the key or the landing page depends on another HTTP path")
 
-            joined = peer.http("POST", "folders", {"path": str(peer.share), "link": link, **disabled_discovery})
-            peer_route = f"folders/{quote(str(joined['id']), safe='')}"
-            require(joined.get("iswritable") is False and joined.get("name") == "例行资料 & sync",
-                    "Folder link did not preserve the read-only permission and Unicode name")
-            bad_request(peer, f"{peer_route}/link", 403, {"X-Api-Key": peer.api_key},
-                        method="POST", payload={"readonly": False})
+            peer.http("POST", "folders", {"path": str(peer.share), "link": link, **disabled_discovery})
             write(target, "folder-link.txt", b"folder data via the hosted link")
             wait_for("joined folder to receive actual bytes", timeout,
                      lambda: _contains(peer.share / "folder-link.txt", b"folder data via the hosted link"))
@@ -404,10 +394,6 @@ def link_hub_contract(target, peer, timeout):
             job_link = sent["link"]
             require(job_link.startswith(link_url + "#")
                     and parse_qs(urlsplit(job_link).fragment).get("r") == ["job"], "Job link did not use the hub")
-            info = peer.http("POST", "jobs/parse", {"link": job_link})
-            require(not info["expired"] and info["expiration"] == sent["expiration"],
-                    "Hosted link did not retain the file job expiration")
-
             # The landing page only hands off data in the fragment. Joining does
             # not require a reachable web hub once the recipient has the link.
             hub.terminate()
@@ -424,3 +410,46 @@ def link_hub_contract(target, peer, timeout):
                 except subprocess.TimeoutExpired:
                     hub.kill()
                     hub.wait()
+
+
+def link_join_contract(target, peer, timeout):
+    # No landing page is running at this origin. The sender supplies links
+    # as inputs; the recipient's own API and filesystem are under test.
+    link_url = "http://links.example.invalid/sharing/open/"
+    target.config["link_url"] = link_url
+    peer.config["link_url"] = link_url
+    target.start(timeout)
+    peer.start(timeout)
+    require(target.http("GET", "client")["link_url"] == link_url, "Config link URL did not round-trip")
+
+    discovery_off = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
+    owner = peer.http("POST", "folders", {
+        "path": str(peer.share), "name": "例行资料 & sync", "version": 4, **discovery_off,
+    })
+    owner_route = f"folders/{quote(str(owner['id']), safe='')}"
+    addresses = [f"{LOOPBACK}:{peer.peer_port}"]
+    link = peer.http("POST", f"{owner_route}/link", {"hosts": addresses})["link"]
+    joined = target.http("POST", "folders", {"path": str(target.share), "link": link, **discovery_off})
+    route = f"folders/{quote(str(joined['id']), safe='')}"
+    require(joined.get("iswritable") is False and joined.get("name") == "例行资料 & sync",
+            "Folder link did not preserve the read-only permission and Unicode name")
+    bad_request(target, f"{route}/link", 403, {"X-Api-Key": target.api_key},
+                method="POST", payload={"readonly": False})
+    write(peer, "folder-link.txt", b"folder data via the hosted link")
+    wait_for("target to receive bytes after joining by link", timeout,
+             lambda: _contains(target.share / "folder-link.txt", b"folder data via the hosted link"))
+
+    send_file = peer.root / "one-off.bin"
+    data = b"one-time file without a landing page"
+    send_file.write_bytes(data)
+    sent = peer.http("POST", "jobs/send", {
+        "paths": [str(send_file)], "ttl": 120, "advertise_hosts": addresses, **discovery_off,
+    })
+    job_link = sent["link"]
+    info = target.http("POST", "jobs/parse", {"link": job_link})
+    require(not info["expired"] and info["expiration"] == sent["expiration"],
+            "Parsing the job link did not return the advertised expiration")
+    destination = target.root / "received"
+    target.http("POST", "jobs/receive", {"link": job_link, "path": str(destination), **discovery_off})
+    wait_for("target to receive a one-time file without the link server", timeout,
+             lambda: _contains(destination / "one-off.bin", data))

@@ -11,7 +11,7 @@ from sync_scenarios import wait_for
 
 class InvitationLifecycleTests(DaemonTestCase):
     @requires_version("v3", feature="advanced")
-    def test_advanced_invitation_expiry_and_revocation_survive_handoff(self):
+    def test_advanced_invitation_expiry_and_revocation_survive_restart(self):
         owner = self.start_node("lifecycle-owner")
         fid = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
         route = f"advanced/{fid}/invites"
@@ -42,16 +42,14 @@ class InvitationLifecycleTests(DaemonTestCase):
         self.assertIn(wire_route, persisted[b"invites"])
         self.assertNotEqual(public_id, wire_route)
         self.assertNotEqual(public_id, persisted[b"invites"][wire_route])
-        owner = self.peer_command.make(owner.role, owner.root, owner.peer_port, owner.http_port)
-        self.addCleanup(owner.stop)
         owner.start(10)
         self.assertEqual(active(), {retained["id"]: retained["expires_at"]})
 
-        applicant = self.start_node("lifecycle-applicant")
-        joined = applicant.http("POST", "advanced", {
+        applicant = self.start_node("lifecycle-applicant", command=self.peer_command)
+        applicant.http("POST", "advanced", {
             "path": str(applicant.share), "invite": retained["invite"],
             "address": f"{LOOPBACK}:{owner.peer_port}",
-        })["id"]
+        })
         requests_route = f"advanced/{fid}/requests"
         wait_for("ordinary request using the active invitation", 20,
                  lambda: owner.http("GET", requests_route)["requests"])
@@ -59,11 +57,17 @@ class InvitationLifecycleTests(DaemonTestCase):
         owner.http("POST", f"advanced/{fid}/members", {
             "member": request["id"], "action": "approve", "role": "read",
         })
-        wait_for("ordinary member approval", 20,
-                 lambda: applicant.http("GET", f"advanced/{joined}")["role"] == "read")
+
+        def publish(name, payload):
+            (owner.share / name).write_bytes(payload)
+            received = applicant.share / name
+            wait_for(f"owner serves approved member: {name}", 20,
+                     lambda: received.is_file() and received.read_bytes() == payload)
+
+        publish("before-revocation.dat", b"approved member before invitation revocation")
         owner.http("DELETE", f"{route}/{retained['id']}")
         self.assertEqual(active(), {})
-        self.assertEqual(applicant.http("GET", f"advanced/{joined}")["role"], "read")
+        publish("after-revocation.dat", b"approved member after invitation revocation")
 
     @requires_version("rustle", feature="advanced")
     def test_owner_redelivers_signed_denial_on_new_substream(self):

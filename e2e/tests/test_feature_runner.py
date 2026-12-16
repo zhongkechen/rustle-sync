@@ -82,9 +82,11 @@ class FeatureRunnerTests(unittest.TestCase):
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_background_bidirectional_updates_large_file_and_delete",
             "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
+            "test_daemon_g_to_g_bidirectional_sync",
+            "test_daemon_h_receives_without_publishing_local_edits",
+            "test_unreadable_source_is_not_published_when_target_cannot_read_it",
         ):
             self.assertIn(case, baseline)
-        self.assertIn("test_daemon_g_to_g_and_h_bidirectional_sync", baseline)
         self.assertLess(baseline, extended)
         rustle = self.list_cases("--profile", "rustle")
         self.assertLess(extended, rustle)
@@ -94,6 +96,13 @@ class FeatureRunnerTests(unittest.TestCase):
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
             "test_dht_only_discovery_transfers_without_known_hosts",
+            "link_join_contract",
+            "test_advanced_reader_uses_second_known_host_after_restart",
+            "test_advanced_member_pending_and_revoked_survive_restart",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_lifecycle",
+            "test_master_link_disconnected_target_does_not_create_local_directory",
+            "test_receive_job_management_and_file_retention_after_restart",
         ):
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)

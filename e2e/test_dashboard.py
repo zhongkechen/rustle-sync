@@ -296,8 +296,18 @@ class DashboardTests(DaemonTestCase):
     @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
     @requires_version("v3", feature="advanced")
     def test_headless_chromium_advanced_share_membership_lifecycle(self):
-        owner = self.start_node("advanced-owner", folder_rescan_interval=0.25)
-        member = self.start_node("advanced-member", command=self.peer_cli_command, folder_rescan_interval=0.25)
+        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=False)
+
+    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
+    @requires_version("v3", feature="advanced")
+    def test_headless_chromium_advanced_share_member_lifecycle(self):
+        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True)
+
+    def check_headless_chromium_advanced_share_membership_lifecycle(self, *, peer_owns):
+        owner = self.start_node("advanced-owner", command=self.peer_cli_command if peer_owns else None,
+                                folder_rescan_interval=0.25)
+        member = self.start_node("advanced-member", command=None if peer_owns else self.peer_cli_command,
+                                 folder_rescan_interval=0.25)
         profile = self.root / "advanced_chrome_profile"
         profile.mkdir()
         deny_path = self.root / "denied_join"
@@ -306,20 +316,26 @@ class DashboardTests(DaemonTestCase):
             "ownerPath": str(owner.share),
             "deniedPath": str(deny_path),
             "memberPath": str(member.share),
-            "memberUrl": f"http://{LOOPBACK}:{member.http_port}/gui/",
+            "memberApi": f"http://{LOOPBACK}:{member.http_port}/api/v2/advanced",
             "ownerAddress": f"{LOOPBACK}:{owner.peer_port}",
         }
+        if peer_owns:
+            settings["ownerApi"] = f"http://{LOOPBACK}:{owner.http_port}/api/v2/advanced"
+        target = member if peer_owns else owner
         env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
                "XDG_CACHE_HOME": str(profile), "RUSTLE_ADVANCED_BROWSER_CASE": json.dumps(settings)}
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             _find_chromium(), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
+             _find_chromium(), str(profile), f"http://{LOOPBACK}:{target.http_port}/gui/"],
             capture_output=True, text=True, timeout=85, env=env,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
+        if peer_owns:
+            member_shares = member.http("GET", "advanced")["shares"]
+            self.assertEqual({item["role"] for item in member_shares}, {"revoked", "denied"})
+            self.assertFalse(list(deny_path.iterdir()))
+            return
         [owner_share] = owner.http("GET", "advanced")["shares"]
         [enrolled] = owner.http("GET", f"advanced/{owner_share['id']}/members")["members"]
         self.assertEqual(enrolled["role"], "revoked")
-        member_shares = member.http("GET", "advanced")["shares"]
-        self.assertEqual({item["role"] for item in member_shares}, {"revoked", "denied"})
         self.assertFalse(list(deny_path.iterdir()))

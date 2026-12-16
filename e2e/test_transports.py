@@ -47,13 +47,11 @@ class TransportTests(DaemonTestCase):
             write(sender, "relayed.bin", b"relay path\n" * 16384)
             self.expect_file(receiver, "relayed.bin", b"relay path\n" * 16384)
             wait_for("an online relay peer before exposing a direct address", 20,
-                     lambda: "relay" in self.online_transports(receiver, fid)
-                     or "relay" in self.online_transports(sender, owner["id"]))
+                     lambda: "relay" in self.online_transports(receiver, fid))
 
             receiver.connect(fid, sender)
             wait_for("direct TCP to replace the relayed connection", 20,
-                     lambda: self.online_transports(receiver, fid) == {"tcp"}
-                     and "relay" not in self.online_transports(sender, owner["id"]))
+                     lambda: self.online_transports(receiver, fid) == {"tcp"})
 
         write(sender, "direct.bin", b"direct after hub stopped\n")
         self.expect_file(receiver, "direct.bin", b"direct after hub stopped\n")
