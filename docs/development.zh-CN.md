@@ -103,27 +103,28 @@ python3 -m unittest discover -s e2e/tests -v
 | `v3` | Resilio Sync 3.1.3 Personal（个人版）授权下可用、但 `v2` 基线不可用的功能，例如个人版可用的高级共享、设备关联（M）和选择性同步。基础 G/G、G/H 同步归入 v2，并不代表 SHA-256 DHT 发现或一次性链接也已覆盖。组合用例按全部能力都可用的最早档位归类；档位不等于外部适配覆盖。选择 `v3` 也会同时运行全部 `v2` 用例。 |
 | `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。目前本级没有新增用例。选择 `rustle` 或 `all` 仍包含 `v2` 和 `v3` 的用例。 |
 
-先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target-adapter` 与 `--peer-adapter` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
+先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换两端的适配器类及对应选项可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
 ```sh
 python3 e2e/run.py --profile all --feature recovery --list
-adapter() {
-  PYTHONPATH="$PWD/e2e" python3 -c 'import shlex, sys; from client_adapters import rustle_command; print(shlex.join(rustle_command(sys.argv[1:])))' "$@"
+adapter_options() {
+  python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}))' "$@"
 }
-py="$(adapter "$PWD/.venv/bin/rustle-sync")"
-rs="$(adapter "$PWD/rust/target/debug/rustle-sync")"
-python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$rs" --peer-adapter "$py"
-python3 e2e/run.py --profile v3 --target-adapter "$py" --peer-adapter "$rs"
-python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$rs" --peer-adapter "$py"
+adapter=rustle_adapter:RustleAdapter
+py="$(adapter_options "$PWD/.venv/bin/rustle-sync")"
+rs="$(adapter_options "$PWD/rust/target/debug/rustle-sync")"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
+python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$py" --peer-options "$rs"
+python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
 ```
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
 
 可用 `--report-json /path/to/results.json` 记录选中的用例名、功能和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
 
-可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。`--adapter-timeout` 限制单次适配器动作进程的运行时间（默认 5 秒）。
+可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。`--adapter-timeout` 指定支持该选项的适配器控制操作超时（默认 5 秒）。
 
-随仓库提供的命令适配器使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
+随仓库提供的 RustleAdapter使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
 
 ### 测试覆盖范围
 
@@ -144,34 +145,32 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$rs" 
 
 验证发现、中继或恢复时，应确认实际使用的传输路径。广域网、NAT 和第三方客户端的兼容性需要单独测试。
 
-### 外部适配器
+### 适配器类
 
-用 `--target-adapter` 和 `--peer-adapter` 分别传入两个命令适配器。可选择随仓库提供的
-[Rustle Sync 命令适配器](../e2e/rustle_command.py)，也可传入自定义适配器。
-所有适配器共用一套前台进程和动作协议，包括三节点续传、守护进程工作流和本地契约。
-外部适配器无需实现所有操作，但已选用例需要的操作如果缺失，该用例会失败。
-需要缩小测试范围时显式使用档位、`--feature` 或 `--case`；`--list` 不因适配器不同而改变。
+用 `--target-adapter module:Class` 和 `--peer-adapter module:Class`
+选择可信的适配器类，通过 `--target-options` 和 `--peer-options` 传入各自的 JSON 对象。
+仓库提供 `rustle_adapter:RustleAdapter`，其 `command` 选项是实际 Rustle Sync CLI
+的参数数组。外部模块可通过 `PYTHONPATH` 加载；只加载可信代码。
 
-每个动作启动一个新进程，首个参数是动作名。节点动作都接收
-`host`、`peer_port`、`http_port`、`state_dir`、`share_dir`。
-`start` 将 JSON 作为单独的参数传入；其他节点动作从标准输入读 JSON，
-除特别说明外返回 JSON。可选的 `start_options_file` 指向私有 JSON 文件，
-包含配置守护进程所需的 `listen_host`、`config`、`serve_args`、`api_key` 和
-`http_password`。不要把凭据或响应体写入诊断输出。不支持的动作须返回非零退出码。
+适配器继承 `client_adapters.Adapter`，收到角色、用例目录、端口和各自的配置。
+运行器在进程内调用 `start(timeout)`、`stop()`、`alive()` 和
+`control(action, **fields)`。适配器可启动真实守护进程，也可用
+`cli_command(options, *args)` 支持需要运行实际客户端 CLI 的测试。选中的操作
+不受支持时，用例失败而不是从列表中移除。
 
 | 动作 | 附加输入 | 结果 |
 | --- | --- | --- |
-| `start` | 无 | 在前台运行，建议用 `exec`。绑定分配的回环端口，使用指定的临时目录，关闭外部发现，允许直连 TCP，收到 SIGTERM 后退出。重启复用原端口和目录。 |
-| `ready` | 无 | 控制与对端监听均就绪时退出码为 0，尚未就绪时为 1，出错时为其他非零值。 |
 | `create` | `share_format`（`ab`、`def` 或 `gh`） | 在 `share_dir` 创建共享并返回 `{"id":"local-folder-id","key":"read-write-key","read_key":"read-only-key"}`。只有只读用例要求返回 `read_key`。 |
 | `join` | `share_format`、`key` | 在 `share_dir` 使用给定密钥加入共享，返回 `{"id":"local-folder-id"}`。 |
 | `connect` | 本地 `id`、`peer_host`、`remote_port` | 持久化该共享的对端地址后返回 `{}`。 |
 | `rescan_read_only` | 本地 `id` | 验证共享登记为只读，触发重扫并返回 `{}`。 |
 | `http` | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 状态码}`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
-| `exec` | CLI 参数逐个放在 `exec` 之后；不带节点 JSON | 用继承的环境和标准流运行真实 CLI 或 Hub，保留退出码，并允许终止长期进程。 |
 
 
-使用临时身份和测试密钥。密钥和邀请只通过标准输入传给适配器，避免出现在命令参数和日志中。测试程序不打印适配器响应，但守护进程日志可能含有测试细节。排查时使用 `--logs /private/directory`，私有适配器及其调用方式保存在仓库外。
+使用临时身份和测试密钥，不要记录密钥或邀请链接。使用 `--logs /private/directory` 检查本地守护进程日志。
+
+适配器可用 `suite_context(options)` 管理整套测试的资源，或用
+`after_approval(timeout)` 在共用角色与文件断言之前处理客户端的生命周期动作。
 
 #### 高级共享成员操作
 
@@ -190,7 +189,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$rs" 
 
 [profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
-请把仓库外的 `--fixture-module` 钩子迁移到命令适配器。runner 按角色创建端点，
+请把仓库外的 `--fixture-module` 钩子迁移到适配器类。runner 按角色创建端点，
 包括续传的两个来源。若只验证对端创建的共享，可用 `--case "*-peer-creates"`。
 两个高级共享拒绝用例都保留：所有者必须实际发出明确拒绝，申请端必须持久保留
 `denied` 状态。不要把私有客户端、适配器实现、调用方式或日志放进公共仓库。
@@ -227,7 +226,7 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 互补分片恢复用例使用真实下载中断后保存的签名元数据。在两个停机来源上分别准备偶数片和奇数片，保持原始发布端离线。被测端收到一半后重启，仅从另一个来源补齐文件，再次重启后仍应报告 100%。
 
-例如 `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$rs" --peer-adapter "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
+例如 `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
 
 ### 双向切换验收清单
 

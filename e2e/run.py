@@ -4,15 +4,18 @@
 """Run E2E features against selected target and peer implementations."""
 
 import argparse
+from contextlib import ExitStack
+from copy import deepcopy
 import faulthandler
 from fnmatch import fnmatchcase
+from importlib import import_module
+import json
 from pathlib import Path
 import sys
 import time
 import unittest
 
-from client_adapters import adapter_timeout
-from compat import command_prefix
+from client_adapters import Adapter, AdapterSpec, adapter_timeout
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
 from reporting import CaseReport, result_type
@@ -72,7 +75,7 @@ def main(argv=None):
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
     parser.add_argument("--adapter-timeout", type=float, default=5,
-                        help="Seconds allowed per adapter action command")
+                        help="Seconds available to adapters for bounded control actions")
     parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
@@ -80,7 +83,10 @@ def main(argv=None):
     parser.add_argument("--report-json", type=Path, metavar="FILE",
                         help="Write selected cases and observed outcomes (no endpoint logs)")
     for role in ("target", "peer"):
-        parser.add_argument(f"--{role}-adapter", help=f"Explicit {role} adapter command; required to run tests")
+        parser.add_argument(f"--{role}-adapter", metavar="MODULE:CLASS",
+                            help=f"Explicit {role} adapter class; required to run tests")
+        parser.add_argument(f"--{role}-options", metavar="JSON", default="{}",
+                            help=f"JSON options for the {role} adapter")
     args = parser.parse_args(argv)
     if not 0 < args.quiet_time <= args.timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
@@ -119,10 +125,18 @@ def main(argv=None):
         if adapter is None:
             parser.error(f"--{role}-adapter is required to run tests")
         try:
-            command = command_prefix(adapter)
-        except ValueError as error:
+            module, sep, name = adapter.partition(":")
+            if not sep or not module or not name.isidentifier():
+                raise ValueError("adapter must be MODULE:CLASS")
+            adapter_class = getattr(import_module(module), name)
+            if not isinstance(adapter_class, type) or not issubclass(adapter_class, Adapter):
+                raise ValueError("class must implement Adapter")
+            options = json.loads(getattr(args, role + "_options"))
+            if not isinstance(options, dict):
+                raise ValueError("adapter options must be a JSON object")
+        except (ImportError, AttributeError, ValueError) as error:
             parser.error(f"{role}: {error}")
-        specs.append((role, tuple(command)))
+        specs.append((role, AdapterSpec(adapter_class, options)))
     if args.logs:
         args.logs.mkdir(parents=True, exist_ok=True)
 
@@ -148,7 +162,13 @@ def main(argv=None):
     token = adapter_timeout.set(args.adapter_timeout)
     try:
         runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
-        result = runner.run(selected)
+        with ExitStack() as suite:
+            entered = []
+            for _, spec in specs:
+                if spec not in entered:
+                    suite.enter_context(spec.adapter.suite_context(deepcopy(spec.options)))
+                    entered.append(spec)
+            result = runner.run(selected)
     finally:
         adapter_timeout.reset(token)
         if report is not None:

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
-    from client_adapters import CommandAdapter, adapter_timeout
+    from client_adapters import Adapter, adapter_timeout
     from disk_contract import decode, encode
     from fixtures import DaemonTestCase
     import run as runner
@@ -119,22 +119,24 @@ class FeatureRunnerTests(unittest.TestCase):
                 launches = {}
 
                 def record_start(node, timeout):
-                    launches[node.role] = node.command
+                    launches[node.role] = node.options["command"]
                     # Inspect routing before making any claims about daemon behavior.
                     if len(launches) == len(expected):
                         raise RuntimeError("captured daemon commands")
 
                 output = StringIO()
-                with patch.object(CommandAdapter, "start", record_start), redirect_stderr(output), \
+                with patch.object(Adapter, "start", record_start), redirect_stderr(output), \
                         patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
-                    result = main(["--target-adapter", target[0], "--peer-adapter", peer[0], "--case", name])
+                    result = main(["--target-adapter", "rustle_adapter:RustleAdapter", "--target-options", json.dumps({"command": target}),
+                                   "--peer-adapter", "rustle_adapter:RustleAdapter", "--peer-options", json.dumps({"command": peer}),
+                                   "--case", name])
                 self.assertEqual(result, 1)
                 self.assertIn("captured daemon commands", output.getvalue())
-                self.assertEqual(launches, {role: tuple(command)
+                self.assertEqual(launches, {role: command
                                             for role, command in expected.items()})
 
     def test_execution_requires_both_adapters(self):
-        for args, missing in (([], "target"), (["--target-adapter", "unused"], "peer")):
+        for args, missing in (([], "target"), (["--target-adapter", "rustle_adapter:RustleAdapter"], "peer")):
             with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
                 main(args)
             self.assertEqual(error.exception.code, 2)
@@ -145,8 +147,8 @@ class FeatureRunnerTests(unittest.TestCase):
             self.assertEqual(adapter_timeout.get(), 35)
             raise RuntimeError("captured timeout")
 
-        with patch.object(CommandAdapter, "start", check), redirect_stderr(StringIO()) as output:
-            self.assertEqual(main(["--target-adapter", "unused", "--peer-adapter", "unused",
+        with patch.object(Adapter, "start", check), redirect_stderr(StringIO()) as output:
+            self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter", "--peer-adapter", "rustle_adapter:RustleAdapter",
                                    "--adapter-timeout", "35", "--case", "direct-tcp-known-peer"]), 1)
             self.assertIn("captured timeout", output.getvalue())
         self.assertEqual(adapter_timeout.get(), 5)
@@ -162,10 +164,10 @@ class FeatureRunnerTests(unittest.TestCase):
             wait_for("sample readiness", 1, lambda: True)
             self.fail("intentional failure")
 
-        args = ["--target-adapter", "native-command", "--peer-adapter", "external", "--case", "ab-file-mtime-peer-creates"]
+        args = ["--target-adapter", "rustle_adapter:RustleAdapter", "--peer-adapter", "rustle_adapter:RustleAdapter", "--case", "ab-file-mtime-peer-creates"]
         for flags in ([], ["--verbose"]):
             output = StringIO()
-            with patch.object(CommandAdapter, "start", start), redirect_stderr(output), \
+            with patch.object(Adapter, "start", start), redirect_stderr(output), \
                     patch("run.faulthandler") as watchdog:
                 self.assertEqual(main(args + flags), 1)
             log = output.getvalue()
@@ -193,7 +195,7 @@ class FeatureRunnerTests(unittest.TestCase):
         with TemporaryDirectory() as root, redirect_stderr(StringIO()), patch("run.faulthandler"):
             path = Path(root) / "report.json"
             for flags in ([], ["--verbose"]):
-                args = ["--target-adapter", "native-command", "--peer-adapter", "external", "--report-json", str(path)]
+                args = ["--target-adapter", "rustle_adapter:RustleAdapter", "--peer-adapter", "rustle_adapter:RustleAdapter", "--report-json", str(path)]
                 for name in outcomes:
                     args += ["--case", name]
                 methods = {f"test_{name}": run_case for name in cases}
@@ -207,7 +209,9 @@ class FeatureRunnerTests(unittest.TestCase):
     def test_missing_adapter_is_reported_as_an_error_not_filtered(self):
         with TemporaryDirectory() as root, redirect_stderr(StringIO()) as output:
             path = Path(root) / "report.json"
-            self.assertEqual(main(["--target-adapter", str(Path(root) / "missing"), "--peer-adapter", "unused",
+            self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                                   "--target-options", json.dumps({"command": [str(Path(root) / "missing")]}),
+                                   "--peer-adapter", "rustle_adapter:RustleAdapter",
                                    "--case", "advanced-target-denies",
                                    "--report-json", str(path)]), 1)
             self.assertIn("missing", output.getvalue())

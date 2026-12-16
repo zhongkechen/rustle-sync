@@ -126,14 +126,15 @@ for a smoke test, or pair different builds to check for regressions.
 
 ```sh
 python3 e2e/run.py --profile all --feature recovery --list
-adapter() {
-  PYTHONPATH="$PWD/e2e" python3 -c 'import shlex, sys; from client_adapters import rustle_command; print(shlex.join(rustle_command(sys.argv[1:])))' "$@"
+adapter_options() {
+  python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}))' "$@"
 }
-py="$(adapter "$PWD/.venv/bin/rustle-sync")"
-rs="$(adapter "$PWD/rust/target/debug/rustle-sync")"
-python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$rs" --peer-adapter "$py"
-python3 e2e/run.py --profile v3 --target-adapter "$py" --peer-adapter "$rs"
-python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$rs" --peer-adapter "$py"
+adapter=rustle_adapter:RustleAdapter
+py="$(adapter_options "$PWD/.venv/bin/rustle-sync")"
+rs="$(adapter_options "$PWD/rust/target/debug/rustle-sync")"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
+python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$py" --peer-options "$rs"
+python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
 ```
 
 Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
@@ -145,9 +146,9 @@ Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. `--timeout` sets
 the wait per readiness or transfer check. `--quiet-time` controls how long
 to watch for an unwanted transfer. Use `--adapter-timeout` to bound each
-adapter action subprocess (default 5 seconds).
+adapter control timeout (default 5 seconds) for adapters that use it.
 
-The bundled command adapter uses the public `serve` flags and REST endpoints
+The bundled RustleAdapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
@@ -202,42 +203,37 @@ installed wheel.
 Check the actual transport used when testing discovery, relays or recovery.
 Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
-### External adapters
+### Adapter classes
 
-Pass both `--target-adapter` and `--peer-adapter` explicitly. Use the bundled
-[Rustle Sync command adapter](../e2e/rustle_command.py) or supply your own commands.
-All adapters use the same foreground process and action protocol, including three-node
-recovery, daemon workflows and local contracts. External adapters are not required
-to implement every operation, but a selected case that uses a missing operation
-fails. Use an explicit `--case`, `--feature` or profile to request narrower
-coverage. `--list` returns the same cases regardless of adapter.
+Select trusted adapter classes using `--target-adapter module:Class` and
+`--peer-adapter module:Class`. Pass per-role JSON objects with
+`--target-options` and `--peer-options`. The public repository provides
+`rustle_adapter:RustleAdapter`, whose `command` option is an argv array
+for the real Rustle Sync CLI. Modules outside this directory may be put on
+`PYTHONPATH`; import only trusted code.
 
-Each action starts a fresh process. The command arguments start with the action
-name. Node actions receive `host`, `peer_port`, `http_port`, `state_dir` and
-`share_dir`. `start` receives a JSON object as one argument. Other node
-actions receive JSON on stdin and return JSON on stdout unless noted. The
-optional `start_options_file` points to a private JSON file with
-`listen_host`, `config`, `serve_args`, `api_key`, and `http_password` for
-cases that configure a daemon. Do not put credentials or response bodies in
-diagnostics. An unsupported action must exit nonzero, not silently succeed.
+Adapters subclass `client_adapters.Adapter` and receive the role, case
+directory, allocated ports and adapter-specific options. The runner calls
+`start(timeout)`, `stop()`, `alive()` and `control(action, **fields)`
+in process. Adapters can launch actual client daemons and may expose
+`cli_command(options, *args)` for tests that operate on the client CLI.
+Unsupported selected operations fail rather than removing tests.
 
 | Action | Extra input | Result |
 | --- | --- | --- |
-| `start` | — | Run in the foreground, preferably with `exec`. Bind the assigned loopback ports, use the disposable directories, disable external discovery, allow direct TCP and stop on SIGTERM. Restart with the same ports and directories. |
-| `ready` | — | Exit 0 when both listeners are ready, 1 while waiting, or another nonzero status on error. |
 | `create` | `share_format` (`ab`, `def` or `gh`) | Create in `share_dir`. Return `{"id":"local-folder-id","key":"read-write-key","read_key":"read-only-key"}`. Only read-only cases require `read_key`. |
 | `join` | `share_format`, `key` | Join in `share_dir` with the supplied key. Return `{"id":"local-folder-id"}`. |
 | `connect` | Local `id`, `peer_host`, `remote_port` | Persist the address for this share and return `{}`. |
 | `rescan_read_only` | Local `id` | Verify the folder is registered read-only, request a rescan, and return `{}`. |
 | `http` | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <status>}`. Raw HTTP and browser cases still check the actual endpoint directly. |
-| `exec` | Application arguments as separate argv items after `exec`; no node JSON | Run the real CLI or Hub with the inherited environment and streams, preserve the exit status, and allow termination of long-running commands. |
 
 
-Use disposable identities and generated keys. Pass keys and invitation
-inputs only through stdin. Keep them out of arguments and logs. The runner
-suppresses adapter responses, but daemon logs may contain test details.
-Use `--logs /private/directory` when debugging. Keep private adapters and
-their invocations outside the repository.
+Use disposable identities and generated keys. Never log keys or invitation links.
+Use `--logs /private/directory` to inspect local daemon logs.
+
+An adapter may implement `suite_context(options)` for suite-scoped resources or
+`after_approval(timeout)` for member-specific lifecycle actions before the
+shared role and file assertions.
 
 #### Advanced membership actions
 
@@ -262,7 +258,7 @@ read-only access and revocation after reopening.
 Keep test inputs and assertions in the public scenario; a driver changes
 only client setup and operations. Do not fork an assertion for a client name.
 
-Migrate any out-of-tree `--fixture-module` hooks to command adapters. The
+Migrate any out-of-tree `--fixture-module` hooks to adapter classes. The
 runner owns endpoint creation for each role, including both recovery sources.
 Use `--case "*-peer-creates"` to request peer-created shares only. Both
 advanced denial cases remain eligible; a real denial on one side and a durable
@@ -319,7 +315,7 @@ The sync cases change `.sync/IgnoreList` while the daemon is running and check t
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
-Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$rs" --peer-adapter "$py"`
+Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"`
 to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.

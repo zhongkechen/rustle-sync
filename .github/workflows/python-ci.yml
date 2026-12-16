@@ -85,8 +85,10 @@ jobs:
         shell: bash
         run: |
           cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
-          adapter() {
-            PYTHONPATH="$PWD/e2e" "$RUNNER_TEMP/rustle-venv/bin/python" -c 'import shlex, sys; from client_adapters import rustle_command; print(shlex.join(rustle_command(sys.argv[1:])))' "$@"
+          adapter_options() {
+            python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}))' "$@"
           }
+          adapter=rustle_adapter:RustleAdapter
           "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --profile all \
-            --target-adapter "$(adapter "$cli")" --peer-adapter "$(adapter "$cli")"
+            --target-adapter "$adapter" --peer-adapter "$adapter" \
+            --target-options "$(adapter_options "$cli")" --peer-options "$(adapter_options "$cli")"

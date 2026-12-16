@@ -60,11 +60,13 @@ jobs:
           peer="$rs"
           if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
           if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
-          adapter() {
-            PYTHONPATH="$PWD/e2e" "$RUNNER_TEMP/rustle-peer/bin/python" -c 'import shlex, sys; from client_adapters import rustle_command; print(shlex.join(rustle_command(sys.argv[1:])))' "$@"
+          adapter_options() {
+            python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}))' "$@"
           }
+          adapter=rustle_adapter:RustleAdapter
           "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
-            --target-adapter "$(adapter "$target")" --peer-adapter "$(adapter "$peer")"
+            --target-adapter "$adapter" --peer-adapter "$adapter" \
+            --target-options "$(adapter_options "$target")" --peer-options "$(adapter_options "$peer")"
 
       - name: Verify signed split-replica recovery with D and E keys
         if: matrix.target == 'rust' && matrix.peer == 'python'

@@ -12,7 +12,7 @@ from uuid import uuid4
 from urllib.error import URLError
 
 from compat import allocate_ports
-from client_adapters import HTTP, LOOPBACK, CommandAdapter, cli_invocation
+from client_adapters import HTTP, LOOPBACK, cli_invocation
 from sync_scenarios import wait_for
 
 
@@ -34,7 +34,7 @@ class DaemonTestCase(unittest.TestCase):
         self.ports = iter(zip(ports[::2], ports[1::2]))
 
     def make_node(self, name, *, api_key=None, listen_host=LOOPBACK, command=None, **config):
-        node = CommandAdapter(command or self.command, name, self.root / name, *next(self.ports),
+        node = (command or self.command).make(name, self.root / name, *next(self.ports),
                              api_key=api_key, listen_host=listen_host,
                              config={"directory_root": str(self.root), **config})
         self.addCleanup(self.stop_node, node)

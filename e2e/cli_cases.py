@@ -9,7 +9,6 @@ import secrets
 from tempfile import TemporaryDirectory
 
 import contracts
-from client_adapters import CommandAdapter
 from compat import allocate_ports, connect_pair
 from suites import SyncPair, build_suite
 
@@ -22,7 +21,7 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
             endpoints = []
             for i, (role, command) in enumerate(specs):
                 options = {"api_key": secrets.token_urlsafe(24)} if case.kind == "contract" else {}
-                endpoint = CommandAdapter(command, role, Path(work) / role, *ports[2*i:2*i+2], **options)
+                endpoint = command.make(role, Path(work) / role, *ports[2*i:2*i+2], **options)
                 endpoints.append(endpoint)
                 stack.callback(endpoint.stop)
             try:
@@ -52,7 +51,7 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
                 reader = target if case.role == "peer" else peer
                 if case.mode == "read-only":
                     def rescan_reader():
-                        reader.control("rescan_read_only", id=joined_id)
+                        reader.rescan_read_only(joined_id)
 
             def restart(endpoint, while_stopped):
                 endpoint.stop()
