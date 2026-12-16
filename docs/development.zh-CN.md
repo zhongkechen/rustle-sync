@@ -119,7 +119,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
 
-可用 `--report-json /path/to/results.json` 记录选中的用例名、功能和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
+可用 `--report-json /path/to/results.json` 记录选中的用例名、功能、耗时和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
+Python 和 Rust CI 的 **Summary** 页面会为每个端到端任务展示此表；只要生成了报告，失败和未运行的用例也会列出。
 
 可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
