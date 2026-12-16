@@ -155,11 +155,9 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 `--peer-command` 指定路径。`rustle_adapter:RustleAdapter` 必须指定 Rustle Sync
 可执行文件。路径如含空格需加引号，不会被解析为 shell 命令。外部模块可通过 `PYTHONPATH` 加载；只加载可信代码。
 
-适配器继承 `client_adapters.Adapter`，收到角色、用例目录、端口和各自的配置。
-运行器在进程内调用 `start(timeout)`、`stop()`、`alive()` 和
-`control(action, **fields)`。适配器可启动真实守护进程，也可用
-`cli_command(options, *args)` 支持需要运行实际客户端 CLI 的测试。选中的操作
-不受支持时，用例失败而不是从列表中移除。
+对端适配器继承 `client_adapters.PeerAdapter`。目标端继承 `TargetAdapter`，在对端能力的基础上增加原生 HTTP、CLI、启动参数和持久化状态访问。只有目标端向用例开放这些接口。即使两端使用同一个适配器类，运行器也会限制配合端可访问的接口。
+
+适配器收到角色、用例目录、分配的端口和独立配置。对端提供生命周期操作，并通过 `control(action, **fields)` 暴露创建和加入共享、生成链接、重扫、发布就绪、设备关联、文件任务和高级共享等语义动作，由适配器转换为实际客户端操作。不得模拟目标端的 API、编造结果，或在请求归属不明确时执行操作。所选操作不受支持时，用例报错，不从列表中移除。
 
 | 动作 | 附加输入 | 结果 |
 | --- | --- | --- |
@@ -167,7 +165,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 | `join` | `share_format`、`key` | 在 `share_dir` 使用给定密钥加入共享，返回 `{"id":"local-folder-id"}`。 |
 | `connect` | 本地 `id`、`peer_host`、`remote_port` | 持久化该共享的对端地址后返回 `{}`。 |
 | `rescan_read_only` | 本地 `id` | 验证共享登记为只读，触发重扫并返回 `{}`。 |
-| `http` | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`Adapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
+| `http`（仅目标端） | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`TargetAdapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
 
 
 使用临时身份和测试密钥，不要记录密钥或邀请链接。使用 `--logs /private/directory` 检查本地守护进程日志。

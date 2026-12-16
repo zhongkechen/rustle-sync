@@ -17,7 +17,7 @@ class LifecycleTests(DaemonTestCase):
     def test_master_link_automatically_syncs_new_shares_to_linked_devices(self):
         owner = self.start_node("master-owner", command=self.peer_command)
         follower = self.start_node("master-follower")
-        identity = owner.http("POST", "master", {"name": "Device group", "searchlan": False})
+        identity = owner.control("master_create", **{"name": "Device group", "searchlan": False})
         owner_address = f"{LOOPBACK}:{owner.peer_port}"
         follower.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": 2,
                                          "known_hosts": [owner_address], "searchlan": False})
@@ -27,9 +27,9 @@ class LifecycleTests(DaemonTestCase):
         def publish_share(name, folder, format_options):
             folder.mkdir(exist_ok=True)
             payload = f"Contents of {name}\n".encode()
+            owner.control("share_create", path=str(folder), name=name, force=True,
+                          searchlan=False, **format_options)
             (folder / "sample.txt").write_bytes(payload)
-            owner.http("POST", "folders", {"path": str(folder), "name": name, "force": True,
-                                          "searchlan": False, **format_options})
             received = follower.root / name / "sample.txt"
             wait_for(f"linked device to automatically sync {name}", 25,
                      lambda: received.is_file() and received.read_bytes() == payload)
@@ -39,9 +39,9 @@ class LifecycleTests(DaemonTestCase):
         encrypted = owner.root / "encrypted"
         encrypted.mkdir()
         expected = b"Share added while the linked device was offline\n"
+        owner.control("share_create", path=str(encrypted), name="vault", force=True,
+                      searchlan=False, encrypted=True)
         (encrypted / "sample.txt").write_bytes(expected)
-        owner.http("POST", "folders", {"path": str(encrypted), "name": "vault", "force": True,
-                                      "searchlan": False, "encrypted": True})
         follower.start(10)
         state = follower.http("GET", "master")
         self.assertTrue(state["active"])
@@ -60,10 +60,10 @@ class LifecycleTests(DaemonTestCase):
     def test_master_link_disconnected_target_does_not_create_local_directory(self):
         owner = self.start_node("master-owner", command=self.peer_command)
         observer = self.start_node("master-observer")
-        identity = owner.http("POST", "master", {"name": "Device group", "searchlan": False})
+        identity = owner.control("master_create", **{"name": "Device group", "searchlan": False})
         observer.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": 0,
                                          "known_hosts": [f"{LOOPBACK}:{owner.peer_port}"], "searchlan": False})
-        owner.http("POST", "folders", {"path": str(owner.share), "name": "documents",
+        owner.control("share_create", **{"path": str(owner.share), "name": "documents",
                                       "force": True, "searchlan": False, "version": 4})
         wait_for("target to list documents as disconnected", 20, lambda: any(
             entry["name"] == "documents" and entry["synclevel"] == 0
@@ -79,7 +79,7 @@ class LifecycleTests(DaemonTestCase):
         self.assertTrue(identity["secret"].startswith("M"))
         for number in (1, 2):
             follower = self.start_node(f"master-follower-{number}", command=self.peer_command)
-            follower.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": 0,
+            follower.control("master_join", **{"secret": identity["secret"], "defaultsynclevel": 0,
                                              "known_hosts": [f"{LOOPBACK}:{owner.peer_port}"], "searchlan": False})
         wait_for("target owner to list all three devices", 20,
                  lambda: len(owner.http("GET", "master/devices")["devices"]) == 3)
@@ -105,7 +105,7 @@ class LifecycleTests(DaemonTestCase):
         restarted = sender.http("GET", f"jobs/{expected_id}")
         self.assertEqual(restarted["state"], sent["state"])
 
-        receiver.http("POST", "jobs/receive", {
+        receiver.control("job_receive", **{
             "link": sent["link"], "path": str(receiver.share), "searchlan": False,
         })
         file = receiver.share / source.name
@@ -118,7 +118,7 @@ class LifecycleTests(DaemonTestCase):
         receiver = self.start_node("job-destination", api_key="fixture-key")
         source = sender.root / "expired.txt"
         source.write_bytes(b"short-lived file")
-        sent = sender.http("POST", "jobs/send", {
+        sent = sender.control("job_send", **{
             "paths": [str(source)], "ttl": 2, "searchlan": False,
             "advertise_hosts": [f"{LOOPBACK}:{sender.peer_port}"],
         })

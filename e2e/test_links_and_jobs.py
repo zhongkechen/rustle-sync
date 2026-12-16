@@ -31,7 +31,7 @@ class LinkAndJobTests(DaemonTestCase):
         source = sender.share / "transfer.txt"
         source.write_bytes(b"pending transfer")
         host = f"{LOOPBACK}:{sender.peer_port}"
-        sent = sender.http("POST", "jobs/send", {
+        sent = sender.control("job_send", **{
             "paths": [str(source)], "known_hosts": [host], "searchlan": False,
         })
         sender.stop()  # Keep the receive job active through the restart.
@@ -169,7 +169,7 @@ class LinkAndJobTests(DaemonTestCase):
         parsed_rest = n1.http("POST", "jobs/parse", {"link": sent["link"]})
         self.assertEqual(parsed_rest["name"], "rest.txt")
 
-        n2.http("POST", "jobs/receive", {
+        n2.control("job_receive", **{
             "link": sent["link"],
             "path": str(root / "dest2"),
             "searchlan": False,

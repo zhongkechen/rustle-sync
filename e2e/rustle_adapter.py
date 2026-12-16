@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request
 
-from client_adapters import Adapter, AdapterHTTPError, AdapterSpec, HTTP, LOOPBACK
+from client_adapters import TargetAdapter, AdapterHTTPError, AdapterSpec, HTTP, LOOPBACK
 
 
 FORMATS = {"ab": {"version": 2}, "gh": {"version": 4}, "def": {"encrypted": True}}
@@ -17,7 +17,7 @@ def rustle_spec(command):
     return AdapterSpec(RustleAdapter, {"command": list(command)})
 
 
-class RustleAdapter(Adapter):
+class RustleAdapter(TargetAdapter):
     @classmethod
     def cli_command(cls, options, *args):
         command = options.get("command")
@@ -86,13 +86,37 @@ class RustleAdapter(Adapter):
                 raise ValueError("reader is not registered read-only")
             self.http("POST", route + "/rescan")
             return {}
+        if action in ("share_create", "share_join"):
+            return self.http("POST", "folders", fields)
+        if action == "share_list":
+            return self.http("GET", "folders")
+        if action in ("share_rescan", "share_remove", "share_ready", "share_link"):
+            route = f"folders/{quote(str(fields['id']), safe='')}"
+            if action == "share_rescan":
+                return self.http("POST", route + "/rescan")
+            if action == "share_remove":
+                suffix = "?fromalldevices=true" if fields.get("from_all_devices") else ""
+                return self.http("DELETE", route + suffix)
+            if action == "share_link":
+                return self.http("POST", route + "/link", {k: v for k, v in fields.items() if k != "id"})
+            name = fields.get("name")
+            if name is None:
+                return self.http("GET", route)["id"] == fields["id"]
+            return any(row["path"] == name for row in self.http("GET", route + "/files")["files"])
+        if action == "device_identity":
+            return {"peerid": self.http("GET", "client")["peerid"]}
+        if action in ("master_create", "master_join"):
+            return self.http("POST", "master", fields)
+        if action in ("job_send", "job_receive"):
+            return self.http("POST", "jobs/" + action.removeprefix("job_"), fields)
         if action == "advanced_create":
-            return self.http("POST", "advanced", {"path": str(self.share)})
+            return self.http("POST", "advanced", {"path": str(self.share), **fields})
         if action == "advanced_join":
-            return self.http("POST", "advanced", {
-                "path": str(self.share), "invite": fields["invite"],
-                "address": f'{fields["peer_host"]}:{fields["remote_port"]}',
-            })
+            payload = {"path": str(self.share), **fields}
+            host, port = payload.pop("peer_host", None), payload.pop("remote_port", None)
+            if host is not None and port is not None:
+                payload["address"] = f"{host}:{port}"
+            return self.http("POST", "advanced", payload)
         path = f'advanced/{quote(str(fields["id"]), safe="")}'
         if action == "advanced_state":
             return self.http("GET", path)

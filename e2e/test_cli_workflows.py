@@ -51,16 +51,15 @@ class CLIWorkflowTests(DaemonTestCase):
         daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
         name = "nested/large.bin"
-        write(daemon, name, fixture)
         owner = daemon.add("gh")
+        write(daemon, name, fixture)
         key_file = self.root / "cli.key"
         key_file.write_text(owner["key"])
         key_file.chmod(0o600)
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
         fid = owner["id"]
-        wait_for("daemon file index before initial CLI list", 15, lambda: any(
-            row["path"] == name for row in daemon.http("GET", f"folders/{fid}/files")["files"]
-        ))
+        wait_for("daemon has published the fixture before initial CLI list", 15,
+                 lambda: daemon.control("share_ready", id=fid, name=name))
         self.assertIn(name, self.run_cli(*peer, "list", "--all"))
         pulled = self.root / "pulled"
         self.run_cli(*peer, "pull", pulled)

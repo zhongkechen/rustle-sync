@@ -46,10 +46,8 @@ class InvitationLifecycleTests(DaemonTestCase):
         self.assertEqual(active(), {retained["id"]: retained["expires_at"]})
 
         applicant = self.start_node("lifecycle-applicant", command=self.peer_command)
-        applicant.http("POST", "advanced", {
-            "path": str(applicant.share), "invite": retained["invite"],
-            "address": f"{LOOPBACK}:{owner.peer_port}",
-        })
+        applicant.control("advanced_join", invite=retained["invite"],
+                          peer_host=LOOPBACK, remote_port=owner.peer_port)
         requests_route = f"advanced/{fid}/requests"
         wait_for("ordinary request using the active invitation", 20,
                  lambda: owner.http("GET", requests_route)["requests"])

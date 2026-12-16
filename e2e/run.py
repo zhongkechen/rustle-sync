@@ -14,7 +14,7 @@ import sys
 import time
 import unittest
 
-from client_adapters import Adapter, AdapterSpec
+from client_adapters import AdapterSpec, PeerAdapter, PeerSpec, TargetAdapter
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
 from reporting import CaseReport, result_type
@@ -124,15 +124,17 @@ def main(argv=None):
             if not sep or not module or not name.isidentifier():
                 raise ValueError("adapter must be MODULE:CLASS")
             adapter_class = getattr(import_module(module), name)
-            if not isinstance(adapter_class, type) or not issubclass(adapter_class, Adapter):
-                raise ValueError("class must implement Adapter")
+            interface = TargetAdapter if role == "target" else PeerAdapter
+            if not isinstance(adapter_class, type) or not issubclass(adapter_class, interface):
+                raise ValueError(f"class must implement {interface.__name__}")
             command = getattr(args, role + "_command")
             if command is not None and (not command or "\0" in command):
                 raise ValueError("command must be a nonempty executable path")
             options = {"command": [str(Path(command).absolute())]} if command is not None else {}
         except (ImportError, AttributeError, ValueError) as error:
             parser.error(f"{role}: {error}")
-        specs.append((role, AdapterSpec(adapter_class, options)))
+        factory = AdapterSpec if role == "target" else PeerSpec
+        specs.append((role, factory(adapter_class, options)))
     if args.logs:
         args.logs.mkdir(parents=True, exist_ok=True)
 
@@ -160,9 +162,10 @@ def main(argv=None):
         with ExitStack() as suite:
             entered = []
             for _, spec in specs:
-                if spec not in entered:
+                key = (spec.adapter, spec.options)
+                if key not in entered:
                     suite.enter_context(spec.adapter.suite_context(deepcopy(spec.options)))
-                    entered.append(spec)
+                    entered.append(key)
             result = runner.run(selected)
     finally:
         if report is not None:

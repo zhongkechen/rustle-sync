@@ -140,27 +140,27 @@ async function advancedWorkflow() {
     const waitRow = (container, role, refresh = false) => until("member role " + role,
         (refresh ? "document.querySelector('#advanced-refresh').click();" : "") +
         "!!document.querySelector(" + JSON.stringify("#advanced-" + container + " [data-member][data-role=" + role + "]") + ")");
-    if (advanced.ownerApi) {
-        // The peer supplies invitations and membership changes; all UI
-        // assertions below are on the target's member dashboard.
-        const peer = async (path, data) => {
-            const response = await fetch(advanced.ownerApi + path, data === undefined ? {} : {
-                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data),
-            });
-            if (!response.ok) throw new Error("Could not stage owner action: " + response.status);
-            return (await response.json()).data;
-        };
-        const {id} = await peer("", {path: advanced.ownerPath});
-        const {invite} = await peer("/" + id + "/invites", {});
+    const peer = async (action, fields = {}) => {
+        const response = await fetch(advanced.peerControl, {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({action, fields}),
+            signal: AbortSignal.timeout(12_000),
+        });
+        if (!response.ok) throw new Error("Could not stage peer " + action + ": " + response.status);
+        return response.json();
+    };
+    if (advanced.peerOwns) {
+        const {id} = await peer("advanced_create", {path: advanced.ownerPath});
+        const {invite} = await peer("advanced_invite", {id, role: "read", require_approval: true});
         const joinAsTarget = async path => {
             await value("#advanced-mode", "join");
             await value("#advanced-path", path);
             await value("#advanced-invite-input", invite);
-            await value("#advanced-address", advanced.ownerAddress);
+            await value("#advanced-address", advanced.ownerHost + ":" + advanced.ownerPort);
             await click("#advanced-submit");
             await waitRole("pending");
             for (;;) {
-                const {requests} = await peer("/" + id + "/requests");
+                const {requests} = await peer("advanced_pending", {id});
                 if (requests.length) return requests[0].id;
                 if (Date.now() >= deadline) throw new Error("Peer has no request to act on");
                 await sleep(100);
@@ -168,7 +168,7 @@ async function advancedWorkflow() {
         };
         await go(url);
         const member = await joinAsTarget(advanced.memberPath);
-        const act = (action, role) => peer("/" + id + "/members", {member, action, role});
+        const act = (action, role) => peer("advanced_set_member", {id, member, action, role});
         await act("approve", "read");
         await waitRole("read", true);
         if (await evaluate("!document.querySelector('#advanced-owner').classList.contains('hidden')")) {
@@ -181,7 +181,7 @@ async function advancedWorkflow() {
         await act("revoke");
         await waitRole("revoked", true);
         const denied = await joinAsTarget(advanced.deniedPath);
-        await peer("/" + id + "/members", {member: denied, action: "deny"});
+        await peer("advanced_set_member", {id, member: denied, action: "deny"});
         await waitRole("denied", true);
         return;
     }
@@ -193,16 +193,10 @@ async function advancedWorkflow() {
     await until("invitation generated", "document.querySelector('#advanced-invite-output').value.length > 0");
     const invite = await evaluate("document.querySelector('#advanced-invite-output').value");
 
-    // Use the assisting member's API to stage applications. Only the
-    // target owner's dashboard is under test in this workflow.
-    const join = async path => {
-        const response = await fetch(advanced.memberApi, {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({path, invite, address: advanced.ownerAddress}),
-        });
-        if (!response.ok) throw new Error("Could not stage membership application: " + response.status);
-    };
+    // The assisting member stages applications; only the target dashboard is under test.
+    const join = path => peer("advanced_join", {
+        path, invite, peer_host: advanced.ownerHost, remote_port: advanced.ownerPort,
+    });
 
     await join(advanced.memberPath);
     await waitRow("requests", "pending", true);

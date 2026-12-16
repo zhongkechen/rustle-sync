@@ -18,28 +18,28 @@ from profiles import requires_version
 class DiscoveryTests(DaemonTestCase):
     def check_advanced_discovery(self, owner, member, *, tracker):
         prefs = {"searchlan": not tracker, "usetracker": tracker}
-        owner_id = owner.http("POST", "advanced", {"path": str(owner.share), **prefs})["id"]
-        route = f"advanced/{owner_id}"
+        owner_id = owner.control("advanced_create", path=str(owner.share), **prefs)["id"]
         content = b"advanced data after explicit approval"
         (owner.share / "approval.txt").write_bytes(content)
-        invite = owner.http("POST", f"{route}/invites", {})["invite"]
+        invite = owner.control("advanced_invite", id=owner_id, role="read", require_approval=True)["invite"]
         member_id = member.http("POST", "advanced", {
             "path": str(member.share), "invite": invite, **prefs,
         })["id"]
         member_route = f"advanced/{member_id}"
         received = member.share / "approval.txt"
         self.assertEqual(member.http("GET", member_route)["role"], "pending")
-        wait_until(lambda: owner.http("GET", f"{route}/requests")["requests"], timeout=25)
+        def pending():
+            return owner.control("advanced_pending", id=owner_id)["requests"]
+
+        wait_until(pending, timeout=25)
         # The peer's request ID is only an input to the approval operation.
-        request = owner.http("GET", f"{route}/requests")["requests"][0]
+        request = pending()[0]
         self.assertFalse(received.exists(), "Discovery must not grant access before approval")
         # The pending enrollment must survive restart without a configured address.
         member.stop()
         member.start(10)
         self.assertEqual(member.http("GET", member_route)["role"], "pending")
-        owner.http("POST", f"{route}/members", {
-            "member": request["id"], "action": "approve", "role": "read",
-        })
+        owner.control("advanced_set_member", id=owner_id, member=request["id"], action="approve", role="read")
         wait_until(lambda: member.http("GET", member_route)["role"] == "read", timeout=25)
         wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=25)
 
@@ -97,9 +97,9 @@ class DiscoveryTests(DaemonTestCase):
             sender = self.start_node("tracker-python", command=self.peer_cli_command, **config)
             receiver = self.start_node("tracker-target", **config)
             content = b"discovered using the shared uTP Tracker socket"
-            (sender.share / "from-utp-tracker.txt").write_bytes(content)
             prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
-            folder = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, **prefs})
+            folder = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+            (sender.share / "from-utp-tracker.txt").write_bytes(content)
             receiver.http("POST", "folders", {"path": str(receiver.share), "force": True, "secret": folder["rosecret"], **prefs})
             received = receiver.share / "from-utp-tracker.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=30)
@@ -113,8 +113,8 @@ class DiscoveryTests(DaemonTestCase):
         sender = self.start_node("ip6-python", command=self.peer_cli_command, listen_host="::1", **config)
         receiver = self.start_node("ip6-target", listen_host="::1", **config)
         content = b"learned via IPv6 only"
+        folder = sender.control("share_create", path=str(sender.share), version=2, searchlan=True)
         (sender.share / "ip6.txt").write_bytes(content)
-        folder = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, "searchlan": True})
         receiver.http("POST", "folders", {"path": str(receiver.share), "force": True, "secret": folder["rosecret"], "searchlan": True})
         received = receiver.share / "ip6.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
@@ -145,9 +145,9 @@ class DiscoveryTests(DaemonTestCase):
             sender = self.start_node("relay-sender", command=self.peer_cli_command, **config)
             receiver = self.start_node("relay-receiver", **config)
             content = b"transferred through a TCP relay" * 65536
-            (sender.share / "relayed.txt").write_bytes(content)
             prefs = {"searchlan": False, "usetracker": True, "relay": True, "searchdht": False}
-            owner = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, **prefs})
+            owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+            (sender.share / "relayed.txt").write_bytes(content)
             receiver.http("POST", "folders", {"path": str(receiver.share), "force": True, "secret": owner["rosecret"], **prefs})
             received = receiver.share / "relayed.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=40)
@@ -165,9 +165,9 @@ class DiscoveryTests(DaemonTestCase):
             sender = self.start_node("dht-sender", command=self.peer_cli_command, **config)
             receiver = self.start_node("dht-receiver", **config)
             content = b"discovered through DHT only"
-            (sender.share / "dht.txt").write_bytes(content)
             prefs = {"searchlan": False, "usetracker": False, "relay": False, "searchdht": True}
-            owner = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, **prefs})
+            owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+            (sender.share / "dht.txt").write_bytes(content)
             receiver.http("POST", "folders", {"path": str(receiver.share), "force": True, "secret": owner["rosecret"], **prefs})
             received = receiver.share / "dht.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
@@ -206,9 +206,9 @@ class DiscoveryTests(DaemonTestCase):
             if force_fallback:
                 self.assertNotEqual(settings["udp_port"], settings["listeningport"])
             payload = b"IPv4 DHT discovered a peer on its shared uTP socket"
+            created = sender.control("share_create", path=str(sender.share), version=2,
+                                     searchlan=False, searchdht=True)
             (sender.share / "dht-utp.txt").write_bytes(payload)
-            created = sender.http("POST", "folders", {"path": str(sender.share), "force": True,
-                                                     "version": 2, "searchlan": False})
             followed = receiver.http("POST", "folders", {"path": str(receiver.share),
                                                         "secret": created["rosecret"], "searchlan": False})
             self.assertTrue(receiver.http("GET", f"folders/{followed['id']}/prefs")["searchdht"])
@@ -225,8 +225,8 @@ class DiscoveryTests(DaemonTestCase):
                   "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
         sender = self.start_node("lan-sender", command=self.peer_command, **config)
         receiver = self.start_node("lan-receiver", **config)
+        owner = sender.control("share_create", path=str(sender.share), version=2, searchlan=True)
         (sender.share / "discovered.txt").write_bytes(b"found over udp lan")
-        owner = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, "searchlan": True})
         receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["rosecret"],
                                           "searchlan": True})
         received = receiver.share / "discovered.txt"
@@ -241,10 +241,10 @@ class DiscoveryTests(DaemonTestCase):
             sender = self.start_node("tracker-sender", command=self.peer_command, **config)
             receiver = self.start_node("tracker-receiver", **config)
             content = b"discovered via tcp tracker!\n"
-            (sender.share / "from_tracker.txt").write_bytes(content)
             # No known hosts and no LAN discovery.
-            owner = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2,
-                                                       "searchlan": False, "usetracker": True, "relay": False})
+            owner = sender.control("share_create", path=str(sender.share), version=2,
+                                   searchlan=False, usetracker=True, relay=False)
+            (sender.share / "from_tracker.txt").write_bytes(content)
             receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["secret"],
                                               "searchlan": False, "usetracker": True, "relay": False})
             received = receiver.share / "from_tracker.txt"

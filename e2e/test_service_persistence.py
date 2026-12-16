@@ -35,7 +35,7 @@ def exercise(target_command, peer_command, feature):
             peer.start(10)
             pid = node.http("GET", "client")["peerid"]
             if feature == "master":
-                master = peer.http("POST", "master", {"name": "Portable identity", "searchlan": False})
+                master = peer.control("master_create", **{"name": "Portable identity", "searchlan": False})
                 node.http("POST", "master", {
                     "secret": master["secret"], "defaultsynclevel": 2, "searchlan": False,
                     "known_hosts": [f"127.0.0.1:{peer.peer_port}"],
@@ -43,7 +43,7 @@ def exercise(target_command, peer_command, feature):
                 wait_for("both linked devices", 20, lambda: len(node.http("GET", "master/devices")["devices"]) == 2)
                 fid = "__master__"
             else:
-                master = peer.http("POST", "folders", {"path": str(peer.share), "encrypted": True})
+                master = peer.control("share_create", **{"path": str(peer.share), "encrypted": True})
                 fid = node.add("def", master["encryptsecret"])["id"]
                 node.connect(fid, peer)
                 (peer.share / "one.dat").write_bytes(b"first immutable ciphertext fixture" * 2048)
@@ -136,7 +136,7 @@ def exercise_jobs(target_command, peer_command):
             assert sender.http("GET", "client")["peerid"] == pid
             assert sender.http("GET", f"jobs/{sid}")["state"] == 7
             receiver.start(10)
-            receiver.http("POST", "jobs/receive", {"path": str(receiver.share),
+            receiver.control("job_receive", **{"path": str(receiver.share),
                           "link": send["link"], "searchlan": False})
             destination = receiver.share / "fixture.dat"
             wait_for("peer receives the target's staged file after sender restart", 20, lambda:
@@ -159,7 +159,7 @@ def exercise_receive_job(target_command, peer_command):
             sender.start(10)
             source = sender.share / "fixture.dat"
             source.write_bytes(payload)
-            send = sender.http("POST", "jobs/send", {"paths": [str(source)], "ttl": 3600,
+            send = sender.control("job_send", **{"paths": [str(source)], "ttl": 3600,
                               "searchlan": False, "known_hosts": [f"{LOOPBACK}:{sender.peer_port}"]})
             sender.stop()  # An offline sender makes the waiting state observable.
             receiver.start(10)
@@ -292,10 +292,8 @@ def exercise_disconnected_advanced(target_command, peer_command):
             invitation = node.control("advanced_invite", id=advanced_id)["invite"]
             member_path = peer.root / "advanced"
             member_path.mkdir()
-            peer.http("POST", "advanced", {
-                "path": str(member_path), "invite": invitation,
-                "address": f"{LOOPBACK}:{node.peer_port}",
-            })
+            peer.control("advanced_join", invite=invitation, path=str(member_path),
+                         peer_host=LOOPBACK, remote_port=node.peer_port)
             wait_for("advanced join request", 20,
                      lambda: node.control("advanced_pending", id=advanced_id)["requests"])
             [request] = node.control("advanced_pending", id=advanced_id)["requests"]
@@ -415,7 +413,7 @@ class ServicePersistenceTests(DaemonTestCase):
         target = self.start_node("target", device_name="Target device")
         peer = self.start_node("peer", command=self.peer_command, device_name="Original device")
         discovery = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
-        identity = peer.http("POST", "master", {"name": "Original identity", **discovery})
+        identity = peer.control("master_create", **{"name": "Original identity", **discovery})
         target.http("POST", "master", {
             "secret": identity["secret"], "known_hosts": [f"{LOOPBACK}:{peer.peer_port}"],
             **discovery,
@@ -473,7 +471,7 @@ class ServicePersistenceTests(DaemonTestCase):
         peer = self.start_node("owner", command=self.peer_command)
         target = self.start_node("member", enable_dht=False)
         discovery = {"searchlan": False, "usetracker": False}
-        oid = peer.http("POST", "advanced", {
+        oid = peer.control("advanced_create", **{
             "path": str(peer.share), **discovery,
         })["id"]
         invite = peer.control("advanced_invite", id=oid)["invite"]
