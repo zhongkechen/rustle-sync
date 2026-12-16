@@ -5,6 +5,8 @@
 from dataclasses import dataclass
 
 PROFILES = ("v2", "v3", "rustle")
+COVERAGE = ("full", "interop", "interop-aa", "interop-advanced")
+INTEROP = frozenset({"interop"})
 FEATURES = ("advanced", "archive", "discovery", "devices", "diagnostics",
             "encrypted-replicas", "jobs", "links", "management", "metadata",
             "migration", "recovery", "selective-sync", "sync", "transport", "web")
@@ -28,6 +30,7 @@ class Case:
     share_format: str | None = None
     mode: str | None = None
     behavior: str | None = None
+    coverage: frozenset[str] = frozenset()
 
     @property
     def feature(self):
@@ -44,7 +47,9 @@ class Case:
 
 def _sync_cases(tier, formats):
     return tuple(
-        Case(f"{fmt}-{mode}-{role}-creates", tier, "sync", role, fmt, mode)
+        Case(f"{fmt}-{mode}-{role}-creates", tier, "sync", role, fmt, mode,
+             coverage=(INTEROP | {"interop-aa"} if (fmt, mode, role) == ("ab", "read-write", "peer")
+                       else INTEROP))
         for fmt in formats
         for mode in ("read-write", "read-only")
         for role in ("target", "peer")
@@ -54,11 +59,11 @@ def _sync_cases(tier, formats):
 CATALOG = (
     *_sync_cases("v2", ("ab", "def", "gh")),
     *(Case(f"ab-file-mtime-{role}-creates", "v2", "sync", role, "ab", "read-only",
-           behavior="file-mtime") for role in ("peer", "target")),
-    *(Case(f"ab-resume-peer-as-{source}", "v2", "recovery", source, "ab")
+           behavior="file-mtime", coverage=INTEROP) for role in ("peer", "target")),
+    *(Case(f"ab-resume-peer-as-{source}", "v2", "recovery", source, "ab", coverage=INTEROP)
       for source in ("primary", "backup")),
-    Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write"),
-    *(Case(f"advanced-{role}-owns", "v3", "membership", role)
+    Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write", coverage=INTEROP),
+    *(Case(f"advanced-{role}-owns", "v3", "membership", role, coverage=INTEROP | {"interop-advanced"})
       for role in ("target", "peer")),
     *(Case(f"advanced-{role}-denies", "v3", "membership", role, mode="deny")
       for role in ("target", "peer")),

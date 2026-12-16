@@ -142,6 +142,16 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 
 验证发现、中继或恢复时，应确认实际使用的传输路径。广域网、NAT 和第三方客户端的兼容性需要单独测试。
 
+### 可移植互操作覆盖
+
+`--coverage interop` 在所选 `--profile` 内选择共用的互操作基线：v2 共 17 项
+（标准共享、文件修改时间、直连 TCP 和中断续传）；v3 另含两项高级共享审批、
+角色调整和撤销用例。`interop-aa` 只运行由对端创建的 A/A 冒烟用例；
+`interop-advanced` 只选择两项高级共享审批用例（使用 `--profile v3`）。
+覆盖范围必须显式选择，不受适配器影响。默认 `full` 保留档位中的全部用例，
+包括明确拒绝。若需运行基线之外的诊断，省略 `--coverage` 并指定
+`--case`；同时传入时取交集，若模式无匹配则报错。
+
 ### 适配器类
 
 用 `--target-adapter module:Class` 和 `--peer-adapter module:Class`
