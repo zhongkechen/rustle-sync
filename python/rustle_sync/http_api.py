@@ -522,6 +522,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 "webui_localhost": _is_loopback_host(self.server.server_address[0]),
                 "folders_storage_path": node.default_path,
                 "files_default_path": node.files_default_path,
+                "files_default_show_always": node.files_default_show_always,
+                "network_reloads": node.network_reloads,
                 "share_file_ttl": node.share_file_ttl,
                 "transfer_job_verify_downloaded_files": bool(getattr(node, "transfer_job_verify_downloaded_files", True)),
                 "defaultsynclevel": node.default_sync_level,
@@ -557,6 +559,11 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if "folders_storage_path" in params:
             directory = str(self.node.path(params["folders_storage_path"], existing=True))
         files_dir = str(self.node.path(params["files_default_path"], existing=True)) if "files_default_path" in params else None
+        show_always = None
+        if "files_default_show_always" in params:
+            show_always = params["files_default_show_always"]
+            if not isinstance(show_always, bool):
+                raise ValueError("show_always must be a boolean")
         share_ttl = int(params["share_file_ttl"]) if "share_file_ttl" in params else None
         default_sync = int(params["defaultsynclevel"]) if "defaultsynclevel" in params else None
         node = self.node
@@ -571,7 +578,9 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 node.store.set_setting("folders_storage_path", directory)
                 node.default_path = directory
             if files_dir is not None:
-                node.set_file_job_path(files_dir)
+                node.set_file_job_path(files_dir, show_always=show_always)
+            elif show_always is not None:
+                node.set_file_job_prompt(show_always)
             if share_ttl is not None:
                 node.set_share_file_ttl(share_ttl)
             if default_sync is not None:
