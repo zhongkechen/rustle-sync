@@ -63,10 +63,10 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries); `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
-Run commands from the repository root on Linux with Python 3.10 or later.
+Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
-Chromium and Node.js. The advanced-sharing disk contract uses the OpenSSL CLI.
+Chromium (or Google Chrome) and Node.js. The advanced-sharing disk contract uses OpenSSL 3 (`brew install openssl@3` on macOS).
 
 | Goal | Entry point |
 | --- | --- |
@@ -271,6 +271,34 @@ default, the catalog tests both endpoints as standard share creators. Use
 `--case "*-peer-creates"` to diagnose peer-created shares only, or
 `--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
 out of the public repository and out of the black-box test runner.
+
+### Compare large signed-history imports
+
+This opt-in benchmark creates and deletes disposable files through a real
+loopback sender, then imports into an empty selective Rustle receiver with
+placeholders enabled. Use release builds and the same sender and filesystem
+for both runs. The default sizes are 1,000, 5,000 and 20,000 tombstones.
+
+```sh
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
+```
+
+Each JSON line includes observed time to first indexed row and completed
+import, Linux process peak RSS and storage writes when available, and
+sampled health/file-list latency and errors. It compares signed entries
+before and after a receiver restart with the sender offline, then checks
+on-demand download. It does not count individual transactions or full scans;
+the reported writes are process-level storage I/O, not SQLite transaction
+counts. Use `--entries 32` for a smoke check, not a performance comparison.
+To reproduce the tombstone-heavy workload in issue #103 more closely, pass
+`--live-entries 66` in both runs. Rust imports absent tombstones and unselected
+live-file metadata in transactions of at most 128 candidates, releasing the
+folder index lock between batches. Placeholder reconciliation is coalesced
+across the incoming update, rather than repeated for each row.
+
 
 ## Verify local storage
 

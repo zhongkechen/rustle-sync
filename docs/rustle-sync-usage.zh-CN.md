@@ -130,6 +130,8 @@ curl -fsS http://127.0.0.1:8888/api/v2/folders
 | `/api/v2/client`、`/api/v2/client/settings` | 查询节点状态、暂停或恢复、修改设置。 |
 | `/api/v2/jobs`、`/api/v2/master` | 分别管理临时文件发送和设备身份。 |
 
+`GET /api/v2/client/settings` 中，`listeningport` 是 TCP 端口，`udp_port` 是 µTP 实际使用的 UDP 端口（未启用时为 0）。同号 UDP 端口不可用时，µTP 可以绑定不同端口。DHT 与 µTP 共用套接字时，`dht_port` 与 `udp_port` 相同。
+
 管理接口遇到未处理的 SQLite 错误时返回 HTTP 500 和 `Storage operation failed`。接收任务登记失败后，数据库中不会留下活动任务或对应的服务目录记录。
 
 详见 [管理接口实现](../python/rustle_sync/http_api.py)。管理响应可能包含共享密钥，请勿把原始响应贴入 Issue。

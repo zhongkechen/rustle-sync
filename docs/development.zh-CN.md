@@ -63,7 +63,7 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513）；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
 
-在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。高级共享磁盘契约还需要 OpenSSL 命令行工具。
+在 Linux 或 macOS（Apple Silicon）上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium（或 Google Chrome）和 Node.js。高级共享磁盘契约还需要 OpenSSL 3 命令行工具（macOS 可通过 `brew install openssl@3` 安装）。
 
 | 测试目标 | 入口 |
 | --- | --- |
@@ -176,6 +176,23 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 [profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
 外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。模块声明 `SUPPORTS_ADVANCED_DENIAL = True` 后，两项 v3 拒绝用例才会加入外部测试：所有者须支持 `advanced_set_member(action="deny")`，申请方重启后仍须在 `advanced_state` 返回 `role="denied"`，且双方都能轮流担任所有者。内置端点默认运行这两项；普通命令适配器和未声明能力的模块不选择它们。显式指定不支持的拒绝用例会报错，而不是跳过。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。默认覆盖两端分别创建标准共享。若只需诊断对端创建的共享，用 `--case "*-peer-creates"`；用 `--list` 查看最终清单。选中的用例被跳过会导致运行失败。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
+
+### 对比大型已签名历史的导入性能
+
+这个按需基准使用回环网络和临时文件，先由真实发送端创建并删除文件，再让启用选择性同步及占位符的空接收端导入。使用 release 构建，前后两轮保持发送端和文件系统相同：
+
+```sh
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
+```
+
+默认测 1,000、5,000 和 20,000 条删除记录。每行 JSON 包含观察到首行和导入完成的耗时、可获得的 Linux 进程峰值内存与存储写入量，以及健康检查和文件列表请求的延迟及错误数。测试会在发送端离线时重启接收端，比较签名条目，并验证按需下载。写入量不是 SQLite 事务次数；脚本也不统计全索引扫描次数。`--entries 32` 仅用于冒烟验证，不能作为性能结论。
+要更贴近 #103 的删除记录密集场景，两轮都加上 `--live-entries 66`。
+Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时，每批最多处理 128 条候选记录，
+批次之间释放目录索引锁。占位符在一轮接收更新后集中校对，不逐条重扫。
+
 
 ## 验证本地存储
 

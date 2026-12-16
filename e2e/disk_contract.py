@@ -5,11 +5,28 @@
 from contextlib import closing
 from hashlib import sha1
 from io import BytesIO
+import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+
+
+def _openssl_bin():
+    if sys.platform == "darwin":
+        candidates = []
+        if openssl_dir := os.environ.get("OPENSSL_DIR"):
+            candidates.append(Path(openssl_dir) / "bin" / "openssl")
+        candidates.extend([
+            Path("/opt/homebrew/opt/openssl@3/bin/openssl"),
+            Path("/usr/local/opt/openssl@3/bin/openssl"),
+        ])
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return "openssl"
 
 
 def encode(value):
@@ -89,7 +106,7 @@ def verify_schema(actual):
 
 
 def openssl(args, payload):
-    result = subprocess.run(["openssl", *args], input=payload, capture_output=True, timeout=10)
+    result = subprocess.run([_openssl_bin(), *args], input=payload, capture_output=True, timeout=10)
     assert result.returncode == 0, f"OpenSSL failed to verify the documented {args[0]} format"
     return result.stdout
 
