@@ -304,6 +304,8 @@ across the incoming update, rather than repeated for each row.
 
 ## Verify local storage
 
+Inspect or seed internal storage only on nodes using the target implementation. Verify peers through public interfaces and observable behavior. An explicit stopped-volume handoff checks the target volume, not a separate peer’s internal storage.
+
 Storage is an assertion within a feature, not a separate suite or a
 comparison between writers. Check each target independently against the
 [documented v1 contract](adr/0001-local-storage-format.md) and

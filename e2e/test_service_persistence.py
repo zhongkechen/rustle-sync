@@ -141,29 +141,34 @@ def exercise_jobs(target_command, peer_command):
                                      "link": send["link"], "searchlan": False})
             rid = received["id"]
             receiver.stop()
-            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
-            assert json.loads(raw)["state"] == 3
-            assert data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
 
             receiver.start(10)
-            assert receiver.http("GET", f"jobs/{rid}")["state"] == 3
+            waiting = receiver.http("GET", f"jobs/{rid}")
+            assert waiting["id"] == rid and waiting["type"] == 5 and waiting["state"] == 3
+            assert waiting["path"] == str(receiver.share)
+            assert [job["id"] for job in receiver.http("GET", "jobs")["jobs"]] == [rid]
+            assert not (receiver.share / "fixture.dat").exists()
             sender.start(10)
             wait_for("transferred staged file", 20, lambda:
                      receiver.http("GET", f"jobs/{rid}")["state"] == 10)
-            assert (receiver.share / "fixture.dat").read_bytes() == payload
+            destination = receiver.share / "fixture.dat"
+            assert destination.read_bytes() == payload
             receiver.stop()
-            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
-            record = json.loads(raw)
-            assert record["job_type"] == 5 and record["state"] == 10
-            [delivered] = record["delivered_files"]
-            assert delivered == {"tree_path": "fixture.dat", "dest_path": str(receiver.share / "fixture.dat"),
-                                 "size": len(payload)}
-            assert not data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
-
-            receiver.start(10)
-            assert receiver.http("GET", f"jobs/{rid}")["state"] == 10
-            assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
             sender.stop()
+
+            # A finished job and the delivered file remain available without
+            # the sender. The peer need not expose how it stored either.
+            receiver.start(10)
+            finished = receiver.http("GET", f"jobs/{rid}")
+            assert finished["id"] == rid and finished["type"] == 5 and finished["state"] == 10
+            assert finished["progress"] == 100
+            [delivered] = receiver.http("GET", f"jobs/{rid}/files")["files"]
+            assert (delivered["name"], delivered["path"], delivered["size"]) == (
+                "fixture.dat", str(destination), len(payload))
+            assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
+            receiver.http("DELETE", f"jobs/{rid}")
+            assert receiver.http("GET", "jobs")["jobs"] == []
+            assert destination.read_bytes() == payload
 
             sender.start(10)
             assert sender.http("GET", f"jobs/{sid}")["state"] == 7
@@ -228,35 +233,31 @@ def exercise_advanced(target_command, peer_command):
             decision(muser, "revoke")
             wait_for("revoked writer", 20, lambda: role(member, mid) == "revoked")
 
-            keys = {}
-            for node, fid in zip(nodes, (oid, mid, did)):
+            for node in nodes:
                 node.stop()
-                [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
-                value = decode(raw)
-                keys[node] = value[b"identity"]
-                verify_private_keys(keys[node])
-                if node is not denied:
-                    verify_signed_acl(value[b"acl"], value[b"root"])
-                else:
-                    assert value[b"denied"] == 1 and value[b"invite"] == b""
-                assert not list((node.state / "advanced").glob("*.acl"))
-                assert not list((node.state / "advanced").glob("*.state"))
-                if node is owner:
-                    assert value[b"members"][bytes.fromhex(duser)][b"denied"] == 1
-                    assert value[b"members"][bytes.fromhex(muser)][b"access_cert"]
-                    assert data(node, "SELECT entry FROM files WHERE folder=?", (fid,))
+            [(raw,)] = data(owner, "SELECT data FROM advanced_shares WHERE folder=?", (oid,))
+            value = decode(raw)
+            identity = value[b"identity"]
+            verify_private_keys(identity)
+            verify_signed_acl(value[b"acl"], value[b"root"])
+            assert not list((owner.state / "advanced").glob("*.acl"))
+            assert not list((owner.state / "advanced").glob("*.state"))
+            assert value[b"members"][bytes.fromhex(duser)][b"denied"] == 1
+            assert value[b"members"][bytes.fromhex(muser)][b"access_cert"]
+            assert data(owner, "SELECT entry FROM files WHERE folder=?", (oid,))
 
             restart_all()
             assert role(owner, oid) == "owner"
             assert role(member, mid) == "revoked"
             assert role(denied, did) == "denied"
             assert (owner.share / "authorized.dat").read_bytes() == b"signed member fixture"
+            assert not (denied.share / "authorized.dat").exists()
             (owner.share / "must-not-leak.dat").write_bytes(b"post-revocation")
             absent_through(member, owner, "must-not-leak.dat", 1)
-            for node, fid in zip(nodes, (oid, mid, did)):
-                node.stop()
-                [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
-                assert decode(raw)[b"identity"] == keys[node]
+            absent_through(denied, owner, "must-not-leak.dat", 1)
+            owner.stop()
+            [(raw,)] = data(owner, "SELECT data FROM advanced_shares WHERE folder=?", (oid,))
+            assert decode(raw)[b"identity"] == identity
         finally:
             for node in nodes:
                 node.stop()

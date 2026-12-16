@@ -51,12 +51,13 @@ class PartialSourcesTests(DaemonTestCase):
     @requires_version("v2", feature="recovery")
     def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
         publisher = self.start_node("original", command=self.peer_command)
-        sources = [self.start_node(name, command=self.peer_command, download_limit=256)
+        # These disposable fixtures use the target implementation because we seed their caches.
+        sources = [self.start_node(name, download_limit=256)
                    for name in ("even", "odd")]
         name = "sparse.bin"
         payload = shake_256(b"complementary pieces").digest(2 * 1024 * 1024)
-        write(publisher, name, payload)
         share = publisher.add("ab")
+        write(publisher, name, payload)
         ids = [source.add("ab", share["read_key"])["id"] for source in sources]
 
         def percentage(node, fid):
@@ -79,7 +80,7 @@ class PartialSourcesTests(DaemonTestCase):
         publisher.stop()
 
         # Only adjust disposable, stopped source caches. Leave their signed
-        # metadata intact and never write to the target's volume.
+        # metadata intact and never write to the receiver's volume.
         even, odd = sources
         first, metadata = cache(even, ids[0])
         second, other = cache(odd, ids[1])
