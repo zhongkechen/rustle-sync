@@ -199,17 +199,11 @@ installed wheel.
 Check the actual transport used when testing discovery, relays or recovery.
 Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
-### Portable interop coverage
+### Selecting cases
 
-`--coverage interop` selects the shared portable baseline within the chosen
-`--profile`: 17 v2 cases (standard shares, file modification times, direct TCP
-and interrupted recovery), plus two established advanced approval/role/revocation
-cases in v3. To select just those two cases, use
-`--profile v3 --coverage interop --feature advanced`.
-Coverage is explicit and does not depend on adapter selection. The default
-`full` keeps every case in that profile, including denial. For diagnostics
-outside the portable baseline, omit `--coverage` and select `--case`; combining
-the flags intersects their scope and a pattern with no match is an error.
+The runner includes every case in the chosen protocol profile. Use `--feature`
+or `--case` for explicit diagnostics; combining them takes their intersection.
+The selection does not depend on the adapters.
 
 ### Adapter classes
 

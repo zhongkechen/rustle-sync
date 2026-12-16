@@ -16,7 +16,7 @@ import unittest
 
 from client_adapters import Adapter, AdapterSpec
 from fixtures import DaemonTestCase
-from profiles import COVERAGE, FEATURES, PROFILES, select_cases
+from profiles import FEATURES, PROFILES, select_cases
 from reporting import CaseReport, result_type
 from sync_scenarios import progress, test_start
 from test_catalog import CatalogTests, method_name
@@ -68,8 +68,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
-    parser.add_argument("--coverage", choices=COVERAGE, default="full",
-                        help="Explicit case scope within the selected profile (default: full)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
@@ -97,9 +95,6 @@ def main(argv=None):
     names = [name for _, name, _, _ in entries]
     if len(set(names)) != len(names):
         parser.error("Duplicate test case names in the selected profile")
-    if args.coverage != "full":
-        entries = [entry for entry in entries
-                   if entry[2] == "catalog" and args.coverage in entry[3].coverage]
     if args.feature:
         entries = [item for item in entries if item[0] in args.feature]
         for feature in args.feature:
@@ -108,7 +103,7 @@ def main(argv=None):
     if args.case:
         for pattern in args.case:
             if not any(fnmatchcase(name, pattern) for _, name, _, _ in entries):
-                parser.error(f"no cases match {pattern!r} in the selected profile, coverage and features")
+                parser.error(f"no cases match {pattern!r} in the selected profile and features")
         entries = [item for item in entries if any(fnmatchcase(item[1], p) for p in args.case)]
     if not entries:
         parser.error("no cases selected")

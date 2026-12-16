@@ -174,32 +174,17 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(launches, {role: command
                                             for role, command in expected.items()})
 
-    def test_interop_coverage_preserves_portable_matrix(self):
-        standard = {f"{fmt}-{mode}-{role}-creates"
-                    for fmt in ("ab", "def", "gh")
-                    for mode in ("read-write", "read-only")
-                    for role in ("target", "peer")}
-        v2 = standard | {"ab-file-mtime-peer-creates", "ab-file-mtime-target-creates",
-                         "ab-resume-peer-as-primary", "ab-resume-peer-as-backup",
-                         "direct-tcp-known-peer"}
-        advanced = {"advanced-peer-owns", "advanced-target-owns"}
-        for profile, expected in (("v2", v2), ("v3", v2 | advanced)):
+    def test_full_profile_is_independent_of_adapter_and_includes_denial(self):
+        for profile in ("v2", "v3", "all"):
             with self.subTest(profile=profile):
-                self.assertEqual(self.list_cases("--profile", profile, "--coverage", "interop"), expected)
-                self.assertEqual(self.list_cases("--profile", profile, "--coverage", "interop",
-                                                 "--peer-adapter", "nonexistent:Adapter"), expected)
-                self.assertTrue(expected < self.list_cases("--profile", profile))
-        self.assertEqual(self.list_cases("--profile", "v2", "--case", "ab-read-write-peer-creates"),
-                         {"ab-read-write-peer-creates"})
-        self.assertEqual(self.list_cases("--profile", "v3", "--coverage", "interop",
-                                         "--feature", "advanced"), advanced)
-
-    def test_explicit_denial_scope_is_not_silently_filtered(self):
+                expected = self.list_cases("--profile", profile)
+                self.assertEqual(self.list_cases("--profile", profile, "--peer-adapter",
+                                                 "nonexistent:Adapter"), expected)
+        names = self.list_cases("--profile", "v3", "--feature", "advanced")
+        self.assertTrue({"advanced-peer-owns", "advanced-target-owns",
+                         "advanced-peer-denies", "advanced-target-denies"} <= names)
         name = "advanced-target-denies"
         self.assertEqual(self.list_cases("--profile", "v3", "--case", name), {name})
-        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit):
-            main(["--profile", "v3", "--coverage", "interop", "--case", name, "--list"])
-        self.assertIn("no cases match", output.getvalue())
 
     def test_execution_requires_both_adapters(self):
         for args, missing in (([], "target"), (["--target-adapter", "rustle_adapter:RustleAdapter"], "peer")):
