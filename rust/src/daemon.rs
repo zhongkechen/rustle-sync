@@ -5,9 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -850,11 +848,11 @@ impl Node {
     }
 
     fn watch_network(self: Arc<Self>, interval: Duration) {
-        let mut routes = fs::read("/proc/net/route").ok();
+        let mut routes = route_snapshot();
         while !self.stopping.load(Ordering::Acquire) {
             thread::sleep(interval);
             let snapshot = crate::lan::interfaces();
-            let current_routes = fs::read("/proc/net/route").ok();
+            let current_routes = route_snapshot();
             let mut current = self.network.lock().unwrap();
             if *current != snapshot || routes != current_routes {
                 *current = snapshot;
@@ -2376,11 +2374,13 @@ pub fn serve(options: Options) -> Result<()> {
     let peer = if config.enable_ipv6.unwrap_or(true) {
         if let Ok(SocketAddr::V4(ip)) = address.parse::<SocketAddr>() {
             if ip.ip().is_unspecified() {
-                TcpListener::bind((Ipv6Addr::UNSPECIFIED, ip.port()))
+                bind_tcp_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, ip.port())))
                     .or_else(|_| TcpListener::bind(&address))
             } else {
                 TcpListener::bind(&address)
             }
+        } else if let Ok(addr) = address.parse::<SocketAddr>() {
+            bind_tcp_listener(addr)
         } else {
             TcpListener::bind(&address)
         }
@@ -2465,7 +2465,7 @@ pub fn serve(options: Options) -> Result<()> {
         );
         let socket = match utp.as_ref().filter(|_| shared_udp) {
             Some(endpoint) => endpoint.socket()?,
-            None => UdpSocket::bind(SocketAddr::new(
+            None => utp::bind_udp(SocketAddr::new(
                 peer_endpoint.ip(),
                 config.dht_port.unwrap_or(0),
             ))?,
@@ -2730,6 +2730,40 @@ pub fn serve(options: Options) -> Result<()> {
     result
 }
 
+fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
+    if let SocketAddr::V6(v6) = address {
+        if v6.ip().is_unspecified() {
+            let fd = rustix::net::socket(
+                rustix::net::AddressFamily::INET6,
+                rustix::net::SocketType::STREAM,
+                None,
+            )?;
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+            let _ = rustix::net::sockopt::set_socket_reuseaddr(&fd, true);
+            let _ = rustix::net::sockopt::set_ipv6_v6only(&fd, false);
+            rustix::net::bind(&fd, &address)?;
+            rustix::net::listen(&fd, 128)?;
+            return Ok(TcpListener::from(fd));
+        }
+    }
+    TcpListener::bind(address)
+}
+
+fn route_snapshot() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read("/proc/net/route").ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        nat::default_gateway().map(|ip| ip.octets().to_vec())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
@@ -2747,7 +2781,7 @@ mod management_io_tests {
     }
 
     #[test]
-    fn accepted_plaintext_and_tls_streams_inherit_write_timeout() -> Result<()> {
+    fn accepted_plaintext_and_tls_stream_timeout_policy() -> Result<()> {
         use openssl::{
             asn1::Asn1Time,
             hash::MessageDigest,
@@ -2758,6 +2792,9 @@ mod management_io_tests {
         };
         let check = |socket: &TcpStream| -> io::Result<()> {
             assert_eq!(socket.read_timeout()?, None);
+            // Darwin does not inherit SO_SNDTIMEO on accept. Keep covering
+            // its plaintext and TLS paths without asserting the Linux policy.
+            #[cfg(target_os = "linux")]
             assert_eq!(socket.write_timeout()?, Some(MANAGEMENT_WRITE_TIMEOUT));
             Ok(())
         };

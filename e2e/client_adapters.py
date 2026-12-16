@@ -2,6 +2,7 @@
 
 """Process control adapters; shared assertions live in sync_scenarios."""
 import json
+from pathlib import Path
 import secrets
 import subprocess
 from urllib.error import HTTPError, URLError
@@ -20,12 +21,12 @@ class ProcessAdapter:
     def __init__(self, command, role, root, peer_port, http_port):
         self.command = command
         self.role = role
-        self.root = root
+        self.root = Path(root).resolve()
         self.peer_port = peer_port
         self.http_port = http_port
-        self.share = root / "share"
-        self.state = root / "state"
-        self.log = root / "daemon.log"
+        self.share = self.root / "share"
+        self.state = self.root / "state"
+        self.log = self.root / "daemon.log"
         self.process = None
         self.share.mkdir(parents=True)
         self.state.mkdir()

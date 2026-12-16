@@ -501,6 +501,18 @@ impl Advanced {
         identity: Option<&Value>,
         prior: Vec<Value>,
     ) -> Result<Option<Vec<u8>>> {
+        self.update_member_with_limit(peer, user, role, identity, prior, MAX_RECORD)
+    }
+
+    fn update_member_with_limit(
+        &self,
+        peer: PeerId,
+        user: UserId,
+        role: &str,
+        identity: Option<&Value>,
+        prior: Vec<Value>,
+        wire_limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
         ensure!(
             self.owner == self.identity.user && self.owner != user,
             "advanced change requires the owner and a different member"
@@ -591,7 +603,7 @@ impl Advanced {
             })
             .transpose()?;
         let next = state.0.merged(&records, &self.root)?;
-        check_acl_wire_size(next.records(), MAX_RECORD)?;
+        check_acl_wire_size(next.records(), wire_limit)?;
         state.0.check_update(&next)?;
         self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
         state.0 = next;
@@ -692,6 +704,71 @@ mod tests {
         .len();
         check_acl_wire_size(records.clone(), exact)?;
         assert!(check_acl_wire_size(records, exact - 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_owner_approval_preserves_acl_and_pending_member() -> Result<()> {
+        use rusqlite::{params, Connection};
+
+        let volume = tempfile::tempdir()?;
+        let owner = test_owner(volume.path().to_owned())?;
+        let applicant = Identity::create(b"applicant")?;
+        let identity = applicant.public();
+        let before_hash = owner.hash();
+        let before_records = owner.records();
+        let before = encode(&dict([
+            (
+                "acl",
+                dict([
+                    ("entries", Value::List(before_records.clone())),
+                    ("hash", bytes(before_hash)),
+                ]),
+            ),
+            (
+                "members",
+                Value::Dict([(applicant.user.to_vec(), identity.clone())].into()),
+            ),
+        ]));
+        let db = Connection::open(volume.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('share', '{}')", [])?;
+        db.execute(
+            "INSERT INTO advanced_shares VALUES ('share', ?1)",
+            params![&before],
+        )?;
+        let read_acl = || -> rusqlite::Result<Vec<u8>> {
+            db.query_row(
+                "SELECT data FROM advanced_shares WHERE folder='share'",
+                [],
+                |row| row.get(0),
+            )
+        };
+
+        let limit = encode(&dict([
+            ("m", bytes(b"acl_entries")),
+            ("list", Value::List(before_records.clone())),
+        ]))
+        .len();
+        let rejection = owner
+            .update_member_with_limit(
+                [1; 20],
+                applicant.user,
+                "write",
+                Some(&identity),
+                vec![],
+                limit,
+            )
+            .unwrap_err();
+        assert!(rejection.to_string().contains("wire record limit"));
+        assert_eq!(owner.hash(), before_hash);
+        assert_eq!(owner.records(), before_records);
+        assert_eq!(read_acl()?, before);
+        assert!(owner
+            .update_member([1; 20], applicant.user, "write", Some(&identity), vec![])?
+            .is_some());
+        assert_ne!(read_acl()?, before);
+        assert_eq!(owner.role_for(&applicant.user), "write");
         Ok(())
     }
 

@@ -2,12 +2,15 @@
 
 import base64
 import json
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, RLock
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -22,6 +25,7 @@ from rustle_sync.advanced_acl import (
     certificate_name_id, entry_digest, verify_direct_access_certificate,
     verify_direct_member_manifest, verify_document, verify_manifest_signature,
 )
+from rustle_sync.advanced_service import AdvancedShares
 from rustle_sync.codec import encode, sha
 from rustle_sync.encrypted import keccak256
 from rustle_sync.index import Folder
@@ -213,6 +217,46 @@ class AdvancedMembershipTests(unittest.TestCase):
 
     def member_key(self):
         return AdvancedKey(Enrollment(self.enrollment.root, self.member_certificate, self.granted), self.member)
+
+    def test_rejected_owner_approval_does_not_change_persisted_membership(self):
+        with TemporaryDirectory() as directory:
+            volume = Path(directory)
+            with closing(Store(volume / "state")) as store:
+                root = volume / "share"
+                root.mkdir()
+                node = SimpleNamespace(
+                    lock=RLock(), peer_id=b"o" * 20, store=store, folders={},
+                    ignore_symlinks=False, sync_extended_attributes=False, changed=Event(),
+                )
+                service = AdvancedShares(node)
+                config = FolderConfig("owner", "", root.name, str(root))
+                pending = {
+                    b"name": self.member.name, b"public_keys": self.member.public_keys(),
+                }
+                initial = {
+                    b"owner": 1, b"root": self.enrollment.root, b"access": self.enrollment.access,
+                    b"acl": self.enrollment.acl, b"identity": self.owner.private_data(),
+                    b"members": {self.member.user: pending},
+                }
+                store.put_advanced_share(config, initial)
+                folder = node.folders[config.id] = service.load(config)
+                before = deepcopy(store.advanced_share(config.id))
+
+                # Lower only the validator limit: exercise rejection with a normal,
+                # locally generated membership rather than constructing a large ACL.
+                limit = len(encode({b"m": b"acl_entries", b"list": before[b"acl"][b"entries"]}))
+                with patch("rustle_sync.protocol.MAX_RECORD", limit):
+                    with self.assertRaisesRegex(ValueError, "wire record limit"):
+                        service.set_member(config.id, self.member.user.hex(), "approve", "write")
+
+                self.assertEqual(store.advanced_share(config.id), before)
+                self.assertEqual(service.state[config.id], before)
+                self.assertEqual(folder.key.acl, before[b"acl"])
+                self.assertFalse(node.changed.is_set())
+
+                service.set_member(config.id, self.member.user.hex(), "approve", "write")
+                self.assertIn(b"access_cert", store.advanced_share(config.id)[b"members"][self.member.user])
+                self.assertTrue(node.changed.is_set())
 
     def test_demotion_keeps_only_accepted_member_versions_in_the_tree(self):
         key = self.member_key()

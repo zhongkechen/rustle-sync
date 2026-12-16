@@ -16,7 +16,7 @@ use crate::crypto::{path_value, random, read_path, RelativePath};
 use crate::daemon::sqlite_store::{ArchiveRow, SqliteStore};
 
 use super::{
-    display_path, missing_parent, now, save, stamp, visible_name, Folder, OpenDirectory, Stamp,
+    display_path, missing_parent, now, stamp, visible_name, EntryMeta, Folder, OpenDirectory, Stamp,
 };
 
 const INDEX: &[u8] = b".rustle-sync-versions";
@@ -78,10 +78,7 @@ impl Item {
         if let Some(hash) = &self.hash {
             value.put("hash", bytes(hash));
         }
-        save(
-            &index.path(format!("{}.meta", self.id).as_bytes()),
-            &encode(&value),
-        )
+        index.save(format!("{}.meta", self.id).as_bytes(), &encode(&value))
     }
 
     fn path_on_disk(&self, root: &Path) -> PathBuf {
@@ -181,7 +178,7 @@ impl Folder {
         &self,
         parent: &OpenDirectory,
         path: &RelativePath,
-        expected: &fs::Metadata,
+        expected: &EntryMeta,
         reason: &str,
     ) -> Result<()> {
         if self.key.kind == b'F' || !self.preferences().deletetotrash || !expected.is_file() {
@@ -207,9 +204,7 @@ impl Folder {
             ),
             Err(error) => return Err(error),
         };
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rustle-sync-")
-            .tempfile_in(target.proc_path())?;
+        let mut temporary = target.create_temp(".rustle-sync-")?;
         let hash = self.archive_digest(&mut source, original.size, temporary.as_file_mut())?;
         ensure!(
             stamp(&source.metadata()?) == original
@@ -217,11 +212,11 @@ impl Folder {
             "file changed during archiving"
         );
         temporary.as_file().sync_all()?;
-        let (stored_name, archived) = match temporary.persist_noclobber(target.path(&preferred)) {
+        let (stored_name, archived) = match temporary.persist_noclobber(&target, &preferred) {
             Ok(file) => (preferred, file),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                 let alternative = format!(".rustle-sync-{id}.version").into_bytes();
-                let file = error.file.persist_noclobber(target.path(&alternative))?;
+                let file = error.file.persist_noclobber(&target, &alternative)?;
                 (alternative, file)
             }
             Err(error) => return Err(error.into()),
@@ -245,7 +240,7 @@ impl Folder {
         };
         if let Err(error) = persisted {
             if let Some(name) = item.stored.last() {
-                let _ = fs::remove_file(target.path(name));
+                let _ = target.remove_file(name);
             }
             return Err(error);
         }
@@ -283,9 +278,11 @@ impl Folder {
             let index = archive.child(INDEX, true)?;
             self.import_legacy_archive(&archive, &index)?;
             let mut records = Vec::new();
-            for entry in fs::read_dir(index.proc_path())? {
-                let name = entry?.file_name();
-                if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".meta")) {
+            for name in index.read_dir()? {
+                if let Some(id) = std::str::from_utf8(&name)
+                    .ok()
+                    .and_then(|name| name.strip_suffix(".meta"))
+                {
                     records.push(Item::load(&index, id)?);
                 }
             }
@@ -337,9 +334,11 @@ impl Folder {
             return Ok(());
         }
         let mut stored = BTreeSet::new();
-        for file in fs::read_dir(destination.proc_path())? {
-            let name = file?.file_name();
-            if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".meta")) {
+        for name in destination.read_dir()? {
+            if let Some(id) = std::str::from_utf8(&name)
+                .ok()
+                .and_then(|name| name.strip_suffix(".meta"))
+            {
                 stored.insert(Item::load(destination, id)?.stored);
             }
         }
@@ -366,16 +365,16 @@ impl Folder {
                 )?)
             };
             let dir = directory.as_ref().unwrap_or(root);
-            for file in fs::read_dir(dir.proc_path())? {
-                let entry = file?;
-                let name = entry.file_name();
-                let name = name.as_bytes();
+            for name in dir.read_dir()? {
+                let name = name.as_slice();
                 if !visible_name(name) {
                     continue;
                 }
                 let mut path = parent.clone();
                 path.push(name.to_vec());
-                let kind = entry.file_type()?;
+                let Some(kind) = dir.status(name)? else {
+                    continue;
+                };
                 if kind.is_dir() && path.len() < 32 {
                     unvisited.push(path);
                 } else if kind.is_file() && !stored.contains(&path) {
@@ -412,7 +411,7 @@ impl Folder {
                 }
             }
         }
-        save(&destination.path(IMPORTED), b"1")
+        destination.save(IMPORTED, b"1")
     }
 
     pub(crate) fn expire_archive(&self, days: u64) -> Result<()> {
@@ -435,7 +434,7 @@ impl Folder {
                     .context("missing archived filename")?;
                 let dir = subdirectory(archive_root(&self.root, false)?, parents, false)?;
                 if dir.status(file)?.as_ref().map(stamp) == Some(item.stamp) {
-                    fs::remove_file(dir.path(file))?;
+                    dir.remove_file(file)?;
                     db.delete_archive(&p.id, self.root.as_os_str().as_bytes(), &item.id)?;
                 }
             }
@@ -451,10 +450,11 @@ impl Folder {
             Err(error) if missing_parent(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
-        for entry in fs::read_dir(index.proc_path())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".meta")) else {
+        for name in index.read_dir()? {
+            let Some(id) = std::str::from_utf8(&name)
+                .ok()
+                .and_then(|name| name.strip_suffix(".meta"))
+            else {
                 continue;
             };
             let item = Item::load(&index, id)?;
@@ -471,8 +471,8 @@ impl Folder {
                     if dir.status(file)?.as_ref().map(stamp) != Some(item.stamp) {
                         continue;
                     }
-                    fs::remove_file(dir.path(file))?;
-                    fs::remove_file(index.path(name.as_encoded_bytes()))?;
+                    dir.remove_file(file)?;
+                    index.remove_file(&name)?;
                 }
                 Err(error) if missing_parent(&error) => {}
                 Err(error) => return Err(error),
@@ -513,9 +513,7 @@ impl Folder {
                 .is_none_or(|status| replace && status.is_file()),
             "restore destination already exists"
         );
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rustle-sync-")
-            .tempfile_in(parent.proc_path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
         io::copy(&mut source, temporary.as_file_mut())?;
         ensure!(
             stamp(&source.metadata()?) == item.stamp,
@@ -537,9 +535,9 @@ impl Folder {
         );
         if let Some(status) = initial {
             self.archive_existing(&parent, &item.path, &status, "restore")?;
-            temporary.persist(parent.path(name))?;
+            temporary.persist(&parent, name)?;
         } else {
-            temporary.persist_noclobber(parent.path(name))?;
+            temporary.persist_noclobber(&parent, name)?;
         }
         drop(index_lock);
         self.scan()?;

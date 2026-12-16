@@ -1,136 +1,597 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
-
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use crate::folder::visible_name;
 
-const MAX_WATCHES: usize = 8192;
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::time::Duration;
 
-pub(super) struct Watch {
-    fd: OwnedFd,
-    roots: BTreeSet<PathBuf>,
-    paths: BTreeMap<PathBuf, i32>,
-    rebuild: bool,
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+
+    use super::visible_name;
+
+    const MAX_WATCHES: usize = 8192;
+
+    pub(super) struct Watch {
+        fd: OwnedFd,
+        roots: BTreeSet<PathBuf>,
+        paths: BTreeMap<PathBuf, i32>,
+        rebuild: bool,
+    }
+
+    impl Watch {
+        pub(super) fn new() -> Option<Self> {
+            let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+            Some(Self {
+                fd,
+                roots: BTreeSet::new(),
+                paths: BTreeMap::new(),
+                rebuild: true,
+            })
+        }
+
+        pub(super) fn refresh(&mut self, roots: BTreeSet<PathBuf>) {
+            if !self.rebuild && roots == self.roots {
+                return;
+            }
+            self.roots = roots;
+            self.rebuild = false;
+            let mut wanted = BTreeSet::new();
+            let mut pending: Vec<_> = self.roots.iter().cloned().map(|path| (path, 0)).collect();
+            while let Some((path, depth)) = pending.pop() {
+                if wanted.len() >= MAX_WATCHES {
+                    break;
+                }
+                if !path.symlink_metadata().is_ok_and(|item| item.is_dir())
+                    || !wanted.insert(path.clone())
+                {
+                    continue;
+                }
+                if depth < 32 {
+                    if depth == 0 {
+                        wanted.insert(path.join(".sync"));
+                    }
+                    if let Ok(entries) = fs::read_dir(&path) {
+                        pending.extend(
+                            entries
+                                .flatten()
+                                .filter(|entry| {
+                                    visible_name(entry.file_name().as_bytes())
+                                        && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                                })
+                                .map(|entry| (entry.path(), depth + 1))
+                                .take(MAX_WATCHES.saturating_sub(pending.len())),
+                        );
+                    }
+                }
+            }
+            self.paths.retain(|path, watch| {
+                let keep = wanted.contains(path);
+                if !keep {
+                    let _ = inotify::remove_watch(&self.fd, *watch);
+                }
+                keep
+            });
+            let events = WatchFlags::MODIFY
+                | WatchFlags::CLOSE_WRITE
+                | WatchFlags::ATTRIB
+                | WatchFlags::CREATE
+                | WatchFlags::DELETE
+                | WatchFlags::MOVED_FROM
+                | WatchFlags::MOVED_TO
+                | WatchFlags::MOVE_SELF
+                | WatchFlags::DELETE_SELF
+                | WatchFlags::DONT_FOLLOW
+                | WatchFlags::ONLYDIR;
+            for path in wanted {
+                if !self.paths.contains_key(&path) {
+                    if let Ok(id) = inotify::add_watch(&self.fd, &path, events) {
+                        self.paths.insert(path, id);
+                    }
+                }
+            }
+        }
+
+        pub(super) fn wait(&mut self, timeout: Duration) -> bool {
+            let mut poll = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // poll borrows one initialized descriptor for the duration of the call.
+            if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
+                return false;
+            }
+            let mut bytes = [MaybeUninit::uninit(); 8192];
+            let mut reader = inotify::Reader::new(&self.fd, &mut bytes);
+            let mut changed = false;
+            for _ in 0..MAX_WATCHES {
+                let Ok(event) = reader.next() else { break };
+                let kind = event.events();
+                if kind.contains(ReadFlags::IGNORED) {
+                    self.paths.retain(|_, watch| *watch != event.wd());
+                    self.rebuild = true;
+                    continue;
+                }
+                let name = event.file_name().map(|name| name.to_bytes());
+                if name == Some(b".sync".as_slice())
+                    || kind.intersects(
+                        ReadFlags::ISDIR
+                            | ReadFlags::QUEUE_OVERFLOW
+                            | ReadFlags::MOVE_SELF
+                            | ReadFlags::DELETE_SELF,
+                    )
+                {
+                    self.rebuild = true;
+                }
+                if name.is_none_or(visible_name) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+    }
 }
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::collections::BTreeSet;
+    use std::ffi::{c_void, CStr};
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::ptr;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use super::relevant_fsevent;
+
+    type CFAllocatorRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+    type CFTimeInterval = f64;
+    type FSEventStreamRef = *mut c_void;
+    type ConstFSEventStreamRef = *const c_void;
+    type FSEventStreamEventId = u64;
+    type FSEventStreamCreateFlags = u32;
+    type FSEventStreamEventFlags = u32;
+    type DispatchQueue = *mut c_void;
+
+    const CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const FSEVENT_STREAM_EVENT_ID_SINCE_NOW: FSEventStreamEventId = u64::MAX;
+    const FSEVENT_STREAM_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
+    const FSEVENT_STREAM_CREATE_FLAG_WATCH_ROOT: FSEventStreamCreateFlags = 0x0000_0004;
+    const FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS: FSEventStreamCreateFlags = 0x0000_0010;
+
+    #[repr(C)]
+    struct CFArrayCallBacks {
+        version: CFIndex,
+        retain: *const c_void,
+        release: *const c_void,
+        copy_description: *const c_void,
+        equal: *const c_void,
+    }
+
+    #[repr(C)]
+    struct FSEventStreamContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFStringRef>,
+    }
+
+    type FSEventStreamCallback = unsafe extern "C" fn(
+        stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: usize,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        event_ids: *const FSEventStreamEventId,
+    );
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFTypeArrayCallBacks: CFArrayCallBacks;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFArrayCreate(
+            allocator: CFAllocatorRef,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            call_backs: *const CFArrayCallBacks,
+        ) -> CFArrayRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn FSEventStreamCreate(
+            allocator: CFAllocatorRef,
+            callback: FSEventStreamCallback,
+            context: *mut FSEventStreamContext,
+            paths_to_watch: CFArrayRef,
+            since_when: FSEventStreamEventId,
+            latency: CFTimeInterval,
+            flags: FSEventStreamCreateFlags,
+        ) -> FSEventStreamRef;
+        fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueue);
+        fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        fn FSEventStreamStop(stream_ref: FSEventStreamRef);
+        fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
+        fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
+    }
+
+    extern "C" {
+        fn dispatch_queue_create(label: *const libc::c_char, attr: *const c_void) -> DispatchQueue;
+        fn dispatch_release(object: *mut c_void);
+    }
+
+    struct CallbackState {
+        roots: Vec<Vec<u8>>,
+        signal: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    unsafe extern "C" fn release_state(info: *const c_void) {
+        if !info.is_null() {
+            drop(Box::from_raw(info as *mut CallbackState));
+        }
+    }
+
+    unsafe extern "C" fn on_fsevents(
+        _stream_ref: ConstFSEventStreamRef,
+        client_callback_info: *mut c_void,
+        num_events: usize,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        _event_ids: *const FSEventStreamEventId,
+    ) {
+        if client_callback_info.is_null() || event_paths.is_null() || event_flags.is_null() {
+            return;
+        }
+        let state = &*(client_callback_info as *const CallbackState);
+        let paths = event_paths as *const *const libc::c_char;
+        let mut relevant = false;
+        for index in 0..num_events {
+            let raw = *paths.add(index);
+            if raw.is_null() {
+                continue;
+            }
+            let path = CStr::from_ptr(raw).to_bytes();
+            let flags = *event_flags.add(index);
+            if relevant_fsevent(path, flags, &state.roots) {
+                relevant = true;
+                break;
+            }
+        }
+        if relevant {
+            let (lock, condvar) = &*state.signal;
+            if let Ok(mut dirty) = lock.lock() {
+                *dirty = true;
+                condvar.notify_one();
+            }
+        }
+    }
+
+    pub(super) struct Watch {
+        queue: DispatchQueue,
+        stream: FSEventStreamRef,
+        roots: BTreeSet<PathBuf>,
+        signal: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Watch {
+        pub(super) fn new() -> Option<Self> {
+            let label = c"org.rustle-sync.fsevents";
+            // SAFETY: label is a static NUL-terminated C string and attr is NULL for a serial queue.
+            let queue = unsafe { dispatch_queue_create(label.as_ptr(), ptr::null()) };
+            if queue.is_null() {
+                return None;
+            }
+            Some(Self {
+                queue,
+                stream: ptr::null_mut(),
+                roots: BTreeSet::new(),
+                signal: Arc::new((Mutex::new(false), Condvar::new())),
+            })
+        }
+
+        fn stop_stream(&mut self) {
+            if !self.stream.is_null() {
+                // SAFETY: self.stream was created by FSEventStreamCreate and scheduled on self.queue.
+                unsafe {
+                    FSEventStreamStop(self.stream);
+                    FSEventStreamInvalidate(self.stream);
+                    FSEventStreamRelease(self.stream);
+                }
+                self.stream = ptr::null_mut();
+            }
+        }
+
+        pub(super) fn refresh(&mut self, roots: BTreeSet<PathBuf>) {
+            let resolved: BTreeSet<PathBuf> = roots
+                .into_iter()
+                .filter_map(|path| fs::canonicalize(&path).ok())
+                .filter(|path| path.is_dir())
+                .collect();
+            if resolved == self.roots && (!self.stream.is_null() || self.roots.is_empty()) {
+                return;
+            }
+            self.stop_stream();
+            self.roots = resolved;
+            if self.roots.is_empty() {
+                return;
+            }
+            let root_bytes: Vec<Vec<u8>> = self
+                .roots
+                .iter()
+                .map(|path| path.as_os_str().as_bytes().to_vec())
+                .collect();
+            let mut cf_strings = Vec::with_capacity(root_bytes.len());
+            for raw in &root_bytes {
+                // SAFETY: raw points to valid UTF-8/path bytes for the duration of the call.
+                let cf = unsafe {
+                    CFStringCreateWithBytes(
+                        ptr::null(),
+                        raw.as_ptr(),
+                        raw.len() as CFIndex,
+                        CF_STRING_ENCODING_UTF8,
+                        0,
+                    )
+                };
+                if !cf.is_null() {
+                    cf_strings.push(cf);
+                }
+            }
+            if cf_strings.is_empty() {
+                return;
+            }
+            // SAFETY: cf_strings contains valid retained CFStringRef pointers.
+            let array = unsafe {
+                CFArrayCreate(
+                    ptr::null(),
+                    cf_strings.as_ptr(),
+                    cf_strings.len() as CFIndex,
+                    &kCFTypeArrayCallBacks,
+                )
+            };
+            for cf in cf_strings {
+                unsafe { CFRelease(cf) };
+            }
+            if array.is_null() {
+                return;
+            }
+            let state = Box::into_raw(Box::new(CallbackState {
+                roots: root_bytes,
+                signal: Arc::clone(&self.signal),
+            }));
+            let mut context = FSEventStreamContext {
+                version: 0,
+                info: state as *mut c_void,
+                retain: None,
+                release: Some(release_state),
+                copy_description: None,
+            };
+            let flags = FSEVENT_STREAM_CREATE_FLAG_NO_DEFER
+                | FSEVENT_STREAM_CREATE_FLAG_WATCH_ROOT
+                | FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS;
+            // SAFETY: context and array are valid for FSEventStreamCreate; array is released below.
+            let stream = unsafe {
+                FSEventStreamCreate(
+                    ptr::null(),
+                    on_fsevents,
+                    &mut context,
+                    array,
+                    FSEVENT_STREAM_EVENT_ID_SINCE_NOW,
+                    0.05,
+                    flags,
+                )
+            };
+            unsafe { CFRelease(array) };
+            if stream.is_null() {
+                unsafe { release_state(state as *const c_void) };
+                return;
+            }
+            unsafe {
+                FSEventStreamSetDispatchQueue(stream, self.queue);
+                if FSEventStreamStart(stream) == 0 {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    return;
+                }
+            }
+            self.stream = stream;
+        }
+
+        pub(super) fn wait(&mut self, timeout: Duration) -> bool {
+            let (lock, condvar) = &*self.signal;
+            let Ok(guard) = lock.lock() else {
+                return false;
+            };
+            let (mut guard, _) = match condvar.wait_timeout_while(guard, timeout, |dirty| !*dirty) {
+                Ok(result) => result,
+                Err(_) => return false,
+            };
+            let changed = *guard;
+            *guard = false;
+            changed
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.stop_stream();
+            if !self.queue.is_null() {
+                // SAFETY: self.queue was created by dispatch_queue_create and no stream remains attached.
+                unsafe { dispatch_release(self.queue) };
+                self.queue = ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod platform {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    pub(super) struct Watch;
+
+    impl Watch {
+        pub(super) fn new() -> Option<Self> {
+            None
+        }
+
+        pub(super) fn refresh(&mut self, _roots: BTreeSet<PathBuf>) {}
+
+        pub(super) fn wait(&mut self, _timeout: Duration) -> bool {
+            false
+        }
+    }
+}
+
+pub(super) struct Watch(platform::Watch);
 
 impl Watch {
     pub(super) fn new() -> Option<Self> {
-        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
-        Some(Self {
-            fd,
-            roots: BTreeSet::new(),
-            paths: BTreeMap::new(),
-            rebuild: true,
-        })
+        platform::Watch::new().map(Self)
     }
 
     pub(super) fn refresh(&mut self, roots: BTreeSet<PathBuf>) {
-        if !self.rebuild && roots == self.roots {
-            return;
-        }
-        self.roots = roots;
-        self.rebuild = false;
-        let mut wanted = BTreeSet::new();
-        let mut pending: Vec<_> = self.roots.iter().cloned().map(|path| (path, 0)).collect();
-        while let Some((path, depth)) = pending.pop() {
-            if wanted.len() >= MAX_WATCHES {
-                break;
-            }
-            if !path.symlink_metadata().is_ok_and(|item| item.is_dir())
-                || !wanted.insert(path.clone())
-            {
-                continue;
-            }
-            if depth < 32 {
-                if depth == 0 {
-                    wanted.insert(path.join(".sync"));
-                }
-                if let Ok(entries) = fs::read_dir(&path) {
-                    pending.extend(
-                        entries
-                            .flatten()
-                            .filter(|entry| {
-                                visible_name(entry.file_name().as_bytes())
-                                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                            })
-                            .map(|entry| (entry.path(), depth + 1))
-                            .take(MAX_WATCHES.saturating_sub(pending.len())),
-                    );
-                }
-            }
-        }
-        self.paths.retain(|path, watch| {
-            let keep = wanted.contains(path);
-            if !keep {
-                let _ = inotify::remove_watch(&self.fd, *watch);
-            }
-            keep
-        });
-        let events = WatchFlags::MODIFY
-            | WatchFlags::CLOSE_WRITE
-            | WatchFlags::ATTRIB
-            | WatchFlags::CREATE
-            | WatchFlags::DELETE
-            | WatchFlags::MOVED_FROM
-            | WatchFlags::MOVED_TO
-            | WatchFlags::MOVE_SELF
-            | WatchFlags::DELETE_SELF
-            | WatchFlags::DONT_FOLLOW
-            | WatchFlags::ONLYDIR;
-        for path in wanted {
-            if !self.paths.contains_key(&path) {
-                if let Ok(id) = inotify::add_watch(&self.fd, &path, events) {
-                    self.paths.insert(path, id);
-                }
-            }
-        }
+        self.0.refresh(roots);
     }
 
     pub(super) fn wait(&mut self, timeout: Duration) -> bool {
-        let mut poll = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+        self.0.wait(timeout)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn relevant_fsevent(path: &[u8], flags: u32, roots: &[Vec<u8>]) -> bool {
+    const MUST_SCAN_SUBDIRS: u32 = 0x0000_0001;
+    const USER_DROPPED: u32 = 0x0000_0002;
+    const KERNEL_DROPPED: u32 = 0x0000_0004;
+    const HISTORY_DONE: u32 = 0x0000_0010;
+    const ROOT_CHANGED: u32 = 0x0000_0020;
+    const MOUNT: u32 = 0x0000_0040;
+    const UNMOUNT: u32 = 0x0000_0080;
+
+    if flags & HISTORY_DONE != 0 {
+        return false;
+    }
+    if flags & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT)
+        != 0
+    {
+        return true;
+    }
+    fn trim(mut out: &[u8]) -> &[u8] {
+        while out.len() > 1 && out.ends_with(b"/") {
+            out = &out[..out.len() - 1];
+        }
+        out
+    }
+    let path = trim(path);
+    for root in roots {
+        let root = trim(root);
+        if path == root {
+            return true;
+        }
+        let Some(relative) = path
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix(b"/"))
+        else {
+            continue;
         };
-        let millis = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // poll borrows one initialized descriptor for the duration of the call.
-        if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
-            return false;
+        if relative == b".sync"
+            || relative == b".sync/IgnoreList"
+            || relative == b".sync/StreamsList"
+        {
+            return true;
         }
-        let mut bytes = [MaybeUninit::uninit(); 8192];
-        let mut reader = inotify::Reader::new(&self.fd, &mut bytes);
-        let mut changed = false;
-        for _ in 0..MAX_WATCHES {
-            let Ok(event) = reader.next() else { break };
-            let kind = event.events();
-            if kind.contains(ReadFlags::IGNORED) {
-                self.paths.retain(|_, watch| *watch != event.wd());
-                self.rebuild = true;
-                continue;
-            }
-            let name = event.file_name().map(|name| name.to_bytes());
-            if name == Some(b".sync".as_slice())
-                || kind.intersects(
-                    ReadFlags::ISDIR
-                        | ReadFlags::QUEUE_OVERFLOW
-                        | ReadFlags::MOVE_SELF
-                        | ReadFlags::DELETE_SELF,
-                )
-            {
-                self.rebuild = true;
-            }
-            if name.is_none_or(visible_name) {
-                changed = true;
+        if relative.starts_with(b".sync/") {
+            continue;
+        }
+        if relative.split(|&byte| byte == b'/').all(visible_name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fsevent_filter_matches_visible_and_rule_files() {
+        let roots = vec![b"/private/tmp/share".to_vec()];
+        let hit = |path: &[u8], flags: u32| relevant_fsevent(path, flags, &roots);
+        assert!(hit(b"/private/tmp/share/hello.txt", 0));
+        assert!(hit(b"/private/tmp/share/nested/file.txt", 0));
+        assert!(hit(b"/private/tmp/share/.sync", 0));
+        assert!(hit(b"/private/tmp/share/.sync/IgnoreList", 0));
+        assert!(hit(b"/private/tmp/share/.sync/StreamsList", 0));
+        assert!(!hit(b"/private/tmp/share/.sync/Archive/old.txt", 0));
+        assert!(!hit(b"/private/tmp/share/.rustle-sync-1234.tmp", 0));
+        assert!(!hit(b"/private/tmp/other/hello.txt", 0));
+        assert!(!hit(b"/private/tmp/share/hello.txt", 0x0000_0010));
+        assert!(hit(b"/private/tmp/other", 0x0000_0020));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fsevents_detects_file_and_ignore_list_changes() {
+        use std::fs;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("share");
+        fs::create_dir_all(&root).expect("mkdir");
+        let mut watch = Watch::new().expect("macOS FSEvents watcher");
+        let mut roots = BTreeSet::new();
+        roots.insert(root.clone());
+        watch.refresh(roots);
+
+        let file = root.join("nested").join("hello.txt");
+        fs::create_dir_all(file.parent().unwrap()).expect("nested");
+        fs::write(&file, b"hello macos").expect("write");
+        let mut seen = false;
+        for _ in 0..20 {
+            if watch.wait(Duration::from_millis(200)) {
+                seen = true;
+                break;
             }
         }
-        changed
+        assert!(seen, "FSEvents did not notify for nested file creation");
+
+        fs::create_dir_all(root.join(".sync")).expect("sync dir");
+        fs::write(root.join(".sync/IgnoreList"), b"*.tmp\n").expect("ignore list");
+        let mut seen_rules = false;
+        for _ in 0..20 {
+            if watch.wait(Duration::from_millis(200)) {
+                seen_rules = true;
+                break;
+            }
+        }
+        assert!(seen_rules, "FSEvents did not notify for .sync/IgnoreList");
     }
 }

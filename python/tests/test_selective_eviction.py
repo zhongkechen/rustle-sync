@@ -13,6 +13,7 @@ from rustle_sync.daemon import Node
 from rustle_sync.index import Folder
 from rustle_sync.protocol import StandardKey
 from rustle_sync.store import Store
+from rustle_sync.streams import write_xattr
 
 
 class SelectiveEvictionTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class SelectiveEvictionTests(unittest.TestCase):
         for name in ("one", "two"):
             path = self.share / "group" / name
             path.write_bytes(b"locally retained share contents")
-            os.setxattr(path, b"user.fixture", b"locally retained attribute")
+            self.assertTrue(write_xattr(path, b"user.fixture", b"locally retained attribute"))
         self.folder = self.node.add_folder(
             str(self.share), StandardKey.generate(version=2),
             force=True, deletetotrash=deletetotrash, selective=deletetotrash,
