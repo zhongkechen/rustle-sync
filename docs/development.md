@@ -121,7 +121,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | --- | --- |
 | `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. There are currently no incremental cases here. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `rustle` or `all` (default) | Rustle Sync extension behavior, including startup refusal of unsupported protected volumes and invalid standalone transfer-job or advanced-share state. `rustle` and `all` also include every case under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
