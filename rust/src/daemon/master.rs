@@ -2,8 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 
@@ -343,10 +342,11 @@ impl Node {
         };
         let own = BASE32_NOPAD.encode(&self.peer);
         let mut results = Vec::new();
-        for entry in fs::read_dir(devices.proc_path())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().filter(|id| parse_device_id(id).is_ok()) else {
+        for name in devices.read_dir()? {
+            let Some(id) = std::str::from_utf8(&name)
+                .ok()
+                .filter(|id| parse_device_id(id).is_ok())
+            else {
                 continue;
             };
             let Ok(directory) = devices.child(id.as_bytes(), false) else {
@@ -423,7 +423,7 @@ impl Node {
                 let result = (|| {
                     let directory = OpenDirectory::root(&entry.path)?;
                     ensure!(
-                        fs::read_dir(directory.proc_path())?.next().is_none(),
+                        directory.read_dir()?.is_empty(),
                         "The reserved linked folder is not empty"
                     );
                     super::open_registration(
@@ -496,9 +496,11 @@ fn master_advertisements(
     let Ok(devices) = root.child(b"devices", false) else {
         return Ok((removed, active));
     };
-    for entry in fs::read_dir(devices.proc_path())?.take(256) {
-        let peer = entry?.file_name();
-        let Some(id) = peer.to_str().filter(|id| parse_device_id(id).is_ok()) else {
+    for peer in devices.read_dir()?.into_iter().take(256) {
+        let Some(id) = std::str::from_utf8(&peer)
+            .ok()
+            .filter(|id| parse_device_id(id).is_ok())
+        else {
             continue;
         };
         let Ok(folders) = devices
@@ -507,12 +509,14 @@ fn master_advertisements(
         else {
             continue;
         };
-        for entry in fs::read_dir(folders.proc_path())?.take(super::MAX_FOLDERS * 4) {
-            let file = entry?.file_name();
-            let Some(share) = file.to_str().and_then(|file| file.strip_suffix(".dat")) else {
+        for file in folders.read_dir()?.into_iter().take(super::MAX_FOLDERS * 4) {
+            let Some(share) = std::str::from_utf8(&file)
+                .ok()
+                .and_then(|file| file.strip_suffix(".dat"))
+            else {
                 continue;
             };
-            let Ok(Some(ad)) = read(&folders, file.as_encoded_bytes()) else {
+            let Ok(Some(ad)) = read(&folders, &file) else {
                 continue;
             };
             let Some(key) = ad
@@ -582,18 +586,11 @@ pub(super) fn available_folder_path(
         }
         // Use the pinned base descriptor, including for the exclusive mkdir.
         // A dangling symlink also occupies its name and must not be reused.
-        let child = directory.path(label.as_bytes());
-        match child.symlink_metadata() {
-            Ok(_) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if directory.status(label.as_bytes())?.is_some() {
+            continue;
         }
-        if create {
-            match fs::DirBuilder::new().mode(0o700).create(&child) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
+        if create && !directory.reserve_private_child(label.as_bytes())? {
+            continue;
         }
         return Ok(Some(target));
     }
@@ -728,14 +725,10 @@ fn write(directory: &OpenDirectory, name: &[u8], value: &Value, ignore: &[&str])
             return Ok(());
         }
     }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".rustle-sync-")
-        .tempfile_in(directory.proc_path())?;
+    let mut temporary = directory.create_temp(".rustle-sync-")?;
     temporary.write_all(&encode(value))?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(directory.path(name))
-        .map_err(io::Error::from)?;
+    temporary.persist(directory, name)?;
     Ok(())
 }
 

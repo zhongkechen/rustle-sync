@@ -57,7 +57,9 @@ impl Rate {
         let rate = self.bytes_per_second.load(Ordering::Relaxed);
         if rate != 0 && bytes != 0 {
             let seconds = bytes as f64 / rate as f64;
-            let start = (*reserved).max(Instant::now());
+            let now = Instant::now();
+            let floor = now.checked_sub(Duration::from_millis(125)).unwrap_or(now);
+            let start = (*reserved).max(floor);
             let end = start + Duration::from_secs_f64(seconds);
             *reserved = end;
             drop(reserved);

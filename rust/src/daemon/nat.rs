@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -417,7 +418,8 @@ fn read(response: ureq::http::Response<ureq::Body>, limit: usize) -> Result<Stri
     Ok(text)
 }
 
-fn default_gateway() -> Option<Ipv4Addr> {
+#[cfg(target_os = "linux")]
+pub(super) fn default_gateway() -> Option<Ipv4Addr> {
     let route = fs::read_to_string("/proc/net/route").ok()?;
     route
         .lines()
@@ -432,4 +434,25 @@ fn default_gateway() -> Option<Ipv4Addr> {
                 .then_some(Ipv4Addr::from(gateway.to_le_bytes()))
         })
         .next()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn default_gateway() -> Option<Ipv4Addr> {
+    let output = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("gateway:")?.trim();
+        rest.parse::<Ipv4Addr>().ok()
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn default_gateway() -> Option<Ipv4Addr> {
+    None
 }

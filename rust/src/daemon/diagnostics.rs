@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -358,21 +359,16 @@ impl Diagnostics {
             .ok()
             .and_then(|path| {
                 (unsafe { libc::statvfs(path.as_ptr(), &mut fs) } == 0).then(|| {
+                    let blocks = fs.f_blocks as u64;
+                    let free = fs.f_bfree as u64;
+                    let frsize = fs.f_frsize as u64;
                     (
-                        fs.f_blocks.saturating_sub(fs.f_bfree) * fs.f_frsize,
-                        fs.f_blocks * fs.f_frsize,
+                        blocks.saturating_sub(free).saturating_mul(frsize),
+                        blocks.saturating_mul(frsize),
                     )
                 })
             });
-        let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
-        let read_io = |name: &str| -> Option<u64> {
-            io.lines().find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                (key == name).then(|| value.trim().parse().ok()).flatten()
-            })
-        };
-        let read = read_io("read_bytes");
-        let write = read_io("write_bytes");
+        let (read, write) = process_disk_io();
         let mut point = json!({
             "time": now(), "cpu_percent": null, "disk_read_bps": null, "disk_write_bps": null,
             "disk_used_bytes": disk.map(|pair| pair.0), "disk_total_bytes": disk.map(|pair| pair.1),
@@ -692,4 +688,43 @@ fn number(
         "{key} is outside the allowed range"
     );
     Ok(value)
+}
+
+#[cfg(target_os = "linux")]
+fn process_disk_io() -> (Option<u64>, Option<u64>) {
+    let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let read_io = |name: &str| -> Option<u64> {
+        io.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key == name).then(|| value.trim().parse().ok()).flatten()
+        })
+    };
+    (read_io("read_bytes"), read_io("write_bytes"))
+}
+
+#[cfg(target_os = "macos")]
+fn process_disk_io() -> (Option<u64>, Option<u64>) {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: proc_pid_rusage initializes info when it returns 0 for the current process.
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr() as *mut libc::rusage_info_t,
+        )
+    };
+    if status == 0 {
+        let info = unsafe { info.assume_init() };
+        (
+            Some(info.ri_diskio_bytesread),
+            Some(info.ri_diskio_byteswritten),
+        )
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_disk_io() -> (Option<u64>, Option<u64>) {
+    (None, None)
 }
