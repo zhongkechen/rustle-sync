@@ -135,7 +135,7 @@ class ManifestPageTests(DaemonTestCase):
                 ))
             receiver.stop()
 
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync")
     def test_tombstone_index_import_preserves_selective_state_after_restart(self):
         owner = self.make_node("history-owner", command=self.peer_command)
         owner.start(10)
