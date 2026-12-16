@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::bencode::{int, Value};
 use crate::crypto::{random, read_path, sha1, RelativePath};
 
-use super::{stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState, Record, Stamp};
+use super::{
+    stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState, Record, Stamp,
+    INDEX_IMPORT_BATCH,
+};
 
 pub(super) const SUFFIX: &[u8] = b".rsls";
 const PREVIOUS_SUFFIX: &[u8] = b".rustlelink";
@@ -429,12 +432,24 @@ impl Folder {
         refresh_placeholders: bool,
     ) -> Result<Vec<bool>> {
         let mut handled = vec![false; entries.len()];
-        if entries.is_empty() || !self.preferences().selective {
-            return Ok(handled);
+        for (batch, result) in entries
+            .chunks(INDEX_IMPORT_BATCH)
+            .zip(handled.chunks_mut(INDEX_IMPORT_BATCH))
+        {
+            // Drop the index guard after each committed batch. Concurrent
+            // management requests can change selection before the next one.
+            self.index_unselected_chunk(batch, result)?;
         }
+        if refresh_placeholders && handled.iter().any(|&handled| handled) {
+            self.refresh_markers_if_needed()?;
+        }
+        Ok(handled)
+    }
+
+    fn index_unselected_chunk(&self, entries: &[&Value], handled: &mut [bool]) -> Result<()> {
         let mut index = self.index.lock().unwrap();
-        if !self.running() {
-            return Ok(handled);
+        if !self.running() || !self.preferences().selective {
+            return Ok(());
         }
         let rules = if self.key.kind == b'F' {
             IgnoreRules::default()
@@ -477,12 +492,6 @@ impl Folder {
             ));
             handled[slot] = true;
         }
-        if !updates.is_empty() {
-            self.record_entries(&mut index, updates, true)?;
-            if refresh_placeholders {
-                self.placeholders(&index, false)?;
-            }
-        }
-        Ok(handled)
+        self.record_entries(&mut index, updates, true)
     }
 }

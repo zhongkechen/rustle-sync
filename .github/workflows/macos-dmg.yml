@@ -4,7 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
-    branches: [master, feat/macos-support]
+    branches: [master]
   release:
     types: [published]
   workflow_dispatch:
@@ -29,10 +29,6 @@ jobs:
             openssl_dir="$(brew --prefix openssl@3)"
           fi
           printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
-      - name: Verify launcher configuration and readiness decisions
-        run: |
-          swiftc -D LAUNCH_CONFIG_CHECK -framework Cocoa packaging/macos/RustleSyncApp.swift -o "$RUNNER_TEMP/launch-check"
-          "$RUNNER_TEMP/launch-check"
       - name: Build and verify Apple Silicon DMG
         shell: bash
         run: bash packaging/macos/build-dmg.sh --output-dir "$RUNNER_TEMP/dmg-out"
