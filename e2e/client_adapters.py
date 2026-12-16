@@ -2,7 +2,6 @@
 
 """Process control adapters; shared assertions live in sync_scenarios."""
 from contextlib import nullcontext
-from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,9 +10,6 @@ import subprocess
 from urllib.request import ProxyHandler, build_opener
 
 from sync_scenarios import progress, wait_for
-
-
-adapter_timeout = ContextVar("adapter_timeout", default=5.0)
 
 
 LOOPBACK = "127.0.0.1"

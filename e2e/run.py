@@ -9,13 +9,12 @@ from copy import deepcopy
 import faulthandler
 from fnmatch import fnmatchcase
 from importlib import import_module
-import json
 from pathlib import Path
 import sys
 import time
 import unittest
 
-from client_adapters import Adapter, AdapterSpec, adapter_timeout
+from client_adapters import Adapter, AdapterSpec
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
 from reporting import CaseReport, result_type
@@ -74,8 +73,6 @@ def main(argv=None):
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
-    parser.add_argument("--adapter-timeout", type=float, default=5,
-                        help="Seconds available to adapters for bounded control actions")
     parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
@@ -85,13 +82,11 @@ def main(argv=None):
     for role in ("target", "peer"):
         parser.add_argument(f"--{role}-adapter", metavar="MODULE:CLASS",
                             help=f"Explicit {role} adapter class; required to run tests")
-        parser.add_argument(f"--{role}-options", metavar="JSON", default="{}",
-                            help=f"JSON options for the {role} adapter")
+        parser.add_argument(f"--{role}-command", metavar="PATH",
+                            help=f"Executable path for the {role} adapter, if needed")
     args = parser.parse_args(argv)
     if not 0 < args.quiet_time <= args.timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
-    if not 0 < args.adapter_timeout < float("inf"):
-        parser.error("expected 0 < adapter-timeout < infinity")
     cases = select_cases(args.profile)
     workflows = select_workflows(args.profile)
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
@@ -131,9 +126,10 @@ def main(argv=None):
             adapter_class = getattr(import_module(module), name)
             if not isinstance(adapter_class, type) or not issubclass(adapter_class, Adapter):
                 raise ValueError("class must implement Adapter")
-            options = json.loads(getattr(args, role + "_options"))
-            if not isinstance(options, dict):
-                raise ValueError("adapter options must be a JSON object")
+            command = getattr(args, role + "_command")
+            if command is not None and (not command or "\0" in command):
+                raise ValueError("command must be a nonempty executable path")
+            options = {"command": [str(Path(command).absolute())]} if command is not None else {}
         except (ImportError, AttributeError, ValueError) as error:
             parser.error(f"{role}: {error}")
         specs.append((role, AdapterSpec(adapter_class, options)))
@@ -159,7 +155,6 @@ def main(argv=None):
     cls = VerboseResult if args.verbose else unittest.TextTestResult
     if report is not None:
         cls = result_type(cls, report)
-    token = adapter_timeout.set(args.adapter_timeout)
     try:
         runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
         with ExitStack() as suite:
@@ -170,7 +165,6 @@ def main(argv=None):
                     entered.append(spec)
             result = runner.run(selected)
     finally:
-        adapter_timeout.reset(token)
         if report is not None:
             report.write(args.report_json)
     return int(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != size or

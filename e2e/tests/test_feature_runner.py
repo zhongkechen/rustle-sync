@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
-    from client_adapters import Adapter, adapter_timeout
+    from client_adapters import Adapter
     from disk_contract import decode, encode
     from fixtures import DaemonTestCase
     import run as runner
@@ -106,7 +106,7 @@ class FeatureRunnerTests(unittest.TestCase):
             self.assertIn(f"unrecognized arguments: {flag}", output.getvalue())
 
     def test_workflow_daemons_use_the_selected_endpoint_commands(self):
-        target, peer = ["target-cli"], ["peer-cli"]
+        target, peer = ["/fixture/target cli"], ["/fixture/peer cli"]
         cases = {
             "test_linked_device_disk_contract_and_restart": {"restart": target, "owner": peer},
             "test_ciphertext_replica_disk_contract_and_restart": {"restart": target, "owner": peer},
@@ -130,8 +130,8 @@ class FeatureRunnerTests(unittest.TestCase):
                 output = StringIO()
                 with patch.object(Adapter, "start", record_start), redirect_stderr(output), \
                         patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
-                    result = main(["--target-adapter", "rustle_adapter:RustleAdapter", "--target-options", json.dumps({"command": target}),
-                                   "--peer-adapter", "rustle_adapter:RustleAdapter", "--peer-options", json.dumps({"command": peer}),
+                    result = main(["--target-adapter", "rustle_adapter:RustleAdapter", "--target-command", target[0],
+                                   "--peer-adapter", "rustle_adapter:RustleAdapter", "--peer-command", peer[0],
                                    "--case", name])
                 self.assertEqual(result, 1)
                 self.assertIn("captured daemon commands", output.getvalue())
@@ -145,16 +145,13 @@ class FeatureRunnerTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
             self.assertIn(f"--{missing}-adapter is required", output.getvalue())
 
-    def test_explicit_adapter_timeout_is_scoped_to_the_run(self):
-        def check(node, timeout):
-            self.assertEqual(adapter_timeout.get(), 35)
-            raise RuntimeError("captured timeout")
-
-        with patch.object(Adapter, "start", check), redirect_stderr(StringIO()) as output:
-            self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter", "--peer-adapter", "rustle_adapter:RustleAdapter",
-                                   "--adapter-timeout", "35", "--case", "direct-tcp-known-peer"]), 1)
-            self.assertIn("captured timeout", output.getvalue())
-        self.assertEqual(adapter_timeout.get(), 5)
+    def test_removed_adapter_flags_are_not_accepted(self):
+        for flag in ("--adapter-timeout", "--target-options", "--peer-options"):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()) as output, \
+                    self.assertRaises(SystemExit) as error:
+                main([flag, "value", "--list"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("unrecognized arguments", output.getvalue())
 
     def test_explicit_empty_selection_fails(self):
         result = subprocess.run([sys.executable, str(DIR / "run.py"), "--profile", "v2",
@@ -213,7 +210,7 @@ class FeatureRunnerTests(unittest.TestCase):
         with TemporaryDirectory() as root, redirect_stderr(StringIO()) as output:
             path = Path(root) / "report.json"
             self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter",
-                                   "--target-options", json.dumps({"command": [str(Path(root) / "missing")]}),
+                                   "--target-command", str(Path(root) / "missing"),
                                    "--peer-adapter", "rustle_adapter:RustleAdapter",
                                    "--case", "advanced-target-denies",
                                    "--report-json", str(path)]), 1)

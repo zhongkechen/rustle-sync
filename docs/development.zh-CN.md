@@ -107,22 +107,19 @@ python3 -m unittest discover -s e2e/tests -v
 
 ```sh
 python3 e2e/run.py --profile all --feature recovery --list
-adapter_options() {
-  python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}))' "$@"
-}
 adapter=rustle_adapter:RustleAdapter
-py="$(adapter_options "$PWD/.venv/bin/rustle-sync")"
-rs="$(adapter_options "$PWD/rust/target/debug/rustle-sync")"
-python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
-python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$py" --peer-options "$rs"
-python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
+py="$PWD/.venv/bin/rustle-sync"
+rs="$PWD/rust/target/debug/rustle-sync"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
+python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$py" --peer-command "$rs"
+python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
 
 可用 `--report-json /path/to/results.json` 记录选中的用例名、功能和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
 
-可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。`--adapter-timeout` 指定支持该选项的适配器控制操作超时（默认 5 秒）。
+可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
 随仓库提供的 RustleAdapter使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
 
@@ -148,9 +145,9 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 ### 适配器类
 
 用 `--target-adapter module:Class` 和 `--peer-adapter module:Class`
-选择可信的适配器类，通过 `--target-options` 和 `--peer-options` 传入各自的 JSON 对象。
-仓库提供 `rustle_adapter:RustleAdapter`，其 `command` 选项是实际 Rustle Sync CLI
-的参数数组。外部模块可通过 `PYTHONPATH` 加载；只加载可信代码。
+选择可信的适配器类。适配器需要可执行文件时，用 `--target-command` 和
+`--peer-command` 指定路径。`rustle_adapter:RustleAdapter` 必须指定 Rustle Sync
+可执行文件。路径如含空格需加引号，不会被解析为 shell 命令。外部模块可通过 `PYTHONPATH` 加载；只加载可信代码。
 
 适配器继承 `client_adapters.Adapter`，收到角色、用例目录、端口和各自的配置。
 运行器在进程内调用 `start(timeout)`、`stop()`、`alive()` 和
@@ -226,7 +223,7 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 互补分片恢复用例使用真实下载中断后保存的签名元数据。在两个停机来源上分别准备偶数片和奇数片，保持原始发布端离线。被测端收到一半后重启，仅从另一个来源补齐文件，再次重启后仍应报告 100%。
 
-例如 `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
+例如 `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
 
 ### 双向切换验收清单
 

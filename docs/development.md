@@ -126,15 +126,12 @@ for a smoke test, or pair different builds to check for regressions.
 
 ```sh
 python3 e2e/run.py --profile all --feature recovery --list
-adapter_options() {
-  python3 -c 'import json, sys; print(json.dumps({"command": sys.argv[1:]}))' "$@"
-}
 adapter=rustle_adapter:RustleAdapter
-py="$(adapter_options "$PWD/.venv/bin/rustle-sync")"
-rs="$(adapter_options "$PWD/rust/target/debug/rustle-sync")"
-python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
-python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$py" --peer-options "$rs"
-python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"
+py="$PWD/.venv/bin/rustle-sync"
+rs="$PWD/rust/target/debug/rustle-sync"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
+python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$py" --peer-command "$rs"
+python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
 Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
@@ -145,8 +142,7 @@ Use repeatable `--feature` to choose features, then use the names printed by `--
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. `--timeout` sets
 the wait per readiness or transfer check. `--quiet-time` controls how long
-to watch for an unwanted transfer. Use `--adapter-timeout` to bound each
-adapter control timeout (default 5 seconds) for adapters that use it.
+to watch for an unwanted transfer.
 
 The bundled RustleAdapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
@@ -206,10 +202,10 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 ### Adapter classes
 
 Select trusted adapter classes using `--target-adapter module:Class` and
-`--peer-adapter module:Class`. Pass per-role JSON objects with
-`--target-options` and `--peer-options`. The public repository provides
-`rustle_adapter:RustleAdapter`, whose `command` option is an argv array
-for the real Rustle Sync CLI. Modules outside this directory may be put on
+`--peer-adapter module:Class`. Supply the executable paths with
+`--target-command` and `--peer-command` when the adapter needs them. The bundled
+`rustle_adapter:RustleAdapter` requires a Rustle Sync executable for its role.
+Quote paths containing spaces; they are passed as one path, not parsed as a shell command. Modules outside this directory may be put on
 `PYTHONPATH`; import only trusted code.
 
 Adapters subclass `client_adapters.Adapter` and receive the role, case
@@ -315,7 +311,7 @@ The sync cases change `.sync/IgnoreList` while the daemon is running and check t
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
-Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-options "$rs" --peer-options "$py"`
+Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
 to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.

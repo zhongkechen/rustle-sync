@@ -22,7 +22,7 @@ class RustleAdapter(Adapter):
     def cli_command(cls, options, *args):
         command = options.get("command")
         if not isinstance(command, list) or not command or not all(isinstance(arg, str) and arg for arg in command):
-            raise ValueError("RustleAdapter requires a nonempty command array")
+            raise ValueError("RustleAdapter requires an executable; pass the corresponding --target-command or --peer-command")
         return [*command, *args]
 
     def launch_command(self):
