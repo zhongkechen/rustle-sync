@@ -41,6 +41,8 @@ class FeatureRunnerTests(unittest.TestCase):
         extended = self.list_cases("--profile", "v3")
         for case in (
             "test_utp_only_transfers_both_directions",
+            "test_dht_discovers_peer_after_shared_utp_port_fallback",
+            "test_tls_same_origin_management_update_and_rest_session",
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_background_bidirectional_updates_large_file_and_delete",
             "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
@@ -52,6 +54,7 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(extended, self.list_cases("--profile", "all"))
         for case in (
             "test_browser_imports_and_reports_selective_sync",
+            "test_tombstone_index_import_preserves_selective_state_after_restart",
             "test_dht_only_discovery_transfers_without_known_hosts",
         ):
             self.assertNotIn(case, baseline)

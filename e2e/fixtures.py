@@ -27,7 +27,7 @@ class DaemonTestCase(unittest.TestCase):
             raise RuntimeError("Explicit adapter commands required; run through e2e/run.py")
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.command = self.cli_command
         self.peer_command = self.peer_cli_command
         ports = allocate_ports(2 * self.port_pairs)

@@ -97,7 +97,7 @@ impl StoredIndex {
                         .ok()
                         .flatten()
                         .filter(|status| status.is_file())
-                        .map_or(0, |meta| std::os::unix::fs::MetadataExt::mode(&meta));
+                        .map_or(0, |meta| meta.mode());
                     Ok(Stamp {
                         dev: f.dev,
                         ino: f.ino,

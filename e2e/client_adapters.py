@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 import secrets
 import subprocess
 from urllib.request import ProxyHandler, build_opener
@@ -44,12 +45,12 @@ class Adapter:
                  options=None, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):
         self.options = dict(options or {})
         self.role = role
-        self.root = root
+        self.root = Path(root).resolve()
         self.peer_port = peer_port
         self.http_port = http_port
-        self.share = root / "share"
-        self.state = root / "state"
-        self.log = root / "daemon.log"
+        self.share = self.root / "share"
+        self.state = self.root / "state"
+        self.log = self.root / "daemon.log"
         self.process = None
         self.api_key = api_key
         self.config = dict(config or {})

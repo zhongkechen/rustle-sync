@@ -5,6 +5,7 @@
 import hashlib
 import json
 import socket
+import sys
 
 from client_adapters import HTTP, LOOPBACK
 from compat import allocate_ports
@@ -57,8 +58,9 @@ class DiscoveryTests(DaemonTestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind((LOOPBACK, 0))
             lan_port = probe.getsockname()[1]
+        lan_mode = 1 if sys.platform == "darwin" else 2
         config = {"lan_discovery": True, "lan_port": lan_port,
-                  "lan_discovery_mode": 2, "bind_interface": LOOPBACK}
+                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
         owner = self.start_node("advanced-lan-owner", **config)
         member = self.start_node("advanced-lan-member", command=self.peer_cli_command, **config)
         self.check_advanced_discovery(owner, member, tracker=False)
@@ -171,6 +173,13 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("v2", feature="discovery")
     def test_dht_discovers_peer_on_shared_utp_socket(self):
+        self.check_dht_on_shared_utp_socket(listen_host="::")
+
+    @requires_version("v2", feature="discovery")
+    def test_dht_discovers_peer_after_shared_utp_port_fallback(self):
+        self.check_dht_on_shared_utp_socket(listen_host=LOOPBACK, force_fallback=True)
+
+    def check_dht_on_shared_utp_socket(self, *, listen_host, force_fallback=False):
         _, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",
                             "--public-host", LOOPBACK) as origin:
@@ -179,13 +188,24 @@ class DiscoveryTests(DaemonTestCase):
             config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"],
                       "dht_refresh_interval": 1.0, "dht_query_timeout": 0.5,
                       "folder_defaults": {"use_dht": True}, "folder_config": {"dht_nodes": dht_nodes}}
-            sender = self.start_node("dht-utp-python", command=self.peer_cli_command, listen_host="::", **config)
-            receiver = self.start_node("dht-utp-target", listen_host="::", **config)
+            sender = self.make_node("dht-utp-sender", command=self.peer_cli_command,
+                                    listen_host=listen_host, **config)
+            if force_fallback:
+                # Reserve the same IPv4 loopback UDP endpoint the sender
+                # will try first, without listening on other interfaces.
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+                    occupied.bind((LOOPBACK, sender.peer_port))
+                    sender.start(10)
+            else:
+                sender.start(10)
+            receiver = self.start_node("dht-utp-target", listen_host=listen_host, **config)
             for node in (sender, receiver):
                 settings = node.http("GET", "client/settings")
                 self.assertGreater(settings["dht_port"], 0)
-                self.assertEqual(settings["dht_port"], settings.get("udp_port", node.peer_port))
-            payload = b"IPv4 DHT discovered a dual-stack uTP peer"
+                self.assertEqual(settings["dht_port"], settings["udp_port"])
+                if force_fallback and node is sender:
+                    self.assertNotEqual(settings["udp_port"], settings["listeningport"])
+            payload = b"IPv4 DHT discovered a peer on its shared uTP socket"
             (sender.share / "dht-utp.txt").write_bytes(payload)
             created = sender.http("POST", "folders", {"path": str(sender.share), "force": True,
                                                      "version": 2, "searchlan": False})
@@ -194,6 +214,23 @@ class DiscoveryTests(DaemonTestCase):
             self.assertTrue(receiver.http("GET", f"folders/{followed['id']}/prefs")["searchdht"])
             received = receiver.share / "dht-utp.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=25)
+
+    @requires_version("v2", feature="discovery")
+    def test_lan_discovery_syncs_without_known_hosts(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind((LOOPBACK, 0))
+            lan_port = probe.getsockname()[1]
+        lan_mode = 1 if sys.platform == "darwin" else 2
+        config = {"lan_discovery": True, "lan_port": lan_port,
+                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
+        sender = self.start_node("lan-sender", command=self.peer_command, **config)
+        receiver = self.start_node("lan-receiver", **config)
+        (sender.share / "discovered.txt").write_bytes(b"found over udp lan")
+        owner = sender.http("POST", "folders", {"path": str(sender.share), "force": True, "version": 2, "searchlan": True})
+        receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["rosecret"],
+                                          "searchlan": True})
+        received = receiver.share / "discovered.txt"
+        wait_until(lambda: received.is_file() and received.read_bytes() == b"found over udp lan")
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):

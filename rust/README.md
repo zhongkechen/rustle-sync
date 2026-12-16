@@ -1,6 +1,6 @@
 # Rustle Sync in Rust
 
-This crate builds the native Linux daemon, Hub, and one-shot CLI. It supports
+This crate builds the native Linux and macOS (Apple Silicon) daemon, Hub, and one-shot CLI. It supports
 A/B, G/H, D/E, and F replicas, M-key device linking, and certificate-based
 sharing with owner approval and revocation. Peers can synchronize over TCP,
 uTP, or a Relay and discover each other through LAN announcements, DHT, or a

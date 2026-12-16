@@ -12,6 +12,7 @@ from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 
 class SyncWorkflowTests(DaemonTestCase):
@@ -141,7 +142,7 @@ class SyncWorkflowTests(DaemonTestCase):
         sub.mkdir()
         data_file = sub / "data.txt"
         data_file.write_bytes(b"hello xattr")
-        os.setxattr(data_file, b"user.rsl_fixture", b"v1-attr", follow_symlinks=False)
+        setxattr(data_file, b"user.rsl_fixture", b"v1-attr", follow_symlinks=False)
         os.chmod(sub, 0o750)
         os.symlink(b"nested/data.txt", left / "rel_link")
         os.symlink(b"rel_link", left / "chain")
@@ -159,7 +160,7 @@ class SyncWorkflowTests(DaemonTestCase):
             and (right / "nested" / "data.txt").is_file()
             and (right / "chain").is_symlink()
             and b"user.rsl_fixture" in {
-                os.fsencode(name) for name in os.listxattr(right / "nested" / "data.txt", follow_symlinks=False)
+                os.fsencode(name) for name in listxattr(right / "nested" / "data.txt", follow_symlinks=False)
             }
         ))
         self.assertEqual(os.readlink(os.fsencode(right / "rel_link")), b"nested/data.txt")
@@ -167,7 +168,7 @@ class SyncWorkflowTests(DaemonTestCase):
         self.assertEqual(os.readlink(os.fsencode(right / "nested" / "dangling_link")), b"../dangling.dat")
         self.assertFalse((right / "abs_link").is_symlink())
         self.assertEqual(
-            os.getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
+            getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
             b"v1-attr",
         )
         self.assertEqual((right / "nested").stat().st_mode & 0o777, 0o750)
@@ -177,7 +178,7 @@ class SyncWorkflowTests(DaemonTestCase):
         tmp_link = left / ".tmp_relink"
         os.symlink(b"nested/other.txt", tmp_link)
         tmp_link.replace(left / "rel_link")
-        os.removexattr(data_file, b"user.rsl_fixture", follow_symlinks=False)
+        removexattr(data_file, b"user.rsl_fixture", follow_symlinks=False)
         (left / "nested" / "dangling_link").unlink()
 
         wait_until(lambda: (
@@ -185,7 +186,7 @@ class SyncWorkflowTests(DaemonTestCase):
             and os.readlink(os.fsencode(right / "rel_link")) == b"nested/other.txt"
             and not (right / "nested" / "dangling_link").is_symlink()
             and b"user.rsl_fixture" not in {
-                os.fsencode(name) for name in os.listxattr(right / "nested" / "data.txt", follow_symlinks=False)
+                os.fsencode(name) for name in listxattr(right / "nested" / "data.txt", follow_symlinks=False)
             }
         ))
 
