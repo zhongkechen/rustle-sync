@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from disk_contract import data, decode, verify_schema
 from http_helpers import raw_request
 
-from client_adapters import RustleAdapter
+from client_adapters import CommandAdapter
 from compat import allocate_ports
 from sync_scenarios import wait_for
 from fixtures import DaemonTestCase
@@ -127,8 +127,8 @@ def inspect_backend(command, peer_command):
     with TemporaryDirectory(prefix="rustle-disk-contract-") as directory:
         root = Path(directory)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        source = RustleAdapter(peer_command, "source", root / "source", a_peer, a_http)
-        receiver = RustleAdapter(command, "receiver", root / "receiver", b_peer, b_http)
+        source = CommandAdapter(peer_command, "source", root / "source", a_peer, a_http)
+        receiver = CommandAdapter(command, "receiver", root / "receiver", b_peer, b_http)
         try:
             source.start(10)
             receiver.start(10)

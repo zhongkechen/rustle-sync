@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
-    from client_adapters import RustleAdapter
+    from client_adapters import CommandAdapter, rustle_command
     from disk_contract import decode, encode
     from fixtures import DaemonTestCase
+    import run as runner
     from run import main
     from sync_scenarios import wait_for
     from profiles import select_cases
@@ -39,9 +39,6 @@ class FeatureRunnerTests(unittest.TestCase):
     def test_standard_workflow_profiles_follow_the_share_protocol(self):
         baseline = self.list_cases("--profile", "v2")
         extended = self.list_cases("--profile", "v3")
-        fixture = SimpleNamespace()
-        with patch.dict(sys.modules, {"catalog_fixture": fixture}):
-            external = self.list_cases("--profile", "v2", "--fixture-module", "catalog_fixture")
         for case in (
             "test_utp_only_transfers_both_directions",
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
@@ -49,7 +46,6 @@ class FeatureRunnerTests(unittest.TestCase):
             "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
         ):
             self.assertIn(case, baseline)
-            self.assertNotIn(case, external)
         self.assertIn("test_daemon_g_to_g_and_h_bidirectional_sync", baseline)
         self.assertLess(baseline, extended)
         self.assertEqual(extended, self.list_cases("--profile", "rustle"))
@@ -79,39 +75,27 @@ class FeatureRunnerTests(unittest.TestCase):
                         expected,
                     )
 
-    def test_default_fixture_coverage_and_explicit_single_creator_filter(self):
-        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace()}):
-            args = ("--profile", "v3", "--fixture-module", "catalog_fixture")
-            cases = self.list_cases(*args)
-            peer_only = self.list_cases(*args, "--case", "*-peer-creates")
-        self.assertIn("advanced-target-owns", cases)
-        self.assertIn("advanced-peer-owns", cases)
-        self.assertIn("ab-resume-peer-as-primary", cases)
-        self.assertIn("ab-resume-peer-as-backup", cases)
-        self.assertIn("ab-file-mtime-peer-creates", cases)
-        self.assertIn("ab-file-mtime-target-creates", cases)
-        self.assertIn("ab-read-write-peer-creates", cases)
+    def test_external_adapters_keep_the_entire_case_catalog(self):
+        for profile in ("v2", "v3", "all"):
+            expected = self.list_cases("--profile", profile)
+            for endpoints in (("--target-adapter", "third-party"),
+                              ("--peer-adapter", "third-party"),
+                              ("--target-adapter", "one", "--peer-adapter", "two")):
+                self.assertEqual(self.list_cases("--profile", profile, *endpoints), expected)
+        cases = self.list_cases("--profile", "v3", "--case", "advanced-*-denies",
+                                "--peer-adapter", "third-party")
+        self.assertEqual(cases, {"advanced-target-denies", "advanced-peer-denies"})
+
+    def test_explicit_creator_selection_only_filters_by_name(self):
+        args = ("--profile", "v3", "--peer-adapter", "third-party")
+        cases = self.list_cases(*args)
+        peer_only = self.list_cases(*args, "--case", "*-peer-creates")
+        self.assertIn("ab-read-write-peer-creates", peer_only)
         self.assertIn("ab-read-write-target-creates", cases)
         self.assertEqual(peer_only, {case for case in cases if case.endswith("-peer-creates")})
 
-    def test_explicit_advanced_denial_capability(self):
-        denied = {"advanced-target-denies", "advanced-peer-denies"}
-        owns = {"advanced-target-owns", "advanced-peer-owns"}
-        self.assertTrue(denied <= self.list_cases("--profile", "v3", "--feature", "advanced"))
-        self.assertEqual(self.list_cases("--profile", "v3", "--feature", "advanced",
-                                         "--peer-adapter", "third-party"), owns)
-        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace()}):
-            args = ("--profile", "v3", "--fixture-module", "catalog_fixture")
-            self.assertEqual(self.list_cases(*args, "--feature", "advanced"), owns)
-            with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
-                main([*args, "--case", "*-denies", "--list"])
-            self.assertEqual(error.exception.code, 2)
-            self.assertIn("no cases match", output.getvalue())
-        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace(SUPPORTS_ADVANCED_DENIAL=True)}):
-            self.assertEqual(self.list_cases(*args, "--feature", "advanced"), owns | denied)
-
     def test_obsolete_switches_are_rejected(self):
-        for flag in ("--require-all", "--version", "--creators"):
+        for flag in ("--require-all", "--version", "--creators", "--fixture-module"):
             with self.subTest(flag=flag), redirect_stderr(StringIO()) as output, \
                     self.assertRaises(SystemExit) as error:
                 main([flag, "--list"])
@@ -131,22 +115,27 @@ class FeatureRunnerTests(unittest.TestCase):
             "test_rest_and_legacy_http_api_workflows": {"sender": target, "receiver": peer},
         }
         for name, expected in cases.items():
-            with self.subTest(case=name):
-                launches = {}
+            for flags, expected_command in (
+                (("--target", "--peer"), lambda command: rustle_command(command)),
+                (("--target-adapter", "--peer-adapter"), tuple),
+            ):
+                with self.subTest(case=name, flags=flags):
+                    launches = {}
 
-                def record_start(node, timeout):
-                    launches[node.role] = node.command
-                    # Stop at the launch boundary, before any client or API calls.
-                    if len(launches) == len(expected):
-                        raise RuntimeError("captured daemon commands")
+                    def record_start(node, timeout):
+                        launches[node.role] = node.command
+                        # Inspect routing before making any claims about daemon behavior.
+                        if len(launches) == len(expected):
+                            raise RuntimeError("captured daemon commands")
 
-                output = StringIO()
-                with patch.object(RustleAdapter, "start", record_start), redirect_stderr(output), \
-                        patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
-                    result = main(["--target", target[0], "--peer", peer[0], "--case", name])
-                self.assertEqual(result, 1)
-                self.assertIn("captured daemon commands", output.getvalue())
-                self.assertEqual(launches, expected)
+                    output = StringIO()
+                    with patch.object(CommandAdapter, "start", record_start), redirect_stderr(output), \
+                            patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
+                        result = main([flags[0], target[0], flags[1], peer[0], "--case", name])
+                    self.assertEqual(result, 1)
+                    self.assertIn("captured daemon commands", output.getvalue())
+                    self.assertEqual(launches, {role: expected_command(command)
+                                                for role, command in expected.items()})
 
     def test_explicit_empty_selection_fails(self):
         result = subprocess.run([sys.executable, str(DIR / "run.py"), "--profile", "v2",
@@ -154,34 +143,15 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("no cases for feature", result.stderr)
 
-    def test_external_fixture_uses_the_public_cases_and_has_no_extension_entrypoint(self):
-        def unused(*args):
-            self.fail("listing must not call fixture hooks")
-
-        fixture = SimpleNamespace(extra_cases=unused, environment=unused)
-        with patch.dict(sys.modules, {"fixture_for_tests": fixture}):
-            args = ("--profile", "v2", "--fixture-module", "fixture_for_tests")
-            self.assertEqual(self.list_cases(*args, "--feature", "metadata"),
-                             {"ab-file-mtime-peer-creates", "ab-file-mtime-target-creates"})
-            self.assertEqual(self.list_cases(*args, "--feature", "recovery"),
-                             {"ab-resume-peer-as-primary", "ab-resume-peer-as-backup"})
-        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
-            main(["--portable", "--list"])
-        self.assertEqual(error.exception.code, 2)
-        self.assertIn("unrecognized arguments: --portable", output.getvalue())
-
     def test_verbose_traces_waits_and_cancels_watchdog_even_on_failure(self):
-        @contextmanager
-        def open_pair(case):
+        def start(node, timeout):
             wait_for("sample readiness", 1, lambda: True)
             self.fail("intentional failure")
-            yield
 
-        fixture = SimpleNamespace(open_sync=open_pair)
-        args = ["--fixture-module", "trace_fixture", "--case", "ab-file-mtime-peer-creates"]
+        args = ["--peer-adapter", "external", "--case", "ab-file-mtime-peer-creates"]
         for flags in ([], ["--verbose"]):
             output = StringIO()
-            with patch.dict(sys.modules, {"trace_fixture": fixture}), redirect_stderr(output), \
+            with patch.object(CommandAdapter, "start", start), redirect_stderr(output), \
                     patch("run.faulthandler") as watchdog:
                 self.assertEqual(main(args + flags), 1)
             log = output.getvalue()
@@ -195,49 +165,40 @@ class FeatureRunnerTests(unittest.TestCase):
                 watchdog.dump_traceback_later.assert_not_called()
 
     def test_report_records_pass_error_and_skip_without_copying_diagnostics(self):
-        names = ("ab-file-mtime-peer-creates", "ab-file-mtime-target-creates", "ab-read-only-peer-creates")
+        outcomes = {"ab-file-mtime-peer-creates": "passed",
+                    "advanced-target-denies": "error", "ab-read-only-peer-creates": "skipped"}
+        cases = {name.replace("-", "_"): result for name, result in outcomes.items()}
 
-        @contextmanager
-        def open_pair(case):
-            if case.name == names[1]:
+        def run_case(test):
+            outcome = cases[test._testMethodName.removeprefix("test_")]
+            if outcome == "error":
                 raise RuntimeError("synthetic confidential diagnostic")
-            if case.name == names[2]:
+            if outcome == "skipped":
                 raise unittest.SkipTest("synthetic confidential diagnostic")
-            yield SimpleNamespace(endpoints=lambda: (object(), object()), report_initial=None)
 
-        fixture = SimpleNamespace(open_sync=open_pair)
-        with patch.dict(sys.modules, {"report_fixture": fixture}), TemporaryDirectory() as root, \
-                redirect_stderr(StringIO()), patch("run.faulthandler"), patch("suites.run_file_mtime"):
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()), patch("run.faulthandler"):
             path = Path(root) / "report.json"
             for flags in ([], ["--verbose"]):
-                args = ["--fixture-module", "report_fixture", "--report-json", str(path)]
-                for name in names:
+                args = ["--peer-adapter", "external", "--report-json", str(path)]
+                for name in outcomes:
                     args += ["--case", name]
-                self.assertEqual(main(args + flags), 1)
+                methods = {f"test_{name}": run_case for name in cases}
+                with patch.multiple(runner.CatalogTests, **methods):
+                    self.assertEqual(main(args + flags), 1)
                 report = path.read_text()
                 self.assertNotIn("confidential", report)
                 self.assertEqual({row["name"]: row["result"] for row in json.loads(report)["cases"]},
-                                 dict(zip(names, ("passed", "error", "skipped"))))
+                                 outcomes)
 
-    def test_report_marks_fixture_setup_failure_as_not_run(self):
-        @contextmanager
-        def fail_setup():
-            raise RuntimeError("fixture does not start")
-            yield
-
-        fixture = SimpleNamespace(open_sync=lambda case: self.fail("fixture setup should stop this case"),
-                                  environment=fail_setup)
-        with patch.dict(sys.modules, {"report_fixture": fixture}), TemporaryDirectory() as root:
+    def test_missing_adapter_is_reported_as_an_error_not_filtered(self):
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()) as output:
             path = Path(root) / "report.json"
-            with self.assertRaisesRegex(RuntimeError, "fixture does not start"):
-                main(["--fixture-module", "report_fixture", "--case", "ab-file-mtime-peer-creates",
-                      "--report-json", str(path)])
-            self.assertEqual(json.loads(path.read_text())["cases"][0]["result"], "not-run")
-
-    def test_missing_fixture_handler_is_an_error_not_a_skip(self):
-        with patch.dict(sys.modules, {"fixture_without_sync": SimpleNamespace()}):
-            with self.assertRaisesRegex(ValueError, "No sync adapter"):
-                main(["--profile", "v2", "--fixture-module", "fixture_without_sync"])
+            self.assertEqual(main(["--target-adapter", str(Path(root) / "missing"),
+                                   "--case", "advanced-target-denies",
+                                   "--report-json", str(path)]), 1)
+            self.assertIn("missing", output.getvalue())
+            [case] = json.loads(path.read_text())["cases"]
+            self.assertEqual((case["name"], case["result"]), ("advanced-target-denies", "error"))
 
 
 class FormatOracleTests(unittest.TestCase):

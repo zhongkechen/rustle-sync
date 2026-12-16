@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 
-from client_adapters import RustleAdapter
+from client_adapters import CommandAdapter
 from compat import allocate_ports
 from sync_scenarios import wait_for
 
@@ -26,8 +26,8 @@ def restart(target_command, peer_command, initial, fmt="ab"):
     with tempfile.TemporaryDirectory(prefix="rustle-state-restart-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        node = RustleAdapter(target_command, initial, root / "restart", a_peer, a_http)
-        follower = RustleAdapter(peer_command, "follower", root / "follower", b_peer, b_http)
+        node = CommandAdapter(target_command, initial, root / "restart", a_peer, a_http)
+        follower = CommandAdapter(peer_command, "follower", root / "follower", b_peer, b_http)
         try:
             node.start(10)
             follower.start(10)
@@ -88,8 +88,8 @@ def reconnect_restart(target_command, peer_command, initial):
     with tempfile.TemporaryDirectory(prefix="rustle-reconnect-restart-") as directory:
         root = Path(directory)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        node = RustleAdapter(target_command, initial, root / "restart", a_peer, a_http)
-        follower = RustleAdapter(peer_command, "follower", root / "follower", b_peer, b_http)
+        node = CommandAdapter(target_command, initial, root / "restart", a_peer, a_http)
+        follower = CommandAdapter(peer_command, "follower", root / "follower", b_peer, b_http)
         try:
             node.start(10)
             follower.start(10)
@@ -151,8 +151,8 @@ def receiving_restart(target_command, peer_command, initial):
     with tempfile.TemporaryDirectory(prefix="rustle-receiver-restart-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        publisher = RustleAdapter(peer_command, "publisher", root / "publisher", a_peer, a_http)
-        receiver = RustleAdapter(target_command, initial, root / "restart", b_peer, b_http)
+        publisher = CommandAdapter(peer_command, "publisher", root / "publisher", a_peer, a_http)
+        receiver = CommandAdapter(target_command, initial, root / "restart", b_peer, b_http)
         try:
             publisher.start(10)
             receiver.start(10)
@@ -196,8 +196,8 @@ def resume_restart(target_command, peer_command, initial):
     with tempfile.TemporaryDirectory(prefix="rustle-resume-restart-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        sender = RustleAdapter(peer_command, "sender", root / "sender", a_peer, a_http)
-        receiver = RustleAdapter(target_command, initial, root / "restart", b_peer, b_http)
+        sender = CommandAdapter(peer_command, "sender", root / "sender", a_peer, a_http)
+        receiver = CommandAdapter(target_command, initial, root / "restart", b_peer, b_http)
         try:
             sender.start(10)
             receiver.start(10)

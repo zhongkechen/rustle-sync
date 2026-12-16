@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from disk_contract import data, decode
 
-from client_adapters import RustleAdapter
+from client_adapters import CommandAdapter
 from compat import allocate_ports
 from sync_scenarios import wait_for
 
@@ -25,7 +25,7 @@ def records(node, folder_id):
 
 def exercise(target_command, fmt):
     with TemporaryDirectory(prefix="rustle-xattr-restart-") as tmp:
-        node = RustleAdapter(target_command, "xattr", Path(tmp) / "node", *allocate_ports(2))
+        node = CommandAdapter(target_command, "xattr", Path(tmp) / "node", *allocate_ports(2))
         name = "user.rustle-restart"
         value = b"portable extended attribute"
         try:
@@ -83,7 +83,7 @@ def exercise(target_command, fmt):
 
 def exercise_remount(command):
     with TemporaryDirectory(prefix="rustle-xattr-remount-") as tmp:
-        node = RustleAdapter(command, "xattr", Path(tmp) / "node", *allocate_ports(2))
+        node = CommandAdapter(command, "xattr", Path(tmp) / "node", *allocate_ports(2))
         name = "user.rustle-restart"
         try:
             node.start(10)
@@ -127,8 +127,8 @@ def exercise_local_copy(target_command, peer_command, *, remount):
     """Preserve remote bytes and attributes when only local observations are lost."""
     with TemporaryDirectory(prefix="rustle-attribute-copy-") as tmp:
         peer_port, http_port, other_peer, other_http = allocate_ports(4)
-        writer = RustleAdapter(target_command, "writer", Path(tmp) / "writer", peer_port, http_port)
-        reader = RustleAdapter(peer_command, "reader", Path(tmp) / "reader", other_peer, other_http)
+        writer = CommandAdapter(target_command, "writer", Path(tmp) / "writer", peer_port, http_port)
+        reader = CommandAdapter(peer_command, "reader", Path(tmp) / "reader", other_peer, other_http)
         name = "user.fixture"
         value = b"keep this attribute"
         payload = b"file with metadata"

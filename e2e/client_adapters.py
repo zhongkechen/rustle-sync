@@ -2,22 +2,33 @@
 
 """Process control adapters; shared assertions live in sync_scenarios."""
 import json
+import os
+from pathlib import Path
 import secrets
 import subprocess
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import ProxyHandler, Request, build_opener
+import sys
+from urllib.request import ProxyHandler, build_opener
 
 from sync_scenarios import progress, wait_for
 
 
 LOOPBACK = "127.0.0.1"
 HTTP = build_opener(ProxyHandler({}))
-FORMATS = {"ab": {"version": 2}, "gh": {"version": 4}, "def": {"encrypted": True}}
 
 
-class ProcessAdapter:
-    def __init__(self, command, role, root, peer_port, http_port):
+def rustle_command(command):
+    """Translate a native CLI choice to the same command-adapter protocol as any peer."""
+    return (sys.executable, str(Path(__file__).with_name("rustle_command.py").resolve()), json.dumps(command))
+
+
+def cli_invocation(command, *args):
+    """Run a CLI contract through the adapter, preserving stdout and exit status."""
+    return [*command, "exec", *args]
+
+
+class CommandAdapter:
+    def __init__(self, command, role, root, peer_port, http_port, *,
+                 api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):
         self.command = command
         self.role = role
         self.root = root
@@ -27,14 +38,23 @@ class ProcessAdapter:
         self.state = root / "state"
         self.log = root / "daemon.log"
         self.process = None
+        self.api_key = api_key
+        self.config = dict(config or {})
+        self.serve_args = tuple(serve_args)
+        self.listen_host = listen_host
+        self.http_password = secrets.token_urlsafe(24) if api_key is not None else None
+        self.start_options_file = root / "adapter-start.json"
         self.share.mkdir(parents=True)
         self.state.mkdir()
 
     def options(self):
-        return {
+        options = {
             "host": LOOPBACK, "peer_port": self.peer_port, "http_port": self.http_port,
             "state_dir": str(self.state), "share_dir": str(self.share),
         }
+        if self.start_options_file.is_file():
+            options["start_options_file"] = str(self.start_options_file)
+        return options
 
     def start(self, timeout):
         progress(f"START node {self.role}")
@@ -83,106 +103,43 @@ class ProcessAdapter:
             progress(f"STOPPED node {self.role} status={self.process.returncode}")
 
     def launch_command(self):
-        raise NotImplementedError
-
-    def ready(self):
-        raise NotImplementedError
-
-
-class RustleAdapter(ProcessAdapter):
-    def __init__(self, *args, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):
-        super().__init__(*args)
-        self.api_key = api_key
-        self.config = dict(config or {})
-        self.serve_args = tuple(serve_args)
-        self.listen_host = listen_host
-        self.http_password = secrets.token_urlsafe(24) if api_key is not None else None
-
-    def launch_command(self):
-        config = self.root / "config.json"
-        config.write_text(json.dumps({
-            "directory_root": str(self.root), "folder_rescan_interval": 0.25,
-            "lan_discovery": False, "enable_dht": False, "enable_utp": False,
-            "use_upnp": False, "tunnel_protocols": ["tcp"],
-            **({"webui": {"login": "fixture", "password": self.http_password, "api_key": self.api_key}}
-               if self.api_key is not None else {}),
-            **self.config,
-        }), encoding="utf-8")
-        host = f"[{self.listen_host}]" if ":" in self.listen_host else self.listen_host
-        return [*self.command, "serve", "--config", str(config),
-                   "--storage", str(self.state), "--listen", f"{host}:{self.peer_port}",
-                   "--http", f"{LOOPBACK}:{self.http_port}", *self.serve_args]
-
-    def http(self, method, path, payload=None):
-        url = f"http://{LOOPBACK}:{self.http_port}/api/v2/{path}"
-        body = None if payload is None else json.dumps(payload).encode()
-        headers = {"Content-Type": "application/json"}
-        if self.api_key is not None:
-            headers["X-Api-Key"] = self.api_key
-        req = Request(url, body, headers, method=method)
-        try:
-            with HTTP.open(req, timeout=3) as reply:
-                return json.load(reply)["data"]
-        except HTTPError as exc:
-            raise RuntimeError(f"{self.role}: {method} {path}: HTTP {exc.code}") from None
-
-    def ready(self):
-        self.alive()
-        try:
-            self.http("GET", "client")
-            return True
-        except (URLError, TimeoutError):
-            return False
-
-    def add(self, share_format, key=None):
-        payload = {"path": str(self.share), "force": True, "searchlan": False,
-                   "searchdht": False, "usetracker": False, "relay": False}
-        payload.update(FORMATS[share_format] if key is None else {"secret": key})
-        details = self.http("POST", "folders", payload)
-        result = {"id": details["id"]}
-        if key is None:
-            result.update(key=details["secret"], read_key=details["rosecret"])
-        return result
-
-    def connect(self, folder_id, other):
-        self.http("POST", f"folders/{quote(str(folder_id), safe='')}/knownhosts",
-                  {"host": LOOPBACK, "port": other.peer_port})
-
-    def control(self, action, /, **fields):
-        if action == "advanced_create":
-            return self.http("POST", "advanced", {"path": str(self.share)})
-        if action == "advanced_join":
-            return self.http("POST", "advanced", {
-                "path": str(self.share), "invite": fields["invite"],
-                "address": f'{fields["peer_host"]}:{fields["remote_port"]}',
-            })
-        path = f'advanced/{quote(str(fields["id"]), safe="")}'
-        if action == "advanced_state":
-            return self.http("GET", path)
-        if action == "advanced_invite":
-            return self.http("POST", path + "/invites", {})
-        if action == "advanced_pending":
-            return self.http("GET", path + "/requests")
-        if action == "advanced_set_member":
-            payload = {key: value for key, value in fields.items() if key != "id"}
-            return self.http("POST", path + "/members", payload)
-        raise ValueError("Unsupported advanced adapter action")
-
-
-class CommandAdapter(ProcessAdapter):
-    def launch_command(self):
+        # Startup carries only a file path on argv, never credentials.
+        with os.fdopen(os.open(self.start_options_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
+                       "w", encoding="utf-8") as stream:
+            json.dump({"api_key": self.api_key, "http_password": self.http_password,
+                       "config": self.config, "listen_host": self.listen_host,
+                       "serve_args": self.serve_args}, stream)
         return [*self.command, "start", json.dumps(self.options())]
 
     def control(self, action, /, **fields):
-        result = subprocess.run([*self.command, action], cwd=self.root, text=True,
-                                input=json.dumps(self.options() | fields),
-                                capture_output=True, timeout=5)
+        try:
+            result = subprocess.run([*self.command, action], cwd=self.root, text=True,
+                                    input=json.dumps(self.options() | fields),
+                                    capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            raise RuntimeError(f"{self.role}: adapter {action} could not complete") from None
         if action == "ready" and result.returncode == 1:
             return False
         if result.returncode:
             # Adapter output can contain generated keys; do not emit it to CI logs.
             raise RuntimeError(f"{self.role}: adapter {action} exited {result.returncode}")
-        return True if action == "ready" else json.loads(result.stdout)
+        if action == "ready":
+            return True
+        try:
+            response = json.loads(result.stdout)
+        except ValueError:
+            raise RuntimeError(f"{self.role}: adapter {action} returned invalid JSON") from None
+        if isinstance(response, dict) and "http_error" in response:
+            code = response["http_error"]
+            status = f"HTTP {code}" if type(code) is int and 100 <= code <= 599 else "invalid HTTP error"
+            raise RuntimeError(f"{self.role}: adapter {action}: {status}")
+        return response
+
+    def http(self, method, path, payload=None):
+        response = self.control("http", method=method, path=path, payload=payload)
+        if not isinstance(response, dict) or "data" not in response:
+            raise RuntimeError(f"{self.role}: adapter http did not return a data envelope")
+        return response["data"]
 
     def ready(self):
         self.alive()

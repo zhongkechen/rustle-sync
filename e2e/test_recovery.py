@@ -10,6 +10,7 @@ import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from stat import S_ISREG
 import subprocess
+from client_adapters import cli_invocation
 from threading import Thread
 from typing import Callable
 
@@ -318,8 +319,8 @@ class RecoveryTests(DaemonTestCase):
         key_file.write_text(owner["encryptsecret"])
         key_file.chmod(0o600)
         output = self.root / "recovered"
-        command = [*self.command, "decrypt", "--key-file", str(key_file),
-                   str(replica.state), str(replica.share), str(output)]
+        command = cli_invocation(self.command, "decrypt", "--key-file", str(key_file),
+                   str(replica.state), str(replica.share), str(output))
         progress("Offline decrypt: reject ciphertext-only key (timeout=20s)")
         rejected = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(rejected.returncode, 0)

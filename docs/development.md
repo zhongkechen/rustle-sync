@@ -111,9 +111,9 @@ additional reader use `--peer`. The LAN and TCP tracker discovery workflows
 use `--peer` for the sender and `--target` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer` receiver.
 
-Case eligibility depends on the requested feature, cumulative profile and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
+Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.
 
-Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Endpoint selection (`--fixture-module` or `--*-adapter`) is independent of the profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. The local contract cases require the endpoint under test to expose the specified Rustle Sync storage or management interface, regardless of profile. Endpoint selection is independent of profile. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
 
 | Profile | Capabilities added at this tier |
 | --- | --- |
@@ -145,7 +145,7 @@ unmatched patterns, failed tests or skipped selections. `--timeout` sets
 the wait per readiness or transfer check. `--quiet-time` controls how long
 to watch for an unwanted transfer.
 
-The built-in driver expects the public `serve` flags and REST endpoints
+The bundled command adapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
@@ -178,7 +178,7 @@ certificate verification. Only persist a remote rejection after verifying
 the root owner's identity and receiving an explicit revocation code or
 TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
 
-The built-in CLI runs include daemon workflows and local contracts for the
+The same case selection includes daemon workflows and local contracts for the
 selected tier. Local contracts exercise the installed CLI, HTTP API and
 filesystem without importing client code. CI also runs them against the
 installed wheel.
@@ -202,18 +202,24 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
 ### External adapters
 
-For `v2` or `v3`, replace either CLI option with
+Replace either endpoint with
 `--target-adapter "python3 /absolute/path/adapter.py"` or
-`--peer-adapter /absolute/path/adapter`. External command adapters run the catalog cases supported by the pair
-adapter interface; three-node recovery requires a fixture. Local contracts
-and daemon workflows require built-in endpoints. Adapters must preserve wire and share semantics even
-when the management APIs differ.
+`--peer-adapter /absolute/path/adapter`. The ordinary `--target` and `--peer`
+options wrap the chosen CLI in the bundled [Rustle Sync command adapter](../e2e/rustle_command.py).
+Both paths use the same foreground process and action protocol, including three-node
+recovery, daemon workflows and local contracts. External adapters are not required
+to implement every operation, but a selected case that uses a missing operation
+fails. Use an explicit `--case`, `--feature` or profile to request narrower
+coverage. `--list` returns the same cases regardless of adapter.
 
-Each action starts a fresh process with the action name as its first
-argument. Daemon state persists across calls. Every action receives
-`host`, `peer_port`, `http_port`, `state_dir` and `share_dir`. For `start`,
-pass the JSON object as a single additional argument. All other actions
-receive JSON on stdin and return JSON on stdout unless specified below.
+Each action starts a fresh process. The command arguments start with the action
+name. Node actions receive `host`, `peer_port`, `http_port`, `state_dir` and
+`share_dir`. `start` receives a JSON object as one argument. Other node
+actions receive JSON on stdin and return JSON on stdout unless noted. The
+optional `start_options_file` points to a private JSON file with
+`listen_host`, `config`, `serve_args`, `api_key`, and `http_password` for
+cases that configure a daemon. Do not put credentials or response bodies in
+diagnostics. An unsupported action must exit nonzero, not silently succeed.
 
 | Action | Extra input | Result |
 | --- | --- | --- |
@@ -222,6 +228,10 @@ receive JSON on stdin and return JSON on stdout unless specified below.
 | `create` | `share_format` (`ab`, `def` or `gh`) | Create in `share_dir`. Return `{"id":"local-folder-id","key":"read-write-key","read_key":"read-only-key"}`. Only read-only cases require `read_key`. |
 | `join` | `share_format`, `key` | Join in `share_dir` with the supplied key. Return `{"id":"local-folder-id"}`. |
 | `connect` | Local `id`, `peer_host`, `remote_port` | Persist the address for this share and return `{}`. |
+| `rescan_read_only` | Local `id` | Verify the folder is registered read-only, request a rescan, and return `{}`. |
+| `http` | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <status>}`. Raw HTTP and browser cases still check the actual endpoint directly. |
+| `exec` | Application arguments as separate argv items after `exec`; no node JSON | Run the real CLI or Hub with the inherited environment and streams, preserve the exit status, and allow termination of long-running commands. |
+
 
 Use disposable identities and generated keys. Pass keys and invitation
 inputs only through stdin. Keep them out of arguments and logs. The runner
@@ -252,25 +262,12 @@ read-only access and revocation after reopening.
 Keep test inputs and assertions in the public scenario; a driver changes
 only client setup and operations. Do not fork an assertion for a client name.
 
-For an out-of-tree fixture, use `--fixture-module module` and set `PYTHONPATH`
-to its trusted directory. Supply `open_sync(case)` or `open_membership(case)`
-as needed, each yielding `SyncPair(target, peer)`. A three-node recovery
-fixture supplies `recovery_sources(case)`, returning `RecoverySources` with
-the target command and factories for the source endpoints. The case's role
-indicates whether the configured peer is the primary or backup; the receiver
-remains the target. The public runner owns the test list and all assertions.
-The optional `environment()` sets up a suite-wide context. A module can declare
-`SUPPORTS_ADVANCED_DENIAL = True` to opt into the two v3 denial scenarios.
-Its owner must implement `advanced_set_member(action="deny")` and its applicant
-must report the definitive `advanced_state.role == "denied"` across restart
-in both endpoint directions. Built-in endpoints always run those cases;
-plain command adapters and modules without the declaration do not select them.
-An explicit selection of an unsupported denial case fails rather than skipping. External fixtures
-do not run built-in daemon workflows or local CLI or disk contracts. By
-default, the catalog tests both endpoints as standard share creators. Use
-`--case "*-peer-creates"` to diagnose peer-created shares only, or
-`--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
-out of the public repository and out of the black-box test runner.
+Migrate any out-of-tree `--fixture-module` hooks to command adapters. The
+runner owns endpoint creation for each role, including both recovery sources.
+Use `--case "*-peer-creates"` to request peer-created shares only. Both
+advanced denial cases remain eligible; a real denial on one side and a durable
+`denied` result on the other are required. Keep private clients, adapter
+implementations, invocations and logs outside the public repository.
 
 ### Compare large signed-history imports
 

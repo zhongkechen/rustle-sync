@@ -11,9 +11,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from client_adapters import RustleAdapter
+from client_adapters import CommandAdapter, rustle_command
 from compat import allocate_ports, command_prefix
 from disk_contract import data, decode
+from rustle_command import Client
 from sync_scenarios import wait_for
 
 
@@ -53,8 +54,10 @@ def summarize(samples, errors):
 def run_case(root, sender, receiver, count, live_count, timeout):
     ports = allocate_ports()
     with ExitStack() as stack:
-        owner = RustleAdapter(sender, "sender", root / "sender", *ports[:2])
-        target = RustleAdapter(receiver, "receiver", root / "receiver", *ports[2:])
+        owner = CommandAdapter(rustle_command(sender), "sender", root / "sender", *ports[:2])
+        target = CommandAdapter(rustle_command(receiver), "receiver", root / "receiver", *ports[2:])
+        # Sample the service, not command-adapter process launch time.
+        management = Client(target.options())
         for node in (owner, target):
             stack.callback(node.stop)
         history = [owner.share / f"removed-{i:05d}" for i in range(count)]
@@ -113,7 +116,7 @@ def run_case(root, sender, receiver, count, live_count, timeout):
             for endpoint, api_path in endpoints.items():
                 t = monotonic()
                 try:
-                    target.http("GET", api_path)
+                    management.http("GET", api_path)
                     samples[endpoint].append(monotonic() - t)
                 except (OSError, RuntimeError):
                     errors[endpoint] += 1

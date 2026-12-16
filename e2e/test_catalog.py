@@ -5,7 +5,6 @@
 import unittest
 
 from cli_cases import build_cli_suite
-from client_adapters import RustleAdapter
 from fixtures import default_command
 from profiles import CATALOG, requires_version
 
@@ -29,7 +28,7 @@ def make_test(case):
         specs = self.specs
         if specs is None:
             command = default_command()
-            specs = [(role, RustleAdapter, command) for role in ("target", "peer")]
+            specs = [(role, command) for role in ("target", "peer")]
         # Run the same assertions as the adapter harness and let TestCase report failures.
         build_cli_suite((case,), specs, timeout=self.timeout, quiet_time=self.quiet_time,
                         logs=self.logs).debug()

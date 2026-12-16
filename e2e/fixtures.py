@@ -8,21 +8,23 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from uuid import uuid4
 from urllib.error import URLError
 
 from compat import allocate_ports, command_prefix
-from client_adapters import HTTP, LOOPBACK, RustleAdapter
+from client_adapters import HTTP, LOOPBACK, CommandAdapter, cli_invocation, rustle_command
 from sync_scenarios import wait_for
 
 
 def default_command():
-    return command_prefix(os.environ.get("RUSTLE_SYNC_E2E_COMMAND", "rustle-sync"))
+    return rustle_command(command_prefix(os.environ.get("RUSTLE_SYNC_E2E_COMMAND", "rustle-sync")))
 
 
 class DaemonTestCase(unittest.TestCase):
     cli_command = None
     peer_cli_command = None
     port_pairs = 3
+    logs = None
 
     def setUp(self):
         temp = TemporaryDirectory()
@@ -34,11 +36,19 @@ class DaemonTestCase(unittest.TestCase):
         self.ports = iter(zip(ports[::2], ports[1::2]))
 
     def make_node(self, name, *, api_key=None, listen_host=LOOPBACK, command=None, **config):
-        node = RustleAdapter(command or self.command, name, self.root / name, *next(self.ports),
+        node = CommandAdapter(command or self.command, name, self.root / name, *next(self.ports),
                              api_key=api_key, listen_host=listen_host,
                              config={"directory_root": str(self.root), **config})
-        self.addCleanup(node.stop)
+        self.addCleanup(self.stop_node, node)
         return node
+
+    def stop_node(self, node):
+        node.stop()
+        if self.logs is not None and node.log.is_file():
+            case = self.id().rsplit(".", 1)[-1]
+            destination = self.logs / f"{case}-{node.role}-{uuid4().hex}.log"
+            with open(destination, "xb", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+                out.write(node.log.read_bytes())
 
     def start_node(self, name, **config):
         node = self.make_node(name, **config)
@@ -47,7 +57,7 @@ class DaemonTestCase(unittest.TestCase):
 
     def hub_command(self, port, *args, relay_port=None):
         relay = ["--no-relay"] if relay_port is None else ["--relay", f"{LOOPBACK}:{relay_port}"]
-        return [*self.command, "hub", *relay, "--conf", f"{LOOPBACK}:{port}", *args]
+        return cli_invocation(self.command, "hub", *relay, "--conf", f"{LOOPBACK}:{port}", *args)
 
     @contextmanager
     def start_hub(self, port, *args, relay_port=None):
