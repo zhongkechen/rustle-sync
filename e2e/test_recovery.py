@@ -164,8 +164,9 @@ class RecoveryTests(DaemonTestCase):
             return self.sources.start_primary(self, name, payload)
         command = self.peer_command if self.sources.peer_primary else self.command
         primary = self.start_node("primary", command=command)
+        read_key = primary.add("ab")["read_key"]
         write(primary, name, payload)
-        return primary, primary.add("ab")["read_key"], primary.stop
+        return primary, read_key, primary.stop
 
     def check_interrupted_download(self):
         if self.sources.start_backup is not None:
