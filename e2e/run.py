@@ -4,22 +4,20 @@
 """Run E2E features against selected target and peer implementations."""
 
 import argparse
+from contextlib import ExitStack
+from copy import deepcopy
 import faulthandler
-from contextlib import nullcontext
 from fnmatch import fnmatchcase
 from importlib import import_module
-import os
 from pathlib import Path
 import sys
 import time
 import unittest
 
-from client_adapters import CommandAdapter, RustleAdapter
-from compat import command_prefix
+from client_adapters import Adapter, AdapterSpec
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
 from reporting import CaseReport, result_type
-from suites import build_suite
 from sync_scenarios import progress, test_start
 from test_catalog import CatalogTests, method_name
 
@@ -67,11 +65,10 @@ class VerboseResult(unittest.TextTestResult):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
-    parser.add_argument("--fixture-module", help="Import an explicitly selected external pair fixture module")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
@@ -79,46 +76,30 @@ def main(argv=None):
     parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
-    parser.add_argument("--logs", type=Path, help="Save built-in endpoint logs to a private directory")
+    parser.add_argument("--logs", type=Path, help="Save endpoint logs to a private directory")
     parser.add_argument("--report-json", type=Path, metavar="FILE",
                         help="Write selected cases and observed outcomes (no endpoint logs)")
     for role in ("target", "peer"):
-        group = parser.add_mutually_exclusive_group()
-        group.add_argument(f"--{role}")
-        group.add_argument(f"--{role}-adapter")
+        parser.add_argument(f"--{role}-adapter", metavar="MODULE:CLASS",
+                            help=f"Explicit {role} adapter class; required to run tests")
+        parser.add_argument(f"--{role}-command", metavar="PATH",
+                            help=f"Executable path for the {role} adapter, if needed")
     args = parser.parse_args(argv)
     if not 0 < args.quiet_time <= args.timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
-    if args.fixture_module and any((args.target, args.peer, args.target_adapter, args.peer_adapter, args.logs)):
-        parser.error("An external fixture configures its own endpoints and logging")
-    fixture = import_module(args.fixture_module) if args.fixture_module else None
-    external = args.target_adapter is not None or args.peer_adapter is not None
     cases = select_cases(args.profile)
-    if fixture is not None or external:
-        cases = tuple(case for case in cases if case.kind != "contract")
-    if args.target_adapter is not None:
-        cases = tuple(case for case in cases if case.kind != "transport")
-    # Command adapters implement pair operations, not the three-node recovery fixture.
-    if external:
-        cases = tuple(case for case in cases if case.kind != "recovery")
-    if external or (fixture is not None and getattr(fixture, "SUPPORTS_ADVANCED_DENIAL", False) is not True):
-        # An approval-only endpoint cannot assert a durable explicit denial.
-        unavailable = tuple(case.name for case in cases if case.kind == "membership" and case.mode == "deny")
-        cases = tuple(case for case in cases if case.name not in unavailable)
-        if unavailable and not args.list and (not args.feature or "advanced" in args.feature):
-            print("Adapter does not declare advanced denial: " + ", ".join(unavailable), file=sys.stderr)
-    workflows = [] if fixture is not None or external else select_workflows(args.profile)
+    workflows = select_workflows(args.profile)
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
     entries.extend((test_method(case).feature, case.id().rsplit(".", 1)[-1], "workflow", case)
                    for case in workflows)
     names = [name for _, name, _, _ in entries]
     if len(set(names)) != len(names):
-        parser.error("Duplicate test case names in the selected profile and fixture")
+        parser.error("Duplicate test case names in the selected profile")
     if args.feature:
         entries = [item for item in entries if item[0] in args.feature]
         for feature in args.feature:
             if not any(item[0] == feature for item in entries):
-                parser.error(f"no cases for feature {feature!r} in the selected profile and fixture")
+                parser.error(f"no cases for feature {feature!r} in the selected profile")
     if args.case:
         for pattern in args.case:
             if not any(fnmatchcase(name, pattern) for _, name, _, _ in entries):
@@ -134,15 +115,24 @@ def main(argv=None):
         return 0
 
     specs = []
-    if fixture is None:
-        for role in ("target", "peer"):
-            adapter = getattr(args, role + "_adapter")
-            builtin = getattr(args, role) or os.environ.get("RUSTLE_SYNC_E2E_COMMAND", "rustle-sync")
-            try:
-                command = command_prefix(adapter if adapter is not None else builtin)
-            except ValueError as error:
-                parser.error(f"{role}: {error}")
-            specs.append((role, CommandAdapter if adapter is not None else RustleAdapter, command))
+    for role in ("target", "peer"):
+        adapter = getattr(args, role + "_adapter")
+        if adapter is None:
+            parser.error(f"--{role}-adapter is required to run tests")
+        try:
+            module, sep, name = adapter.partition(":")
+            if not sep or not module or not name.isidentifier():
+                raise ValueError("adapter must be MODULE:CLASS")
+            adapter_class = getattr(import_module(module), name)
+            if not isinstance(adapter_class, type) or not issubclass(adapter_class, Adapter):
+                raise ValueError("class must implement Adapter")
+            command = getattr(args, role + "_command")
+            if command is not None and (not command or "\0" in command):
+                raise ValueError("command must be a nonempty executable path")
+            options = {"command": [str(Path(command).absolute())]} if command is not None else {}
+        except (ImportError, AttributeError, ValueError) as error:
+            parser.error(f"{role}: {error}")
+        specs.append((role, AdapterSpec(adapter_class, options)))
     if args.logs:
         args.logs.mkdir(parents=True, exist_ok=True)
 
@@ -150,32 +140,29 @@ def main(argv=None):
     report = CaseReport(args.profile) if args.report_json else None
     for feature, name, kind, case in entries:
         if kind == "catalog":
-            if fixture is None:
-                tests = (CatalogTests(method_name(case), specs=specs, timeout=args.timeout,
-                                      quiet_time=args.quiet_time, logs=args.logs),)
-            else:
-                tests = build_suite((case,), open_sync=getattr(fixture, "open_sync", None),
-                                    open_membership=getattr(fixture, "open_membership", None),
-                                    recovery_sources=getattr(fixture, "recovery_sources", None),
-                                    timeout=args.timeout, quiet_time=args.quiet_time)
+            test = CatalogTests(method_name(case), specs=specs, timeout=args.timeout,
+                                quiet_time=args.quiet_time, logs=args.logs)
         else:
-            if kind == "workflow":
-                case.cli_command = specs[0][2]
-                case.peer_cli_command = specs[1][2]
-            tests = (case,)
-        for test in tests:
-            selected.addTest(test)
-            if report is not None:
-                report.add(test, feature, name, kind, case)
+            test = case
+            test.cli_command = specs[0][1]
+            test.peer_cli_command = specs[1][1]
+            test.logs = args.logs
+        selected.addTest(test)
+        if report is not None:
+            report.add(test, feature, name, kind, case)
 
     size = selected.countTestCases()
     cls = VerboseResult if args.verbose else unittest.TextTestResult
     if report is not None:
         cls = result_type(cls, report)
     try:
-        context = fixture.environment() if fixture and hasattr(fixture, "environment") else nullcontext()
-        with context:
-            runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
+        runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
+        with ExitStack() as suite:
+            entered = []
+            for _, spec in specs:
+                if spec not in entered:
+                    suite.enter_context(spec.adapter.suite_context(deepcopy(spec.options)))
+                    entered.append(spec)
             result = runner.run(selected)
     finally:
         if report is not None:
