@@ -44,7 +44,8 @@ class InvitationLifecycleTests(DaemonTestCase):
         self.assertEqual(persisted[b"invite_expiry"][wire_route], retained["expires_at"])
         self.assertNotEqual(public_id, wire_route)
         self.assertNotEqual(public_id, persisted[b"invites"][wire_route])
-        owner.command = self.peer_cli_command or self.command
+        owner = self.peer_command.make(owner.role, owner.root, owner.peer_port, owner.http_port)
+        self.addCleanup(owner.stop)
         owner.start(10)
         self.assertEqual(active(), {retained["id"]: retained["expires_at"]})
 

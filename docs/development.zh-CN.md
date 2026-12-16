@@ -76,12 +76,11 @@ ADR 0001 的组件测试直接比较 Python 和 Rust 编解码后的受保护对
 
 ### 查找和运行用例
 
-使用共用入口列出用例、运行整个测试集或选择单个用例。默认两端均使用 `PATH` 中的 `rustle-sync`，可用 `--target` 和 `--peer` 分别指定。
+使用共用入口列出用例、运行整个测试集或选择单个用例。列出用例不需要端点；运行测试时必须显式传入两个适配器。
 
 ```sh
 python3 e2e/run.py --list
-python3 e2e/run.py --profile all
-python3 e2e/run.py --case def-read-only-peer-creates
+python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
 
 现有的测试框架单元测试用于白盒验证运行器及其适配器，不是另一套黑盒测试：
@@ -92,13 +91,13 @@ python3 -m unittest discover -s e2e/tests -v
 
 ### 选择测试范围
 
-矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target` 为被测实现，`--peer` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。`--version` 是 `--profile` 的别名。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
+矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
 
-用例的选择只取决于指定的功能、累加能力档位和夹具能力，不取决于可执行文件或对端实现的名称。不要添加 `supported_peers` 列表，也不要按实现名称排除失败的组合。只需要被测端的用例应明确声明这一点。已选用例所需的操作若未由适配器或夹具提供，必须报错，不能静默跳过。
+用例只按指定的档位、功能和名称筛选，不能因选择某个端点命令而被移除。不要用 `supported_peers` 或实现名称隐藏失败。只需要 target 的用例可以不启动 peer。已选用例需要的操作如果不受支持，该用例须失败并保留在报告中。
 
-按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
+按节点角色选择命令。命令行用例用 `--target-adapter` 执行 CLI，用 `--peer-adapter` 启动服务端。关联设备和密文副本的重启用例用 `--target-adapter` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer-adapter`。局域网和 TCP Tracker 发现用例以 `--peer-adapter` 发送、`--target-adapter` 接收。REST 和旧版 API 文件传输用例以 `--target-adapter` 发送、`--peer-adapter` 接收。
 
-档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。端点选择（`--fixture-module` 或 `--*-adapter`）独立于能力档位。
+档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本地契约用例要求被测端提供规定的 Rustle Sync 存储或管理接口，不因档位而改变。端点选择独立于能力档位。
 
 | 级别 | 本级新增覆盖的能力 |
 | --- | --- |
@@ -106,15 +105,16 @@ python3 -m unittest discover -s e2e/tests -v
 | `v3` | Resilio Sync 3.1.3 Personal（个人版）授权下可用、但 `v2` 基线不可用的功能，例如个人版可用的高级共享、设备关联（M）和选择性同步。基础 G/G、G/H 同步归入 v2，并不代表 SHA-256 DHT 发现或一次性链接也已覆盖。组合用例按全部能力都可用的最早档位归类；档位不等于外部适配覆盖。选择 `v3` 也会同时运行全部 `v2` 用例。 |
 | `rustle` 或 `all`（默认） | 验证 Rustle Sync 的扩展行为，包括启动时拒绝不受支持的受保护卷，以及拒绝无效的单次传输任务或高级共享状态。选择 `rustle` 或 `all` 也会运行 `v2` 和 `v3` 的所有用例。 |
 
-先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target` 与 `--peer` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
+先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换两端的适配器类及对应选项可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
 ```sh
 python3 e2e/run.py --profile all --feature recovery --list
+adapter=rustle_adapter:RustleAdapter
 py="$PWD/.venv/bin/rustle-sync"
 rs="$PWD/rust/target/debug/rustle-sync"
-python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs" --peer "$py"
-python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
-python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
+python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$py" --peer-command "$rs"
+python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
@@ -123,7 +123,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
-内置驱动使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
+随仓库提供的 RustleAdapter使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
 
 ### 测试覆盖范围
 
@@ -135,7 +135,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 声明 `tunnel_revocation=1` 的成员可以在 TLS 内接收隧道拒绝应答。对其他成员，拥有者在验证客户端证书时通知撤销。只有验证了根拥有者的身份并收到明确的撤销错误码或 TLS `certificate_revoked` 告警，才可依据远端拒绝持久化撤销状态。单独断线无法证明撤销。
 
-使用内置命令行程序时，还会运行所选级别的守护进程工作流与本地合约测试。本地合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
+同一份用例清单也包括所选级别的守护进程工作流与本地契约测试。本地合约测试通过命令行、HTTP 接口和文件系统验证公开行为，无需导入客户端代码。CI 也会针对已安装的 wheel 运行这些用例。
 
 - **管理** 验证 API 密钥的拒绝与接受、共享登记、断开后本地文件保留，以及身份、暂停状态和已知主机的持久化。
 - **本地文件** 验证 `.sync/IgnoreList`，在重启前后对照 HTTP 列表和 `.sync/Archive` 的实际内容，恢复历史版本并确认版本同步回对端。
@@ -144,21 +144,37 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 验证发现、中继或恢复时，应确认实际使用的传输路径。广域网、NAT 和第三方客户端的兼容性需要单独测试。
 
-### 外部适配器
+### 选择用例
 
-在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部命令适配器运行其双端接口支持的用例；三节点续传需要 fixture。本地合约测试和守护进程工作流需要内置驱动。管理接口可以不同，但线上协议和共享语义必须一致。
+运行器默认包含所选协议档位的全部用例。诊断时可用 `--feature` 或 `--case` 缩小范围；同时指定时取交集。用例选择不受适配器影响。
 
-每个动作启动一个新进程，首个参数是动作名。守护进程的状态在调用之间保留。所有动作都接收 `host`、`peer_port`、`http_port`、`state_dir` 和 `share_dir`。`start` 将 JSON 对象作为单独的第二个参数传入。其余动作从标准输入读取 JSON，除下表另有说明外，将 JSON 写入标准输出。
+### 适配器类
+
+用 `--target-adapter module:Class` 和 `--peer-adapter module:Class`
+选择可信的适配器类。适配器需要可执行文件时，用 `--target-command` 和
+`--peer-command` 指定路径。`rustle_adapter:RustleAdapter` 必须指定 Rustle Sync
+可执行文件。路径如含空格需加引号，不会被解析为 shell 命令。外部模块可通过 `PYTHONPATH` 加载；只加载可信代码。
+
+适配器继承 `client_adapters.Adapter`，收到角色、用例目录、端口和各自的配置。
+运行器在进程内调用 `start(timeout)`、`stop()`、`alive()` 和
+`control(action, **fields)`。适配器可启动真实守护进程，也可用
+`cli_command(options, *args)` 支持需要运行实际客户端 CLI 的测试。选中的操作
+不受支持时，用例失败而不是从列表中移除。
 
 | 动作 | 附加输入 | 结果 |
 | --- | --- | --- |
-| `start` | 无 | 在前台运行，建议用 `exec`。绑定分配的回环端口，使用指定的临时目录，关闭外部发现，允许直连 TCP，收到 SIGTERM 后退出。重启复用原端口和目录。 |
-| `ready` | 无 | 控制与对端监听均就绪时退出码为 0，尚未就绪时为 1，出错时为其他非零值。 |
 | `create` | `share_format`（`ab`、`def` 或 `gh`） | 在 `share_dir` 创建共享并返回 `{"id":"local-folder-id","key":"read-write-key","read_key":"read-only-key"}`。只有只读用例要求返回 `read_key`。 |
 | `join` | `share_format`、`key` | 在 `share_dir` 使用给定密钥加入共享，返回 `{"id":"local-folder-id"}`。 |
 | `connect` | 本地 `id`、`peer_host`、`remote_port` | 持久化该共享的对端地址后返回 `{}`。 |
+| `rescan_read_only` | 本地 `id` | 验证共享登记为只读，触发重扫并返回 `{}`。 |
+| `http` | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`Adapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
 
-使用临时身份和测试密钥。密钥和邀请只通过标准输入传给适配器，避免出现在命令参数和日志中。测试程序不打印适配器响应，但守护进程日志可能含有测试细节。排查时使用 `--logs /private/directory`，私有适配器及其调用方式保存在仓库外。
+
+使用临时身份和测试密钥，不要记录密钥或邀请链接。使用 `--logs /private/directory` 检查本地守护进程日志。
+
+适配器可用 `suite_context(options)` 管理整套测试的资源，或用
+`after_approval(timeout)` 在共用角色与文件断言之前处理客户端的生命周期动作。
+可选的 `mark_case_failed()` 可在目录用例失败后的清理阶段保留本地诊断信息。
 
 #### 高级共享成员操作
 
@@ -177,7 +193,10 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 [profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
-外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。模块声明 `SUPPORTS_ADVANCED_DENIAL = True` 后，两项 v3 拒绝用例才会加入外部测试：所有者须支持 `advanced_set_member(action="deny")`，申请方重启后仍须在 `advanced_state` 返回 `role="denied"`，且双方都能轮流担任所有者。内置端点默认运行这两项；普通命令适配器和未声明能力的模块不选择它们。显式指定不支持的拒绝用例会报错，而不是跳过。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。默认覆盖两端分别创建标准共享。若只需诊断对端创建的共享，用 `--case "*-peer-creates"`；用 `--list` 查看最终清单。选中的用例被跳过会导致运行失败。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
+请把仓库外的 `--fixture-module` 钩子迁移到适配器类。runner 按角色创建端点，
+包括续传的两个来源。若只验证对端创建的共享，可用 `--case "*-peer-creates"`。
+两个高级共享拒绝用例都保留：所有者必须实际发出明确拒绝，申请端必须持久保留
+`denied` 状态。不要把私有客户端、适配器实现、调用方式或日志放进公共仓库。
 
 ### 对比大型已签名历史的导入性能
 
@@ -198,6 +217,8 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 ## 验证本地存储
 
+只检查或预置使用 target 实现的节点的内部存储。对 peer 使用公开接口和可观察行为进行验证。显式的停机后卷交接测试检查的是 target 的卷，不是独立 peer 的内部存储。
+
 存储检查是功能用例中的断言，不是独立测试集，也不让一个客户端的输出为另一个客户端定义正确格式。对每个被测实现，统一按 [v1 设计文档](adr/0001-local-storage-format.zh-CN.md)和 [SQL 定义](../resources/sql/storage-v1.sql)验收。先通过网络、命令行或 API 触发行为，再通过 SQLite、文件系统和独立解码器检查磁盘结果，不依赖被测实现的存储代码判断自己的输出。
 
 | 功能 | 磁盘契约示例 |
@@ -211,7 +232,7 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 互补分片恢复用例使用真实下载中断后保存的签名元数据。在两个停机来源上分别准备偶数片和奇数片，保持原始发布端离线。被测端收到一半后重启，仅从另一个来源补齐文件，再次重启后仍应报告 100%。
 
-例如 `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
+例如 `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
 
 无效数据卷测试还会检查：未支持 ADR 0005 的守护进程只接受明确标记为 `advanced`、版本为 1 的记录，拒绝未标记或不支持的高级共享状态。停机卷测试会比较拒绝前后的数据库与用户文件。测试也检查工作状态、方向、暂存目录或服务登记不符的传输任务会在启动写入前被拒绝，且暂存文件保持不变。
 

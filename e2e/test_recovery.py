@@ -10,6 +10,7 @@ import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from stat import S_ISREG
 import subprocess
+from client_adapters import cli_invocation, mark_case_failed
 from threading import Thread
 from typing import Callable
 
@@ -79,12 +80,13 @@ class PartialSourcesTests(DaemonTestCase):
     @requires_version("v2", feature="recovery")
     def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
         publisher = self.start_node("original", command=self.peer_command)
-        sources = [self.start_node(name, command=self.peer_command, download_limit=256)
+        # These disposable fixtures use the target implementation because we seed their caches.
+        sources = [self.start_node(name, download_limit=256)
                    for name in ("even", "odd")]
         name = "sparse.bin"
         payload = shake_256(b"complementary pieces").digest(2 * 1024 * 1024)
-        write(publisher, name, payload)
         share = publisher.add("ab")
+        write(publisher, name, payload)
         ids = [source.add("ab", share["read_key"])["id"] for source in sources]
 
         def percentage(node, fid):
@@ -107,7 +109,7 @@ class PartialSourcesTests(DaemonTestCase):
         publisher.stop()
 
         # Only adjust disposable, stopped source caches. Leave their signed
-        # metadata intact and never write to the target's volume.
+        # metadata intact and never write to the receiver's volume.
         even, odd = sources
         first, metadata = cache(even, ids[0])
         second, other = cache(odd, ids[1])
@@ -181,6 +183,9 @@ def run_recovery(sources):
     case.sources = sources
     try:
         case.debug()
+    except BaseException:
+        mark_case_failed(getattr(case, "nodes", ()))
+        raise
     finally:
         # debug() propagates failures before calling registered cleanups.
         case.doCleanups()
@@ -192,8 +197,9 @@ class RecoveryTests(DaemonTestCase):
             return self.sources.start_primary(self, name, payload)
         command = self.peer_command if self.sources.peer_primary else self.command
         primary = self.start_node("primary", command=command)
+        read_key = primary.add("ab")["read_key"]
         write(primary, name, payload)
-        return primary, primary.add("ab")["read_key"], primary.stop
+        return primary, read_key, primary.stop
 
     def check_interrupted_download(self):
         if self.sources.start_backup is not None:
@@ -345,8 +351,8 @@ class RecoveryTests(DaemonTestCase):
         key_file.write_text(owner["encryptsecret"])
         key_file.chmod(0o600)
         output = self.root / "recovered"
-        command = [*self.command, "decrypt", "--key-file", str(key_file),
-                   str(replica.state), str(replica.share), str(output)]
+        command = cli_invocation(self.command, "decrypt", "--key-file", str(key_file),
+                   str(replica.state), str(replica.share), str(output))
         progress("Offline decrypt: reject ciphertext-only key (timeout=20s)")
         rejected = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(rejected.returncode, 0)

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from disk_contract import data, decode, verify_private_keys, verify_signed_acl
 
 from advanced import absent_through
-from client_adapters import LOOPBACK, RustleAdapter
+from client_adapters import LOOPBACK
 from compat import allocate_ports
 from sync_scenarios import wait_for
 
@@ -27,8 +27,8 @@ def exercise(target_command, peer_command, feature):
     with TemporaryDirectory(prefix="rustle-feature-restart-") as tmp:
         root = Path(tmp)
         ports = allocate_ports(6)
-        node = RustleAdapter(target_command, "restart", root / "node", *ports[:2])
-        peer = RustleAdapter(peer_command, "owner", root / "peer", *ports[2:4])
+        node = target_command.make("restart", root / "node", *ports[:2])
+        peer = peer_command.make("owner", root / "peer", *ports[2:4])
         readers = []
         try:
             node.start(10)
@@ -93,7 +93,7 @@ def exercise(target_command, peer_command, feature):
             else:
                 peer.stop()
                 node.start(10)
-                reader = RustleAdapter(peer_command, "reader", root / "reader", *ports[4:])
+                reader = peer_command.make("reader", root / "reader", *ports[4:])
                 readers.append(reader)
                 reader.start(10)
                 joined = reader.add("def", master["rosecret"])
@@ -110,8 +110,8 @@ def exercise_jobs(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-job-restart-") as tmp:
         root = Path(tmp)
         ports = allocate_ports(4)
-        sender = RustleAdapter(target_command, "sender", root / "sender", *ports[:2])
-        receiver = RustleAdapter(peer_command, "receiver", root / "receiver", *ports[2:])
+        sender = target_command.make("sender", root / "sender", *ports[:2])
+        receiver = peer_command.make("receiver", root / "receiver", *ports[2:])
         payload = b"job survives restart" * 4096
         try:
             sender.start(10)
@@ -141,29 +141,34 @@ def exercise_jobs(target_command, peer_command):
                                      "link": send["link"], "searchlan": False})
             rid = received["id"]
             receiver.stop()
-            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
-            assert json.loads(raw)["state"] == 3
-            assert data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
 
             receiver.start(10)
-            assert receiver.http("GET", f"jobs/{rid}")["state"] == 3
+            waiting = receiver.http("GET", f"jobs/{rid}")
+            assert waiting["id"] == rid and waiting["type"] == 5 and waiting["state"] == 3
+            assert waiting["path"] == str(receiver.share)
+            assert [job["id"] for job in receiver.http("GET", "jobs")["jobs"]] == [rid]
+            assert not (receiver.share / "fixture.dat").exists()
             sender.start(10)
             wait_for("transferred staged file", 20, lambda:
                      receiver.http("GET", f"jobs/{rid}")["state"] == 10)
-            assert (receiver.share / "fixture.dat").read_bytes() == payload
+            destination = receiver.share / "fixture.dat"
+            assert destination.read_bytes() == payload
             receiver.stop()
-            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
-            record = json.loads(raw)
-            assert record["job_type"] == 5 and record["state"] == 10
-            [delivered] = record["delivered_files"]
-            assert delivered == {"tree_path": "fixture.dat", "dest_path": str(receiver.share / "fixture.dat"),
-                                 "size": len(payload)}
-            assert not data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
-
-            receiver.start(10)
-            assert receiver.http("GET", f"jobs/{rid}")["state"] == 10
-            assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
             sender.stop()
+
+            # A finished job and the delivered file remain available without
+            # the sender. The peer need not expose how it stored either.
+            receiver.start(10)
+            finished = receiver.http("GET", f"jobs/{rid}")
+            assert finished["id"] == rid and finished["type"] == 5 and finished["state"] == 10
+            assert finished["progress"] == 100
+            [delivered] = receiver.http("GET", f"jobs/{rid}/files")["files"]
+            assert (delivered["name"], delivered["path"], delivered["size"]) == (
+                "fixture.dat", str(destination), len(payload))
+            assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
+            receiver.http("DELETE", f"jobs/{rid}")
+            assert receiver.http("GET", "jobs")["jobs"] == []
+            assert destination.read_bytes() == payload
 
             sender.start(10)
             assert sender.http("GET", f"jobs/{sid}")["state"] == 7
@@ -179,9 +184,9 @@ def exercise_advanced(target_command, peer_command):
         # Reserve every fixture port together so no restarted daemon can
         # masquerade as another fixture under a recycled loopback address.
         ports = allocate_ports(6)
-        owner = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
-        member = RustleAdapter(peer_command, "member", root / "member", *ports[2:4])
-        denied = RustleAdapter(peer_command, "denied", root / "denied", *ports[4:])
+        owner = target_command.make("owner", root / "owner", *ports[:2])
+        member = peer_command.make("member", root / "member", *ports[2:4])
+        denied = peer_command.make("denied", root / "denied", *ports[4:])
         nodes = (owner, member, denied)
         identities = {}
         try:
@@ -253,8 +258,10 @@ def exercise_advanced(target_command, peer_command):
             assert role(member, mid) == "revoked"
             assert role(denied, did) == "denied"
             assert (owner.share / "authorized.dat").read_bytes() == b"signed member fixture"
+            assert not (denied.share / "authorized.dat").exists()
             (owner.share / "must-not-leak.dat").write_bytes(b"post-revocation")
             absent_through(member, owner, "must-not-leak.dat", 1)
+            absent_through(denied, owner, "must-not-leak.dat", 1)
             for node, fid in zip(nodes, (oid, mid, did)):
                 node.stop()
                 [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
@@ -271,8 +278,8 @@ def exercise_disconnected_advanced(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-disconnected-advanced-") as tmp:
         root = Path(tmp)
         ports = allocate_ports(4)
-        node = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
-        peer = RustleAdapter(peer_command, "reader", root / "reader", *ports[2:])
+        node = target_command.make("owner", root / "owner", *ports[:2])
+        peer = peer_command.make("reader", root / "reader", *ports[2:])
         try:
             node.start(10)
             peer.start(10)
@@ -375,7 +382,7 @@ def exercise_disconnected_advanced(target_command, peer_command):
 
 def exercise_diagnostics(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-diagnostics-restart-") as tmp:
-        node = RustleAdapter(target_command, "diagnostics", Path(tmp) / "node", *allocate_ports(2),
+        node = target_command.make("diagnostics", Path(tmp) / "node", *allocate_ports(2),
                             config={"enable_dht": True, "dht_bootstrap_nodes": ["127.0.0.1:1"]})
         try:
             node.start(10)
@@ -405,7 +412,7 @@ class ServicePersistenceTests(DaemonTestCase):
             listener.bind((LOOPBACK, 0))
             listener.listen(1)
             peer_port, = allocate_ports(1)
-            node = RustleAdapter(self.command, "startup-diagnostic", self.root / "startup",
+            node = self.command.make("startup-diagnostic", self.root / "startup",
                                  peer_port, listener.getsockname()[1])
             self.addCleanup(node.stop)
             with self.assertRaisesRegex(RuntimeError, "loopback address already in use"):
