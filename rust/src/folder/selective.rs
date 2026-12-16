@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
@@ -198,13 +197,11 @@ impl Folder {
         if parent.status(name)?.is_some() || name.len() > 255 {
             return Ok(());
         }
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rustle-sync-")
-            .tempfile_in(parent.proc_path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
         temporary.write_all(HEADER)?;
         temporary.write_all(&self.marker_tag())?;
         temporary.write_all(b"\n")?;
-        match temporary.persist_noclobber(parent.path(name)) {
+        match temporary.persist_noclobber(&parent, name) {
             Ok(_) => Ok(()),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(error) => Err(error.into()),
@@ -419,7 +416,7 @@ impl Folder {
             return Err(error);
         }
         if let Some((parent, backup, _)) = moved {
-            fs::remove_file(parent.path(backup.as_bytes()))?;
+            parent.remove_file(backup.as_bytes())?;
         }
         self.placeholders(&index, false)?;
         drop(index);
