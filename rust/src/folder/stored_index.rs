@@ -248,11 +248,30 @@ impl StoredIndex {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut db = SqliteStore::open(&self.state)?;
-        if let Some(public) = public {
-            db.put_settings(&[(
-                &format!("public:{}", self.id),
-                hex::encode(public.as_bytes()),
-            )])?;
+        if selection.is_none() {
+            return db.put_index_records(
+                &self.id,
+                &records,
+                public.as_ref().map(|key| key.as_bytes().as_slice()),
+                |row, previous| {
+                    let Ok(installed) = decode(&row.entry) else {
+                        return false;
+                    };
+                    let Ok(previous) = decode(previous) else {
+                        return false;
+                    };
+                    let Ok(state) = installed.field("main").and_then(|main| main.num("state"))
+                    else {
+                        return false;
+                    };
+                    state == 2
+                        || installed
+                            .data("sig")
+                            .ok()
+                            .zip(previous.data("sig").ok())
+                            .is_some_and(|(installed, previous)| installed == previous)
+                },
+            );
         }
         let finished = if records.is_empty() {
             Vec::new()

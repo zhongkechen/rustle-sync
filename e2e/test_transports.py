@@ -74,7 +74,7 @@ class TransportTests(DaemonTestCase):
         wait_for("public peer status to report uTP", 10,
                  lambda: self.online_transports(receiver, follower["id"]) == {"utp"})
 
-    @requires_version("v3", feature="transport")
+    @requires_version("v3", feature="discovery")
     def test_dht_only_discovery_transfers_without_known_hosts(self):
         _, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",

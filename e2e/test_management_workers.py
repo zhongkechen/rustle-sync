@@ -14,7 +14,7 @@ from profiles import requires_version
 
 
 class ManagementWorkerTests(DaemonTestCase):
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_concurrent_https_status_requests_and_shutdown(self):
         certificate, private_key = self.root / "localhost.pem", self.root / "localhost.key"
         subprocess.run([

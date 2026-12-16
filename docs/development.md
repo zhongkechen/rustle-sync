@@ -111,15 +111,15 @@ additional reader use `--peer`. The LAN and TCP tracker discovery workflows
 use `--peer` for the sender and `--target` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer` receiver.
 
-Case eligibility depends on the requested feature, cumulative profile, creator role, and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
+Case eligibility depends on the requested feature, cumulative profile and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
 
-Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Endpoint selection (`--fixture-module` or `--*-adapter`) is independent of the profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. A workflow that creates a G/H share needs the `v3` tier, even if its main assertion is about discovery.
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Endpoint selection (`--fixture-module` or `--*-adapter`) is independent of the profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
 
 | Profile | Capabilities added at this tier |
 | --- | --- |
-| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
-| `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include SHA-256 standard shares G/G and G/H, and Personal-enabled advanced sharing, linked devices (M), and selective sync. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. Do not add cases here unless they require an extension. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
+| `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. There are currently no incremental cases here. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -243,8 +243,8 @@ read-only access and revocation after reopening.
 | `advanced_invite` | `id`, `role: "read"`, `require_approval: true` | `{"invite":"opaque invitation"}` |
 | `advanced_join` | `invite`, `peer_host`, `remote_port` | `{"id":"local share ID"}`. Enroll only, leaving approval to the owner. |
 | `advanced_pending` | Owner share `id` | `{"requests":[{"id":"opaque request ID"}]}` |
-| `advanced_state` | Member share `id` | Return an object such as `{"role":"read"}`. Valid roles are `pending`, `read`, `write` and `revoked`. A timeout or zero peers cannot establish revocation. |
-| `advanced_set_member` | Owner share `id`, `member` (request or member ID), `action` (`approve`, `role`, `revoke`), plus `role` for approval or role changes | Approval returns `{"member":"opaque approved member ID"}`. Other actions may return `{}`. |
+| `advanced_state` | Member share `id` | Return an object such as `{"role":"read"}`. Valid roles are `pending`, `read`, `write`, `revoked`, and `denied` for a rejected pending request. A timeout or zero peers does not prove denial or revocation. |
+| `advanced_set_member` | Owner share `id`, `member` (request or member ID), `action` (`approve`, `role`, `revoke`, or `deny` for a pending request), plus `role` for approval or role changes | Approval returns `{"member":"opaque approved member ID"}`. Other actions may return `{}`. |
 
 ### Reuse the catalog
 
@@ -259,12 +259,40 @@ fixture supplies `recovery_sources(case)`, returning `RecoverySources` with
 the target command and factories for the source endpoints. The case's role
 indicates whether the configured peer is the primary or backup; the receiver
 remains the target. The public runner owns the test list and all assertions.
-The optional `environment()` sets up a suite-wide context. External fixtures
+The optional `environment()` sets up a suite-wide context. A module can declare
+`SUPPORTS_ADVANCED_DENIAL = True` to opt into the two v3 denial scenarios.
+Its owner must implement `advanced_set_member(action="deny")` and its applicant
+must report the definitive `advanced_state.role == "denied"` across restart
+in both endpoint directions. Built-in endpoints always run those cases;
+plain command adapters and modules without the declaration do not select them.
+An explicit selection of an unsupported denial case fails rather than skipping. External fixtures
 do not run built-in daemon workflows or local CLI or disk contracts. By
 default, the catalog tests both endpoints as standard share creators. Use
 `--case "*-peer-creates"` to diagnose peer-created shares only, or
 `--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
 out of the public repository and out of the black-box test runner.
+
+### Compare large signed-history imports
+
+This opt-in benchmark creates and deletes disposable files through a real
+loopback sender, then imports into an empty selective Rustle receiver with
+placeholders enabled. Use release builds and the same sender and filesystem
+for both runs. The default sizes are 1,000, 5,000 and 20,000 tombstones.
+
+```sh
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
+```
+
+Each JSON line includes observed time to first indexed row and completed
+import, Linux process peak RSS and storage writes when available, and
+sampled health/file-list latency and errors. It compares signed entries
+before and after a receiver restart with the sender offline, then checks
+on-demand download. It does not count individual transactions or full scans;
+the reported writes are process-level storage I/O, not SQLite transaction
+counts. Use `--entries 32` for a smoke check, not a performance comparison.
 
 ## Verify local storage
 

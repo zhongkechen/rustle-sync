@@ -14,7 +14,7 @@ from sync_scenarios import wait_for
 class FilePermissionTests(DaemonTestCase):
     port_pairs = 4
 
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_received_file_remains_readable_and_archivable_after_restart(self):
         for share_format in ("ab", "def"):
             with self.subTest(format=share_format):

@@ -9,7 +9,7 @@ from sync_scenarios import wait_for, write
 
 
 class SelectiveEvictionTests(DaemonTestCase):
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync")
     def test_writable_local_eviction_keeps_peer_files_after_restart(self):
         target = self.start_node("eviction-target")
         peer = self.start_node("eviction-peer", command=self.peer_command)
