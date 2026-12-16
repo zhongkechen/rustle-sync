@@ -476,6 +476,10 @@ fn normalized_addresses(request: &Value, entry: &mut Value) {
     }
 }
 
+fn datagram_response_limit(request_bytes: usize) -> usize {
+    request_bytes.saturating_mul(4).min(4096)
+}
+
 fn datagram_reply(mut reply: Value, limit: usize) -> Option<Vec<u8>> {
     let peers = match &mut reply {
         Value::Dict(fields) => fields.insert(b"peers".to_vec(), Value::List(Vec::new()))?,
@@ -524,7 +528,7 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
                 }
                 let (reply, _, _) =
                     announce(&request, remote, &raw, ttl, true, Weak::new()).ok()?;
-                datagram_reply(reply, (data.len() * 4).clamp(512, 4096))
+                datagram_reply(reply, datagram_response_limit(data.len()))
             });
             let _ = endpoint.run(
                 Some(Arc::new(move |stream, remote| {
@@ -694,6 +698,14 @@ fn announce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datagram_budget_has_a_ceiling_but_no_floor() {
+        assert_eq!(datagram_response_limit(0), 0);
+        assert_eq!(datagram_response_limit(100), 400);
+        assert_eq!(datagram_response_limit(2048), 4096);
+        assert_eq!(datagram_response_limit(usize::MAX), 4096);
+    }
 
     #[test]
     fn datagram_budget_selects_whole_encoded_peer_records() {

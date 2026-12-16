@@ -36,6 +36,13 @@ def eventually(predicate, *, timeout=20.0, interval=0.1):
 
 
 class TrackerRelayUnitTests(unittest.TestCase):
+    def test_tracker_datagram_budget_has_a_ceiling_but_no_floor(self):
+        from rustle_sync.tracker import _datagram_response_limit
+
+        self.assertEqual(_datagram_response_limit(0), 0)
+        self.assertEqual(_datagram_response_limit(100), 400)
+        self.assertEqual(_datagram_response_limit(2048), 4096)
+
     def test_compact_addresses_and_endpoint_selection(self):
         self.assertEqual(decode_compact_addr(encode_compact_addr("192.0.2.10")), ("192.0.2.10", 0))
         self.assertEqual(decode_compact_addr(encode_compact_addr("192.0.2.10", 3838)), ("192.0.2.10", 3838))
