@@ -6,6 +6,8 @@ import Darwin
 private struct ManagementEndpoint {
     let port: Int
     let https: Bool
+    let managementHost: String
+    let peerBind: String
 
     init(config: Data?) {
         let json = config.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
@@ -14,12 +16,26 @@ private struct ManagementEndpoint {
         let parsed = listen.flatMap { URLComponents(string: "http://\($0)")?.port }
         port = parsed.flatMap { (1...65535).contains($0) ? $0 : nil } ?? 8888
         https = web?["force_https"] as? Bool == true
+        let host = listen.flatMap { URLComponents(string: "http://\($0)")?.host }
+        managementHost = host == "[::1]" || host == "::1" ? "[::1]" : "127.0.0.1"
+        let peerHost = json?["listening_address"] as? String ?? "0.0.0.0"
+        let peerPort = json?["listening_port"] as? UInt16 ?? 36481
+        let formatted = peerHost.contains(":") && !peerHost.hasPrefix("[") ? "[\(peerHost)]" : peerHost
+        peerBind = "\(formatted):\(peerPort)"
     }
 
     // Do not expose the menu bar app's management endpoint off loopback.
-    var bind: String { "127.0.0.1:\(port)" }
+    var bind: String { "\(managementHost):\(port)" }
     var url: URL { URL(string: "\(https ? "https" : "http")://\(bind)/gui/")! }
-    var arguments: [String] { ["--http", bind] }
+    var arguments: [String] { ["--listen", peerBind, "--http", bind] }
+}
+
+private func isManagementResponse(status: Int, challenge: String?, data: Data?) -> Bool {
+    if status == 401 {
+        return challenge == "Basic realm=\"Rustle Sync\""
+    }
+    guard status == 200, let data, let page = String(data: data, encoding: .utf8) else { return false }
+    return page.contains("<title>Rustle Sync</title>") && page.contains("/gui/app.js")
 }
 
 private final class ReadinessResult: @unchecked Sendable {
@@ -48,8 +64,6 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
     private var stopping = false
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
-
-    private let listenAddress = "0.0.0.0:36481"
 
     private var storageDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -213,7 +227,6 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         var arguments = [
             "serve",
             "--storage", storageDirectory.path,
-            "--listen", listenAddress,
         ] + endpoint.arguments
         if FileManager.default.fileExists(atPath: configFile.path) {
             arguments.append(contentsOf: ["--config", configFile.path])
@@ -229,6 +242,10 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
                 self.activeEndpoint = nil
                 if !self.stopping {
                     self.updateStatus("Rustle Sync: Stopped (exit \(finished.terminationStatus))")
+                    if finished.terminationStatus != 0 {
+                        self.showAlert(title: "Rustle Sync daemon stopped",
+                                       message: "Exit \(finished.terminationStatus). See \(self.logFile.path) for listener or other startup errors.")
+                    }
                 }
             }
         }
@@ -256,10 +273,11 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
             while Date() < deadline && process.isRunning {
                 let semaphore = DispatchSemaphore(value: 0)
                 let result = ReadinessResult()
-                let task = session.dataTask(with: targetURL) { _, response, _ in
-                    if let http = response as? HTTPURLResponse,
-                       (200..<400).contains(http.statusCode) || [401, 403].contains(http.statusCode)
-                    {
+                let task = session.dataTask(with: targetURL) { data, response, _ in
+                    if let http = response as? HTTPURLResponse, http.url == targetURL,
+                       isManagementResponse(status: http.statusCode,
+                                            challenge: http.value(forHTTPHeaderField: "WWW-Authenticate"),
+                                            data: data) {
                         result.markReady()
                     }
                     semaphore.signal()
@@ -282,7 +300,9 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
 
             DispatchQueue.main.async {
                 guard let self = self, self.daemon === process, process.isRunning else { return }
-                self.updateStatus("Rustle Sync: Web UI not ready")
+                self.updateStatus("Rustle Sync: Web UI readiness timed out")
+                self.showAlert(title: "Rustle Sync Web UI did not become ready",
+                               message: "Check the management address and TLS certificate, and see \(self.logFile.path).")
             }
         }
     }
@@ -348,14 +368,24 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
 
 #if LAUNCH_CONFIG_CHECK
 private let fallback = ManagementEndpoint(config: nil)
-precondition(fallback.arguments == ["--http", "127.0.0.1:8888"])
+precondition(fallback.arguments == ["--listen", "0.0.0.0:36481", "--http", "127.0.0.1:8888"])
 precondition(fallback.url.absoluteString == "http://127.0.0.1:8888/gui/")
 let config = Data(#"{"webui":{"listen":"0.0.0.0:19090","force_https":true}}"#.utf8)
 private let custom = ManagementEndpoint(config: config)
-precondition(custom.arguments == ["--http", "127.0.0.1:19090"])
+precondition(custom.arguments == ["--listen", "0.0.0.0:36481", "--http", "127.0.0.1:19090"])
 precondition(custom.url.absoluteString == "https://127.0.0.1:19090/gui/")
 private let invalid = ManagementEndpoint(config: Data(#"{"webui":{"listen":"localhost:0"}}"#.utf8))
 precondition(invalid.port == 8888)
+private let split = ManagementEndpoint(config: Data(#"{"listening_address":"127.0.0.1","listening_port":40000,"webui":{"listen":"[::1]:9999","force_https":true}}"#.utf8))
+precondition(split.arguments == ["--listen", "127.0.0.1:40000", "--http", "[::1]:9999"])
+precondition(split.url.absoluteString == "https://[::1]:9999/gui/")
+private let httpsDefault = ManagementEndpoint(config: Data(#"{"webui":{"force_https":true}}"#.utf8))
+precondition(httpsDefault.url.absoluteString == "https://127.0.0.1:8888/gui/")
+precondition(isManagementResponse(status: 401, challenge: "Basic realm=\"Rustle Sync\"", data: nil))
+precondition(!isManagementResponse(status: 401, challenge: "Basic realm=\"Other\"", data: nil))
+precondition(!isManagementResponse(status: 403, challenge: nil, data: nil))
+precondition(!isManagementResponse(status: 200, challenge: nil, data: Data("Other service".utf8)))
+precondition(isManagementResponse(status: 200, challenge: nil, data: Data("<title>Rustle Sync</title><script src='/gui/app.js'></script>".utf8)))
 #else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
