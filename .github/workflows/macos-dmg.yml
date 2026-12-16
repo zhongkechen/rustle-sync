@@ -21,6 +21,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build Swift targets for default CodeQL discovery
+        run: swift build --scratch-path "$RUNNER_TEMP/swift-build"
       - name: Ensure OpenSSL 3 static libraries are installed
         shell: bash
         run: |
