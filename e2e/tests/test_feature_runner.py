@@ -280,8 +280,23 @@ class FeatureRunnerTests(unittest.TestCase):
                     self.assertEqual(main(args + flags), 1)
                 report = path.read_text()
                 self.assertNotIn("confidential", report)
-                self.assertEqual({row["name"]: row["result"] for row in json.loads(report)["cases"]},
-                                 outcomes)
+                rows = json.loads(report)["cases"]
+                self.assertEqual({row["name"]: row["result"] for row in rows}, outcomes)
+                for row in rows:
+                    self.assertGreaterEqual(row["duration_seconds"], 0)
+
+    def test_report_summary_keeps_unrun_rows_and_escapes_table_cells(self):
+        from reporting import render_summary
+
+        report = {"profile": "all", "cases": [
+            {"name": "first", "feature": "sync", "result": "passed", "duration_seconds": 0.125},
+            {"name": "second|<tag>\nline", "feature": "sync", "result": "not-run"},
+        ]}
+        summary = render_summary(report)
+        self.assertIn("2 selected", summary)
+        self.assertIn("| first | sync | 0.125 s | passed |", summary)
+        self.assertIn("| second&#124;&lt;tag&gt; line | sync | — | not-run |", summary)
+        self.assertIn("No case report was produced", render_summary(None))
 
     def test_missing_adapter_is_reported_as_an_error_not_filtered(self):
         with TemporaryDirectory() as root, redirect_stderr(StringIO()) as output:
