@@ -192,6 +192,19 @@ class DashboardTests(DaemonTestCase):
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
     @requires_version("v3", feature="selective-sync")
     def test_browser_imports_and_reports_selective_sync(self):
+        self.check_browser_import_selective_sync({"version": 2}, "B")
+
+    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @requires_version("v3", feature="selective-sync")
+    def test_browser_imports_encrypted_read_only_with_selective_sync(self):
+        self.check_browser_import_selective_sync({"encrypted": True}, "E")
+
+    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @requires_version("v3", feature="selective-sync")
+    def test_browser_imports_sha256_read_only_with_selective_sync(self):
+        self.check_browser_import_selective_sync({"version": 4}, "H")
+
+    def check_browser_import_selective_sync(self, share_options, expected_key_prefix):
         receiver = self.start_node("receiver")
         owner = self.start_node("owner", command=self.peer_command)
         profile = self.root / "browser-profile"
@@ -205,9 +218,10 @@ class DashboardTests(DaemonTestCase):
             destination.mkdir(parents=True)
             (source / "payload.txt").write_bytes(payload)
             share = owner.http("POST", "folders", {
-                "path": str(source), "version": 2, "force": True,
+                "path": str(source), "force": True, **share_options,
                 "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
             })
+            self.assertTrue(share["rosecret"].startswith(expected_key_prefix))
             cases.append({"name": name, "enabled": enabled, "path": str(destination),
                           "key": share["rosecret"], "host": f"{LOOPBACK}:{owner.peer_port}"})
 
