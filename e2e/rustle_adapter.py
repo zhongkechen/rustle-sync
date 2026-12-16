@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request
 
-from client_adapters import Adapter, AdapterSpec, HTTP, LOOPBACK
+from client_adapters import Adapter, AdapterHTTPError, AdapterSpec, HTTP, LOOPBACK
 
 
 FORMATS = {"ab": {"version": 2}, "gh": {"version": 4}, "def": {"encrypted": True}}
@@ -63,7 +63,7 @@ class RustleAdapter(Adapter):
                 return json.load(reply)["data"]
         except HTTPError as error:
             error.close()
-            raise RuntimeError(f"{self.role}: {method} {path}: HTTP {error.code}") from None
+            raise AdapterHTTPError(self.role, method, path, error.code) from None
 
     def control(self, action, /, **fields):
         if action in ("create", "join"):

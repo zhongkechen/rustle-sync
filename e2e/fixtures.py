@@ -32,11 +32,13 @@ class DaemonTestCase(unittest.TestCase):
         self.peer_command = self.peer_cli_command
         ports = allocate_ports(2 * self.port_pairs)
         self.ports = iter(zip(ports[::2], ports[1::2]))
+        self.nodes = []
 
     def make_node(self, name, *, api_key=None, listen_host=LOOPBACK, command=None, **config):
         node = (command or self.command).make(name, self.root / name, *next(self.ports),
                              api_key=api_key, listen_host=listen_host,
                              config={"directory_root": str(self.root), **config})
+        self.nodes.append(node)
         self.addCleanup(self.stop_node, node)
         return node
 

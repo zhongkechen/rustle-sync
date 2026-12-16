@@ -9,11 +9,13 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
-    from client_adapters import Adapter
+    from client_adapters import Adapter, AdapterHTTPError
+    from rustle_adapter import RustleAdapter
     from disk_contract import decode, encode
     from fixtures import DaemonTestCase
     import run as runner
@@ -23,6 +25,25 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_http_adapters_expose_the_same_error_status(self):
+        class EnvelopeAdapter(Adapter):
+            def control(self, action, /, **fields):
+                return {"http_error": 404}
+
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            external = EnvelopeAdapter("peer", root / "external", 0, 0)
+            rustle = RustleAdapter("peer", root / "rustle", 0, 0)
+            error = HTTPError("http://localhost/", 404, "private reason", {}, None)
+            with patch("rustle_adapter.HTTP.open", side_effect=error):
+                for node in (external, rustle):
+                    with self.subTest(adapter=type(node).__name__), self.assertRaisesRegex(
+                        AdapterHTTPError, r"^peer: GET missing: HTTP 404$"
+                    ) as failure:
+                        node.http("GET", "missing")
+                    self.assertEqual(failure.exception.status, 404)
+
+
     def list_cases(self, *arguments):
         output = StringIO()
         with redirect_stdout(output):

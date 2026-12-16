@@ -9,6 +9,7 @@ import secrets
 from tempfile import TemporaryDirectory
 
 import contracts
+from client_adapters import mark_case_failed
 from compat import allocate_ports, connect_pair
 from suites import SyncPair, build_suite
 
@@ -26,6 +27,9 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
                 stack.callback(endpoint.stop)
             try:
                 yield endpoints
+            except BaseException:
+                mark_case_failed(endpoints)
+                raise
             finally:
                 if logs:
                     for endpoint in endpoints:

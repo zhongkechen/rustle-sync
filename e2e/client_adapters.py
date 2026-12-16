@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 """Process control adapters; shared assertions live in sync_scenarios."""
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +14,21 @@ from sync_scenarios import progress, wait_for
 
 LOOPBACK = "127.0.0.1"
 HTTP = build_opener(ProxyHandler({}))
+
+
+class AdapterHTTPError(RuntimeError):
+    """A status from a real management HTTP response (without its body)."""
+
+    def __init__(self, role, method, path, status):
+        self.status = status
+        super().__init__(f"{role}: {method} {path}: HTTP {status}")
+
+
+def mark_case_failed(endpoints):
+    for endpoint in endpoints:
+        # Optional diagnostics must not mask the original failure.
+        with suppress(Exception):
+            endpoint.mark_case_failed()
 
 
 @dataclass(frozen=True)
@@ -117,11 +132,18 @@ class Adapter:
     def control(self, action, /, **fields):
         raise NotImplementedError(f"Adapter does not support {action}")
 
+    def mark_case_failed(self):
+        """Optional marker to retain local diagnostics during the next cleanup."""
+
     def http(self, method, path, payload=None):
         response = self.control("http", method=method, path=path, payload=payload)
-        if not isinstance(response, dict) or "data" not in response:
-            raise RuntimeError(f"{self.role}: adapter http did not return a data envelope")
-        return response["data"]
+        if isinstance(response, dict):
+            if "data" in response and "http_error" not in response:
+                return response["data"]
+            status = response.get("http_error")
+            if "data" not in response and type(status) is int and 400 <= status <= 599:
+                raise AdapterHTTPError(self.role, method, path, status)
+        raise RuntimeError(f"{self.role}: adapter http did not return a valid response envelope")
 
     def ready(self):
         self.alive()

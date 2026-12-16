@@ -221,7 +221,7 @@ Unsupported selected operations fail rather than removing tests.
 | `join` | `share_format`, `key` | Join in `share_dir` with the supplied key. Return `{"id":"local-folder-id"}`. |
 | `connect` | Local `id`, `peer_host`, `remote_port` | Persist the address for this share and return `{}`. |
 | `rescan_read_only` | Local `id` | Verify the folder is registered read-only, request a rescan, and return `{}`. |
-| `http` | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <status>}`. Raw HTTP and browser cases still check the actual endpoint directly. |
+| `http` | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `Adapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
 
 
 Use disposable identities and generated keys. Never log keys or invitation links.
@@ -229,7 +229,8 @@ Use `--logs /private/directory` to inspect local daemon logs.
 
 An adapter may implement `suite_context(options)` for suite-scoped resources or
 `after_approval(timeout)` for member-specific lifecycle actions before the
-shared role and file assertions.
+shared role and file assertions. An optional `mark_case_failed()` hook lets catalog
+adapters retain local diagnostics during cleanup after a failed scenario.
 
 #### Advanced membership actions
 

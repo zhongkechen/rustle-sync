@@ -161,13 +161,14 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 | `join` | `share_format`、`key` | 在 `share_dir` 使用给定密钥加入共享，返回 `{"id":"local-folder-id"}`。 |
 | `connect` | 本地 `id`、`peer_host`、`remote_port` | 持久化该共享的对端地址后返回 `{}`。 |
 | `rescan_read_only` | 本地 `id` | 验证共享登记为只读，触发重扫并返回 `{}`。 |
-| `http` | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 状态码}`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
+| `http` | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`Adapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
 
 
 使用临时身份和测试密钥，不要记录密钥或邀请链接。使用 `--logs /private/directory` 检查本地守护进程日志。
 
 适配器可用 `suite_context(options)` 管理整套测试的资源，或用
 `after_approval(timeout)` 在共用角色与文件断言之前处理客户端的生命周期动作。
+可选的 `mark_case_failed()` 可在目录用例失败后的清理阶段保留本地诊断信息。
 
 #### 高级共享成员操作
 

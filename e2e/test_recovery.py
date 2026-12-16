@@ -10,7 +10,7 @@ import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from stat import S_ISREG
 import subprocess
-from client_adapters import cli_invocation
+from client_adapters import cli_invocation, mark_case_failed
 from threading import Thread
 from typing import Callable
 
@@ -153,6 +153,9 @@ def run_recovery(sources):
     case.sources = sources
     try:
         case.debug()
+    except BaseException:
+        mark_case_failed(getattr(case, "nodes", ()))
+        raise
     finally:
         # debug() propagates failures before calling registered cleanups.
         case.doCleanups()
