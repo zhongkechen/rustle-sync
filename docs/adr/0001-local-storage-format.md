@@ -635,7 +635,11 @@ protocol.
 - Owners index `invites` by SHA-1 of the raw invitation secret and `members`
   by Keccak-256 of the bencoded public-key dictionary. Each member has a
   name and `public_keys` for the same three key slots. Optional fields are
-  `tunnel_revocation` (0 or 1), `access_cert` (DER) and `denied` (1).
+  `tunnel_revocation` (0 or 1), `access_cert` (DER), `denied` (1), and
+  `request_invite` (the 20-byte invitation route). New pending requests
+  record the original route; an owner may redeliver an explicit denial only
+  for that route. An older owner record without a route does not establish
+  which invitation was denied and must not be used to sign a new denial.
   A member without a certificate or denial is pending.
 - Unenrolled members keep the invitation's `share` and `invite` bytes.
   A consumed or denied invitation has an empty `invite`. Preserve terminal

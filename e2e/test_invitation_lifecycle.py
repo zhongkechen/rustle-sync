@@ -72,3 +72,63 @@ class InvitationLifecycleTests(DaemonTestCase):
         for field in (b"invites", b"invite_expiry", b"invite_ids"):
             with self.subTest(field=field):
                 self.assertNotIn(wire_route, persisted.get(field, {}))
+
+    @requires_version("rustle", feature="advanced")
+    def test_owner_redelivers_signed_denial_on_new_substream(self):
+        from ipaddress import ip_address
+        import socket
+
+        from cryptography.exceptions import InvalidSignature
+        from rustle_sync.advanced import Identity, Invitation, verify_denial
+        from rustle_sync.codec import sha
+        from rustle_sync.protocol import SocketWire, Tunnel
+
+        owner = self.start_node("retry-owner")
+        folder = owner.control("advanced_create")["id"]
+        token = owner.control("advanced_invite", id=folder, role="read", require_approval=True)["invite"]
+        invite = Invitation.parse(token)
+        first = Identity.generate(b"applicant")
+        barrier = Identity.generate(b"other applicant")
+
+        with socket.create_connection((LOOPBACK, owner.peer_port), timeout=5) as sock:
+            tunnel = Tunnel(SocketWire(sock, timeout=5), ip_address(LOOPBACK), owner.peer_port,
+                            invite.secret, bytes(range(1, 21)), share=sha(invite.secret), verbose=False)
+
+            def request(identity, tunnel=tunnel):
+                channel = tunnel.open()
+                tunnel.message(channel, {b"m": b"get_access", b"version": 0x03010003,
+                                         b"identity": {b"name": identity.name,
+                                                       b"public_keys": identity.public_keys()}})
+                return channel, tunnel.record(channel)
+
+            old, reply = request(first)
+            self.assertEqual(reply[b"m"], b"pending")
+            tunnel.mux(4, old)
+            # Another pending reply proves the owner has processed the first
+            # close, before we change the decision for that first applicant.
+            other, reply = request(barrier)
+            self.assertEqual(reply[b"m"], b"pending")
+            owner.control("advanced_set_member", id=folder, member=first.user.hex(), action="deny")
+            tunnel.mux(4, other)
+            latest, reply = request(first)
+            self.assertNotIn(latest, (old, other))
+            self.assertEqual((reply[b"m"], reply[b"status"]), (b"access", b"rejected"))
+            verify_denial(reply, invite, first)
+            with self.assertRaises(InvalidSignature):
+                verify_denial(reply, invite, barrier)
+            with self.assertRaises(InvalidSignature):
+                verify_denial(reply, Invitation(invite.share, bytes(len(invite.secret))), first)
+            self.assertEqual([r["id"] for r in owner.control("advanced_pending", id=folder)["requests"]],
+                             [barrier.user.hex()])
+
+        other_token = owner.control("advanced_invite", id=folder, role="read",
+                                    require_approval=True)["invite"]
+        other_invite = Invitation.parse(other_token)
+        self.assertNotEqual(other_invite.secret, invite.secret)
+        with socket.create_connection((LOOPBACK, owner.peer_port), timeout=5) as sock:
+            other_tunnel = Tunnel(
+                SocketWire(sock, timeout=5), ip_address(LOOPBACK), owner.peer_port,
+                other_invite.secret, bytes(range(1, 21)), share=sha(other_invite.secret), verbose=False,
+            )
+            with self.assertRaises(EOFError):
+                request(first, other_tunnel)

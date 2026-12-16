@@ -91,6 +91,7 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(rustle, self.list_cases("--profile", "all"))
         self.assertEqual(rustle, self.list_cases())
         self.assertIn("test_refuses_protected_volume_without_plaintext_fallback", rustle - extended)
+        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
