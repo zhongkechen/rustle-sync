@@ -147,6 +147,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use super::{relevant_fsevent, FseventPending};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{c_void, CStr};
     use std::fs;
@@ -155,8 +156,6 @@ mod platform {
     use std::ptr;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
-
-    use super::relevant_fsevent;
 
     type CFAllocatorRef = *const c_void;
     type CFTypeRef = *const c_void;
@@ -249,7 +248,7 @@ mod platform {
 
     struct CallbackState {
         roots: Vec<(PathBuf, Vec<u8>)>,
-        signal: Arc<(Mutex<BTreeSet<PathBuf>>, Condvar)>,
+        signal: Arc<(Mutex<FseventPending>, Condvar)>,
     }
 
     unsafe extern "C" fn release_state(info: *const c_void) {
@@ -271,24 +270,32 @@ mod platform {
         }
         let state = &*(client_callback_info as *const CallbackState);
         let paths = event_paths as *const *const libc::c_char;
-        let mut affected = BTreeSet::new();
+        let mut affected = FseventPending::default();
         for index in 0..num_events {
+            let flags = *event_flags.add(index);
+            affected.record_flags(flags);
             let raw = *paths.add(index);
             if raw.is_null() {
                 continue;
             }
             let path = CStr::from_ptr(raw).to_bytes();
-            let flags = *event_flags.add(index);
             for (root, canonical) in &state.roots {
                 if relevant_fsevent(path, flags, canonical) {
-                    affected.insert(root.clone());
+                    affected.roots.insert(root.clone());
                 }
             }
         }
-        if !affected.is_empty() {
+        if affected.replace_stream {
+            // Wake the daemon once, even when a lifecycle record has no usable path.
+            affected
+                .roots
+                .extend(state.roots.iter().map(|(root, _)| root.clone()));
+        }
+        if affected.replace_stream || !affected.roots.is_empty() {
             let (lock, condvar) = &*state.signal;
             if let Ok(mut dirty) = lock.lock() {
-                dirty.extend(affected);
+                dirty.roots.extend(affected.roots);
+                dirty.replace_stream |= affected.replace_stream;
                 condvar.notify_one();
             }
         }
@@ -298,7 +305,7 @@ mod platform {
         queue: DispatchQueue,
         stream: FSEventStreamRef,
         roots: BTreeMap<PathBuf, PathBuf>,
-        signal: Arc<(Mutex<BTreeSet<PathBuf>>, Condvar)>,
+        signal: Arc<(Mutex<FseventPending>, Condvar)>,
     }
 
     impl Watch {
@@ -313,7 +320,7 @@ mod platform {
                 queue,
                 stream: ptr::null_mut(),
                 roots: BTreeMap::new(),
-                signal: Arc::new((Mutex::new(BTreeSet::new()), Condvar::new())),
+                signal: Arc::new((Mutex::new(FseventPending::default()), Condvar::new())),
             })
         }
 
@@ -337,7 +344,16 @@ mod platform {
                     canonical.is_dir().then_some((path, canonical))
                 })
                 .collect();
-            if resolved == self.roots && (!self.stream.is_null() || self.roots.is_empty()) {
+            let replace_stream = self
+                .signal
+                .0
+                .lock()
+                .map(|mut pending| pending.take_stream_replacement())
+                .unwrap_or(false);
+            if !replace_stream
+                && resolved == self.roots
+                && (!self.stream.is_null() || self.roots.is_empty())
+            {
                 return;
             }
             self.stop_stream();
@@ -428,7 +444,7 @@ mod platform {
             // SINCE_NOW does not replay writes made during stream replacement.
             let (lock, condvar) = &*self.signal;
             if let Ok(mut pending) = lock.lock() {
-                pending.extend(self.roots.keys().cloned());
+                pending.roots.extend(self.roots.keys().cloned());
                 condvar.notify_one();
             }
         }
@@ -437,9 +453,9 @@ mod platform {
             let (lock, condvar) = &*self.signal;
             let guard = lock.lock().ok()?;
             let (mut guard, _) = condvar
-                .wait_timeout_while(guard, timeout, |dirty| dirty.is_empty())
+                .wait_timeout_while(guard, timeout, |dirty| dirty.roots.is_empty())
                 .ok()?;
-            (!guard.is_empty()).then(|| std::mem::take(&mut *guard))
+            guard.take_scan()
         }
     }
 
@@ -501,21 +517,44 @@ impl Watch {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct FseventPending {
+    roots: BTreeSet<PathBuf>,
+    replace_stream: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl FseventPending {
+    fn record_flags(&mut self, flags: u32) {
+        if flags & FSEVENT_HISTORY_DONE == 0 && flags & FSEVENT_REPLACE_STREAM != 0 {
+            // A replacement or remount can keep exactly the same canonical path.
+            self.replace_stream = true;
+        }
+    }
+
+    fn take_scan(&mut self) -> Option<BTreeSet<PathBuf>> {
+        (!self.roots.is_empty()).then(|| std::mem::take(&mut self.roots))
+    }
+
+    fn take_stream_replacement(&mut self) -> bool {
+        std::mem::take(&mut self.replace_stream)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const FSEVENT_HISTORY_DONE: u32 = 0x0000_0010;
+#[cfg(any(target_os = "macos", test))]
+const FSEVENT_REPLACE_STREAM: u32 = 0x0000_0020 | 0x0000_0040 | 0x0000_0080; // RootChanged | Mount | Unmount
+
+#[cfg(any(target_os = "macos", test))]
 fn relevant_fsevent(path: &[u8], flags: u32, root: &[u8]) -> bool {
     const MUST_SCAN_SUBDIRS: u32 = 0x0000_0001;
     const USER_DROPPED: u32 = 0x0000_0002;
     const KERNEL_DROPPED: u32 = 0x0000_0004;
-    const HISTORY_DONE: u32 = 0x0000_0010;
-    const ROOT_CHANGED: u32 = 0x0000_0020;
-    const MOUNT: u32 = 0x0000_0040;
-    const UNMOUNT: u32 = 0x0000_0080;
-
-    if flags & HISTORY_DONE != 0 {
+    if flags & FSEVENT_HISTORY_DONE != 0 {
         return false;
     }
-    if flags & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT)
-        != 0
-    {
+    if flags & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | FSEVENT_REPLACE_STREAM) != 0 {
         return true;
     }
     fn trim(mut out: &[u8]) -> &[u8] {
@@ -548,6 +587,24 @@ fn relevant_fsevent(path: &[u8], flags: u32, root: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_lifecycle_notifications_survive_pending_scan_drain() {
+        let root = PathBuf::from("/private/tmp/share");
+        for flag in [0x20, 0x40, 0x80] {
+            let mut pending = FseventPending::default();
+            pending.roots.insert(root.clone());
+            pending.record_flags(flag);
+            assert_eq!(pending.take_scan(), Some(BTreeSet::from([root.clone()])));
+            assert!(pending.take_stream_replacement());
+            assert!(!pending.take_stream_replacement());
+        }
+        let mut pending = FseventPending::default();
+        for flag in [0, 0x1, 0x2, 0x4, FSEVENT_HISTORY_DONE | 0x20] {
+            pending.record_flags(flag);
+            assert!(!pending.take_stream_replacement());
+        }
+    }
 
     #[test]
     fn fsevent_filter_matches_visible_and_rule_files() {
