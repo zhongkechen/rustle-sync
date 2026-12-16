@@ -201,22 +201,22 @@ def exercise_local_copy(target_command, peer_command, *, remount):
             writer.stop()
 
 class ExtendedAttributeTests(DaemonTestCase):
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_ab_attribute_fingerprint_and_signed_deletion(self):
         exercise(self.command, "ab")
 
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_def_attribute_fingerprint_and_signed_deletion(self):
         exercise(self.command, "def")
 
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_remount_keeps_signed_attribute_history(self):
         exercise_remount(self.command)
 
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v3", feature="metadata")
     def test_selective_local_copy_recovers_attributes(self):
         exercise_local_copy(self.command, self.peer_command, remount=False)
 
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_remount_local_copy_recovers_attributes(self):
         exercise_local_copy(self.command, self.peer_command, remount=True)

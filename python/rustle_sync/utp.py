@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from ipaddress import ip_address
 import logging
 import secrets
-import select
+import selectors
 import socket
 import struct
 from threading import Event, RLock, Thread
@@ -40,6 +40,13 @@ UTP_MIN_RTO = 0.25
 UTP_MAX_RTO = 3.0
 UTP_KEEPALIVE_INTERVAL = 15.0
 UTP_IDLE_TIMEOUT = 45.0
+UTP_HALF_CLOSE_TIMEOUT = 8.0
+UTP_MAX_LINKS = 128
+UTP_MAX_LINKS_PER_IP = 16
+UTP_MAX_SEGMENT = 4096
+UTP_MAX_PENDING = 128
+UTP_MAX_PENDING_PER_IP = 4
+UTP_PENDING_TIMEOUT = 4.0
 UTP_MAX_SYN_RETRIES = 8
 
 CS_SYN_SENT = 1
@@ -167,6 +174,13 @@ class _InflightPacket:
     sacked: bool = False
 
 
+@dataclass(frozen=True)
+class _PendingSyn:
+    incoming_seq: int
+    challenge_seq: int
+    received_at: float
+
+
 @dataclass
 class _UtpConn:
     peer_addr: tuple[str, int]
@@ -192,10 +206,12 @@ class _UtpConn:
     tx_queue: bytearray = field(default_factory=bytearray)
     to_app: bytearray = field(default_factory=bytearray)
     ooo_recv: dict[int, tuple[int, bytes]] = field(default_factory=dict)
+    ooo_bytes: int = 0
     dup_acks: int = 0
     last_ack_seen: int | None = None
     local_eof: bool = False
     fin_sent: bool = False
+    fin_started: float | None = None
     remote_eof: bool = False
     app_eof_sent: bool = False
     need_ack: bool = False
@@ -206,7 +222,7 @@ class _UtpConn:
         return sum(max(1, len(item.payload)) for item in self.inflight.values() if not item.sacked)
 
     def recv_window(self) -> int:
-        return max(0, UTP_RECV_WINDOW - len(self.to_app))
+        return max(0, UTP_RECV_WINDOW - len(self.to_app) - self.ooo_bytes)
 
     def build_sack(self) -> bytes:
         if not self.ooo_recv:
@@ -277,6 +293,7 @@ class UtpEndpoint:
         self._lock = RLock()
         self._stopping = Event()
         self._conns: dict[tuple[tuple[str, int], int], _UtpConn] = {}
+        self._pending_syn: dict[tuple[tuple[str, int], int], _PendingSyn] = {}
         self._syn_index: dict[tuple[tuple[str, int], int, int], _UtpConn] = {}
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_r.setblocking(False)
@@ -382,13 +399,16 @@ class UtpEndpoint:
         if not self._is_ipv6 and ":" in peer_addr[0]:
             raise OSError("IPv4-only uTP endpoint cannot dial IPv6 peer")
 
-        app_sock, bridge_sock = socket.socketpair()
-        bridge_sock.setblocking(False)
-        connected = Event()
         with self._lock:
+            if not self._may_open(peer_addr):
+                raise OSError("uTP connection unavailable")
+            app_sock, bridge_sock = socket.socketpair()
+            bridge_sock.setblocking(False)
+            connected = Event()
             for _ in range(32):
                 recv_id = secrets.randbelow(65534)
-                if (peer_addr, recv_id) not in self._conns:
+                key = (peer_addr, recv_id)
+                if key not in self._conns and key not in self._pending_syn:
                     break
             else:
                 app_sock.close()
@@ -497,6 +517,10 @@ class UtpEndpoint:
                     self._send_raw(conn, oldest.pkt_type, oldest.conn_id, oldest.seq_nr, oldest.payload)
                     conn.dup_acks = 0
 
+    def _may_open(self, peer_addr):
+        return (len(self._conns) < UTP_MAX_LINKS
+                and sum(addr[0] == peer_addr[0] for addr, _ in self._conns) < UTP_MAX_LINKS_PER_IP)
+
     def _deliver_in_order(self, conn: _UtpConn) -> None:
         while True:
             next_seq = (conn.ack_nr + 1) & 0xFFFF
@@ -504,11 +528,15 @@ class UtpEndpoint:
             if buffered is None:
                 break
             pkt_type, payload = buffered
+            conn.ooo_bytes -= len(payload)
             conn.ack_nr = next_seq
             if payload:
                 conn.to_app.extend(payload)
             if pkt_type == ST_FIN:
                 conn.remote_eof = True
+                conn.ooo_recv.clear()
+                conn.ooo_bytes = 0
+                break
 
     def _handle_incoming_packet(self, data: bytes, sender: tuple) -> None:
         peer_addr = canonical_udp_addr(sender)
@@ -529,6 +557,8 @@ class UtpEndpoint:
                 conn = self._conns.get((peer_addr, (pkt.conn_id - 1) & 0xFFFF))
 
             if pkt.pkt_type == ST_SYN:
+                if pkt.payload or pkt.ack_nr != 0:
+                    return
                 existing = self._syn_index.get((peer_addr, pkt.conn_id, pkt.seq_nr))
                 if existing is not None and not existing.closed:
                     existing.last_rx = now
@@ -543,30 +573,52 @@ class UtpEndpoint:
                     self.send_datagram(reply, peer_addr)
                     return
                 recv_id = (pkt.conn_id + 1) & 0xFFFF
-                if (peer_addr, recv_id) in self._conns:
+                key = (peer_addr, recv_id)
+                if key in self._conns or not self._may_open(peer_addr):
+                    return
+                pending = self._pending_syn.get(key)
+                if pending is None:
+                    if (len(self._pending_syn) >= UTP_MAX_PENDING
+                            or sum(addr[0] == peer_addr[0] for addr, _ in self._pending_syn)
+                            >= UTP_MAX_PENDING_PER_IP):
+                        return
+                    pending = _PendingSyn(pkt.seq_nr, secrets.randbelow(65536), now)
+                    self._pending_syn[key] = pending
+                elif pending.incoming_seq != pkt.seq_nr:
+                    return
+                # No socketpair or application task exists until return traffic
+                # acknowledges our independently chosen initial sequence number.
+                reply = pack_utp_packet(
+                    ST_STATE, pkt.conn_id, _now_us(), (_now_us() - pkt.timestamp_us) & 0xFFFFFFFF,
+                    UTP_RECV_WINDOW, pending.challenge_seq, pending.incoming_seq,
+                )
+                self.send_datagram(reply, peer_addr)
+                return
+
+            key = (peer_addr, pkt.conn_id)
+            pending = self._pending_syn.get(key) if conn is None else None
+            if pending is not None:
+                if (pkt.pkt_type not in (ST_DATA, ST_FIN, ST_STATE)
+                        or pkt.seq_nr != (pending.incoming_seq + 1) & 0xFFFF
+                        or pkt.ack_nr not in (pending.challenge_seq, (pending.challenge_seq - 1) & 0xFFFF)
+                        or len(pkt.payload) > UTP_MAX_SEGMENT):
+                    return
+                self._pending_syn.pop(key)
+                if not self._may_open(peer_addr):
                     return
                 app_sock, bridge_sock = socket.socketpair()
                 bridge_sock.setblocking(False)
                 connected = Event()
                 connected.set()
-                init_seq = secrets.randbelow(60000) + 1
+                send_id = (pkt.conn_id - 1) & 0xFFFF
+                recv_id = pkt.conn_id
                 conn = _UtpConn(
-                    peer_addr=peer_addr,
-                    send_id=pkt.conn_id,
-                    recv_id=recv_id,
-                    bridge=bridge_sock,
-                    state=CS_CONNECTED,
-                    seq_nr=init_seq,
-                    ack_nr=pkt.seq_nr,
-                    connected=connected,
-                    syn_seq=pkt.seq_nr,
-                    reply_micro=(_now_us() - pkt.timestamp_us) & 0xFFFFFFFF,
-                    peer_wnd=pkt.wnd_size,
-                    last_rx=now,
+                    peer_addr=peer_addr, send_id=send_id, recv_id=recv_id, bridge=bridge_sock,
+                    state=CS_CONNECTED, seq_nr=pending.challenge_seq, ack_nr=pending.incoming_seq,
+                    connected=connected, syn_seq=pending.incoming_seq, last_rx=now,
                 )
-                self._conns[(peer_addr, recv_id)] = conn
-                self._syn_index[(peer_addr, pkt.conn_id, pkt.seq_nr)] = conn
-                self._send_raw(conn, ST_STATE, conn.send_id, conn.seq_nr)
+                self._conns[key] = conn
+                self._syn_index[(peer_addr, send_id, pending.incoming_seq)] = conn
 
                 def _dispatch():
                     try:
@@ -581,7 +633,6 @@ class UtpEndpoint:
                     name=f"rustle-sync-utp-in-{peer_addr[0]}:{peer_addr[1]}",
                     daemon=True,
                 ).start()
-                return
 
         if conn is None or conn.closed:
             if pkt.pkt_type != ST_RESET:
@@ -601,7 +652,7 @@ class UtpEndpoint:
             return
 
         if conn.state == CS_SYN_SENT:
-            if pkt.pkt_type in (ST_STATE, ST_DATA) and _seq_diff(pkt.ack_nr, 1) >= 0:
+            if pkt.pkt_type in (ST_STATE, ST_DATA) and pkt.ack_nr == 1:
                 conn.inflight.pop(1, None)
                 conn.ack_nr = (pkt.seq_nr - 1) & 0xFFFF
                 conn.state = CS_CONNECTED
@@ -615,19 +666,27 @@ class UtpEndpoint:
         self._handle_ack(conn, pkt, now)
 
         if pkt.pkt_type in (ST_DATA, ST_FIN):
+            if conn.remote_eof or len(pkt.payload) > UTP_MAX_SEGMENT:
+                conn.need_ack = True
+                return
             expected = (conn.ack_nr + 1) & 0xFFFF
             diff = _seq_diff(pkt.seq_nr, expected)
-            if diff == 0:
+            if diff == 0 and len(pkt.payload) <= conn.recv_window():
                 conn.ack_nr = pkt.seq_nr
                 if pkt.payload:
                     conn.to_app.extend(pkt.payload)
                 if pkt.pkt_type == ST_FIN:
                     conn.remote_eof = True
-                self._deliver_in_order(conn)
+                    conn.ooo_recv.clear()
+                    conn.ooo_bytes = 0
+                else:
+                    self._deliver_in_order(conn)
                 conn.need_ack = True
             elif 0 < diff < 512:
-                if pkt.seq_nr not in conn.ooo_recv:
+                if (pkt.seq_nr not in conn.ooo_recv
+                        and len(pkt.payload) + UTP_MAX_SEGMENT <= conn.recv_window()):
                     conn.ooo_recv[pkt.seq_nr] = (pkt.pkt_type, pkt.payload)
+                    conn.ooo_bytes += len(pkt.payload)
                 # Send SACK immediately for out-of-order packets
                 self._send_raw(conn, ST_STATE, conn.send_id, conn.seq_nr, with_sack=True)
                 conn.need_ack = False
@@ -641,10 +700,11 @@ class UtpEndpoint:
     def _flush_tx(self, conn: _UtpConn, now: float) -> None:
         if conn.state != CS_CONNECTED and conn.state != CS_FIN_SENT:
             return
-        max_window = max(UTP_MSS, min(conn.cwnd, conn.peer_wnd))
+        max_window = min(conn.cwnd, conn.peer_wnd)
         while conn.tx_queue and conn.inflight_bytes() < max_window and len(conn.inflight) < 256:
-            chunk = bytes(conn.tx_queue[:UTP_MSS])
-            del conn.tx_queue[:UTP_MSS]
+            available = min(UTP_MSS, max_window - conn.inflight_bytes())
+            chunk = bytes(conn.tx_queue[:available])
+            del conn.tx_queue[:available]
             seq = conn.seq_nr
             conn.seq_nr = (conn.seq_nr + 1) & 0xFFFF
             conn.inflight[seq] = _InflightPacket(
@@ -657,6 +717,7 @@ class UtpEndpoint:
             seq = conn.seq_nr
             conn.seq_nr = (conn.seq_nr + 1) & 0xFFFF
             conn.fin_sent = True
+            conn.fin_started = now
             conn.state = CS_FIN_SENT
             conn.inflight[seq] = _InflightPacket(
                 seq_nr=seq, pkt_type=ST_FIN, conn_id=conn.send_id, payload=b"", sent_at=now,
@@ -670,11 +731,14 @@ class UtpEndpoint:
 
     def _check_timers(self, now: float) -> None:
         with self._lock:
+            self._pending_syn = {key: pending for key, pending in self._pending_syn.items()
+                                 if now - pending.received_at < UTP_PENDING_TIMEOUT}
             conns = list(self._conns.values())
         for conn in conns:
             if conn.closed:
                 continue
-            if now - conn.last_rx > UTP_IDLE_TIMEOUT:
+            if (now - conn.last_rx > UTP_IDLE_TIMEOUT
+                    or conn.fin_started is not None and now - conn.fin_started > UTP_HALF_CLOSE_TIMEOUT):
                 conn.failed = True
                 self._teardown_conn(conn, send_reset=False)
                 continue
@@ -735,8 +799,17 @@ class UtpEndpoint:
                         write_list.append(conn.bridge)
 
                 try:
-                    readable, writable, _ = select.select(read_list, write_list, [], 0.05)
+                    interests = {stream: selectors.EVENT_READ for stream in read_list}
+                    for stream in write_list:
+                        interests[stream] = interests.get(stream, 0) | selectors.EVENT_WRITE
+                    with selectors.DefaultSelector() as poller:
+                        for stream, mask in interests.items():
+                            poller.register(stream, mask)
+                        events = poller.select(0.05)
+                    readable = [key.fileobj for key, mask in events if mask & selectors.EVENT_READ]
+                    writable = [key.fileobj for key, mask in events if mask & selectors.EVENT_WRITE]
                 except (OSError, ValueError):
+                    self._stopping.wait(0.05)
                     continue
 
                 if self._wake_r in readable:
@@ -782,7 +855,10 @@ class UtpEndpoint:
                             self._teardown_conn(conn, send_reset=not conn.remote_eof)
                             continue
                         if sent > 0:
+                            notify = conn.recv_window() == 0
                             del conn.to_app[:sent]
+                            if notify:
+                                conn.need_ack = True
                     if conn.remote_eof and not conn.to_app and not conn.app_eof_sent:
                         conn.app_eof_sent = True
                         with suppress(OSError):

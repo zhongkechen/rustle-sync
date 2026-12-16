@@ -65,6 +65,20 @@ fn open_dgram_socket(family: AddressFamily) -> Result<OwnedFd> {
 fn ipv6_interfaces(interface: Option<&str>) -> BTreeSet<(u32, bool)> {
     let wanted = interface.map(|value| value.trim().trim_matches(|c| c == '[' || c == ']'));
     let mut result = BTreeSet::new();
+    // An explicitly selected loopback does not need a full interface dump.
+    // Linux containers can allow interface-name lookup while denying getifaddrs.
+    if wanted.is_some_and(|target| {
+        matches!(target, "lo" | "lo0")
+            || target.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+    }) {
+        for name in [c"lo", c"lo0"] {
+            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            if index != 0 {
+                result.insert((index, true));
+                break;
+            }
+        }
+    }
     for (name, address) in interfaces() {
         let IpAddr::V6(ip) = address else {
             continue;

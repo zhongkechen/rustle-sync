@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::bencode::{bytes, decode, dict, encode, frame, int, Value};
 use crate::crypto::sha1;
 use crate::hub_io::{keepalive, ConnectionBudget, Output};
+use crate::udp_limits::ResponseBudget;
 use crate::utp;
 use crate::wire::{PeerId, Stream};
 
@@ -507,23 +508,22 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
         let sessions = Arc::clone(&sessions);
         let raw = Arc::clone(&peers);
         thread::spawn(move || {
+            let responses = Mutex::new(ResponseBudget::default());
             let datagram: utp::DatagramHandler = Arc::new(move |data, remote| {
                 if data.len() > MAX_REQUEST {
                     return None;
                 }
-                let request = decode(data.strip_prefix(DATAGRAM)?).ok()?;
+                let message = data.strip_prefix(DATAGRAM)?;
+                let remote = canonical_address(remote);
+                if !responses.lock().unwrap().allow(remote.ip()) {
+                    return None;
+                }
+                let request = decode(message).ok()?;
                 if request.data("m").ok()? != b"get_peers" {
                     return None;
                 }
-                let (reply, _, _) = announce(
-                    &request,
-                    canonical_address(remote),
-                    &raw,
-                    ttl,
-                    true,
-                    Weak::new(),
-                )
-                .ok()?;
+                let (reply, _, _) =
+                    announce(&request, remote, &raw, ttl, true, Weak::new()).ok()?;
                 datagram_reply(reply, (data.len() * 4).clamp(512, 4096))
             });
             let _ = endpoint.run(

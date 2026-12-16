@@ -394,7 +394,7 @@ def exercise_diagnostics(target_command, peer_command):
             node.stop()
 
 class ServicePersistenceTests(DaemonTestCase):
-    @requires_version("rustle", feature="diagnostics")
+    @requires_version("v2", feature="diagnostics")
     def test_daemon_startup_reports_a_reserved_loopback_port(self):
         with socket.socket() as listener:
             listener.bind((LOOPBACK, 0))
@@ -406,15 +406,15 @@ class ServicePersistenceTests(DaemonTestCase):
             with self.assertRaisesRegex(RuntimeError, "loopback address already in use"):
                 node.start(10)
 
-    @requires_version("rustle", feature="encrypted-replicas")
+    @requires_version("v2", feature="encrypted-replicas")
     def test_ciphertext_replica_disk_contract_and_restart(self):
         exercise(self.command, self.peer_command, "F")
 
-    @requires_version("rustle", feature="devices")
+    @requires_version("v3", feature="devices")
     def test_linked_device_disk_contract_and_restart(self):
         exercise(self.command, self.peer_command, "master")
 
-    @requires_version("rustle", feature="devices")
+    @requires_version("v3", feature="devices")
     def test_linked_device_management_preserves_records_after_restart(self):
         target = self.start_node("target", device_name="Target device")
         peer = self.start_node("peer", command=self.peer_command, device_name="Original device")
@@ -457,18 +457,18 @@ class ServicePersistenceTests(DaemonTestCase):
         self.assertEqual(target.http("GET", "master")["identity_name"], "Renamed identity")
         self.assertEqual(names(), after)
 
-    @requires_version("rustle", feature="jobs")
+    @requires_version("v3", feature="jobs")
     def test_transfer_job_disk_contract_and_restart(self):
         exercise_jobs(self.command, self.peer_command)
 
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_acl_disk_contract_and_restart(self):
         exercise_advanced(self.command, self.peer_command)
 
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_disconnected_advanced_share_reopens_after_restart(self):
         exercise_disconnected_advanced(self.command, self.peer_command)
 
-    @requires_version("rustle", feature="diagnostics")
+    @requires_version("v2", feature="diagnostics")
     def test_diagnostics_disk_contract_and_restart(self):
         exercise_diagnostics(self.command, self.peer_command)

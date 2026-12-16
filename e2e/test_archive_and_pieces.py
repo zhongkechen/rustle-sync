@@ -166,7 +166,7 @@ def inspect_backend(command, peer_command):
 
 
 class ArchiveAndPieceContractTests(DaemonTestCase):
-    @requires_version("rustle", feature="archive")
+    @requires_version("v2", feature="archive")
     def test_archive_retention_preserves_tombstones_and_legacy_files(self):
         owner = self.start_node("owner", command=self.peer_command)
         reader = self.start_node("reader", sync_trash_ttl=0)
@@ -215,13 +215,13 @@ class ArchiveAndPieceContractTests(DaemonTestCase):
         self.assertEqual(tombstone(), signature)
         self.assertFalse(replica.exists())
 
-    @requires_version("rustle", feature="recovery")
+    @requires_version("v2", feature="recovery")
     def test_archive_tombstone_and_partial_piece_disk_contract(self):
         inspect_backend(self.command, self.peer_command)
 
 
 class BytePathContractTests(DaemonTestCase):
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_raw_byte_tombstone_and_unknown_setting_are_preserved(self):
         node = self.start_node("target")
         identity = node.http("GET", "client")["peerid"]

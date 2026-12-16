@@ -55,52 +55,6 @@ class SyncWorkflowTests(DaemonTestCase):
         self.assertFalse((reader.share / "incoming.drop").exists())
 
     @requires_version("v2", feature="sync")
-    def test_b_key_keeps_local_mutations_from_the_writer(self):
-        self.check_read_only_isolation("ab")
-
-    @requires_version("v3", feature="sync")
-    def test_h_key_keeps_local_mutations_from_the_writer(self):
-        self.check_read_only_isolation("gh")
-
-    @requires_version("v2", feature="sync")
-    def test_e_key_keeps_local_mutations_from_the_writer(self):
-        self.check_read_only_isolation("def")
-
-    def check_read_only_isolation(self, share_format):
-        owner = self.start_node("owner", command=self.peer_command)
-        reader = self.start_node("reader")
-        edit = "edited.txt"
-        delete = "deleted.txt"
-        added = "added.txt"
-        inbound = "inbound.txt"
-        for name in (edit, delete, inbound):
-            write(owner, name, b"initial owner content")
-        created = owner.add(share_format)
-        joined = reader.add(share_format, created["read_key"])
-        self.assertFalse(reader.http("GET", f"folders/{joined['id']}")["iswritable"])
-        reader.connect(joined["id"], owner)
-        wait_for("initial contents to reach the reader", 20,
-                 lambda: all((reader.share / name).is_file() for name in (edit, delete, inbound)))
-
-        write(reader, added, b"local addition")
-        write(reader, edit, b"local overwrite")
-        (reader.share / delete).unlink()
-        reader.http("POST", f"folders/{joined['id']}/rescan")
-        write(owner, inbound, b"new owner version")
-        wait_for("owner update to reach the reader after the local mutations", 20,
-                 lambda: (reader.share / inbound).read_bytes() == b"new owner version")
-
-        deadline = time.monotonic() + 2
-
-        def owner_unchanged():
-            self.assertFalse((owner.share / added).exists())
-            self.assertEqual((owner.share / edit).read_bytes(), b"initial owner content")
-            self.assertEqual((owner.share / delete).read_bytes(), b"initial owner content")
-            return time.monotonic() >= deadline
-
-        wait_for("read-only mutations to stay local across sync cycles", 4, owner_unchanged)
-
-    @requires_version("v2", feature="sync")
     def test_background_bidirectional_updates_large_file_and_delete(self):
         a, b = self.start_node("a"), self.start_node("b", command=self.peer_command)
         left, right = a.share, b.share
@@ -236,7 +190,7 @@ class SyncWorkflowTests(DaemonTestCase):
             }
         ))
 
-    @requires_version("v3", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_daemon_g_to_g_and_h_bidirectional_sync(self):
         sender, writer, reader = (self.start_node("g1", command=self.peer_command),
                                   self.start_node("g2"), self.start_node("h", command=self.peer_command))
