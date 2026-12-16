@@ -546,6 +546,9 @@ pub(super) struct PlaceholderState {
     pub(super) ignore_digest: Option<[u8; 20]>,
 }
 
+// Bound peer metadata work per index critical section and SQLite transaction.
+const INDEX_IMPORT_BATCH: usize = 128;
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -1422,7 +1425,6 @@ impl Folder {
         &self,
         entries: impl IntoIterator<Item = &'a Value>,
     ) -> Result<usize> {
-        const BATCH: usize = 128;
         if self.stored.is_none() {
             return Ok(0);
         }
@@ -1431,7 +1433,8 @@ impl Folder {
         let mut paths = BTreeSet::new();
         let mut affected = Vec::new();
         let mut consumed = 0;
-        for entry in entries.into_iter().take(BATCH) {
+        let mut rules = None;
+        for entry in entries.into_iter().take(INDEX_IMPORT_BATCH) {
             let logical = self.key.logical(entry.field("main")?)?;
             let path = read_path(logical.field("path")?)?;
             if logical.num("state")? != 2
@@ -1448,7 +1451,20 @@ impl Folder {
             if !paths.insert(wire) {
                 break;
             }
-            match self.plan(entry, &index) {
+            if rules.is_none() {
+                let Ok(root) = OpenDirectory::root(&self.root) else {
+                    break;
+                };
+                rules = if self.key.kind == b'F' {
+                    Some(IgnoreRules::default())
+                } else {
+                    IgnoreRules::read(&root).ok()
+                };
+                if rules.is_none() {
+                    break;
+                }
+            }
+            match self.plan_with_rules(entry, &index, rules.as_ref()) {
                 Ok(None) => {}
                 Ok(Some(plan)) if plan.initial.is_none() => {
                     affected.push(plan.disk_path);
@@ -2257,6 +2273,73 @@ mod index_batch_tests {
             ("size", int(0)),
             ("perm", int(0o644)),
         ]))
+    }
+
+    #[test]
+    fn unselected_index_import_commits_bounded_batches_and_retries_after_restart() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let owner = ShareKey::generate(Some(2), None)?;
+        let open = || {
+            Folder::new_stored(
+                share.path().into(),
+                ShareKey::parse(&owner.read_key())?,
+                [7; 20],
+                false,
+                Preferences {
+                    selective: true,
+                    placeholders: true,
+                    ..Preferences::default()
+                },
+                stored.clone(),
+            )
+        };
+        let receiver = open()?;
+        let public = owner.signer.as_ref().unwrap().verifying_key();
+        receiver.remember_public(public.as_bytes())?;
+        let entries = (0..260)
+            .map(|n| sign_file(&owner, n, 1))
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &entries {
+            receiver.key.verify_entry(Some(&public), entry)?;
+        }
+        let inputs: Vec<_> = entries.iter().collect();
+        let sqlite = SqliteStore::open(state.path())?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_batch BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'entry-0129'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )?;
+        assert!(receiver.index_unselected_batch(&inputs, true).is_err());
+        assert_eq!(sqlite.files("test")?.len(), 128);
+        assert_eq!(receiver.index.lock().unwrap().entries.len(), 128);
+        assert!(!share.path().join("entry-0128.rsls").exists());
+        drop(receiver);
+
+        db.execute_batch("DROP TRIGGER fail_batch")?;
+        let receiver = open()?;
+        receiver.index_unselected_batch(&inputs, true)?;
+        receiver.refresh_markers_if_needed()?;
+        assert_eq!(sqlite.files("test")?.len(), entries.len());
+        assert!(share.path().join("entry-0000.rsls").is_file());
+        assert!(share.path().join("entry-0259.rsls").is_file());
+        drop(receiver);
+
+        let reopened = open()?;
+        let index = reopened.index.lock().unwrap();
+        for (actual, expected) in index.entries.values().zip(&entries) {
+            assert_eq!(actual.entry.field("main")?, expected.field("main")?);
+            assert_eq!(actual.entry.data("sig")?, expected.data("sig")?);
+        }
+        assert_eq!(index.entries.len(), entries.len());
+        Ok(())
     }
 
     #[test]
