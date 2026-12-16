@@ -98,9 +98,10 @@ The E2E matrix has two axes: **feature** (e.g. sync, advanced sharing, archive,
 recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
 (`--target-adapter` under test, `--peer-adapter` assisting). A profile is a cumulative
 capability filter, not an implementation or a separate test suite.
-Public CI runs the four Python/Rust
-pairings. Tests that exercise only the target, such as invalid volume rejection,
-have the same assertion regardless of peer.
+Public CI runs all four Python/Rust pairings on Linux. On macOS it runs only
+Rust → Python and Python → Rust; the implementation-specific tests and DMG build
+still run on macOS. Tests that exercise only the target, such as invalid volume
+rejection, have the same assertion regardless of peer.
 
 Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
 and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica

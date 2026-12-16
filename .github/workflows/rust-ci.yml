@@ -25,7 +25,6 @@ jobs:
           - {os: ubuntu-24.04, target: rust, peer: rust}
           - {os: macos-15, target: rust, peer: python}
           - {os: macos-15, target: python, peer: rust}
-          - {os: macos-15, target: rust, peer: rust}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
