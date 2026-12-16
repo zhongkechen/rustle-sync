@@ -5,7 +5,7 @@
 from dataclasses import dataclass
 
 PROFILES = ("v2", "v3", "rustle")
-COVERAGE = ("full", "interop", "interop-aa", "interop-advanced")
+COVERAGE = ("full", "interop", "interop-advanced")
 INTEROP = frozenset({"interop"})
 FEATURES = ("advanced", "archive", "discovery", "devices", "diagnostics",
             "encrypted-replicas", "jobs", "links", "management", "metadata",
@@ -48,8 +48,7 @@ class Case:
 def _sync_cases(tier, formats):
     return tuple(
         Case(f"{fmt}-{mode}-{role}-creates", tier, "sync", role, fmt, mode,
-             coverage=(INTEROP | {"interop-aa"} if (fmt, mode, role) == ("ab", "read-write", "peer")
-                       else INTEROP))
+             coverage=INTEROP)
         for fmt in formats
         for mode in ("read-write", "read-only")
         for role in ("target", "peer")

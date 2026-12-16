@@ -204,8 +204,8 @@ Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 `--coverage interop` selects the shared portable baseline within the chosen
 `--profile`: 17 v2 cases (standard shares, file modification times, direct TCP
 and interrupted recovery), plus two established advanced approval/role/revocation
-cases in v3. `interop-aa` selects the peer-created A/A smoke; `interop-advanced`
-selects the two advanced approval cases (choose `--profile v3`).
+cases in v3. `interop-advanced` selects the two advanced approval cases
+(choose `--profile v3`).
 Coverage is explicit and does not depend on adapter selection. The default
 `full` keeps every case in that profile, including denial. For diagnostics
 outside the portable baseline, omit `--coverage` and select `--case`; combining

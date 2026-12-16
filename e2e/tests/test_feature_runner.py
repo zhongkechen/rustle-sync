@@ -189,7 +189,7 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, "--coverage", "interop",
                                                  "--peer-adapter", "nonexistent:Adapter"), expected)
                 self.assertTrue(expected < self.list_cases("--profile", profile))
-        self.assertEqual(self.list_cases("--profile", "v2", "--coverage", "interop-aa"),
+        self.assertEqual(self.list_cases("--profile", "v2", "--case", "ab-read-write-peer-creates"),
                          {"ab-read-write-peer-creates"})
         self.assertEqual(self.list_cases("--profile", "v3", "--coverage", "interop-advanced"), advanced)
 
