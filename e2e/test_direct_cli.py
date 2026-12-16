@@ -5,6 +5,7 @@
 import os
 import subprocess
 import sys
+from client_adapters import cli_invocation
 from hashlib import shake_256
 
 from fixtures import DaemonTestCase
@@ -53,7 +54,7 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
 """, encoding="utf-8")
         docker.chmod(0o700)
         env = {**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
-        prefix = [*self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}", "--key-file", str(key)]
+        prefix = cli_invocation(self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}", "--key-file", str(key))
 
         def run(network):
             return subprocess.run([*prefix, "--docker-network", network, "list"],
@@ -77,8 +78,8 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         contents = shake_256(b"one-shot CLI fixture").digest(1200 * 1024 + 29)
         source.write_bytes(contents)
         remote = "nested/跨端.bin"
-        prefix = [*self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}",
-                  "--key-file", str(key)]
+        prefix = cli_invocation(self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}",
+                  "--key-file", str(key))
 
         def call(*args):
             run = subprocess.run([*prefix, *map(str, args)], cwd=self.root, capture_output=True,

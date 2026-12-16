@@ -410,10 +410,20 @@ impl Registry {
         }
     }
 
-    fn insert(&mut self, share: &[u8], peer: PeerId, mut entry: Peer) -> Result<bool> {
+    fn insert(
+        &mut self,
+        share: &[u8],
+        peer: PeerId,
+        mut entry: Peer,
+        datagram: bool,
+    ) -> Result<bool> {
         let bucket = self.shares.get(share);
         let prior = bucket.and_then(|peers| peers.get(&peer));
         let prior_ip = prior.map(|record| record.ip);
+        ensure!(
+            permits_registration(prior_ip, entry.ip, datagram),
+            "tracker datagram cannot move an active registration"
+        );
         ensure!(
             prior.is_some() || self.record_count < MAX_RECORDS,
             "too many tracker records"
@@ -450,6 +460,11 @@ impl Registry {
             .insert(peer, entry);
         Ok(changed)
     }
+}
+
+// A raw datagram cannot establish reachability at a new source address.
+fn permits_registration(prior: Option<IpAddr>, incoming: IpAddr, datagram: bool) -> bool {
+    !datagram || prior.is_none_or(|address| address == incoming)
 }
 
 type Peers = Mutex<Registry>;
@@ -662,6 +677,7 @@ fn announce(
                 data: entry.clone(),
                 writer,
             },
+            udp,
         )?;
         let peers = shares.shares[share].iter().filter(|(id, _)| **id != peer);
         let others = peers
@@ -694,6 +710,16 @@ fn announce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_address_change_policy_distinguishes_streams() {
+        let first = "192.0.2.1".parse().unwrap();
+        let second = "192.0.2.2".parse().unwrap();
+        assert!(permits_registration(None, first, true));
+        assert!(permits_registration(Some(first), first, true));
+        assert!(!permits_registration(Some(first), second, true));
+        assert!(permits_registration(Some(first), second, false));
+    }
 
     #[test]
     fn datagram_budget_selects_whole_encoded_peer_records() {
