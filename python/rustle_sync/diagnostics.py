@@ -2,6 +2,10 @@
 """Bounded, local management diagnostics; never log request bodies or secrets."""
 
 from collections import deque
+import ctypes
+from functools import lru_cache
+import os
+import sys
 import json
 import sqlite3
 from importlib.resources import files as package_files
@@ -38,6 +42,51 @@ def preferences(current, query=""):
         for name, (kind, default, description) in PREFERENCES.items()
         if not query or query in (name + " " + description).casefold()
     ]}
+
+
+class _DarwinRusageV2(ctypes.Structure):
+    # Darwin's sys/resource.h: UUID, 16 uint64 counters, then disk byte counters.
+    _fields_ = [
+        ("uuid", ctypes.c_uint8 * 16),
+        ("preceding_counters", ctypes.c_uint64 * 16),
+        ("disk_read_bytes", ctypes.c_uint64),
+        ("disk_write_bytes", ctypes.c_uint64),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _darwin_rusage():
+    try:
+        function = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage
+    except (AttributeError, OSError):
+        return None
+    function.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+    function.restype = ctypes.c_int
+    return function
+
+
+def _process_disk_bytes():
+    if sys.platform == "darwin":
+        function = _darwin_rusage()
+        if function is not None:
+            counters = _DarwinRusageV2()
+            if function(os.getpid(), 2, ctypes.byref(counters)) == 0:  # RUSAGE_INFO_V2
+                return counters.disk_read_bytes, counters.disk_write_bytes
+        return None, None
+    if sys.platform != "linux":
+        return None, None
+    try:
+        fields = dict(line.split(": ", 1) for line in Path("/proc/self/io").read_text().splitlines())
+    except (OSError, ValueError):
+        return None, None
+
+    def counter(name):
+        try:
+            return int(fields[name])
+        except (KeyError, ValueError):
+            return None
+
+    return counter("read_bytes"), counter("write_bytes")
 
 
 class Diagnostics:
@@ -174,13 +223,7 @@ class Diagnostics:
     def sample_metrics(self):
         now, cpu = time.monotonic(), time.process_time()
         usage = disk_usage(self.store.directory)
-        counts = {}
-        try:
-            counts = dict(line.split(": ", 1) for line in Path("/proc/self/io").read_text().splitlines())
-        except OSError:
-            pass
-        read = int(counts["read_bytes"]) if "read_bytes" in counts else None
-        written = int(counts["write_bytes"]) if "write_bytes" in counts else None
+        read, written = _process_disk_bytes()
         with self.stats_lock:
             point = {"time": int(time.time()), "disk_used_bytes": usage.used, "disk_total_bytes": usage.total,
                      "cpu_percent": None, "disk_read_bps": None, "disk_write_bps": None}
