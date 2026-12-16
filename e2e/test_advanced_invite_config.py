@@ -11,6 +11,7 @@ from client_adapters import LOOPBACK
 from compat import allocate_ports
 from fixtures import DaemonTestCase
 from profiles import requires_version
+from sync_scenarios import wait_for
 
 
 class AdvancedInviteConfigTests(DaemonTestCase):
@@ -31,36 +32,30 @@ class AdvancedInviteConfigTests(DaemonTestCase):
                 [(raw,)] = db.execute("SELECT config FROM folders WHERE id=?", (fid,))
                 return json.loads(raw)
 
-        # The daemon may record the mount identity asynchronously on its
-        # first scan. It is not an invitation setting, but once bound it
-        # must match the real root and survive subsequent reads/restarts.
+        # The first writable scan binds the root after registration. Take
+        # the baseline only once that independent state update has settled.
         root = node.share.stat()
-        bound_identity = None
-
-        def user_config():
-            nonlocal bound_identity
-            config = folder_config()
-            if "root_identity" in config:
-                bound_identity = config.pop("root_identity")
-                self.assertEqual(bound_identity, [root.st_dev, root.st_ino])
-            else:
-                self.assertIsNone(bound_identity, "folder root identity was removed")
-            return config
-
-        original = user_config()
+        expected_root = [root.st_dev, root.st_ino]
+        wait_for("writable share root to be bound", 15,
+                 lambda: folder_config().get("root_identity") == expected_root)
+        original = folder_config()
         self.assertEqual(original["name"], "Custom owner display name")
         self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])
 
-        for _ in range(2):
-            node.stop()
-            node.start(10)
+        # Check creation on the original process as well as after both
+        # restarts; a restart must not be required to preserve settings.
+        for attempt in range(3):
+            if attempt:
+                node.stop()
+                node.start(10)
             self.assertEqual(node.http("GET", "client")["peerid"], identity)
             [share] = node.http("GET", "advanced")["shares"]
             self.assertEqual(share["name"], original["name"])
+            self.assertEqual(folder_config(), original, "restart rewrote folder configuration")
             link = node.control("advanced_invite", id=fid)["invite"]
             self.assertEqual(parse_qs(urlsplit(link).fragment)["f"], [original["name"]])
             hosts = node.http("GET", f"folders/{fid}/knownhosts")["knownhosts"]
             self.assertEqual([f"{h['host']}:{h['port']}" for h in hosts], original["hosts"])
-            self.assertEqual(user_config(), original, "invitation rewrote folder configuration")
+            self.assertEqual(folder_config(), original, "invitation rewrote folder configuration")
 
         self.assertEqual(node.http("GET", f"folders/{fid}")["name"], original["name"])
