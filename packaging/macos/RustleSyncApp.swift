@@ -17,7 +17,15 @@ private struct ManagementEndpoint {
         port = parsed.flatMap { (1...65535).contains($0) ? $0 : nil } ?? 8888
         https = web?["force_https"] as? Bool == true
         let host = listen.flatMap { URLComponents(string: "http://\($0)")?.host }
-        managementHost = host == "[::1]" || host == "::1" ? "[::1]" : "127.0.0.1"
+        let ipv4 = host?.split(separator: ".", omittingEmptySubsequences: false) ?? []
+        if host == "[::1]" || host == "::1" {
+            managementHost = "[::1]"
+        } else if let host, ipv4.count == 4, ipv4.first == "127",
+                  ipv4.allSatisfy({ UInt8($0) != nil }) {
+            managementHost = host
+        } else {
+            managementHost = "127.0.0.1"
+        }
         let peerHost = json?["listening_address"] as? String ?? "0.0.0.0"
         let peerPort = json?["listening_port"] as? UInt16 ?? 36481
         let formatted = peerHost.contains(":") && !peerHost.hasPrefix("[") ? "[\(peerHost)]" : peerHost
@@ -379,6 +387,8 @@ precondition(invalid.port == 8888)
 private let split = ManagementEndpoint(config: Data(#"{"listening_address":"127.0.0.1","listening_port":40000,"webui":{"listen":"[::1]:9999","force_https":true}}"#.utf8))
 precondition(split.arguments == ["--listen", "127.0.0.1:40000", "--http", "[::1]:9999"])
 precondition(split.url.absoluteString == "https://[::1]:9999/gui/")
+private let loopbackAlias = ManagementEndpoint(config: Data(#"{"webui":{"listen":"127.0.0.2:9999"}}"#.utf8))
+precondition(loopbackAlias.url.absoluteString == "http://127.0.0.2:9999/gui/")
 private let httpsDefault = ManagementEndpoint(config: Data(#"{"webui":{"force_https":true}}"#.utf8))
 precondition(httpsDefault.url.absoluteString == "https://127.0.0.1:8888/gui/")
 precondition(isManagementResponse(status: 401, challenge: "Basic realm=\"Rustle Sync\"", data: nil))
