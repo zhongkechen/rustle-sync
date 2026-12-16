@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
-    from client_adapters import Adapter, AdapterHTTPError
+    from client_adapters import AdapterHTTPError, PeerAdapter, PeerSpec, TargetAdapter
     from rustle_adapter import RustleAdapter
     from disk_contract import data, decode, encode
     from fixtures import DaemonTestCase
@@ -25,23 +25,41 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
-    def test_adapters_can_reject_internal_storage_access_before_sqlite(self):
-        class OpaqueAdapter(Adapter):
-            @property
-            def state(self):
-                raise NotImplementedError("opaque peer storage")
-
+    def test_peer_spec_hides_target_interfaces_even_for_bundled_adapter(self):
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            adapter = OpaqueAdapter("peer", root / "opaque", 0, 0)
-            self.assertTrue(adapter.share.is_dir())
+            spec = PeerSpec(RustleAdapter, {})
+            peer = spec.make("peer", Path(tmp) / "peer", 0, 0)
+            self.assertTrue(peer.share.is_dir())
+            for field in ("http", "http_port", "api_key", "http_password", "state", "cli_command",
+                          "launch_command", "serve_args", "process"):
+                with self.subTest(field=field):
+                    self.assertFalse(hasattr(peer, field))
+            self.assertFalse(hasattr(peer.spec, "cli"))
+            with self.assertRaisesRegex(ValueError, "Not an assisting peer action"):
+                peer.control("http", method="GET", path="client")
             with patch("disk_contract.sqlite3.connect") as connect:
-                with self.assertRaisesRegex(NotImplementedError, "opaque peer storage"):
-                    data(adapter, "SELECT 1")
+                with self.assertRaisesRegex(AttributeError, "does not expose state"):
+                    data(peer, "SELECT 1")
                 connect.assert_not_called()
 
+    def test_runner_requires_target_adapter_but_accepts_peer_only_adapter(self):
+        arguments = ["--case", "management_contract"]
+        peer_only = "client_adapters:PeerAdapter"
+        rustle = "rustle_adapter:RustleAdapter"
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+            main([*arguments, "--target-adapter", peer_only, "--peer-adapter", rustle])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("target: class must implement TargetAdapter", output.getvalue())
+        # Stop at the runner boundary; this checks class validation, not daemon behavior.
+        with patch("run.unittest.TextTestRunner") as runner:
+            outcome = runner.return_value.run.return_value
+            outcome.wasSuccessful.return_value = True
+            outcome.skipped = []
+            outcome.testsRun = 1
+            self.assertEqual(main([*arguments, "--target-adapter", rustle, "--peer-adapter", peer_only]), 0)
+
     def test_http_adapters_expose_the_same_error_status(self):
-        class EnvelopeAdapter(Adapter):
+        class EnvelopeAdapter(TargetAdapter):
             def control(self, action, /, **fields):
                 return {"http_error": 404}
 
@@ -82,16 +100,27 @@ class FeatureRunnerTests(unittest.TestCase):
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_background_bidirectional_updates_large_file_and_delete",
             "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
+            "test_daemon_g_to_g_bidirectional_sync",
+            "test_daemon_h_receives_without_publishing_local_edits",
+            "test_unreadable_source_is_not_published_when_target_cannot_read_it",
         ):
             self.assertIn(case, baseline)
-        self.assertIn("test_daemon_g_to_g_and_h_bidirectional_sync", baseline)
         self.assertLess(baseline, extended)
-        self.assertEqual(extended, self.list_cases("--profile", "rustle"))
-        self.assertEqual(extended, self.list_cases("--profile", "all"))
+        rustle = self.list_cases("--profile", "rustle")
+        self.assertLess(extended, rustle)
+        self.assertEqual(rustle, self.list_cases("--profile", "all"))
+        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
             "test_dht_only_discovery_transfers_without_known_hosts",
+            "link_join_contract",
+            "test_advanced_reader_uses_second_known_host_after_restart",
+            "test_advanced_member_pending_and_revoked_survive_restart",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_lifecycle",
+            "test_master_link_disconnected_target_does_not_create_local_directory",
+            "test_receive_job_management_and_file_retention_after_restart",
         ):
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
@@ -164,7 +193,7 @@ class FeatureRunnerTests(unittest.TestCase):
                         raise RuntimeError("captured daemon commands")
 
                 output = StringIO()
-                with patch.object(Adapter, "start", record_start), redirect_stderr(output), \
+                with patch.object(TargetAdapter, "start", record_start), redirect_stderr(output), \
                         patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
                     result = main(["--target-adapter", "rustle_adapter:RustleAdapter", "--target-command", target[0],
                                    "--peer-adapter", "rustle_adapter:RustleAdapter", "--peer-command", peer[0],
@@ -215,7 +244,7 @@ class FeatureRunnerTests(unittest.TestCase):
         args = ["--target-adapter", "rustle_adapter:RustleAdapter", "--peer-adapter", "rustle_adapter:RustleAdapter", "--case", "ab-file-mtime-peer-creates"]
         for flags in ([], ["--verbose"]):
             output = StringIO()
-            with patch.object(Adapter, "start", start), redirect_stderr(output), \
+            with patch.object(TargetAdapter, "start", start), redirect_stderr(output), \
                     patch("run.faulthandler") as watchdog:
                 self.assertEqual(main(args + flags), 1)
             log = output.getvalue()
