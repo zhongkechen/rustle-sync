@@ -32,6 +32,7 @@ def connect_pair(target, peer, creator_role, share_format, scenario, timeout):
     joined = joiner.add(share_format, key)
     joiner.connect(joined["id"], creator)
     creator.connect(created["id"], joiner)
+    return joined["id"]
 
 
 def command_prefix(value):

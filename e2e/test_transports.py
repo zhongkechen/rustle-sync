@@ -21,7 +21,7 @@ class TransportTests(DaemonTestCase):
         peers = node.http("GET", f"folders/{folder_id}/peers")["peers"]
         return {peer["transport"] for peer in peers if peer.get("online") and peer.get("transport")}
 
-    @requires_version("v3", feature="transport")
+    @requires_version("v2", feature="transport")
     def test_relay_fallback_then_tcp_upgrade_without_hub(self):
         tracker_port, conf_port = next(self.ports)
         relay_port, unreachable_port = next(self.ports)
@@ -59,7 +59,7 @@ class TransportTests(DaemonTestCase):
         self.expect_file(receiver, "direct.bin", b"direct after hub stopped\n")
         self.assertIn("tcp", self.online_transports(receiver, fid))
 
-    @requires_version("v3", feature="transport")
+    @requires_version("v2", feature="transport")
     def test_utp_only_transfers_both_directions(self):
         settings = {"enable_utp": True, "tunnel_protocols": ["utp"]}
         sender = self.start_node("utp-source", command=self.peer_command, **settings)
@@ -74,7 +74,7 @@ class TransportTests(DaemonTestCase):
         wait_for("public peer status to report uTP", 10,
                  lambda: self.online_transports(receiver, follower["id"]) == {"utp"})
 
-    @requires_version("rustle", feature="transport")
+    @requires_version("v3", feature="discovery")
     def test_dht_only_discovery_transfers_without_known_hosts(self):
         _, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",
@@ -94,7 +94,7 @@ class TransportTests(DaemonTestCase):
             self.expect_file(sender, "reply.txt", b"DHT peers can sync in reverse")
             self.assertFalse(receiver.http("GET", f"folders/{follower['id']}/knownhosts")["knownhosts"])
 
-    @requires_version("v3", feature="transport")
+    @requires_version("v2", feature="transport")
     def test_ipv6_only_direct_tcp_transfer(self):
         with socket.socket(socket.AF_INET6) as probe:
             probe.bind(("::1", 0))

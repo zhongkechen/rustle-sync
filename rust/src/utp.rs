@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, UdpSocket};
+use std::net::{Shutdown, SocketAddr, SocketAddrV6, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
+use rustix::net::{self, sockopt, AddressFamily, SocketType};
 
 use crate::crypto::random;
 
@@ -21,6 +22,11 @@ const HEADER: usize = 20;
 const SEGMENT: usize = 1260;
 const MAX_WINDOW: usize = 512 * 1024;
 const MAX_LINKS: usize = 128;
+const MAX_LINKS_PER_IP: usize = 16;
+const MAX_PENDING: usize = 128;
+const MAX_PENDING_PER_IP: usize = 4;
+const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
+const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const TICK: Duration = Duration::from_millis(5);
 const ACK_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -90,6 +96,7 @@ impl Packet {
             data.extend(&self.sack);
         }
         data.extend(&self.payload);
+        let remote = wire_target(socket.local_addr().unwrap_or(remote), remote);
         socket.send_to(&data, remote)?;
         Ok(())
     }
@@ -104,20 +111,54 @@ fn distance(left: u16, right: u16) -> i16 {
     left.wrapping_sub(right) as i16
 }
 
+#[derive(Clone, Copy)]
+struct PendingSyn {
+    incoming_seq: u16,
+    challenge_seq: u16,
+    started: Instant,
+}
+
 type Links = BTreeMap<(SocketAddr, u16), mpsc::SyncSender<Packet>>;
 pub(crate) type Handler = Arc<dyn Fn(UnixStream, SocketAddr) + Send + Sync>;
 pub(crate) type DatagramHandler = Arc<dyn Fn(&[u8], SocketAddr) -> Option<Vec<u8>> + Send + Sync>;
 
+pub(crate) fn wire_target(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
+    match (local, remote) {
+        (SocketAddr::V6(bound), SocketAddr::V4(v4)) if bound.ip().is_unspecified() => {
+            let ip = v4.ip().to_ipv6_mapped();
+            SocketAddr::V6(SocketAddrV6::new(ip, v4.port(), 0, 0))
+        }
+        _ => remote,
+    }
+}
+
+pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    if let SocketAddr::V6(v6) = address {
+        if v6.ip().is_unspecified() {
+            let fd = net::socket(AddressFamily::INET6, SocketType::DGRAM, None)?;
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+            let _ = sockopt::set_ipv6_v6only(&fd, false);
+            net::bind(&fd, &address)?;
+            return Ok(UdpSocket::from(fd));
+        }
+    }
+    UdpSocket::bind(address)
+}
+
 pub(crate) struct Endpoint {
     socket: UdpSocket,
+    local: SocketAddr,
     links: Mutex<Links>,
     datagrams: Mutex<BTreeMap<SocketAddr, mpsc::SyncSender<Vec<u8>>>>,
 }
 
 impl Endpoint {
     pub(crate) fn bind(address: SocketAddr) -> Result<Arc<Self>> {
+        let socket = bind_udp(address)?;
+        let local = socket.local_addr()?;
         Ok(Arc::new(Self {
-            socket: UdpSocket::bind(address)?,
+            socket,
+            local,
             links: Mutex::new(BTreeMap::new()),
             datagrams: Mutex::new(BTreeMap::new()),
         }))
@@ -132,7 +173,8 @@ impl Endpoint {
     }
 
     pub(crate) fn punch(&self, address: SocketAddr) {
-        let _ = self.socket.send_to(&[0], address);
+        let target = wire_target(self.local, address);
+        let _ = self.socket.send_to(&[0], target);
     }
 
     pub(crate) fn request(&self, address: SocketAddr, payload: &[u8]) -> Result<Vec<u8>> {
@@ -146,7 +188,8 @@ impl Endpoint {
             datagrams.insert(address, sender);
         }
         let result = (|| {
-            self.socket.send_to(payload, address)?;
+            let target = wire_target(self.local, address);
+            self.socket.send_to(payload, target)?;
             Ok(receiver.recv_timeout(Duration::from_secs(3))?)
         })();
         self.datagrams.lock().unwrap().remove(&address);
@@ -159,6 +202,7 @@ impl Endpoint {
         datagram: Option<DatagramHandler>,
     ) -> Result<()> {
         let mut data = [0; 4096];
+        let mut pending: BTreeMap<(SocketAddr, u16), PendingSyn> = BTreeMap::new();
         loop {
             let (len, address) = self.socket.recv_from(&mut data)?;
             let address = crate::tracker::canonical_address(address);
@@ -171,7 +215,8 @@ impl Endpoint {
                         .as_ref()
                         .and_then(|handler| handler(&data[..len], address))
                     {
-                        let _ = self.socket.send_to(&reply, address);
+                        let target = wire_target(self.local, address);
+                        let _ = self.socket.send_to(&reply, target);
                     }
                 }
                 continue;
@@ -181,34 +226,87 @@ impl Endpoint {
             } else {
                 packet.connection
             };
-            let dispatch = self.links.lock().unwrap().get(&(address, id)).cloned();
+            let key = (address, id);
+            if packet.kind == SYN && (!packet.payload.is_empty() || packet.ack != 0) {
+                continue;
+            }
+            let dispatch = self.links.lock().unwrap().get(&key).cloned();
             if let Some(active) = dispatch {
                 let _ = active.try_send(packet);
-            } else if packet.kind == SYN {
-                let Some(handler) = incoming.clone() else {
-                    continue;
+                continue;
+            }
+            let Some(handler) = incoming.as_ref() else {
+                continue;
+            };
+            pending.retain(|_, syn| syn.started.elapsed() < PENDING_TIMEOUT);
+            if packet.kind == SYN {
+                let syn = if let Some(&known) = pending.get(&key) {
+                    if known.incoming_seq != packet.seq {
+                        continue;
+                    }
+                    known
+                } else {
+                    if pending.len() >= MAX_PENDING
+                        || pending
+                            .keys()
+                            .filter(|(peer, _)| peer.ip() == address.ip())
+                            .count()
+                            >= MAX_PENDING_PER_IP
+                        || !can_open(&self.links.lock().unwrap(), address, id)
+                    {
+                        continue;
+                    }
+                    let syn = PendingSyn {
+                        incoming_seq: packet.seq,
+                        challenge_seq: u16::from_be_bytes(random()),
+                        started: Instant::now(),
+                    };
+                    pending.insert(key, syn);
+                    syn
                 };
-                if let Ok((stream, bridge, receiver)) = self.register(address, id) {
-                    let node = Arc::clone(&self);
-                    thread::spawn(move || {
-                        let mut worker = Connection::new(
-                            bridge,
-                            packet.connection,
-                            packet.seq,
-                            u16::from_be_bytes(random()),
-                            packet.window as usize,
-                        );
-                        worker.reply_delay = clock().wrapping_sub(packet.timestamp);
-                        if worker
-                            .transmit(&node.socket, address, STATE, worker.next, &[])
-                            .is_ok()
-                        {
-                            thread::spawn(move || handler(stream, address));
-                            let _ = worker.run(&node.socket, address, receiver);
-                        }
-                        node.links.lock().unwrap().remove(&(address, id));
-                    });
-                }
+                let reply = Packet {
+                    kind: STATE,
+                    connection: packet.connection,
+                    timestamp: 0,
+                    delay: clock().wrapping_sub(packet.timestamp),
+                    window: MAX_WINDOW as u32,
+                    seq: syn.challenge_seq,
+                    ack: syn.incoming_seq,
+                    sack: Vec::new(),
+                    payload: Vec::new(),
+                };
+                let _ = reply.send(&self.socket, address);
+                continue;
+            }
+            let Some(&syn) = pending.get(&key) else {
+                continue;
+            };
+            if !matches!(packet.kind, DATA | FIN | STATE)
+                || packet.seq != syn.incoming_seq.wrapping_add(1)
+                || (packet.ack != syn.challenge_seq
+                    && packet.ack != syn.challenge_seq.wrapping_sub(1))
+            {
+                continue;
+            }
+            pending.remove(&key);
+            if let Ok((stream, bridge, receiver)) = self.register(address, id) {
+                let node = Arc::clone(&self);
+                let handler = Arc::clone(handler);
+                thread::spawn(move || {
+                    let mut worker = Connection::new(
+                        bridge,
+                        id.wrapping_sub(1),
+                        syn.incoming_seq,
+                        syn.challenge_seq,
+                        packet.window as usize,
+                    );
+                    let address = key.0;
+                    if worker.handle(&node.socket, address, packet).is_ok() {
+                        thread::spawn(move || handler(stream, address));
+                        let _ = worker.run(&node.socket, address, receiver);
+                    }
+                    node.links.lock().unwrap().remove(&key);
+                });
             }
         }
     }
@@ -276,16 +374,23 @@ impl Endpoint {
         id: u16,
     ) -> Result<(UnixStream, UnixStream, mpsc::Receiver<Packet>)> {
         let mut links = self.links.lock().unwrap();
-        ensure!(
-            links.len() < MAX_LINKS && !links.contains_key(&(address, id)),
-            "uTP connection unavailable"
-        );
+        ensure!(can_open(&links, address, id), "uTP connection unavailable");
         let (app, bridge) = UnixStream::pair()?;
         bridge.set_nonblocking(true)?;
         let (sender, receiver) = mpsc::sync_channel(512);
         links.insert((address, id), sender);
         Ok((app, bridge, receiver))
     }
+}
+
+fn can_open(links: &Links, address: SocketAddr, id: u16) -> bool {
+    links.len() < MAX_LINKS
+        && !links.contains_key(&(address, id))
+        && links
+            .keys()
+            .filter(|(peer, _)| peer.ip() == address.ip())
+            .count()
+            < MAX_LINKS_PER_IP
 }
 
 struct Sent {
@@ -313,6 +418,7 @@ struct Connection {
     since_send: Instant,
     remote_fin: bool,
     local_fin: bool,
+    fin_started: Option<Instant>,
 }
 
 impl Connection {
@@ -334,6 +440,7 @@ impl Connection {
             since_send: Instant::now(),
             remote_fin: false,
             local_fin: false,
+            fin_started: None,
         }
     }
 
@@ -415,7 +522,8 @@ impl Connection {
             let ahead = distance(packet.seq, self.ack.wrapping_add(1));
             if !self.remote_fin
                 && (0..512).contains(&ahead)
-                && self.queued + packet.payload.len() <= MAX_WINDOW
+                && self.queued + packet.payload.len() + if ahead == 0 { 0 } else { 4096 }
+                    <= MAX_WINDOW
                 && !self.future.contains_key(&packet.seq)
             {
                 self.queued += packet.payload.len();
@@ -476,6 +584,31 @@ impl Connection {
                 }
             }
             let mut used: usize = self.tx.iter().map(|item| item.data.len()).sum();
+            if !self.local_fin && used >= self.cwnd.min(self.window) {
+                // A peeking read detects EOF even when the data window is closed,
+                // without discarding application bytes still queued for delivery.
+                if rustix::net::recv(
+                    &self.bridge,
+                    &mut [0][..],
+                    rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+                )
+                .is_ok_and(|(_, n)| n == 0)
+                {
+                    let next = self.next;
+                    self.transmit(socket, address, FIN, next, &[])?;
+                    self.next = next.wrapping_add(1);
+                    self.since_send = Instant::now();
+                    self.fin_started = Some(self.since_send);
+                    self.local_fin = true;
+                    self.tx.push_back(Sent {
+                        kind: FIN,
+                        data: Vec::new(),
+                        seq: next,
+                        time: self.since_send,
+                        retries: 0,
+                    });
+                }
+            }
             while !self.local_fin && used < self.cwnd.min(self.window) && self.tx.len() < 512 {
                 let budget = data.len().min(self.cwnd.min(self.window) - used);
                 let (kind, size) = match self.bridge.read(&mut data[..budget]) {
@@ -490,6 +623,9 @@ impl Connection {
                 self.next = next.wrapping_add(1);
                 self.since_send = Instant::now();
                 self.local_fin = kind == FIN;
+                if self.local_fin {
+                    self.fin_started = Some(self.since_send);
+                }
                 self.tx.push_back(Sent {
                     kind,
                     data: data[..size].to_vec(),
@@ -524,6 +660,11 @@ impl Connection {
                 self.transmit(socket, address, STATE, self.next, &[])?;
                 self.since_send = Instant::now();
             }
+            ensure!(
+                self.fin_started
+                    .is_none_or(|since| since.elapsed() < HALF_CLOSE_TIMEOUT),
+                "uTP peer did not finish closing the stream"
+            );
             ensure!(
                 self.since_receive.elapsed() < Duration::from_secs(45),
                 "uTP peer stopped responding"

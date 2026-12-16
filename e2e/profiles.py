@@ -8,11 +8,14 @@ PROFILES = ("v2", "v3", "rustle")
 FEATURES = ("advanced", "archive", "discovery", "devices", "diagnostics",
             "encrypted-replicas", "jobs", "links", "management", "metadata",
             "migration", "recovery", "selective-sync", "sync", "transport", "web")
-CONTRACT_FEATURES = {
-    "management_contract": "management", "default_share_contract": "sync",
-    "filesystem_contract": "archive", "ciphertext_replica_contract": "encrypted-replicas",
-    "lan_discovery_contract": "discovery", "placeholder_contract": "selective-sync",
-    "link_hub_contract": "links",
+CONTRACTS = {
+    "management_contract": ("v2", "management"),
+    "default_share_contract": ("v2", "sync"),
+    "filesystem_contract": ("v2", "archive"),
+    "ciphertext_replica_contract": ("v2", "encrypted-replicas"),
+    "lan_discovery_contract": ("v2", "discovery"),
+    "placeholder_contract": ("v3", "selective-sync"),
+    "link_hub_contract": ("v3", "links"),
 }
 
 
@@ -28,10 +31,12 @@ class Case:
 
     @property
     def feature(self):
+        if self.kind == "recovery":
+            return "recovery"
         if self.kind == "transport":
             return "transport"
         if self.kind == "contract":
-            return CONTRACT_FEATURES[self.name]
+            return CONTRACTS[self.name][1]
         if self.kind == "membership":
             return "advanced"
         return "metadata" if self.behavior == "file-mtime" else "sync"
@@ -47,29 +52,27 @@ def _sync_cases(tier, formats):
 
 
 CATALOG = (
-    *_sync_cases("v2", ("ab", "def")),
-    Case("ab-file-mtime-peer-creates", "v2", "sync", "peer", "ab", "read-only",
-         behavior="file-mtime"),
+    *_sync_cases("v2", ("ab", "def", "gh")),
+    *(Case(f"ab-file-mtime-{role}-creates", "v2", "sync", role, "ab", "read-only",
+           behavior="file-mtime") for role in ("peer", "target")),
+    *(Case(f"ab-resume-peer-as-{source}", "v2", "recovery", source, "ab")
+      for source in ("primary", "backup")),
     Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write"),
-    *_sync_cases("v3", ("gh",)),
     *(Case(f"advanced-{role}-owns", "v3", "membership", role)
       for role in ("target", "peer")),
-    *(Case(f"advanced-{role}-denies", "rustle", "membership", role, mode="deny")
+    *(Case(f"advanced-{role}-denies", "v3", "membership", role, mode="deny")
       for role in ("target", "peer")),
-    *(Case(name, "rustle", "contract") for name in CONTRACT_FEATURES),
+    *(Case(name, tier, "contract") for name, (tier, _) in CONTRACTS.items()),
 )
 
 
-def select_cases(profile, *, creators=("target", "peer")):
+def select_cases(profile):
     if profile == "all":
         profile = "rustle"
     if profile not in PROFILES:
         raise ValueError(f"Unknown E2E profile: {profile}")
-    if not creators or set(creators) - {"target", "peer"}:
-        raise ValueError("Creators must be target or peer")
     tiers = PROFILES[:PROFILES.index(profile) + 1]
-    return tuple(case for case in CATALOG
-                 if case.tier in tiers and (case.kind != "sync" or case.role in creators))
+    return tuple(case for case in CATALOG if case.tier in tiers)
 
 def requires_version(tier, *, feature=None):
     if tier not in PROFILES:

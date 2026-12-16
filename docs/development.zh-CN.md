@@ -63,7 +63,7 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513）；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
 
-在 Linux 上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium 和 Node.js。高级共享磁盘契约还需要 OpenSSL 命令行工具。
+在 Linux 或 macOS（Apple Silicon）上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium（或 Google Chrome）和 Node.js。高级共享磁盘契约还需要 OpenSSL 3 命令行工具（macOS 可通过 `brew install openssl@3` 安装）。
 
 | 测试目标 | 入口 |
 | --- | --- |
@@ -92,17 +92,17 @@ python3 -m unittest discover -s e2e/tests -v
 
 矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target` 为被测实现，`--peer` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。`--version` 是 `--profile` 的别名。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
 
-用例的选择只取决于指定的功能、累加能力档位、共享创建角色和夹具能力，不取决于可执行文件或对端实现的名称。不要添加 `supported_peers` 列表，也不要按实现名称排除失败的组合。只需要被测端的用例应明确声明这一点。已选用例所需的操作若未由适配器或夹具提供，必须报错，不能静默跳过。
+用例的选择只取决于指定的功能、累加能力档位和夹具能力，不取决于可执行文件或对端实现的名称。不要添加 `supported_peers` 列表，也不要按实现名称排除失败的组合。只需要被测端的用例应明确声明这一点。已选用例所需的操作若未由适配器或夹具提供，必须报错，不能静默跳过。
 
 按节点角色选择命令。命令行用例用 `--target` 执行 CLI，用 `--peer` 启动服务端。关联设备和密文副本的重启用例用 `--target` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer`。局域网和 TCP Tracker 发现用例以 `--peer` 发送、`--target` 接收。REST 和旧版 API 文件传输用例以 `--target` 发送、`--peer` 接收。
 
-档位严格按**协议支持的功能**划分，而不按用例是否检查本地存储格式、管理 HTTP API、命令行或 Web UI 来划分。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。是否可跨外部客户端运行由可移植性参数（`--portable`、`--fixture-module`、`--*-adapter`）控制，与 `rustle` 档位正交。
+档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本测试集的 `--target` 始终是某种 Rustle Sync 实现，因此在测试 `v2` 或 `v3` 协议功能时，可以直接校验目标端的本地存储格式（如 v1 SQLite）与管理接口是否符合设计，这属于实现细节而非扩展协议。端点选择（`--fixture-module` 或 `--*-adapter`）独立于能力档位。
 
-| 级别 | 本级新增覆盖的协议能力 |
+| 级别 | 本级新增覆盖的能力 |
 | --- | --- |
-| `v2` | Resilio Sync 2.8.1 协议即可支持的功能（例如标准共享 A/B、加密共享 D/E/F、传输与发现、元数据、归档、恢复、迁移及对应的本地管理与存储校验）。 |
-| `v3` | Resilio Sync 3.1.3 才支持的功能（例如 SHA-256 标准共享 G/G、G/H 及其他 3.x 新增协议能力）。选择 `v3` 也会同时运行全部 `v2` 用例。 |
-| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。在实现扩展协议之前，本级本身应为空；选择 `rustle` 或 `all` 仍会累加执行全部 `v2` + `v3` 用例。 |
+| `v2` | Resilio Sync 2.8.1 Personal/Free（个人免费版）授权下可用的功能（例如标准共享 A/B、G/H 和加密共享 D/E/F、传输与发现、元数据、归档、恢复、迁移及对应的本地管理与存储校验）。 |
+| `v3` | Resilio Sync 3.1.3 Personal（个人版）授权下可用、但 `v2` 基线不可用的功能，例如个人版可用的高级共享、设备关联（M）和选择性同步。基础 G/G、G/H 同步归入 v2，并不代表 SHA-256 DHT 发现或一次性链接也已覆盖。组合用例按全部能力都可用的最早档位归类；档位不等于外部适配覆盖。选择 `v3` 也会同时运行全部 `v2` 用例。 |
+| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。目前本级没有新增用例。选择 `rustle` 或 `all` 仍包含 `v2` 和 `v3` 的用例。 |
 
 先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换 `--target` 与 `--peer` 可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
@@ -144,7 +144,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 
 ### 外部适配器
 
-在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部适配器运行可移植的目录用例。本地合约测试和守护进程工作流需要内置驱动。管理接口可以不同，但线上协议和共享语义必须一致。
+在 `v2` 或 `v3` 中，可用 `--target-adapter "python3 /absolute/path/adapter.py"` 或 `--peer-adapter /absolute/path/adapter` 替换对应端的命令。外部命令适配器运行其双端接口支持的用例；三节点续传需要 fixture。本地合约测试和守护进程工作流需要内置驱动。管理接口可以不同，但线上协议和共享语义必须一致。
 
 每个动作启动一个新进程，首个参数是动作名。守护进程的状态在调用之间保留。所有动作都接收 `host`、`peer_port`、`http_port`、`state_dir` 和 `share_dir`。`start` 将 JSON 对象作为单独的第二个参数传入。其余动作从标准输入读取 JSON，除下表另有说明外，将 JSON 写入标准输出。
 
@@ -168,14 +168,31 @@ python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "
 | `advanced_invite` | `id`、`role: "read"`、`require_approval: true` | `{"invite":"opaque invitation"}` |
 | `advanced_join` | `invite`、`peer_host`、`remote_port` | `{"id":"local share ID"}`。只提交加入请求，由所有者审批。 |
 | `advanced_pending` | 所有者的共享 `id` | `{"requests":[{"id":"opaque request ID"}]}` |
-| `advanced_state` | 成员的共享 `id` | 返回形如 `{"role":"read"}` 的对象。角色可为 `pending`、`read`、`write` 或 `revoked`。不能仅凭超时或没有在线对端判定已撤销。 |
-| `advanced_set_member` | 所有者的共享 `id`、`member`（请求或成员 ID）、`action`（`approve`、`role`、`revoke`），审批或变更角色时还需 `role` | 审批返回 `{"member":"opaque approved member ID"}`，其他操作可返回 `{}`。 |
+| `advanced_state` | 成员的共享 `id` | 返回形如 `{"role":"read"}` 的对象。角色可为 `pending`、`read`、`write`、`revoked`，或表示请求已明确被拒绝的 `denied`。超时或没有在线对端不能作为拒绝或撤销的依据。 |
+| `advanced_set_member` | 所有者的共享 `id`、`member`（请求或成员 ID）、`action`（`approve`、`role`、`revoke` 或用于待审批请求的 `deny`），审批或变更角色时还需 `role` | 审批返回 `{"member":"opaque approved member ID"}`，其他操作可返回 `{}`。 |
 
 ### 在其他测试框架中复用用例
 
-[profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
+[profiles.py](../e2e/profiles.py) 为每个通用场景标记功能和档位。通过 `@requires_version(tier, feature=...)` 为命令行工作流标记。举例来说，A/B 的传输和文件元数据用例归 `v2`；需要创建 G/H 共享的用例即使主要验证节点发现，也归 `v3`。输入和断言留在通用场景，适配器只改变客户端的启动方式和操作接口，不按客户端名称另写断言。
 
-外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）及可选的 `environment()`。可通过 `extra_cases(profile)` 显式登记带功能标签的专用探针，它们不计入通用覆盖。外部适配器不运行 Rustle 专属命令行或磁盘契约。只支持由对端创建标准共享时用 `--creators peer`；高级共享仍轮流担任所有者。`--portable` 只选通用场景。原版客户端细节、日志和私有研究不进入公开仓库。
+外部测试可用 `--fixture-module module`，通过 `PYTHONPATH` 指向可信的仓库外目录。按需提供 `open_sync(case)`、`open_membership(case)`（上下文产出 `SyncPair(target, peer)`）。三节点续传由 `recovery_sources(case)` 提供 `RecoverySources`，包含目标端命令和来源端点工厂；用例角色指明配置的 peer 担任主来源还是备用来源，接收端始终是 target。公开入口维护所有用例和断言。可选的 `environment()` 用于整套测试的上下文。模块声明 `SUPPORTS_ADVANCED_DENIAL = True` 后，两项 v3 拒绝用例才会加入外部测试：所有者须支持 `advanced_set_member(action="deny")`，申请方重启后仍须在 `advanced_state` 返回 `role="denied"`，且双方都能轮流担任所有者。内置端点默认运行这两项；普通命令适配器和未声明能力的模块不选择它们。显式指定不支持的拒绝用例会报错，而不是跳过。外部 fixture 不运行内置守护进程工作流或本地 CLI、磁盘契约。默认覆盖两端分别创建标准共享。若只需诊断对端创建的共享，用 `--case "*-peer-creates"`；用 `--list` 查看最终清单。选中的用例被跳过会导致运行失败。私有客户端、日志和研究不进入公开仓库或黑盒运行器。
+
+### 对比大型已签名历史的导入性能
+
+这个按需基准使用回环网络和临时文件，先由真实发送端创建并删除文件，再让启用选择性同步及占位符的空接收端导入。使用 release 构建，前后两轮保持发送端和文件系统相同：
+
+```sh
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
+python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+  --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
+```
+
+默认测 1,000、5,000 和 20,000 条删除记录。每行 JSON 包含观察到首行和导入完成的耗时、可获得的 Linux 进程峰值内存与存储写入量，以及健康检查和文件列表请求的延迟及错误数。测试会在发送端离线时重启接收端，比较签名条目，并验证按需下载。写入量不是 SQLite 事务次数；脚本也不统计全索引扫描次数。`--entries 32` 仅用于冒烟验证，不能作为性能结论。
+要更贴近 #103 的删除记录密集场景，两轮都加上 `--live-entries 66`。
+Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时，每批最多处理 128 条候选记录，
+批次之间释放目录索引锁。占位符在一轮接收更新后集中校对，不逐条重扫。
+
 
 ## 验证本地存储
 

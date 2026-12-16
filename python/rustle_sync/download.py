@@ -74,6 +74,8 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
     deleted = 0
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
+    # Resolve only the locally chosen root (e.g. macOS /var), before peer paths.
+    output = output.resolve(strict=True)
     dir_mtimes = []
     live_xattrs = []
     deleted_xattrs = []

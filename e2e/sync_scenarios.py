@@ -111,7 +111,8 @@ def run_read_write(target: Endpoint, peer: Endpoint, *, creator: str, timeout: f
 
 
 def run_read_only(target: Endpoint, peer: Endpoint, *, reader: str, timeout: float, quiet_time: float = 5,
-                  report_initial: Callable[[bool], None] | None = None):
+                  report_initial: Callable[[bool], None] | None = None,
+                  rescan_reader: Callable[[], None] | None = None):
     """Read-only receives owner updates but cannot publish local changes."""
     if reader not in {"target", "peer"}:
         raise ValueError("Unknown reader role")
@@ -134,6 +135,8 @@ def run_read_only(target: Endpoint, peer: Endpoint, *, reader: str, timeout: flo
     write(receiver, added, b"reader-local addition\n")
     write(receiver, path, b"reader-local replacement\n")
     (receiver.share / deleted).unlink()
+    if rescan_reader is not None:
+        rescan_reader()
     write(owner, control, updated_control)
 
     def owner_unchanged():

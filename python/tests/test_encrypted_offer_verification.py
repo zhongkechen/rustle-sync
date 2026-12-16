@@ -2,7 +2,6 @@
 
 """Check the authentication boundary for incoming encrypted manifests."""
 
-from collections import deque
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -10,7 +9,8 @@ from unittest.mock import Mock
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from rustle_sync.peer import PeerSession
+from rustle_sync.codec import encode
+from rustle_sync.peer import PeerSession, PendingOffers
 
 
 class EncryptedOfferTests(unittest.TestCase):
@@ -22,7 +22,7 @@ class EncryptedOfferTests(unittest.TestCase):
         self.session = SimpleNamespace(
             advanced=None,
             incoming=True,
-            offers=deque(),
+            offers=PendingOffers(),
             tunnel=SimpleNamespace(message=Mock()),
             folder=SimpleNamespace(
                 public=self.public,
@@ -47,7 +47,7 @@ class EncryptedOfferTests(unittest.TestCase):
         self.message = {b"m": b"files", b"files": [self.entry]}
 
     def handle_offer(self):
-        PeerSession.state(self.session, 1, None, self.message)
+        PeerSession.state(self.session, 1, None, self.message, len(encode(self.message)))
 
     def test_invalid_signature_never_interprets_encrypted_metadata(self):
         self.calls.verify.side_effect = InvalidSignature
@@ -65,12 +65,12 @@ class EncryptedOfferTests(unittest.TestCase):
         self.assertEqual(signature, self.entry[b"sig"])
         self.assertIs(main, self.main)
         self.calls.interpret.assert_called_once_with(self.main)
-        self.assertEqual(len(self.session.offers), 1)
-        self.assertEqual(self.session.offers[0][1], [self.entry])
+        self.assertEqual(len(self.session.offers.batches), 1)
+        self.assertEqual(self.session.offers.batches[0][1], [self.entry])
 
     def test_ciphertext_only_replica_verifies_without_interpreting_metadata(self):
         self.session.folder.key.enc_key = None
         self.handle_offer()
         self.calls.verify.assert_called_once()
         self.calls.interpret.assert_not_called()
-        self.assertEqual(len(self.session.offers), 1)
+        self.assertEqual(len(self.session.offers.batches), 1)

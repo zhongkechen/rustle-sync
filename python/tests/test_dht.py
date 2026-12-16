@@ -361,10 +361,16 @@ class DhtDaemonIntegrationTests(unittest.TestCase):
             n1 = Node(s1, {**base_cfg, "listening_port": n1_udp_port, "dht_bootstrap_nodes": []})
             n2 = Node(s2, {**base_cfg, "listening_port": n2_udp_port, "dht_bootstrap_nodes": []})
             try:
-                self.assertGreaterEqual(n1.dht.routing.size(), 1)
-                self.assertGreaterEqual(n2.dht.routing.size(), 1)
+                # Stored addresses are lookup hints, not verified routes.
+                self.assertEqual(n1.dht.routing.size(), 0)
+                self.assertEqual(n2.dht.routing.size(), 0)
+                self.assertGreaterEqual(n1.dht._restored_hints.size(), 1)
+                self.assertGreaterEqual(n2.dht._restored_hints.size(), 1)
                 n1.start()
                 n2.start()
+                self.assertTrue(wait_until(
+                    lambda: n1.dht.routing.size() >= 1 and n2.dht.routing.size() >= 1, timeout=10.0,
+                ))
                 self.assertTrue(
                     wait_until(lambda: (root / "f2" / "round2.txt").is_file(), timeout=15.0),
                     "Persisted DHT routing table should rediscover peers without bootstrap node",
