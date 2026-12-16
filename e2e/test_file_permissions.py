@@ -25,16 +25,17 @@ class FilePermissionTests(DaemonTestCase):
         receiver = self.start_node(f"permission-receiver-{share_format}")
         source = owner.share / "file.dat"
         target = receiver.share / source.name
-        source.touch()
-        # An empty file with a restrictive local mode needs no content reads
-        # on the publisher and retains its mode as ordinary signed metadata.
-        source.chmod(0)
+        created = owner.add(share_format)
         for directory in (owner.share, receiver.share):
-            (directory / ".sync").mkdir()
+            (directory / ".sync").mkdir(exist_ok=True)
             (directory / ".sync" / "StreamsList").write_bytes(b"user.fixture\n")
+        # Stage the empty file before publishing it with a restrictive mode.
+        staged = owner.root / "empty-fixture"
+        staged.touch()
+        staged.chmod(0)
+        staged.rename(source)
         self.addCleanup(lambda: source.chmod(0o600) if source.exists() else None)
 
-        created = owner.add(share_format)
         joined = receiver.add(share_format, created["key"])
         route = f"folders/{joined['id']}"
         receiver.connect(joined["id"], owner)

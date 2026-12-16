@@ -39,7 +39,7 @@ class TransportTests(DaemonTestCase):
             sender = self.start_node("relay-source", command=self.peer_command, **settings)
             receiver = self.start_node("relay-recipient", **settings)
             toggles = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": True}
-            owner = sender.http("POST", "folders", {"path": str(sender.share), "version": 2, **toggles})
+            owner = sender.control("share_create", path=str(sender.share), version=2, **toggles)
             follower = receiver.http("POST", "folders", {
                 "path": str(receiver.share), "secret": owner["rosecret"], **toggles,
             })
@@ -82,7 +82,7 @@ class TransportTests(DaemonTestCase):
             sender = self.start_node("dht-source", command=self.peer_command, **settings)
             receiver = self.start_node("dht-recipient", **settings)
             toggles = {"searchlan": False, "searchdht": True, "usetracker": False, "relay": False}
-            owner = sender.http("POST", "folders", {"path": str(sender.share), "version": 4, **toggles})
+            owner = sender.control("share_create", path=str(sender.share), version=4, **toggles)
             follower = receiver.http("POST", "folders", {
                 "path": str(receiver.share), "secret": owner["secret"], **toggles,
             })

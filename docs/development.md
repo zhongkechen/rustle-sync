@@ -229,12 +229,19 @@ Select trusted adapter classes using `--target-adapter module:Class` and
 Quote paths containing spaces; they are passed as one path, not parsed as a shell command. Modules outside this directory may be put on
 `PYTHONPATH`; import only trusted code.
 
-Adapters subclass `client_adapters.Adapter` and receive the role, case
-directory, allocated ports and adapter-specific options. The runner calls
-`start(timeout)`, `stop()`, `alive()` and `control(action, **fields)`
-in process. Adapters can launch actual client daemons and may expose
-`cli_command(options, *args)` for tests that operate on the client CLI.
-Unsupported selected operations fail rather than removing tests.
+A peer adapter subclasses `client_adapters.PeerAdapter`. A target adapter
+subclasses `TargetAdapter`, which extends the peer interface with native HTTP,
+CLI, launch arguments and storage. Only the target exposes those interfaces
+to scenarios. The runner wraps every assisting peer in a restricted view,
+including when the same adapter class runs on both sides.
+
+Adapters receive the role, case directory, allocated ports and their own options.
+The peer provides lifecycle methods and semantic actions via
+`control(action, **fields)`: share creation/joining, link creation, rescan,
+publication readiness, device association, file jobs and advanced membership.
+The adapter translates each action into its client's real operations. It does
+not emulate the target's API, invent data, or accept an unscoped request.
+Unsupported selected operations fail; they never remove cases.
 
 | Action | Extra input | Result |
 | --- | --- | --- |
@@ -242,7 +249,7 @@ Unsupported selected operations fail rather than removing tests.
 | `join` | `share_format`, `key` | Join in `share_dir` with the supplied key. Return `{"id":"local-folder-id"}`. |
 | `connect` | Local `id`, `peer_host`, `remote_port` | Persist the address for this share and return `{}`. |
 | `rescan_read_only` | Local `id` | Verify the folder is registered read-only, request a rescan, and return `{}`. |
-| `http` | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `Adapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
+| `http` (target only) | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `TargetAdapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
 
 
 Use disposable identities and generated keys. Never log keys or invitation links.

@@ -100,7 +100,7 @@ def default_share_contract(target, peer, timeout):
 def ciphertext_replica_contract(target, peer, timeout):
     target.start(timeout)
     peer.start(timeout)
-    owner = peer.http("POST", "folders", {"path": str(peer.share), "encrypted": True})
+    owner = peer.control("share_create", **{"path": str(peer.share), "encrypted": True})
     replica = target.add("def", owner["encryptsecret"])
     target.connect(replica["id"], peer)
 
@@ -148,7 +148,7 @@ def lan_discovery_contract(target, peer, timeout):
     receiver_readonly.mkdir()
     seed = b"found over udp lan"
     (owner_readonly / "preexisting.txt").write_bytes(seed)
-    owner = peer.http("POST", "folders", {
+    owner = peer.control("share_create", **{
         "path": str(owner_readonly), "version": 2, "force": True, "searchlan": True,
     })
     reader = target.http("POST", "folders", {
@@ -158,7 +158,7 @@ def lan_discovery_contract(target, peer, timeout):
     wait_for("LAN read-only join to receive preexisting data", timeout,
              lambda: _contains(receiver_readonly / "preexisting.txt", seed))
 
-    owner = peer.http("POST", "folders", {"path": str(peer.share), "version": 2, "searchlan": True})
+    owner = peer.control("share_create", **{"path": str(peer.share), "version": 2, "searchlan": True})
     target.http("POST", "folders", {
         "path": str(target.share), "secret": owner["secret"], "searchlan": True,
     })
@@ -330,7 +330,7 @@ def placeholder_contract(target, peer, timeout):
 
 
 def link_hub_contract(target, peer, timeout):
-    reserved = {target.peer_port, target.http_port, peer.peer_port, peer.http_port}
+    reserved = {target.peer_port, target.http_port, peer.peer_port}
     port = 0
     while not port or port in reserved:
         with socket.socket() as probe:
@@ -382,7 +382,7 @@ def link_hub_contract(target, peer, timeout):
                         and b"<script src=" not in html,
                         "Hub echoed the key or the landing page depends on another HTTP path")
 
-            peer.http("POST", "folders", {"path": str(peer.share), "link": link, **disabled_discovery})
+            peer.control("share_join", **{"path": str(peer.share), "link": link, **disabled_discovery})
             write(target, "folder-link.txt", b"folder data via the hosted link")
             wait_for("joined folder to receive actual bytes", timeout,
                      lambda: _contains(peer.share / "folder-link.txt", b"folder data via the hosted link"))
@@ -399,7 +399,7 @@ def link_hub_contract(target, peer, timeout):
             hub.terminate()
             hub.wait(timeout=8)
             destination = peer.root / "received"
-            peer.http("POST", "jobs/receive", {"link": job_link, "path": str(destination), **disabled_discovery})
+            peer.control("job_receive", **{"link": job_link, "path": str(destination), **disabled_discovery})
             wait_for("one-time file to arrive without the link server", timeout,
                      lambda: _contains(destination / "one-off.bin", b"one-time file via the same hub"))
         finally:
@@ -423,12 +423,11 @@ def link_join_contract(target, peer, timeout):
     require(target.http("GET", "client")["link_url"] == link_url, "Config link URL did not round-trip")
 
     discovery_off = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
-    owner = peer.http("POST", "folders", {
+    owner = peer.control("share_create", **{
         "path": str(peer.share), "name": "例行资料 & sync", "version": 4, **discovery_off,
     })
-    owner_route = f"folders/{quote(str(owner['id']), safe='')}"
     addresses = [f"{LOOPBACK}:{peer.peer_port}"]
-    link = peer.http("POST", f"{owner_route}/link", {"hosts": addresses})["link"]
+    link = peer.control("share_link", id=owner["id"], hosts=addresses)["link"]
     joined = target.http("POST", "folders", {"path": str(target.share), "link": link, **discovery_off})
     route = f"folders/{quote(str(joined['id']), safe='')}"
     require(joined.get("iswritable") is False and joined.get("name") == "例行资料 & sync",
@@ -442,7 +441,7 @@ def link_join_contract(target, peer, timeout):
     send_file = peer.root / "one-off.bin"
     data = b"one-time file without a landing page"
     send_file.write_bytes(data)
-    sent = peer.http("POST", "jobs/send", {
+    sent = peer.control("job_send", **{
         "paths": [str(send_file)], "ttl": 120, "advertise_hosts": addresses, **discovery_off,
     })
     job_link = sent["link"]

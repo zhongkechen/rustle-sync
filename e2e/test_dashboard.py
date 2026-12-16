@@ -3,12 +3,16 @@
 """Public Web UI and Chromium workflows."""
 
 import base64
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import secrets
 import subprocess
 import sys
+from threading import Thread
 import unittest
 
 from client_adapters import LOOPBACK
@@ -30,6 +34,69 @@ def _find_chromium():
         if found:
             return os.path.realpath(found) if sys.platform == "darwin" else found
     return None
+
+
+@contextmanager
+def _browser_peer_bridge(peer, *, peer_owns, join_peers=None, owner_port=None):
+    """Let the Node driver stage peer actions without exposing peer HTTP."""
+    endpoint = "/" + secrets.token_urlsafe(32)
+    join_peers = join_peers or {}
+    actions = ({"advanced_create", "advanced_invite", "advanced_pending", "advanced_set_member"}
+               if peer_owns else {"advanced_join"})
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(5)
+            super().setup()
+
+        def log_message(self, *_args):
+            # This control plane can carry test invitations.
+            pass
+
+        def do_POST(self):
+            if self.path != endpoint:
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 64 * 1024:
+                    raise ValueError
+                message = json.loads(self.rfile.read(length))
+                action, fields = message["action"], message["fields"]
+                if action not in actions or not isinstance(fields, dict):
+                    raise ValueError
+                if action == "advanced_join" and (
+                    fields.get("path") not in join_peers or fields.get("peer_host") != LOOPBACK
+                    or fields.get("remote_port") != owner_port
+                ):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                self.send_error(400)
+                return
+            endpoint_peer = join_peers[fields["path"]] if action == "advanced_join" else peer
+            try:
+                body = json.dumps(endpoint_peer.control(action, **fields)).encode()
+            except NotImplementedError:
+                self.send_error(501)
+                return
+            except Exception:
+                # Do not return private adapter errors or join credentials to Node output.
+                self.send_error(502)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer((LOOPBACK, 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://{LOOPBACK}:{server.server_port}{endpoint}"
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 class DashboardTests(DaemonTestCase):
@@ -222,21 +289,18 @@ class DashboardTests(DaemonTestCase):
 
     def check_browser_import_selective_sync(self, share_options, expected_key_prefix):
         receiver = self.start_node("receiver")
-        owner = self.start_node("owner", command=self.peer_command)
         profile = self.root / "browser-profile"
         profile.mkdir()
         payload = b"Browser import sync payload"
         cases = []
         for name, enabled in (("selective", True), ("full", False)):
-            source = owner.share / name
+            owner = self.start_node(f"owner-{name}", command=self.peer_command)
+            source = owner.share
             destination = receiver.share / name
-            source.mkdir(parents=True)
             destination.mkdir(parents=True)
+            share = owner.control("share_create", path=str(source), force=True, **share_options,
+                                  searchlan=False, searchdht=False, usetracker=False, relay=False)
             (source / "payload.txt").write_bytes(payload)
-            share = owner.http("POST", "folders", {
-                "path": str(source), "force": True, **share_options,
-                "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
-            })
             self.assertTrue(share["rosecret"].startswith(expected_key_prefix))
             cases.append({"name": name, "enabled": enabled, "path": str(destination),
                           "key": share["rosecret"], "host": f"{LOOPBACK}:{owner.peer_port}"})
@@ -310,25 +374,35 @@ class DashboardTests(DaemonTestCase):
                                  folder_rescan_interval=0.25)
         profile = self.root / "advanced_chrome_profile"
         profile.mkdir()
-        deny_path = self.root / "denied_join"
-        deny_path.mkdir()
+        if peer_owns:
+            deny_path = self.root / "denied_join"
+            deny_path.mkdir()
+            join_peers = {}
+        else:
+            denied = self.start_node("advanced-denied", command=self.peer_command,
+                                     folder_rescan_interval=0.25)
+            deny_path = denied.share
+            join_peers = {str(member.share): member, str(deny_path): denied}
         settings = {
             "ownerPath": str(owner.share),
             "deniedPath": str(deny_path),
             "memberPath": str(member.share),
-            "memberApi": f"http://{LOOPBACK}:{member.http_port}/api/v2/advanced",
-            "ownerAddress": f"{LOOPBACK}:{owner.peer_port}",
+            "ownerPort": owner.peer_port,
+            "ownerHost": LOOPBACK,
+            "peerOwns": peer_owns,
         }
-        if peer_owns:
-            settings["ownerApi"] = f"http://{LOOPBACK}:{owner.http_port}/api/v2/advanced"
-        target = member if peer_owns else owner
-        env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
-               "XDG_CACHE_HOME": str(profile), "RUSTLE_ADVANCED_BROWSER_CASE": json.dumps(settings)}
-        result = subprocess.run(
-            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             _find_chromium(), str(profile), f"http://{LOOPBACK}:{target.http_port}/gui/"],
-            capture_output=True, text=True, timeout=85, env=env,
-        )
+        target, peer = (member, owner) if peer_owns else (owner, member)
+        with _browser_peer_bridge(
+            peer, peer_owns=peer_owns, join_peers=join_peers, owner_port=owner.peer_port,
+        ) as bridge:
+            settings["peerControl"] = bridge
+            env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                   "XDG_CACHE_HOME": str(profile), "RUSTLE_ADVANCED_BROWSER_CASE": json.dumps(settings)}
+            result = subprocess.run(
+                ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+                 _find_chromium(), str(profile), f"http://{LOOPBACK}:{target.http_port}/gui/"],
+                capture_output=True, text=True, timeout=85, env=env,
+            )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         if peer_owns:
             member_shares = member.http("GET", "advanced")["shares"]

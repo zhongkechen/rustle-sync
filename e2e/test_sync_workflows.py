@@ -133,8 +133,9 @@ class SyncWorkflowTests(DaemonTestCase):
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
         sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
         left, right = sender.share, receiver.share
+        share = sender.add("ab")
         for root in (left, right):
-            (root / ".sync").mkdir(parents=True)
+            (root / ".sync").mkdir(parents=True, exist_ok=True)
             (root / ".sync" / "StreamsList").write_bytes(b"user.rsl_fixture\n")
 
         sub = left / "nested"
@@ -149,7 +150,6 @@ class SyncWorkflowTests(DaemonTestCase):
         os.symlink(data_file, left / "abs_link")
         os.utime(sub, (1700005000, 1700005000))
 
-        share = sender.add("ab")
         joined = receiver.add("ab", share["read_key"])
         receiver.connect(joined["id"], sender)
 
@@ -200,6 +200,7 @@ class SyncWorkflowTests(DaemonTestCase):
     def check_g_h_sync(self, *, read_only):
         owner = self.start_node("g-owner", command=self.peer_command)
         target = self.start_node("h-target" if read_only else "g-target")
+        created = owner.add("gh")
         source = owner.share
         (source / "nested").mkdir()
         expected = {
@@ -212,7 +213,6 @@ class SyncWorkflowTests(DaemonTestCase):
             (source / name).write_bytes(payload)
         (source / "nested/link.txt").symlink_to("../hello.txt")
 
-        created = owner.add("gh")
         joined = target.add("gh", created["read_key" if read_only else "key"])
         target.connect(joined["id"], owner)
         wait_until(lambda: all((target.share / name).is_file()
@@ -228,7 +228,7 @@ class SyncWorkflowTests(DaemonTestCase):
             name = "new-from-owner.txt"
             (source / "hello.txt").write_bytes(b"updated by owner")
             (source / name).write_bytes(b"added by owner")
-            owner.http("POST", f"folders/{created['id']}/rescan")
+            owner.control("share_rescan", id=created["id"])
             received = target.share / name
             wait_until(lambda: (target.share / "hello.txt").read_bytes() == b"updated by owner"
                        and received.is_file() and received.read_bytes() == b"added by owner", timeout=15)
@@ -243,5 +243,5 @@ class SyncWorkflowTests(DaemonTestCase):
                        and added.is_file() and added.read_bytes() == b"created on target", timeout=15)
 
         (source / name).unlink()
-        owner.http("POST", f"folders/{created['id']}/rescan")
+        owner.control("share_rescan", id=created["id"])
         wait_until(lambda: not (target.share / name).exists(), timeout=15)
