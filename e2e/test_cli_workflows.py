@@ -116,6 +116,24 @@ class CLIWorkflowTests(DaemonTestCase):
                     self.assertFalse(v1.exists())
 
     @requires_version("v2", feature="migration")
+    def test_migration_report_distinguishes_preview_from_import(self):
+        node = self.make_node("migration-report")
+        original = node.root / "old"
+        stopped_share_fixture(original, node.share)
+        destination = node.root / "new-state"
+        args = ("migrate", original, destination, "--map", f"/old-share={node.share}")
+
+        preview = json.loads(self.run_cli(*args, "--dry-run"))
+        self.assertFalse(destination.exists())
+        imported = json.loads(self.run_cli(*args))
+        self.assertTrue((destination / "rustle-sync.sqlite3").is_file())
+
+        self.assertIs(preview.pop("dry_run", None), True)
+        self.assertIs(imported.pop("dry_run", None), False)
+        self.assertEqual(preview["folders"], 1)
+        self.assertEqual(preview, imported)
+
+    @requires_version("v2", feature="migration")
     def test_migration_persists_device_identity_before_start(self):
         source_id = bytes(range(20))
         for expected in (None, source_id):

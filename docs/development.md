@@ -100,9 +100,10 @@ The E2E matrix has two axes: **feature** (e.g. sync, advanced sharing, archive,
 recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
 (`--target-adapter` under test, `--peer-adapter` assisting). A profile is a cumulative
 capability filter, not an implementation or a separate test suite.
-Public CI runs the four Python/Rust
-pairings. Tests that exercise only the target, such as invalid volume rejection,
-have the same assertion regardless of peer.
+Public CI runs all four Python/Rust pairings on Linux. On macOS it runs only
+Rust → Python and Python → Rust; the implementation-specific tests and DMG build
+still run on macOS. Tests that exercise only the target, such as invalid volume
+rejection, have the same assertion regardless of peer.
 
 Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
 and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica
@@ -140,7 +141,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 
 Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
 
-Use `--report-json /path/to/results.json` to record selected case names, feature and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
+Use `--report-json /path/to/results.json` to record selected case names, features, elapsed times and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
+The **Summary** tab of each Python or Rust CI run shows this table for each E2E job, including failed or unrun cases when a report is available.
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
