@@ -50,7 +50,7 @@ def summarize(samples, errors):
     }
 
 
-def run_case(root, sender, receiver, count, timeout):
+def run_case(root, sender, receiver, count, live_count, timeout):
     ports = allocate_ports()
     with ExitStack() as stack:
         owner = RustleAdapter(sender, "sender", root / "sender", *ports[:2])
@@ -61,11 +61,15 @@ def run_case(root, sender, receiver, count, timeout):
         for path in history:
             path.write_bytes(b"initial payload")
         live = owner.share / "keep"
-        live.write_bytes(b"retained file")
+        live_paths = [live, *(owner.share / f"retained-{i:05d}" for i in range(live_count - 1))]
+        for path in live_paths:
+            path.write_bytes(b"retained file")
+        expected_count = count + live_count
+        markers = {f"{path.name}.rsls" for path in live_paths}
 
         owner.start(15)
         share = owner.add("ab")
-        wait_for("publish initial files", timeout, lambda: row_count(owner, share["id"]) == count + 1)
+        wait_for("publish initial files", timeout, lambda: row_count(owner, share["id"]) == expected_count)
         for path in history:
             path.unlink()
 
@@ -73,7 +77,7 @@ def run_case(root, sender, receiver, count, timeout):
         def published_tombstones():
             nonlocal expected
             signed = signed_index(owner, share["id"])
-            if len(signed) != count + 1 or sum(main[b"state"] == 2 for main, _ in signed.values()) != count:
+            if len(signed) != expected_count or sum(main[b"state"] == 2 for main, _ in signed.values()) != count:
                 return False
             expected = signed
             return True
@@ -101,11 +105,11 @@ def run_case(root, sender, receiver, count, timeout):
             rows = row_count(target, fid)
             if first_row is None and rows:
                 first_row = now - start
-            if rows == count + 1 and (target.share / "keep.rsls").is_file():
+            if rows == expected_count and all((target.share / name).is_file() for name in markers):
                 elapsed = monotonic() - start
                 break
             if now - start > timeout:
-                raise RuntimeError(f"import timed out with {rows}/{count + 1} rows")
+                raise RuntimeError(f"import timed out with {rows}/{expected_count} rows")
             for endpoint, api_path in endpoints.items():
                 t = monotonic()
                 try:
@@ -117,14 +121,14 @@ def run_case(root, sender, receiver, count, timeout):
 
         peak_rss, written = process_counters(pid)
         actual = signed_index(target, fid)
-        if actual != expected or (target.share / "keep").exists():
+        if actual != expected or any((target.share / path.name).exists() for path in live_paths):
             raise RuntimeError("signed index or selective-download state differs after import")
-        if {p.name for p in target.share.glob("*.rsls")} != {"keep.rsls"}:
-            raise RuntimeError("expected one placeholder for the live file only")
+        if {p.name for p in target.share.glob("*.rsls")} != markers:
+            raise RuntimeError("expected placeholders for live files only")
         target.stop()
         owner.stop()
         target.start(15)
-        if signed_index(target, fid) != expected or not (target.share / "keep.rsls").is_file():
+        if signed_index(target, fid) != expected or {p.name for p in target.share.glob("*.rsls")} != markers:
             raise RuntimeError("index or placeholder changed after restarting without the sender")
         owner.start(15)
         file, = [item for item in target.http("GET", route + "/files")["files"] if item["path"] == "keep"]
@@ -134,7 +138,7 @@ def run_case(root, sender, receiver, count, timeout):
         wait_for("download after restart", timeout,
                  lambda: dest.exists() and sha256(dest.read_bytes()).digest() == expected_hash)
         return {
-            "tombstones": count, "elapsed_seconds": round(elapsed, 3),
+            "tombstones": count, "live_files": live_count, "elapsed_seconds": round(elapsed, 3),
             "time_to_first_row_seconds": round(first_row, 3),
             "process_peak_rss_bytes": peak_rss,
             "process_storage_write_bytes": written - before_write if written is not None and before_write is not None else None,
@@ -147,16 +151,17 @@ def main():
     parser.add_argument("--sender", required=True, help="Rustle executable or command")
     parser.add_argument("--receiver", required=True, help="Rustle executable or command")
     parser.add_argument("--entries", type=int, nargs="+", default=[1000, 5000, 20000])
+    parser.add_argument("--live-entries", type=int, default=1, help="Retained live files (default: 1)")
     parser.add_argument("--timeout", type=int, default=1800, help="Per-phase timeout in seconds")
     parser.add_argument("--work-dir", type=Path, default=None, help="Parent directory for disposable test data")
     args = parser.parse_args()
-    if min(args.entries) <= 0 or args.timeout <= 0:
+    if min(args.entries) <= 0 or args.live_entries <= 0 or args.timeout <= 0:
         parser.error("entry counts and timeout must be positive")
     sender = command_prefix(args.sender)
     receiver = command_prefix(args.receiver)
     for size in args.entries:
         with TemporaryDirectory(prefix="rustle-history-", dir=args.work_dir) as work:
-            print(json.dumps(run_case(Path(work).resolve(), sender, receiver, size, args.timeout)), flush=True)
+            print(json.dumps(run_case(Path(work).resolve(), sender, receiver, size, args.live_entries, args.timeout)), flush=True)
 
 
 if __name__ == "__main__":
