@@ -60,7 +60,7 @@ class Adapter:
         self.peer_port = peer_port
         self.http_port = http_port
         self.share = self.root / "share"
-        self.state = self.root / "state"
+        self._state = self.root / "state"
         self.log = self.root / "daemon.log"
         self.process = None
         self.api_key = api_key
@@ -69,7 +69,12 @@ class Adapter:
         self.listen_host = listen_host
         self.http_password = secrets.token_urlsafe(24) if api_key is not None else None
         self.share.mkdir(parents=True, exist_ok=True)
-        self.state.mkdir(exist_ok=True)
+        self._state.mkdir(exist_ok=True)
+
+    @property
+    def state(self):
+        """Internal storage path for adapters that expose an on-disk contract."""
+        return self._state
 
     def start(self, timeout):
         progress(f"START node {self.role}")

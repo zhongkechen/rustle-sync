@@ -16,7 +16,7 @@ DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
     from client_adapters import Adapter, AdapterHTTPError
     from rustle_adapter import RustleAdapter
-    from disk_contract import decode, encode
+    from disk_contract import data, decode, encode
     from fixtures import DaemonTestCase
     import run as runner
     from run import main
@@ -25,6 +25,21 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_adapters_can_reject_internal_storage_access_before_sqlite(self):
+        class OpaqueAdapter(Adapter):
+            @property
+            def state(self):
+                raise NotImplementedError("opaque peer storage")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adapter = OpaqueAdapter("peer", root / "opaque", 0, 0)
+            self.assertTrue(adapter.share.is_dir())
+            with patch("disk_contract.sqlite3.connect") as connect:
+                with self.assertRaisesRegex(NotImplementedError, "opaque peer storage"):
+                    data(adapter, "SELECT 1")
+                connect.assert_not_called()
+
     def test_http_adapters_expose_the_same_error_status(self):
         class EnvelopeAdapter(Adapter):
             def control(self, action, /, **fields):
