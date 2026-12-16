@@ -1017,9 +1017,7 @@ impl Node {
             parent.push(OsStr::from_bytes(name));
             pinned = pinned.child(name, true)?;
         }
-        let mut temp = tempfile::Builder::new()
-            .prefix(".rustle-transfer-")
-            .tempfile_in(pinned.proc_path())?;
+        let mut temp = pinned.create_temp(".rustle-transfer-")?;
         let before = stamp(&file.metadata()?);
         ensure!(
             verified == before,
@@ -1038,7 +1036,7 @@ impl Node {
                 "too many destination filename conflicts"
             );
             let name = unique_name(&mut seen, OsStr::from_bytes(name));
-            match temp.persist_noclobber(pinned.path(name.as_bytes())) {
+            match temp.persist_noclobber(&pinned, name.as_bytes()) {
                 Ok(_) => break parent.join(name),
                 Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                     temp = error.file

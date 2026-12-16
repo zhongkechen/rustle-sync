@@ -15,6 +15,7 @@ import time
 
 from .codec import decode, encode, sha
 from .tracker import format_host_port, parse_host_port
+from .udp_limits import ResponseBudget
 
 
 log = logging.getLogger(__name__)
@@ -37,6 +38,10 @@ PUBLIC_BOOTSTRAP_NODES = (
     "dht.transmissionbt.com:6881",
     "router.utorrent.com:6881",
 )
+
+
+MAX_NODES_PER_IP = 4
+MAX_PEERS_PER_HASH_PER_IP = 4
 
 
 def dht_info_hash(share: bytes) -> bytes:
@@ -164,8 +169,14 @@ class RoutingTable:
         idx = bucket_index(self.node_id, node_id)
         with self._lock:
             bucket = self._buckets[idx]
+            visits = sum(c.ip == norm_ip and c.node_id != node_id and not c.is_bad()
+                         for other in self._buckets for c in other)
+            if visits >= MAX_NODES_PER_IP:
+                return False
             for pos, existing in enumerate(bucket):
                 if existing.node_id == node_id:
+                    if not seen and existing.last_seen:
+                        return False
                     existing.ip = norm_ip
                     existing.port = port
                     if seen:
@@ -200,14 +211,15 @@ class RoutingTable:
                     if contact.ip == norm_ip and contact.port == port:
                         contact.failed += 1
 
-    def closest_nodes(self, target_id: bytes, count: int = K_BUCKET_SIZE, *, version: int | None = None) -> list[Contact]:
+    def closest_nodes(self, target_id: bytes, count: int = K_BUCKET_SIZE, *,
+                      version: int | None = None, verified_only: bool = False) -> list[Contact]:
         if len(target_id) != NODE_ID_LEN:
             raise ValueError("Target ID must be 20 bytes")
         with self._lock:
             candidates = []
             for bucket in self._buckets:
                 for contact in bucket:
-                    if contact.is_bad():
+                    if contact.is_bad() or verified_only and not contact.last_seen:
                         continue
                     if version is not None and contact.ip_version != version:
                         continue
@@ -223,8 +235,14 @@ class RoutingTable:
         with self._lock:
             return sum(1 for bucket in self._buckets for c in bucket if not c.is_bad())
 
+    def verified_address(self, address):
+        with self._lock:
+            return any(c.address == address and c.last_seen and not c.is_bad()
+                       for bucket in self._buckets for c in bucket)
+
     def export_nodes(self, limit: int = 128) -> list[dict]:
-        nodes = sorted(self.all_nodes(), key=lambda c: c.last_seen, reverse=True)[:limit]
+        nodes = sorted((c for c in self.all_nodes() if c.last_seen),
+                       key=lambda c: c.last_seen, reverse=True)[:limit]
         return [{"id": c.node_id.hex(), "ip": c.ip, "port": c.port} for c in nodes]
 
     def import_nodes(self, items) -> int:
@@ -262,7 +280,12 @@ class PeerStore:
                 if len(self._peers) >= MAX_STORED_HASHES:
                     self._peers.pop(next(iter(self._peers)))
             bucket = self._peers.setdefault(info_hash, {})
-            bucket[(norm_ip, port)] = now
+            addr = (norm_ip, port)
+            if addr not in bucket:
+                peers_from_ip = [(key, time) for key, time in bucket.items() if key[0] == norm_ip]
+                if len(peers_from_ip) >= MAX_PEERS_PER_HASH_PER_IP:
+                    bucket.pop(min(peers_from_ip, key=lambda key: key[1])[0])
+            bucket[addr] = now
             if len(bucket) > MAX_PEERS_PER_HASH:
                 oldest = min(bucket.items(), key=lambda kv: kv[1])[0]
                 bucket.pop(oldest, None)
@@ -300,8 +323,9 @@ class PeerStore:
 
 
 class _PendingQuery:
-    def __init__(self, target: tuple[str, int]):
+    def __init__(self, target: tuple[str, int], *, deadline=None):
         self.target = target
+        self.deadline = deadline
         self.cond = Condition()
         self.done = False
         self.reply: dict | None = None
@@ -381,8 +405,10 @@ class DhtNode:
         self.refresh_interval = float(refresh_interval)
         self.query_timeout = float(query_timeout)
 
+        self._response_budget = ResponseBudget()
         self.routing = RoutingTable(self.node_id)
-        self.routing.import_nodes(initial_nodes)
+        self._restored_hints = RoutingTable(self.node_id)
+        self._restored_hints.import_nodes(initial_nodes)
         self.peers = PeerStore(peer_ttl=peer_ttl)
 
         self._lock = RLock()
@@ -570,10 +596,16 @@ class DhtNode:
         if not isinstance(tx, bytes) or not 1 <= len(tx) <= 16:
             return
         if y == b"q":
-            self._handle_query(tx, msg, sender)
+            if self._response_budget.allow(str(canonical_ip(sender[0]))):
+                self._handle_query(tx, msg, sender)
         elif y in (b"r", b"e"):
             with self._lock:
-                pending = self._pending.pop(tx, None)
+                pending = self._pending.get(tx)
+                if pending is None or pending.target != (str(canonical_ip(sender[0])), sender[1]):
+                    return
+                self._pending.pop(tx)
+                if pending.deadline is not None and time.monotonic() >= pending.deadline:
+                    return
             if y == b"r":
                 resp = msg.get(b"r")
                 if isinstance(resp, dict) and isinstance(resp.get(b"id"), bytes) and len(resp[b"id"]) == NODE_ID_LEN:
@@ -596,6 +628,27 @@ class DhtNode:
                 return versions
         return {canonical_ip(sender_ip).version}
 
+    def _expire_challenges_locked(self, now):
+        expired = [ticket for ticket, query in self._pending.items()
+                   if query.deadline is not None and now >= query.deadline]
+        for ticket in expired:
+            self._pending.pop(ticket, None)
+
+    def _validate_contact(self, sender):
+        sender = (str(canonical_ip(sender[0])), sender[1])
+        if self.routing.verified_address(sender):
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._expire_challenges_locked(now)
+            if len(self._pending) >= 512 or any(query.target == sender for query in self._pending.values()):
+                return
+            ticket = secrets.token_bytes(8)
+            if ticket in self._pending:
+                return
+            self._pending[ticket] = _PendingQuery(sender, deadline=now + self.query_timeout)
+        self._send_krpc({b"t": ticket, b"y": b"q", b"q": b"ping", b"a": {b"id": self.node_id}}, sender)
+
     def _handle_query(self, tx: bytes, msg: dict, sender: tuple[str, int]) -> None:
         method = msg.get(b"q")
         args = msg.get(b"a")
@@ -606,8 +659,8 @@ class DhtNode:
         if not isinstance(remote_id, bytes) or len(remote_id) != NODE_ID_LEN:
             self._send_error(tx, 203, b"Invalid node id", sender)
             return
-        self.routing.add_node(remote_id, sender[0], sender[1], seen=True)
 
+        self._validate_contact(sender)
         if method == b"ping":
             self._send_krpc({b"t": tx, b"y": b"r", b"r": {b"id": self.node_id}, b"v": CLIENT_VERSION}, sender)
             return
@@ -620,9 +673,9 @@ class DhtNode:
             reply: dict = {b"id": self.node_id}
             wants = self._want_versions(args, sender[0])
             if 4 in wants:
-                reply[b"nodes"] = encode_compact_nodes(self.routing.closest_nodes(target, version=4), version=4)
+                reply[b"nodes"] = encode_compact_nodes(self.routing.closest_nodes(target, version=4, verified_only=True), version=4)
             if 6 in wants:
-                reply[b"nodes6"] = encode_compact_nodes(self.routing.closest_nodes(target, version=6), version=6)
+                reply[b"nodes6"] = encode_compact_nodes(self.routing.closest_nodes(target, version=6, verified_only=True), version=6)
             self._send_krpc({b"t": tx, b"y": b"r", b"r": reply, b"v": CLIENT_VERSION}, sender)
             return
 
@@ -641,9 +694,9 @@ class DhtNode:
             if compact_values:
                 reply[b"values"] = compact_values
             if 4 in wants:
-                reply[b"nodes"] = encode_compact_nodes(self.routing.closest_nodes(info_hash, version=4), version=4)
+                reply[b"nodes"] = encode_compact_nodes(self.routing.closest_nodes(info_hash, version=4, verified_only=True), version=4)
             if 6 in wants:
-                reply[b"nodes6"] = encode_compact_nodes(self.routing.closest_nodes(info_hash, version=6), version=6)
+                reply[b"nodes6"] = encode_compact_nodes(self.routing.closest_nodes(info_hash, version=6, verified_only=True), version=6)
             self._send_krpc({b"t": tx, b"y": b"r", b"r": reply, b"v": CLIENT_VERSION}, sender)
             return
 
@@ -676,8 +729,11 @@ class DhtNode:
         if self.stopping.is_set():
             return None
         tx = secrets.token_bytes(4)
-        pending = _PendingQuery(addr)
+        pending = _PendingQuery((str(canonical_ip(addr[0])), addr[1]))
         with self._lock:
+            self._expire_challenges_locked(time.monotonic())
+            if len(self._pending) >= 512 or tx in self._pending:
+                return None
             self._pending[tx] = pending
         full_args = {b"id": self.node_id, **args}
         self._send_krpc({b"t": tx, b"y": b"q", b"q": method, b"a": full_args, b"v": CLIENT_VERSION}, addr)
@@ -703,8 +759,6 @@ class DhtNode:
             return []
         found = decode_compact_nodes(resp.get(b"nodes", b""), version=4)
         found.extend(decode_compact_nodes(resp.get(b"nodes6", b""), version=6))
-        for item in found:
-            self.routing.add_node(item.node_id, item.ip, item.port, seen=False)
         return found
 
     def bootstrap(self, endpoints=None) -> int:
@@ -713,16 +767,19 @@ class DhtNode:
         seed_addrs: list[tuple[str, int]] = []
         for ep in targets:
             seed_addrs.extend(resolve_endpoint(ep))
-        for addr in seed_addrs:
+        seed_addrs.extend(c.address for c in self._restored_hints.closest_nodes(self.node_id, 16))
+        hints = {}
+        for addr in dict.fromkeys(seed_addrs):
             if self.stopping.is_set():
                 break
-            self.find_node(addr, self.node_id)
-        # Run one iterative find_node round to discover deeper neighbours
+            hints.update((node.address, node) for node in self.find_node(addr, self.node_id))
+        # Use referrals as lookup candidates only, not as verified routes.
         queried: set[tuple[str, int]] = set(seed_addrs)
         for _ in range(3):
             if self.stopping.is_set():
                 break
-            batch = [c for c in self.routing.closest_nodes(self.node_id, K_BUCKET_SIZE) if c.address not in queried][:ALPHA]
+            ranked = sorted(hints.values(), key=lambda c: xor_distance(c.node_id, self.node_id))
+            batch = [c for c in ranked if c.address not in queried][:ALPHA]
             if not batch:
                 break
             for contact in batch:
@@ -789,7 +846,6 @@ class DhtNode:
                 nodes.extend(decode_compact_nodes(resp.get(b"nodes6", b""), version=6))
                 for node in nodes:
                     if node.node_id != self.node_id:
-                        self.routing.add_node(node.node_id, node.ip, node.port, seen=False)
                         shortlist.setdefault(node.address, node.node_id)
             if not progressed:
                 break
@@ -826,7 +882,7 @@ class DhtNode:
             with self._lock:
                 bootstrap_nodes = self.bootstrap_nodes
                 bootstrapped_at = self._bootstrapped_at
-            if (shares or self.shares_provider is None) and bootstrap_nodes and (
+            if (shares or self.shares_provider is None) and (bootstrap_nodes or self._restored_hints.size()) and (
                 self.routing.size() == 0 or now - bootstrapped_at >= 900.0
             ):
                 self.bootstrap(bootstrap_nodes)

@@ -11,6 +11,8 @@ Open the Web UI at `http://127.0.0.1:8888/gui/` on the machine where the daemon 
 3. On the receiving node, select **Add folder → Join by key or link**, paste it, and set a different absolute directory on that node. Keep LAN discovery enabled for a local network, or enter a reachable peer's **sync** address under **Known hosts**. To use a configured Hub, explicitly enable Tracker and Relay in the form or share preferences.
 4. Write one test file on the first node. Open the share's **Peers** and **Files** tabs to check the connection and whether the file has been indexed and downloaded. For a read/write share, test a change in the other direction before relying on it.
 
+In a share’s **Files** tab, use the arrows to expand or collapse folders. Hover over a name to see its full relative path. Search matches the full path and shows the matching entries with their parent folders. Clearing search restores your previous view. Browsing the tree does not select or download files.
+
 ## Advanced sharing
 
 Use advanced sharing to approve members individually, change one member’s permissions, or revoke their access. An invitation lets the recipient request access; it does not grant access to files. In the Python daemon’s Web UI, open **高级共享** (Advanced sharing) in the top bar. Members connect to the owner over TCP. Enter an address or leave it blank to discover the owner over LAN or a self-hosted Tracker configured on both nodes. Discovery does not grant access. Use **刷新状态** (Refresh status) to check for new requests or approval.
@@ -119,12 +121,16 @@ This example lists local shares with `curl`. Include credentials if you enabled 
 curl -fsS http://127.0.0.1:8888/api/v2/folders
 ```
 
+Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
+
 | REST path | Purpose |
 | --- | --- |
 | `/api/v2/folders` | List or create shares. |
 | `/api/v2/folders/{id}/files`, `/api/v2/folders/{id}/prefs`, `/api/v2/folders/{id}/knownhosts` | View files, manage preferences, and manage known peer addresses. |
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
+
+In `GET /api/v2/client/settings`, `listeningport` is the TCP port and `udp_port` is the actual µTP UDP port (0 if inactive). If the same UDP port number is unavailable, µTP can bind to a different port. `dht_port` matches `udp_port` when DHT shares its socket.
 
 If a SQLite error reaches the management API, the server returns HTTP 500 with `Storage operation failed`. A failed receive-job registration leaves neither an active job nor a service folder in the database.
 

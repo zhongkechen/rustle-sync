@@ -135,10 +135,28 @@ def lan_discovery_contract(target, peer, timeout):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind((LOOPBACK, 0))
         port = probe.getsockname()[1]
+    lan_mode = 1 if sys.platform == "darwin" else 2
     for node in (target, peer):
-        node.config.update(lan_discovery=True, lan_port=port, lan_discovery_mode=2,
+        node.config.update(lan_discovery=True, lan_port=port, lan_discovery_mode=lan_mode,
                            bind_interface=LOOPBACK)
         node.start(timeout)
+
+    # The read-only join must discover a file that predates the share.
+    owner_readonly = peer.root / "lan-read-only"
+    receiver_readonly = target.root / "lan-read-only"
+    owner_readonly.mkdir()
+    receiver_readonly.mkdir()
+    seed = b"found over udp lan"
+    (owner_readonly / "preexisting.txt").write_bytes(seed)
+    owner = peer.http("POST", "folders", {
+        "path": str(owner_readonly), "version": 2, "force": True, "searchlan": True,
+    })
+    reader = target.http("POST", "folders", {
+        "path": str(receiver_readonly), "secret": owner["rosecret"], "searchlan": True,
+    })
+    require(reader["iswritable"] is False, "LAN peer must join read-only")
+    wait_for("LAN read-only join to receive preexisting data", timeout,
+             lambda: _contains(receiver_readonly / "preexisting.txt", seed))
 
     owner = peer.http("POST", "folders", {"path": str(peer.share), "version": 2, "searchlan": True})
     target.http("POST", "folders", {

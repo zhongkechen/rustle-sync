@@ -25,7 +25,7 @@ JOB_STATE_FINISHED = 10
 
 
 class LinkAndJobTests(DaemonTestCase):
-    @requires_version("rustle", feature="jobs")
+    @requires_version("v3", feature="jobs")
     def test_receive_job_and_registration_commit_and_roll_back_together(self):
         sender = self.start_node("job-owner", command=self.peer_command)
         receiver = self.start_node("job-receiver")
@@ -100,7 +100,7 @@ class LinkAndJobTests(DaemonTestCase):
         receiver.start(10)
         check_empty()
 
-    @requires_version("rustle", feature="links")
+    @requires_version("v3", feature="links")
     def test_rest_and_legacy_http_api_workflows(self):
         root = self.root
         for name in ("dest1", "dest2"):
@@ -193,7 +193,7 @@ class LinkAndJobTests(DaemonTestCase):
         status, _, _ = raw_request(n1.http_port, "GET", f"/api/v2/jobs/{sent['id']}")
         self.assertEqual(status, 404)
 
-    @requires_version("rustle", feature="links")
+    @requires_version("v3", feature="links")
     def test_landing_is_static_and_accepts_both_paths(self):
         port = next(self.ports)[1]
         invalid = subprocess.run(self.hub_command(port, "--no-tracker", "--link-path", "/sync.conf"),

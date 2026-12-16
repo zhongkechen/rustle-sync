@@ -2,20 +2,25 @@
 
 """Check the persisted Python-format contract without handing off a volume."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager, suppress
+import errno
 from hashlib import sha1, shake_256
 import json
 import os
 from pathlib import Path
+from select import select
+import socket
+from socketserver import BaseRequestHandler, ThreadingTCPServer
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Lock, Thread
 
 from disk_contract import data, decode, verify_schema
 from http_helpers import raw_request
 
-from client_adapters import RustleAdapter
+from client_adapters import LOOPBACK, RustleAdapter
 from compat import allocate_ports
-from sync_scenarios import wait_for
+from sync_scenarios import wait_for, write
 from fixtures import DaemonTestCase
 from profiles import requires_version
 
@@ -123,49 +128,93 @@ def verify_state(receiver, fid, identity):
             damaged.write_bytes(original)
 
 
+@contextmanager
+def limited_sender(peer_port, downstream_budget):
+    """Forward real protocol traffic with a shared downstream cap across retries."""
+    remaining = downstream_budget
+    lock = Lock()
+
+    class Forwarder(BaseRequestHandler):
+        def handle(self):
+            nonlocal remaining
+            with suppress(OSError), socket.create_connection((LOOPBACK, peer_port), timeout=3) as peer:
+                outlets = {self.request: peer, peer: self.request}
+                while True:
+                    ready, _, _ = select(list(outlets), [], [])
+                    for incoming in ready:
+                        data = incoming.recv(64 * 1024)
+                        if not data:
+                            return
+                        if incoming is peer:
+                            with lock:
+                                data = data[:remaining]
+                                remaining -= len(data)
+                                exhausted = remaining == 0
+                            if data:
+                                self.request.sendall(data)
+                            if exhausted:
+                                return
+                        else:
+                            peer.sendall(data)
+
+    with ThreadingTCPServer((LOOPBACK, 0), Forwarder) as server:
+        server.daemon_threads = True
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def inspect_backend(command, peer_command):
     with TemporaryDirectory(prefix="rustle-disk-contract-") as directory:
         root = Path(directory)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
         source = RustleAdapter(peer_command, "source", root / "source", a_peer, a_http)
         receiver = RustleAdapter(command, "receiver", root / "receiver", b_peer, b_http)
-        try:
-            source.start(10)
-            receiver.start(10)
-            identity = receiver.http("GET", "client")["peerid"]
-            share = source.add("ab")
-            followed = receiver.add("ab", share["read_key"])
-            fid = followed["id"]
-            receiver.connect(fid, source)
-            path = source.share / os.fsdecode(OLD_NAME)
-            target = receiver.share / path.name
-            for content in PAST:
-                path.write_bytes(content)
-                wait_for("new archived fixture payload", 20,
-                         lambda: target.is_file() and target.read_bytes() == content)
-            path.unlink()
-            wait_for("delete fixture to reach receiver", 20, lambda: not target.exists())
-            receiver.http("PATCH", "client/settings", {"dlrate": 512})
-            (source.share / os.fsdecode(PARTIAL_NAME)).write_bytes(PAYLOAD)
+        # Known hosts point only to this proxy; discovery and relay are off.
+        # The random 4 MiB payload cannot cross a 2 MiB downstream budget,
+        # regardless of runner speed or when the management poll runs.
+        with limited_sender(source.peer_port, len(PAYLOAD) // 2) as proxy_port:
+            try:
+                source.start(10)
+                receiver.start(10)
+                identity = receiver.http("GET", "client")["peerid"]
+                share = source.add("ab")
+                followed = receiver.add("ab", share["read_key"])
+                fid = followed["id"]
+                receiver.http("POST", f"folders/{fid}/knownhosts",
+                              {"host": LOOPBACK, "port": proxy_port})
+                path = source.share / os.fsdecode(OLD_NAME)
+                target = receiver.share / path.name
+                for content in PAST:
+                    write(source, path.name, content)
+                    wait_for("new archived fixture payload", 20,
+                             lambda: target.is_file() and target.read_bytes() == content)
+                path.unlink()
+                wait_for("delete fixture to reach receiver", 20, lambda: not target.exists())
+                write(source, os.fsdecode(PARTIAL_NAME), PAYLOAD)
 
-            def partial_ready():
-                files = receiver.http("GET", f"folders/{fid}/files")["files"]
-                return any(item["path"] == os.fsdecode(PARTIAL_NAME) and 25 <= item["progress"] < 100
-                           for item in files)
+                def partial_ready():
+                    files = receiver.http("GET", f"folders/{fid}/files")["files"]
+                    return any(item["path"] == os.fsdecode(PARTIAL_NAME) and 25 <= item["progress"] < 100
+                               for item in files)
 
-            wait_for("partially persisted download", 20, partial_ready)
-            # Freeze the transfer before graceful shutdown can finish it.
-            receiver.http("PATCH", "client", {"paused": True})
-        finally:
-            receiver.stop()
-            source.stop()
+                wait_for("partially persisted download", 20, partial_ready)
+                # No retry can fetch enough bytes to complete this file. Stop the
+                # sender first, then inspect the receiver's durable state.
+            finally:
+                source.stop()
+                receiver.stop()
         verify_state(receiver, fid, identity)
 
 
 
 
 class ArchiveAndPieceContractTests(DaemonTestCase):
-    @requires_version("rustle", feature="archive")
+    @requires_version("v2", feature="archive")
     def test_archive_retention_preserves_tombstones_and_legacy_files(self):
         owner = self.start_node("owner", command=self.peer_command)
         reader = self.start_node("reader", sync_trash_ttl=0)
@@ -214,13 +263,13 @@ class ArchiveAndPieceContractTests(DaemonTestCase):
         self.assertEqual(tombstone(), signature)
         self.assertFalse(replica.exists())
 
-    @requires_version("rustle", feature="recovery")
+    @requires_version("v2", feature="recovery")
     def test_archive_tombstone_and_partial_piece_disk_contract(self):
         inspect_backend(self.command, self.peer_command)
 
 
 class BytePathContractTests(DaemonTestCase):
-    @requires_version("rustle", feature="metadata")
+    @requires_version("v2", feature="metadata")
     def test_raw_byte_tombstone_and_unknown_setting_are_preserved(self):
         node = self.start_node("target")
         identity = node.http("GET", "client")["peerid"]
@@ -238,7 +287,15 @@ class BytePathContractTests(DaemonTestCase):
             self.assertEqual(main[b"path"], [name])
             return row if main[b"state"] == state else None
 
-        disk.write_bytes(b"raw name")
+        try:
+            disk.write_bytes(b"raw name")
+        except OSError as error:
+            if error.errno != errno.EILSEQ:
+                raise
+            # APFS enforces valid UTF-8 filenames; keep exercising binary BLOB storage and tombstones.
+            name = "utf8-\u8def\u5f84-\u2713.bin".encode("utf-8")
+            disk = node.share / os.fsdecode(name)
+            disk.write_bytes(b"raw name")
         wait_for("binary path index", 15, lambda: entry(1))
         disk.unlink()
         wait_for("binary path tombstone", 15, lambda: entry(2))

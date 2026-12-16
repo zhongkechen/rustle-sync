@@ -19,16 +19,19 @@ class SyncPair:
     report_initial: Callable[[bool], None] | None = None
     while_offline: Callable[[Endpoint, Callable[[], None]], None] | None = None
 
+    rescan_reader: Callable[[], None] | None = None
+
     def endpoints(self):
         if (self.target.role, self.peer.role) != ("target", "peer"):
             raise ValueError("Endpoint roles must be target and peer")
         return self.target, self.peer
 
 
-def build_suite(cases, *, open_sync=None, open_membership=None, run_contract=None,
+def build_suite(cases, *, open_sync=None, open_membership=None, recovery_sources=None, run_contract=None,
                 timeout=45, quiet_time=8):
     """Build one suite from a profile selection; missing adapters are errors."""
-    handlers = {"sync": open_sync, "transport": open_sync, "membership": open_membership, "contract": run_contract}
+    handlers = {"sync": open_sync, "transport": open_sync, "membership": open_membership,
+                "recovery": recovery_sources, "contract": run_contract}
 
     def bind(case):
         if handlers.get(case.kind) is None:
@@ -37,6 +40,9 @@ def build_suite(cases, *, open_sync=None, open_membership=None, run_contract=Non
         def check():
             if case.kind == "contract":
                 run_contract(case)
+            elif case.kind == "recovery":
+                from test_recovery import run_recovery
+                run_recovery(recovery_sources(case))
             elif case.kind == "membership":
                 with open_membership(case) as pair:
                     target, peer = pair.endpoints()
@@ -51,13 +57,15 @@ def build_suite(cases, *, open_sync=None, open_membership=None, run_contract=Non
                     target, peer = pair.endpoints()
                     options = dict(timeout=timeout, report_initial=pair.report_initial)
                     if case.behavior == "file-mtime":
-                        run_file_mtime(target, peer, **options)
+                        receiver, writer = (target, peer) if case.role == "peer" else (peer, target)
+                        run_file_mtime(receiver, writer, **options)
                     elif case.mode == "read-write":
                         run_read_write(target, peer, creator=case.role,
                                        while_offline=pair.while_offline, **options)
                     else:
                         reader = "target" if case.role == "peer" else "peer"
-                        run_read_only(target, peer, reader=reader, quiet_time=quiet_time, **options)
+                        run_read_only(target, peer, reader=reader, quiet_time=quiet_time,
+                                      rescan_reader=pair.rescan_reader, **options)
 
         return unittest.FunctionTestCase(check, description=f"[{case.tier}] {case.name}")
 
