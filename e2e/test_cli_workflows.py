@@ -8,6 +8,7 @@ import json
 import sqlite3
 import subprocess
 
+from client_adapters import cli_invocation
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from profiles import requires_version
@@ -40,7 +41,7 @@ class CLIWorkflowTests(DaemonTestCase):
     port_pairs = 4  # Two importer directions, each with and without a source ID.
 
     def run_cli(self, *args):
-        result = subprocess.run([*self.command, *map(str, args)], cwd=self.root,
+        result = subprocess.run(cli_invocation(self.command, *map(str, args)), cwd=self.root,
                                 capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -130,8 +131,8 @@ class CLIWorkflowTests(DaemonTestCase):
                     (original / "settings.dat").write_bytes(b"d10:.fileguard40:" + digest + records)
 
                 result = subprocess.run(
-                    [*self.command, "migrate", str(original), str(node.state),
-                     "--map", f"/old-share={node.share}"], cwd=node.root,
+                    cli_invocation(self.command, "migrate", str(original), str(node.state),
+                     "--map", f"/old-share={node.share}"), cwd=node.root,
                     capture_output=True, text=True, timeout=40,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)

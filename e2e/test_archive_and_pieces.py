@@ -18,7 +18,7 @@ from threading import Lock, Thread
 from disk_contract import data, decode, verify_schema
 from http_helpers import raw_request
 
-from client_adapters import LOOPBACK, RustleAdapter
+from client_adapters import LOOPBACK
 from compat import allocate_ports
 from sync_scenarios import wait_for, write
 from fixtures import DaemonTestCase
@@ -172,8 +172,8 @@ def inspect_backend(command, peer_command):
     with TemporaryDirectory(prefix="rustle-disk-contract-") as directory:
         root = Path(directory)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
-        source = RustleAdapter(peer_command, "source", root / "source", a_peer, a_http)
-        receiver = RustleAdapter(command, "receiver", root / "receiver", b_peer, b_http)
+        source = peer_command.make("source", root / "source", a_peer, a_http)
+        receiver = command.make("receiver", root / "receiver", b_peer, b_http)
         # Known hosts point only to this proxy; discovery and relay are off.
         # The random 4 MiB payload cannot cross a 2 MiB downstream budget,
         # regardless of runner speed or when the management poll runs.
