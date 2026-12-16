@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
@@ -14,7 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::bencode::{int, Value};
 use crate::crypto::{random, read_path, sha1, RelativePath};
 
-use super::{stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState, Record, Stamp};
+use super::{
+    stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState, Record, Stamp,
+    INDEX_IMPORT_BATCH,
+};
 
 pub(super) const SUFFIX: &[u8] = b".rsls";
 const PREVIOUS_SUFFIX: &[u8] = b".rustlelink";
@@ -195,17 +197,19 @@ impl Folder {
         if parent.status(name)?.is_some() || name.len() > 255 {
             return Ok(());
         }
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rustle-sync-")
-            .tempfile_in(parent.proc_path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
         temporary.write_all(HEADER)?;
         temporary.write_all(&self.marker_tag())?;
         temporary.write_all(b"\n")?;
-        match temporary.persist_noclobber(parent.path(name)) {
+        match temporary.persist_noclobber(&parent, name) {
             Ok(_) => Ok(()),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(super) fn remove_deleted_placeholder(&self, path: &RelativePath) {
+        let _ = self.remove_owned_marker(&marker_name(path));
     }
 
     pub(crate) fn refresh_markers(&self, cleanup: bool) -> Result<()> {
@@ -412,7 +416,7 @@ impl Folder {
             return Err(error);
         }
         if let Some((parent, backup, _)) = moved {
-            fs::remove_file(parent.path(backup.as_bytes()))?;
+            parent.remove_file(backup.as_bytes())?;
         }
         self.placeholders(&index, false)?;
         drop(index);
@@ -428,12 +432,24 @@ impl Folder {
         refresh_placeholders: bool,
     ) -> Result<Vec<bool>> {
         let mut handled = vec![false; entries.len()];
-        if entries.is_empty() || !self.preferences().selective {
-            return Ok(handled);
+        for (batch, result) in entries
+            .chunks(INDEX_IMPORT_BATCH)
+            .zip(handled.chunks_mut(INDEX_IMPORT_BATCH))
+        {
+            // Drop the index guard after each committed batch. Concurrent
+            // management requests can change selection before the next one.
+            self.index_unselected_chunk(batch, result)?;
         }
+        if refresh_placeholders && handled.iter().any(|&handled| handled) {
+            self.refresh_markers_if_needed()?;
+        }
+        Ok(handled)
+    }
+
+    fn index_unselected_chunk(&self, entries: &[&Value], handled: &mut [bool]) -> Result<()> {
         let mut index = self.index.lock().unwrap();
-        if !self.running() {
-            return Ok(handled);
+        if !self.running() || !self.preferences().selective {
+            return Ok(());
         }
         let rules = if self.key.kind == b'F' {
             IgnoreRules::default()
@@ -476,12 +492,6 @@ impl Folder {
             ));
             handled[slot] = true;
         }
-        if !updates.is_empty() {
-            self.record_entries(&mut index, updates, true)?;
-            if refresh_placeholders {
-                self.placeholders(&index, false)?;
-            }
-        }
-        Ok(handled)
+        self.record_entries(&mut index, updates, true)
     }
 }

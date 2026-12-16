@@ -17,11 +17,15 @@ use crate::bencode::{bytes, decode, dict, encode, int, Value};
 use crate::crypto::{random, sha1};
 use crate::daemon::sqlite_store::SqliteStore;
 use crate::tracker::{canonical_address, compact, expand};
+use crate::udp_limits::ResponseBudget;
 use crate::utp::DatagramHandler;
 use crate::wire::PeerId;
 
 type InfoHash = [u8; 20];
 const MAX_NODES: usize = 1024;
+const MAX_NODES_PER_IP: usize = 4;
+const MAX_NODES_PER_BUCKET: usize = 8;
+const MAX_ADVERTISEMENTS_PER_HASH_IP: usize = 4;
 const MAX_HASHES: usize = 4096;
 const MAX_PENDING: usize = 512;
 const TOKEN_EPOCH: Duration = Duration::from_secs(300);
@@ -37,6 +41,7 @@ pub(crate) struct Dht {
     ttl: Duration,
     query_timeout: Duration,
     count: Arc<AtomicUsize>,
+    response_budget: ResponseBudget,
     routing: BTreeMap<SocketAddr, (PeerId, Instant)>,
     peers: BTreeMap<InfoHash, BTreeMap<SocketAddr, Instant>>,
     pending: HashMap<[u8; 8], Pending>,
@@ -55,7 +60,7 @@ struct Persistence {
 
 struct Pending {
     remote: SocketAddr,
-    info: InfoHash,
+    info: Option<InfoHash>,
     sent: Instant,
 }
 
@@ -94,6 +99,7 @@ impl Dht {
             ttl,
             query_timeout,
             count: Arc::new(AtomicUsize::new(0)),
+            response_budget: ResponseBudget::default(),
             routing: BTreeMap::new(),
             peers: BTreeMap::new(),
             pending: HashMap::new(),
@@ -125,11 +131,8 @@ impl Dht {
             .filter(|(address, id)| supported(self.address, *address) && *id != self.node)
             .take(MAX_NODES)
             .collect();
-        self.routing = routing
-            .iter()
-            .map(|(&address, &peer)| (address, (peer, now)))
-            .collect();
-        self.count.store(routing.len(), Ordering::Relaxed);
+        // Recheck disk-supplied hints instead of advertising them as verified.
+        self.bootstrap.extend(routing.keys().copied());
         self.persistence = Some(Persistence {
             volume,
             saved: routing,
@@ -215,7 +218,7 @@ impl Dht {
                 continue;
             };
             match data.data("y") {
-                Ok(b"q") => {
+                Ok(b"q") if self.response_budget.allow(address.ip()) => {
                     let _ = self.request(address, &data, &active, &discovered);
                 }
                 Ok(b"r") => {
@@ -305,7 +308,8 @@ impl Dht {
     fn send(&self, addr: SocketAddr, message: &Value) -> Result<()> {
         let data = encode(message);
         ensure!(data.len() <= 4096, "oversized DHT datagram");
-        self.socket.send_to(&data, addr)?;
+        let target = crate::utp::wire_target(self.address, addr);
+        self.socket.send_to(&data, target)?;
         Ok(())
     }
 
@@ -352,7 +356,30 @@ impl Dht {
                 tx,
                 Pending {
                     remote: addr,
-                    info: hash,
+                    info: Some(hash),
+                    sent: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn validate_contact(&mut self, address: SocketAddr) {
+        if self.routing.contains_key(&address)
+            || self.pending.len() >= MAX_PENDING
+            || self.pending.values().any(|query| query.remote == address)
+        {
+            return;
+        }
+        let ticket = random::<8>();
+        if self.pending.contains_key(&ticket) {
+            return;
+        }
+        if self.command(address, &ticket, "ping", dict([])).is_ok() {
+            self.pending.insert(
+                ticket,
+                Pending {
+                    remote: address,
+                    info: None,
                     sent: Instant::now(),
                 },
             );
@@ -360,9 +387,24 @@ impl Dht {
     }
 
     fn know(&mut self, address: SocketAddr, id: PeerId) {
-        if id != self.node
-            && !address.ip().is_unspecified()
-            && !address.ip().is_multicast()
+        if id == self.node || address.ip().is_unspecified() || address.ip().is_multicast() {
+            return;
+        }
+        let bucket = bucket_index(self.node, id);
+        let mut same_ip = 0;
+        let mut same_bucket = 0;
+        for (&remote, &(node, _)) in &self.routing {
+            if remote == address {
+                continue;
+            }
+            if node == id {
+                return;
+            }
+            same_ip += usize::from(remote.ip() == address.ip());
+            same_bucket += usize::from(bucket_index(self.node, node) == bucket);
+        }
+        if same_ip < MAX_NODES_PER_IP
+            && same_bucket < MAX_NODES_PER_BUCKET
             && (self.routing.len() < MAX_NODES || self.routing.contains_key(&address))
         {
             self.routing.insert(address, (id, Instant::now()));
@@ -394,7 +436,8 @@ impl Dht {
         let tx = data.data("t")?;
         ensure!(!tx.is_empty() && tx.len() <= 32, "invalid DHT transaction");
         let args = data.field("a")?;
-        self.know(address, args.data("id")?.try_into()?);
+        let _: PeerId = args.data("id")?.try_into()?;
+        self.validate_contact(address);
         let mut result = dict([("id", bytes(self.node))]);
         match data.data("q")? {
             b"ping" => {}
@@ -459,7 +502,13 @@ impl Dht {
                 let peer = SocketAddr::new(address.ip(), port);
                 if self.peers.len() < MAX_HASHES || self.peers.contains_key(&hash) {
                     let peers = self.peers.entry(hash).or_default();
-                    if peers.len() < 64 || peers.contains_key(&peer) {
+                    let same_ip = peers
+                        .keys()
+                        .filter(|stored| stored.ip() == peer.ip())
+                        .count();
+                    if peers.contains_key(&peer)
+                        || peers.len() < 64 && same_ip < MAX_ADVERTISEMENTS_PER_HASH_IP
+                    {
                         peers.insert(peer, Instant::now());
                     }
                 }
@@ -496,17 +545,16 @@ impl Dht {
         discovered: &impl Fn(InfoHash, SocketAddr),
     ) -> Result<()> {
         let ticket: [u8; 8] = data.data("t")?.try_into()?;
-        let Some(pending) = self
-            .pending
-            .get(&ticket)
-            .filter(|pending| pending.remote == address)
-        else {
+        let Some(pending) = self.pending.get(&ticket).filter(|pending| {
+            pending.remote == address && pending.sent.elapsed() < self.query_timeout
+        }) else {
             return Ok(());
         };
         let info = pending.info;
         let response = data.field("r")?;
         self.know(address, response.data("id")?.try_into()?);
         self.pending.remove(&ticket);
+        let Some(info) = info else { return Ok(()) };
         if !active.contains(&info) {
             return Ok(());
         }
@@ -557,4 +605,26 @@ fn token(key: &[u8; 32], addr: SocketAddr) -> [u8; 20] {
 
 fn distance(a: PeerId, b: PeerId) -> PeerId {
     std::array::from_fn(|index| a[index] ^ b[index])
+}
+
+fn bucket_index(own: PeerId, other: PeerId) -> usize {
+    distance(own, other)
+        .iter()
+        .enumerate()
+        .find_map(|(byte, &value)| (value != 0).then(|| byte * 8 + value.leading_zeros() as usize))
+        .unwrap_or(160)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xor_buckets_partition_routing_ids_by_leading_differing_bit() {
+        assert_eq!(bucket_index([0; 20], [0; 20]), 160);
+        assert_eq!(bucket_index([0; 20], [128; 20]), 0);
+        let mut neighbor = [0; 20];
+        neighbor[19] = 1;
+        assert_eq!(bucket_index([0; 20], neighbor), 159);
+    }
 }

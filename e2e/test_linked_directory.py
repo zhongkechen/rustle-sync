@@ -31,7 +31,7 @@ class LinkedDirectoryTests(DaemonTestCase):
             "force": True, "searchlan": False,
         })
 
-    @requires_version("rustle", feature="devices")
+    @requires_version("v3", feature="devices")
     def test_linked_folder_preserves_existing_local_directory(self):
         follower = self.start_node("follower")
         occupied = follower.root / "Reports"
@@ -53,7 +53,7 @@ class LinkedDirectoryTests(DaemonTestCase):
         self.assertEqual(note.read_bytes(), b"local fixture note")
         self.assertFalse((owner.share / note.name).exists())
 
-    @requires_version("rustle", feature="devices")
+    @requires_version("v3", feature="devices")
     def test_linked_folder_stays_disconnected_with_overlapping_advanced_root(self):
         follower = self.start_node("follower")
         advanced = follower.root / "advanced-fixture"

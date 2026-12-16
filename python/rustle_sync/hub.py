@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import signal
 import socket
+import socketserver
 from threading import Event, Thread
 
 from .daemon import endpoint
@@ -77,7 +78,10 @@ class SyncConfServer(ThreadingHTTPServer):
         if self.address_family == socket.AF_INET6 and self.server_address[0] in ("::", ""):
             with suppress(OSError):
                 self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
     @property
     def port(self) -> int:

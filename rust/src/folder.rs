@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, Permissions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -91,7 +91,7 @@ pub(crate) fn open_share_file(root: &Path, path: &[Vec<u8>]) -> Result<File> {
     directory.open_file(name)
 }
 
-fn share_file_status(root: &Path, path: &[Vec<u8>]) -> Result<Option<Metadata>> {
+fn share_file_status(root: &Path, path: &[Vec<u8>]) -> Result<Option<EntryMeta>> {
     let (directory, name) = share_file_location(root, path)?;
     directory.status(name)
 }
@@ -108,17 +108,70 @@ pub(crate) struct Stamp {
     ctime_ns: i64,
 }
 
-pub(crate) fn stamp(status: &Metadata) -> Stamp {
-    Stamp {
-        size: status.size(),
-        dev: status.dev(),
-        ino: status.ino(),
-        mode: status.mode(),
-        mtime: status.mtime(),
-        mtime_ns: status.mtime_nsec(),
-        ctime: status.ctime(),
-        ctime_ns: status.ctime_nsec(),
+pub(crate) struct EntryMeta(unix::Stat);
+
+impl EntryMeta {
+    pub(crate) fn is_file(&self) -> bool {
+        (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32
     }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+    }
+
+    pub(crate) fn is_symlink(&self) -> bool {
+        (self.0.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFLNK as u32
+    }
+
+    pub(crate) fn mode(&self) -> u32 {
+        self.0.st_mode as u32
+    }
+
+    pub(crate) fn mtime(&self) -> i64 {
+        self.0.st_mtime as i64
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.0.st_size as u64
+    }
+}
+
+pub(crate) trait MetadataLike {
+    fn to_stamp(&self) -> Stamp;
+}
+
+impl MetadataLike for Metadata {
+    fn to_stamp(&self) -> Stamp {
+        Stamp {
+            size: self.size(),
+            dev: self.dev(),
+            ino: self.ino(),
+            mode: self.mode(),
+            mtime: self.mtime(),
+            mtime_ns: self.mtime_nsec(),
+            ctime: self.ctime(),
+            ctime_ns: self.ctime_nsec(),
+        }
+    }
+}
+
+impl MetadataLike for EntryMeta {
+    fn to_stamp(&self) -> Stamp {
+        Stamp {
+            size: self.0.st_size as u64,
+            dev: self.0.st_dev as u64,
+            ino: self.0.st_ino as u64,
+            mode: self.0.st_mode as u32,
+            mtime: self.0.st_mtime as i64,
+            mtime_ns: self.0.st_mtime_nsec as i64,
+            ctime: self.0.st_ctime as i64,
+            ctime_ns: self.0.st_ctime_nsec as i64,
+        }
+    }
+}
+
+pub(crate) fn stamp(status: &impl MetadataLike) -> Stamp {
+    status.to_stamp()
 }
 
 impl Stamp {
@@ -546,6 +599,9 @@ pub(super) struct PlaceholderState {
     pub(super) ignore_digest: Option<[u8; 20]>,
 }
 
+// Bound peer metadata work per index critical section and SQLite transaction.
+const INDEX_IMPORT_BATCH: usize = 128;
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -686,7 +742,7 @@ impl Folder {
     pub(crate) fn inspect_import_path(
         &self,
         path: &RelativePath,
-    ) -> Result<Option<(Metadata, Option<Vec<u8>>)>> {
+    ) -> Result<Option<(EntryMeta, Option<Vec<u8>>)>> {
         let (parent, name) = match self.parent(path, false) {
             Ok(location) => location,
             Err(error) if missing_parent(&error) => return Ok(None),
@@ -696,11 +752,7 @@ impl Folder {
             .status(name)?
             .map(|status| -> Result<_> {
                 let target = if status.is_symlink() {
-                    Some(
-                        fs::read_link(parent.path(name))?
-                            .into_os_string()
-                            .into_vec(),
-                    )
+                    Some(parent.read_link(name)?)
                 } else {
                     None
                 };
@@ -1142,7 +1194,7 @@ impl Folder {
         record: &Record,
         parent: &OpenDirectory,
         name: &[u8],
-        status: &Metadata,
+        status: &EntryMeta,
     ) -> Result<bool> {
         let Some(prior) = record.stamp else {
             return Ok(false);
@@ -1156,9 +1208,7 @@ impl Folder {
             if logical.num("type")? != 3 {
                 return Ok(false);
             }
-            return Ok(
-                fs::read_link(parent.path(name))?.as_os_str().as_bytes() == logical.data("link")?
-            );
+            return Ok(parent.read_link(name)? == logical.data("link")?);
         }
         if status.is_dir() {
             return Ok(
@@ -1259,7 +1309,7 @@ impl Folder {
         };
         if (!read_only || initial.is_some() && !self.preferences().overwrite)
             && !matches_expected
-            && !status.as_ref().is_some_and(Metadata::is_dir)
+            && !status.as_ref().is_some_and(EntryMeta::is_dir)
         {
             return Ok(None);
         }
@@ -1345,9 +1395,7 @@ impl Folder {
         cache: &Pieces,
     ) -> Result<()> {
         let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rustle-sync-")
-            .tempfile_in(opened_parent.proc_path())?;
+        let mut temporary = opened_parent.create_temp(".rustle-sync-")?;
         crate::transfer::assemble(
             cache,
             &plan.entry,
@@ -1379,9 +1427,9 @@ impl Folder {
             }
         }
         if plan.initial.is_some() {
-            temporary.persist(parent.path(name))?;
+            temporary.persist(&parent, name)?;
         } else {
-            temporary.persist_noclobber(parent.path(name))?;
+            temporary.persist_noclobber(&parent, name)?;
         }
         let committed = parent.status(name)?.as_ref().map(stamp);
         self.record(&mut index, plan, committed, Some(info))
@@ -1413,6 +1461,81 @@ impl Folder {
             )],
             true,
         )
+    }
+
+    /// Consume a prefix of already verified tombstones whose files are absent.
+    /// An actual filesystem deletion, duplicate path or per-entry error stays on
+    /// the ordered single-entry path. No lock spans more than one batch.
+    pub(crate) fn apply_absent_tombstones<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<usize> {
+        if self.stored.is_none() {
+            return Ok(0);
+        }
+        let mut index = self.index.lock().unwrap();
+        let mut changes = Vec::new();
+        let mut paths = BTreeSet::new();
+        let mut affected = Vec::new();
+        let mut consumed = 0;
+        let mut rules = None;
+        for entry in entries.into_iter().take(INDEX_IMPORT_BATCH) {
+            let logical = self.key.logical(entry.field("main")?)?;
+            let path = read_path(logical.field("path")?)?;
+            if logical.num("state")? != 2
+                || logical.num("type")? == 5
+                || path
+                    .last()
+                    .is_some_and(|part| part.ends_with(selective::SUFFIX))
+            {
+                break;
+            }
+            let Ok(wire) = entry_path(entry, &self.key) else {
+                break;
+            };
+            if !paths.insert(wire) {
+                break;
+            }
+            if rules.is_none() {
+                let Ok(root) = OpenDirectory::root(&self.root) else {
+                    break;
+                };
+                rules = if self.key.kind == b'F' {
+                    Some(IgnoreRules::default())
+                } else {
+                    IgnoreRules::read(&root).ok()
+                };
+                if rules.is_none() {
+                    break;
+                }
+            }
+            match self.plan_with_rules(entry, &index, rules.as_ref()) {
+                Ok(None) => {}
+                Ok(Some(plan)) if plan.initial.is_none() => {
+                    affected.push(plan.disk_path);
+                    changes.push((
+                        plan.wire_path,
+                        Record {
+                            entry: plan.entry,
+                            stamp: None,
+                            attribute_stamp: None,
+                            info: None,
+                        },
+                    ));
+                }
+                // Let the ordinary apply path handle this entry next, but
+                // persist the earlier prefix in its original order first.
+                _ => break,
+            }
+            consumed += 1;
+        }
+        self.record_entries(&mut index, changes, true)?;
+        for path in affected {
+            // The file is absent and its signed record is now a tombstone.
+            // Only its owned placeholder needs to be removed.
+            self.remove_deleted_placeholder(&path);
+        }
+        Ok(consumed)
     }
 
     pub(crate) fn reset_directory_time(&self, entry: &Value) -> Result<()> {
@@ -1493,7 +1616,7 @@ impl Folder {
             let child = parent.child(name, true)?;
             metadata(&child.0, &plan.logical, true)?;
         } else {
-            if status.as_ref().is_some_and(Metadata::is_dir) {
+            if status.as_ref().is_some_and(EntryMeta::is_dir) {
                 unix::unlinkat(&parent.0, name_os, unix::AtFlags::REMOVEDIR)?;
             }
             if kind == 3 {
@@ -1504,7 +1627,7 @@ impl Folder {
                     &staged,
                 )?;
                 let renamed =
-                    if plan.initial.is_none() || status.as_ref().is_some_and(Metadata::is_dir) {
+                    if plan.initial.is_none() || status.as_ref().is_some_and(EntryMeta::is_dir) {
                         unix::renameat_with(
                             &parent.0,
                             &staged,
@@ -1520,15 +1643,13 @@ impl Folder {
                     return Err(error.into());
                 }
             } else {
-                let temporary = tempfile::Builder::new()
-                    .prefix(".rustle-sync-")
-                    .tempfile_in(parent.proc_path())?;
+                let temporary = parent.create_temp(".rustle-sync-")?;
                 metadata(temporary.as_file(), &plan.logical, false)?;
                 temporary.as_file().sync_all()?;
                 if plan.initial.is_some() {
-                    temporary.persist(parent.path(name))?;
+                    temporary.persist(&parent, name)?;
                 } else {
-                    temporary.persist_noclobber(parent.path(name))?;
+                    temporary.persist_noclobber(&parent, name)?;
                 }
             }
         }
@@ -1634,6 +1755,18 @@ impl OpenDirectory {
         ))
     }
 
+    pub(crate) fn reserve_private_child(&self, name: &[u8]) -> Result<bool> {
+        match unix::mkdirat(
+            &self.0,
+            OsStr::from_bytes(name),
+            Mode::from_bits_truncate(0o700),
+        ) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::EXIST) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn open_file(&self, name: &[u8]) -> Result<File> {
         let file = File::from(unix::openat(
             &self.0,
@@ -1645,21 +1778,166 @@ impl OpenDirectory {
         Ok(file)
     }
 
-    // The descriptor pins the directory while the caller inspects an entry
-    // or stages an atomic file replacement on the same filesystem.
-    pub(crate) fn proc_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    pub(crate) fn read_dir(&self) -> Result<Vec<Vec<u8>>> {
+        let fd = unix::openat(
+            &self.0,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut names = Vec::new();
+        for entry in unix::Dir::new(fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(name.to_vec());
+            }
+        }
+        Ok(names)
     }
 
-    pub(crate) fn path(&self, name: &[u8]) -> PathBuf {
-        self.proc_path().join(OsStr::from_bytes(name))
-    }
-
-    fn status(&self, name: &[u8]) -> Result<Option<Metadata>> {
-        match fs::symlink_metadata(self.path(name)) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+    pub(crate) fn status(&self, name: &[u8]) -> Result<Option<EntryMeta>> {
+        match unix::statat(
+            &self.0,
+            OsStr::from_bytes(name),
+            unix::AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => Ok(Some(EntryMeta(stat))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn read_link(&self, name: &[u8]) -> Result<Vec<u8>> {
+        Ok(unix::readlinkat(&self.0, OsStr::from_bytes(name), Vec::new())?.into_bytes())
+    }
+
+    pub(crate) fn remove_file(&self, name: &[u8]) -> Result<()> {
+        unix::unlinkat(&self.0, OsStr::from_bytes(name), unix::AtFlags::empty())?;
+        Ok(())
+    }
+
+    pub(crate) fn create_temp(&self, prefix: &str) -> Result<DirTempFile> {
+        let dir = self.0.try_clone()?.into();
+        for _ in 0..16 {
+            let name = OsString::from(format!("{prefix}{}.tmp", hex::encode(random::<12>())));
+            match unix::openat(
+                &self.0,
+                &name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(fd) => {
+                    return Ok(DirTempFile {
+                        dir,
+                        name,
+                        file: Some(File::from(fd)),
+                        persisted: false,
+                    });
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!("could not create temporary file in directory")
+    }
+
+    pub(crate) fn save(&self, name: &[u8], value: &[u8]) -> Result<()> {
+        let mut temporary = self.create_temp(".rustle-sync-")?;
+        temporary.write_all(value)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(self, name)?;
+        self.0.sync_all()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DirPersistError {
+    pub(crate) file: DirTempFile,
+    pub(crate) error: io::Error,
+}
+
+impl std::fmt::Display for DirPersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to persist temporary file: {}", self.error)
+    }
+}
+
+impl std::error::Error for DirPersistError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DirTempFile {
+    dir: OwnedFd,
+    name: OsString,
+    file: Option<File>,
+    persisted: bool,
+}
+
+impl DirTempFile {
+    pub(crate) fn as_file(&self) -> &File {
+        self.file.as_ref().expect("temporary file active")
+    }
+
+    pub(crate) fn as_file_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("temporary file active")
+    }
+
+    pub(crate) fn persist(mut self, target_dir: &OpenDirectory, target: &[u8]) -> Result<File> {
+        unix::renameat(
+            &self.dir,
+            &self.name,
+            &target_dir.0,
+            OsStr::from_bytes(target),
+        )?;
+        self.persisted = true;
+        Ok(self.file.take().expect("temporary file active"))
+    }
+
+    pub(crate) fn persist_noclobber(
+        mut self,
+        target_dir: &OpenDirectory,
+        target: &[u8],
+    ) -> std::result::Result<File, DirPersistError> {
+        let target = OsStr::from_bytes(target);
+        match unix::linkat(
+            &self.dir,
+            &self.name,
+            &target_dir.0,
+            target,
+            unix::AtFlags::empty(),
+        ) {
+            Ok(()) => {
+                let _ = unix::unlinkat(&self.dir, &self.name, unix::AtFlags::empty());
+                self.persisted = true;
+                Ok(self.file.take().expect("temporary file active"))
+            }
+            Err(error) => Err(DirPersistError {
+                file: self,
+                error: io::Error::from(error),
+            }),
+        }
+    }
+}
+
+impl Write for DirTempFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.as_file_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.as_file_mut().flush()
+    }
+}
+
+impl Drop for DirTempFile {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = unix::unlinkat(&self.dir, &self.name, unix::AtFlags::empty());
         }
     }
 }
@@ -1680,8 +1958,8 @@ pub(crate) fn safe_share_symlink(root: &Path, link: &[Vec<u8>], target: &[u8]) -
                 return Ok(true); // A dangling target is safe if its known prefix is confined.
             };
             if status.is_symlink() {
-                let next = fs::read_link(directory.path(name))?;
-                let Some(mut next) = link_destination(current, next.as_os_str().as_bytes()) else {
+                let next = directory.read_link(name)?;
+                let Some(mut next) = link_destination(current, &next) else {
                     return Ok(false);
                 };
                 next.extend_from_slice(&wanted[index + 1..]);
@@ -1716,8 +1994,7 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn walk(&mut self, dir: &OpenDirectory, prefix: &mut RelativePath) -> Result<()> {
-        for item in fs::read_dir(dir.proc_path())? {
-            let name = item?.file_name().into_vec();
+        for name in dir.read_dir()? {
             if !visible_name(&name) {
                 continue;
             }
@@ -1783,7 +2060,7 @@ impl Scan<'_> {
         self.folder.version(&mut main, previous, status.mtime())?;
         let mut info = None;
         if status.is_symlink() {
-            let target = fs::read_link(dir.path(name))?.into_os_string().into_vec();
+            let target = dir.read_link(name)?;
             if !matches!(
                 safe_share_symlink(&self.folder.root, path, &target),
                 Ok(true)
@@ -2172,6 +2449,197 @@ mod version_order_tests {
         fs::remove_dir(&marker)?;
         folder.scan()?;
         assert_eq!(fs::read(&marker)?, contents);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_batch_tests {
+    use super::*;
+    use crate::daemon::sqlite_store::{FileRow, SqliteStore};
+    use rusqlite::Connection;
+
+    fn sign_file(key: &ShareKey, n: usize, state: usize) -> Result<Value> {
+        key.sign(dict([
+            (
+                "path",
+                path_value(&vec![format!("entry-{n:04}").into_bytes()]),
+            ),
+            ("owner", bytes([3; 20])),
+            ("time", int(state)),
+            ("type", int(1)),
+            ("state", int(state)),
+            ("size", int(0)),
+            ("perm", int(0o644)),
+        ]))
+    }
+
+    #[test]
+    fn unselected_index_import_commits_bounded_batches_and_retries_after_restart() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let owner = ShareKey::generate(Some(2), None)?;
+        let open = || {
+            Folder::new_stored(
+                share.path().into(),
+                ShareKey::parse(&owner.read_key())?,
+                [7; 20],
+                false,
+                Preferences {
+                    selective: true,
+                    placeholders: true,
+                    ..Preferences::default()
+                },
+                stored.clone(),
+            )
+        };
+        let receiver = open()?;
+        let public = owner.signer.as_ref().unwrap().verifying_key();
+        receiver.remember_public(public.as_bytes())?;
+        let entries = (0..260)
+            .map(|n| sign_file(&owner, n, 1))
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &entries {
+            receiver.key.verify_entry(Some(&public), entry)?;
+        }
+        let inputs: Vec<_> = entries.iter().collect();
+        let sqlite = SqliteStore::open(state.path())?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_batch BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'entry-0129'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )?;
+        assert!(receiver.index_unselected_batch(&inputs, true).is_err());
+        assert_eq!(sqlite.files("test")?.len(), 128);
+        assert_eq!(receiver.index.lock().unwrap().entries.len(), 128);
+        assert!(!share.path().join("entry-0128.rsls").exists());
+        drop(receiver);
+
+        db.execute_batch("DROP TRIGGER fail_batch")?;
+        let receiver = open()?;
+        receiver.index_unselected_batch(&inputs, true)?;
+        receiver.refresh_markers_if_needed()?;
+        assert_eq!(sqlite.files("test")?.len(), entries.len());
+        assert!(share.path().join("entry-0000.rsls").is_file());
+        assert!(share.path().join("entry-0259.rsls").is_file());
+        drop(receiver);
+
+        let reopened = open()?;
+        let index = reopened.index.lock().unwrap();
+        for (actual, expected) in index.entries.values().zip(&entries) {
+            assert_eq!(actual.entry.field("main")?, expected.field("main")?);
+            assert_eq!(actual.entry.data("sig")?, expected.data("sig")?);
+        }
+        assert_eq!(index.entries.len(), entries.len());
+        Ok(())
+    }
+
+    #[test]
+    fn absent_tombstones_commit_a_bounded_prefix_and_retry_after_failed_batch() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let owner = ShareKey::generate(Some(2), None)?;
+        let open = || {
+            Folder::new_stored(
+                share.path().into(),
+                ShareKey::parse(&owner.read_key())?,
+                [7; 20],
+                false,
+                Preferences {
+                    selective: true,
+                    placeholders: true,
+                    ..Preferences::default()
+                },
+                stored.clone(),
+            )
+        };
+        let receiver = open()?;
+        let public = owner.signer.as_ref().unwrap().verifying_key();
+        receiver.remember_public(public.as_bytes())?;
+        let entries = (0..260)
+            .map(|n| sign_file(&owner, n, 2))
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &entries {
+            receiver.key.verify_entry(Some(&public), entry)?;
+        }
+        // Persist a live unselected file to create a real owned placeholder.
+        assert_eq!(
+            receiver.index_unselected_batch(&[&sign_file(&owner, 128, 1)?], true)?,
+            vec![true]
+        );
+        let sqlite = SqliteStore::open(state.path())?;
+        for n in [0, 128, 999] {
+            let name = format!("entry-{n:04}");
+            sqlite.put_partial(
+                "test",
+                &FileRow {
+                    path: name.into_bytes(),
+                    entry: encode(&sign_file(&owner, n, 1)?),
+                    stamp: None,
+                    info: Some(vec![0]),
+                },
+            )?;
+        }
+        let marker = share.path().join("entry-0128.rsls");
+        assert!(marker.is_file());
+        assert_eq!(receiver.apply_absent_tombstones(&entries)?, 128);
+        assert_eq!(sqlite.files("test")?.len(), 129);
+        assert!(sqlite.partial_entry("test", b"entry-0000")?.is_none());
+
+        db.execute_batch(
+            "CREATE TRIGGER fail_batch BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'entry-0129'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )?;
+        assert!(receiver.apply_absent_tombstones(&entries[128..]).is_err());
+        assert_eq!(sqlite.files("test")?.len(), 129);
+        assert_eq!(
+            receiver.index.lock().unwrap().entries[&vec![b"entry-0128".to_vec()]]
+                .entry
+                .data("sig")?,
+            sign_file(&owner, 128, 1)?.data("sig")?,
+        );
+        assert!(sqlite.partial_entry("test", b"entry-0128")?.is_some());
+        assert!(marker.is_file());
+        drop(receiver);
+
+        db.execute_batch("DROP TRIGGER fail_batch")?;
+        let receiver = open()?;
+        // Retry the whole manifest. Already durable tombstones are skipped.
+        let mut offset = 0;
+        while offset < entries.len() {
+            let consumed = receiver.apply_absent_tombstones(&entries[offset..])?;
+            assert!((1..=128).contains(&consumed));
+            offset += consumed;
+        }
+        assert!(sqlite.partial_entry("test", b"entry-0128")?.is_none());
+        assert!(sqlite.partial_entry("test", b"entry-0999")?.is_some());
+        assert!(!marker.exists());
+        drop(receiver);
+        let reopened = open()?;
+        let signed: Vec<_> = reopened
+            .index
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .map(|r| r.entry.clone())
+            .collect();
+        assert_eq!(signed, entries);
         Ok(())
     }
 }

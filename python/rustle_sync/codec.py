@@ -42,28 +42,39 @@ def encode(value):
     return b"d" + b"".join(encode(key) + encode(value[key]) for key in sorted(value)) + b"e"
 
 
-def decode_prefix(data):
+MAX_DECODED_NODES = 256 * 1024
+
+
+def decode_prefix(data, *, max_nodes=MAX_DECODED_NODES):
+    nodes = max_nodes
+
     def parse(pos, depth=0):
+        nonlocal nodes
         if pos >= len(data) or depth > 32:
             raise ValueError("Incomplete or deeply nested bencode value")
+        nodes -= 1
+        if nodes < 0:
+            raise ValueError("Bencode node limit exceeded")
         tag = data[pos:pos + 1]
         if tag == b"i":
             end = data.index(b"e", pos + 1)
             return int(data[pos + 1:end]), end + 1
-        if tag in (b"l", b"d"):
-            seq = []
+        if tag == b"l":
+            items = []
             pos += 1
             while data[pos:pos + 1] != b"e":
-                value, pos = parse(pos, depth + 1)
-                seq.append(value)
-            if tag == b"l":
-                return seq, pos + 1
-            keys = seq[::2]
-            if len(seq) % 2 or any(not isinstance(key, bytes) for key in keys):
-                raise ValueError("Invalid bencode dictionary")
-            if len(set(keys)) != len(keys):
-                raise ValueError("Duplicate bencode dictionary key")
-            return dict(zip(keys, seq[1::2])), pos + 1
+                item, pos = parse(pos, depth + 1)
+                items.append(item)
+            return items, pos + 1
+        if tag == b"d":
+            fields = {}
+            pos += 1
+            while data[pos:pos + 1] != b"e":
+                key, pos = parse(pos, depth + 1)
+                if not isinstance(key, bytes) or key in fields:
+                    raise ValueError("Invalid or duplicate bencode dictionary key")
+                fields[key], pos = parse(pos, depth + 1)
+            return fields, pos + 1
         if not tag.isdigit():
             raise ValueError("Invalid bencode tag")
         delimiter = data.index(b":", pos, pos + 12)

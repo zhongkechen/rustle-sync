@@ -5,7 +5,6 @@
 from contextlib import closing
 import json
 import sqlite3
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from client_adapters import LOOPBACK
@@ -16,7 +15,7 @@ from sync_scenarios import wait_for
 
 
 class AdvancedInviteConfigTests(DaemonTestCase):
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_invite_preserves_folder_config_after_restart(self):
         node = self.start_node("invite-owner")
         identity = node.http("GET", "client")["peerid"]
@@ -33,11 +32,12 @@ class AdvancedInviteConfigTests(DaemonTestCase):
                 [(raw,)] = db.execute("SELECT config FROM folders WHERE id=?", (fid,))
                 return json.loads(raw)
 
-        # Take the baseline after the scanner records the writable root, not
-        # while a normal first scan can still write observation state.
-        root = Path(folder_config()["path"]).stat()
-        wait_for("initial writable root identity to persist", 15,
-                 lambda: folder_config().get("root_identity") == [root.st_dev, root.st_ino])
+        # The first writable scan binds the root after registration. Take
+        # the baseline only once that independent state update has settled.
+        root = node.share.stat()
+        expected_root = [root.st_dev, root.st_ino]
+        wait_for("writable share root to be bound", 15,
+                 lambda: folder_config().get("root_identity") == expected_root)
         original = folder_config()
         self.assertEqual(original["name"], "Custom owner display name")
         self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])
@@ -48,6 +48,7 @@ class AdvancedInviteConfigTests(DaemonTestCase):
             self.assertEqual(node.http("GET", "client")["peerid"], identity)
             [share] = node.http("GET", "advanced")["shares"]
             self.assertEqual(share["name"], original["name"])
+            self.assertEqual(folder_config(), original, "restart rewrote folder configuration")
             link = node.control("advanced_invite", id=fid)["invite"]
             self.assertEqual(parse_qs(urlsplit(link).fragment)["f"], [original["name"]])
             hosts = node.http("GET", f"folders/{fid}/knownhosts")["knownhosts"]
