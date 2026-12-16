@@ -270,10 +270,10 @@ class RecoveryTests(DaemonTestCase):
         replica = self.start_node("ciphertext")
         payloads = {"private.txt": b"plaintext marker used in the test\n", "nested/empty.txt": b"",
                     "nested/资料.bin": shake_256(b"encrypted replica").digest(2 * 1024 * 1024 + 19)}
+        owner = source.control("share_create", path=str(source.share), force=True,
+                               encrypted=True, searchlan=False)
         for name, payload in payloads.items():
             write(source, name, payload)
-        owner = source.http("POST", "folders", {"path": str(source.share), "force": True,
-                                               "encrypted": True, "searchlan": False})
         replica_folder = replica.http("POST", "folders", {"path": str(replica.share),
                                                          "secret": owner["encryptsecret"], "searchlan": False})
         self.assertEqual(replica_folder["secrettype"], "F")
@@ -313,10 +313,8 @@ class RecoveryTests(DaemonTestCase):
         delayed = "nested/offline-update.bin"
         payloads[delayed] = shake_256(b"offline replica update").digest(2 * 1024 * 1024 + 29)
         write(source, delayed, payloads[delayed])
-        wait_for("writer to advertise the offline update", 20, lambda: any(
-            entry["path"] == delayed
-            for entry in source.http("GET", f"folders/{owner['id']}/files")["files"]
-        ))
+        wait_for("writer to advertise the offline update", 20,
+                 lambda: source.control("share_ready", id=owner["id"], name=delayed))
         replica.start(10)
         encrypted_sizes = sorted(len(data) for data in payloads.values())
         wait_for("restarted F endpoint to commit the offline update", 25, complete)

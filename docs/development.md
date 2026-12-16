@@ -111,6 +111,8 @@ additional reader use `--peer-adapter`. The LAN and TCP tracker discovery workfl
 use `--peer-adapter` for the sender and `--target-adapter` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer-adapter` receiver.
 
+Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
+
 Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.
 
 Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. The local contract cases require the endpoint under test to expose the specified Rustle Sync storage or management interface, regardless of profile. Endpoint selection is independent of profile. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
@@ -229,12 +231,19 @@ Select trusted adapter classes using `--target-adapter module:Class` and
 Quote paths containing spaces; they are passed as one path, not parsed as a shell command. Modules outside this directory may be put on
 `PYTHONPATH`; import only trusted code.
 
-Adapters subclass `client_adapters.Adapter` and receive the role, case
-directory, allocated ports and adapter-specific options. The runner calls
-`start(timeout)`, `stop()`, `alive()` and `control(action, **fields)`
-in process. Adapters can launch actual client daemons and may expose
-`cli_command(options, *args)` for tests that operate on the client CLI.
-Unsupported selected operations fail rather than removing tests.
+A peer adapter subclasses `client_adapters.PeerAdapter`. A target adapter
+subclasses `TargetAdapter`, which extends the peer interface with native HTTP,
+CLI, launch arguments and storage. Only the target exposes those interfaces
+to scenarios. The runner wraps every assisting peer in a restricted view,
+including when the same adapter class runs on both sides.
+
+Adapters receive the role, case directory, allocated ports and their own options.
+The peer provides lifecycle methods and semantic actions via
+`control(action, **fields)`: share creation/joining, link creation, rescan,
+publication readiness, device association, file jobs and advanced membership.
+The adapter translates each action into its client's real operations. It does
+not emulate the target's API, invent data, or accept an unscoped request.
+Unsupported selected operations fail; they never remove cases.
 
 | Action | Extra input | Result |
 | --- | --- | --- |
@@ -242,7 +251,7 @@ Unsupported selected operations fail rather than removing tests.
 | `join` | `share_format`, `key` | Join in `share_dir` with the supplied key. Return `{"id":"local-folder-id"}`. |
 | `connect` | Local `id`, `peer_host`, `remote_port` | Persist the address for this share and return `{}`. |
 | `rescan_read_only` | Local `id` | Verify the folder is registered read-only, request a rescan, and return `{}`. |
-| `http` | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `Adapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
+| `http` (target only) | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `TargetAdapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
 
 
 Use disposable identities and generated keys. Never log keys or invitation links.

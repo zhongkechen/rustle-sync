@@ -97,6 +97,8 @@ python3 -m unittest discover -s e2e/tests -v
 
 按节点角色选择命令。命令行用例用 `--target-adapter` 执行 CLI，用 `--peer-adapter` 启动服务端。关联设备和密文副本的重启用例用 `--target-adapter` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer-adapter`。局域网和 TCP Tracker 发现用例以 `--peer-adapter` 发送、`--target-adapter` 接收。REST 和旧版 API 文件传输用例以 `--target-adapter` 发送、`--peer-adapter` 接收。
 
+用例断言只验证 `--target-adapter`（被测端）的行为，`--peer-adapter` 仅用于配合测试，不应添加判断对端是否行为正确的断言。可以通过检查对端共享目录中的文件变化（或未被改写）来观察被测端的出站协议效果，但不要断言对端的管理 HTTP 响应与错误码、重启对端验证其自身持久化、在对端制造本地故障来测试其容错，或校验对端的 Web UI。若协议的双向角色都需要验证（例如拥有者与成员、发送端与接收端），应分别通过由 `--target-adapter` 扮演对应角色的用例覆盖。
+
 档位以**个人版授权**为基准：用例用到的共享和协议能力都须在所选基线版本的个人版授权下可用，再选最早满足要求的档位。只有 2.x 付费 Pro 或试用版提供的功能不计入 `v2`。这是授权差异，不表示 2.x 协议无法实现该功能。检查本地存储、管理 HTTP API、命令行或 Web UI 本身不会提高档位。本地契约用例要求被测端提供规定的 Rustle Sync 存储或管理接口，不因档位而改变。端点选择独立于能力档位。
 
 | 级别 | 本级新增覆盖的能力 |
@@ -155,11 +157,9 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 `--peer-command` 指定路径。`rustle_adapter:RustleAdapter` 必须指定 Rustle Sync
 可执行文件。路径如含空格需加引号，不会被解析为 shell 命令。外部模块可通过 `PYTHONPATH` 加载；只加载可信代码。
 
-适配器继承 `client_adapters.Adapter`，收到角色、用例目录、端口和各自的配置。
-运行器在进程内调用 `start(timeout)`、`stop()`、`alive()` 和
-`control(action, **fields)`。适配器可启动真实守护进程，也可用
-`cli_command(options, *args)` 支持需要运行实际客户端 CLI 的测试。选中的操作
-不受支持时，用例失败而不是从列表中移除。
+对端适配器继承 `client_adapters.PeerAdapter`。目标端继承 `TargetAdapter`，在对端能力的基础上增加原生 HTTP、CLI、启动参数和持久化状态访问。只有目标端向用例开放这些接口。即使两端使用同一个适配器类，运行器也会限制配合端可访问的接口。
+
+适配器收到角色、用例目录、分配的端口和独立配置。对端提供生命周期操作，并通过 `control(action, **fields)` 暴露创建和加入共享、生成链接、重扫、发布就绪、设备关联、文件任务和高级共享等语义动作，由适配器转换为实际客户端操作。不得模拟目标端的 API、编造结果，或在请求归属不明确时执行操作。所选操作不受支持时，用例报错，不从列表中移除。
 
 | 动作 | 附加输入 | 结果 |
 | --- | --- | --- |
@@ -167,7 +167,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 | `join` | `share_format`、`key` | 在 `share_dir` 使用给定密钥加入共享，返回 `{"id":"local-folder-id"}`。 |
 | `connect` | 本地 `id`、`peer_host`、`remote_port` | 持久化该共享的对端地址后返回 `{}`。 |
 | `rescan_read_only` | 本地 `id` | 验证共享登记为只读，触发重扫并返回 `{}`。 |
-| `http` | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`Adapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
+| `http`（仅目标端） | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`TargetAdapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
 
 
 使用临时身份和测试密钥，不要记录密钥或邀请链接。使用 `--logs /private/directory` 检查本地守护进程日志。

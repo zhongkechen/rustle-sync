@@ -16,6 +16,7 @@ CONTRACTS = {
     "lan_discovery_contract": ("v2", "discovery"),
     "placeholder_contract": ("v3", "selective-sync"),
     "link_hub_contract": ("v3", "links"),
+    "link_join_contract": ("v3", "links"),
 }
 
 
