@@ -96,7 +96,6 @@ class AdvancedACLTests(unittest.TestCase):
 
 
     def test_enrollment_denial_envelope_decisions(self):
-        from pathlib import Path
         from rustle_sync.advanced import verified_enrollment_denial
 
         owner = Identity.generate(b"owner")
@@ -106,9 +105,19 @@ class AdvancedACLTests(unittest.TestCase):
         invite = Invitation(share, b"a" * 20)
         authority = DirectAuthority(enrollment.root, owner, b"o" * 20)
         signed = authority.denial(share, sha(invite.secret), applicant.user)
-        cases = Path(__file__).resolve().parents[2] / "rust/src/advanced_denial_cases.tsv"
-        for line in cases.read_text().splitlines():
-            name, message, status, proof, expected = line.split("\t")
+        cases = (
+            ("native", "denied", "-", "valid", "true"),
+            ("compat", "access", "rejected", "valid", "true"),
+            ("unsigned", "access", "rejected", "missing", "error"),
+            ("tampered", "access", "rejected", "invalid", "error"),
+            ("wrong-invite", "access", "rejected", "wrong-invite", "error"),
+            ("wrong-member", "access", "rejected", "wrong-member", "error"),
+            ("wrong-share", "access", "rejected", "wrong-share", "error"),
+            ("pending", "pending", "-", "missing", "false"),
+            ("approved", "access", "approved", "valid", "false"),
+            ("revoked", "access", "revoked", "valid", "false"),
+        )
+        for name, message, status, proof, expected in cases:
             with self.subTest(case=name):
                 response = dict(signed) if proof != "missing" else {}
                 response[b"m"] = message.encode()

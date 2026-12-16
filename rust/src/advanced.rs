@@ -693,44 +693,64 @@ mod tests {
         let share = keccak(root);
         let secret = [b'a'; 20];
         let signed = owner.denial(root, &sha1(&[&secret]), &applicant.user)?;
-        for line in include_str!("advanced_denial_cases.tsv").lines() {
-            let values: Vec<_> = line.split('\t').collect();
-            let [name, message, status, proof, expected] = values.as_slice() else {
-                panic!("invalid test row");
-            };
-            let mut response = if *proof != "missing" {
+        let cases = [
+            ("native", "denied", "-", "valid", "true"),
+            ("compat", "access", "rejected", "valid", "true"),
+            ("unsigned", "access", "rejected", "missing", "error"),
+            ("tampered", "access", "rejected", "invalid", "error"),
+            (
+                "wrong-invite",
+                "access",
+                "rejected",
+                "wrong-invite",
+                "error",
+            ),
+            (
+                "wrong-member",
+                "access",
+                "rejected",
+                "wrong-member",
+                "error",
+            ),
+            ("wrong-share", "access", "rejected", "wrong-share", "error"),
+            ("pending", "pending", "-", "missing", "false"),
+            ("approved", "access", "approved", "valid", "false"),
+            ("revoked", "access", "revoked", "valid", "false"),
+        ];
+        for (name, message, status, proof, expected) in cases {
+            let mut response = if proof != "missing" {
                 signed.clone()
             } else {
                 dict([("m", bytes(b"placeholder"))])
             };
             response.put("m", bytes(message.as_bytes()));
-            if *status != "-" {
+            if status != "-" {
                 response.put("status", bytes(status.as_bytes()));
             }
-            if *proof == "invalid" {
+            if proof == "invalid" {
                 let length = signed.data("signature")?.len();
                 response.put("signature", bytes(&vec![b'x'; length]));
             }
-            let share = if *proof == "wrong-share" {
+            let share = if proof == "wrong-share" {
                 [b'x'; 32]
             } else {
                 share
             };
-            let secret = if *proof == "wrong-invite" {
+            let secret = if proof == "wrong-invite" {
                 [b'b'; 20]
             } else {
                 secret
             };
-            let user = if *proof == "wrong-member" {
+            let user = if proof == "wrong-member" {
                 &owner.user
             } else {
                 &applicant.user
             };
             let outcome = verified_enrollment_denial(&response, &share, &secret, user);
-            if *expected == "error" {
+            if expected == "error" {
                 assert!(outcome.is_err(), "{name}");
             } else {
-                assert_eq!(outcome?, *expected == "true", "{name}");
+                assert_eq!(outcome?, expected == "true", "{name}");
             }
         }
         Ok(())
