@@ -25,6 +25,8 @@ const MODULUS: &str = concat!(
 );
 const GREETING: &[u8] = b"RESSN\0";
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
+const READ_CHUNK: usize = 64 * 1024;
 pub(crate) const VERSION: &[u8] = b"3.1.3";
 
 pub(crate) type ChannelId = [u8; 4];
@@ -157,10 +159,15 @@ fn session_secret(secret: BigUint) -> [u8; 40] {
 }
 
 fn read_exact(stream: &mut Stream, data: &mut [u8]) -> io::Result<()> {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    read_exact_until(stream, data, Instant::now() + IO_TIMEOUT)
+}
+
+fn read_exact_until(stream: &mut Stream, data: &mut [u8], deadline: Instant) -> io::Result<()> {
     let mut remaining = data;
     while !remaining.is_empty() {
-        let timeout = deadline.saturating_duration_since(Instant::now());
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(IO_TIMEOUT);
         if timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -594,7 +601,11 @@ impl Tunnel {
     }
 
     fn read(&mut self, data: &mut [u8]) -> Result<()> {
-        read_exact(&mut self.stream, data)?;
+        self.read_until(data, Instant::now() + IO_TIMEOUT)
+    }
+
+    fn read_until(&mut self, data: &mut [u8], deadline: Instant) -> Result<()> {
+        read_exact_until(&mut self.stream, data, deadline)?;
         if let Some(rx) = &mut self.rx {
             rx.xor(data);
         }
@@ -712,8 +723,9 @@ impl Tunnel {
 
     pub(crate) fn read_record(&mut self, channel: ChannelId) -> Result<Value> {
         let mut data = Vec::new();
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
         for _ in 0..256 {
-            let segment = self.receive()?;
+            let segment = self.receive_before(deadline)?;
             ensure!(
                 segment.op == 3 && segment.channel == channel,
                 "unexpected invitation substream frame"
@@ -738,15 +750,19 @@ impl Tunnel {
     }
 
     pub(crate) fn receive(&mut self) -> Result<MuxFrame> {
+        self.receive_before(Instant::now() + OPERATION_TIMEOUT)
+    }
+
+    pub(crate) fn receive_before(&mut self, deadline: Instant) -> Result<MuxFrame> {
         self.flush()?;
         for _ in 0..64 {
-            self.fill(10)?;
+            self.fill(10, deadline)?;
             let header: [u8; 10] = self.packed[self.position..self.position + 10]
                 .try_into()
                 .unwrap();
             let length = mux_length(&header)?;
             ensure!(header[5] != 6, "nested compressed frame");
-            self.fill(length)?;
+            self.fill(length, deadline)?;
             let start = self.position;
             self.position += length;
             if header[5] != 5 {
@@ -760,20 +776,43 @@ impl Tunnel {
         bail!("too many consecutive tunnel heartbeats")
     }
 
-    fn fill(&mut self, amount: usize) -> Result<()> {
+    fn fill(&mut self, amount: usize, deadline: Instant) -> Result<()> {
         for _ in 0..64 {
+            ensure!(
+                Instant::now() < deadline,
+                "tunnel receive deadline exceeded"
+            );
             if self.packed.len() - self.position >= amount {
                 return Ok(());
             }
             self.packed.drain(..self.position);
             self.position = 0;
             let mut header = [0; 10];
-            self.read(&mut header)?;
-            let mut payload = vec![0; mux_length(&header)? - 10];
-            self.read(&mut payload)?;
+            self.read_until(&mut header, deadline)?;
+            let length = mux_length(&header)?;
+            let mut payload = Vec::new();
+            let mut block = [0; READ_CHUNK];
+            while payload.len() < length - 10 {
+                let size = (length - 10 - payload.len()).min(block.len());
+                self.read_until(&mut block[..size], deadline)?;
+                payload.extend_from_slice(&block[..size]);
+            }
             if header[5] == 6 {
-                self.packed.extend(inflate(&payload)?);
+                let inflated = inflate(&payload)?;
+                ensure!(
+                    !inflated.is_empty(),
+                    "compressed tunnel frame made no progress"
+                );
+                ensure!(
+                    self.packed.len() + inflated.len() <= MAX_RECORD + 10,
+                    "tunnel frame buffer exceeds wire limit"
+                );
+                self.packed.extend(inflated);
             } else {
+                ensure!(
+                    self.packed.len() + length <= MAX_RECORD + 10,
+                    "tunnel frame buffer exceeds wire limit"
+                );
                 self.packed.extend(header);
                 self.packed.extend(payload);
             }
@@ -830,6 +869,11 @@ fn mux_length(header: &[u8; 10]) -> Result<usize> {
     ensure!(
         header[0] == 2 && (10..=MAX_RECORD + 10).contains(&length),
         "invalid multiplexed frame"
+    );
+    ensure!(matches!(header[5], 1..=6), "unknown multiplexed opcode");
+    ensure!(
+        length > 10 || !matches!(header[5], 3 | 6),
+        "multiplexed data frame made no progress"
     );
     Ok(length)
 }

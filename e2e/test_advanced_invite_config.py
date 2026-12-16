@@ -15,7 +15,7 @@ from sync_scenarios import wait_for
 
 
 class AdvancedInviteConfigTests(DaemonTestCase):
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_invite_preserves_folder_config_after_restart(self):
         node = self.start_node("invite-owner")
         identity = node.http("GET", "client")["peerid"]

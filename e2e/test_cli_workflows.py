@@ -45,7 +45,7 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
         daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
@@ -86,7 +86,7 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual((pulled / name).read_bytes(), fixture)
 
 
-    @requires_version("rustle", feature="migration")
+    @requires_version("v2", feature="migration")
     def test_old_daemon_formats_are_rejected_without_rewriting(self):
         for old_format in ("rust-json", "unversioned-sqlite", "future-sqlite"):
             with self.subTest(old_format=old_format):
@@ -115,7 +115,7 @@ class CLIWorkflowTests(DaemonTestCase):
                 if old_format == "rust-json":
                     self.assertFalse(v1.exists())
 
-    @requires_version("rustle", feature="migration")
+    @requires_version("v2", feature="migration")
     def test_migration_persists_device_identity_before_start(self):
         source_id = bytes(range(20))
         for expected in (None, source_id):
@@ -156,7 +156,7 @@ class CLIWorkflowTests(DaemonTestCase):
                     finally:
                         node.stop()
 
-    @requires_version("rustle", feature="migration")
+    @requires_version("v2", feature="migration")
     def test_migrate_stopped_share_then_serve_and_sync_both_directions(self):
         migrated = self.make_node("migrated")
         peer = self.start_node("peer", command=self.peer_command)

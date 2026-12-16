@@ -599,6 +599,9 @@ pub(super) struct PlaceholderState {
     pub(super) ignore_digest: Option<[u8; 20]>,
 }
 
+// Bound peer metadata work per index critical section and SQLite transaction.
+const INDEX_IMPORT_BATCH: usize = 128;
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -1458,6 +1461,81 @@ impl Folder {
             )],
             true,
         )
+    }
+
+    /// Consume a prefix of already verified tombstones whose files are absent.
+    /// An actual filesystem deletion, duplicate path or per-entry error stays on
+    /// the ordered single-entry path. No lock spans more than one batch.
+    pub(crate) fn apply_absent_tombstones<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<usize> {
+        if self.stored.is_none() {
+            return Ok(0);
+        }
+        let mut index = self.index.lock().unwrap();
+        let mut changes = Vec::new();
+        let mut paths = BTreeSet::new();
+        let mut affected = Vec::new();
+        let mut consumed = 0;
+        let mut rules = None;
+        for entry in entries.into_iter().take(INDEX_IMPORT_BATCH) {
+            let logical = self.key.logical(entry.field("main")?)?;
+            let path = read_path(logical.field("path")?)?;
+            if logical.num("state")? != 2
+                || logical.num("type")? == 5
+                || path
+                    .last()
+                    .is_some_and(|part| part.ends_with(selective::SUFFIX))
+            {
+                break;
+            }
+            let Ok(wire) = entry_path(entry, &self.key) else {
+                break;
+            };
+            if !paths.insert(wire) {
+                break;
+            }
+            if rules.is_none() {
+                let Ok(root) = OpenDirectory::root(&self.root) else {
+                    break;
+                };
+                rules = if self.key.kind == b'F' {
+                    Some(IgnoreRules::default())
+                } else {
+                    IgnoreRules::read(&root).ok()
+                };
+                if rules.is_none() {
+                    break;
+                }
+            }
+            match self.plan_with_rules(entry, &index, rules.as_ref()) {
+                Ok(None) => {}
+                Ok(Some(plan)) if plan.initial.is_none() => {
+                    affected.push(plan.disk_path);
+                    changes.push((
+                        plan.wire_path,
+                        Record {
+                            entry: plan.entry,
+                            stamp: None,
+                            attribute_stamp: None,
+                            info: None,
+                        },
+                    ));
+                }
+                // Let the ordinary apply path handle this entry next, but
+                // persist the earlier prefix in its original order first.
+                _ => break,
+            }
+            consumed += 1;
+        }
+        self.record_entries(&mut index, changes, true)?;
+        for path in affected {
+            // The file is absent and its signed record is now a tombstone.
+            // Only its owned placeholder needs to be removed.
+            self.remove_deleted_placeholder(&path);
+        }
+        Ok(consumed)
     }
 
     pub(crate) fn reset_directory_time(&self, entry: &Value) -> Result<()> {
@@ -2371,6 +2449,197 @@ mod version_order_tests {
         fs::remove_dir(&marker)?;
         folder.scan()?;
         assert_eq!(fs::read(&marker)?, contents);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_batch_tests {
+    use super::*;
+    use crate::daemon::sqlite_store::{FileRow, SqliteStore};
+    use rusqlite::Connection;
+
+    fn sign_file(key: &ShareKey, n: usize, state: usize) -> Result<Value> {
+        key.sign(dict([
+            (
+                "path",
+                path_value(&vec![format!("entry-{n:04}").into_bytes()]),
+            ),
+            ("owner", bytes([3; 20])),
+            ("time", int(state)),
+            ("type", int(1)),
+            ("state", int(state)),
+            ("size", int(0)),
+            ("perm", int(0o644)),
+        ]))
+    }
+
+    #[test]
+    fn unselected_index_import_commits_bounded_batches_and_retries_after_restart() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let owner = ShareKey::generate(Some(2), None)?;
+        let open = || {
+            Folder::new_stored(
+                share.path().into(),
+                ShareKey::parse(&owner.read_key())?,
+                [7; 20],
+                false,
+                Preferences {
+                    selective: true,
+                    placeholders: true,
+                    ..Preferences::default()
+                },
+                stored.clone(),
+            )
+        };
+        let receiver = open()?;
+        let public = owner.signer.as_ref().unwrap().verifying_key();
+        receiver.remember_public(public.as_bytes())?;
+        let entries = (0..260)
+            .map(|n| sign_file(&owner, n, 1))
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &entries {
+            receiver.key.verify_entry(Some(&public), entry)?;
+        }
+        let inputs: Vec<_> = entries.iter().collect();
+        let sqlite = SqliteStore::open(state.path())?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_batch BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'entry-0129'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )?;
+        assert!(receiver.index_unselected_batch(&inputs, true).is_err());
+        assert_eq!(sqlite.files("test")?.len(), 128);
+        assert_eq!(receiver.index.lock().unwrap().entries.len(), 128);
+        assert!(!share.path().join("entry-0128.rsls").exists());
+        drop(receiver);
+
+        db.execute_batch("DROP TRIGGER fail_batch")?;
+        let receiver = open()?;
+        receiver.index_unselected_batch(&inputs, true)?;
+        receiver.refresh_markers_if_needed()?;
+        assert_eq!(sqlite.files("test")?.len(), entries.len());
+        assert!(share.path().join("entry-0000.rsls").is_file());
+        assert!(share.path().join("entry-0259.rsls").is_file());
+        drop(receiver);
+
+        let reopened = open()?;
+        let index = reopened.index.lock().unwrap();
+        for (actual, expected) in index.entries.values().zip(&entries) {
+            assert_eq!(actual.entry.field("main")?, expected.field("main")?);
+            assert_eq!(actual.entry.data("sig")?, expected.data("sig")?);
+        }
+        assert_eq!(index.entries.len(), entries.len());
+        Ok(())
+    }
+
+    #[test]
+    fn absent_tombstones_commit_a_bounded_prefix_and_retry_after_failed_batch() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let owner = ShareKey::generate(Some(2), None)?;
+        let open = || {
+            Folder::new_stored(
+                share.path().into(),
+                ShareKey::parse(&owner.read_key())?,
+                [7; 20],
+                false,
+                Preferences {
+                    selective: true,
+                    placeholders: true,
+                    ..Preferences::default()
+                },
+                stored.clone(),
+            )
+        };
+        let receiver = open()?;
+        let public = owner.signer.as_ref().unwrap().verifying_key();
+        receiver.remember_public(public.as_bytes())?;
+        let entries = (0..260)
+            .map(|n| sign_file(&owner, n, 2))
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &entries {
+            receiver.key.verify_entry(Some(&public), entry)?;
+        }
+        // Persist a live unselected file to create a real owned placeholder.
+        assert_eq!(
+            receiver.index_unselected_batch(&[&sign_file(&owner, 128, 1)?], true)?,
+            vec![true]
+        );
+        let sqlite = SqliteStore::open(state.path())?;
+        for n in [0, 128, 999] {
+            let name = format!("entry-{n:04}");
+            sqlite.put_partial(
+                "test",
+                &FileRow {
+                    path: name.into_bytes(),
+                    entry: encode(&sign_file(&owner, n, 1)?),
+                    stamp: None,
+                    info: Some(vec![0]),
+                },
+            )?;
+        }
+        let marker = share.path().join("entry-0128.rsls");
+        assert!(marker.is_file());
+        assert_eq!(receiver.apply_absent_tombstones(&entries)?, 128);
+        assert_eq!(sqlite.files("test")?.len(), 129);
+        assert!(sqlite.partial_entry("test", b"entry-0000")?.is_none());
+
+        db.execute_batch(
+            "CREATE TRIGGER fail_batch BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'entry-0129'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+        )?;
+        assert!(receiver.apply_absent_tombstones(&entries[128..]).is_err());
+        assert_eq!(sqlite.files("test")?.len(), 129);
+        assert_eq!(
+            receiver.index.lock().unwrap().entries[&vec![b"entry-0128".to_vec()]]
+                .entry
+                .data("sig")?,
+            sign_file(&owner, 128, 1)?.data("sig")?,
+        );
+        assert!(sqlite.partial_entry("test", b"entry-0128")?.is_some());
+        assert!(marker.is_file());
+        drop(receiver);
+
+        db.execute_batch("DROP TRIGGER fail_batch")?;
+        let receiver = open()?;
+        // Retry the whole manifest. Already durable tombstones are skipped.
+        let mut offset = 0;
+        while offset < entries.len() {
+            let consumed = receiver.apply_absent_tombstones(&entries[offset..])?;
+            assert!((1..=128).contains(&consumed));
+            offset += consumed;
+        }
+        assert!(sqlite.partial_entry("test", b"entry-0128")?.is_none());
+        assert!(sqlite.partial_entry("test", b"entry-0999")?.is_some());
+        assert!(!marker.exists());
+        drop(receiver);
+        let reopened = open()?;
+        let signed: Vec<_> = reopened
+            .index
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .map(|r| r.entry.clone())
+            .collect();
+        assert_eq!(signed, entries);
         Ok(())
     }
 }
