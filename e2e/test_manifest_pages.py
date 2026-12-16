@@ -9,6 +9,7 @@ import sys
 from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session
+from rustle_adapter import rustle_spec
 from profiles import requires_version
 from sync_scenarios import wait_for
 
@@ -81,7 +82,7 @@ class ManifestPageTests(DaemonTestCase):
             f"import sys; sys.path.insert(0, {directory!r}); "
             "from test_manifest_pages import serve_fixture; serve_fixture()"
         )
-        owner = self.make_node("manifest-owner", command=[sys.executable, "-c", bootstrap])
+        owner = self.make_node("manifest-owner", command=rustle_spec([sys.executable, "-c", bootstrap]))
         read_key, paths = create_share(owner)
         sent = owner.root / "pages-sent"
         chosen = sorted(paths)[-1]
