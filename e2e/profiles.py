@@ -5,7 +5,7 @@
 from dataclasses import dataclass
 
 PROFILES = ("v2", "v3", "rustle")
-COVERAGE = ("full", "interop", "interop-advanced")
+COVERAGE = ("full", "interop")
 INTEROP = frozenset({"interop"})
 FEATURES = ("advanced", "archive", "discovery", "devices", "diagnostics",
             "encrypted-replicas", "jobs", "links", "management", "metadata",
@@ -62,7 +62,7 @@ CATALOG = (
     *(Case(f"ab-resume-peer-as-{source}", "v2", "recovery", source, "ab", coverage=INTEROP)
       for source in ("primary", "backup")),
     Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write", coverage=INTEROP),
-    *(Case(f"advanced-{role}-owns", "v3", "membership", role, coverage=INTEROP | {"interop-advanced"})
+    *(Case(f"advanced-{role}-owns", "v3", "membership", role, coverage=INTEROP)
       for role in ("target", "peer")),
     *(Case(f"advanced-{role}-denies", "v3", "membership", role, mode="deny")
       for role in ("target", "peer")),

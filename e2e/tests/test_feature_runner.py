@@ -191,7 +191,8 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertTrue(expected < self.list_cases("--profile", profile))
         self.assertEqual(self.list_cases("--profile", "v2", "--case", "ab-read-write-peer-creates"),
                          {"ab-read-write-peer-creates"})
-        self.assertEqual(self.list_cases("--profile", "v3", "--coverage", "interop-advanced"), advanced)
+        self.assertEqual(self.list_cases("--profile", "v3", "--coverage", "interop",
+                                         "--feature", "advanced"), advanced)
 
     def test_explicit_denial_scope_is_not_silently_filtered(self):
         name = "advanced-target-denies"
