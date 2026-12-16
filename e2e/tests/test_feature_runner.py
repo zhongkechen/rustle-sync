@@ -86,8 +86,10 @@ class FeatureRunnerTests(unittest.TestCase):
             self.assertIn(case, baseline)
         self.assertIn("test_daemon_g_to_g_and_h_bidirectional_sync", baseline)
         self.assertLess(baseline, extended)
-        self.assertEqual(extended, self.list_cases("--profile", "rustle"))
-        self.assertEqual(extended, self.list_cases("--profile", "all"))
+        rustle = self.list_cases("--profile", "rustle")
+        self.assertLess(extended, rustle)
+        self.assertEqual(rustle, self.list_cases("--profile", "all"))
+        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",

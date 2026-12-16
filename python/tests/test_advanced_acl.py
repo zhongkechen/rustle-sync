@@ -109,6 +109,48 @@ class AdvancedACLTests(unittest.TestCase):
             verify_denial(response, Invitation(b"x" * 32, invite.secret), applicant)
 
 
+    def test_enrollment_denial_envelope_decisions(self):
+        from rustle_sync.advanced import verified_enrollment_denial
+
+        owner = Identity.generate(b"owner")
+        applicant = Identity.generate(b"applicant")
+        _, enrollment = DirectAuthority.create(owner, b"o" * 20)
+        share = keccak256(enrollment.root)
+        invite = Invitation(share, b"a" * 20)
+        authority = DirectAuthority(enrollment.root, owner, b"o" * 20)
+        signed = authority.denial(share, sha(invite.secret), applicant.user)
+        cases = (
+            ("native", "denied", "-", "valid", "true"),
+            ("compat", "access", "rejected", "valid", "true"),
+            ("unsigned", "access", "rejected", "missing", "error"),
+            ("tampered", "access", "rejected", "invalid", "error"),
+            ("wrong-invite", "access", "rejected", "wrong-invite", "error"),
+            ("wrong-member", "access", "rejected", "wrong-member", "error"),
+            ("wrong-share", "access", "rejected", "wrong-share", "error"),
+            ("pending", "pending", "-", "missing", "false"),
+            ("approved", "access", "approved", "valid", "false"),
+            ("revoked", "access", "revoked", "valid", "false"),
+        )
+        for name, message, status, proof, expected in cases:
+            with self.subTest(case=name):
+                response = dict(signed) if proof != "missing" else {}
+                response[b"m"] = message.encode()
+                if status != "-":
+                    response[b"status"] = status.encode()
+                if proof == "invalid":
+                    response[b"signature"] = b"x" * len(signed[b"signature"])
+                current = Invitation(
+                    b"x" * 32 if proof == "wrong-share" else share,
+                    b"b" * 20 if proof == "wrong-invite" else invite.secret,
+                )
+                identity = owner if proof == "wrong-member" else applicant
+                if expected == "error":
+                    with self.assertRaises((ValueError, InvalidSignature)):
+                        verified_enrollment_denial(response, current, identity)
+                else:
+                    self.assertEqual(verified_enrollment_denial(response, current, identity),
+                                     expected == "true")
+
     @classmethod
     def setUpClass(cls):
         cls.authority = rsa.generate_private_key(public_exponent=65537, key_size=2048)

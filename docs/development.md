@@ -109,6 +109,8 @@ additional reader use `--peer-adapter`. The LAN and TCP tracker discovery workfl
 use `--peer-adapter` for the sender and `--target-adapter` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer-adapter` receiver.
 
+Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
+
 Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.
 
 Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. The local contract cases require the endpoint under test to expose the specified Rustle Sync storage or management interface, regardless of profile. Endpoint selection is independent of profile. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
@@ -117,7 +119,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | --- | --- |
 | `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. There are currently no incremental cases here. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. This includes verifying a signed denial delivered over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -149,6 +151,19 @@ for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
 Only run trusted clients and adapters.
+
+### Advanced-share denial interoperability
+
+An explicit denial is authenticated separately from invitation transport. An
+invitation SRP session only proves possession of the invitation secret; it
+does not identify the owner. Rustle Sync verifies the pinned owner certificate
+and a signature bound to the share, invitation, and applicant before saving
+a definitive denial. This also applies to the compatibility response format.
+
+A Rustle owner can return its signed decision in the format understood by a
+Resilio Sync 3.1.3 applicant. A stock Resilio Sync 3.1.3 owner sends an
+unsigned rejection. A Rustle applicant does not save that as definitive
+denial. A timeout, disconnect, expiry, or missing request is not a denial.
 
 ### What a profile verifies
 
