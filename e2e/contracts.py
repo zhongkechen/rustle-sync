@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request
 
-from client_adapters import HTTP, LOOPBACK, RustleAdapter
+from client_adapters import HTTP, LOOPBACK, cli_invocation
 from compat import allocate_ports
 from sync_scenarios import wait_for, write
 
@@ -120,7 +120,7 @@ def ciphertext_replica_contract(target, peer, timeout):
     target.stop()
     target.start(timeout)
 
-    reader = RustleAdapter(peer.command, "reader", peer.root.parent / "reader", *allocate_ports(2))
+    reader = peer.spec.make("reader", peer.root.parent / "reader", *allocate_ports(2))
     try:
         reader.start(timeout)
         joined = reader.add("def", owner["rosecret"])
@@ -342,8 +342,8 @@ def link_hub_contract(target, peer, timeout):
     origin = f"http://{LOOPBACK}:{port}"
     path = "/sharing/open/"
     link_url = origin + path
-    with subprocess.Popen([*target.command, "hub", "--no-tracker", "--no-relay",
-                           "--conf", f"{LOOPBACK}:{port}", "--link-path", path], cwd=target.root,
+    with subprocess.Popen(cli_invocation(target.spec, "hub", "--no-tracker", "--no-relay",
+                           "--conf", f"{LOOPBACK}:{port}", "--link-path", path), cwd=target.root,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as hub:
         try:
             def hub_ready():

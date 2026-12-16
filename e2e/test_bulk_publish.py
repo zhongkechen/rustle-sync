@@ -4,6 +4,7 @@
 
 import subprocess
 
+from client_adapters import cli_invocation
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from profiles import requires_version
@@ -26,8 +27,8 @@ class BulkPublishTests(DaemonTestCase):
         for name, content in expected.items():
             (local / name).write_bytes(content)
         completed = subprocess.run(
-            [*self.command, "cli", "--peer", f"{LOOPBACK}:{receiver.peer_port}",
-             "--key-file", str(key), "publish", str(local), "--remote-path", "notes"],
+            cli_invocation(self.command, "cli", "--peer", f"{LOOPBACK}:{receiver.peer_port}",
+             "--key-file", str(key), "publish", str(local), "--remote-path", "notes"),
             cwd=self.root, capture_output=True, text=True, timeout=75,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)

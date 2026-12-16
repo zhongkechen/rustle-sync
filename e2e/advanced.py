@@ -74,6 +74,7 @@ def run_advanced(owner, member, *, timeout, quiet_time):
     wait_for("member status to become pending", timeout, lambda: role_is("pending"))
     absent_through(member, owner, "approved.txt", quiet_time)
     approval = change("approve", "read", ident=pending_request())
+    member.after_approval(timeout)
     member_id = field(approval, "member")
     wait_for("member role to become read-only", timeout, lambda: role_is("read"))
     wait_for("member to receive exact bytes after approval", timeout,
