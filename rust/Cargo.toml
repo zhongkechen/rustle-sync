@@ -11,6 +11,10 @@ include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets
 [dependencies]
 aes = "0.9"
 anyhow = "1"
+ascii = "1"
+chunked_transfer = "1"
+httpdate = "1"
+log = "0.4"
 cbc = { version = "0.2.1", features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 data-encoding = "2"
@@ -33,6 +37,6 @@ sha2 = "0.10"
 sha3 = "0.10"
 subtle = "2"
 tempfile = "3"
-tiny_http = { version = "0.12", features = ["ssl-openssl"] }
 ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 url = "2"
+zeroize = "1"

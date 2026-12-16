@@ -13,11 +13,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::management_http::Method;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tiny_http::Method;
 
 use super::{
     claim_slot,

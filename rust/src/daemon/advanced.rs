@@ -9,9 +9,9 @@ use std::sync::{atomic::Ordering, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::management_http::Method;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
-use tiny_http::Method;
 
 use crate::advanced::{
     entry_digest, entry_id, validate_identity, verify_denial, AclStorage, Advanced, Identity,
