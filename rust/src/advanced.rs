@@ -16,12 +16,22 @@ use openssl::ssl::{Ssl, SslContextBuilder, SslMethod, SslStream, SslVerifyMode, 
 use openssl::x509::{X509VerifyResult, X509};
 use sha3::{Digest, Keccak256};
 
-use crate::bencode::{bytes, dict, encode, Value};
+use crate::bencode::{bytes, dict, encode, Value, MAX_RECORD};
 use crate::crypto::{random, sha1};
 use crate::wire::PeerId;
 
 mod acl;
 mod certificate;
+
+// Check an entire ACL response: a peer may legitimately ask for every record.
+fn check_acl_wire_size(records: Vec<Value>, limit: usize) -> Result<()> {
+    let message = dict([("m", bytes(b"acl_entries")), ("list", Value::List(records))]);
+    ensure!(
+        encode(&message).len() <= limit,
+        "advanced ACL exceeds the wire record limit"
+    );
+    Ok(())
+}
 
 pub(crate) use acl::{entry_digest, entry_id};
 use acl::{signed_record, Acl};
@@ -581,6 +591,7 @@ impl Advanced {
             })
             .transpose()?;
         let next = state.0.merged(&records, &self.root)?;
+        check_acl_wire_size(next.records(), MAX_RECORD)?;
         state.0.check_update(&next)?;
         self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
         state.0 = next;
@@ -670,6 +681,19 @@ mod tests {
     use std::io::Read;
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn acl_wire_size_counts_the_complete_envelope() -> Result<()> {
+        let records = vec![dict([("main", bytes(b"example"))])];
+        let exact = encode(&dict([
+            ("m", bytes(b"acl_entries")),
+            ("list", Value::List(records.clone())),
+        ]))
+        .len();
+        check_acl_wire_size(records.clone(), exact)?;
+        assert!(check_acl_wire_size(records, exact - 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn revoked_leaf_reports_an_explicit_tls_alert() -> Result<()> {

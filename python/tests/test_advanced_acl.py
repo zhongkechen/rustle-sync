@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
 from rustle_sync.advanced import (
-    AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, reconcile_acl, verify_denial,
+    AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, _check_acl_wire_size, reconcile_acl, verify_denial,
 )
 from rustle_sync.advanced_acl import (
     certificate_name_id, entry_digest, verify_direct_access_certificate,
@@ -27,6 +27,16 @@ from rustle_sync.encrypted import keccak256
 from rustle_sync.index import Folder
 from rustle_sync.protocol import decode_record
 from rustle_sync.store import FolderConfig, Store
+
+
+class AclWireSizeTests(unittest.TestCase):
+    def test_counts_complete_wire_envelope_including_entry_hash(self):
+        record = {b"main": b"example", b"signature": b"signature", b"hash": b"digest"}
+        exact = len(encode({b"m": b"acl_entries", b"list": [record]}))
+        entries = [record]
+        _check_acl_wire_size(entries, exact)
+        with self.assertRaisesRegex(ValueError, "wire record limit"):
+            _check_acl_wire_size(entries, exact - 1)
 
 
 OWNER = bytes(range(32))
