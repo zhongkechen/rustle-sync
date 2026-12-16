@@ -101,7 +101,7 @@ python3 -m unittest discover -s e2e/tests -v
 | --- | --- |
 | `v2` | Resilio Sync 2.8.1 Personal/Free（个人免费版）授权下可用的功能（例如标准共享 A/B、G/H 和加密共享 D/E/F、传输与发现、元数据、归档、恢复、迁移及对应的本地管理与存储校验）。 |
 | `v3` | Resilio Sync 3.1.3 Personal（个人版）授权下可用、但 `v2` 基线不可用的功能，例如个人版可用的高级共享、设备关联（M）和选择性同步。基础 G/G、G/H 同步归入 v2，并不代表 SHA-256 DHT 发现或一次性链接也已覆盖。组合用例按全部能力都可用的最早档位归类；档位不等于外部适配覆盖。选择 `v3` 也会同时运行全部 `v2` 用例。 |
-| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。目前本级没有新增用例。选择 `rustle` 或 `all` 仍包含 `v2` 和 `v3` 的用例。 |
+| `rustle` 或 `all`（默认） | 需要 Rustle Sync 扩展协议才能支持的功能。包括验证在新的邀请子流中送达的签名拒绝。选择 `rustle` 或 `all` 仍包含 `v2` 和 `v3` 的用例。 |
 
 先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换两端的适配器类及对应选项可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 
@@ -186,6 +186,16 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 | `advanced_pending` | 所有者的共享 `id` | `{"requests":[{"id":"opaque request ID"}]}` |
 | `advanced_state` | 成员的共享 `id` | 返回形如 `{"role":"read"}` 的对象。角色可为 `pending`、`read`、`write`、`revoked`，或表示请求已明确被拒绝的 `denied`。超时或没有在线对端不能作为拒绝或撤销的依据。 |
 | `advanced_set_member` | 所有者的共享 `id`、`member`（请求或成员 ID）、`action`（`approve`、`role`、`revoke` 或用于待审批请求的 `deny`），审批或变更角色时还需 `role` | 审批返回 `{"member":"opaque approved member ID"}`，其他操作可返回 `{}`。 |
+
+### 高级共享拒绝的互操作
+
+明确拒绝决定与邀请通道分别认证。邀请的 SRP 会话只能证明对端持有邀请密钥，
+不能证明对端是拥有者。Rustle Sync 保存明确拒绝前，会校验邀请固定的拥有者证书，
+以及与共享、邀请和申请者绑定的签名。兼容格式也遵循相同校验。
+
+Rustle 担任拥有者时，可以使用 Resilio Sync 3.1.3 申请者识别的格式返回签名决定。
+原版 Resilio Sync 3.1.3 担任拥有者时发送的是无签名拒绝，Rustle 申请者不会把它
+保存为明确拒绝。超时、断开、过期或待审批列表中找不到申请，都不等于拒绝。
 
 ### 在其他测试框架中复用用例
 
