@@ -31,25 +31,27 @@ class E2EProfileTests(unittest.TestCase):
             {case.name for case in profiles.select_cases(name)}
             for name in ("v2", "v3", "rustle")
         ]
-        self.assertEqual((len(baseline), len(extended), len(full)), (13, 19, 28))
+        self.assertEqual((len(baseline), len(extended), len(full)), (22, 28, 28))
         self.assertEqual(len(profiles.CATALOG), len(full))
-        self.assertTrue(baseline < extended < full)
+        self.assertTrue(baseline < extended <= full)
         self.assertEqual(profiles.select_cases("rustle"), profiles.select_cases("all"))
         self.assertEqual({case.tier for case in profiles.select_cases("v2")}, {"v2"})
         self.assertEqual({case.tier for case in profiles.select_cases("v3")}, {"v2", "v3"})
 
-    def test_peer_creator_selection_does_not_change_ownership_coverage(self):
-        cases = profiles.select_cases("v3", creators=("peer",))
-        self.assertEqual(len(cases), 12)
-        self.assertEqual({case.role for case in cases if case.kind == "sync"}, {"peer"})
+    def test_default_catalog_covers_both_creators_and_owners(self):
+        cases = profiles.select_cases("v3")
+        self.assertEqual(len(cases), 28)
+        self.assertEqual({case.role for case in cases if case.kind == "sync"}, {"target", "peer"})
         self.assertEqual({case.role for case in cases if case.kind == "membership"}, {"target", "peer"})
         with self.assertRaisesRegex(ValueError, "No membership adapter"):
             suites.build_suite(cases, open_sync=lambda case: None, recovery_sources=lambda case: None)
 
     def test_sync_dispatch_preserves_roles_and_restart_hook(self):
-        cases = [case for case in profiles.select_cases("v2", creators=("peer",))
-                 if case.kind == "sync" and case.share_format == "ab" and case.behavior is None]
+        cases = [case for case in profiles.select_cases("v2")
+                 if case.kind == "sync" and case.share_format == "ab" and case.behavior is None
+                 and case.role == "peer"]
         self.pair.while_offline = lambda endpoint, write: None
+        self.pair.rescan_reader = lambda: None
 
         @contextmanager
         def open_pair(case):
@@ -59,7 +61,8 @@ class E2EProfileTests(unittest.TestCase):
             self.assertEqual(self.run_suite(suites.build_suite(cases, open_sync=open_pair)), 2)
         rw.assert_called_once_with(self.target, self.peer, creator="peer",
                                    while_offline=self.pair.while_offline, timeout=45, report_initial=None)
-        ro.assert_called_once_with(self.target, self.peer, reader="target", timeout=45, quiet_time=8, report_initial=None)
+        ro.assert_called_once_with(self.target, self.peer, reader="target", timeout=45, quiet_time=8,
+                                   rescan_reader=self.pair.rescan_reader, report_initial=None)
 
     def test_membership_dispatch_swaps_ownership_not_roles(self):
         cases = [case for case in profiles.select_cases("v3") if case.kind == "membership"]
@@ -68,10 +71,11 @@ class E2EProfileTests(unittest.TestCase):
         def open_pair(case):
             yield self.pair
 
-        with patch.object(suites, "run_advanced") as run:
-            self.assertEqual(self.run_suite(suites.build_suite(cases, open_membership=open_pair)), 2)
-        self.assertEqual([call.args for call in run.call_args_list],
-                         [(self.target, self.peer), (self.peer, self.target)])
+        with patch.object(suites, "run_advanced") as run, patch.object(suites, "run_advanced_denial") as deny:
+            self.assertEqual(self.run_suite(suites.build_suite(cases, open_membership=open_pair)), 4)
+        for calls in (run.call_args_list, deny.call_args_list):
+            self.assertEqual([call.args for call in calls],
+                             [(self.target, self.peer), (self.peer, self.target)])
         self.assertEqual((self.target.role, self.peer.role), ("target", "peer"))
 
     def test_metadata_dispatch_swaps_sender_and_receiver(self):

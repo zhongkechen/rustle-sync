@@ -17,7 +17,7 @@ from profiles import requires_version
 
 
 class DashboardTests(DaemonTestCase):
-    @requires_version("rustle", feature="web")
+    @requires_version("v2", feature="web")
     def test_redirects_static_assets_security_headers_and_legacy_compat(self):
         port = self.start_node("ui-loopback").http_port
         for path in ("/", "/gui"):
@@ -59,7 +59,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["status"], 200)
 
-    @requires_version("rustle", feature="web")
+    @requires_version("v2", feature="web")
     def test_basic_auth_protects_webui_assets(self):
         node = self.start_node("ui-basic", api_key="fixture-api-key")
         port = node.http_port
@@ -73,7 +73,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/gui/app.js", body)
 
-    @requires_version("rustle", feature="web")
+    @requires_version("v2", feature="web")
     def test_webui_rest_workflow_create_prefs_rescan_hosts_and_settings(self):
         node = self.start_node("ui-flow", api_key="ui-secret")
         dir_g, dir_d = node.share, node.root / "encrypted"
@@ -145,7 +145,52 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(len(listing["disconnectedfolders"]), 1)
 
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
-    @requires_version("rustle", feature="selective-sync")
+    @requires_version("v3", feature="web")
+    def test_browser_files_tree_search_and_selective_download(self):
+        receiver = self.start_node("receiver")
+        owner = self.start_node("owner", command=self.peer_command)
+        share = owner.add("ab")
+        folder = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": share["read_key"],
+            "selectivesync": True, "searchlan": False, "searchdht": False,
+            "usetracker": False, "relay": False,
+        })
+        fid = folder["id"]
+        receiver.http("PATCH", f"folders/{fid}", {"name": "Tree fixture"})
+        receiver.connect(fid, owner)
+        files = {
+            "alpha/nested/report.txt": b"first report",
+            "beta/report.txt": b"second report",
+            "root.txt": b"root file",
+        }
+        for name, payload in files.items():
+            path = owner.share / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        other_root = receiver.root / "other"
+        (other_root / "alpha" / "nested").mkdir(parents=True)
+        (other_root / "alpha" / "nested" / "report.txt").write_bytes(b"unrelated")
+        other = receiver.http("POST", "folders", {"path": str(other_root), "force": True, "version": 2})
+        receiver.http("PATCH", f"folders/{other['id']}", {"name": "Another fixture"})
+        wait_until(lambda: set(files) <= {
+            item["path"] for item in receiver.http("GET", f"folders/{fid}/files")["files"]
+        }, timeout=15)
+        profile = self.root / "files-tree-browser-profile"
+        profile.mkdir()
+        run = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             shutil.which("chromium"), str(profile), f"http://{LOOPBACK}:{receiver.http_port}/gui/"],
+            env={**os.environ, "RUSTLE_FILE_TREE_BROWSER_CASE": "1"},
+            capture_output=True, text=True, timeout=85,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        selected = receiver.share / "beta/report.txt"
+        wait_until(lambda: selected.is_file() and selected.read_bytes() == files["beta/report.txt"], timeout=15)
+        for name in files.keys() - {"beta/report.txt"}:
+            self.assertFalse((receiver.share / name).exists(), name)
+
+    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @requires_version("v3", feature="selective-sync")
     def test_browser_imports_and_reports_selective_sync(self):
         receiver = self.start_node("receiver")
         owner = self.start_node("owner", command=self.peer_command)
@@ -197,7 +242,7 @@ class DashboardTests(DaemonTestCase):
         self.assertTrue(wait_until(lambda: selective_file.is_file() and selective_file.read_bytes() == payload, timeout=15))
 
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
-    @requires_version("rustle", feature="web")
+    @requires_version("v2", feature="web")
     def test_headless_chromium_renders_live_dashboard_without_csp_or_js_errors(self):
         node = self.start_node("browser", device_name="ChromiumSmokeNode")
         dir_g, dir_d, profile = (node.root / name for name in ("docs_gh", "vault_def", "chrome_prof"))
@@ -219,7 +264,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
     @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_headless_chromium_advanced_share_membership_lifecycle(self):
         owner = self.start_node("advanced-owner", folder_rescan_interval=0.25)
         member = self.start_node("advanced-member", command=self.peer_cli_command, folder_rescan_interval=0.25)

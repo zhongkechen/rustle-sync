@@ -11,7 +11,7 @@ from sync_scenarios import wait_for
 
 
 class BulkPublishTests(DaemonTestCase):
-    @requires_version("rustle", feature="sync")
+    @requires_version("v2", feature="sync")
     def test_cli_bulk_publish_to_peer_daemon(self):
         receiver = self.start_node("bulk-receiver", command=self.peer_cli_command)
         key = self.root / "publish.key"

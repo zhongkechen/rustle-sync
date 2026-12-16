@@ -63,7 +63,7 @@ def count_downstream_from(backup_port):
 class PartialSourcesTests(DaemonTestCase):
     port_pairs = 4
 
-    @requires_version("rustle", feature="recovery")
+    @requires_version("v2", feature="recovery")
     def test_complementary_partial_sources_survive_restart_and_fill_only_missing_pieces(self):
         publisher = self.start_node("original", command=self.peer_command)
         sources = [self.start_node(name, command=self.peer_command, download_limit=256)
@@ -245,7 +245,7 @@ class RecoveryTests(DaemonTestCase):
         self.assertGreater(transferred, 0)
         self.assertLessEqual(transferred, remaining + 512 * 1024)
 
-    @requires_version("rustle", feature="encrypted-replicas")
+    @requires_version("v2", feature="encrypted-replicas")
     def test_ciphertext_replica_recovers_online_and_with_offline_decrypt(self):
         source = self.start_node("writer", command=self.peer_command)
         replica = self.start_node("ciphertext")

@@ -7,7 +7,6 @@ import argparse
 import faulthandler
 from contextlib import nullcontext
 from fnmatch import fnmatchcase
-from functools import partial
 from importlib import import_module
 import os
 from pathlib import Path
@@ -51,15 +50,11 @@ def select_workflows(profile):
 class VerboseResult(unittest.TextTestResult):
     """Flush a complete line before setup, and keep watching through cleanup."""
 
-    def __init__(self, *args, trace_after=90, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.trace_after = trace_after
-
     def startTest(self, test):
         super().startTest(test)
         self.token = test_start.set(time.monotonic())
         progress(f"START {test.id()}")
-        faulthandler.dump_traceback_later(self.trace_after, repeat=True)
+        faulthandler.dump_traceback_later(90, repeat=True)
 
     def stopTest(self, test):
         faulthandler.cancel_dump_traceback_later()
@@ -73,19 +68,14 @@ class VerboseResult(unittest.TextTestResult):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", "--version", choices=(*PROFILES, "all"), default="all",
+    parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
-    parser.add_argument("--creators", choices=("both", "target", "peer"), default="both",
-                        help="Select the share creator for standard sync only")
     parser.add_argument("--fixture-module", help="Import an explicitly selected external pair fixture module")
-    parser.add_argument("--require-all", action="store_true", help="Fail if any selected test is skipped (default)")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
-    parser.add_argument("--trace-after", type=float, metavar="SECONDS",
-                        help="Log each case start and dump stacks while it runs longer than this duration")
     parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
@@ -99,14 +89,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 < args.quiet_time <= args.timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
-    if args.trace_after is not None and not 0 < args.trace_after < float("inf"):
-        parser.error("expected 0 < trace-after < infinity")
     if args.fixture_module and any((args.target, args.peer, args.target_adapter, args.peer_adapter, args.logs)):
         parser.error("An external fixture configures its own endpoints and logging")
     fixture = import_module(args.fixture_module) if args.fixture_module else None
     external = args.target_adapter is not None or args.peer_adapter is not None
-    creators = ("target", "peer") if args.creators == "both" else (args.creators,)
-    cases = select_cases(args.profile, creators=creators)
+    cases = select_cases(args.profile)
     if fixture is not None or external:
         cases = tuple(case for case in cases if case.kind != "contract")
     if args.target_adapter is not None:
@@ -114,6 +101,12 @@ def main(argv=None):
     # Command adapters implement pair operations, not the three-node recovery fixture.
     if external:
         cases = tuple(case for case in cases if case.kind != "recovery")
+    if external or (fixture is not None and getattr(fixture, "SUPPORTS_ADVANCED_DENIAL", False) is not True):
+        # An approval-only endpoint cannot assert a durable explicit denial.
+        unavailable = tuple(case.name for case in cases if case.kind == "membership" and case.mode == "deny")
+        cases = tuple(case for case in cases if case.name not in unavailable)
+        if unavailable and not args.list and (not args.feature or "advanced" in args.feature):
+            print("Adapter does not declare advanced denial: " + ", ".join(unavailable), file=sys.stderr)
     workflows = [] if fixture is not None or external else select_workflows(args.profile)
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
     entries.extend((test_method(case).feature, case.id().rsplit(".", 1)[-1], "workflow", case)
@@ -176,12 +169,9 @@ def main(argv=None):
                 report.add(test, feature, name, kind, case)
 
     size = selected.countTestCases()
-    tracing = args.verbose or args.trace_after is not None
-    cls = VerboseResult if tracing else unittest.TextTestResult
+    cls = VerboseResult if args.verbose else unittest.TextTestResult
     if report is not None:
         cls = result_type(cls, report)
-    if tracing:
-        cls = partial(cls, trace_after=args.trace_after or 90)
     try:
         context = fixture.environment() if fixture and hasattr(fixture, "environment") else nullcontext()
         with context:

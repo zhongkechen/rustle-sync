@@ -1450,7 +1450,8 @@ fn reply(request: Request, status: u16, value: Value) {
     let response = Response::from_string(body.to_string())
         .with_status_code(status)
         .with_header(Header::from_bytes("Content-Type", "application/json").expect("valid header"))
-        .with_header(Header::from_bytes("Cache-Control", "no-store").expect("valid header"));
+        .with_header(Header::from_bytes("Cache-Control", "no-store").expect("valid header"))
+        .with_header(Header::from_bytes("Referrer-Policy", "no-referrer").expect("valid header"));
     let _ = request.respond(response);
 }
 
@@ -2397,7 +2398,7 @@ pub fn serve(options: Options) -> Result<()> {
         .to_socket_addrs()?
         .next()
         .context("HTTP listener has no address")?;
-    let auth = Arc::new(Management::new(web));
+    let auth = Arc::new(Management::new(web)?);
     ensure!(
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
