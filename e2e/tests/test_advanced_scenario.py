@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
 
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-import advanced
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import advanced
 
 
 class AdvancedScenarioTests(unittest.TestCase):
