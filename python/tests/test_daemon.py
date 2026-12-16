@@ -24,6 +24,8 @@ from rustle_sync.protocol import StandardKey
 from rustle_sync.publish import metadata
 from rustle_sync.resume import PieceStream
 from rustle_sync.store import Store
+from rustle_sync.streams import _listxattr, _setxattr
+from rustle_sync.watch import FSEVENT_FLAG_HISTORY_DONE, FSEVENT_FLAG_ROOT_CHANGED, _match_fsevents
 
 
 AUTH = "Basic " + base64.b64encode(b"admin:fixture-password").decode()
@@ -57,7 +59,7 @@ class DaemonTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.root = Path(self.stack.enter_context(TemporaryDirectory()))
+        self.root = Path(self.stack.enter_context(TemporaryDirectory())).resolve()
 
     def start_node(self, name, **config):
         resources = self.stack.enter_context(ExitStack())
@@ -117,7 +119,7 @@ class DaemonTests(unittest.TestCase):
     def test_filesystem_notifications_detect_nested_changes_and_rule_updates(self):
         node, resources = self.start_node("state", folder_rescan_interval=3600)
         if node.watcher is None:
-            self.skipTest("inotify is unavailable")
+            self.skipTest("filesystem watcher is unavailable")
         root = self.root / "share"
         root.mkdir()
         folder = node.add_folder(str(root), StandardKey.generate(version=2), searchlan=False)
@@ -156,6 +158,24 @@ class DaemonTests(unittest.TestCase):
         replacement.unlink()
         self.eventually(lambda: renamed not in indexed())
         self.assertEqual(folder.records[(b"moved", b"nested", b"renamed")].entry[b"main"][b"state"], 2)
+
+    def test_fsevents_matcher_filters_visible_and_rule_files(self):
+        roots = {"f1": b"/private/tmp/share"}
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/hello.txt", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/nested/file.txt", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.sync/IgnoreList", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.sync/StreamsList", 0)], roots), {"f1"})
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.sync/Archive/old.txt", 0)], roots), set())
+        self.assertEqual(_match_fsevents([(b"/private/tmp/share/.rustle-sync-tmp", 0)], roots), set())
+        self.assertEqual(_match_fsevents([(b"/private/tmp/other/hello.txt", 0)], roots), set())
+        self.assertEqual(
+            _match_fsevents([(b"/private/tmp/share/hello.txt", FSEVENT_FLAG_HISTORY_DONE)], roots),
+            set(),
+        )
+        self.assertEqual(
+            _match_fsevents([(b"/private/tmp/share", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            {"f1"},
+        )
 
     def test_ignore_rules_protect_local_files_from_peer_updates_and_deletes(self):
         a, _ = self.start_node("owner", enable_file_system_notifications=False)
@@ -471,7 +491,7 @@ class DaemonTests(unittest.TestCase):
 
         source = left / "note.txt"
         source.write_bytes(b"original payload")
-        os.setxattr(source, b"user.rsl_fixture", b"attr-v1", follow_symlinks=False)
+        _setxattr(source, b"user.rsl_fixture", b"attr-v1", follow_symlinks=False)
 
         sender, _ = self.start_node("rw-sender")
         receiver, _ = self.start_node("rw-receiver")
@@ -485,7 +505,7 @@ class DaemonTests(unittest.TestCase):
         self.eventually(lambda: (
             (right / "note.txt").is_file()
             and b"user.rsl_fixture" in {
-                os.fsencode(name) for name in os.listxattr(right / "note.txt", follow_symlinks=False)
+                os.fsencode(name) for name in _listxattr(right / "note.txt", follow_symlinks=False)
             }
         ))
         original_sig = sender_folder.records[(b"note.txt",)].entry[b"sig"]

@@ -31,7 +31,7 @@ Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration
 
 Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
 
-Management requests are handled with bounded application concurrency. The Rust listener applies a socket write timeout. The HTTP transport's own connection handling, including reads and TLS handshakes, is separate from the application limit. Use a trusted network or a rate-limited reverse proxy if remote management is required.
+Management requests are handled with bounded application concurrency. On Linux, accepted Rust management connections inherit the listener’s write timeout. macOS does not inherit it; the application concurrency limit still applies. Socket reads and TLS handshakes are handled separately from application requests. Use a trusted network or a rate-limited reverse proxy if remote management is required.
 
 ## Choose how peers connect
 

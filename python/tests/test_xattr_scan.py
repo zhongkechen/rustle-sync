@@ -10,18 +10,19 @@ from unittest.mock import patch
 from rustle_sync.index import Folder
 from rustle_sync.protocol import StandardKey
 from rustle_sync.store import FolderConfig, Store
+from rustle_sync.streams import _getxattr, _removexattr, _setxattr
 
 
 class AttributeScanTests(unittest.TestCase):
     def test_unreadable_attribute_is_not_a_deletion(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory) / "share"
+            root = Path(directory).resolve() / "share"
             (root / ".sync").mkdir(parents=True)
             (root / ".sync/StreamsList").write_bytes(b"user.fixture\n")
             path = root / "note"
             path.write_bytes(b"unchanged")
-            os.setxattr(path, b"user.fixture", b"metadata")
-            store = Store(Path(directory) / "state")
+            _setxattr(path, b"user.fixture", b"metadata")
+            store = Store(Path(directory).resolve() / "state")
             try:
                 key = StandardKey.generate(version=2)
                 config = FolderConfig("fixture", key.key.decode(), "share", str(root))
@@ -33,18 +34,18 @@ class AttributeScanTests(unittest.TestCase):
                 folder = Folder(config, store, b"P" * 20)
                 for code in (errno.EPERM, errno.EOPNOTSUPP, errno.EIO):
                     with self.subTest(errno=code), patch(
-                        "rustle_sync.streams.os.listxattr", return_value=[]
+                        "rustle_sync.streams._listxattr", return_value=[]
                     ), patch(
-                        "rustle_sync.streams.os.getxattr", side_effect=OSError(code, "unavailable")
+                        "rustle_sync.streams._getxattr", side_effect=OSError(code, "unavailable")
                     ) as probe:
                         folder.scan()
                         probe.assert_called()
                         self.assertEqual(folder.records[attr_path].entry, original)
-                with patch("rustle_sync.streams.os.listxattr", return_value=[]):
+                with patch("rustle_sync.streams._listxattr", return_value=[]):
                     folder.scan()  # A direct read sees the value even if listing omitted its name.
                 self.assertEqual(folder.records[attr_path].entry, original)
-                self.assertEqual(os.getxattr(path, b"user.fixture"), b"metadata")
-                os.removexattr(path, b"user.fixture")
+                self.assertEqual(_getxattr(path, b"user.fixture"), b"metadata")
+                _removexattr(path, b"user.fixture")
                 folder.scan()
                 self.assertEqual(folder.records[attr_path].entry[b"main"][b"state"], 2)
             finally:
