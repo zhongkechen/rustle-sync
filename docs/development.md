@@ -293,6 +293,12 @@ before and after a receiver restart with the sender offline, then checks
 on-demand download. It does not count individual transactions or full scans;
 the reported writes are process-level storage I/O, not SQLite transaction
 counts. Use `--entries 32` for a smoke check, not a performance comparison.
+To reproduce the tombstone-heavy workload in issue #103 more closely, pass
+`--live-entries 66` in both runs. Rust imports absent tombstones and unselected
+live-file metadata in transactions of at most 128 candidates, releasing the
+folder index lock between batches. Placeholder reconciliation is coalesced
+across the incoming update, rather than repeated for each row.
+
 
 ## Verify local storage
 

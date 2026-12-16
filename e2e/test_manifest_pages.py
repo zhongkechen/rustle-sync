@@ -3,6 +3,7 @@
 """Large signed manifest compatibility and persisted selective-sync indexes."""
 
 from pathlib import Path
+import sqlite3
 import sys
 
 from disk_contract import data, decode
@@ -141,7 +142,9 @@ class ManifestPageTests(DaemonTestCase):
         owner.start(10)
         share = owner.add("ab")
         history = {f"removed-{i:04d}" for i in range(270)}
-        live = {"keep": b"selectively downloaded", "other": b"still only a placeholder"}
+        # Include more than one Rust metadata batch, through either sender.
+        live = {"keep": b"selectively downloaded", "other": b"still only a placeholder",
+                **{f"retained-{i:04}": b"retained file" for i in range(130)}}
         for path in sorted(history):
             (owner.share / path).write_bytes(b"before deletion")
         for path, content in live.items():
@@ -170,7 +173,17 @@ class ManifestPageTests(DaemonTestCase):
         def indexed_with_responsive_management():
             self.assertTrue(receiver.http("GET", "client")["peerid"])
             self.assertIn("files", receiver.http("GET", route + "/files"))
-            return (states(receiver, fid) == want
+            try:
+                current = states(receiver, fid)
+            except sqlite3.OperationalError as error:
+                # The independent reader can race a real write transaction.
+                # Retry only SQLite contention, not HTTP or other errors.
+                if getattr(error, "sqlite_errorcode", None) not in (
+                    getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6),
+                ) and str(error) not in ("database is locked", "database table is locked"):
+                    raise
+                return False
+            return (current == want
                     and {path.name for path in receiver.share.glob("*.rsls")}
                     == {f"{name}.rsls" for name in live})
 
