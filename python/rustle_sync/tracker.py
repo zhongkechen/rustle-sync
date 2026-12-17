@@ -739,6 +739,10 @@ def _normalize_local_addresses(msg):
     return addr, addrs
 
 
+def _datagram_response_limit(request_bytes):
+    return min(request_bytes * 4, 4096)
+
+
 def _tracker_datagram(reply, limit):
     base = {**reply, b"peers": []}
     size = len(UDP_TRACKER_PREFIX) + len(encode(base))
@@ -855,7 +859,7 @@ class TrackerServer(BoundedTCPServer):
             return
         reply, _ = self.handle_get_peers(msg, peer_addr[0], peer_addr[1], transport="utp", datagram=True)
         if reply is not None:
-            datagram = _tracker_datagram(reply, min(max(len(data) * 4, 512), 4096))
+            datagram = _tracker_datagram(reply, _datagram_response_limit(len(data)))
             if datagram is not None:
                 udp.send_datagram(datagram, peer_addr)
 
