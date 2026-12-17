@@ -867,7 +867,7 @@ impl Node {
         let mut cleanup = std::time::Instant::now();
         let mut next = cleanup;
         let mut roots = BTreeSet::new();
-        let mut changed = false;
+        let mut changed: Option<Option<BTreeSet<PathBuf>>> = None;
         let mut watcher = notifications.then(watch::Watch::new).flatten();
         while !self.stopping.load(Ordering::Acquire) {
             if !self.paused.load(Ordering::Acquire) {
@@ -890,9 +890,21 @@ impl Node {
                 if let Some(watcher) = &mut watcher {
                     watcher.refresh(active.clone());
                 }
-                if changed || active != roots || std::time::Instant::now() >= next {
-                    let expire = std::time::Instant::now() >= cleanup;
+                let roots_changed = active != roots;
+                let full = roots_changed
+                    || std::time::Instant::now() >= next
+                    || matches!(changed, Some(None));
+                if full || changed.is_some() {
+                    let expire = full && std::time::Instant::now() >= cleanup;
                     for folder in folders {
+                        if !full
+                            && !changed
+                                .as_ref()
+                                .and_then(Option::as_ref)
+                                .is_some_and(|paths| paths.contains(&folder.root))
+                        {
+                            continue;
+                        }
                         let scan = folder.scan();
                         let suspect_root = scan
                             .as_ref()
@@ -914,11 +926,13 @@ impl Node {
                             self.log(folder.expire_archive(retention));
                         }
                     }
-                    if changed || active != roots {
+                    if changed.is_some() || roots_changed {
                         self.wake_sync();
                     }
                     roots = active;
-                    next = std::time::Instant::now() + interval;
+                    if full {
+                        next = std::time::Instant::now() + interval;
+                    }
                     if expire {
                         cleanup = std::time::Instant::now() + Duration::from_secs(3600);
                     }
@@ -929,13 +943,13 @@ impl Node {
                 .clamp(Duration::from_millis(50), Duration::from_millis(500));
             changed = if let Some(watcher) = &mut watcher {
                 let changed = watcher.wait(delay);
-                if changed {
+                if changed.is_some() {
                     thread::sleep(Duration::from_millis(50));
                 }
                 changed
             } else {
                 thread::sleep(delay);
-                false
+                None
             };
         }
     }
