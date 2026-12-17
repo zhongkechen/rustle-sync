@@ -11,6 +11,8 @@ import tempfile
 import time
 from typing import Callable, Protocol
 
+from wait_policy import wait_limit
+
 
 class Endpoint(Protocol):
     role: str
@@ -29,6 +31,7 @@ def progress(message):
 
 
 def wait_for(description, timeout, check):
+    timeout = wait_limit(timeout)
     progress(f"WAIT {description} (timeout={timeout}s)")
     deadline = time.monotonic() + timeout
     while not check():
@@ -36,6 +39,18 @@ def wait_for(description, timeout, check):
             raise RuntimeError(f"Timed out waiting for {description}")
         time.sleep(0.1)
     progress(f"READY {description}")
+
+
+def observe_for(description, seconds, check):
+    """Check an invariant throughout a quiet window, rather than for readiness."""
+    progress(f"OBSERVE {description} (quiet-time={seconds}s)")
+    deadline = time.monotonic() + seconds
+    while True:
+        check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 0.1))
 
 
 def write(endpoint, name, payload, *, mtime=None):

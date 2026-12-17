@@ -14,6 +14,7 @@ from urllib.error import URLError
 from compat import allocate_ports
 from client_adapters import HTTP, LOOPBACK, cli_invocation
 from sync_scenarios import wait_for
+from wait_policy import wait_limit
 
 
 class DaemonTestCase(unittest.TestCase):
@@ -52,7 +53,7 @@ class DaemonTestCase(unittest.TestCase):
 
     def start_node(self, name, **config):
         node = self.make_node(name, **config)
-        node.start(10)
+        node.start(wait_limit(10))
         return node
 
     def hub_command(self, port, *args, relay_port=None):

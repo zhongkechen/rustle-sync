@@ -20,6 +20,7 @@ from profiles import FEATURES, PROFILES, select_cases
 from reporting import CaseReport, result_type
 from sync_scenarios import progress, test_start
 from test_catalog import CatalogTests, method_name
+from wait_policy import wait_overrides
 
 
 def test_method(test):
@@ -72,8 +73,10 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
-    parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
-    parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
+    parser.add_argument("--timeout", type=float,
+                        help="Override seconds per readiness or sync check")
+    parser.add_argument("--quiet-time", type=float,
+                        help="Override seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
     parser.add_argument("--logs", type=Path, help="Save endpoint logs to a private directory")
@@ -85,7 +88,9 @@ def main(argv=None):
         parser.add_argument(f"--{role}-command", metavar="PATH",
                             help=f"Executable path for the {role} adapter, if needed")
     args = parser.parse_args(argv)
-    if not 0 < args.quiet_time <= args.timeout < float("inf"):
+    timeout = 60 if args.timeout is None else args.timeout
+    quiet_time = 5 if args.quiet_time is None else args.quiet_time
+    if not 0 < quiet_time <= timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
     cases = select_cases(args.profile)
     workflows = select_workflows(args.profile)
@@ -142,8 +147,8 @@ def main(argv=None):
     report = CaseReport(args.profile) if args.report_json else None
     for feature, name, kind, case in entries:
         if kind == "catalog":
-            test = CatalogTests(method_name(case), specs=specs, timeout=args.timeout,
-                                quiet_time=args.quiet_time, logs=args.logs)
+            test = CatalogTests(method_name(case), specs=specs, timeout=timeout,
+                                quiet_time=quiet_time, logs=args.logs)
         else:
             test = case
             test.cli_command = specs[0][1]
@@ -159,7 +164,7 @@ def main(argv=None):
         cls = result_type(cls, report)
     try:
         runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
-        with ExitStack() as suite:
+        with wait_overrides(timeout=args.timeout, quiet_time=args.quiet_time), ExitStack() as suite:
             entered = []
             for _, spec in specs:
                 key = (spec.adapter, spec.options)
