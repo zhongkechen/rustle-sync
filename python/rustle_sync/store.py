@@ -118,7 +118,11 @@ def _merge_job_items(previous, current, identity):
 
 
 class Store:
-    def __init__(self, directory, *, initial_peer=None):
+    def __init__(self, directory, *, initial_peer=None, protection="auto"):
+        if protection not in ("auto", "plain", "encrypted"):
+            raise ValueError("Invalid storage protection mode")
+        if protection == "encrypted":
+            raise RuntimeError("Encrypted daemon storage is not yet available")
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = RLock()
@@ -138,6 +142,8 @@ class Store:
             except FileNotFoundError:
                 pass
             else:
+                if protection == "plain":
+                    raise RuntimeError("Plain mode refuses a protected volume")
                 raise RuntimeError("Protected volume requires an encrypted storage backend")
             if os.path.lexists(self.directory / "state.json"):
                 raise RuntimeError(

@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use rustle_sync::daemon::{migrate_state, serve, Migration, Options};
+use rustle_sync::daemon::{
+    migrate_state, serve_with_storage_protection, Migration, Options, StorageProtection,
+};
 use rustle_sync::{cli, decrypt, hub};
 
 #[derive(Parser)]
@@ -28,6 +30,9 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         storage: Option<PathBuf>,
+        /// Choose local storage protection independently of management authentication.
+        #[arg(long, value_enum, default_value = "auto")]
+        storage_protection: StorageProtection,
         #[arg(long)]
         listen: Option<String>,
         #[arg(long, visible_alias = "webui.listen")]
@@ -87,20 +92,24 @@ fn main() -> Result<()> {
         Command::Serve {
             config,
             storage,
+            storage_protection,
             listen,
             http,
             link_url,
             interval,
             verbose,
-        } => serve(Options {
-            config,
-            storage,
-            listen,
-            http,
-            link_url,
-            interval,
-            verbose,
-        }),
+        } => serve_with_storage_protection(
+            Options {
+                config,
+                storage,
+                listen,
+                http,
+                link_url,
+                interval,
+                verbose,
+            },
+            storage_protection,
+        ),
         Command::Decrypt {
             key_file,
             public_key_file,

@@ -142,16 +142,68 @@ class InvalidVolumeTests(DaemonTestCase):
                 # Even a malformed protection marker must not trigger a
                 # plaintext fallback or reinterpret an existing volume.
                 marker.write_bytes(b"not a valid header")
+                for mode in ("auto", "plain"):
+                    with self.subTest(mode=mode):
+                        refused = subprocess.run(
+                            [*node.launch_command(), "--storage-protection", mode], cwd=node.root,
+                            capture_output=True, text=True, timeout=8,
+                        )
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertIn("protected volume", refused.stderr.lower())
+                        self.assertEqual(marker.read_bytes(), b"not a valid header")
+                        if existing:
+                            self.assertEqual(database.read_bytes(), before)
+                        else:
+                            self.assertFalse(database.exists(), "refusal created a plaintext database")
+
+    @requires_version("rustle", feature="management")
+    def test_dangling_protection_marker_is_not_a_plain_volume(self):
+        node = self.make_node("dangling-protection")
+        marker = node.state / "volume.key"
+        marker.symlink_to("missing-envelope")
+        database = node.state / "rustle-sync.sqlite3"
+        for mode in ("auto", "plain"):
+            with self.subTest(mode=mode):
                 refused = subprocess.run(
-                    node.launch_command(), cwd=node.root, capture_output=True, text=True, timeout=8,
+                    [*node.launch_command(), "--storage-protection", mode], cwd=node.root,
+                    capture_output=True, text=True, timeout=8,
                 )
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertIn("protected volume", refused.stderr.lower())
-                self.assertEqual(marker.read_bytes(), b"not a valid header")
-                if existing:
-                    self.assertEqual(database.read_bytes(), before)
-                else:
-                    self.assertFalse(database.exists(), "refusal created a plaintext database")
+                self.assertEqual(str(marker.readlink()), "missing-envelope")
+                self.assertFalse(database.exists(), "refusal created a plaintext database")
+
+    @requires_version("rustle", feature="management")
+    def test_explicit_plain_storage_needs_no_unlock_credential(self):
+        node = self.make_node("plain-storage")
+        node.serve_args = ("--storage-protection", "plain")
+        try:
+            node.start(10)
+            identity = node.http("GET", "client")["peerid"]
+        finally:
+            node.stop()
+        with (node.state / "rustle-sync.sqlite3").open("rb") as db:
+            self.assertEqual(db.read(16), b"SQLite format 3\0")
+        self.assertFalse((node.state / "volume.key").exists())
+        node.serve_args = ("--storage-protection", "auto")
+        try:
+            node.start(10)
+            self.assertEqual(node.http("GET", "client")["peerid"], identity)
+        finally:
+            node.stop()
+
+    @requires_version("rustle", feature="management")
+    def test_encrypted_storage_request_does_not_create_plaintext(self):
+        node = self.make_node("encrypted-storage")
+        before = set(node.state.iterdir()) if node.state.exists() else None
+        refused = subprocess.run(
+            [*node.launch_command(), "--storage-protection", "encrypted"], cwd=node.root,
+            capture_output=True, text=True, timeout=8,
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("encrypted daemon storage", refused.stderr.lower())
+        after = set(node.state.iterdir()) if node.state.exists() else None
+        self.assertEqual(after, before, "refusal created or modified daemon state")
 
     def check_unsupported_advanced_record(self, raw):
         self.check_volume(

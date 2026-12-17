@@ -41,7 +41,7 @@ directory scan could publish an unintended change or lose an access decision.
 
 Both daemons use one versioned format under `--storage`. Stop the current
 daemon before starting the other with the same volume and mounted share
-paths. Give both daemons access to the same local
+paths. For an encrypted volume, give both daemons access to the same local
 unlock credential. Both implementations read and write v1 directly without
 invoking the other runtime, exporting state, copying payloads or rejoining
 shares.
@@ -163,6 +163,14 @@ report the conflict without substituting a different name.
 
 ## Local protection in v1
 
+### Select the volume protection mode
+
+Both implementations support the same `serve --storage-protection auto|plain|encrypted` policy. `auto` is the default: a new empty volume starts plain; an existing volume uses its recorded format. `plain` explicitly selects an ordinary SQLite volume and unencrypted daemon-managed files. `encrypted` requires full volume protection before normal writes. Encrypted mode becomes usable only after the protected database and all private file paths are connected and verified.
+
+Treat any `volume.key` directory entry, including a broken symlink or invalid header, as a protected-format candidate. An explicit `plain` request must refuse it. An unrecognized database, ambiguous partial initialization or a protection error must never be reinterpreted as plain. Explicit mode selection does not convert an existing volume. Converting existing data, in either direction, requires a separate verified migration; deleting `volume.key` is not a conversion.
+
+Volume credentials are independent of Web UI login, management API credentials, transport keys and share keys. Plain mode needs no volume credential; the service-account permissions and common schema rules still apply. Plain volume copies and backups provide no application-level protection against offline disclosure. For encrypted volumes the requirements below apply.
+
 Protect a stopped volume, daemon-managed files and backups against offline
 disclosure and undetected modification. A running, unlocked daemon can
 access its own state. The protection does not hide sizes or timing, prevent
@@ -174,7 +182,7 @@ have separate keys and lifetimes.
 
 ### Unlock and recovery
 
-- Generate a random 256-bit volume key for each new volume. Keep only an
+- Generate a random 256-bit volume key for each new encrypted volume. Keep only an
   authenticated, wrapped copy in a small `volume.key` header next to the
   database. Bind the format, random volume ID, algorithm suite and key slot
   to the wrapping operation. Bound all fields before processing the header.
@@ -335,13 +343,15 @@ must leave that checkpoint and the live working tree untouched.
 
 1. Acquire the exclusive `daemon.lock` in the volume root before opening
    or modifying state. Only one daemon may own a volume at a time.
-2. For a new, empty volume, initialize protection before the first database
-   write. For an existing volume, authenticate `volume.key` and unlock
-   `rustle-sync.sqlite3` before reading records.
-   Reject missing credentials, a bad tag or an unknown suite without
-   creating replacement state or falling back to plaintext.
-   Enable foreign keys. Run the shared initialization SQL only on a new
-   volume. Restrict private state to the service account.
+2. Validate the requested mode against the detected format before opening
+   the database for writes. Initialize new encrypted volumes before the
+   first database write. On existing encrypted volumes, authenticate
+   `volume.key` and unlock `rustle-sync.sqlite3` before reading records.
+   Reject mode mismatches, missing credentials, a bad tag, an unavailable
+   provider or an unknown suite without creating replacement state or
+   falling back to plaintext. Enable foreign keys on both modes. Run the
+   shared initialization SQL only on a new volume. Restrict private state
+   to the service account.
 3. Check both `application_id = 0x52534c53` (1381190739) and
    `user_version = 1` when opening v1. A newer daemon may migrate a recognized
    stable format only through the upgrade procedure below. Reject unknown

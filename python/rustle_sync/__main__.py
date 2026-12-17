@@ -67,6 +67,8 @@ def _build_parser():
     )
     serve.add_argument("--config", type=Path, help="Configuration JSON")
     serve.add_argument("--storage", type=Path, help="Directory for persistent node and folder state")
+    serve.add_argument("--storage-protection", choices=("auto", "plain", "encrypted"), default="auto",
+                       help="Local storage protection mode (default: auto)")
     serve.add_argument("--link-url", help="Full public landing URL, e.g. https://links.example.com/shares/open")
     serve.add_argument("--link-domain", help="Legacy spelling of --link-url; a bare hostname uses HTTPS and /link")
     serve.add_argument("--http", "--webui.listen", help="Management HTTP host:port, default 127.0.0.1:8888")

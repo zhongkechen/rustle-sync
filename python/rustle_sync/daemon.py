@@ -2943,7 +2943,8 @@ def serve_main(args):
         config["link_url"] = args.link_url
     elif args.link_domain is not None:
         config["link_url"] = args.link_domain
-    store = Store(args.storage or config.get("storage_path", ".rustle-sync"))
+    store = Store(args.storage or config.get("storage_path", ".rustle-sync"),
+                  protection=getattr(args, "storage_protection", "auto"))
     node = None
     try:
         node = Node(store, config)
