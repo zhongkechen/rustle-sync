@@ -57,10 +57,10 @@ class CLIWorkflowTests(DaemonTestCase):
         key_file.write_text(owner["key"])
         key_file.chmod(0o600)
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
-        fid = owner["id"]
-        wait_for("daemon has published the fixture before initial CLI list", 15,
-                 lambda: daemon.control("share_ready", id=fid, name=name))
-        self.assertIn(name, self.run_cli(*peer, "list", "--all"))
+        # Readiness is the same wire-visible behavior the user sees, not an
+        # index or management operation implemented by the assisting peer.
+        wait_for("CLI list to show the published fixture", 15,
+                 lambda: name in self.run_cli(*peer, "list", "--all"))
         pulled = self.root / "pulled"
         self.run_cli(*peer, "pull", pulled)
         self.assertEqual((pulled / name).read_bytes(), fixture)
