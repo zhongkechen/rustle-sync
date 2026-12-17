@@ -113,13 +113,29 @@ def run_read_write(target: Endpoint, peer: Endpoint, *, creator: str, timeout: f
 def run_read_only(target: Endpoint, peer: Endpoint, *, reader: str, timeout: float, quiet_time: float = 5,
                   report_initial: Callable[[bool], None] | None = None,
                   rescan_reader: Callable[[], None] | None = None):
-    """Read-only receives owner updates but cannot publish local changes."""
+    """Check the selected target as either the owner or the read-only client."""
     if reader not in {"target", "peer"}:
         raise ValueError("Unknown reader role")
     receiver, owner = (target, peer) if reader == "target" else (peer, target)
     path = "nested/只读.bin"
     payload = bytes(range(256)) * 8193
     _first_delivery(owner, receiver, path, payload, timeout, report_initial)
+
+    if reader == "peer":
+        # With a compliant read-only peer no write is necessarily sent. Check
+        # the owner's outbound behavior, not server-side rejection of a write.
+        replacement = b"replacement from the target owner\n"
+        write(owner, path, replacement)
+        _expect_file(receiver, owner, path, replacement, timeout)
+        (owner.share / path).unlink()
+
+        def deleted_at_peer():
+            owner.alive()
+            receiver.alive()
+            return not (receiver.share / path).exists()
+
+        wait_for("owner deletion to reach the read-only peer", timeout, deleted_at_peer)
+        return
 
     deleted = "nested/read-only-delete.txt"
     control = "owner-control.txt"

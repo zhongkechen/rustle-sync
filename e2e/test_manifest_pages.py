@@ -75,7 +75,7 @@ class ManifestPageTests(DaemonTestCase):
                  lambda: {raw.decode() for raw, _ in saved_index(receiver, fid)} == want)
         self.assertFalse(any((receiver.share / path).is_file() for path in paths))
 
-    @requires_version("v3", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync", peer_fixture="signed-manifest page writer")
     def test_large_signed_manifest_pages(self):
         # Stock peers batch at 256; only this sender's test fixture forces wider pages.
         directory = str(Path(__file__).resolve().parent)

@@ -61,7 +61,7 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
-The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries); `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
+The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
@@ -173,8 +173,11 @@ Standard cases run two real daemons over loopback with separate state,
 folders and ports. Each side creates the share in turn while target and
 peer identities stay fixed. Read-write tests check nested multi-piece files
 by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
-Read-only tests check exact receipt with B, H or E keys. Advanced tests also
-check that read-only members cannot publish changes.
+Read-only tests with B, H or E keys exercise both roles. As owner, the target
+sends files, updates and deletions to a read-only peer; this does not test
+rejection of a write request. As the read-only client, the target receives
+updates without propagating its local additions, replacements or deletions.
+Advanced tests also check that read-only members cannot publish changes.
 
 For direct advanced shares, run both owner directions through approval,
 promotion, demotion and revocation. After restart the member must still
