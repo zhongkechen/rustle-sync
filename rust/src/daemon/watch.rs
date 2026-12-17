@@ -236,6 +236,8 @@ mod platform {
         ) -> FSEventStreamRef;
         fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueue);
         fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        #[cfg(test)]
+        fn FSEventStreamFlushSync(stream_ref: FSEventStreamRef);
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
@@ -449,6 +451,14 @@ mod platform {
             }
         }
 
+        #[cfg(test)]
+        pub(super) fn flush_test_events(&self) {
+            assert!(!self.stream.is_null(), "FSEvents stream did not start");
+            // SAFETY: the stream is started and this test runs off its callback queue,
+            // without holding the pending-events mutex.
+            unsafe { FSEventStreamFlushSync(self.stream) };
+        }
+
         pub(super) fn wait(&mut self, timeout: Duration) -> Option<BTreeSet<PathBuf>> {
             let (lock, condvar) = &*self.signal;
             let guard = lock.lock().ok()?;
@@ -637,7 +647,9 @@ mod tests {
         use std::fs;
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("share");
-        fs::create_dir_all(&root).expect("mkdir");
+        let ignore_list = root.join(".sync/IgnoreList");
+        fs::create_dir_all(ignore_list.parent().unwrap()).expect("sync dir");
+        fs::write(&ignore_list, b"").expect("initial ignore list");
         let mut watch = Watch::new().expect("macOS FSEvents watcher");
         let mut roots = BTreeSet::new();
         roots.insert(root.clone());
@@ -645,24 +657,39 @@ mod tests {
         fs::create_dir_all(&sibling).expect("mkdir sibling");
         roots.insert(sibling.clone());
         watch.refresh(roots);
-        let _ = watch.wait(Duration::ZERO); // Drain initial reconciliation.
+        // Deliver any startup events before discarding the all-root reconciliation.
+        // A zero-duration wait alone drains the Rust queue, not the OS event stream.
+        watch.0.flush_test_events();
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Some(BTreeSet::from([root.clone(), sibling.clone()]))),
+            "FSEvents did not reconcile both registered roots"
+        );
 
         let file = root.join("nested").join("hello.txt");
         fs::create_dir_all(file.parent().unwrap()).expect("nested");
         fs::write(&file, b"hello macos").expect("write");
         let mut seen = false;
+        let mut other_batches = Vec::new();
         for _ in 0..20 {
-            if watch.wait(Duration::from_millis(200)).is_some_and(|roots| {
-                roots.is_some_and(|paths| paths.contains(&root) && !paths.contains(&sibling))
-            }) {
-                seen = true;
-                break;
+            if let Some(Some(paths)) = watch.wait(Duration::from_millis(200)) {
+                if paths.contains(&root) && !paths.contains(&sibling) {
+                    seen = true;
+                    break;
+                }
+                other_batches.push(paths);
             }
         }
-        assert!(seen, "FSEvents did not notify for nested file creation");
+        assert!(
+            seen,
+            "FSEvents did not notify only the changed root for nested file creation; other batches: {other_batches:?}"
+        );
 
-        fs::create_dir_all(root.join(".sync")).expect("sync dir");
-        fs::write(root.join(".sync/IgnoreList"), b"*.tmp\n").expect("ignore list");
+        // Finish delivering events from the first write before testing the rule file;
+        // a late callback for hello.txt must not satisfy the IgnoreList assertion.
+        watch.0.flush_test_events();
+        let _ = watch.wait(Duration::ZERO);
+        fs::write(&ignore_list, b"*.tmp\n").expect("update ignore list");
         let mut seen_rules = false;
         for _ in 0..20 {
             if watch
