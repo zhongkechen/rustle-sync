@@ -8,12 +8,16 @@ from contextlib import ExitStack
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from client_adapters import RustleAdapter
+# Reuse the source checkout's process helpers without registering benchmark cases.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e"))
+
 from compat import allocate_ports, command_prefix
 from disk_contract import data, decode
+from rustle_adapter import rustle_spec
 from sync_scenarios import wait_for
 
 
@@ -53,8 +57,9 @@ def summarize(samples, errors):
 def run_case(root, sender, receiver, count, live_count, timeout):
     ports = allocate_ports()
     with ExitStack() as stack:
-        owner = RustleAdapter(sender, "sender", root / "sender", *ports[:2])
-        target = RustleAdapter(receiver, "receiver", root / "receiver", *ports[2:])
+        owner = rustle_spec(sender).make("sender", root / "sender", *ports[:2])
+        target = rustle_spec(receiver).make("receiver", root / "receiver", *ports[2:])
+        # Sample the service, not command-adapter process launch time.
         for node in (owner, target):
             stack.callback(node.stop)
         history = [owner.share / f"removed-{i:05d}" for i in range(count)]

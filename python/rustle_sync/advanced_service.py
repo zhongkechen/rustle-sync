@@ -5,6 +5,7 @@
 from contextlib import suppress
 from dataclasses import replace
 import secrets
+from select import select
 import socket
 from threading import Condition
 import time
@@ -208,6 +209,11 @@ class AdvancedShares:
                     continue
             except InvitationDenied:
                 with self.node.lock:
+                    current = self.state.get(fid)
+                    if (current is None or current.get(b"invite") != invite.secret
+                            or current.get(b"share") != invite.share or fid in self.node.folders
+                            or self.identity.get(fid) is not identity or self.node.stopping.is_set()):
+                        return
                     self._save(fid, denied=1, invite=b"")
                     self.candidates.pop(fid, None)
                     self._wake_discovery()
@@ -364,13 +370,59 @@ class AdvancedShares:
             fid = self._find_invite(tunnel.share)
         if fid is None:
             return False
-        opcode, channel, payload = tunnel.read_frame()
-        if opcode != 1 or payload:
-            raise ValueError("Expected an advanced invitation substream")
-        tunnel.mux(2, channel)
-        request = tunnel.record(channel)
-        if request.get(b"m") != b"get_access":
-            raise ValueError("Expected an advanced invitation request")
+        deadline = time.monotonic() + 40
+        previous = None
+        opening = None
+        for _ in range(16):
+            if opening is None:
+                opening = tunnel.read_frame(deadline=deadline)
+            opcode, channel, payload = opening
+            opening = None
+            if previous is not None and opcode == 4 and channel == previous and not payload:
+                opcode, channel, payload = tunnel.read_frame(deadline=deadline)
+                previous = None
+            if opcode != 1 or payload or channel == previous:
+                raise ValueError("Expected an advanced invitation substream")
+            tunnel.mux(2, channel)
+            request = tunnel.record(channel, deadline=deadline, strict=True)
+            if request.get(b"m") != b"get_access":
+                raise ValueError("Expected an advanced invitation request")
+            user = self._register_invitation_request(tunnel, fid, request)
+            pending = False
+            while time.monotonic() < deadline:
+                response = self._invitation_response(tunnel, fid, user, request)
+                if response is not None:
+                    tunnel.message(channel, response)
+                    tunnel.flush_compressed()
+                    # Keep successful approval's existing orderly shutdown.
+                    with suppress(OSError):
+                        sock = tunnel.wire.sock
+                        sock.shutdown(socket.SHUT_WR)
+                        sock.settimeout(0.5)
+                        sock.recv(4096)
+                    return True
+                if not pending:
+                    tunnel.message(channel, {b"m": b"pending"})
+                    tunnel.flush_compressed()
+                    pending = True
+                sock = tunnel.wire.sock
+                if not (getattr(tunnel.wire, "prefix", b"") or tunnel._rx_mux_buf
+                        or select([sock], [], [], min(0.1, max(0, deadline - time.monotonic())))[0]):
+                    continue
+                opcode, source, payload = tunnel.read_frame(deadline=deadline)
+                if opcode == 4 and source == channel and not payload:
+                    tunnel.pending.pop(channel, None)
+                    previous = None
+                    break
+                if opcode == 1 and source != channel and not payload:
+                    tunnel.pending.pop(channel, None)
+                    previous = channel
+                    opening = (opcode, source, payload)
+                    break
+                raise ValueError("Unexpected advanced invitation substream frame")
+        return True
+
+    def _register_invitation_request(self, tunnel, fid, request):
         name, keys = request[b"identity"][b"name"], request[b"identity"][b"public_keys"]
         if not isinstance(name, bytes) or not 0 < len(name) <= 1024 or set(keys) != {b"access", b"authority", b"file"}:
             raise ValueError("Invalid advanced member identity")
@@ -398,47 +450,34 @@ class AdvancedShares:
                 )
                 if len(members) >= MAX_ADVANCED_MEMBERS or outstanding >= MAX_PENDING_REQUESTS:
                     raise ValueError("Advanced membership request limit reached")
-                member = {b"name": name, b"public_keys": keys,
+                member = {b"name": name, b"public_keys": keys, b"request_invite": tunnel.share,
                           b"tunnel_revocation": int(request.get(b"tunnel_revocation") == 1)}
                 self._save(fid, members={**members, user: member})
+        return user
 
-        def decision():
+    def _invitation_response(self, tunnel, fid, user, request):
+        with self.node.lock:
+            if self._find_invite(tunnel.share) != fid or self.credential(tunnel.share) is None:
+                raise EOFError("Advanced invitation is unavailable")
+            folder = self._owner(fid)
             record = self.state[fid][b"members"][user]
-            return record.get(b"access_cert"), bool(record.get(b"denied"))
-
-        with self.approvals:
-            access, denied = decision()
-        if access is None and not denied:
-            tunnel.message(channel, {b"m": b"pending"})
-            with self.approvals:
-                self.approvals.wait_for(
-                    lambda: self.credential(tunnel.share) is None or any(decision()), timeout=20,
-                )
-                if self.credential(tunnel.share) is None:
-                    return True
-                access, denied = decision()
-        if access is not None or denied:
-            with self.node.lock:
-                if self.credential(tunnel.share) is None:
-                    raise EOFError("Advanced invitation is unavailable")
-                if denied or not folder.key.active(user):
-                    authority = DirectAuthority(folder.key.enrollment.root, self.identity[fid], self.node.peer_id)
-                    response = authority.denial(folder.key.share, tunnel.share, user)
-                else:
-                    entries = [{b"main": entry[b"main"], b"signature": entry[b"signature"]}
-                               for entry in folder.key.acl[b"entries"]]
-                    response = {b"m": b"access", b"status": b"approved", b"acl": entries,
-                                b"root_cert": folder.key.enrollment.root, b"access_cert": access}
-            tunnel.message(channel, response)
-            tunnel.flush_compressed()
-            # Deliver the credentials before closing the invitation connection.
-            # A peer can still have queued stream messages when it gets approved.
-            with suppress(OSError):
-                sock = tunnel.wire.sock
-                sock.shutdown(socket.SHUT_WR)
-                sock.settimeout(0.5)
-                sock.recv(4096)
-        return True
+            access = record.get(b"access_cert")
+            denied = bool(record.get(b"denied"))
+            if access is None and not denied:
+                return None
+            if denied:
+                if record.get(b"request_invite") != tunnel.share:
+                    raise EOFError("Advanced denial belongs to another invitation")
+                authority = DirectAuthority(folder.key.enrollment.root, self.identity[fid], self.node.peer_id)
+                response = authority.denial(folder.key.share, tunnel.share, user)
+                if request.get(b"tunnel_revocation") != 1:
+                    response.update({b"m": b"access", b"status": b"rejected"})
+                return response
+            entries = [{b"main": entry[b"main"], b"signature": entry[b"signature"]}
+                       for entry in folder.key.acl[b"entries"]]
+            status = b"approved" if folder.key.active(user) else b"revoked"
+            return {b"m": b"access", b"status": status, b"acl": entries,
+                    b"root_cert": folder.key.enrollment.root, b"access_cert": access}
 
     def pending(self, fid):
         with self.node.lock:

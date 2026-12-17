@@ -42,9 +42,12 @@ class AdvancedInviteConfigTests(DaemonTestCase):
         self.assertEqual(original["name"], "Custom owner display name")
         self.assertCountEqual(original["hosts"], [f"{LOOPBACK}:{port}" for port in ports])
 
-        for _ in range(2):
-            node.stop()
-            node.start(10)
+        # Check creation on the original process as well as after both
+        # restarts; a restart must not be required to preserve settings.
+        for attempt in range(3):
+            if attempt:
+                node.stop()
+                node.start(10)
             self.assertEqual(node.http("GET", "client")["peerid"], identity)
             [share] = node.http("GET", "advanced")["shares"]
             self.assertEqual(share["name"], original["name"])

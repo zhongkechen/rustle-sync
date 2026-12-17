@@ -23,7 +23,7 @@ class TransferDeliveryFailureTests(DaemonTestCase):
         (destination / outgoing.name).mkdir(parents=True)
         obstruction = destination / outgoing.name / "nested"
         obstruction.write_bytes(b"existing file in place of a directory")
-        job = sender.http("POST", "jobs/send", {
+        job = sender.control("job_send", **{
             "paths": [str(outgoing)], "ttl": 3600, "searchlan": False,
             "advertise_hosts": [f"{LOOPBACK}:{sender.peer_port}"],
         })
@@ -50,7 +50,7 @@ class TransferDeliveryFailureTests(DaemonTestCase):
         receiver = self.start_node("empty-receiver")
         empty = self.root / "empty.txt"
         empty.touch()
-        sent = sender.http("POST", "jobs/send", {
+        sent = sender.control("job_send", **{
             "paths": [str(empty)], "ttl": 3600, "searchlan": False,
             "advertise_hosts": [f"{LOOPBACK}:{sender.peer_port}"],
         })

@@ -61,12 +61,12 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
-The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries); `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
+The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
-Chromium (or Google Chrome) and Node.js. The advanced-sharing disk contract uses OpenSSL 3 (`brew install openssl@3` on macOS).
+Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B history disk contracts use OpenSSL 3 (`brew install openssl@3` on macOS).
 
 | Goal | Entry point |
 | --- | --- |
@@ -78,13 +78,11 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing disk contract uses
 ### Discover tests
 
 Use the shared runner to list cases, run the full suite, or select a single
-case. For an installed CLI on `PATH`, both endpoints default to `rustle-sync`.
-Use `--target` and `--peer` to override those roles.
+case. Listing does not require endpoints; execution requires two explicit adapters.
 
 ```sh
 python3 e2e/run.py --list
-python3 e2e/run.py --profile all
-python3 e2e/run.py --case def-read-only-peer-creates
+python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
 
 The existing harness unit tests are white-box tests of the runner and its
@@ -98,28 +96,31 @@ python3 -m unittest discover -s e2e/tests -v
 
 The E2E matrix has two axes: **feature** (e.g. sync, advanced sharing, archive,
 recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
-(`--target` under test, `--peer` assisting). A profile is a cumulative
+(`--target-adapter` under test, `--peer-adapter` assisting). A profile is a cumulative
 capability filter, not an implementation or a separate test suite.
-`--version` is an alias for `--profile`. Public CI runs the four Python/Rust
-pairings. Tests that exercise only the target, such as invalid volume rejection,
-have the same assertion regardless of peer.
+Public CI runs all four Python/Rust pairings on Linux. On macOS it runs only
+Rust → Python and Python → Rust; the implementation-specific tests and DMG build
+still run on macOS. Tests that exercise only the target, such as invalid volume
+rejection, have the same assertion regardless of peer.
 
-Choose the commands by role. In the CLI workflow, `--target` runs the CLI
-and `--peer` runs its server. In the linked-device and ciphertext-replica
-restart cases, the restarted node uses `--target`. The owner and any
-additional reader use `--peer`. The LAN and TCP tracker discovery workflows
-use `--peer` for the sender and `--target` for the receiver. The REST and
-legacy API transfer workflow tests the sender against a `--peer` receiver.
+Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
+and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica
+restart cases, the restarted node uses `--target-adapter`. The owner and any
+additional reader use `--peer-adapter`. The LAN and TCP tracker discovery workflows
+use `--peer-adapter` for the sender and `--target-adapter` for the receiver. The REST and
+legacy API transfer workflow tests the sender against a `--peer-adapter` receiver.
 
-Case eligibility depends on the requested feature, cumulative profile and fixture capabilities, not on the selected executable or a peer implementation name. Do not add a `supported_peers` list or use implementation names to hide failing pairs. Target-only cases declare that they need only a target. If a selected case requires an operation its adapter or fixture does not provide, report a failure instead of silently skipping it.
+Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
-Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. Because `--target` in this suite is always a Rustle Sync implementation, verifying v1 SQLite storage format or local management interfaces checks target implementation details regardless of which profile the exercised protocol feature belongs to. Endpoint selection (`--fixture-module` or `--*-adapter`) is independent of the profile tier. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
+Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.
+
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. The local contract cases require the endpoint under test to expose the specified Rustle Sync storage or management interface, regardless of profile. Endpoint selection is independent of profile. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
 
 | Profile | Capabilities added at this tier |
 | --- | --- |
 | `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. There are currently no incremental cases here. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. This includes verifying a signed denial delivered over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -128,28 +129,48 @@ for a smoke test, or pair different builds to check for regressions.
 
 ```sh
 python3 e2e/run.py --profile all --feature recovery --list
+adapter=rustle_adapter:RustleAdapter
 py="$PWD/.venv/bin/rustle-sync"
 rs="$PWD/rust/target/debug/rustle-sync"
-python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target "$rs" --peer "$py"
-python3 e2e/run.py --profile v3 --target "$py" --peer "$rs"
-python3 e2e/run.py --feature advanced --feature recovery --target "$rs" --peer "$py"
+python3 e2e/run.py --profile v2 --case def-read-only-peer-creates --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
+python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$py" --peer-command "$rs"
+python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
 Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
 
-Use `--report-json /path/to/results.json` to record selected case names, feature and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
+Use `--report-json /path/to/results.json` to record selected case names, features, elapsed times and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
+The **Summary** tab of each Python or Rust CI run shows this table for each E2E job, including failed or unrun cases when a report is available.
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
-unmatched patterns, failed tests or skipped selections. `--timeout` sets
-the wait per readiness or transfer check. `--quiet-time` controls how long
-to watch for an unwanted transfer.
+unmatched patterns, failed tests or skipped selections. When supplied,
+`--timeout` overrides each readiness or sync polling wait across the catalog
+and workflows, and `--quiet-time` overrides how long they observe an unwanted
+transfer. With neither flag, catalog cases default to 60 and 5 seconds and
+workflows keep their case-specific defaults. These switches do not change
+protocol timers, socket I/O limits, subprocess limits, or the overall CI job
+deadline. All browser cases use the same Chromium or Google Chrome discovery
+(on macOS this includes the standard application bundles) and require Node.js.
 
-The built-in driver expects the public `serve` flags and REST endpoints
+The bundled RustleAdapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
 Only run trusted clients and adapters.
+
+### Advanced-share denial interoperability
+
+An explicit denial is authenticated separately from invitation transport. An
+invitation SRP session only proves possession of the invitation secret; it
+does not identify the owner. Rustle Sync verifies the pinned owner certificate
+and a signature bound to the share, invitation, and applicant before saving
+a definitive denial. This also applies to the compatibility response format.
+
+A Rustle owner can return its signed decision in the format understood by a
+Resilio Sync 3.1.3 applicant. A stock Resilio Sync 3.1.3 owner sends an
+unsigned rejection. A Rustle applicant does not save that as definitive
+denial. A timeout, disconnect, expiry, or missing request is not a denial.
 
 ### What a profile verifies
 
@@ -157,8 +178,11 @@ Standard cases run two real daemons over loopback with separate state,
 folders and ports. Each side creates the share in turn while target and
 peer identities stay fixed. Read-write tests check nested multi-piece files
 by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
-Read-only tests check exact receipt with B, H or E keys. Advanced tests also
-check that read-only members cannot publish changes.
+Read-only tests with B, H or E keys exercise both roles. As owner, the target
+sends files, updates and deletions to a read-only peer; this does not test
+rejection of a write request. As the read-only client, the target receives
+updates without propagating its local additions, replacements or deletions.
+Advanced tests also check that read-only members cannot publish changes.
 
 For direct advanced shares, run both owner directions through approval,
 promotion, demotion and revocation. After restart the member must still
@@ -178,7 +202,7 @@ certificate verification. Only persist a remote rejection after verifying
 the root owner's identity and receiving an explicit revocation code or
 TLS `certificate_revoked` alert. A disconnect alone is inconclusive.
 
-The built-in CLI runs include daemon workflows and local contracts for the
+The same case selection includes daemon workflows and local contracts for the
 selected tier. Local contracts exercise the installed CLI, HTTP API and
 filesystem without importing client code. CI also runs them against the
 installed wheel.
@@ -200,34 +224,51 @@ installed wheel.
 Check the actual transport used when testing discovery, relays or recovery.
 Loopback coverage alone cannot establish WAN, NAT or third-party compatibility.
 
-### External adapters
+### Selecting cases
 
-For `v2` or `v3`, replace either CLI option with
-`--target-adapter "python3 /absolute/path/adapter.py"` or
-`--peer-adapter /absolute/path/adapter`. External command adapters run the catalog cases supported by the pair
-adapter interface; three-node recovery requires a fixture. Local contracts
-and daemon workflows require built-in endpoints. Adapters must preserve wire and share semantics even
-when the management APIs differ.
+The runner includes every case in the chosen protocol profile. Use `--feature`
+or `--case` for explicit diagnostics; combining them takes their intersection.
+The selection does not depend on the adapters.
 
-Each action starts a fresh process with the action name as its first
-argument. Daemon state persists across calls. Every action receives
-`host`, `peer_port`, `http_port`, `state_dir` and `share_dir`. For `start`,
-pass the JSON object as a single additional argument. All other actions
-receive JSON on stdin and return JSON on stdout unless specified below.
+### Adapter classes
+
+Select trusted adapter classes using `--target-adapter module:Class` and
+`--peer-adapter module:Class`. Supply the executable paths with
+`--target-command` and `--peer-command` when the adapter needs them. The bundled
+`rustle_adapter:RustleAdapter` requires a Rustle Sync executable for its role.
+Quote paths containing spaces; they are passed as one path, not parsed as a shell command. Modules outside this directory may be put on
+`PYTHONPATH`; import only trusted code.
+
+A peer adapter subclasses `client_adapters.PeerAdapter`. A target adapter
+subclasses `TargetAdapter`, which extends the peer interface with native HTTP,
+CLI, launch arguments and storage. Only the target exposes those interfaces
+to scenarios. The runner wraps every assisting peer in a restricted view,
+including when the same adapter class runs on both sides.
+
+Adapters receive the role, case directory, allocated ports and their own options.
+The peer provides lifecycle methods and semantic actions via
+`control(action, **fields)`: share creation/joining, link creation, rescan,
+publication readiness, device association, file jobs and advanced membership.
+The adapter translates each action into its client's real operations. It does
+not emulate the target's API, invent data, or accept an unscoped request.
+Unsupported selected operations fail; they never remove cases.
 
 | Action | Extra input | Result |
 | --- | --- | --- |
-| `start` | — | Run in the foreground, preferably with `exec`. Bind the assigned loopback ports, use the disposable directories, disable external discovery, allow direct TCP and stop on SIGTERM. Restart with the same ports and directories. |
-| `ready` | — | Exit 0 when both listeners are ready, 1 while waiting, or another nonzero status on error. |
 | `create` | `share_format` (`ab`, `def` or `gh`) | Create in `share_dir`. Return `{"id":"local-folder-id","key":"read-write-key","read_key":"read-only-key"}`. Only read-only cases require `read_key`. |
 | `join` | `share_format`, `key` | Join in `share_dir` with the supplied key. Return `{"id":"local-folder-id"}`. |
 | `connect` | Local `id`, `peer_host`, `remote_port` | Persist the address for this share and return `{}`. |
+| `rescan_read_only` | Local `id` | Verify the folder is registered read-only, request a rescan, and return `{}`. |
+| `http` (target only) | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `TargetAdapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
 
-Use disposable identities and generated keys. Pass keys and invitation
-inputs only through stdin. Keep them out of arguments and logs. The runner
-suppresses adapter responses, but daemon logs may contain test details.
-Use `--logs /private/directory` when debugging. Keep private adapters and
-their invocations outside the repository.
+
+Use disposable identities and generated keys. Never log keys or invitation links.
+Use `--logs /private/directory` to inspect local daemon logs.
+
+An adapter may implement `suite_context(options)` for suite-scoped resources or
+`after_approval(timeout)` for member-specific lifecycle actions before the
+shared role and file assertions. An optional `mark_case_failed()` hook lets catalog
+adapters retain local diagnostics during cleanup after a failed scenario.
 
 #### Advanced membership actions
 
@@ -252,27 +293,16 @@ read-only access and revocation after reopening.
 Keep test inputs and assertions in the public scenario; a driver changes
 only client setup and operations. Do not fork an assertion for a client name.
 
-For an out-of-tree fixture, use `--fixture-module module` and set `PYTHONPATH`
-to its trusted directory. Supply `open_sync(case)` or `open_membership(case)`
-as needed, each yielding `SyncPair(target, peer)`. A three-node recovery
-fixture supplies `recovery_sources(case)`, returning `RecoverySources` with
-the target command and factories for the source endpoints. The case's role
-indicates whether the configured peer is the primary or backup; the receiver
-remains the target. The public runner owns the test list and all assertions.
-The optional `environment()` sets up a suite-wide context. A module can declare
-`SUPPORTS_ADVANCED_DENIAL = True` to opt into the two v3 denial scenarios.
-Its owner must implement `advanced_set_member(action="deny")` and its applicant
-must report the definitive `advanced_state.role == "denied"` across restart
-in both endpoint directions. Built-in endpoints always run those cases;
-plain command adapters and modules without the declaration do not select them.
-An explicit selection of an unsupported denial case fails rather than skipping. External fixtures
-do not run built-in daemon workflows or local CLI or disk contracts. By
-default, the catalog tests both endpoints as standard share creators. Use
-`--case "*-peer-creates"` to diagnose peer-created shares only, or
-`--list` to inspect the full selection. A skipped selected case fails the run. Keep private clients, logs and research
-out of the public repository and out of the black-box test runner.
+Migrate any out-of-tree `--fixture-module` hooks to adapter classes. The
+runner owns endpoint creation for each role, including both recovery sources.
+Use `--case "*-peer-creates"` to request peer-created shares only. Owner-side
+rejection remains in `v3`: it checks the owner clears the request and does not
+grant access. The member-side lifecycle in `v3` covers approval, role changes,
+and revocation; a definitive, signed `denied` state on the applicant is tested
+separately in `rustle`, including restart and browser cases. Keep private
+clients, adapter implementations, invocations and logs outside the public repository.
 
-### Compare large signed-history imports
+## Benchmark large signed-history imports
 
 This opt-in benchmark creates and deletes disposable files through a real
 loopback sender, then imports into an empty selective Rustle receiver with
@@ -280,9 +310,9 @@ placeholders enabled. Use release builds and the same sender and filesystem
 for both runs. The default sizes are 1,000, 5,000 and 20,000 tombstones.
 
 ```sh
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
 ```
 
@@ -302,6 +332,8 @@ across the incoming update, rather than repeated for each row.
 
 ## Verify local storage
 
+Inspect or seed internal storage only on nodes using the target implementation. Verify peers through public interfaces and observable behavior. An explicit stopped-volume handoff checks the target volume, not a separate peer’s internal storage.
+
 Storage is an assertion within a feature, not a separate suite or a
 comparison between writers. Check each target independently against the
 [documented v1 contract](adr/0001-local-storage-format.md) and
@@ -315,14 +347,14 @@ own output is valid.
 | --- | --- |
 | Sync, metadata and recovery | Raw byte paths, signed tombstones, xattr fingerprints, canonical piece names/hashes, corrupt-piece negative control and resume |
 | Archive and selective sync | Archived bytes and ownership stamps, retention of signed deletions and legacy files during cleanup, safe removal of owned placeholders |
-| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, atomic job registration and rollback, transfer staging and completion, diagnostic events |
+| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, consistent job records and service registrations, transfer staging and completion, diagnostic events |
 | Migration and management | Persisted peer ID, volume locking, preservation of unknown folder fields and refusal to rewrite malformed or unsupported volumes |
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
-Run `python3 e2e/run.py --feature recovery --feature metadata --target "$rs" --peer "$py"`
+Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
 to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
@@ -332,6 +364,8 @@ The portable recovery component tests exercise the selected index and the exact 
 The ADR 0003 recovery generation component test now exercises the real selector commit. It verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
 
 The ciphertext staging test verifies bytes before making the digest-named block visible. Short, oversized and corrupt input never publishes a block. A repeat keeps the verified file, and an invalid existing file is not overwritten. The selector is unchanged.
+
+The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 ### Handoff checklist
 
