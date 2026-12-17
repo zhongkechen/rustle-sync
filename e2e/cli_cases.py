@@ -9,7 +9,7 @@ import secrets
 from tempfile import TemporaryDirectory
 
 import contracts
-from client_adapters import RustleAdapter
+from client_adapters import mark_case_failed
 from compat import allocate_ports, connect_pair
 from suites import SyncPair, build_suite
 
@@ -20,13 +20,16 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
         with TemporaryDirectory(prefix="sync-profile-") as work, ExitStack() as stack:
             ports = allocate_ports()
             endpoints = []
-            for i, (role, adapter, command) in enumerate(specs):
+            for i, (role, command) in enumerate(specs):
                 options = {"api_key": secrets.token_urlsafe(24)} if case.kind == "contract" else {}
-                endpoint = adapter(command, role, Path(work) / role, *ports[2*i:2*i+2], **options)
+                endpoint = command.make(role, Path(work) / role, *ports[2*i:2*i+2], **options)
                 endpoints.append(endpoint)
                 stack.callback(endpoint.stop)
             try:
                 yield endpoints
+            except BaseException:
+                mark_case_failed(endpoints)
+                raise
             finally:
                 if logs:
                     for endpoint in endpoints:
@@ -49,13 +52,9 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
                 target.connect(joined["id"], peer)
             else:
                 joined_id = connect_pair(target, peer, case.role, case.share_format, case.mode, timeout)
-                reader = target if case.role == "peer" else peer
-                if case.mode == "read-only" and isinstance(reader, RustleAdapter):
+                if case.mode == "read-only" and case.role == "peer":
                     def rescan_reader():
-                        route = f"folders/{joined_id}"
-                        if reader.http("GET", route)["iswritable"] is not False:
-                            raise AssertionError("Reader is not registered read-only")
-                        reader.http("POST", route + "/rescan")
+                        target.rescan_read_only(joined_id)
 
             def restart(endpoint, while_stopped):
                 endpoint.stop()
@@ -71,7 +70,7 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
 
     def recovery_sources(case):
         from test_recovery import RecoverySources
-        target, peer = (tuple(spec[2]) for spec in specs)
+        target, peer = (spec[1] for spec in specs)
         return RecoverySources(target, peer, peer_primary=case.role == "primary")
 
     def run_contract(case):

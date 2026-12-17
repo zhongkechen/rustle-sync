@@ -8,3 +8,5 @@ __pycache__/
 /python/.venv/
 /python/build/
 /python/dist/
+/.build/
+/.swiftpm/

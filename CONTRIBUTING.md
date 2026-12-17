@@ -44,7 +44,7 @@ Rustle Sync guarantees backward compatibility only for features that shipped as 
 
 For bug fixes, add a regression test that reproduces the failure before the fix. Prefer shared [`e2e/`](e2e/) tests with identical inputs and expectations for normal, boundary and failure cases. Use isolated temporary directories, test keys and separate ports.
 
-For core synchronization changes, run the affected cases with `python3 e2e/run.py` using the following `--target` and `--peer` pairs. Use `--profile all --list` to discover cases and `--case` to select them. Supply absolute executable paths.
+For core synchronization changes, run the affected cases with `python3 e2e/run.py` using the following `--target-adapter` and `--peer-adapter` pairs. Use `--profile all --list` to discover cases and `--case` to select them. Supply absolute executable paths.
 
 | Target | Peer | Coverage |
 | --- | --- | --- |

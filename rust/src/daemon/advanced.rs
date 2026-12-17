@@ -9,13 +9,13 @@ use std::sync::{atomic::Ordering, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::management_http::Method;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
-use tiny_http::Method;
 
 use crate::advanced::{
-    entry_digest, entry_id, validate_identity, verify_denial, AclStorage, Advanced, Identity,
-    Invitation, TlsRole,
+    entry_digest, entry_id, validate_identity, verified_enrollment_denial, AclStorage, Advanced,
+    Identity, Invitation, TlsRole,
 };
 use crate::bencode::{bytes, dict, frame, int, Dict, Value};
 use crate::crypto::{random, sha1, ShareKey};
@@ -962,74 +962,104 @@ impl Node {
     }
 
     pub(super) fn serve_invitation(&self, mut tunnel: Tunnel) -> Result<()> {
-        let opening = tunnel.receive()?;
-        ensure!(
-            opening.op == 1 && opening.payload.is_empty(),
-            "invalid invitation session opening"
-        );
-        let channel = opening.channel;
-        tunnel.mux(2, channel, &[])?;
-        let request = tunnel.read_record(channel)?;
-        ensure!(
-            request.data("m")? == b"get_access",
-            "invalid invitation request"
-        );
-        let (user, member) = pending_invitation_member(&request)?;
-        let answer = {
-            let mut shares = self.advanced.lock().unwrap();
-            let (id, _) = shares.invite(&tunnel.share).context("invitation expired")?;
-            let id = id.to_owned();
-            let share = &shares.shares[&id];
-            let owner = share.key.as_ref().context("advanced owner unavailable")?;
-            ensure!(
-                user != owner.owner,
-                "cannot enroll the advanced share owner"
-            );
-            let members = share.data.field("members")?.map()?;
-            if members.get(user.as_slice()).is_some_and(|record| {
-                record.number_or("denied", 0).ok() == Some(1)
-                    || (record.get("access_cert").is_some() && !owner.active(&user))
-            }) {
-                let root = share.data.field("enrollment")?.data("root_cert")?;
-                share.identity.denial(root, &tunnel.share, &user)?
-            } else if let Some(access) = members
-                .get(user.as_slice())
-                .and_then(|record| record.get("access_cert"))
-            {
-                let enrollment = share.data.field("enrollment")?;
-                dict([
-                    ("m", bytes(b"access")),
-                    ("status", bytes(b"approved")),
-                    ("acl", Value::List(owner.records())),
-                    ("root_cert", enrollment.field("root_cert")?.clone()),
-                    ("access_cert", access.clone()),
-                ])
-            } else {
-                if !members.contains_key(user.as_slice()) {
-                    ensure!(
-                        members.len() < MAX_ADVANCED_MEMBERS,
-                        "advanced member limit reached"
-                    );
-                    ensure!(
-                        members
-                            .values()
-                            .filter(|record| record.get("access_cert").is_none()
-                                && record.number_or("denied", 0).ok() != Some(1))
-                            .count()
-                            < MAX_PENDING_REQUESTS,
-                        "advanced pending request limit reached"
-                    );
-                    let mut members = members.clone();
-                    members.insert(user.to_vec(), member);
-                    let mut next = share.data.clone();
-                    next.put("members", Value::Dict(members));
-                    shares.persist(&id, &next)?;
-                    shares.shares.get_mut(&id).expect("registered share").data = next;
-                }
-                dict([("m", bytes(b"pending"))])
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut previous = None;
+        for _ in 0..16 {
+            let mut opening = tunnel.receive_before(deadline)?;
+            if previous == Some(opening.channel) && opening.op == 4 && opening.payload.is_empty() {
+                opening = tunnel.receive_before(deadline)?;
+                previous = None;
             }
-        };
-        tunnel.message(channel, &answer)
+            ensure!(
+                opening.op == 1 && opening.payload.is_empty() && previous != Some(opening.channel),
+                "invalid invitation session opening"
+            );
+            let channel = opening.channel;
+            tunnel.mux(2, channel, &[])?;
+            let request = tunnel.read_record_before(channel, deadline)?;
+            ensure!(
+                request.data("m")? == b"get_access",
+                "invalid invitation request"
+            );
+            let (user, mut member) = pending_invitation_member(&request)?;
+            member.put("request_invite", bytes(&tunnel.share));
+            let answer = {
+                let mut shares = self.advanced.lock().unwrap();
+                let (id, _) = shares.invite(&tunnel.share).context("invitation expired")?;
+                let id = id.to_owned();
+                let share = &shares.shares[&id];
+                let owner = share.key.as_ref().context("advanced owner unavailable")?;
+                ensure!(
+                    user != owner.owner,
+                    "cannot enroll the advanced share owner"
+                );
+                let members = share.data.field("members")?.map()?;
+                if members
+                    .get(user.as_slice())
+                    .is_some_and(|record| record.number_or("denied", 0).ok() == Some(1))
+                {
+                    let root = share.data.field("enrollment")?.data("root_cert")?;
+                    let record = &members[user.as_slice()];
+                    ensure!(
+                        record.data("request_invite").ok() == Some(tunnel.share.as_slice()),
+                        "advanced denial belongs to another invitation"
+                    );
+                    let mut answer = share.identity.denial(root, &tunnel.share, &user)?;
+                    if request.number_or("tunnel_revocation", 0)? != 1 {
+                        answer.put("m", bytes(b"access"));
+                        answer.put("status", bytes(b"rejected"));
+                    }
+                    answer
+                } else if let Some(access) = members
+                    .get(user.as_slice())
+                    .and_then(|record| record.get("access_cert"))
+                {
+                    let enrollment = share.data.field("enrollment")?;
+                    let status: &[u8] = if owner.active(&user) {
+                        b"approved"
+                    } else {
+                        b"revoked"
+                    };
+                    dict([
+                        ("m", bytes(b"access")),
+                        ("status", bytes(status)),
+                        ("acl", Value::List(owner.records())),
+                        ("root_cert", enrollment.field("root_cert")?.clone()),
+                        ("access_cert", access.clone()),
+                    ])
+                } else {
+                    if !members.contains_key(user.as_slice()) {
+                        ensure!(
+                            members.len() < MAX_ADVANCED_MEMBERS,
+                            "advanced member limit reached"
+                        );
+                        ensure!(
+                            members
+                                .values()
+                                .filter(|record| record.get("access_cert").is_none()
+                                    && record.number_or("denied", 0).ok() != Some(1))
+                                .count()
+                                < MAX_PENDING_REQUESTS,
+                            "advanced pending request limit reached"
+                        );
+                        let mut members = members.clone();
+                        members.insert(user.to_vec(), member);
+                        let mut next = share.data.clone();
+                        next.put("members", Value::Dict(members));
+                        shares.persist(&id, &next)?;
+                        shares.shares.get_mut(&id).expect("registered share").data = next;
+                    }
+                    dict([("m", bytes(b"pending"))])
+                }
+            };
+            let pending = answer.data("m")? == b"pending";
+            tunnel.message(channel, &answer)?;
+            if !pending {
+                return Ok(());
+            }
+            previous = Some(channel);
+        }
+        Ok(())
     }
 
     pub(super) fn accept_advanced(&self, socket: TcpStream, share: [u8; 32]) -> Result<()> {
@@ -1193,10 +1223,16 @@ impl Node {
         if reply.data("m")? == b"pending" {
             return Ok(false);
         }
-        if reply.data("m")? == b"denied" {
-            verify_denial(&reply, data.data("share")?, secret, &identity.user)?;
+        if verified_enrollment_denial(&reply, data.data("share")?, secret, &identity.user)? {
             let mut shares = self.advanced.lock().unwrap();
             let registration = shares.shares.get(id).ok_or(NotFound)?;
+            if registration.key.is_some()
+                || registration.data.data("secret")? != secret
+                || registration.data.data("share")? != data.data("share")?
+                || !Arc::ptr_eq(&registration.identity, &identity)
+            {
+                return Ok(false);
+            }
             let mut next = registration.data.clone();
             next.put("denied", int(1));
             next.put("secret", bytes(b""));

@@ -410,10 +410,20 @@ impl Registry {
         }
     }
 
-    fn insert(&mut self, share: &[u8], peer: PeerId, mut entry: Peer) -> Result<bool> {
+    fn insert(
+        &mut self,
+        share: &[u8],
+        peer: PeerId,
+        mut entry: Peer,
+        datagram: bool,
+    ) -> Result<bool> {
         let bucket = self.shares.get(share);
         let prior = bucket.and_then(|peers| peers.get(&peer));
         let prior_ip = prior.map(|record| record.ip);
+        ensure!(
+            permits_registration(prior_ip, entry.ip, datagram),
+            "tracker datagram cannot move an active registration"
+        );
         ensure!(
             prior.is_some() || self.record_count < MAX_RECORDS,
             "too many tracker records"
@@ -452,6 +462,11 @@ impl Registry {
     }
 }
 
+// A raw datagram cannot establish reachability at a new source address.
+fn permits_registration(prior: Option<IpAddr>, incoming: IpAddr, datagram: bool) -> bool {
+    !datagram || prior.is_none_or(|address| address == incoming)
+}
+
 type Peers = Mutex<Registry>;
 
 fn normalized_addresses(request: &Value, entry: &mut Value) {
@@ -474,6 +489,10 @@ fn normalized_addresses(request: &Value, entry: &mut Value) {
             }
         }
     }
+}
+
+fn datagram_response_limit(request_bytes: usize) -> usize {
+    request_bytes.saturating_mul(4).min(4096)
 }
 
 fn datagram_reply(mut reply: Value, limit: usize) -> Option<Vec<u8>> {
@@ -524,7 +543,7 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
                 }
                 let (reply, _, _) =
                     announce(&request, remote, &raw, ttl, true, Weak::new()).ok()?;
-                datagram_reply(reply, (data.len() * 4).clamp(512, 4096))
+                datagram_reply(reply, datagram_response_limit(data.len()))
             });
             let _ = endpoint.run(
                 Some(Arc::new(move |stream, remote| {
@@ -662,6 +681,7 @@ fn announce(
                 data: entry.clone(),
                 writer,
             },
+            udp,
         )?;
         let peers = shares.shares[share].iter().filter(|(id, _)| **id != peer);
         let others = peers
@@ -694,6 +714,24 @@ fn announce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datagram_budget_has_a_ceiling_but_no_floor() {
+        assert_eq!(datagram_response_limit(0), 0);
+        assert_eq!(datagram_response_limit(100), 400);
+        assert_eq!(datagram_response_limit(2048), 4096);
+        assert_eq!(datagram_response_limit(usize::MAX), 4096);
+    }
+
+    #[test]
+    fn tracker_address_change_policy_distinguishes_streams() {
+        let first = "192.0.2.1".parse().unwrap();
+        let second = "192.0.2.2".parse().unwrap();
+        assert!(permits_registration(None, first, true));
+        assert!(permits_registration(Some(first), first, true));
+        assert!(!permits_registration(Some(first), second, true));
+        assert!(permits_registration(Some(first), second, false));
+    }
 
     #[test]
     fn datagram_budget_selects_whole_encoded_peer_records() {

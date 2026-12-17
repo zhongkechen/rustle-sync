@@ -15,6 +15,7 @@ mod hub_io;
 pub mod install_evidence;
 mod lan;
 mod links;
+mod management_http;
 mod peer;
 mod rate;
 mod relay;

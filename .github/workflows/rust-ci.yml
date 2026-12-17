@@ -25,7 +25,6 @@ jobs:
           - {os: ubuntu-24.04, target: rust, peer: rust}
           - {os: macos-15, target: rust, peer: python}
           - {os: macos-15, target: python, peer: rust}
-          - {os: macos-15, target: rust, peer: rust}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,27 +60,24 @@ jobs:
           python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
           python -m venv "$RUNNER_TEMP/rustle-peer"
           "$RUNNER_TEMP/rustle-peer/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
-          if ! command -v chromium >/dev/null; then
-            browser=""
-            if command -v google-chrome >/dev/null; then
-              browser="$(command -v google-chrome)"
-            elif [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
-              browser="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-            fi
-            if [[ -n "$browser" ]]; then
-              mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
-              printf '#!/bin/sh\nexec "%s" "$@"\n' "$browser" > "$RUNNER_TEMP/rustle-ci-bin/chromium"
-              chmod +x "$RUNNER_TEMP/rustle-ci-bin/chromium"
-              export PATH="$RUNNER_TEMP/rustle-ci-bin:$PATH"
-            fi
+          node --version
+          browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
+          if [[ -z "$browser" ]]; then
+            echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
+            exit 1
           fi
+          "$browser" --version
           py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
           rs="$PWD/rust/target/debug/rustle-sync"
           target="$rs"
           peer="$rs"
           if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
           if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all --target "$target" --peer "$peer"
+          adapter=rustle_adapter:RustleAdapter
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
+            --target-adapter "$adapter" --peer-adapter "$adapter" \
+            --target-command "$target" --peer-command "$peer" \
+            --report-json "$RUNNER_TEMP/e2e-results.json"
 
       - name: Verify signed split-replica recovery with D and E keys
         if: matrix.target == 'rust' && matrix.peer == 'python'
@@ -90,3 +86,8 @@ jobs:
         run: |
           "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_restore_split
           "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_e_requires
+
+      - name: Add E2E case results to job summary
+        if: ${{ always() }}
+        shell: bash
+        run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"
