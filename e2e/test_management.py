@@ -596,7 +596,7 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(response["value"]["usetracker"])
         self.assertTrue(response["value"]["relay"])
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v3", feature="management")
     def test_folder_known_hosts_can_be_replaced_atomically_and_persisted(self):
         node = self.start_node("replace-folder-hosts")
         fid = node.add("ab")["id"]
@@ -608,6 +608,14 @@ class ManagementTests(DaemonTestCase):
         node.http("POST", path, {"host": "127.0.0.1", "port": 47330})
         self.assertEqual(addresses(node.http("PUT", path, {"hosts": ["127.0.0.1:47331"]})),
                          [("127.0.0.1", 47331)])
+        _, legacy = legacy_session(node)
+        status, result = legacy("knownhosts", id=fid, isfolder="true")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["peer"] for item in result["value"]], ["127.0.0.1:47331"])
+        self.assertEqual(legacy("setknownhosts", id=fid, isfolder="true",
+                                hosts="127.0.0.1:47334,127.0.0.1:47335")[0], 200)
+        self.assertEqual(addresses(node.http("GET", path)),
+                         [("127.0.0.1", 47334), ("127.0.0.1", 47335)])
         replacement = {"hosts": ["127.0.0.1:47332", "[::1]:47333"]}
         expected = [("127.0.0.1", 47332), ("::1", 47333)]
         self.assertEqual(addresses(node.http("PATCH", path, replacement)), expected)
