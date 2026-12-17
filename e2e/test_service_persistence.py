@@ -517,7 +517,7 @@ class ServicePersistenceTests(DaemonTestCase):
         self.assertEqual(state(), "revoked")
         self.assertEqual(local.read_bytes(), payload)
 
-    @requires_version("v3", feature="advanced")
+    @requires_version("rustle", feature="advanced")
     def test_advanced_member_denial_survives_restart(self):
         owner, target, oid, mid, member = self.join_advanced_reader()
         identity = target.http("GET", "client")["peerid"]

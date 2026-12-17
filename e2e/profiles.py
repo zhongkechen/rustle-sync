@@ -61,8 +61,9 @@ CATALOG = (
     Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write"),
     *(Case(f"advanced-{role}-owns", "v3", "membership", role)
       for role in ("target", "peer")),
-    *(Case(f"advanced-{role}-denies", "v3", "membership", role, mode="deny")
-      for role in ("target", "peer")),
+    Case("advanced-target-denies", "v3", "membership", "target", mode="deny"),
+    # The member persists only a denial authenticated by the owner.
+    Case("advanced-peer-denies", "rustle", "membership", "peer", mode="deny"),
     *(Case(name, tier, "contract") for name, (tier, _) in CONTRACTS.items()),
 )
 

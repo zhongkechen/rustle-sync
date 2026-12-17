@@ -109,7 +109,12 @@ class FeatureRunnerTests(unittest.TestCase):
         rustle = self.list_cases("--profile", "rustle")
         self.assertLess(extended, rustle)
         self.assertEqual(rustle, self.list_cases("--profile", "all"))
-        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
+        self.assertTrue({
+            "advanced-peer-denies",
+            "test_owner_redelivers_signed_denial_on_new_substream",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_signed_denial",
+        } <= rustle - extended)
         for case in (
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
@@ -117,8 +122,8 @@ class FeatureRunnerTests(unittest.TestCase):
             "link_join_contract",
             "test_advanced_reader_uses_second_known_host_after_restart",
             "test_advanced_member_pending_and_revoked_survive_restart",
-            "test_advanced_member_denial_survives_restart",
             "test_headless_chromium_advanced_share_member_lifecycle",
+            "test_headless_chromium_advanced_share_membership_lifecycle",
             "test_master_link_disconnected_target_does_not_create_local_directory",
             "test_receive_job_management_and_file_retention_after_restart",
         ):
@@ -152,7 +157,10 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, *endpoints), expected)
         cases = self.list_cases("--profile", "v3", "--case", "advanced-*-denies",
                                 "--peer-adapter", "third-party")
-        self.assertEqual(cases, {"advanced-target-denies", "advanced-peer-denies"})
+        self.assertEqual(cases, {"advanced-target-denies"})
+        self.assertEqual(self.list_cases("--profile", "rustle", "--case", "advanced-*-denies",
+                                         "--peer-adapter", "third-party"),
+                         {"advanced-target-denies", "advanced-peer-denies"})
 
     def test_explicit_creator_selection_only_filters_by_name(self):
         args = ("--profile", "v3", "--peer-adapter", "third-party")
@@ -210,8 +218,9 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, "--peer-adapter",
                                                  "nonexistent:Adapter"), expected)
         names = self.list_cases("--profile", "v3", "--feature", "advanced")
-        self.assertTrue({"advanced-peer-owns", "advanced-target-owns",
-                         "advanced-peer-denies", "advanced-target-denies"} <= names)
+        self.assertTrue({"advanced-peer-owns", "advanced-target-owns", "advanced-target-denies"} <= names)
+        self.assertNotIn("advanced-peer-denies", names)
+        self.assertIn("advanced-peer-denies", self.list_cases("--profile", "all", "--feature", "advanced"))
         name = "advanced-target-denies"
         self.assertEqual(self.list_cases("--profile", "v3", "--case", name), {name})
 

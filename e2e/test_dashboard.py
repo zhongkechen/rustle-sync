@@ -367,30 +367,32 @@ class DashboardTests(DaemonTestCase):
     def test_headless_chromium_advanced_share_member_lifecycle(self):
         self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True)
 
-    def check_headless_chromium_advanced_share_membership_lifecycle(self, *, peer_owns):
+    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
+    @requires_version("rustle", feature="advanced")
+    def test_headless_chromium_advanced_share_member_signed_denial(self):
+        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True, signed_denial=True)
+
+    def check_headless_chromium_advanced_share_membership_lifecycle(self, *, peer_owns, signed_denial=False):
         owner = self.start_node("advanced-owner", command=self.peer_cli_command if peer_owns else None,
                                 folder_rescan_interval=0.25)
         member = self.start_node("advanced-member", command=None if peer_owns else self.peer_cli_command,
                                  folder_rescan_interval=0.25)
         profile = self.root / "advanced_chrome_profile"
         profile.mkdir()
-        if peer_owns:
-            deny_path = self.root / "denied_join"
-            deny_path.mkdir()
-            join_peers = {}
-        else:
-            denied = self.start_node("advanced-denied", command=self.peer_command,
-                                     folder_rescan_interval=0.25)
-            deny_path = denied.share
-            join_peers = {str(member.share): member, str(deny_path): denied}
         settings = {
             "ownerPath": str(owner.share),
-            "deniedPath": str(deny_path),
             "memberPath": str(member.share),
             "ownerPort": owner.peer_port,
             "ownerHost": LOOPBACK,
             "peerOwns": peer_owns,
+            "signedDenial": signed_denial,
         }
+        join_peers = {}
+        if not peer_owns:
+            denied = self.start_node("advanced-denied", command=self.peer_command,
+                                     folder_rescan_interval=0.25)
+            settings["deniedPath"] = str(denied.share)
+            join_peers = {str(member.share): member, str(denied.share): denied}
         target, peer = (member, owner) if peer_owns else (owner, member)
         with _browser_peer_bridge(
             peer, peer_owns=peer_owns, join_peers=join_peers, owner_port=owner.peer_port,
@@ -406,10 +408,12 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         if peer_owns:
             member_shares = member.http("GET", "advanced")["shares"]
-            self.assertEqual({item["role"] for item in member_shares}, {"revoked", "denied"})
-            self.assertFalse(list(deny_path.iterdir()))
+            self.assertEqual([item["role"] for item in member_shares],
+                             ["denied" if signed_denial else "revoked"])
+            if signed_denial:
+                self.assertFalse(list(member.share.iterdir()))
             return
         [owner_share] = owner.http("GET", "advanced")["shares"]
         [enrolled] = owner.http("GET", f"advanced/{owner_share['id']}/members")["members"]
         self.assertEqual(enrolled["role"], "revoked")
-        self.assertFalse(list(deny_path.iterdir()))
+        self.assertFalse(list(denied.share.iterdir()))
