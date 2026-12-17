@@ -165,12 +165,12 @@ def run_recovery(sources):
 class RecoveryTests(DaemonTestCase):
     def start_primary(self, name, payload):
         if self.sources.start_primary is not None:
-            return self.sources.start_primary(self, name, payload)
+            return (*self.sources.start_primary(self, name, payload), None)
         command = self.peer_command if self.sources.peer_primary else self.command
         primary = self.start_node("primary", command=command)
-        read_key = primary.add("ab")["read_key"]
+        created = primary.add("ab")
         write(primary, name, payload)
-        return primary, read_key, primary.stop
+        return primary, created["read_key"], primary.stop, created["id"]
 
     def check_interrupted_download(self):
         if self.sources.start_backup is not None:
@@ -182,12 +182,24 @@ class RecoveryTests(DaemonTestCase):
         name = "payload.bin"
         payload = shake_256(b"interrupted sync").digest(16 * 1024 * 1024)
         expected = sha256(payload).digest()
-        primary, read_key, stop_primary = self.start_primary(name, payload)
+        primary, read_key, stop_primary, primary_id = self.start_primary(name, payload)
         seeded = backup.add("ab", read_key)
         backup.connect(seeded["id"], primary)
-        wait_for("backup to hold the complete signed version", 25,
-                 lambda: (backup.share / name).is_file()
-                 and sha256((backup.share / name).read_bytes()).digest() == expected)
+        # Seed over the same reciprocal known-address setup as ordinary A/B sync.
+        # The receiver is still joined only after the backup has the full file.
+        if primary_id is not None:
+            primary.connect(primary_id, backup)
+        seeded_file = backup.share / name
+
+        def backup_has_file():
+            primary.alive()
+            backup.alive()
+            with suppress(FileNotFoundError):
+                return (seeded_file.stat().st_size == len(payload)
+                        and sha256(seeded_file.read_bytes()).digest() == expected)
+            return False
+
+        wait_for("backup to hold the complete signed version", 25, backup_has_file)
 
         joined = receiver.add("ab", read_key)
         receiver.connect(joined["id"], primary)
