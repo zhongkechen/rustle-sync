@@ -91,8 +91,10 @@ def run_advanced(owner, member, *, timeout, quiet_time):
     (member.share / "read-only-local.txt").unlink()
 
     change("role", "write")
-    if not owner_is_target:
-        wait_for("member role to become read/write", timeout, lambda: role_is("write"))
+    # The owner committing an ACL change doesn't make it immediately effective
+    # on the member. Wait as setup, before creating data that requires write access.
+    wait_for("member to observe read/write authorization before publishing", timeout,
+             lambda: role_is("write"))
     written = b"authorized member content\n" * 60000
     delivered(owner, member, "member-wrote.bin", written, mtime=int(time.time()) - 86400)
 

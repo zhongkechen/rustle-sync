@@ -9,12 +9,53 @@ import sqlite3
 import time
 from pathlib import Path
 
+from client_adapters import AdapterHTTPError
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from profiles import requires_version
 
 
 class ManagementTests(DaemonTestCase):
+    @requires_version("rustle", feature="management")
+    def test_receive_directory_prompt_setting_is_shared_and_persistent(self):
+        node = self.start_node("receive-directory-prefs")
+        first, second = node.share / "first", node.share / "second"
+        first.mkdir()
+        second.mkdir()
+
+        def assert_settings(path, show):
+            settings = node.http("GET", "client/settings")
+            self.assertEqual(settings["files_default_path"], str(path))
+            self.assertIs(settings["files_default_show_always"], show)
+            self.assertIs(type(settings["network_reloads"]), int)
+            _, legacy = legacy_session(node)
+            status, result = legacy("filejobpath")
+            self.assertEqual(status, 200)
+            self.assertEqual(result["value"]["path"], str(path))
+            self.assertIs(result["value"]["show_always"], show)
+
+        initial = node.http("GET", "client/settings")
+        self.assertIs(initial["files_default_show_always"], True)
+        result = node.http("PATCH", "client/settings", {"files_default_show_always": False})
+        self.assertIs(result["files_default_show_always"], False)
+        assert_settings(initial["files_default_path"], False)
+
+        node.http("PATCH", "client/settings", {"files_default_path": str(first)})
+        assert_settings(first, False)
+        result = node.http("PATCH", "client/settings",
+                           {"files_default_path": str(second), "files_default_show_always": True})
+        self.assertIs(result["files_default_show_always"], True)
+        assert_settings(second, True)
+        with self.assertRaises(AdapterHTTPError) as invalid:
+            node.http("PATCH", "client/settings",
+                      {"files_default_path": str(first), "files_default_show_always": "false"})
+        self.assertEqual(invalid.exception.status, 400)
+        assert_settings(second, True)
+        node.http("PATCH", "client/settings", {"files_default_show_always": False})
+        node.stop()
+        node.start(10)
+        assert_settings(second, False)
+
     @requires_version("v2", feature="diagnostics")
     def test_diagnostics_history_events_and_preferences(self):
         from concurrent.futures import ThreadPoolExecutor
