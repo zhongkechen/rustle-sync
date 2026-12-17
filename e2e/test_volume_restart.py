@@ -35,6 +35,7 @@ def restart(target_command, peer_command, initial, fmt="ab"):
             key = owner["id"]
             joined = follower.add(fmt, owner["read_key"])
             follower.connect(joined["id"], node)
+            node.connect(owner["id"], follower)
             source = node.share / "restart.txt"
             target = follower.share / source.name
             source.write_bytes(b"before the restart")
@@ -97,6 +98,7 @@ def reconnect_restart(target_command, peer_command, initial):
             route = f"folders/{folder_id}"
             joined = follower.add("ab", owner["read_key"])
             follower.connect(joined["id"], node)
+            node.connect(owner["id"], follower)
             source = node.share / "original"
             target = follower.share / source.name
             source.write_bytes(b"keep this file")
