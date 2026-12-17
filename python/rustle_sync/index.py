@@ -22,7 +22,7 @@ from .encrypted import (
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
-    apply_metadata, destination, install_chunks, open_source, safe_share_symlink, safe_symlink_target,
+    apply_metadata, destination, install_chunks, open_directory, open_source, safe_share_symlink, safe_symlink_target,
     validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
@@ -746,6 +746,26 @@ class Folder:
             if not target.is_symlink() and target.is_dir() and any(target.iterdir()):
                 return None
             return (config, root, expected) if snapshot else (config, root)
+
+    def restore_indexed_parent_mtime(self, path):
+        """Restore the signed timestamp after applying a child on a read-only share."""
+        parent = path[:-1]
+        if not parent or self.key.signer is not None:
+            return
+        with self.lock:
+            config = self.config
+            record = self.records.get(self.wire_path(parent))
+            if config.path is None or record is None or record.stamp is None:
+                return
+            logical = self.logical_main(record.entry[b"main"])
+            mtime = logical.get(b"mtime")
+            if logical[b"type"] != 2 or logical[b"state"] != 1 or mtime is None or mtime < 0:
+                return
+            with open_directory(Path(config.path), parent) as fd:
+                actual = os.fstat(fd)
+                if (record.stamp[:2] == (actual.st_dev, actual.st_ino)
+                        and actual.st_mtime_ns != mtime * 10**9):
+                    os.utime(fd, ns=(actual.st_atime_ns, mtime * 10**9))
 
     def archive_file(self, root, path, expected, reason):
         previous = self.records.get(self.wire_path(path))

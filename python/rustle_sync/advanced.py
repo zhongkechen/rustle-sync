@@ -116,6 +116,13 @@ def acl_entry_id(entry):
     raise ValueError("Unsupported ACL entry type")
 
 
+def _check_acl_wire_size(entries, limit):
+    # A peer may legitimately ask for every record in the signed ACL.
+    # Include per-entry hashes because the Rust sender includes them.
+    if len(encode({b"m": b"acl_entries", b"list": entries})) > limit:
+        raise ValueError("Advanced ACL exceeds the wire record limit")
+
+
 def acl_document(entries):
     if not isinstance(entries, list) or len(entries) > 4096:
         raise ValueError("Invalid advanced ACL entry list")
@@ -326,7 +333,15 @@ class DirectAuthority:
                 ident = grant[b"id"]
                 entries[ident] = self.entry(2, {b"id": ident, b"user": user, b"valid_signatures": signatures},
                                             previous=grant, state=2, start=int(time.time()))
-        return acl_document(list(entries.values()))
+        from .protocol import MAX_RECORD
+
+        document = acl_document(list(entries.values()))
+        # A transport ceiling must not prevent the owner from removing access.
+        # This allows a local, signed reduction only; wire limits still apply.
+        reduces_permissions = identity is None and (role == "revoked" or (role == "read" and active))
+        if not reduces_permissions:
+            _check_acl_wire_size(document[b"entries"], MAX_RECORD)
+        return document
 
 
 class AdvancedKey:

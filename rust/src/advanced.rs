@@ -16,12 +16,22 @@ use openssl::ssl::{Ssl, SslContextBuilder, SslMethod, SslStream, SslVerifyMode, 
 use openssl::x509::{X509VerifyResult, X509};
 use sha3::{Digest, Keccak256};
 
-use crate::bencode::{bytes, dict, encode, Value};
+use crate::bencode::{bytes, dict, encode, Value, MAX_RECORD};
 use crate::crypto::{random, sha1};
 use crate::wire::PeerId;
 
 mod acl;
 mod certificate;
+
+// Check an entire ACL response: a peer may legitimately ask for every record.
+fn check_acl_wire_size(records: Vec<Value>, limit: usize) -> Result<()> {
+    let message = dict([("m", bytes(b"acl_entries")), ("list", Value::List(records))]);
+    ensure!(
+        encode(&message).len() <= limit,
+        "advanced ACL exceeds the wire record limit"
+    );
+    Ok(())
+}
 
 pub(crate) use acl::{entry_digest, entry_id};
 use acl::{signed_record, Acl};
@@ -504,6 +514,18 @@ impl Advanced {
         identity: Option<&Value>,
         prior: Vec<Value>,
     ) -> Result<Option<Vec<u8>>> {
+        self.update_member_with_limit(peer, user, role, identity, prior, MAX_RECORD)
+    }
+
+    fn update_member_with_limit(
+        &self,
+        peer: PeerId,
+        user: UserId,
+        role: &str,
+        identity: Option<&Value>,
+        prior: Vec<Value>,
+        wire_limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
         ensure!(
             self.owner == self.identity.user && self.owner != user,
             "advanced change requires the owner and a different member"
@@ -557,6 +579,8 @@ impl Advanced {
             ensure!(identity.is_some(), "unknown advanced member");
         }
         let grants: Vec<_> = state.0.active_grants(&user).collect();
+        let reduces_permissions =
+            identity.is_none() && (role == "revoked" || (role == "read" && !grants.is_empty()));
         if role == "write" && grants.is_empty() {
             records.push(signed_record(
                 authority,
@@ -594,6 +618,11 @@ impl Advanced {
             })
             .transpose()?;
         let next = state.0.merged(&records, &self.root)?;
+        // Removing access locally must not depend on fitting the full ACL in
+        // a single record. Transport limits and signed ACL validation still apply.
+        if !reduces_permissions {
+            check_acl_wire_size(next.records(), wire_limit)?;
+        }
         state.0.check_update(&next)?;
         self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
         state.0 = next;
@@ -683,6 +712,105 @@ mod tests {
     use std::io::Read;
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn acl_wire_size_counts_the_complete_envelope() -> Result<()> {
+        let records = vec![dict([("main", bytes(b"example"))])];
+        let exact = encode(&dict([
+            ("m", bytes(b"acl_entries")),
+            ("list", Value::List(records.clone())),
+        ]))
+        .len();
+        check_acl_wire_size(records.clone(), exact)?;
+        assert!(check_acl_wire_size(records, exact - 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wire_limit_blocks_grants_but_not_persisted_permission_reductions() -> Result<()> {
+        use rusqlite::{params, Connection};
+
+        let volume = tempfile::tempdir()?;
+        let owner = test_owner(volume.path().to_owned())?;
+        let applicant = Identity::create(b"applicant")?;
+        let identity = applicant.public();
+        let before_hash = owner.hash();
+        let before_records = owner.records();
+        let before = encode(&dict([
+            (
+                "acl",
+                dict([
+                    ("entries", Value::List(before_records.clone())),
+                    ("hash", bytes(before_hash)),
+                ]),
+            ),
+            (
+                "members",
+                Value::Dict([(applicant.user.to_vec(), identity.clone())].into()),
+            ),
+        ]));
+        let db = Connection::open(volume.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('share', '{}')", [])?;
+        db.execute(
+            "INSERT INTO advanced_shares VALUES ('share', ?1)",
+            params![&before],
+        )?;
+        let read_acl = || -> rusqlite::Result<Vec<u8>> {
+            db.query_row(
+                "SELECT data FROM advanced_shares WHERE folder='share'",
+                [],
+                |row| row.get(0),
+            )
+        };
+
+        let limit = encode(&dict([
+            ("m", bytes(b"acl_entries")),
+            ("list", Value::List(before_records.clone())),
+        ]))
+        .len();
+        let rejection = owner
+            .update_member_with_limit(
+                [1; 20],
+                applicant.user,
+                "write",
+                Some(&identity),
+                vec![],
+                limit,
+            )
+            .unwrap_err();
+        assert!(rejection.to_string().contains("wire record limit"));
+        assert_eq!(owner.hash(), before_hash);
+        assert_eq!(owner.records(), before_records);
+        assert_eq!(read_acl()?, before);
+        assert!(owner
+            .update_member([1; 20], applicant.user, "write", Some(&identity), vec![])?
+            .is_some());
+        assert_ne!(read_acl()?, before);
+        assert_eq!(owner.role_for(&applicant.user), "write");
+
+        let full_acl_len = || {
+            encode(&dict([
+                ("m", bytes(b"acl_entries")),
+                ("list", Value::List(owner.records())),
+            ]))
+            .len()
+        };
+        for role in ["read", "revoked"] {
+            let before = read_acl()?;
+            let limit = full_acl_len();
+            owner.update_member_with_limit([1; 20], applicant.user, role, None, vec![], limit)?;
+            assert!(full_acl_len() > limit);
+            assert_eq!(owner.role_for(&applicant.user), role);
+            assert_ne!(read_acl()?, before);
+            let persisted = crate::bencode::decode(&read_acl()?)?;
+            assert_eq!(persisted.field("acl")?.data("hash")?, owner.hash());
+            if role == "read" {
+                owner.update_member([1; 20], applicant.user, "write", None, vec![])?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn enrollment_denial_envelope_decisions() -> Result<()> {

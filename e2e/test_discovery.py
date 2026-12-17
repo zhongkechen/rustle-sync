@@ -7,7 +7,7 @@ import json
 import socket
 import sys
 
-from client_adapters import HTTP, LOOPBACK
+from client_adapters import HTTP, LOOPBACK, allocate_lan_port
 from compat import allocate_ports
 from disk_contract import decode, encode
 from fixtures import DaemonTestCase
@@ -56,9 +56,7 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("v3", feature="advanced")
     def test_advanced_enrollment_discovers_owner_via_lan(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.bind((LOOPBACK, 0))
-            lan_port = probe.getsockname()[1]
+        lan_port = allocate_lan_port(self.command, self.peer_command)
         lan_mode = 1 if sys.platform == "darwin" else 2
         config = {"lan_discovery": True, "lan_port": lan_port,
                   "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
@@ -106,9 +104,7 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_peer_on_ipv6_loopback(self):
-        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
-            probe.bind(("::1", 0))
-            lan_port = probe.getsockname()[1]
+        lan_port = allocate_lan_port(self.command, self.peer_cli_command, host="::1")
         config = {"lan_discovery": True, "lan_discovery_mode": 1, "bind_interface": "lo", "lan_port": lan_port}
         sender = self.start_node("ip6-python", command=self.peer_cli_command, listen_host="::1", **config)
         receiver = self.start_node("ip6-target", listen_host="::1", **config)
@@ -217,9 +213,7 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("v2", feature="discovery")
     def test_lan_discovery_syncs_without_known_hosts(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.bind((LOOPBACK, 0))
-            lan_port = probe.getsockname()[1]
+        lan_port = allocate_lan_port(self.command, self.peer_command)
         lan_mode = 1 if sys.platform == "darwin" else 2
         config = {"lan_discovery": True, "lan_port": lan_port,
                   "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}

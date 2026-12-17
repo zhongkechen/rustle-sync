@@ -122,11 +122,14 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertTrue({
             "advanced-peer-denies",
             "test_refuses_protected_volume_without_plaintext_fallback",
+            "test_advanced_peer_owner_denies_pending_enrollment",
             "test_owner_redelivers_signed_denial_on_new_substream",
             "test_advanced_member_denial_survives_restart",
             "test_headless_chromium_advanced_share_member_signed_denial",
         } <= rustle - extended)
         for case in (
+            "advanced-target-denies",
+            "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
             "test_dht_only_discovery_transfers_without_known_hosts",
