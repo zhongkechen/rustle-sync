@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from functools import wraps
 from io import StringIO
 import json
 from pathlib import Path
@@ -22,9 +23,17 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
     from run import main
     from sync_scenarios import wait_for
     from profiles import select_cases
+    import test_manifest_pages
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_discovery_reports_import_errors_before_walking_suite(self):
+        with patch("run.unittest.TestLoader") as loader:
+            loader.return_value.errors = ["Failed to import test module: broken_browser"]
+            loader.return_value.discover.return_value = unittest.TestSuite([unittest.TestCase()])
+            with self.assertRaisesRegex(RuntimeError, "Failed to import test module: broken_browser"):
+                runner.select_workflows("all")
+
     def test_peer_spec_hides_target_interfaces_even_for_bundled_adapter(self):
         with TemporaryDirectory() as tmp:
             spec = PeerSpec(RustleAdapter, {})
@@ -109,7 +118,12 @@ class FeatureRunnerTests(unittest.TestCase):
         rustle = self.list_cases("--profile", "rustle")
         self.assertLess(extended, rustle)
         self.assertEqual(rustle, self.list_cases("--profile", "all"))
-        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
+        self.assertTrue({
+            "advanced-peer-denies",
+            "test_owner_redelivers_signed_denial_on_new_substream",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_signed_denial",
+        } <= rustle - extended)
         for case in (
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
@@ -117,8 +131,8 @@ class FeatureRunnerTests(unittest.TestCase):
             "link_join_contract",
             "test_advanced_reader_uses_second_known_host_after_restart",
             "test_advanced_member_pending_and_revoked_survive_restart",
-            "test_advanced_member_denial_survives_restart",
             "test_headless_chromium_advanced_share_member_lifecycle",
+            "test_headless_chromium_advanced_share_membership_lifecycle",
             "test_master_link_disconnected_target_does_not_create_local_directory",
             "test_receive_job_management_and_file_retention_after_restart",
         ):
@@ -152,7 +166,10 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, *endpoints), expected)
         cases = self.list_cases("--profile", "v3", "--case", "advanced-*-denies",
                                 "--peer-adapter", "third-party")
-        self.assertEqual(cases, {"advanced-target-denies", "advanced-peer-denies"})
+        self.assertEqual(cases, {"advanced-target-denies"})
+        self.assertEqual(self.list_cases("--profile", "rustle", "--case", "advanced-*-denies",
+                                         "--peer-adapter", "third-party"),
+                         {"advanced-target-denies", "advanced-peer-denies"})
 
     def test_explicit_creator_selection_only_filters_by_name(self):
         args = ("--profile", "v3", "--peer-adapter", "third-party")
@@ -210,8 +227,9 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, "--peer-adapter",
                                                  "nonexistent:Adapter"), expected)
         names = self.list_cases("--profile", "v3", "--feature", "advanced")
-        self.assertTrue({"advanced-peer-owns", "advanced-target-owns",
-                         "advanced-peer-denies", "advanced-target-denies"} <= names)
+        self.assertTrue({"advanced-peer-owns", "advanced-target-owns", "advanced-target-denies"} <= names)
+        self.assertNotIn("advanced-peer-denies", names)
+        self.assertIn("advanced-peer-denies", self.list_cases("--profile", "all", "--feature", "advanced"))
         name = "advanced-target-denies"
         self.assertEqual(self.list_cases("--profile", "v3", "--case", name), {name})
 
@@ -284,6 +302,43 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual({row["name"]: row["result"] for row in rows}, outcomes)
                 for row in rows:
                     self.assertGreaterEqual(row["duration_seconds"], 0)
+                scope = {row["name"]: row.get("scope") for row in rows}
+                self.assertEqual(scope["ab-read-only-peer-creates"],
+                                 "Read-only target receives and does not publish local edits")
+
+    def test_fixture_only_manifest_does_not_enter_the_selected_peer_context(self):
+        from reporting import render_summary
+
+        name = "test_large_signed_manifest_pages"
+        original = getattr(test_manifest_pages.ManifestPageTests, name)
+
+        @wraps(original)
+        def verify_scope(case):
+            self.assertIsNotNone(case.command)
+            self.assertIsNone(case.peer_command)
+
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()):
+            path = Path(root) / "report.json"
+            with (patch.object(test_manifest_pages.ManifestPageTests, name, verify_scope),
+                  patch.object(RustleAdapter, "suite_context", return_value=nullcontext()),
+                  patch.object(PeerAdapter, "suite_context",
+                               side_effect=AssertionError("Unused peer initialized")) as peer_context):
+                self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                                       "--peer-adapter", "client_adapters:PeerAdapter",
+                                       "--case", name, "--report-json", str(path)]), 0)
+                peer_context.assert_not_called()
+            report = json.loads(path.read_text())
+            [row] = report["cases"]
+            self.assertEqual(row["peer_fixture"], "signed-manifest page writer")
+            self.assertEqual(row["result"], "passed")
+            self.assertIn("Target against protocol fixture", render_summary(report))
+
+    def test_regular_large_manifest_still_requires_selected_peer(self):
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+            main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                  "--case", "test_large_standard_share_index_from_peer"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--peer-adapter is required", output.getvalue())
 
     def test_report_summary_keeps_unrun_rows_and_escapes_table_cells(self):
         from reporting import render_summary

@@ -61,12 +61,12 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
-The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries); `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
+The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
-Chromium (or Google Chrome) and Node.js. The advanced-sharing disk contract uses OpenSSL 3 (`brew install openssl@3` on macOS).
+Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B history disk contracts use OpenSSL 3 (`brew install openssl@3` on macOS).
 
 | Goal | Entry point |
 | --- | --- |
@@ -144,9 +144,14 @@ The **Summary** tab of each Python or Rust CI run shows this table for each E2E 
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
-unmatched patterns, failed tests or skipped selections. `--timeout` sets
-the wait per readiness or transfer check. `--quiet-time` controls how long
-to watch for an unwanted transfer.
+unmatched patterns, failed tests or skipped selections. When supplied,
+`--timeout` overrides each readiness or sync polling wait across the catalog
+and workflows, and `--quiet-time` overrides how long they observe an unwanted
+transfer. With neither flag, catalog cases default to 60 and 5 seconds and
+workflows keep their case-specific defaults. These switches do not change
+protocol timers, socket I/O limits, subprocess limits, or the overall CI job
+deadline. All browser cases use the same Chromium or Google Chrome discovery
+(on macOS this includes the standard application bundles) and require Node.js.
 
 The bundled RustleAdapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
@@ -173,8 +178,11 @@ Standard cases run two real daemons over loopback with separate state,
 folders and ports. Each side creates the share in turn while target and
 peer identities stay fixed. Read-write tests check nested multi-piece files
 by SHA-256, reverse writes, replacement, catch-up after restart and deletion.
-Read-only tests check exact receipt with B, H or E keys. Advanced tests also
-check that read-only members cannot publish changes.
+Read-only tests with B, H or E keys exercise both roles. As owner, the target
+sends files, updates and deletions to a read-only peer; this does not test
+rejection of a write request. As the read-only client, the target receives
+updates without propagating its local additions, replacements or deletions.
+Advanced tests also check that read-only members cannot publish changes.
 
 For direct advanced shares, run both owner directions through approval,
 promotion, demotion and revocation. After restart the member must still
@@ -287,12 +295,14 @@ only client setup and operations. Do not fork an assertion for a client name.
 
 Migrate any out-of-tree `--fixture-module` hooks to adapter classes. The
 runner owns endpoint creation for each role, including both recovery sources.
-Use `--case "*-peer-creates"` to request peer-created shares only. Both
-advanced denial cases remain eligible; a real denial on one side and a durable
-`denied` result on the other are required. Keep private clients, adapter
-implementations, invocations and logs outside the public repository.
+Use `--case "*-peer-creates"` to request peer-created shares only. Owner-side
+rejection remains in `v3`: it checks the owner clears the request and does not
+grant access. The member-side lifecycle in `v3` covers approval, role changes,
+and revocation; a definitive, signed `denied` state on the applicant is tested
+separately in `rustle`, including restart and browser cases. Keep private
+clients, adapter implementations, invocations and logs outside the public repository.
 
-### Compare large signed-history imports
+## Benchmark large signed-history imports
 
 This opt-in benchmark creates and deletes disposable files through a real
 loopback sender, then imports into an empty selective Rustle receiver with
@@ -300,9 +310,9 @@ placeholders enabled. Use release builds and the same sender and filesystem
 for both runs. The default sizes are 1,000, 5,000 and 20,000 tombstones.
 
 ```sh
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
 ```
 
@@ -337,7 +347,7 @@ own output is valid.
 | --- | --- |
 | Sync, metadata and recovery | Raw byte paths, signed tombstones, xattr fingerprints, canonical piece names/hashes, corrupt-piece negative control and resume |
 | Archive and selective sync | Archived bytes and ownership stamps, retention of signed deletions and legacy files during cleanup, safe removal of owned placeholders |
-| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, atomic job registration and rollback, transfer staging and completion, diagnostic events |
+| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, consistent job records and service registrations, transfer staging and completion, diagnostic events |
 | Migration and management | Persisted peer ID, volume locking, preservation of unknown folder fields and refusal to rewrite malformed or unsupported volumes |
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
@@ -348,6 +358,8 @@ Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "
 to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
+
+The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 ### Handoff checklist
 

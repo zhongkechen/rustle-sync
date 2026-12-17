@@ -5,10 +5,9 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
-import unittest
 
+from browser_helpers import find_browser, requires_browser
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from profiles import requires_version
@@ -99,7 +98,7 @@ class PeerRosterTests(DaemonTestCase):
                  lambda: not self.roster(owner, fid)[pid]["online"])
         self.assertEqual(self.roster(owner, fid)[pid]["name"], "Member")
 
-    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @requires_browser
     @requires_version("v2", feature="web")
     def test_headless_chromium_peer_roster_updates_without_reopening(self):
         owner, fid, _, others = self.standard_fixture()
@@ -120,7 +119,7 @@ class PeerRosterTests(DaemonTestCase):
                "XDG_CACHE_HOME": str(profile), "RUSTLE_PEER_BROWSER_CASE": json.dumps(options)}
         with subprocess.Popen(
             ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             shutil.which("chromium"), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
+             find_browser(), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         ) as browser:
             def stage(name):

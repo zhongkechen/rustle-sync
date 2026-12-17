@@ -20,6 +20,7 @@ from profiles import FEATURES, PROFILES, select_cases
 from reporting import CaseReport, result_type
 from sync_scenarios import progress, test_start
 from test_catalog import CatalogTests, method_name
+from wait_policy import wait_overrides
 
 
 def test_method(test):
@@ -31,7 +32,10 @@ def select_workflows(profile):
     directory = str(Path(__file__).resolve().parent)
     tasks = []
     loader = unittest.TestLoader()
-    for module in loader.discover(directory):
+    discovered = loader.discover(directory)
+    if loader.errors:
+        raise RuntimeError("\n".join(loader.errors))
+    for module in discovered:
         for group in module:
             for case in group:
                 if isinstance(case, DaemonTestCase):
@@ -40,8 +44,6 @@ def select_workflows(profile):
                         raise ValueError(f"Missing feature classification: {case.id()}")
                     if PROFILES.index(method.minimum_version) <= PROFILES.index(tier):
                         tasks.append(case)
-    if loader.errors:
-        raise RuntimeError("\n".join(loader.errors))
     return tasks
 
 
@@ -72,8 +74,10 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
-    parser.add_argument("--timeout", type=float, default=60, help="Seconds per readiness or sync check")
-    parser.add_argument("--quiet-time", type=float, default=5, help="Seconds for absence checks")
+    parser.add_argument("--timeout", type=float,
+                        help="Override seconds per readiness or sync check")
+    parser.add_argument("--quiet-time", type=float,
+                        help="Override seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Trace cases, nodes and waits; dump Python stacks every 90s per case")
     parser.add_argument("--logs", type=Path, help="Save endpoint logs to a private directory")
@@ -85,7 +89,9 @@ def main(argv=None):
         parser.add_argument(f"--{role}-command", metavar="PATH",
                             help=f"Executable path for the {role} adapter, if needed")
     args = parser.parse_args(argv)
-    if not 0 < args.quiet_time <= args.timeout < float("inf"):
+    timeout = 60 if args.timeout is None else args.timeout
+    quiet_time = 5 if args.quiet_time is None else args.quiet_time
+    if not 0 < quiet_time <= timeout < float("inf"):
         parser.error("expected 0 < quiet-time <= timeout < infinity")
     cases = select_cases(args.profile)
     workflows = select_workflows(args.profile)
@@ -114,6 +120,11 @@ def main(argv=None):
         print(*(name for _, name, _, _ in entries), sep="\n")
         return 0
 
+    fixture_peers = {
+        name: getattr(test_method(case), "peer_fixture", None)
+        for _, name, kind, case in entries if kind == "workflow"
+    }
+    needs_peer = any(not fixture_peers.get(name) for _, name, _, _ in entries)
     specs = []
     for role in ("target", "peer"):
         adapter = getattr(args, role + "_adapter")
@@ -142,16 +153,16 @@ def main(argv=None):
     report = CaseReport(args.profile) if args.report_json else None
     for feature, name, kind, case in entries:
         if kind == "catalog":
-            test = CatalogTests(method_name(case), specs=specs, timeout=args.timeout,
-                                quiet_time=args.quiet_time, logs=args.logs)
+            test = CatalogTests(method_name(case), specs=specs, timeout=timeout,
+                                quiet_time=quiet_time, logs=args.logs)
         else:
             test = case
             test.cli_command = specs[0][1]
-            test.peer_cli_command = specs[1][1]
+            test.peer_cli_command = None if fixture_peers[name] else specs[1][1]
             test.logs = args.logs
         selected.addTest(test)
         if report is not None:
-            report.add(test, feature, name, kind, case)
+            report.add(test, feature, name, kind, case, peer_fixture=fixture_peers.get(name))
 
     size = selected.countTestCases()
     cls = VerboseResult if args.verbose else unittest.TextTestResult
@@ -159,9 +170,11 @@ def main(argv=None):
         cls = result_type(cls, report)
     try:
         runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
-        with ExitStack() as suite:
+        with wait_overrides(timeout=args.timeout, quiet_time=args.quiet_time), ExitStack() as suite:
             entered = []
-            for _, spec in specs:
+            for role, spec in specs:
+                if role == "peer" and not needs_peer:
+                    continue
                 key = (spec.adapter, spec.options)
                 if key not in entered:
                     suite.enter_context(spec.adapter.suite_context(deepcopy(spec.options)))

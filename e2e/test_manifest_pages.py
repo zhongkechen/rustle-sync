@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from disk_contract import data, decode
+from disk_contract import data, decode, verify_ab_history
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session
 from rustle_adapter import rustle_spec
@@ -75,7 +75,7 @@ class ManifestPageTests(DaemonTestCase):
                  lambda: {raw.decode() for raw, _ in saved_index(receiver, fid)} == want)
         self.assertFalse(any((receiver.share / path).is_file() for path in paths))
 
-    @requires_version("v3", feature="selective-sync")
+    @requires_version("v3", feature="selective-sync", peer_fixture="signed-manifest page writer")
     def test_large_signed_manifest_pages(self):
         # Stock peers batch at 256; only this sender's test fixture forces wider pages.
         directory = str(Path(__file__).resolve().parent)
@@ -167,7 +167,6 @@ class ManifestPageTests(DaemonTestCase):
             want[path] = 2
         wait_for("signed deletion history", 20, lambda: states(witness, observed_share) == want)
         witness.stop()
-        observed = saved_index(witness, observed_share)
 
         receiver = self.make_node("history-receiver")
         receiver.start(10)
@@ -197,14 +196,12 @@ class ManifestPageTests(DaemonTestCase):
 
         wait_for("full signed index and only live placeholders", 35,
                  indexed_with_responsive_management)
-        before = saved_index(receiver, fid)
-        def signatures(rows):
-            return {path: (value[b"main"], value[b"sig"])
-                    for path, raw in rows for value in (decode(raw),)}
-        self.assertEqual(signatures(before), signatures(observed))
         self.assertTrue(set(live) <= {row["path"] for row in receiver.http("GET", route + "/files")["files"]})
         receiver.stop()
         owner.stop()
+        expected = ({name.encode(): (1, len(content)) for name, content in live.items()}
+                    | {name.encode(): (2, len(b"before deletion")) for name in history})
+        before = verify_ab_history(receiver, fid, share["read_key"], expected)
         receiver.start(10)
         self.assertEqual(saved_index(receiver, fid), before)
 

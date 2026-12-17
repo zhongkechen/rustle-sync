@@ -74,27 +74,23 @@ jobs:
           python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
           python -m venv "$RUNNER_TEMP/rustle-venv"
           "$RUNNER_TEMP/rustle-venv/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+      - name: Smoke-test the standalone signed-history benchmark
+        shell: bash
+        run: |
+          cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
+          "$RUNNER_TEMP/rustle-venv/bin/python" benchmarks/measure_tombstone_import.py \
+            --sender "$cli" --receiver "$cli" --entries 32 --live-entries 3 --timeout 60
+
       - name: Check browser and JavaScript prerequisites
         shell: bash
         run: |
           node --version
-          if command -v chromium >/dev/null; then
-            chromium --version
-          else
-            browser=""
-            if command -v google-chrome >/dev/null; then
-              browser="$(command -v google-chrome)"
-            fi
-            if [[ -z "$browser" ]]; then
-              echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
-              exit 1
-            fi
-            "$browser" --version
-            mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
-            printf '#!/bin/sh\nexec "%s" "$@"\n' "$browser" > "$RUNNER_TEMP/rustle-ci-bin/chromium"
-            chmod +x "$RUNNER_TEMP/rustle-ci-bin/chromium"
-            printf '%s\n' "$RUNNER_TEMP/rustle-ci-bin" >> "$GITHUB_PATH"
+          browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
+          if [[ -z "$browser" ]]; then
+            echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
+            exit 1
           fi
+          "$browser" --version
 
       - name: Run all E2E profiles against the installed wheel
         shell: bash

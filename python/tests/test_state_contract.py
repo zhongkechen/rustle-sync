@@ -70,9 +70,25 @@ class DiskContractTests(unittest.TestCase):
                 self.assertEqual(list(store.folders()), [])
 
                 config = FolderConfig("__job_fixture-a", "fixture", "fixture", stage, service=True)
+                with store.transaction() as db:
+                    db.execute("""CREATE TRIGGER reject_job AFTER INSERT ON transfer_jobs
+                                  BEGIN SELECT RAISE(ABORT, 'test job write failed'); END""")
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "test job write failed"):
+                    store.put_job("fixture-a", job, folder=config)
+                self.assertEqual(list(store.jobs()), [])
+                self.assertEqual(list(store.folders()), [])
+                with store.transaction() as db:
+                    db.execute("DROP TRIGGER reject_job")
+
                 store.put_job("fixture-a", job, folder=config)
                 self.assertEqual(list(store.jobs()), [job])
                 self.assertEqual([f.id for f in store.folders()], [config.id])
+                with store.transaction() as db:
+                    expanded = json.dumps({**job, "future_extension": {"kept": True}})
+                    db.execute("UPDATE transfer_jobs SET data=? WHERE id=?", (expanded, "fixture-a"))
+                changed = {**job, "usehosts": False}
+                store.put_job("fixture-a", changed, folder=config)
+                self.assertEqual(list(store.jobs()), [{**changed, "future_extension": {"kept": True}}])
                 store.remove_job("fixture-a")
                 self.assertEqual(list(store.jobs()), [])
                 self.assertEqual(list(store.folders()), [])

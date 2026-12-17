@@ -15,7 +15,7 @@ class CaseReport:
         self.profile = profile
         self.cases = {}
 
-    def add(self, test, feature, name, kind, case):
+    def add(self, test, feature, name, kind, case, *, peer_fixture=None):
         row = {"name": name, "feature": feature, "kind": kind, "result": "not-run"}
         if kind == "catalog":
             for field in ("tier", "role", "share_format", "mode"):
@@ -28,6 +28,12 @@ class CaseReport:
                 elif case.mode == "read-only" and case.role in {"target", "peer"}:
                     recipient = "peer" if case.role == "target" else "target"
                     row["directions"] = [f"{case.role}-to-{recipient}"]
+        if peer_fixture is not None:
+            row["peer_fixture"] = peer_fixture
+            row["scope"] = f"Target against protocol fixture: {peer_fixture}"
+        elif kind == "catalog" and case.kind == "sync" and case.mode == "read-only" and case.behavior is None:
+            row["scope"] = ("Owner sends to a read-only peer" if case.role == "target"
+                            else "Read-only target receives and does not publish local edits")
         self.cases[id(test)] = row
 
     def set_result(self, test, result):
@@ -109,12 +115,13 @@ def render_summary(report):
     tally = " · ".join(f"{count} {_cell(result)}" for result, count in sorted(counts.items()))
     lines += [f"Profile: **{_cell(report['profile'])}** · {len(rows)} selected"
               + (f" · {tally}" if tally else ""), "",
-              "| Case | Feature | Duration | Result |",
-              "| --- | --- | ---: | --- |"]
+              "| Case | Feature | Duration | Result | Scope |",
+              "| --- | --- | ---: | --- | --- |"]
     for row in rows:
         seconds = row.get("duration_seconds")
         duration = f"{seconds:.3f} s" if seconds is not None else "—"
-        values = (_cell(row["name"]), _cell(row["feature"]), duration, _cell(row["result"]))
+        values = (_cell(row["name"]), _cell(row["feature"]), duration, _cell(row["result"]),
+                  _cell(row.get("scope", "—")))
         lines.append("| " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
 

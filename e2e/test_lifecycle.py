@@ -9,7 +9,8 @@ from client_adapters import LOOPBACK
 from contracts import bad_request
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for, write
+from wait_policy import quiet_window
+from sync_scenarios import observe_for, wait_for, write
 
 
 class LifecycleTests(DaemonTestCase):
@@ -154,14 +155,12 @@ class LifecycleTests(DaemonTestCase):
         checkpoint = progress()
         self.assertLess(checkpoint, 100)
         result = receiver.share / name
-        deadline = time.monotonic() + 1
 
         def paused():
             self.assertEqual(progress(), checkpoint)
             self.assertFalse(result.exists())
-            return time.monotonic() >= deadline
 
-        wait_for("transfer to remain paused across sync cycles", 3, paused)
+        observe_for("transfer to remain paused across sync cycles", quiet_window(1), paused)
         self.assertFalse(receiver.http("PATCH", "client", {"paused": False})["paused"])
         wait_for("limited transfer to resume and deliver the original file", 25,
                  lambda: result.is_file() and result.read_bytes() == payload)
