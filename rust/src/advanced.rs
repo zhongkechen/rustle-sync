@@ -579,6 +579,8 @@ impl Advanced {
             ensure!(identity.is_some(), "unknown advanced member");
         }
         let grants: Vec<_> = state.0.active_grants(&user).collect();
+        let reduces_permissions =
+            identity.is_none() && (role == "revoked" || (role == "read" && !grants.is_empty()));
         if role == "write" && grants.is_empty() {
             records.push(signed_record(
                 authority,
@@ -616,7 +618,11 @@ impl Advanced {
             })
             .transpose()?;
         let next = state.0.merged(&records, &self.root)?;
-        check_acl_wire_size(next.records(), wire_limit)?;
+        // Removing access locally must not depend on fitting the full ACL in
+        // a single record. Transport limits and signed ACL validation still apply.
+        if !reduces_permissions {
+            check_acl_wire_size(next.records(), wire_limit)?;
+        }
         state.0.check_update(&next)?;
         self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
         state.0 = next;
@@ -721,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_owner_approval_preserves_acl_and_pending_member() -> Result<()> {
+    fn wire_limit_blocks_grants_but_not_persisted_permission_reductions() -> Result<()> {
         use rusqlite::{params, Connection};
 
         let volume = tempfile::tempdir()?;
@@ -782,6 +788,27 @@ mod tests {
             .is_some());
         assert_ne!(read_acl()?, before);
         assert_eq!(owner.role_for(&applicant.user), "write");
+
+        let full_acl_len = || {
+            encode(&dict([
+                ("m", bytes(b"acl_entries")),
+                ("list", Value::List(owner.records())),
+            ]))
+            .len()
+        };
+        for role in ["read", "revoked"] {
+            let before = read_acl()?;
+            let limit = full_acl_len();
+            owner.update_member_with_limit([1; 20], applicant.user, role, None, vec![], limit)?;
+            assert!(full_acl_len() > limit);
+            assert_eq!(owner.role_for(&applicant.user), role);
+            assert_ne!(read_acl()?, before);
+            let persisted = crate::bencode::decode(&read_acl()?)?;
+            assert_eq!(persisted.field("acl")?.data("hash")?, owner.hash());
+            if role == "read" {
+                owner.update_member([1; 20], applicant.user, "write", None, vec![])?;
+            }
+        }
         Ok(())
     }
 

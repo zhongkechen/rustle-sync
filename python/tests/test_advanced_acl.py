@@ -260,7 +260,7 @@ class AdvancedMembershipTests(unittest.TestCase):
     def member_key(self):
         return AdvancedKey(Enrollment(self.enrollment.root, self.member_certificate, self.granted), self.member)
 
-    def test_rejected_owner_approval_does_not_change_persisted_membership(self):
+    def test_wire_limit_blocks_grants_but_not_persisted_permission_reductions(self):
         with TemporaryDirectory() as directory:
             volume = Path(directory)
             with closing(Store(volume / "state")) as store:
@@ -299,6 +299,24 @@ class AdvancedMembershipTests(unittest.TestCase):
                 service.set_member(config.id, self.member.user.hex(), "approve", "write")
                 self.assertIn(b"access_cert", store.advanced_share(config.id)[b"members"][self.member.user])
                 self.assertTrue(node.changed.is_set())
+
+                def reduce_permissions(action, role=None):
+                    current = store.advanced_share(config.id)[b"acl"]
+                    limit = len(encode({b"m": b"acl_entries", b"list": current[b"entries"]}))
+                    with patch("rustle_sync.protocol.MAX_RECORD", limit):
+                        service.set_member(config.id, self.member.user.hex(), action, role)
+                    stored = store.advanced_share(config.id)[b"acl"]
+                    self.assertGreater(len(encode({b"m": b"acl_entries", b"list": stored[b"entries"]})), limit)
+                    self.assertEqual(folder.key.acl, stored)
+                    return service.load(config).key
+
+                demoted = reduce_permissions("role", "read")
+                self.assertTrue(demoted.active(self.member.user))
+                self.assertFalse(any(grant[b"state"] == 1 for grant in demoted.write_entries(self.member.user)))
+                service.set_member(config.id, self.member.user.hex(), "role", "write")
+                revoked = reduce_permissions("revoke")
+                self.assertFalse(revoked.active(self.member.user))
+                self.assertFalse(any(grant[b"state"] == 1 for grant in revoked.write_entries(self.member.user)))
 
     def test_demotion_keeps_only_accepted_member_versions_in_the_tree(self):
         key = self.member_key()

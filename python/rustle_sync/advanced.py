@@ -336,7 +336,11 @@ class DirectAuthority:
         from .protocol import MAX_RECORD
 
         document = acl_document(list(entries.values()))
-        _check_acl_wire_size(document[b"entries"], MAX_RECORD)
+        # A transport ceiling must not prevent the owner from removing access.
+        # This allows a local, signed reduction only; wire limits still apply.
+        reduces_permissions = identity is None and (role == "revoked" or (role == "read" and active))
+        if not reduces_permissions:
+            _check_acl_wire_size(document[b"entries"], MAX_RECORD)
         return document
 
 
