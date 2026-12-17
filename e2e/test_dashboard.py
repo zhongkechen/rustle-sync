@@ -350,7 +350,7 @@ class DashboardTests(DaemonTestCase):
     def test_headless_chromium_advanced_share_member_lifecycle(self):
         self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True)
 
-    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
+    @requires_browser
     @requires_version("rustle", feature="advanced")
     def test_headless_chromium_advanced_share_member_signed_denial(self):
         self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True, signed_denial=True)
