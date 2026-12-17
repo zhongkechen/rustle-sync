@@ -134,8 +134,9 @@ class SyncWorkflowTests(DaemonTestCase):
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
         sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
         left, right = sender.share, receiver.share
+        share = sender.add("ab")
         for root in (left, right):
-            (root / ".sync").mkdir(parents=True)
+            (root / ".sync").mkdir(parents=True, exist_ok=True)
             (root / ".sync" / "StreamsList").write_bytes(b"user.rsl_fixture\n")
 
         sub = left / "nested"
@@ -150,7 +151,6 @@ class SyncWorkflowTests(DaemonTestCase):
         os.symlink(data_file, left / "abs_link")
         os.utime(sub, (1700005000, 1700005000))
 
-        share = sender.add("ab")
         joined = receiver.add("ab", share["read_key"])
         receiver.connect(joined["id"], sender)
 
