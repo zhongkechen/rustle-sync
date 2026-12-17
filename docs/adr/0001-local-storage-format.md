@@ -46,6 +46,10 @@ unlock credential. Both implementations read and write v1 directly without
 invoking the other runtime, exporting state, copying payloads or rejoining
 shares.
 
+Local storage encryption is optional in v1 and independent of login. Plain
+storage is the default for new volumes. An upgrade or implementation handoff
+preserves an existing volume's protection mode rather than converting it.
+
 The [shared SQL](../../resources/sql/storage-v1.sql) implements the base
 tables below. This ADR also specifies the records required for protected
 storage and pending work. A SQLite transaction commits related metadata
@@ -78,11 +82,14 @@ With separate files, writers must order payload and metadata updates carefully.
   .sync/Recovery/
 ```
 
-`daemon.lock` is the process lock. `volume.key` unlocks the database with
-an external credential. Keep SQLite sidecars beside the database.
-`pieces/`, `.SyncUser…/` and `.TransferJobs/` describe **logical paths**
-after unlock. Store their private contents as protected objects under
-`objects/`. Use the same layout under `.sync/Archive/objects/` for archives.
+`daemon.lock` is the process lock. Keep SQLite sidecars beside the database.
+A plain volume uses ordinary SQLite and stores private files at their usual
+paths. It does not create `volume.key` or use the protected object layout.
+For an encrypted volume, `volume.key` unlocks the database with an external
+credential. `pieces/`, `.SyncUser…/` and `.TransferJobs/` then describe
+**logical paths** after unlock. Store their private contents as protected
+objects under `objects/`. Use the same layout under `.sync/Archive/objects/`
+for encrypted archives.
 The two path components are lowercase hex for the 32-byte object ID and
 32-byte generation. Do not retain a plaintext mirror.
 
@@ -90,7 +97,8 @@ The root's optional `IgnoreList` and `StreamsList` are user-managed local
 rules. Preserve them in place. Exclude `.sync/` from user synchronization.
 A replica's portable recovery data has its own layout below. A full backup
 requires a consistent stopped volume, associated roots and their metadata,
-and an independently held unlock credential. Copying the database alone
+and, for encrypted volumes only, an independently held unlock credential.
+Copying the database alone
 omits payloads. The lock file conveys no ownership across machines.
 
 ### Base tables
@@ -165,7 +173,7 @@ report the conflict without substituting a different name.
 
 ### Select the volume protection mode
 
-Both implementations support the same `serve --storage-protection auto|plain|encrypted` policy. `auto` is the default: a new empty volume starts plain; an existing volume uses its recorded format. `plain` explicitly selects an ordinary SQLite volume and unencrypted daemon-managed files. `encrypted` requires full volume protection before normal writes. Encrypted mode becomes usable only after the protected database and all private file paths are connected and verified.
+Both implementations support the same `serve --storage-protection auto|plain|encrypted` policy. `auto` is the default: a new empty volume starts plain; an existing volume uses its recorded format. `plain` explicitly selects an ordinary SQLite volume and unencrypted daemon-managed files. `encrypted` requires full volume protection before normal writes. Encrypted mode becomes usable only after the protected database and all private file paths are connected and verified. Until then, both daemons reject `encrypted` and protected-volume opens before writing state.
 
 Treat any `volume.key` directory entry, including a broken symlink or invalid header, as a protected-format candidate. An explicit `plain` request must refuse it. An unrecognized database, ambiguous partial initialization or a protection error must never be reinterpreted as plain. Explicit mode selection does not convert an existing volume. Converting existing data, in either direction, requires a separate verified migration; deleting `volume.key` is not a conversion.
 
@@ -771,8 +779,11 @@ tables when initializing a volume.
 
 ## Consequences and compatibility
 
-- Protection is part of v1 from creation. A matching `user_version = 1`
-  in a development database confers no support. Refuse incompatible state
+- Both plain and encrypted volumes are valid v1 layouts. Existing supported
+  plain volumes remain usable without a credential or migration. An encrypted
+  volume must be protected from its first write; an existing plain volume may
+  only become encrypted through an explicit, verified migration. A matching
+  `user_version = 1` in a development database confers no support. Refuse incompatible state
   unchanged. No probing, migration or converter is required for development
   or prerelease volumes.
 - The independent `migrate` workflow imports supported, stopped Resilio Sync
@@ -865,7 +876,7 @@ Both implementations follow the same order under the exclusive volume lock.
 
 - Starting with the first official stable release, each newer stable release
   must open a volume from the immediately preceding stable release in place
-  (with the same mounts and credentials). This covers features released as
+  (with the same mounts, protection mode and any required credentials). This covers features released as
   non-experimental. Preserve device and share identities, registrations,
   permissions and revocations, snapshot history and checkpoints, and resumable
   transfers, including verified pieces. Do not require users to rejoin shares
