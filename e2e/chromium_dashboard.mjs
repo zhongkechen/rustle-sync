@@ -169,6 +169,11 @@ async function advancedWorkflow() {
         await go(url);
         const member = await joinAsTarget(advanced.memberPath);
         const act = (action, role) => peer("advanced_set_member", {id, member, action, role});
+        if (advanced.signedDenial) {
+            await act("deny");
+            await waitRole("denied", true);
+            return;
+        }
         await act("approve", "read");
         await waitRole("read", true);
         if (await evaluate("!document.querySelector('#advanced-owner').classList.contains('hidden')")) {
@@ -180,9 +185,6 @@ async function advancedWorkflow() {
         await waitRole("read", true);
         await act("revoke");
         await waitRole("revoked", true);
-        const denied = await joinAsTarget(advanced.deniedPath);
-        await peer("advanced_set_member", {id, member: denied, action: "deny"});
-        await waitRole("denied", true);
         return;
     }
     await go(url);

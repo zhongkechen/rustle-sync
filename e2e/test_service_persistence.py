@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from disk_contract import data, decode, verify_private_keys, verify_signed_acl
 
 from advanced import absent_through
+from wait_policy import quiet_window
 from client_adapters import LOOPBACK
 from compat import allocate_ports
 from sync_scenarios import wait_for
@@ -263,8 +264,8 @@ def exercise_advanced(target_command, peer_command):
             assert written.read_bytes() == signed_payload
             assert not (denied.share / "authorized.dat").exists()
             (owner.share / "must-not-leak.dat").write_bytes(b"post-revocation")
-            absent_through(member, owner, "must-not-leak.dat", 1)
-            absent_through(denied, owner, "must-not-leak.dat", 1)
+            absent_through(member, owner, "must-not-leak.dat", quiet_window(1))
+            absent_through(denied, owner, "must-not-leak.dat", quiet_window(1))
             owner.stop()
             [(raw,)] = data(owner, "SELECT data FROM advanced_shares WHERE folder=?", (oid,))
             value = decode(raw)
@@ -541,7 +542,7 @@ class ServicePersistenceTests(DaemonTestCase):
         target.stop()
         self.assertEqual(self.assert_advanced_member_disk(target, mid, denied=False), stored_identity)
 
-    @requires_version("v3", feature="advanced")
+    @requires_version("rustle", feature="advanced")
     def test_advanced_member_denial_survives_restart(self):
         owner, target, oid, mid, member = self.join_advanced_reader()
         identity = target.http("GET", "client")["peerid"]

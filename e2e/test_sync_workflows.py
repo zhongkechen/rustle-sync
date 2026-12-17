@@ -228,7 +228,6 @@ class SyncWorkflowTests(DaemonTestCase):
             name = "new-from-owner.txt"
             (source / "hello.txt").write_bytes(b"updated by owner")
             (source / name).write_bytes(b"added by owner")
-            owner.control("share_rescan", id=created["id"])
             received = target.share / name
             wait_until(lambda: (target.share / "hello.txt").read_bytes() == b"updated by owner"
                        and received.is_file() and received.read_bytes() == b"added by owner", timeout=15)
@@ -243,5 +242,4 @@ class SyncWorkflowTests(DaemonTestCase):
                        and added.is_file() and added.read_bytes() == b"created on target", timeout=15)
 
         (source / name).unlink()
-        owner.control("share_rescan", id=created["id"])
         wait_until(lambda: not (target.share / name).exists(), timeout=15)

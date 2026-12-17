@@ -36,6 +36,13 @@ def eventually(predicate, *, timeout=20.0, interval=0.1):
 
 
 class TrackerRelayUnitTests(unittest.TestCase):
+    def test_tracker_datagram_budget_has_a_ceiling_but_no_floor(self):
+        from rustle_sync.tracker import _datagram_response_limit
+
+        self.assertEqual(_datagram_response_limit(0), 0)
+        self.assertEqual(_datagram_response_limit(100), 400)
+        self.assertEqual(_datagram_response_limit(2048), 4096)
+
     def test_tracker_address_change_policy_distinguishes_streams(self):
         from rustle_sync.tracker import _permits_registration
 
