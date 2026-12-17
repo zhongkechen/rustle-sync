@@ -424,6 +424,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                             return cached.info
 
                         if folder.apply({**cached.entry, b"have": cached.count}, install_cached):
+                            folder.restore_indexed_parent_mtime(disk_path)
                             with folder.lock:
                                 folder.last_sync = int(time.time())
                 continue
@@ -473,6 +474,8 @@ def apply_entries(folder, tunnel, verifier, entries):
             if snapshot is not None and config != snapshot[0]:
                 continue
             if folder.apply(entry, install_prefetched):
+                if not xattr:
+                    folder.restore_indexed_parent_mtime(disk_path)
                 if logical[b"state"] == 1 and logical[b"type"] == 2 and b"mtime" in logical and config.path:
                     dir_mtimes.append((disk_path, destination(Path(config.path), disk_path), logical[b"mtime"]))
                 with folder.lock:
