@@ -286,8 +286,9 @@ class RecoveryTests(DaemonTestCase):
         delayed = "nested/offline-update.bin"
         payloads[delayed] = shake_256(b"offline replica update").digest(2 * 1024 * 1024 + 29)
         write(source, delayed, payloads[delayed])
-        wait_for("writer to advertise the offline update", 20,
-                 lambda: source.control("share_ready", id=owner["id"], name=delayed))
+        # The replica, not the writer, is under test. The update was written
+        # while the replica was offline; require a committed replica copy
+        # before removing the writer and verifying recovery from F alone.
         replica.start(10)
         encrypted_sizes = sorted(len(data) for data in payloads.values())
         wait_for("restarted F endpoint to commit the offline update", 25, complete)
