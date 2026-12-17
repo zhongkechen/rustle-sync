@@ -56,6 +56,13 @@ def job_id_from_folder_id(folder_id: str) -> str:
     return folder_id[len(JOB_FOLDER_PREFIX):]
 
 
+def _validate_file(entry, path_field):
+    if (not isinstance(entry, dict) or not isinstance(entry.get(path_field), str)
+            or not isinstance(entry.get("tree_path"), str) or type(entry.get("size")) is not int
+            or not 0 <= entry["size"] < (1 << 64)):
+        raise ValueError("Invalid persisted transfer file")
+
+
 @dataclass(frozen=True)
 class TransferJobRecord:
     id: str
@@ -95,6 +102,41 @@ class TransferJobRecord:
     @classmethod
     def from_disk(cls, raw: dict, storage: Path) -> "TransferJobRecord":
         job = cls.from_dict(raw)
+        for field in ("expiration", "finish_time"):
+            value = getattr(job, field)
+            if type(value) is not int or not -(1 << 63) <= value < (1 << 63):
+                raise ValueError(f"Invalid transfer {field}")
+        for field in ("ttl", "total_size", "total_files"):
+            value = getattr(job, field)
+            if type(value) is not int or not 0 <= value < (1 << 64):
+                raise ValueError(f"Invalid transfer {field}")
+        if job.master and job.ttl > MAX_SHARE_FILE_TTL:
+            raise ValueError("Invalid transfer lifetime")
+        for field in ("usehosts", "searchlan", "searchdht", "usetracker", "relay"):
+            if type(getattr(job, field)) is not bool:
+                raise ValueError(f"Invalid transfer {field}")
+        for field in ("tree_hash", "link", "error"):
+            if not isinstance(getattr(job, field), str):
+                raise ValueError(f"Invalid transfer {field}")
+        if not all(isinstance(host, str) for host in job.hosts):
+            raise ValueError("Invalid transfer hosts")
+        for host in job.hosts:
+            if host.strip():
+                parse_host_port(host.strip())
+        if job.link:
+            parse_job_link(job.link)
+        for entry in job.delivered_files:
+            _validate_file(entry, "dest_path")
+        for source in job.sources:
+            _validate_file(source, "src_path")
+            if type(source.get("is_dir")) is not bool or not isinstance(source.get("files"), list):
+                raise ValueError("Invalid transfer source")
+            for entry in source["files"]:
+                _validate_file(entry, "path")
+                if type(entry.get("mtime_ns")) is not int or not -(1 << 63) <= entry["mtime_ns"] < (1 << 63):
+                    raise ValueError("Invalid transfer file timestamp")
+                if entry.get("ino") is not None and (type(entry["ino"]) is not int or not 0 <= entry["ino"] < (1 << 64)):
+                    raise ValueError("Invalid transfer file inode")
         if not valid_folder_id(job.id) or len(job.id) > 120:
             raise ValueError("Invalid transfer job identifier")
         if type(job.master) is not bool or type(job.job_type) is not int or job.job_type != (
@@ -119,6 +161,22 @@ class TransferJobRecord:
         if StandardKey(job.key).key.decode("ascii") != job.key:
             raise ValueError("Noncanonical transfer share key")
         return job
+
+
+def validate_job_registrations(jobs, configs):
+    for fid, folder_cfg in configs.items():
+        if not is_job_folder_id(fid):
+            continue
+        job = jobs.get(job_id_from_folder_id(fid))
+        if job is None:
+            raise ValueError("Missing persisted transfer job")
+        if folder_cfg.service is not True or folder_cfg.key != job.key:
+            raise ValueError("Unsupported transfer job registration")
+        if job.state in (JOB_STATE_WORKING, JOB_STATE_SEEDING) and folder_cfg.path != job.staging_path:
+            raise ValueError("Stored job folder path mismatch")
+    for job in jobs.values():
+        if job.state in (JOB_STATE_WORKING, JOB_STATE_SEEDING) and job_folder_id(job.id) not in configs:
+            raise ValueError("Active transfer job has no service registration")
 
 
 def encode_job_link(

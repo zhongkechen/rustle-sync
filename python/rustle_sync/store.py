@@ -88,8 +88,14 @@ def _encode_advanced_record(record):
 
 def validate_advanced_rows(db):
     """Reject records this implementation cannot preserve, before mutation."""
+    from .advanced import validate_disk_identity
+
     for (raw,) in db.execute("SELECT data FROM advanced_shares"):
-        _decode_advanced_record(raw)
+        record = _decode_advanced_record(raw)
+        try:
+            validate_disk_identity(record)
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
+            raise ValueError("Incomplete advanced share record") from exc
 
 
 class Store:

@@ -3,10 +3,14 @@
 
 use anyhow::{ensure, Context, Result};
 use openssl::rand::rand_bytes;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
 
-use crate::{daemon::sqlite_store::validate_advanced_rows, volume_key::VolumeKey};
+use crate::{
+    daemon::sqlite_store::{validate_advanced_rows, SqliteStore},
+    protected_object::decode_reference_record,
+    volume_key::VolumeKey,
+};
 
 const SCHEMA: &str = include_str!("daemon/storage_schema.sql");
 const PROTECTED_SCHEMA: &str = include_str!("protected_schema.sql");
@@ -72,7 +76,15 @@ fn create_with_identity(
 pub fn open(path: &Path, key: &VolumeKey) -> Result<Connection> {
     let db = connect(path, key)?;
     validate(&db)?;
-    validate_advanced_rows(&db)?;
+    let storage = path.canonicalize()?;
+    let storage = storage.parent().context("missing volume directory")?;
+    ensure!(
+        !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
+        "dangling protected volume registration"
+    );
+    validate_advanced_rows(&db, storage)?;
+    SqliteStore::validate_registrations(&db, storage)?;
+    validate_references(&db)?;
     Ok(db)
 }
 
@@ -108,7 +120,21 @@ fn validate(db: &Connection) -> Result<()> {
         (app, version) == (APPLICATION_ID, SCHEMA_VERSION),
         "Unsupported protected shared state"
     );
-    db.prepare("SELECT folder, purpose, root, path, data FROM object_refs LIMIT 0")?;
+    db.prepare(include_str!("protected_preflight.sql"))?;
+    let features: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE name='required_features'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // The original draft predates the manifest. No post-v1 features are supported yet.
+    if let Some(raw) = features {
+        ensure!(
+            serde_json::from_str::<Vec<String>>(&raw)?.is_empty(),
+            "Unsupported required volume features"
+        );
+    }
     let name: String = db
         .query_row(
             "SELECT value FROM settings WHERE name='peer_id'",
@@ -121,6 +147,36 @@ fn validate(db: &Connection) -> Result<()> {
         peer_id.len() == 40 && peer_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid persisted peer ID"
     );
+    Ok(())
+}
+
+fn validate_references(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.prepare(
+            "SELECT 1 FROM archives a LEFT JOIN object_refs o ON o.folder=a.folder AND o.purpose=2
+        AND o.root=a.root AND o.path=a.stored WHERE o.folder IS NULL LIMIT 1"
+        )?
+        .exists([])?,
+        "missing protected archive reference"
+    );
+    let mut query = db.prepare("SELECT purpose, root, path, data FROM object_refs")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let purpose: i64 = row.get(0)?;
+        let root = row.get_ref(1)?.as_blob()?;
+        let path = row.get_ref(2)?.as_blob()?;
+        ensure!(
+            !path.is_empty()
+                && match purpose {
+                    2 => root.starts_with(b"/"),
+                    1 | 3 | 4 => root.is_empty(),
+                    _ => false,
+                },
+            "invalid protected object mapping"
+        );
+        // Each part uses four decoder nodes plus the outer list.
+        decode_reference_record(row.get_ref(3)?.as_blob()?, 65535)?;
+    }
     Ok(())
 }
 

@@ -56,7 +56,7 @@ fn wrong_key_and_corrupt_page_rejected_and_wal_is_encrypted() -> Result<()> {
 
 fn put_rust_archive(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
-    tx.execute("INSERT INTO folders VALUES ('rust-folder', '{}')", [])?;
+    tx.execute("INSERT INTO folders VALUES ('rust-folder', ?1)", [r#"{"id":"rust-folder","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","name":"test","path":null,"format":"B"}"#])?;
     tx.execute(
         "INSERT INTO archives VALUES ('rust-folder', ?1, 'r', ?2, ?3, ?4, 0, 0, 'fixture', ?5)",
         params![
@@ -576,5 +576,65 @@ fn durable_publish_rejects_symlink_for_object_directory() -> Result<()> {
     let key = VolumeKey::generate()?;
     assert!(seal_durable(&b"abc"[..], &root, &key, Purpose::Partial, &object, 3).is_err());
     assert_eq!(fs::read_dir(other)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn both_readers_reject_incompatible_state_without_writes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("state.sqlite");
+    let key = VolumeKey::generate()?;
+    let keyfile = tmp.path().join("volume.key");
+    fs::write(&keyfile, key.wrap(&std::array::from_fn(|i| i as u8), None)?)?;
+    let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON").context("Missing SQLCipher Python")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_db_handoff.py");
+    let run = |mode: &str| -> Result<()> {
+        ensure!(Command::new(&python)
+            .arg(&fixture)
+            .arg(mode)
+            .arg(&path)
+            .arg(&keyfile)
+            .status()?
+            .success());
+        Ok(())
+    };
+    run("preflight")?;
+    let original = fs::read(&path)?;
+    let db = protected_db::open(&path, &key)?;
+    db.execute("DELETE FROM settings WHERE name='required_features'", [])?;
+    drop(db);
+    let baseline = fs::read(&path)?;
+    drop(protected_db::open(&path, &key)?);
+    run("legacy-baseline")?;
+    ensure!(fs::read(&path)? == baseline);
+    for sql in [
+        "INSERT INTO archives VALUES ('owner',x'2f', 'a',x'61',x'62',x'63',0,0,'test',x'64')",
+        "DROP TABLE transfer_jobs",
+        "ALTER TABLE partial_files DROP COLUMN baseline",
+        r#"UPDATE settings SET value='["future-v2"]' WHERE name='required_features'"#,
+        "UPDATE settings SET value='{}' WHERE name='required_features'",
+        "UPDATE advanced_shares SET data=CAST('d8:protocol8:advanced7:versioni1ee' AS BLOB)",
+        "UPDATE advanced_shares SET data=CAST('d10:descriptor1:x' || substr(data,2) AS BLOB)",
+        "INSERT INTO object_refs VALUES ('owner',1,x'',x'61',CAST('d7:versioni2ee' AS BLOB))",
+        "UPDATE folders SET config=json_set(config,'$.format','advanced-pq')",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.state',7)",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.expiration','123')",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.ttl',-1)",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.finish_time',null)",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.total_size',-1)",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.relay',1)",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.hosts','localhost:1234')",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.sources',json('[{}]'))",
+        "UPDATE transfer_jobs SET data=json_set(data,'$.delivered_files',json('[{}]'))",
+    ] {
+        fs::write(&path, &original)?;
+        let db = protected_db::open(&path, &key)?;
+        db.execute(sql, [])?;
+        drop(db);
+        let before = fs::read(&path)?;
+        ensure!(protected_db::open(&path, &key).is_err(), "accepted {sql}");
+        ensure!(fs::read(&path)? == before, "modified after {sql}");
+        run("reject-preflight").with_context(|| format!("Python accepted {sql}"))?;
+    }
     Ok(())
 }

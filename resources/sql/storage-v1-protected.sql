@@ -10,3 +10,4 @@ CREATE TABLE object_refs (
     data BLOB NOT NULL,
     PRIMARY KEY (folder, purpose, root, path)
 ) STRICT, WITHOUT ROWID;
+INSERT INTO settings(name, value) VALUES ('required_features', '[]');

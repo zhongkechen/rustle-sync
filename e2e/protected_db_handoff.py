@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """SQLCipher database handoff helper; invoked by rust/tests/protected_db.rs."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -17,6 +18,42 @@ MARKER = "adr1-secret-synthetic-database-fixture"
 def transfer(mode, dbfile, keyfile):
     # Keys here are public, deterministic test fixtures, never user credentials.
     key = VolumeKey.unlock(Path(keyfile).read_bytes(), bytes(range(32)))
+    if mode == "preflight":
+        from rustle_sync.advanced import DirectAuthority, Identity
+        from rustle_sync.codec import encode
+        from rustle_sync.protocol import StandardKey
+        path = Path(dbfile)
+        identity = Identity.generate(b"owner")
+        _, enrollment = DirectAuthority.create(identity, bytes(20))
+        record = {b"protocol": b"advanced", b"version": 1, b"identity": identity.private_data(),
+                  b"owner": 1, b"root": enrollment.root, b"access": enrollment.access, b"acl": enrollment.acl}
+        job = dict(id="j", master=True, job_type=4, state=1, key=StandardKey.generate().key.decode(),
+                   name="test", dest_path="", staging_path=str(path.parent / ".TransferJobs/j/staging"),
+                   created_at=1)
+        with closing(protected_db.create(path, key)) as db:
+            db.execute("INSERT INTO folders VALUES ('owner', ?)", (json.dumps(
+                dict(id="owner", key="", name="test", path=None, format="advanced")),))
+            db.execute("INSERT INTO advanced_shares VALUES ('owner', ?)", (encode(record),))
+            db.execute("INSERT INTO transfer_jobs VALUES ('j', ?)", (json.dumps(job),))
+            db.commit()
+        with closing(protected_db.open_existing(path, key)) as db:
+            assert db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone() == ("[]",)
+        return
+    if mode == "legacy-baseline":
+        with closing(protected_db.open_existing(Path(dbfile), key)) as db:
+            assert db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone() is None
+        return
+    if mode == "reject-preflight":
+        from sqlcipher3 import dbapi2
+        path = Path(dbfile)
+        before = path.read_bytes()
+        try:
+            with closing(protected_db.open_existing(path, key)):
+                raise AssertionError("invalid protected database opened")
+        except (ValueError, dbapi2.DatabaseError):
+            pass
+        assert path.read_bytes() == before
+        return
     if mode == "bootstrap-crash":
         def crash_before_identity(_nbytes):
             os._exit(73)
@@ -75,7 +112,8 @@ def transfer(mode, dbfile, keyfile):
                 ).fetchone()
                 assert decode_reference_record(record, 2) == [(b"r" * 32, b"R" * 32, 4)]
             elif mode == "create":
-                db.execute("INSERT INTO folders VALUES ('python-folder', '{}')")
+                db.execute("INSERT INTO folders VALUES ('python-folder', ?)",
+                           ('{"id":"python-folder","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","name":"test","path":null,"format":"B"}',))
                 db.execute(
                     "INSERT INTO archives VALUES ('python-folder', ?, 'p', ?, ?, ?, 0, 0, 'fixture', ?)",
                     (b"/archive", b"old", b"python-stored", b"h", b"le"),

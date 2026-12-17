@@ -39,7 +39,7 @@ from .jobs import (
     JOB_STATE_SEEDING, JOB_STATE_VERSION, JOB_STATE_WAITING_COMMIT, JOB_STATE_WORKING,
     JOB_TYPE_MASTER_SHARE_FILES, JOB_TYPE_SLAVE_SHARE_FILES, MAX_SHARE_FILE_TTL,
     DeliveryError, TransferJobRecord, deliver_received_files, encode_job_link, is_job_folder_id,
-    job_folder_id, job_id_from_folder_id, parse_job_link as parse_transfer_link,
+    job_folder_id, job_id_from_folder_id, parse_job_link as parse_transfer_link, validate_job_registrations,
     source_files_modified, stage_source_paths, verify_downloaded_file,
 )
 from .lan import (
@@ -362,19 +362,7 @@ class Node:
             rec = TransferJobRecord.from_disk(raw_job, store.directory)
             self.transfer_jobs[rec.id] = rec
         configs = {config.id: config for config in store.folders()}
-        for fid, folder_cfg in configs.items():
-            if not is_job_folder_id(fid):
-                continue
-            job = self.transfer_jobs.get(job_id_from_folder_id(fid))
-            if job is None:
-                raise ValueError("Missing persisted transfer job")
-            if folder_cfg.service is not True or folder_cfg.key != job.key:
-                raise ValueError("Unsupported transfer job registration")
-            if job.state in (JOB_STATE_WORKING, JOB_STATE_SEEDING) and folder_cfg.path != job.staging_path:
-                raise ValueError("Stored job folder path mismatch")
-        for job in self.transfer_jobs.values():
-            if job.state in (JOB_STATE_WORKING, JOB_STATE_SEEDING) and job_folder_id(job.id) not in configs:
-                raise ValueError("Active transfer job has no service registration")
+        validate_job_registrations(self.transfer_jobs, configs)
         stale_job_folders = []
         for folder_cfg in configs.values():
             if not folder_cfg.key:

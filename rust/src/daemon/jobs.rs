@@ -174,14 +174,47 @@ impl Job {
         job.created = raw["created_at"]
             .as_i64()
             .context("missing transfer creation timestamp")?;
+        // Defaults apply only to absent fields. Invalid expiry must never become unlimited.
+        for field in ["finish_time", "expiration"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_i64),
+                "invalid transfer {field}"
+            );
+        }
+        for field in ["ttl", "total_size", "total_files"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_u64),
+                "invalid transfer {field}"
+            );
+        }
+        for field in ["usehosts", "searchlan", "searchdht", "usetracker", "relay"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_boolean),
+                "invalid transfer {field}"
+            );
+        }
+        for field in ["tree_hash", "link", "error"] {
+            ensure!(
+                raw.get(field).is_none_or(Value::is_string),
+                "invalid transfer {field}"
+            );
+        }
         job.finished = raw["finish_time"].as_i64().unwrap_or_default();
         job.expiration = raw["expiration"].as_i64().unwrap_or_default();
-        job.ttl = raw["ttl"].as_u64().unwrap_or_default();
+        job.ttl = raw["ttl"].as_u64().unwrap_or(3 * 86400);
+        ensure!(
+            !job.master || job.ttl <= MAX_TTL,
+            "invalid transfer lifetime"
+        );
         job.size = raw["total_size"].as_u64().unwrap_or_default();
         job.files = raw["total_files"].as_u64().unwrap_or_default().try_into()?;
         job.link = raw["link"].as_str().unwrap_or_default().to_owned();
         job.error = raw["error"].as_str().unwrap_or_default().to_owned();
         job.tree_hash = raw["tree_hash"].as_str().unwrap_or_default().to_owned();
+        ensure!(
+            raw.get("hosts").is_none_or(Value::is_array),
+            "invalid transfer hosts"
+        );
         job.hosts = raw
             .get("hosts")
             .map(host_list)
@@ -208,8 +241,17 @@ impl Job {
             .iter()
             .map(|entry| entry.src_path.clone())
             .collect();
-        job.delivered = raw.get("delivered_files").cloned().map(serde_json::from_value::<Vec<Value>>).transpose()?.unwrap_or_default()
-            .into_iter().map(|entry| json!({"name":entry["tree_path"], "path":entry["dest_path"], "size":entry["size"]})).collect();
+        if let Some(files) = raw.get("delivered_files") {
+            for entry in files.as_array().context("invalid delivered files")? {
+                ensure!(
+                    entry["tree_path"].is_string()
+                        && entry["dest_path"].is_string()
+                        && entry["size"].is_u64(),
+                    "invalid delivered file"
+                );
+                job.delivered.push(json!({"name":entry["tree_path"], "path":entry["dest_path"], "size":entry["size"]}));
+            }
+        }
         Ok(job)
     }
 

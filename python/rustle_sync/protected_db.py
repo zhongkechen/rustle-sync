@@ -10,7 +10,11 @@ from string import hexdigits
 from pathlib import Path
 from importlib.resources import files
 
-from .store import APPLICATION_ID, SCHEMA_VERSION, validate_advanced_rows
+from .jobs import TransferJobRecord, validate_job_registrations
+from .protected_object import decode_reference_record
+from .protocol import StandardKey
+from .state_contract import valid_folder_id
+from .store import APPLICATION_ID, SCHEMA_VERSION, FolderConfig, validate_advanced_rows
 from .volume_key import VolumeKey
 
 
@@ -53,7 +57,7 @@ def open_existing(path: Path, key: VolumeKey):
     db = _connect(path, key, _provider())
     try:
         _validate(db)
-        validate_advanced_rows(db)
+        _preflight(db, Path(path).resolve().parent)
         return db
     except BaseException:
         db.close()
@@ -99,10 +103,58 @@ def _validate(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if (app, version) != (APPLICATION_ID, SCHEMA_VERSION):
         raise ValueError("Unsupported protected shared state")
-    db.execute("SELECT folder, purpose, root, path, data FROM object_refs LIMIT 0")
+    db.execute(files(__package__).joinpath("protected_preflight.sql").read_text(encoding="utf-8"))
+    features = db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone()
+    # The original draft predates the manifest. No post-v1 features are supported yet.
+    if features is not None and json.loads(features[0]) != []:
+        raise ValueError("Unsupported required volume features")
     row = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchone()
     if row is None:
         raise ValueError("Missing peer ID in existing protected volume")
     peer_id = json.loads(row[0])
     if not isinstance(peer_id, str) or len(peer_id) != 40 or any(c not in hexdigits for c in peer_id):
         raise ValueError("Invalid persisted peer ID")
+
+
+def _preflight(db, storage):
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise ValueError("Dangling protected volume registration")
+    validate_advanced_rows(db)
+    if db.execute(
+            "SELECT 1 FROM archives a LEFT JOIN object_refs o ON o.folder=a.folder AND o.purpose=2 "
+            "AND o.root=a.root AND o.path=a.stored WHERE o.folder IS NULL LIMIT 1").fetchone():
+        raise ValueError("Missing protected archive reference")
+    # Each part uses four decoder nodes plus the outer list.
+    max_parts = 65535
+    for purpose, root, path, data in db.execute(
+            "SELECT purpose, root, path, CASE WHEN length(data)<=? THEN data END FROM object_refs",
+            (90 * max_parts + 11,)):
+        if (data is None or purpose not in (1, 2, 3, 4) or not path
+                or (not root.startswith(b"/") if purpose == 2 else root != b"")):
+            raise ValueError("Invalid protected object mapping")
+        decode_reference_record(data, max_parts)
+    jobs = {}
+    for job_id, data in db.execute("SELECT id, data FROM transfer_jobs"):
+        job = TransferJobRecord.from_disk(json.loads(data), storage)
+        if job.id != job_id:
+            raise ValueError("Persisted transfer job ID does not match its row")
+        jobs[job_id] = job
+    configs = {}
+    for fid, raw, advanced in db.execute(
+            "SELECT f.id, f.config, a.folder IS NOT NULL FROM folders f "
+            "LEFT JOIN advanced_shares a ON a.folder=f.id"):
+        config = json.loads(raw)
+        if (not valid_folder_id(fid) or not isinstance(config, dict) or config.get("id") != fid
+                or not isinstance(config.get("name"), str) or "path" not in config
+                or (config["path"] is not None and (not isinstance(config["path"], str)
+                                                    or not Path(config["path"]).is_absolute()))):
+            raise ValueError("Invalid protected folder registration")
+        key = config.get("key")
+        if not isinstance(key, str) or (not key) != bool(advanced):
+            raise ValueError("Invalid advanced registration")
+        if key and StandardKey(key).key.decode("ascii") != key:
+            raise ValueError("Invalid protected folder key")
+        if config.get("format") != ("advanced" if advanced else key[0]):
+            raise ValueError("Unsupported protected folder format")
+        configs[fid] = FolderConfig(fid, key, config["name"], config["path"], service=config.get("service"))
+    validate_job_registrations(jobs, configs)

@@ -777,6 +777,45 @@ tables when initializing a volume.
   Run the [storage checks](../development.md#verify-local-storage) with
   disposable data.
 
+### Feature negotiation and reference evolution
+
+- Use SQLite `user_version` for the overall schema. New protected volumes
+  store `required_features` in encrypted `settings` as a JSON array of
+  distinct, versioned feature names. The baseline is `[]`. Treat absence in
+  the original draft as the baseline without backfilling it on open. Reject
+  malformed lists and unknown requirements before normal writes, cleanup,
+  recovery or object collection. Both readers currently support only the
+  baseline. Preserve unknown optional settings and fields on updates.
+- A writer must commit a new requirement together with the first state
+  that depends on it. Where files are involved, publish the requirement
+  with the migration progress marker before exposing any new references.
+  Remove a requirement only after verifying that no dependent state remains.
+  For example, a snapshot checkpoint or PQ authorization history requires
+  a reader that understands its retention and verification rules, even if
+  no table changes. Installing a newer binary alone never changes a share's
+  protocol. Keep the two implementations' feature names and fixtures identical.
+- The canonical `object_refs.data` dictionary containing only `parts` is
+  implicitly v1. Keep these bytes unchanged. A future encoding must carry
+  an explicit integer `version` and require its own feature. Assign new
+  purpose numbers without reusing old ones and migrate the SQL constraint
+  explicitly. Reject unknown versions, purposes or fields in this closed
+  record before reclaiming any generation. The v1 decoder allows at most
+  65,535 parts per mapping under its 262,144-node budget. Apply smaller
+  per-operation limits when staging content.
+- Dispatch advanced records by `(protocol, version)`. Reserve `descriptor`,
+  `share_id`, `keypairs`, `device_credential`, `acl_tip`, `cutoffs` and
+  `reservations` for non-legacy state. Reject those fields in legacy v1.
+  Verify the local identity and distinguish pending invitations from enrolled
+  records with certificates and signed ACLs before opening folders.
+- Apply job defaults only to missing fields. An omitted `ttl` means 259200
+  seconds. An explicit zero stays zero. Never recompute `expiration` on
+  load. Reject invalid types and out-of-range values before job cleanup.
+- The current protected component checks the implemented tables and columns,
+  foreign keys, folder and job registrations, advanced enrollments and
+  reference encoding. Opening it does not authenticate external file contents
+  or implement the future tables and migration engine. Verify all referenced
+  content before use and keep daemon activation gated on the remaining checks.
+
 ### Stable-volume upgrades
 
 - Starting with the first official stable release, each newer stable release
