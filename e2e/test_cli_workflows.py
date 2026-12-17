@@ -51,17 +51,16 @@ class CLIWorkflowTests(DaemonTestCase):
         daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
         name = "nested/large.bin"
-        write(daemon, name, fixture)
         owner = daemon.add("gh")
+        write(daemon, name, fixture)
         key_file = self.root / "cli.key"
         key_file.write_text(owner["key"])
         key_file.chmod(0o600)
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
-        fid = owner["id"]
-        wait_for("daemon file index before initial CLI list", 15, lambda: any(
-            row["path"] == name for row in daemon.http("GET", f"folders/{fid}/files")["files"]
-        ))
-        self.assertIn(name, self.run_cli(*peer, "list", "--all"))
+        # Readiness is the same wire-visible behavior the user sees, not an
+        # index or management operation implemented by the assisting peer.
+        wait_for("CLI list to show the published fixture", 15,
+                 lambda: name in self.run_cli(*peer, "list", "--all"))
         pulled = self.root / "pulled"
         self.run_cli(*peer, "pull", pulled)
         self.assertEqual((pulled / name).read_bytes(), fixture)
@@ -115,6 +114,24 @@ class CLIWorkflowTests(DaemonTestCase):
                 self.assertFalse((node.state / "folders").exists())
                 if old_format == "rust-json":
                     self.assertFalse(v1.exists())
+
+    @requires_version("v2", feature="migration")
+    def test_migration_report_distinguishes_preview_from_import(self):
+        node = self.make_node("migration-report")
+        original = node.root / "old"
+        stopped_share_fixture(original, node.share)
+        destination = node.root / "new-state"
+        args = ("migrate", original, destination, "--map", f"/old-share={node.share}")
+
+        preview = json.loads(self.run_cli(*args, "--dry-run"))
+        self.assertFalse(destination.exists())
+        imported = json.loads(self.run_cli(*args))
+        self.assertTrue((destination / "rustle-sync.sqlite3").is_file())
+
+        self.assertIs(preview.pop("dry_run", None), True)
+        self.assertIs(imported.pop("dry_run", None), False)
+        self.assertEqual(preview["folders"], 1)
+        self.assertEqual(preview, imported)
 
     @requires_version("v2", feature="migration")
     def test_migration_persists_device_identity_before_start(self):

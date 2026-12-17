@@ -41,11 +41,12 @@ def serve_fixture():
 
 def create_share(owner):
     paths = {f"bulk/entry-{i:04d}": f"manifest fixture {i}".encode() for i in range(514)}
+    owner.start(10)
+    share = owner.add("ab")
     (owner.share / "bulk").mkdir()
     for path, payload in paths.items():
         (owner.share / path).write_bytes(payload)
-    owner.start(10)
-    return owner.add("ab")["read_key"], paths
+    return share["read_key"], paths
 
 
 def start_selective(receiver, owner, read_key):
@@ -91,7 +92,7 @@ class ManifestPageTests(DaemonTestCase):
         for limit in (256, 512, 513):
             (owner.root / "page-size").write_text(str(limit))
             sent.write_text("")
-            if owner.process.poll() is not None:
+            if limit != 256:
                 owner.start(10)
             receiver = self.make_node(f"receive-{limit}")
             fid = start_selective(receiver, owner, read_key)
@@ -155,12 +156,18 @@ class ManifestPageTests(DaemonTestCase):
             return {path.decode(): decode(entry)[b"main"][b"state"]
                     for path, entry in saved_index(node, fid)}
 
+        # Observe the live-to-deleted transition using a disposable target.
+        # The cooperating publisher is never required to expose signed state.
+        witness = self.make_node("history-witness")
+        observed_share = start_selective(witness, owner, share["read_key"])
         want = dict.fromkeys(history | set(live), 1)
-        wait_for("signed live history", 20, lambda: states(owner, share["id"]) == want)
+        wait_for("signed live history", 20, lambda: states(witness, observed_share) == want)
         for path in sorted(history):
             (owner.share / path).unlink()
             want[path] = 2
-        wait_for("signed deletion history", 20, lambda: states(owner, share["id"]) == want)
+        wait_for("signed deletion history", 20, lambda: states(witness, observed_share) == want)
+        witness.stop()
+        observed = saved_index(witness, observed_share)
 
         receiver = self.make_node("history-receiver")
         receiver.start(10)
@@ -194,7 +201,7 @@ class ManifestPageTests(DaemonTestCase):
         def signatures(rows):
             return {path: (value[b"main"], value[b"sig"])
                     for path, raw in rows for value in (decode(raw),)}
-        self.assertEqual(signatures(before), signatures(saved_index(owner, share["id"])))
+        self.assertEqual(signatures(before), signatures(observed))
         self.assertTrue(set(live) <= {row["path"] for row in receiver.http("GET", route + "/files")["files"]})
         receiver.stop()
         owner.stop()

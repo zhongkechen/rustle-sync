@@ -15,10 +15,10 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::management_http::{ConnectionLimits, Header, Method, Request, Response, Server};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::crypto::{random, read_path, sha1, ShareKey};
 use crate::folder::{display_path, visible_name, Folder, Preferences};
@@ -1480,18 +1480,12 @@ impl std::fmt::Display for NotFound {
 impl std::error::Error for NotFound {}
 
 const MANAGEMENT_WORKERS: usize = 16;
-const MANAGEMENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn management_listener(address: SocketAddr) -> io::Result<TcpListener> {
-    use rustix::net::sockopt::{set_socket_timeout, Timeout};
-
-    let listener = TcpListener::bind(address)?;
-    // Linux inherits the write timeout on accepted sockets. Do not set a
-    // read timeout on the listener: it would also time out an idle accept(),
-    // which tiny_http treats as a terminal listener error.
-    set_socket_timeout(&listener, Timeout::Send, Some(MANAGEMENT_WRITE_TIMEOUT))?;
-    Ok(listener)
-}
+const MANAGEMENT_CONNECTION_LIMITS: ConnectionLimits = ConnectionLimits {
+    read: Duration::from_secs(5),
+    write: Duration::from_secs(5),
+    handshake: Duration::from_secs(5),
+    connections: 64,
+};
 
 fn claim_slot(counter: &AtomicUsize, limit: usize) -> bool {
     let mut count = counter.load(Ordering::Acquire);
@@ -2403,7 +2397,7 @@ pub fn serve(options: Options) -> Result<()> {
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
     );
-    let listener = management_listener(address).context("cannot bind management listener")?;
+    let listener = TcpListener::bind(address).context("cannot bind management listener")?;
     let tls = if auth.config.force_https {
         let certificate = fs::read(
             auth.config
@@ -2417,15 +2411,16 @@ pub fn serve(options: Options) -> Result<()> {
                 .as_ref()
                 .context("HTTPS requires ssl_private_key")?,
         )?;
-        Some(tiny_http::SslConfig {
+        Some(crate::management_http::SslConfig {
             certificate,
             private_key,
         })
     } else {
         None
     };
-    let server = Server::from_listener(listener, tls)
-        .map_err(|error| anyhow!("cannot start management listener: {error}"))?;
+    let server =
+        Server::from_listener_with_limits(listener, tls, Some(MANAGEMENT_CONNECTION_LIMITS))
+            .map_err(|error| anyhow!("cannot start management listener: {error}"))?;
     let peer_endpoint = peer.local_addr()?;
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
@@ -2688,7 +2683,7 @@ pub fn serve(options: Options) -> Result<()> {
             break Ok(());
         }
         // Apply backpressure before taking a request: dropping or replying to
-        // a tiny_http request can itself perform socket I/O.
+        // an HTTP request can itself perform socket I/O.
         let Some(slot) = ManagementSlot::claim(&in_flight) else {
             thread::sleep(Duration::from_millis(25));
             continue;
@@ -2767,7 +2762,6 @@ fn route_snapshot() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn application_slots_are_bounded_and_reusable() {
@@ -2778,68 +2772,6 @@ mod management_io_tests {
         assert!(ManagementSlot::claim(&in_flight).is_none());
         slots.pop();
         assert!(ManagementSlot::claim(&in_flight).is_some());
-    }
-
-    #[test]
-    fn accepted_plaintext_and_tls_stream_timeout_policy() -> Result<()> {
-        use openssl::{
-            asn1::Asn1Time,
-            hash::MessageDigest,
-            pkey::PKey,
-            rsa::Rsa,
-            ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
-            x509::{X509NameBuilder, X509},
-        };
-        let check = |socket: &TcpStream| -> io::Result<()> {
-            assert_eq!(socket.read_timeout()?, None);
-            // Darwin does not inherit SO_SNDTIMEO on accept. Keep covering
-            // its plaintext and TLS paths without asserting the Linux policy.
-            #[cfg(target_os = "linux")]
-            assert_eq!(socket.write_timeout()?, Some(MANAGEMENT_WRITE_TIMEOUT));
-            Ok(())
-        };
-        let plain = management_listener("127.0.0.1:0".parse()?)?;
-        let _client = TcpStream::connect(plain.local_addr()?)?;
-        check(&plain.accept()?.0)?;
-
-        let key = PKey::from_rsa(Rsa::generate(2048)?)?;
-        let mut name = X509NameBuilder::new()?;
-        name.append_entry_by_text("CN", "localhost")?;
-        let name = name.build();
-        let mut certificate = X509::builder()?;
-        certificate.set_version(2)?;
-        certificate.set_subject_name(&name)?;
-        certificate.set_issuer_name(&name)?;
-        certificate.set_pubkey(&key)?;
-        let start = Asn1Time::days_from_now(0)?;
-        let end = Asn1Time::days_from_now(1)?;
-        certificate.set_not_before(&start)?;
-        certificate.set_not_after(&end)?;
-        certificate.sign(&key, MessageDigest::sha256())?;
-        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())?;
-        acceptor.set_certificate(&certificate.build())?;
-        acceptor.set_private_key(&key)?;
-        let acceptor = acceptor.build();
-
-        let secure = management_listener("127.0.0.1:0".parse()?)?;
-        let local = secure.local_addr()?;
-        let server = thread::spawn(move || -> Result<()> {
-            let (socket, _) = secure.accept()?;
-            let mut tls = acceptor.accept(socket)?;
-            check(tls.get_ref())?;
-            tls.write_all(b"ok")?;
-            Ok(())
-        });
-        let mut connector = SslConnector::builder(SslMethod::tls())?;
-        connector.set_verify(SslVerifyMode::NONE); // isolated, ephemeral certificate fixture
-        let mut tls = connector
-            .build()
-            .connect("localhost", TcpStream::connect(local)?)?;
-        let mut response = [0; 2];
-        tls.read_exact(&mut response)?;
-        assert_eq!(&response, b"ok");
-        server.join().unwrap()?;
-        Ok(())
     }
 
     #[test]

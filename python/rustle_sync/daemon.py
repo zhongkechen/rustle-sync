@@ -2336,9 +2336,13 @@ class Node:
             self.files_default_path = directory
             self.store.set_setting("files_default_path", directory)
             if show_always is not None:
-                self.files_default_show_always = bool(show_always)
-                self.store.set_setting("files_default_show_always", self.files_default_show_always)
+                self.set_file_job_prompt(show_always)
             return self.file_job_path()
+
+    def set_file_job_prompt(self, show_always):
+        with self.lock:
+            self.store.set_setting("files_default_show_always", show_always)
+            self.files_default_show_always = show_always
 
     def set_share_file_ttl(self, ttl):
         ttl = int(ttl)

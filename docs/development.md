@@ -98,9 +98,10 @@ The E2E matrix has two axes: **feature** (e.g. sync, advanced sharing, archive,
 recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
 (`--target-adapter` under test, `--peer-adapter` assisting). A profile is a cumulative
 capability filter, not an implementation or a separate test suite.
-Public CI runs the four Python/Rust
-pairings. Tests that exercise only the target, such as invalid volume rejection,
-have the same assertion regardless of peer.
+Public CI runs all four Python/Rust pairings on Linux. On macOS it runs only
+Rust → Python and Python → Rust; the implementation-specific tests and DMG build
+still run on macOS. Tests that exercise only the target, such as invalid volume
+rejection, have the same assertion regardless of peer.
 
 Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
 and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica
@@ -138,7 +139,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 
 Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
 
-Use `--report-json /path/to/results.json` to record selected case names, feature and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
+Use `--report-json /path/to/results.json` to record selected case names, features, elapsed times and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
+The **Summary** tab of each Python or Rust CI run shows this table for each E2E job, including failed or unrun cases when a report is available.
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
@@ -229,12 +231,19 @@ Select trusted adapter classes using `--target-adapter module:Class` and
 Quote paths containing spaces; they are passed as one path, not parsed as a shell command. Modules outside this directory may be put on
 `PYTHONPATH`; import only trusted code.
 
-Adapters subclass `client_adapters.Adapter` and receive the role, case
-directory, allocated ports and adapter-specific options. The runner calls
-`start(timeout)`, `stop()`, `alive()` and `control(action, **fields)`
-in process. Adapters can launch actual client daemons and may expose
-`cli_command(options, *args)` for tests that operate on the client CLI.
-Unsupported selected operations fail rather than removing tests.
+A peer adapter subclasses `client_adapters.PeerAdapter`. A target adapter
+subclasses `TargetAdapter`, which extends the peer interface with native HTTP,
+CLI, launch arguments and storage. Only the target exposes those interfaces
+to scenarios. The runner wraps every assisting peer in a restricted view,
+including when the same adapter class runs on both sides.
+
+Adapters receive the role, case directory, allocated ports and their own options.
+The peer provides lifecycle methods and semantic actions via
+`control(action, **fields)`: share creation/joining, link creation, rescan,
+publication readiness, device association, file jobs and advanced membership.
+The adapter translates each action into its client's real operations. It does
+not emulate the target's API, invent data, or accept an unscoped request.
+Unsupported selected operations fail; they never remove cases.
 
 | Action | Extra input | Result |
 | --- | --- | --- |
@@ -242,7 +251,7 @@ Unsupported selected operations fail rather than removing tests.
 | `join` | `share_format`, `key` | Join in `share_dir` with the supplied key. Return `{"id":"local-folder-id"}`. |
 | `connect` | Local `id`, `peer_host`, `remote_port` | Persist the address for this share and return `{}`. |
 | `rescan_read_only` | Local `id` | Verify the folder is registered read-only, request a rescan, and return `{}`. |
-| `http` | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `Adapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
+| `http` (target only) | `method`, management `path` relative to `/api/v2/`, optional `payload` | Return `{"data": ...}` or `{"http_error": <integer 400–599>}`. `TargetAdapter.http()` raises `AdapterHTTPError` with `.status` for the latter. Raw HTTP and browser cases still check the actual endpoint directly. |
 
 
 Use disposable identities and generated keys. Never log keys or invitation links.

@@ -89,7 +89,7 @@ python3 -m unittest discover -s e2e/tests -v
 
 ### 选择测试范围
 
-矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 跑 Python 与 Rust 的四种组合；拒绝非法卷等只操作目标端的测试不受对端选择影响。
+矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 在 Linux 上运行 Python 与 Rust 的四种组合，在 macOS 上只运行 Rust → Python 和 Python → Rust 两组；macOS 上仍运行各实现的测试并构建 DMG。拒绝非法卷等只操作目标端的测试不受对端选择影响。
 
 用例只按指定的档位、功能和名称筛选，不能因选择某个端点命令而被移除。不要用 `supported_peers` 或实现名称隐藏失败。只需要 target 的用例可以不启动 peer。已选用例需要的操作如果不受支持，该用例须失败并保留在报告中。
 
@@ -119,7 +119,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
 
-可用 `--report-json /path/to/results.json` 记录选中的用例名、功能和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
+可用 `--report-json /path/to/results.json` 记录选中的用例名、功能、耗时和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
+Python 和 Rust CI 的 **Summary** 页面会为每个端到端任务展示此表；只要生成了报告，失败和未运行的用例也会列出。
 
 可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
 
@@ -155,11 +156,9 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 `--peer-command` 指定路径。`rustle_adapter:RustleAdapter` 必须指定 Rustle Sync
 可执行文件。路径如含空格需加引号，不会被解析为 shell 命令。外部模块可通过 `PYTHONPATH` 加载；只加载可信代码。
 
-适配器继承 `client_adapters.Adapter`，收到角色、用例目录、端口和各自的配置。
-运行器在进程内调用 `start(timeout)`、`stop()`、`alive()` 和
-`control(action, **fields)`。适配器可启动真实守护进程，也可用
-`cli_command(options, *args)` 支持需要运行实际客户端 CLI 的测试。选中的操作
-不受支持时，用例失败而不是从列表中移除。
+对端适配器继承 `client_adapters.PeerAdapter`。目标端继承 `TargetAdapter`，在对端能力的基础上增加原生 HTTP、CLI、启动参数和持久化状态访问。只有目标端向用例开放这些接口。即使两端使用同一个适配器类，运行器也会限制配合端可访问的接口。
+
+适配器收到角色、用例目录、分配的端口和独立配置。对端提供生命周期操作，并通过 `control(action, **fields)` 暴露创建和加入共享、生成链接、重扫、发布就绪、设备关联、文件任务和高级共享等语义动作，由适配器转换为实际客户端操作。不得模拟目标端的 API、编造结果，或在请求归属不明确时执行操作。所选操作不受支持时，用例报错，不从列表中移除。
 
 | 动作 | 附加输入 | 结果 |
 | --- | --- | --- |
@@ -167,7 +166,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 | `join` | `share_format`、`key` | 在 `share_dir` 使用给定密钥加入共享，返回 `{"id":"local-folder-id"}`。 |
 | `connect` | 本地 `id`、`peer_host`、`remote_port` | 持久化该共享的对端地址后返回 `{}`。 |
 | `rescan_read_only` | 本地 `id` | 验证共享登记为只读，触发重扫并返回 `{}`。 |
-| `http` | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`Adapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
+| `http`（仅目标端） | `method`、相对于 `/api/v2/` 的管理 `path`、可选 `payload` | 返回 `{"data": ...}` 或 `{"http_error": 400–599 的整数状态码}`。对于后者，`TargetAdapter.http()` 抛出带 `.status` 的 `AdapterHTTPError`。原始 HTTP 和浏览器用例仍直接验证实际端点。 |
 
 
 使用临时身份和测试密钥，不要记录密钥或邀请链接。使用 `--logs /private/directory` 检查本地守护进程日志。
