@@ -32,7 +32,10 @@ def select_workflows(profile):
     directory = str(Path(__file__).resolve().parent)
     tasks = []
     loader = unittest.TestLoader()
-    for module in loader.discover(directory):
+    discovered = loader.discover(directory)
+    if loader.errors:
+        raise RuntimeError("\n".join(loader.errors))
+    for module in discovered:
         for group in module:
             for case in group:
                 if isinstance(case, DaemonTestCase):
@@ -41,8 +44,6 @@ def select_workflows(profile):
                         raise ValueError(f"Missing feature classification: {case.id()}")
                     if PROFILES.index(method.minimum_version) <= PROFILES.index(tier):
                         tasks.append(case)
-    if loader.errors:
-        raise RuntimeError("\n".join(loader.errors))
     return tasks
 
 
