@@ -292,7 +292,7 @@ advanced denial cases remain eligible; a real denial on one side and a durable
 `denied` result on the other are required. Keep private clients, adapter
 implementations, invocations and logs outside the public repository.
 
-### Compare large signed-history imports
+## Benchmark large signed-history imports
 
 This opt-in benchmark creates and deletes disposable files through a real
 loopback sender, then imports into an empty selective Rustle receiver with
@@ -300,9 +300,9 @@ placeholders enabled. Use release builds and the same sender and filesystem
 for both runs. The default sizes are 1,000, 5,000 and 20,000 tombstones.
 
 ```sh
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
 ```
 

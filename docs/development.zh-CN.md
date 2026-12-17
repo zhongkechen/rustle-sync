@@ -207,14 +207,14 @@ Rustle 担任拥有者时，可以使用 Resilio Sync 3.1.3 申请者识别的�
 两个高级共享拒绝用例都保留：所有者必须实际发出明确拒绝，申请端必须持久保留
 `denied` 状态。不要把私有客户端、适配器实现、调用方式或日志放进公共仓库。
 
-### 对比大型已签名历史的导入性能
+## 对比大型已签名历史的导入性能
 
 这个按需基准使用回环网络和临时文件，先由真实发送端创建并删除文件，再让启用选择性同步及占位符的空接收端导入。使用 release 构建，前后两轮保持发送端和文件系统相同：
 
 ```sh
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/baseline --work-dir /absolute/path/on/test-disk
-python3 e2e/measure_tombstone_import.py --sender /absolute/path/to/sender \
+python3 benchmarks/measure_tombstone_import.py --sender /absolute/path/to/sender \
   --receiver /absolute/path/to/candidate --work-dir /absolute/path/on/test-disk
 ```
 

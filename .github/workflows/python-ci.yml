@@ -74,6 +74,13 @@ jobs:
           python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
           python -m venv "$RUNNER_TEMP/rustle-venv"
           "$RUNNER_TEMP/rustle-venv/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+      - name: Smoke-test the standalone signed-history benchmark
+        shell: bash
+        run: |
+          cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
+          "$RUNNER_TEMP/rustle-venv/bin/python" benchmarks/measure_tombstone_import.py \
+            --sender "$cli" --receiver "$cli" --entries 32 --live-entries 3 --timeout 60
+
       - name: Check browser and JavaScript prerequisites
         shell: bash
         run: |
