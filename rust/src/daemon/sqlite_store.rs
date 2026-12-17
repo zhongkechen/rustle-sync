@@ -1107,6 +1107,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receive_job_write_failure_rolls_back_service_registration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = SqliteStore::initialize(tmp.path(), Some([9; 20]))?;
+        let id = "fixture-a";
+        let key = ShareKey::generate(Some(2), Some(false))?.text;
+        let stage = tmp.path().join(".TransferJobs").join(id).join("recv");
+        let raw = json!({
+            "id": id, "master": false, "job_type": 5, "state": 3, "key": key,
+            "name": "test", "dest_path": tmp.path().join("destination"),
+            "staging_path": stage, "created_at": 42,
+        });
+        let job = Job::from_disk_state(tmp.path(), id, &raw)?;
+        let registration = Registration {
+            path: stage,
+            secret: key,
+            local_id: Some(format!("__job_{id}")),
+            hosts: vec![],
+            name: "test".into(),
+            disconnected: false,
+            job: Some(id.into()),
+            master: false,
+            prefs: Preferences::default(),
+        };
+        let state = State {
+            peer: [9; 20],
+            paused: false,
+            settings: Some(Settings::startup(&serde_json::from_value(json!({}))?)?),
+            folders: [(job.identifier()?, registration)].into(),
+            jobs: [(id.into(), job)].into(),
+            master: None,
+        };
+        store.db.execute_batch(
+            "CREATE TRIGGER reject_job AFTER INSERT ON transfer_jobs
+             BEGIN SELECT RAISE(ABORT, 'test job write failed'); END",
+        )?;
+        let error = store.save_v1(&state).unwrap_err();
+        assert!(format!("{error:#}").contains("test job write failed"));
+        drop(store);
+        let mut store = SqliteStore::open(tmp.path())?;
+        assert!(store.folders::<Value>()?.is_empty());
+        let read_job = |store: &SqliteStore| -> Result<Option<Value>> {
+            let row: Option<String> = store
+                .db
+                .query_row("SELECT data FROM transfer_jobs WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(row.map(|data| serde_json::from_str(&data)).transpose()?)
+        };
+        assert!(read_job(&store)?.is_none());
+
+        store.db.execute_batch("DROP TRIGGER reject_job")?;
+        store.save_v1(&state)?;
+        assert_eq!(store.folders::<Value>()?[0].0, format!("__job_{id}"));
+        assert_eq!(read_job(&store)?.context("missing job")?["id"], json!(id));
+
+        let mut extended = raw;
+        extended["future_extension"] = json!({"kept": true});
+        store.db.execute(
+            "UPDATE transfer_jobs SET data=?1 WHERE id=?2",
+            params![serde_json::to_string(&extended)?, id],
+        )?;
+        store.save_v1(&state)?;
+        assert_eq!(
+            read_job(&store)?.context("missing updated job")?["future_extension"],
+            json!({"kept": true})
+        );
+        Ok(())
+    }
+
+    #[test]
     fn read_and_update_python_tables_without_replacing_unrelated_state() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("rustle-sync.sqlite3");

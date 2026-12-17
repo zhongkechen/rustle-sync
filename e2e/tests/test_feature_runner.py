@@ -27,6 +27,13 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_discovery_reports_import_errors_before_walking_suite(self):
+        with patch("run.unittest.TestLoader") as loader:
+            loader.return_value.errors = ["Failed to import test module: broken_browser"]
+            loader.return_value.discover.return_value = unittest.TestSuite([unittest.TestCase()])
+            with self.assertRaisesRegex(RuntimeError, "Failed to import test module: broken_browser"):
+                runner.select_workflows("all")
+
     def test_peer_spec_hides_target_interfaces_even_for_bundled_adapter(self):
         with TemporaryDirectory() as tmp:
             spec = PeerSpec(RustleAdapter, {})

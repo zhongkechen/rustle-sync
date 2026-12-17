@@ -68,7 +68,7 @@ The signed-manifest regression runs as `--case test_large_signed_manifest_pages`
 Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
-Chromium (or Google Chrome) and Node.js. The advanced-sharing disk contract uses OpenSSL 3 (`brew install openssl@3` on macOS).
+Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B history disk contracts use OpenSSL 3 (`brew install openssl@3` on macOS).
 
 | Goal | Entry point |
 | --- | --- |
@@ -349,7 +349,7 @@ own output is valid.
 | --- | --- |
 | Sync, metadata and recovery | Raw byte paths, signed tombstones, xattr fingerprints, canonical piece names/hashes, corrupt-piece negative control and resume |
 | Archive and selective sync | Archived bytes and ownership stamps, retention of signed deletions and legacy files during cleanup, safe removal of owned placeholders |
-| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, atomic job registration and rollback, transfer staging and completion, diagnostic events |
+| Advanced sharing, devices, jobs and diagnostics | ACL and PKCS#8 identities, linked-device records, consistent job records and service registrations, transfer staging and completion, diagnostic events |
 | Migration and management | Persisted peer ID, volume locking, preservation of unknown folder fields and refusal to rewrite malformed or unsupported volumes |
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
@@ -362,6 +362,8 @@ where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
 
 The invalid-volume suite also checks that daemons without ADR 0005 support accept only records explicitly tagged `advanced` at version 1, and reject untagged or unsupported advanced share state. The stopped-volume fixture compares the database and the user file before and after refusal. The suite also verifies that invalid transfer job states, directions, stage paths and missing service registrations are rejected before startup writes, with staged files unchanged.
+
+The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 ### Handoff checklist
 
