@@ -596,6 +596,37 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(response["value"]["usetracker"])
         self.assertTrue(response["value"]["relay"])
 
+    @requires_version("rustle", feature="management")
+    def test_folder_known_hosts_can_be_replaced_atomically_and_persisted(self):
+        node = self.start_node("replace-folder-hosts")
+        fid = node.add("ab")["id"]
+        path = f"folders/{fid}/knownhosts"
+
+        def addresses(result):
+            return [(host["host"], host["port"]) for host in result["knownhosts"]]
+
+        node.http("POST", path, {"host": "127.0.0.1", "port": 47330})
+        self.assertEqual(addresses(node.http("PUT", path, {"hosts": ["127.0.0.1:47331"]})),
+                         [("127.0.0.1", 47331)])
+        replacement = {"hosts": ["127.0.0.1:47332", "[::1]:47333"]}
+        expected = [("127.0.0.1", 47332), ("::1", 47333)]
+        self.assertEqual(addresses(node.http("PATCH", path, replacement)), expected)
+        for invalid in ({}, {"hosts": ["127.0.0.1:47334", "127.0.0.1:0"]},
+                        {"hosts": {"127.0.0.1:47334": True}},
+                        {"hosts": [f"127.0.0.1:{port}" for port in range(47400, 47465)]}):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(AdapterHTTPError) as rejected:
+                    node.http("PATCH", path, invalid)
+                self.assertEqual(rejected.exception.status, 400)
+                self.assertEqual(addresses(node.http("GET", path)), expected)
+        node.stop()
+        node.start(10)
+        self.assertEqual(addresses(node.http("GET", path)), expected)
+        self.assertEqual(addresses(node.http("PUT", path, {"hosts": []})), [])
+        node.stop()
+        node.start(10)
+        self.assertEqual(addresses(node.http("GET", path)), [])
+
     @requires_version("v2", feature="management")
     def test_management_sessions_share_state_and_restart(self):
         node = self.start_node("state", api_key="state-api-key")
