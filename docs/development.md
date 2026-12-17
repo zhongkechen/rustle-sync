@@ -290,10 +290,12 @@ only client setup and operations. Do not fork an assertion for a client name.
 
 Migrate any out-of-tree `--fixture-module` hooks to adapter classes. The
 runner owns endpoint creation for each role, including both recovery sources.
-Use `--case "*-peer-creates"` to request peer-created shares only. Both
-advanced denial cases remain eligible; a real denial on one side and a durable
-`denied` result on the other are required. Keep private clients, adapter
-implementations, invocations and logs outside the public repository.
+Use `--case "*-peer-creates"` to request peer-created shares only. Owner-side
+rejection remains in `v3`: it checks the owner clears the request and does not
+grant access. The member-side lifecycle in `v3` covers approval, role changes,
+and revocation; a definitive, signed `denied` state on the applicant is tested
+separately in `rustle`, including restart and browser cases. Keep private
+clients, adapter implementations, invocations and logs outside the public repository.
 
 ## Benchmark large signed-history imports
 
