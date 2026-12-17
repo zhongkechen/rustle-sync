@@ -189,6 +189,42 @@ class SyncWorkflowTests(DaemonTestCase):
             }
         ))
 
+    @requires_version("v3", feature="metadata")
+    def test_download_after_directory_index_preserves_directory_mtime(self):
+        owner = self.start_node("owner", command=self.peer_command)
+        receiver = self.start_node("receiver")
+        nested = owner.share / "nested"
+        nested.mkdir()
+        payload = b"download after directory metadata"
+        (nested / "child.txt").write_bytes(payload)
+        expected = 1700005000
+        os.utime(nested, (expected, expected))
+        share = owner.add("ab")
+        joined = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": share["read_key"],
+            "selectivesync": True, "searchlan": False, "searchdht": False,
+            "usetracker": False, "relay": False,
+        })
+        fid = joined["id"]
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"placeholders": False})
+        receiver.connect(fid, owner)
+        remote_dir = receiver.share / "nested"
+        delivered = remote_dir / "child.txt"
+
+        def indexed():
+            files = receiver.http("GET", f"folders/{fid}/files")["files"]
+            return next((row for row in files if row["path"] == "nested/child.txt"), None)
+
+        wait_for("published directory and its exact mtime", 15,
+                 lambda: remote_dir.is_dir() and remote_dir.stat().st_mtime_ns == expected * 10**9)
+        wait_for("indexed file before its data transfer", 15, indexed)
+        self.assertFalse(delivered.exists())
+        receiver.http("PATCH", f"folders/{fid}/files/{indexed()['id']}", {"download": True})
+        wait_for("selected file contents", 20,
+                 lambda: delivered.is_file() and delivered.read_bytes() == payload)
+        wait_for("directory mtime after child installation", 10,
+                 lambda: remote_dir.stat().st_mtime_ns == expected * 10**9)
+
     @requires_version("v2", feature="sync")
     def test_daemon_g_to_g_bidirectional_sync(self):
         self.check_g_h_sync(read_only=False)
