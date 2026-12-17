@@ -12,6 +12,7 @@ import select
 from struct import Struct
 import sys
 from threading import Event, Lock
+from time import monotonic
 
 
 log = logging.getLogger(__name__)
@@ -62,6 +63,9 @@ def _match_fsevents(events, roots):
     for raw_path, flags in events:
         if flags & FSEVENT_FLAG_HISTORY_DONE:
             continue
+        if flags & (FSEVENT_FLAG_USER_DROPPED | FSEVENT_FLAG_KERNEL_DROPPED):
+            changed.update(roots)
+            continue
         path = _trim_slash(raw_path)
         for fid, root in normalized:
             if fid in changed:
@@ -71,6 +75,9 @@ def _match_fsevents(events, roots):
                 continue
             prefix = root + b"/" if root != b"/" else b"/"
             if not path.startswith(prefix):
+                ancestor = path.rstrip(b"/") + b"/"
+                if flags & _FSEVENT_RESCAN_FLAGS and root.startswith(ancestor):
+                    changed.add(fid)
                 continue
             if flags & _FSEVENT_RESCAN_FLAGS:
                 changed.add(fid)
@@ -250,6 +257,7 @@ class _FSEventsWatcher:
         self.roots = {}
         self._active_paths = ()
         self._rebuild = False
+        self._refresh_stream = False
         self._closed = False
         self._pending = set()
         self._run_loop = None
@@ -308,6 +316,10 @@ class _FSEventsWatcher:
             changed = _match_fsevents(batch, self.roots)
             if changed:
                 self._pending.update(changed)
+                if any(flags & (FSEVENT_FLAG_ROOT_CHANGED | FSEVENT_FLAG_MOUNT | FSEVENT_FLAG_UNMOUNT)
+                       for _, flags in batch):
+                    self._refresh_stream = True
+                    self._rebuild = True
 
     def _stop_stream(self):
         if self._stream:
@@ -320,12 +332,14 @@ class _FSEventsWatcher:
     def _rebuild_stream(self, run_loop):
         with self.lock:
             self._rebuild = False
+            refresh = self._refresh_stream
+            self._refresh_stream = False
             desired = tuple(sorted(set(self.roots.values())))
-        if desired == self._active_paths and (self._stream or not desired):
-            return
+        if not refresh and desired == self._active_paths and (self._stream or not desired):
+            return True
         self._stop_stream()
         if not desired:
-            return
+            return True
         cf_strings = []
         for raw in desired:
             item = self._cf.CFStringCreateWithBytes(
@@ -333,14 +347,16 @@ class _FSEventsWatcher:
             )
             if item:
                 cf_strings.append(item)
-        if not cf_strings:
-            return
+        if len(cf_strings) != len(desired):
+            for item in cf_strings:
+                self._cf.CFRelease(item)
+            return False
         values = (ctypes.c_void_p * len(cf_strings))(*cf_strings)
         array = self._cf.CFArrayCreate(None, values, len(cf_strings), self._array_callbacks)
         for item in cf_strings:
             self._cf.CFRelease(item)
         if not array:
-            return
+            return False
         flags = (FSEVENT_STREAM_CREATE_FLAG_NO_DEFER | FSEVENT_STREAM_CREATE_FLAG_WATCH_ROOT
                  | FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS)
         stream = self._cs.FSEventStreamCreate(
@@ -348,14 +364,18 @@ class _FSEventsWatcher:
         )
         self._cf.CFRelease(array)
         if not stream:
-            return
+            return False
         self._cs.FSEventStreamScheduleWithRunLoop(stream, run_loop, self._default_mode)
         if not self._cs.FSEventStreamStart(stream):
             self._cs.FSEventStreamInvalidate(stream)
             self._cs.FSEventStreamRelease(stream)
-            return
+            return False
         self._stream = stream
         self._active_paths = desired
+        with self.lock:
+            # SINCE_NOW cannot replay changes made while streams were stopped.
+            self._pending.update(self.roots)
+        return True
 
     def run(self, stopping, rescan):
         run_loop = self._cf.CFRunLoopGetCurrent()
@@ -364,14 +384,25 @@ class _FSEventsWatcher:
             self._run_loop = run_loop
             if self.roots:
                 self._rebuild = True
+        retry_at = None
+        retry_delay = 0.2
         try:
             while not stopping.is_set():
                 with self.lock:
                     if self._closed:
                         return
                     need_rebuild = self._rebuild
-                if need_rebuild:
-                    self._rebuild_stream(run_loop)
+                if need_rebuild or (retry_at is not None and monotonic() >= retry_at):
+                    if self._rebuild_stream(run_loop):
+                        if retry_at is not None:
+                            log.info("FSEvents monitoring recovered")
+                        retry_at = None
+                        retry_delay = 0.2
+                    else:
+                        if retry_at is None:
+                            log.warning("FSEvents stream unavailable; periodic scans continue while retrying")
+                        retry_at = monotonic() + retry_delay
+                        retry_delay = min(retry_delay * 2, 5.0)
                 if self._stream:
                     self._cf.CFRunLoopRunInMode(self._default_mode, 0.2, 1)
                 else:
