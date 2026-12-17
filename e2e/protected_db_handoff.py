@@ -18,6 +18,19 @@ MARKER = "adr1-secret-synthetic-database-fixture"
 def transfer(mode, dbfile, keyfile):
     # Keys here are public, deterministic test fixtures, never user credentials.
     key = VolumeKey.unlock(Path(keyfile).read_bytes(), bytes(range(32)))
+    if mode in ("crash-wal", "crash-journal"):
+        db = protected_db.create(Path(dbfile), key)
+        if mode == "crash-wal":
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("UPDATE settings SET value=? WHERE name='required_features'", ('["future-v2"]',))
+        db.commit()
+        if mode == "crash-journal":
+            # The unsupported feature is committed. The next transaction spills dirty pages.
+            db.execute("PRAGMA cache_size=2")
+            db.execute("UPDATE settings SET value='[]' WHERE name='required_features'")
+            db.execute("INSERT INTO settings VALUES ('spill', zeroblob(262144))")
+        os._exit(73)
     if mode == "preflight":
         from rustle_sync.advanced import DirectAuthority, Identity
         from rustle_sync.codec import encode
@@ -28,7 +41,7 @@ def transfer(mode, dbfile, keyfile):
         record = {b"protocol": b"advanced", b"version": 1, b"identity": identity.private_data(),
                   b"owner": 1, b"root": enrollment.root, b"access": enrollment.access, b"acl": enrollment.acl}
         job = dict(id="j", master=True, job_type=4, state=1, key=StandardKey.generate().key.decode(),
-                   name="test", dest_path="", staging_path=str(path.parent / ".TransferJobs/j/staging"),
+                   name="test", dest_path="", staging_path=str(path.resolve().parent / ".TransferJobs/j/staging"),
                    created_at=1)
         with closing(protected_db.create(path, key)) as db:
             db.execute("INSERT INTO folders VALUES ('owner', ?)", (json.dumps(
@@ -39,9 +52,26 @@ def transfer(mode, dbfile, keyfile):
         with closing(protected_db.open_existing(path, key)) as db:
             assert db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone() == ("[]",)
         return
+    if mode == "denied-with-invite":
+        from rustle_sync.codec import decode, encode
+        with closing(protected_db.open_existing(Path(dbfile), key)) as db:
+            record = decode(db.execute("SELECT data FROM advanced_shares").fetchone()[0])
+            for field in (b"access", b"root", b"acl"):
+                del record[field]
+            record.update({b"owner": 0, b"denied": 1, b"invite": bytes(20), b"share": bytes(32)})
+            db.execute("UPDATE advanced_shares SET data=?", (encode(record),))
+            db.commit()
+        return
     if mode == "legacy-baseline":
         with closing(protected_db.open_existing(Path(dbfile), key)) as db:
             assert db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone() is None
+        return
+    if mode == "reject-feature":
+        try:
+            with closing(protected_db.open_existing(Path(dbfile), key)):
+                raise AssertionError("unexpectedly accepted a future volume")
+        except ValueError as exc:
+            assert "Unsupported required" in str(exc)
         return
     if mode == "reject-preflight":
         from sqlcipher3 import dbapi2
@@ -113,7 +143,7 @@ def transfer(mode, dbfile, keyfile):
                 assert decode_reference_record(record, 2) == [(b"r" * 32, b"R" * 32, 4)]
             elif mode == "create":
                 db.execute("INSERT INTO folders VALUES ('python-folder', ?)",
-                           ('{"id":"python-folder","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","name":"test","path":null,"format":"B"}',))
+                           ('{"id":"python-folder","key":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","name":"test","path":null,"format":"B"}',))
                 db.execute(
                     "INSERT INTO archives VALUES ('python-folder', ?, 'p', ?, ?, ?, 0, 0, 'fixture', ?)",
                     (b"/archive", b"old", b"python-stored", b"h", b"le"),

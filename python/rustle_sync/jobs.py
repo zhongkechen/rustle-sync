@@ -11,12 +11,12 @@ from pathlib import Path
 from secrets import token_hex
 import shutil
 import time
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode
 
 from .filedata import FileSource, file_fingerprint
 from .filesystem import open_directory, open_source, safe_name
 from .placeholders import read_marker
-from .protocol import StandardKey
+from .protocol import StandardKey, key_body
 from .share_links import MAX_LINK, encode_web_link
 from .tracker import format_host_port, parse_host_port
 
@@ -54,6 +54,24 @@ def is_job_folder_id(folder_id: str) -> bool:
 
 def job_id_from_folder_id(folder_id: str) -> str:
     return folder_id[len(JOB_FOLDER_PREFIX):]
+
+
+def _canonical_key(text):
+    key = StandardKey(text)
+    encoded = key.kind + base64.b32encode(key_body(key.key)).decode("ascii").rstrip("=")
+    if encoded != text:
+        raise ValueError("Noncanonical transfer share key")
+    return key
+
+
+def _job_endpoint(text):
+    host, port = parse_host_port(text)
+    if ":" in host:
+        if "%" in host:
+            raise ValueError("Invalid transfer IPv6 address")
+    elif len(host) > 253 or not host.isascii() or not all(c.isalnum() or c in ".-" for c in host):
+        raise ValueError("Invalid transfer hostname")
+    return format_host_port(host, port)
 
 
 def _validate_file(entry, path_field):
@@ -120,9 +138,11 @@ class TransferJobRecord:
                 raise ValueError(f"Invalid transfer {field}")
         if not all(isinstance(host, str) for host in job.hosts):
             raise ValueError("Invalid transfer hosts")
+        if len({host.strip() for host in job.hosts if host.strip()}) > 64:
+            raise ValueError("Too many transfer hosts")
         for host in job.hosts:
             if host.strip():
-                parse_host_port(host.strip())
+                _job_endpoint(host.strip())
         if job.link:
             parse_job_link(job.link)
         for entry in job.delivered_files:
@@ -137,6 +157,12 @@ class TransferJobRecord:
                     raise ValueError("Invalid transfer file timestamp")
                 if entry.get("ino") is not None and (type(entry["ino"]) is not int or not 0 <= entry["ino"] < (1 << 64)):
                     raise ValueError("Invalid transfer file inode")
+        for items, field in ((job.sources, "src_path"), (job.delivered_files, "dest_path")):
+            if len({item[field] for item in items}) != len(items):
+                raise ValueError("Duplicate transfer path")
+        for source in job.sources:
+            if len({item["path"] for item in source["files"]}) != len(source["files"]):
+                raise ValueError("Duplicate transfer file path")
         if not valid_folder_id(job.id) or len(job.id) > 120:
             raise ValueError("Invalid transfer job identifier")
         if type(job.master) is not bool or type(job.job_type) is not int or job.job_type != (
@@ -158,8 +184,7 @@ class TransferJobRecord:
             raise ValueError("Invalid transfer creation timestamp")
         if not isinstance(job.key, str):
             raise ValueError("Missing transfer share key")
-        if StandardKey(job.key).key.decode("ascii") != job.key:
-            raise ValueError("Noncanonical transfer share key")
+        _canonical_key(job.key)
         return job
 
 
@@ -213,66 +238,45 @@ def encode_job_link(
 def parse_job_link(raw_link: str, *, now: float | None = None) -> dict:
     """Parse a transfer URI, a web link with a fragment or query, or a raw query string."""
     text = (raw_link or "").strip()
-    if not text or len(text) > MAX_LINK:
+    if not text or len(text.encode("utf-8")) > MAX_LINK:
         raise ValueError("Transfer link must not be empty or exceed the size limit")
 
-    query_str = ""
-    if text.startswith(("rslsync://", "btsync://")):
-        after_scheme = text.split("://", 1)[1]
-        if after_scheme.startswith("?"):
-            query_str = after_scheme[1:]
-        elif "#" in after_scheme:
-            query_str = after_scheme.split("#", 1)[1]
-        elif "?" in after_scheme:
-            query_str = after_scheme.split("?", 1)[1]
+    if text.startswith(("rslsync://", "btsync://", "http://", "https://")):
+        rest = text.split("://", 1)[1]
+        if "#" in rest:
+            query_str = rest.split("#", 1)[1]
+        elif "?" in rest:
+            query_str = rest.split("?", 1)[1]
+        elif text.startswith(("http://", "https://")):
+            raise ValueError("Missing file transfer fields")
         else:
-            query_str = after_scheme.lstrip("/")
-    elif text.startswith(("http://", "https://")):
-        parts = urlsplit(text)
-        query_str = parts.fragment or parts.query
+            query_str = rest.lstrip("/")
     else:
         query_str = text.lstrip("?#")
 
     fields = parse_qs(query_str, keep_blank_values=True, max_num_fields=64)
-    if "r" in fields and (fields["r"] != ["job"] or any(len(values) != 1 for values in fields.values())):
+    if fields.get("r", ["job"]) != ["job"] or any(len(values) != 1 for values in fields.values()):
         raise ValueError("Expected a file transfer link")
     parsed = {k: vals[-1] for k, vals in fields.items()}
     secret_raw = parsed.get("s", "").strip()
     if not secret_raw:
         raise ValueError("Transfer link is missing share secret ('s')")
-    key = StandardKey(secret_raw)
+    key = _canonical_key(secret_raw)
     if key.is_master or key.is_ciphertext_only:
         raise ValueError("Transfer link secret must be a standard or readable encrypted share key")
 
     name = (parsed.get("f") or "Shared Files").strip() or "Shared Files"
-    size = 0
-    if parsed.get("sz"):
-        try:
-            size = int(parsed["sz"])
-            if not 0 <= size < 2**63:
-                raise ValueError
-        except ValueError:
-            raise ValueError("Invalid size ('sz') in transfer link") from None
-    job_type = JOB_TYPE_MASTER_SHARE_FILES
-    if parsed.get("t"):
-        try:
-            job_type = int(parsed["t"])
-        except ValueError:
-            raise ValueError("Invalid type ('t') in transfer link") from None
-    expiration = 0
-    if parsed.get("e"):
-        try:
-            expiration = max(0, int(parsed["e"]))
-        except ValueError:
-            raise ValueError("Invalid expiration ('e') in transfer link") from None
-    files_count = 0
-    if parsed.get("fc"):
-        try:
-            files_count = int(parsed["fc"])
-            if not 0 <= files_count < 2**63:
-                raise ValueError
-        except ValueError:
-            raise ValueError("Invalid file count ('fc') in transfer link") from None
+
+    def number(field):
+        text = parsed.get(field) or "0"
+        if not (text.isascii() and text.isdecimal()) or int(text) >= 1 << 63:
+            raise ValueError(f"Invalid transfer link field {field!r}")
+        return int(text)
+
+    size = number("sz")
+    job_type = number("t") if parsed.get("t") else JOB_TYPE_MASTER_SHARE_FILES
+    expiration = number("e")
+    files_count = number("fc")
 
     hosts: list[str] = []
     if parsed.get("h"):
@@ -280,8 +284,9 @@ def parse_job_link(raw_link: str, *, now: float | None = None) -> dict:
             item = item.strip()
             if not item:
                 continue
-            host, port = parse_host_port(item)
-            hosts.append(format_host_port(host, port))
+            hosts.append(_job_endpoint(item))
+        if len(set(hosts)) > 64:
+            raise ValueError("Too many transfer hosts")
 
     now_ts = time.time() if now is None else float(now)
     expired = bool(expiration > 0 and now_ts > expiration)

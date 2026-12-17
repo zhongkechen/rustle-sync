@@ -14,6 +14,7 @@ CHUNK = 1 << 20
 MAGIC = b"RSLSOF\x00\x01"
 HEADER_SIZE = 81
 MAX_EXTENT = 1 << 36
+MAX_REFERENCE_PARTS = 65535  # Four nodes per part, plus the list itself.
 
 
 class Purpose(IntEnum):
@@ -153,7 +154,7 @@ def encode_parts(parts, max_parts: int) -> bytes:
     """Encode the ordered v1 object_refs.parts column; this does not open files."""
     from .codec import encode
 
-    if not 0 < len(parts) <= max_parts:
+    if not 0 < len(parts) <= min(max_parts, MAX_REFERENCE_PARTS):
         raise ValueError("Invalid protected object part count")
     for object_id, generation, length in parts:
         if (type(object_id) is not bytes or len(object_id) != 32
@@ -168,7 +169,7 @@ def decode_parts(raw: bytes, max_parts: int):
     """Validate a bounded reference list before returning any of its records."""
     from .codec import decode
 
-    if max_parts < 1 or len(raw) > 90 * max_parts + 2:
+    if max_parts < 1 or len(raw) > 90 * min(max_parts, MAX_REFERENCE_PARTS) + 2:
         raise ValueError("Protected object reference list exceeds its limit")
     value = decode(raw)
     if not isinstance(value, list) or any(not isinstance(part, list) or len(part) != 3 for part in value):
@@ -187,7 +188,7 @@ def decode_reference_record(raw: bytes, max_parts: int):
     """Decode only the defined fields and preserve the caller's extent budget."""
     if not raw.startswith(b"d5:parts") or not raw.endswith(b"e"):
         raise ValueError("Invalid protected object reference record")
-    if max_parts < 1 or len(raw) > 90 * max_parts + 11:
+    if max_parts < 1 or len(raw) > 90 * min(max_parts, MAX_REFERENCE_PARTS) + 11:
         raise ValueError("Protected object reference record exceeds its limit")
     return decode_parts(raw[8:-1], max_parts)
 

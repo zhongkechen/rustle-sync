@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MPL-2.0
 """Service feature behavior and documented state after a daemon restart."""
 
+from contextlib import closing
 import json
+import sqlite3
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -107,6 +109,26 @@ def exercise(target_command, peer_command, feature):
                 process.stop()
 
 
+def add_job_extensions(node, jid, record):
+    record["extra"] = {"kept": True}
+    for src in record["sources"]:
+        src["extra"] = {"source": src["src_path"]}
+        for item in src["files"]:
+            item["extra"] = {"file": item["path"]}
+    for item in record["delivered_files"]:
+        item["extra"] = {"destination": item["dest_path"]}
+    with closing(sqlite3.connect(node.state / "rustle-sync.sqlite3")) as db, db:
+        db.execute("UPDATE transfer_jobs SET data=? WHERE id=?", (json.dumps(record), jid))
+
+
+def check_job_extensions(node, jid, record):
+    [(raw,)] = data(node, "SELECT data FROM transfer_jobs WHERE id=?", (jid,))
+    saved = json.loads(raw)
+    assert saved["extra"] == record["extra"]
+    assert saved["sources"] == record["sources"]
+    assert saved["delivered_files"] == record["delivered_files"]
+
+
 def exercise_jobs(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-job-restart-") as tmp:
         root = Path(tmp)
@@ -132,10 +154,13 @@ def exercise_jobs(target_command, peer_command):
             assert staged.read_bytes() == payload
             assert Path(record["staging_path"]).name == "staging"
             assert data(sender, "SELECT id FROM folders WHERE id=?", ("__job_" + sid,))
+            add_job_extensions(sender, sid, record)
 
             sender.start(10)
             assert sender.http("GET", "client")["peerid"] == pid
             assert sender.http("GET", f"jobs/{sid}")["state"] == 7
+            sender.http("PATCH", f"jobs/{sid}/prefs", {"searchlan": False})
+            check_job_extensions(sender, sid, record)
             receiver.start(10)
             receiver.control("job_receive", **{"path": str(receiver.share),
                           "link": send["link"], "searchlan": False})
@@ -182,6 +207,10 @@ def exercise_receive_job(target_command, peer_command):
             receiver.stop()
             sender.stop()
 
+            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
+            record = json.loads(raw)
+            add_job_extensions(receiver, rid, record)
+
             # A finished job and the delivered file remain available without
             # the peer.
             receiver.start(10)
@@ -192,6 +221,8 @@ def exercise_receive_job(target_command, peer_command):
             assert (delivered["name"], delivered["path"], delivered["size"]) == (
                 "fixture.dat", str(destination), len(payload))
             assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
+            receiver.http("PATCH", f"jobs/{rid}/prefs", {"searchlan": False})
+            check_job_extensions(receiver, rid, record)
             receiver.http("DELETE", f"jobs/{rid}")
             assert receiver.http("GET", "jobs")["jobs"] == []
             assert destination.read_bytes() == payload

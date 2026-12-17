@@ -13,6 +13,8 @@ const MAGIC: &[u8; 8] = b"RSLSOF\0\x01";
 const CHUNK: usize = 1 << 20;
 const HEADER_SIZE: usize = 81;
 const MAX_EXTENT: u64 = 1 << 36;
+/// Four decoder nodes per part plus the outer list.
+pub const MAX_REFERENCE_PARTS: usize = 65_535;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -222,7 +224,7 @@ pub struct ObjectPart {
 pub fn encode_parts(parts: &[ObjectPart], max_parts: usize) -> Result<Vec<u8>> {
     use crate::bencode::{bytes, encode, Value};
     ensure!(
-        !parts.is_empty() && parts.len() <= max_parts,
+        !parts.is_empty() && parts.len() <= max_parts.min(MAX_REFERENCE_PARTS),
         "Invalid protected object part count"
     );
     let mut values = Vec::with_capacity(parts.len());
@@ -244,7 +246,7 @@ pub fn encode_parts(parts: &[ObjectPart], max_parts: usize) -> Result<Vec<u8>> {
 pub fn decode_parts(raw: &[u8], max_parts: usize) -> Result<Vec<ObjectPart>> {
     use crate::bencode::decode;
     ensure!(
-        max_parts >= 1 && raw.len() <= max_parts.saturating_mul(90).saturating_add(2),
+        max_parts >= 1 && raw.len() <= max_parts.min(MAX_REFERENCE_PARTS) * 90 + 2,
         "Protected object reference list exceeds its limit"
     );
     let parsed = decode(raw)?;

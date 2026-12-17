@@ -252,6 +252,28 @@ impl Job {
                 job.delivered.push(json!({"name":entry["tree_path"], "path":entry["dest_path"], "size":entry["size"]}));
             }
         }
+        for (items, field) in [("sources", "src_path"), ("delivered_files", "dest_path")] {
+            let mut paths = BTreeSet::new();
+            for item in raw[items].as_array().into_iter().flatten() {
+                ensure!(
+                    paths.insert(item[field].as_str().context("invalid transfer path")?),
+                    "duplicate transfer path"
+                );
+                let mut files = BTreeSet::new();
+                if items == "sources" {
+                    for file in item["files"].as_array().into_iter().flatten() {
+                        ensure!(
+                            files.insert(
+                                file["path"]
+                                    .as_str()
+                                    .context("invalid transfer file path")?
+                            ),
+                            "duplicate transfer file path"
+                        );
+                    }
+                }
+            }
+        }
         Ok(job)
     }
 
@@ -399,6 +421,7 @@ impl Invitation {
         } else {
             value.trim_start_matches(['#', '?'])
         };
+        ensure!(query.split('&').count() <= 64, "too many transfer fields");
         let mut fields = std::collections::BTreeMap::new();
         for (name, value) in form_urlencoded::parse(query.as_bytes()).take(65) {
             ensure!(
@@ -419,10 +442,26 @@ impl Invitation {
             Ok(fields
                 .get(field)
                 .filter(|value| !value.is_empty())
-                .map(|value| value.parse::<u64>())
+                .map(|value| -> Result<u64> {
+                    ensure!(
+                        value.bytes().all(|b| b.is_ascii_digit()),
+                        "invalid transfer field {field}"
+                    );
+                    Ok(value.parse::<i64>()? as u64)
+                })
                 .transpose()?
                 .unwrap_or_default())
         };
+        number("t")?;
+        if let Some(hosts) = fields.get("h") {
+            for host in hosts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                ensure!(
+                    host.rsplit_once(':')
+                        .is_some_and(|(_, port)| port.bytes().all(|c| c.is_ascii_digit())),
+                    "invalid transfer port"
+                );
+            }
+        }
         Ok(Self {
             key,
             name: fields

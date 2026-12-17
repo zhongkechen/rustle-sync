@@ -598,6 +598,47 @@ fn both_readers_reject_incompatible_state_without_writes() -> Result<()> {
             .success());
         Ok(())
     };
+    for (mode, suffix) in [("crash-wal", "-wal"), ("crash-journal", "-journal")] {
+        let recovery = tempfile::tempdir()?;
+        let database = recovery.path().join("state");
+        let status = Command::new(&python)
+            .arg(&fixture)
+            .arg(mode)
+            .arg(&database)
+            .arg(&keyfile)
+            .status()?;
+        ensure!(status.code() == Some(73));
+        ensure!(
+            recovery
+                .path()
+                .join(format!("state{suffix}"))
+                .metadata()?
+                .len()
+                > 0
+        );
+        let snapshot = || -> Result<std::collections::BTreeMap<_, _>> {
+            fs::read_dir(recovery.path())?
+                .map(|file| {
+                    let file = file?;
+                    Ok((file.file_name(), fs::read(file.path())?))
+                })
+                .collect()
+        };
+        let before = snapshot()?;
+        ensure!(protected_db::open(&database, &key)
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported required"));
+        ensure!(before == snapshot()?, "Rust changed {mode}");
+        ensure!(Command::new(&python)
+            .arg(&fixture)
+            .arg("reject-feature")
+            .arg(&database)
+            .arg(&keyfile)
+            .status()?
+            .success());
+        ensure!(before == snapshot()?, "Python changed {mode}");
+    }
     run("preflight")?;
     let original = fs::read(&path)?;
     let db = protected_db::open(&path, &key)?;
@@ -607,8 +648,17 @@ fn both_readers_reject_incompatible_state_without_writes() -> Result<()> {
     drop(protected_db::open(&path, &key)?);
     run("legacy-baseline")?;
     ensure!(fs::read(&path)? == baseline);
+    run("denied-with-invite")?;
+    ensure!(protected_db::open(&path, &key).is_err());
+    run("reject-preflight")?;
+
     for sql in [
         "INSERT INTO archives VALUES ('owner',x'2f', 'a',x'61',x'62',x'63',0,0,'test',x'64')",
+        r#"INSERT INTO folders VALUES ('__master__','{"id":"__master__","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","format":"B","name":"test","path":null}')"#,
+        r#"INSERT INTO folders VALUES ('bad','{"id":"bad","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","format":"B","name":"test","service":true,"path":null}')"#,
+        r#"INSERT INTO folders SELECT 'one','{"id":"one","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","format":"B","name":"test","path":null}' UNION ALL SELECT 'two','{"id":"two","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","format":"B","name":"test","path":null}'"#,
+        "INSERT INTO files VALUES ('owner', x'61',x'ff',NULL,NULL)",
+        "INSERT INTO partial_files VALUES ('owner',x'61',x'6465',x'6465',NULL)",
         "DROP TABLE transfer_jobs",
         "ALTER TABLE partial_files DROP COLUMN baseline",
         r#"UPDATE settings SET value='["future-v2"]' WHERE name='required_features'"#,

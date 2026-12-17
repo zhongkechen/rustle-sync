@@ -3,15 +3,19 @@
 
 import json
 import os
+import shutil
+import stat
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from secrets import token_hex
 from string import hexdigits
 from pathlib import Path
 from importlib.resources import files
 
-from .jobs import TransferJobRecord, validate_job_registrations
-from .protected_object import decode_reference_record
+from .codec import decode
+from .filesystem import safe_name
+from .jobs import TransferJobRecord, is_job_folder_id, validate_job_registrations
+from .protected_object import MAX_REFERENCE_PARTS, decode_reference_record
 from .protocol import StandardKey
 from .state_contract import valid_folder_id
 from .store import APPLICATION_ID, SCHEMA_VERSION, FolderConfig, validate_advanced_rows
@@ -52,12 +56,44 @@ def create(path: Path, key: VolumeKey):
     return open_existing(path, key)
 
 
+@contextmanager
+def _inspection_path(path):
+    # Caller holds daemon.lock. Never let SQLite checkpoint or roll back the
+    # original before we know that the recovered state is supported.
+    logs = []
+    for suffix in ("", "-wal", "-journal", "-shm"):
+        file = path.with_name(path.name + suffix)
+        try:
+            mode = file.lstat().st_mode
+        except FileNotFoundError:
+            if not suffix:
+                raise
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError("Protected state must use regular files")
+        if suffix != "-shm":
+            logs.append((suffix, file))
+    if len(logs) == 1:
+        yield path, True
+        return
+    # Copy only encrypted files. SQLite rebuilds the transient WAL index.
+    with tempfile.TemporaryDirectory(prefix=".protected-check-") as directory:
+        for suffix, source in logs:
+            shutil.copyfile(source, Path(directory) / ("state" + suffix))
+        yield Path(directory) / "state", False
+
+
 def open_existing(path: Path, key: VolumeKey):
-    """Open existing state, without creating a missing database."""
-    db = _connect(path, key, _provider())
+    """Open existing state under the caller's exclusive volume lock."""
+    provider = _provider()
+    path = Path(path).absolute()
+    with _inspection_path(path) as (inspection, immutable):
+        with closing(_connect(inspection, key, provider, immutable=immutable)) as db:
+            _validate(db)
+            _preflight(db, path.resolve().parent)
+    db = _connect(path, key, provider)
     try:
         _validate(db)
-        _preflight(db, Path(path).resolve().parent)
         return db
     except BaseException:
         db.close()
@@ -72,12 +108,13 @@ def _provider():
     return dbapi2
 
 
-def _connect(path: Path, key: VolumeKey, provider):
+def _connect(path: Path, key: VolumeKey, provider, *, immutable=False):
     # The caller is responsible for a locked service-private directory.
     path = Path(path).absolute()
     if path.is_symlink() or not path.is_file():
         raise ValueError("Protected database must be a regular file")
-    db = provider.connect(path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
+    mode = "?mode=ro&immutable=1" if immutable else "?mode=rw"
+    db = provider.connect(path.as_uri() + mode, uri=True, check_same_thread=False)
     try:
         row = db.execute("PRAGMA cipher_version").fetchone()
         if row is None or not row[0].startswith("4."):
@@ -124,8 +161,7 @@ def _preflight(db, storage):
             "SELECT 1 FROM archives a LEFT JOIN object_refs o ON o.folder=a.folder AND o.purpose=2 "
             "AND o.root=a.root AND o.path=a.stored WHERE o.folder IS NULL LIMIT 1").fetchone():
         raise ValueError("Missing protected archive reference")
-    # Each part uses four decoder nodes plus the outer list.
-    max_parts = 65535
+    max_parts = MAX_REFERENCE_PARTS
     for purpose, root, path, data in db.execute(
             "SELECT purpose, root, path, CASE WHEN length(data)<=? THEN data END FROM object_refs",
             (90 * max_parts + 11,)):
@@ -140,6 +176,7 @@ def _preflight(db, storage):
             raise ValueError("Persisted transfer job ID does not match its row")
         jobs[job_id] = job
     configs = {}
+    shares = set()
     for fid, raw, advanced in db.execute(
             "SELECT f.id, f.config, a.folder IS NOT NULL FROM folders f "
             "LEFT JOIN advanced_shares a ON a.folder=f.id"):
@@ -152,9 +189,42 @@ def _preflight(db, storage):
         key = config.get("key")
         if not isinstance(key, str) or (not key) != bool(advanced):
             raise ValueError("Invalid advanced registration")
-        if key and StandardKey(key).key.decode("ascii") != key:
-            raise ValueError("Invalid protected folder key")
+        service = config.get("service", False)
+        is_master = fid == "__master__"
+        if (type(service) is not bool or service != (is_master or is_job_folder_id(fid))
+                or (service and advanced) or is_master != key.startswith("M")):
+            raise ValueError("Invalid protected service registration")
+        if is_master:
+            root = Path(config["path"] or "")
+            if root.parent != storage or not root.name.startswith(".SyncUser"):
+                raise ValueError("Invalid device-link directory")
+        if key:
+            parsed = StandardKey(key)
+            if parsed.key.decode("ascii") != key or parsed.share in shares:
+                raise ValueError("Invalid or duplicate protected folder key")
+            shares.add(parsed.share)
         if config.get("format") != ("advanced" if advanced else key[0]):
             raise ValueError("Unsupported protected folder format")
-        configs[fid] = FolderConfig(fid, key, config["name"], config["path"], service=config.get("service"))
+        configs[fid] = FolderConfig(fid, key, config["name"], config["path"], service=service)
     validate_job_registrations(jobs, configs)
+    _validate_indexes(db)
+
+
+def _validate_indexes(db):
+    # Structural checks also apply to disconnected roots. Signature verification
+    # against the share's authorization state remains mandatory before use.
+    for path, raw, info, stamp, folder in db.execute(
+            "SELECT path, entry, info, stamp, folder FROM files UNION ALL "
+            "SELECT path, entry, info, baseline, folder FROM partial_files"):
+        entry = decode(raw)
+        main = entry.get(b"main") if isinstance(entry, dict) else None
+        parts = main.get(b"path") if isinstance(main, dict) else None
+        if (folder is None or not isinstance(parts, list) or not 1 <= len(parts) <= 32
+                or not all(map(safe_name, parts)) or b"/".join(parts) != path
+                or not isinstance(entry.get(b"sig"), bytes) or len(entry[b"sig"]) != 64
+                or not isinstance(main.get(b"owner"), bytes) or len(main[b"owner"]) != 20
+                or main.get(b"type") not in (1, 2, 3, 5) or main.get(b"state") not in (1, 2)
+                or type(main.get(b"time")) is not int or not -(1 << 63) <= main[b"time"] < (1 << 63)
+                or (info is not None and not isinstance(decode(info), dict))
+                or (stamp is not None and not isinstance(decode(stamp), list))):
+            raise ValueError("Invalid protected file index")

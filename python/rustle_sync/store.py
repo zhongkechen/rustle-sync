@@ -90,12 +90,31 @@ def validate_advanced_rows(db):
     """Reject records this implementation cannot preserve, before mutation."""
     from .advanced import validate_disk_identity
 
+    shares = set()
     for (raw,) in db.execute("SELECT data FROM advanced_shares"):
         record = _decode_advanced_record(raw)
         try:
-            validate_disk_identity(record)
+            share = validate_disk_identity(record)
+            if share in shares:
+                raise ValueError("Duplicate advanced registration")
+            shares.add(share)
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
             raise ValueError("Incomplete advanced share record") from exc
+
+
+def _merge_job_items(previous, current, identity):
+    """Preserve extensions only for the same source, snapshot or delivery."""
+    prior = {item[identity]: item for item in previous}
+    if len(prior) != len(previous):
+        raise ValueError("Ambiguous persisted job path")
+    for item in current:
+        old = prior.pop(item[identity], {})
+        merged = {**old, **item}
+        if identity == "src_path":
+            merged["files"] = list(_merge_job_items(old.get("files", ()), item["files"], "path"))
+        elif identity == "path" and "ino" not in item:
+            merged.pop("ino", None)
+        yield merged
 
 
 class Store:
@@ -337,10 +356,17 @@ class Store:
                 db.execute("DELETE FROM folders WHERE id = ?", ("__job_" + job_id,))
             previous = db.execute("SELECT data FROM transfer_jobs WHERE id = ?", (job_id,)).fetchone()
             row = json.loads(previous[0]) if previous else {}
-            row.update(data)
+            from .jobs import TransferJobRecord
+            updated = {**row, **data}
+            TransferJobRecord.from_disk(updated, self.directory)
+            for field, identity in (("sources", "src_path"), ("delivered_files", "dest_path")):
+                if field in data:
+                    updated[field] = list(_merge_job_items(row.get(field, ()), data[field], identity))
+            if row == updated:
+                return
             db.execute(
                 "INSERT INTO transfer_jobs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                (job_id, json.dumps(row)),
+                (job_id, json.dumps(updated)),
             )
 
     def remove_job(self, job_id):

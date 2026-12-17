@@ -65,3 +65,19 @@ fn shared_object_reference_records() {
         );
     }
 }
+
+#[test]
+fn format_part_count_limit() {
+    use rustle_sync::protected_object::ObjectPart;
+    let mut parts = (0..65536)
+        .map(|_| ObjectPart {
+            object_id: [0; 32],
+            generation: [0; 32],
+            length: 1,
+        })
+        .collect::<Vec<_>>();
+    assert!(encode_parts(&parts, 65536).is_err());
+    parts.pop();
+    let raw = encode_parts(&parts, 65536).unwrap();
+    assert_eq!(decode_parts(&raw, 65536).unwrap().len(), 65535);
+}

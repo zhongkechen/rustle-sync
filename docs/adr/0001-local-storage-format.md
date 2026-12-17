@@ -816,6 +816,41 @@ tables when initializing a volume.
   or implement the future tables and migration engine. Verify all referenced
   content before use and keep daemon activation gated on the remaining checks.
 
+### Read-only preflight and handoff invariants
+
+Both implementations follow the same order under the exclusive volume lock.
+
+1. Check the database and recovery files before opening a writable connection.
+   When neither WAL nor rollback journal exists, inspect the database using
+   an immutable read-only connection. Otherwise copy the encrypted database
+   and its WAL or rollback journal into a private temporary directory. Let
+   SQLite recover that copy and rebuild its own shared-memory index. Check
+   the resulting committed state, including requirements committed only to
+   WAL. Opening the main file alone as immutable would miss those commits.
+   Budget temporary space for the ciphertext and recovery work. On any error
+   including insufficient space, stop without checkpointing, deleting or
+   modifying the original database or its recovery files.
+2. Validate feature requirements, registration roles and unique share IDs.
+   Reserve `__master__` for the M-key service and `__job_` for transfer
+   services. Check the structure of file and partial index records and
+   match their byte paths even for disconnected folders. Verify signatures
+   and authorization before using records. A pending member has a 20-byte
+   invitation. A denied member has an empty invitation and no enrollment.
+   Enrolled members cannot retain a pending invitation or denial. Only
+   enrolled records can carry a revocation.
+3. Apply identical job validation before persistence and on reload. Reject
+   duplicate link parameters and numeric fields outside 0 through 2^63−1.
+   Keep the three-day default, explicit zero and 365-day sender limit.
+   Preserve optional fields at every nesting level. Match source records
+   by `src_path`, file snapshots by `path` within that source, and deliveries
+   by `dest_path`. Reject ambiguous matches. Array positions are unstable.
+   Both encoders and readers enforce the 65,535-part ceiling, even when
+   callers allow more.
+4. Only after successful preflight may a writer reopen the original and
+   perform recovery. Test refusal after abrupt exit in both journal modes
+   by comparing every original file and its bytes. Test accepted optional
+   fields through restart, a settings update and handoff in both directions.
+
 ### Stable-volume upgrades
 
 - Starting with the first official stable release, each newer stable release

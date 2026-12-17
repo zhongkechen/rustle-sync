@@ -8,7 +8,7 @@ use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
 
 use crate::{
     daemon::sqlite_store::{validate_advanced_rows, SqliteStore},
-    protected_object::decode_reference_record,
+    protected_object::{decode_reference_record, MAX_REFERENCE_PARTS},
     volume_key::VolumeKey,
 };
 
@@ -50,7 +50,7 @@ fn create_with_identity(
         .mode(0o600)
         .open(&stage)?;
     {
-        let db = connect(&stage, key)?;
+        let db = connect(&stage, key, false)?;
         let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
         ensure!(
             mode == "delete",
@@ -72,27 +72,73 @@ fn create_with_identity(
     open(path, key)
 }
 
-/// Open an existing encrypted, initialized database without creating a file.
+/// Open existing state under the caller's exclusive volume lock.
 pub fn open(path: &Path, key: &VolumeKey) -> Result<Connection> {
-    let db = connect(path, key)?;
+    let absolute = std::path::absolute(path)?;
+    let storage = absolute
+        .parent()
+        .context("missing volume directory")?
+        .canonicalize()?;
+    let name = absolute.file_name().context("missing volume filename")?;
+    let mut files = Vec::new();
+    for suffix in ["", "-wal", "-journal", "-shm"] {
+        let mut leaf = name.to_owned();
+        leaf.push(suffix);
+        let file = storage.join(leaf);
+        match file.symlink_metadata() {
+            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => ensure!(result?.is_file(), "Protected state must use regular files"),
+        }
+        if suffix != "-shm" {
+            files.push((suffix, file));
+        }
+    }
+    // A writable connection can checkpoint even on a failed open. Immutable
+    // readers ignore WAL, so recover outstanding logs on private copies only.
+    if files.len() == 1 {
+        preflight(&connect(&absolute, key, true)?, &storage)?;
+    } else {
+        let temp = tempfile::Builder::new()
+            .prefix(".protected-check-")
+            .tempdir()?;
+        for (suffix, source) in files {
+            fs::copy(source, temp.path().join(format!("state{suffix}")))?;
+        }
+        preflight(&connect(&temp.path().join("state"), key, false)?, &storage)?;
+    }
+    let db = connect(&absolute, key, false)?;
     validate(&db)?;
-    let storage = path.canonicalize()?;
-    let storage = storage.parent().context("missing volume directory")?;
+    Ok(db)
+}
+
+fn preflight(db: &Connection, storage: &Path) -> Result<()> {
+    validate(db)?;
     ensure!(
         !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
         "dangling protected volume registration"
     );
-    validate_advanced_rows(&db, storage)?;
-    SqliteStore::validate_registrations(&db, storage)?;
-    validate_references(&db)?;
-    Ok(db)
+    validate_advanced_rows(db, storage)?;
+    SqliteStore::validate_registrations(db, storage)?;
+    validate_references(db)
 }
 
-fn connect(path: &Path, key: &VolumeKey) -> Result<Connection> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+fn connect(path: &Path, key: &VolumeKey, immutable: bool) -> Result<Connection> {
+    let db = if immutable {
+        let mut uri =
+            url::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("invalid database path"))?;
+        uri.set_query(Some("mode=ro&immutable=1"));
+        Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    } else {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    };
     // No schema query or page read before setting the key. Ensure unknown
     // PRAGMAs cannot silently devolve into using stock, plaintext SQLite.
     let version: String = db
@@ -174,8 +220,7 @@ fn validate_references(db: &Connection) -> Result<()> {
                 },
             "invalid protected object mapping"
         );
-        // Each part uses four decoder nodes plus the outer list.
-        decode_reference_record(row.get_ref(3)?.as_blob()?, 65535)?;
+        decode_reference_record(row.get_ref(3)?.as_blob()?, MAX_REFERENCE_PARTS)?;
     }
     Ok(())
 }

@@ -226,14 +226,18 @@ def validate_disk_identity(record):
     if not (isinstance(identity.access, rsa.RSAPrivateKey) and isinstance(identity.authority, rsa.RSAPrivateKey)
             and isinstance(identity.file, ed25519.Ed25519PrivateKey)):
         raise ValueError("Invalid advanced identity keys")
+    denied = bool(record.get(b"denied"))
     if b"root" not in record:
-        if (owner or b"access" in record or b"acl" in record or not isinstance(record[b"share"], bytes)
+        if (record.get(b"revoked") or owner or b"access" in record or b"acl" in record or not isinstance(record[b"share"], bytes)
                 or len(record[b"share"]) != 32 or not isinstance(record[b"invite"], bytes)
-                or len(record[b"invite"]) not in (0, 20)):
-            raise ValueError("Incomplete pending advanced enrollment")
-        return
+                or len(record[b"invite"]) != (0 if denied else 20)):
+            raise ValueError("Invalid pending or denied advanced enrollment")
+        return record[b"share"]
+    if denied or record.get(b"invite", b"") != b"":
+        raise ValueError("Enrolled share has an outstanding invitation or denial")
     root, access, acl = record[b"root"], record[b"access"], record[b"acl"]
-    if record.get(b"share", keccak256(root)) != keccak256(root):
+    share = keccak256(root)
+    if record.get(b"share", share) != share:
         raise ValueError("Stored advanced root differs from invitation")
     certificate = x509.load_der_x509_certificate(access)
     authority = certificate_name_id(x509.load_der_x509_certificate(root).subject)[:32]
@@ -245,6 +249,7 @@ def validate_disk_identity(record):
     if not any(entry[b"main"][b"type"] == 1 and acl_entry_id(entry) == identity.user
                for entry in acl[b"entries"]):
         raise ValueError("Stored ACL omits local identity")
+    return share
 
 
 def _pem_private(key):
