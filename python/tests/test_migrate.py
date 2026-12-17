@@ -148,6 +148,26 @@ class MigrateTests(unittest.TestCase):
             self.assertNotIn((b"pending",), folder.partials)
             self.assertEqual((self.share / ".sync/Archive/pending").read_bytes(), self.old)
 
+    def test_import_preserves_receive_directories_and_share_file_ttl(self):
+        self.fixture()
+        settings = json.loads(self.config.read_text())
+        directories = {
+            "folders_storage_path": str(self.root / "receive-folders"),
+            "files_default_path": str(self.root / "receive-files"),
+        }
+        for path in directories.values():
+            Path(path).mkdir()
+        settings.update(directories, share_file_ttl=3600, upload_limit=150)
+        self.config.write_text(json.dumps(settings))
+
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with closing(Store(self.output)) as store:
+            for name, path in directories.items():
+                self.assertEqual(store.setting(name), path)
+            self.assertEqual(store.setting("share_file_ttl"), 3600)
+            self.assertEqual(store.setting("transfer_rates"), {"dlrate": 100, "ulrate": 150})
+
     def test_import_ab_inline_and_reuse_verified_piece(self):
         self.fixture(inline=True)
         self.verify_migration()
