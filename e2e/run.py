@@ -114,6 +114,11 @@ def main(argv=None):
         print(*(name for _, name, _, _ in entries), sep="\n")
         return 0
 
+    fixture_peers = {
+        name: getattr(test_method(case), "peer_fixture", None)
+        for _, name, kind, case in entries if kind == "workflow"
+    }
+    needs_peer = any(not fixture_peers.get(name) for _, name, _, _ in entries)
     specs = []
     for role in ("target", "peer"):
         adapter = getattr(args, role + "_adapter")
@@ -147,11 +152,11 @@ def main(argv=None):
         else:
             test = case
             test.cli_command = specs[0][1]
-            test.peer_cli_command = specs[1][1]
+            test.peer_cli_command = None if fixture_peers[name] else specs[1][1]
             test.logs = args.logs
         selected.addTest(test)
         if report is not None:
-            report.add(test, feature, name, kind, case)
+            report.add(test, feature, name, kind, case, peer_fixture=fixture_peers.get(name))
 
     size = selected.countTestCases()
     cls = VerboseResult if args.verbose else unittest.TextTestResult
@@ -161,7 +166,9 @@ def main(argv=None):
         runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
         with ExitStack() as suite:
             entered = []
-            for _, spec in specs:
+            for role, spec in specs:
+                if role == "peer" and not needs_peer:
+                    continue
                 key = (spec.adapter, spec.options)
                 if key not in entered:
                     suite.enter_context(spec.adapter.suite_context(deepcopy(spec.options)))

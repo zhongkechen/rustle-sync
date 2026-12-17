@@ -52,10 +52,9 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
                 target.connect(joined["id"], peer)
             else:
                 joined_id = connect_pair(target, peer, case.role, case.share_format, case.mode, timeout)
-                reader = target if case.role == "peer" else peer
-                if case.mode == "read-only":
+                if case.mode == "read-only" and case.role == "peer":
                     def rescan_reader():
-                        reader.rescan_read_only(joined_id)
+                        target.rescan_read_only(joined_id)
 
             def restart(endpoint, while_stopped):
                 endpoint.stop()

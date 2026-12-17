@@ -23,7 +23,8 @@ class DaemonTestCase(unittest.TestCase):
     logs = None
 
     def setUp(self):
-        if not self.cli_command or not self.peer_cli_command:
+        fixture = getattr(getattr(self, self._testMethodName), "peer_fixture", None)
+        if not self.cli_command or not (self.peer_cli_command or fixture):
             raise RuntimeError("Explicit adapter commands required; run through e2e/run.py")
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)

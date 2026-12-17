@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from functools import wraps
 from io import StringIO
 import json
 from pathlib import Path
@@ -22,6 +23,7 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
     from run import main
     from sync_scenarios import wait_for
     from profiles import select_cases
+    import test_manifest_pages
 
 
 class FeatureRunnerTests(unittest.TestCase):
@@ -284,6 +286,43 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual({row["name"]: row["result"] for row in rows}, outcomes)
                 for row in rows:
                     self.assertGreaterEqual(row["duration_seconds"], 0)
+                scope = {row["name"]: row.get("scope") for row in rows}
+                self.assertEqual(scope["ab-read-only-peer-creates"],
+                                 "Read-only target receives and does not publish local edits")
+
+    def test_fixture_only_manifest_does_not_enter_the_selected_peer_context(self):
+        from reporting import render_summary
+
+        name = "test_large_signed_manifest_pages"
+        original = getattr(test_manifest_pages.ManifestPageTests, name)
+
+        @wraps(original)
+        def verify_scope(case):
+            self.assertIsNotNone(case.command)
+            self.assertIsNone(case.peer_command)
+
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()):
+            path = Path(root) / "report.json"
+            with (patch.object(test_manifest_pages.ManifestPageTests, name, verify_scope),
+                  patch.object(RustleAdapter, "suite_context", return_value=nullcontext()),
+                  patch.object(PeerAdapter, "suite_context",
+                               side_effect=AssertionError("Unused peer initialized")) as peer_context):
+                self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                                       "--peer-adapter", "client_adapters:PeerAdapter",
+                                       "--case", name, "--report-json", str(path)]), 0)
+                peer_context.assert_not_called()
+            report = json.loads(path.read_text())
+            [row] = report["cases"]
+            self.assertEqual(row["peer_fixture"], "signed-manifest page writer")
+            self.assertEqual(row["result"], "passed")
+            self.assertIn("Target against protocol fixture", render_summary(report))
+
+    def test_regular_large_manifest_still_requires_selected_peer(self):
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+            main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                  "--case", "test_large_standard_share_index_from_peer"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--peer-adapter is required", output.getvalue())
 
     def test_report_summary_keeps_unrun_rows_and_escapes_table_cells(self):
         from reporting import render_summary
