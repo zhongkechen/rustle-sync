@@ -8,8 +8,12 @@ from contextlib import ExitStack
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+
+# Reuse the source checkout's process helpers without registering benchmark cases.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e"))
 
 from compat import allocate_ports, command_prefix
 from disk_contract import data, decode
@@ -53,8 +57,8 @@ def summarize(samples, errors):
 def run_case(root, sender, receiver, count, live_count, timeout):
     ports = allocate_ports()
     with ExitStack() as stack:
-        owner = rustle_specsender.make("sender", root / "sender", *ports[:2])
-        target = rustle_specreceiver.make("receiver", root / "receiver", *ports[2:])
+        owner = rustle_spec(sender).make("sender", root / "sender", *ports[:2])
+        target = rustle_spec(receiver).make("receiver", root / "receiver", *ports[2:])
         # Sample the service, not command-adapter process launch time.
         for node in (owner, target):
             stack.callback(node.stop)
