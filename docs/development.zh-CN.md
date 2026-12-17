@@ -122,7 +122,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 可用 `--report-json /path/to/results.json` 记录选中的用例名、功能、耗时和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
 Python 和 Rust CI 的 **Summary** 页面会为每个端到端任务展示此表；只要生成了报告，失败和未运行的用例也会列出。
 
-可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。`--timeout` 控制每次等待就绪或完成传输的时限，`--quiet-time` 控制检查意外传输时的观察时长。
+可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。显式指定 `--timeout` 时，会覆盖目录用例和工作流的每次就绪或同步轮询等待；`--quiet-time` 同样覆盖检查意外传输时的观察时长。未传入参数时，目录用例默认分别为 60 秒和 5 秒，工作流保留各用例默认值。这些参数不会更改协议计时器、套接字 I/O 时限、子进程时限或整个 CI 作业的上限。所有浏览器用例共用 Chromium 或 Google Chrome 的查找逻辑（包括 macOS 的标准应用包），并要求 Node.js。
 
 随仓库提供的 RustleAdapter使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
 

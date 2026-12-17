@@ -144,9 +144,14 @@ The **Summary** tab of each Python or Rust CI run shows this table for each E2E 
 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
-unmatched patterns, failed tests or skipped selections. `--timeout` sets
-the wait per readiness or transfer check. `--quiet-time` controls how long
-to watch for an unwanted transfer.
+unmatched patterns, failed tests or skipped selections. When supplied,
+`--timeout` overrides each readiness or sync polling wait across the catalog
+and workflows, and `--quiet-time` overrides how long they observe an unwanted
+transfer. With neither flag, catalog cases default to 60 and 5 seconds and
+workflows keep their case-specific defaults. These switches do not change
+protocol timers, socket I/O limits, subprocess limits, or the overall CI job
+deadline. All browser cases use the same Chromium or Google Chrome discovery
+(on macOS this includes the standard application bundles) and require Node.js.
 
 The bundled RustleAdapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
