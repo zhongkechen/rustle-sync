@@ -143,15 +143,15 @@ class FeatureRunnerTests(unittest.TestCase):
         rustle = self.list_cases("--profile", "rustle")
         self.assertLess(extended, rustle)
         self.assertEqual(rustle, self.list_cases("--profile", "all"))
-        self.assertTrue({
-            "advanced-peer-denies",
-            "test_advanced_peer_owner_denies_pending_enrollment",
-            "test_owner_redelivers_signed_denial_on_new_substream",
-            "test_advanced_member_denial_survives_restart",
-            "test_headless_chromium_advanced_share_member_signed_denial",
-        } <= rustle - extended)
+        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
             "advanced-target-denies",
+            "advanced-peer-denies",
+            "test_advanced_peer_owner_denies_pending_enrollment",
+            "test_owner_redelivers_denial_on_new_substream",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_denial",
+            "test_legacy_unsigned_refusal_survives_offline_restart",
             "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
@@ -194,7 +194,7 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, *endpoints), expected)
         cases = self.list_cases("--profile", "v3", "--case", "advanced-*-denies",
                                 "--peer-adapter", "third-party")
-        self.assertEqual(cases, {"advanced-target-denies"})
+        self.assertEqual(cases, {"advanced-target-denies", "advanced-peer-denies"})
         self.assertEqual(self.list_cases("--profile", "rustle", "--case", "advanced-*-denies",
                                          "--peer-adapter", "third-party"),
                          {"advanced-target-denies", "advanced-peer-denies"})
@@ -256,7 +256,7 @@ class FeatureRunnerTests(unittest.TestCase):
                                                  "nonexistent:Adapter"), expected)
         names = self.list_cases("--profile", "v3", "--feature", "advanced")
         self.assertTrue({"advanced-peer-owns", "advanced-target-owns", "advanced-target-denies"} <= names)
-        self.assertNotIn("advanced-peer-denies", names)
+        self.assertIn("advanced-peer-denies", names)
         self.assertIn("advanced-peer-denies", self.list_cases("--profile", "all", "--feature", "advanced"))
         name = "advanced-target-denies"
         self.assertEqual(self.list_cases("--profile", "v3", "--case", name), {name})

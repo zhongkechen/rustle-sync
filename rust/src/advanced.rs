@@ -138,6 +138,25 @@ pub(crate) fn verified_enrollment_denial(
     Ok(true)
 }
 
+/// This is only for a pending legacy invitation exchange, never advanced-pq.
+pub(crate) fn legacy_enrollment_denial(
+    reply: &Value,
+    share: &[u8],
+    secret: &[u8],
+    user: &UserId,
+) -> Result<bool> {
+    // SRP authenticates possession of the invitation but not owner authority.
+    // Match the exact proof-free legacy record. Extra fields, even empty
+    // proof fields, must go through verification and cannot fall back.
+    if reply.map()?.len() == 2
+        && matches!(reply.data("m"), Ok(b"access"))
+        && matches!(reply.data("status"), Ok(b"rejected"))
+    {
+        return Ok(true);
+    }
+    verified_enrollment_denial(reply, share, secret, user)
+}
+
 fn verify_denial(reply: &Value, share: &[u8], secret: &[u8], user: &UserId) -> Result<()> {
     let root = reply.data("root_cert")?;
     ensure!(
@@ -881,6 +900,28 @@ mod tests {
                 assert_eq!(outcome?, expected == "true", "{name}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_unsigned_refusal_requires_exact_envelope() -> Result<()> {
+        let vectors: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("advanced-records.json"))?;
+        let reply = crate::wire::decode_record(&hex::decode(&vectors["unsigned_rejected"])?)?;
+        let (share, legacy_secret, applicant) = ([1; 32], [2; 20], [3; 32]);
+        assert!(legacy_enrollment_denial(
+            &reply,
+            &share,
+            &legacy_secret,
+            &applicant
+        )?);
+        for field in ["root_cert", "signature", "access_cert", "acl", "unexpected"] {
+            let mut extra = reply.clone();
+            extra.put(field, bytes(b""));
+            assert!(legacy_enrollment_denial(&extra, &share, &legacy_secret, &applicant).is_err());
+        }
+        let native = dict([("m", bytes(b"denied"))]);
+        assert!(legacy_enrollment_denial(&native, &share, &legacy_secret, &applicant).is_err());
         Ok(())
     }
 
