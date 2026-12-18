@@ -215,6 +215,36 @@ def inspect_backend(command, peer_command):
 
 class ArchiveAndPieceContractTests(DaemonTestCase):
     @requires_version("v2", feature="archive")
+    def test_restore_empty_file_deleted_by_writable_peer(self):
+        peer = self.start_node("peer", command=self.peer_command)
+        target = self.start_node("target")
+        created = peer.add("ab")
+        fid = target.add("ab", created["key"])["id"]
+        target.connect(fid, peer)
+        peer.connect(created["id"], target)
+        name = "empty.txt"
+        original = peer.share / name
+        received = target.share / name
+
+        write(peer, name, b"")
+        wait_for("empty file on target", 20,
+                 lambda: received.is_file() and received.read_bytes() == b"")
+        original.unlink()
+        wait_for("peer deletion applied on target", 20, lambda: not received.exists())
+
+        route = f"folders/{fid}/archive"
+
+        def versions():
+            return [row for row in target.http("GET", route)["versions"] if row["path"] == name]
+
+        wait_for("archived empty file", 20, versions)
+        [item] = versions()
+        target.http("POST", f"{route}/{item['id']}/restore", {})
+        self.assertEqual(received.read_bytes(), b"")
+        wait_for("restored empty file on peer", 20,
+                 lambda: original.is_file() and original.read_bytes() == b"")
+
+    @requires_version("v2", feature="archive")
     def test_archive_retention_preserves_tombstones_and_legacy_files(self):
         owner = self.start_node("owner", command=self.peer_command)
         reader = self.start_node("reader", sync_trash_ttl=0)
