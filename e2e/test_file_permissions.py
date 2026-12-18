@@ -6,9 +6,49 @@ import os
 from pathlib import Path
 from stat import S_IMODE
 
+from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for
+
+
+def installed_mode_details(receiver, folder, key, source, mode):
+    # Only report fixture mode bits; never expose keys, paths or manifest data.
+    source_mode = S_IMODE(source.stat().st_mode)
+    prefix = f"source mode={source_mode:#06o}, installed mode={mode:#06o}"
+    try:
+        from rustle_sync.encrypted import decrypt_manifest_main, encrypt_path
+        from rustle_sync.protocol import StandardKey
+
+        enc_key = StandardKey(key).enc_key
+        path = (os.fsencode(source.name),)
+        wire_path = encrypt_path(path, enc_key) if enc_key is not None else path
+
+        rows = []
+
+        def indexed():
+            rows[:] = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?",
+                           (folder, b"/".join(wire_path)))
+            return bool(rows)
+
+        # The file can become visible just before its index transaction commits.
+        try:
+            wait_for("receiver index entry for mode diagnosis", 2, indexed)
+        except RuntimeError:
+            return f"{prefix}; no committed receiver index entry yet"
+        [(raw,)] = rows
+        main = decode(raw)[b"main"]
+        logical = decrypt_manifest_main(main, enc_key) if enc_key is not None else main
+
+        def mode_field(record):
+            value = record.get(b"perm")
+            if value is None:
+                return "absent"
+            return f"{value:#06o}" if type(value) is int else "not an integer"
+
+        return f"{prefix}; signed wire perm={mode_field(main)}, decoded perm={mode_field(logical)}"
+    except Exception as error:
+        return f"{prefix}; receiver index evidence unavailable ({type(error).__name__})"
 
 
 class FilePermissionTests(DaemonTestCase):
@@ -40,7 +80,10 @@ class FilePermissionTests(DaemonTestCase):
         route = f"folders/{joined['id']}"
         receiver.connect(joined["id"], owner)
         wait_for("restrictive empty file to synchronize", 15, target.is_file)
-        self.assertEqual(S_IMODE(target.stat().st_mode), 0o400)
+        mode = S_IMODE(target.stat().st_mode)
+        if mode != 0o400:
+            self.assertEqual(mode, 0o400, installed_mode_details(
+                receiver, joined["id"], created["key"], source, mode))
         self.assertEqual(target.read_bytes(), b"")
 
         indexed = receiver.share / "indexed-before-restart"
