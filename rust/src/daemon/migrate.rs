@@ -643,21 +643,21 @@ fn import_pieces(
             .last_mut()
             .context("missing partial filename")?
             .extend(b".rsls");
-        candidates.push(marker);
+        candidates.push((marker, false));
     }
-    candidates.push(vec![b".sync".to_vec(), legacy.into_bytes()]);
+    candidates.push((vec![b".sync".to_vec(), legacy.into_bytes()], true));
     let mut partial = None;
-    for candidate in candidates {
+    for (candidate, recover_unmarked) in candidates {
         match open_share_file(&folder.root, &candidate) {
             Ok(file) => {
-                partial = Some(file);
+                partial = Some((file, recover_unmarked));
                 break;
             }
             Err(error) if missing(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    let Some(mut partial) = partial else {
+    let Some((mut partial, recover_unmarked)) = partial else {
         return Ok(());
     };
     let bitmap = row
@@ -674,36 +674,82 @@ fn import_pieces(
     let cap = usize::try_from(partial.metadata()?.len())?.min(size);
     let width = key.digest_size();
     let mut piece = vec![0; length.min(size)];
+    let mut next_data = Some(0);
     for index in 0..cap.div_ceil(length) {
-        if bitmap.is_some_and(|bitmap| {
+        let unmarked = bitmap.is_some_and(|bitmap| {
             bitmap
                 .get(index / 8)
                 .is_none_or(|byte| byte & (1 << (index % 8)) == 0)
-        }) {
-            continue;
-        }
+        });
         let offset = index * length;
         let part = &mut piece[..length.min(size - offset)];
+        let end = offset + part.len();
+        if unmarked {
+            if !recover_unmarked || end > cap {
+                continue;
+            }
+            // Resilio can leave the bit clear after writing the complete piece.
+            // Skip ranges known to be entirely sparse, then verify the digest.
+            if next_data.is_some_and(|data| data <= offset as u64) {
+                next_data = next_partial_data(&partial, offset as u64)?;
+            }
+            if next_data.is_some_and(|data| data >= end as u64) {
+                continue;
+            }
+        }
         let expected = &encrypted[index * width..(index + 1) * width];
         partial.seek(SeekFrom::Start(offset as u64))?;
-        if partial.read_exact(part).is_err() {
-            count(report, "rejected_pieces");
+        if end > cap || partial.read_exact(part).is_err() {
+            if !unmarked {
+                count(report, "rejected_pieces");
+            }
             continue;
         }
-        if key.hash(part) != expected {
+        let mut actual = key.hash(part);
+        if actual != expected {
             if let (Some(encryption), Some(hashes)) = (&key.encryption, &plain) {
                 let digest = &hashes[index * width..(index + 1) * width];
-                if key.hash(part) == digest {
+                if actual == digest {
                     crypt_piece(part, encryption, digest, offset as u64, 0);
+                    actual = key.hash(part);
                 }
             }
         }
-        if key.hash(part) == expected {
+        if actual == expected {
             cache.put(index, part)?;
             count(report, "verified_pieces");
-        } else {
+            if unmarked {
+                count(report, "recovered_unmarked_pieces");
+            }
+        } else if !unmarked {
             count(report, "rejected_pieces");
         }
     }
     Ok(())
+}
+
+// None means the platform/filesystem cannot report sparse ranges; the caller
+// still validates complete ranges by digest. MAX denotes no more data.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn next_partial_data(file: &File, offset: u64) -> rustix::io::Result<Option<u64>> {
+    use rustix::{
+        fs::{seek, SeekFrom::Data},
+        io::Errno,
+    };
+
+    match seek(file, Data(offset)) {
+        Ok(next) => Ok(Some(next)),
+        Err(Errno::NXIO) => Ok(Some(u64::MAX)),
+        Err(err)
+            if [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&err) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn next_partial_data(_: &File, _: u64) -> rustix::io::Result<Option<u64>> {
+    Ok(None)
 }

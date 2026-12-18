@@ -10,12 +10,13 @@ import subprocess
 
 from client_adapters import cli_invocation
 from client_adapters import LOOPBACK
+from disk_contract import encode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for, write
 
 
-# A fixed, synthetic A key (seed bytes 0..19) and its corresponding share ID.
+# A fixed, synthetic A key and its corresponding share ID.
 MIGRATION_KEY = b"AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTC"
 MIGRATION_SHARE = bytes.fromhex("aa4faddf71c1df352a1b563130efa76b0b08a430")
 
@@ -35,6 +36,62 @@ def stopped_share_fixture(original, share):
     with closing(sqlite3.connect(original / "share.db")) as db, db:
         db.execute("CREATE TABLE files (path TEXT PRIMARY KEY, data BLOB)")
         db.execute("CREATE TABLE meta (hash BLOB PRIMARY KEY, data BLOB)")
+
+
+def stopped_partial_fixture(original, share, *, share_local_index):
+    """Generate an A/B fixture with a final staged piece not yet in the bitmap."""
+    stopped_share_fixture(original, share)
+    db_path = original / "share.db"
+    if share_local_index:
+        db_path.unlink()
+        db_path = share / ".sync" / "share.db"
+        value = {b"device": b"Migration source", b"folders": [{
+            b"fc": {b"db_locate_in_prefs_folder": 1, b"db_name": b"share.db"},
+            b"folder_id": 11, b"key": {b"secret": MIGRATION_KEY},
+            b"path": b"/old-share", b"ui_name": b"Imported share",
+        }]}
+        raw = encode(value)
+        guard = sha1(raw).hexdigest().encode()
+        (original / "sync.dat").write_bytes(b"d10:.fileguard40:" + guard + raw[1:])
+
+    name = b"resume.dat"
+    length = 32768
+    payload = shake_256(b"offline Resilio stage").digest(2 * length + 23)
+    pieces = b"".join(sha1(payload[i:i + length]).digest() for i in range(0, len(payload), length))
+    digest = sha1(pieces).digest()
+
+    def row(fields):
+        raw = bytearray(b"1SFE\0")
+        for tag, width, value in fields:
+            if isinstance(value, bytes):
+                raw.extend(bytes((1, tag)) + len(value).to_bytes(4, "little") + value)
+            else:
+                raw.extend(bytes((width.bit_length() + 1, tag)) + value.to_bytes(width, "little"))
+        return bytes(raw)
+
+    # Ed25519 over SHA-1 of the canonical A/B entry, signed offline using
+    # the decoded fixture A key padded with twelve zero bytes.
+    sig = bytes.fromhex("e86909b60811c5613897d07f6f6963e18420a16705db11bcbf8b7ba0fa461d211"
+                        "bb1da03217411b6f70da94f902d1c4768cbdaeb071f9056d5a07ff39093fd08")
+    fields = row([
+        (2, 1, 1), (3, 8, 100), (4, 1, 1), (6, 8, len(payload)),
+        (7, 0, digest), (8, 8, 3), (0x0A, 4, 0o644), (0x0B, 0, bytes(range(20))),
+        (0x0D, 0, sig), (0x0E, 8, 2), (0x0F, 0, bytes((3, 0, 0, 0))),
+        (0x15, 8, 100), (0x1D, 0, bytes.fromhex("7c103e32248fb8ad3153018c9674a8a430a214d8")),
+        (0x1F, 8, 3), (0x20, 0, row([(1, 0, name)])), (0x32, 1, 1),
+    ])
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS meta(hash BLOB PRIMARY KEY, data BLOB)")
+        db.execute("INSERT INTO meta VALUES (?, ?)", (digest, encode({
+            b"info": {b"pieces": pieces, b"length": len(payload), b"piece length": length},
+        })))
+    index_path = db_path.with_suffix(".files.db") if share_local_index else db_path
+    with closing(sqlite3.connect(index_path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, data BLOB)")
+        db.execute("INSERT INTO files VALUES (?, ?)", (name.decode(), fields))
+    stage = share / ".sync" / (sha1(name + b"\0").hexdigest().upper() + ".!sync")
+    stage.write_bytes(payload)
+    return name.decode(), payload, stage
 
 
 class CLIWorkflowTests(DaemonTestCase):
@@ -132,6 +189,54 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertIs(imported.pop("dry_run", None), False)
         self.assertEqual(preview["folders"], 1)
         self.assertEqual(preview, imported)
+
+    @requires_version("v2", feature="migration")
+    def test_migrate_resilio_stage_finishes_offline_with_stale_piece_bitmap(self):
+        for share_local_index in (False, True):
+            with self.subTest(share_local_index=share_local_index):
+                node = self.make_node("share-index" if share_local_index else "state-index")
+                original = node.root / "old"
+                name, payload, stage = stopped_partial_fixture(
+                    original, node.share, share_local_index=share_local_index)
+                before = {path: path.read_bytes() for directory in (original, node.share)
+                          for path in directory.rglob("*") if path.is_file()}
+                command = ("migrate", original, node.state, "--map", f"/old-share={node.share}")
+                # Corrupt one marked and one unmarked piece. Neither is
+                # reusable; only the marked piece counts as a rejection.
+                damaged = bytearray(payload)
+                damaged[0] ^= 1
+                damaged[-1] ^= 1
+                stage.write_bytes(damaged)
+                negative = json.loads(self.run_cli(*command, "--dry-run"))
+                self.assertEqual(negative["verified_pieces"], 1)
+                self.assertEqual(negative["rejected_pieces"], 1)
+                self.assertEqual(negative.get("recovered_unmarked_pieces", 0), 0)
+                self.assertEqual(stage.read_bytes(), damaged)
+                self.assertEqual(list(node.state.iterdir()), [])
+                stage.write_bytes(payload)
+
+                preview = json.loads(self.run_cli(*command, "--dry-run"))
+                self.assertEqual(list(node.state.iterdir()), [])
+                report = json.loads(self.run_cli(*command))
+                for result in (preview, report):
+                    self.assertEqual(result["verified_pieces"], 3)
+                    self.assertEqual(result["recovered_unmarked_pieces"], 1)
+                for path, raw in before.items():
+                    self.assertEqual(path.read_bytes(), raw)
+
+                target = node.share / name
+                self.assertFalse(target.exists())
+                try:
+                    node.start(10)
+                    self.assertTrue(node.http("GET", "client")["paused"])
+                    self.assertFalse(node.http("PATCH", "client", {"paused": False})["paused"])
+                    # No source daemon was started. Completing proves there
+                    # was no opportunity to fetch a missing piece over the wire.
+                    wait_for("fully staged file to install without a peer", 15, target.is_file)
+                    self.assertEqual(target.read_bytes(), payload)
+                    self.assertEqual(stage.read_bytes(), payload)
+                finally:
+                    node.stop()
 
     @requires_version("v2", feature="migration")
     def test_migration_persists_device_identity_before_start(self):

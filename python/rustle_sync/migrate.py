@@ -5,6 +5,7 @@
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
@@ -149,6 +150,28 @@ def _marked_pieces(bitmap, limit):
             flags &= flags - 1
 
 
+def _staged_piece_candidates(fd, length, stop):
+    """Walk candidate pieces, skipping ranges known to be wholly sparse."""
+    seek_data = getattr(os, "SEEK_DATA", None)
+    start = 0
+    while start < stop:
+        if seek_data is not None:
+            try:
+                offset = os.lseek(fd, start, seek_data)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    return
+                if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+                seek_data = None
+            else:
+                if offset >= stop:
+                    return
+                start = offset // length * length
+        yield start // length
+        start += length
+
+
 def _import_cache(store, config, root, row, entry, path, info, key, report, baseline):
     cache = PieceCache(store.directory / "pieces" / config.id / entry[b"sig"].hex(), entry, info,
                        encrypted=key.encrypted, hash_fn=key.hash_fn, digest_size=key.digest_size, baseline=baseline)
@@ -160,23 +183,39 @@ def _import_cache(store, config, root, row, entry, path, info, key, report, base
         candidates = [path[:-1] + (path[-1] + b".rsls",), (b".sync", name)]
     else:
         candidates = [(b".sync", name)]
-    with _first_source(root, candidates) as src:
+    with _first_source(root, candidates) as (source_path, src):
         if src is not None:
-            cap = os.fstat(src.fileno()).st_size
+            fd = src.fileno()
+            cap = os.fstat(fd).st_size
             hashes = decrypt_epieces(info, key.enc_key) if key.enc_key is not None else None
+
+            def save_piece(i):
+                size = cache.piece_size(i)
+                blob = os.pread(fd, size, i * cache.length)
+                if hashes is not None and not cache.matches(i, blob):
+                    digest = hashes[i * 20:(i + 1) * 20]
+                    if len(blob) == size and sha(blob) == digest:
+                        blob = crypt_piece(blob, key.enc_key, digest, i * cache.length)
+                return cache.save(i, blob)
+
             limit = min(cache.count, (cap + cache.length - 1) // cache.length)
             indices = range(limit) if bitmap is None else _marked_pieces(bitmap, limit)
             for i in indices:
-                src.seek(i * cache.length)
-                blob = src.read(cache.piece_size(i))
-                if not cache.matches(i, blob) and hashes is not None:
-                    digest = hashes[i * 20:(i + 1) * 20]
-                    if len(blob) == cache.piece_size(i) and sha(blob) == digest:
-                        blob = crypt_piece(blob, key.enc_key, digest, i * cache.length)
-                if cache.save(i, blob):
+                if save_piece(i):
                     report["verified_pieces"] += 1
                 else:
                     report["rejected_pieces"] += 1
+            if source_path == (b".sync", name) and bitmap is not None:
+                # Original Sync can stage data before persisting the corresponding bit.
+                # Speculative recovery only probes complete ranges in the signed file.
+                stop = cache.size if cap >= cache.size else cap // cache.length * cache.length
+                for i in _staged_piece_candidates(fd, cache.length, stop):
+                    byte, bit = divmod(i, 8)
+                    if byte < len(bitmap) and bitmap[byte] & (1 << bit):
+                        continue
+                    if save_piece(i):
+                        report["verified_pieces"] += 1
+                        report["recovered_unmarked_pieces"] += 1
     store.put_partial_file(config.id, entry, info, baseline=baseline)
     report["partial_files"] += 1
 
@@ -189,9 +228,9 @@ def _first_source(root, candidates):
                 handle = stack.enter_context(open_source(root, path))
             except FileNotFoundError:
                 continue
-            yield handle
+            yield path, handle
             return
-    yield None
+    yield None, None
 
 
 def _import_index(store, config, root, db_path, key, verifier, report):

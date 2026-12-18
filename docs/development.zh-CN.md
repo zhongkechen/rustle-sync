@@ -254,6 +254,8 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 例如 `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
 
+停机迁移将 Resilio 的共享索引转换为 Rustle SQLite。对支持的共享，`migrate` 按最终偏移读取 `.!sync` 的完整分片，仅复用与签名版本摘要吻合的数据。位图滞后不会阻止校验后的复用；报告中的 `recovered_unmarked_pieces` 已包含在 `verified_pieces` 内。未收完或无法校验的分片仍需下载。原版索引和暂存文件保持不变。
+
 ### 双向切换验收清单
 
 这是对实际待部署构建执行的手动验收，不是独立的自动化测试集。
