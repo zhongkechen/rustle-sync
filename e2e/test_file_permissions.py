@@ -22,14 +22,28 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from rustle_sync.codec import decode
-from rustle_sync.encrypted import decrypt_manifest_main, encrypt_path
-from rustle_sync.protocol import StandardKey
+db_path, folder, key, filename, checkout_python = json.load(sys.stdin)
+checkout_python = Path(checkout_python)
+if checkout_python.is_dir():
+    sys.path.insert(0, str(checkout_python))
+sys.path.insert(0, str(checkout_python.parent / "e2e"))
+from disk_contract import decode
 
-db_path, folder, key, filename = json.load(sys.stdin)
-enc_key = StandardKey(key).enc_key
+encrypted = key.startswith("D")
 path = (os.fsencode(filename),)
-wire_path = encrypt_path(path, enc_key) if enc_key is not None else path
+if encrypted:
+    try:
+        from rustle_sync.encrypted import decrypt_manifest_main, encrypt_path
+        from rustle_sync.protocol import StandardKey
+    except ModuleNotFoundError as error:
+        if error.name != "cryptography":
+            raise
+        print('"requires-cryptography"')
+        sys.exit(0)
+    enc_key = StandardKey(key).enc_key
+    wire_path = encrypt_path(path, enc_key)
+else:
+    wire_path = path
 with closing(sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)) as db:
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("unexpected index version")
@@ -40,7 +54,7 @@ if not rows:
 else:
     [(raw,)] = rows
     main = decode(raw)[b"main"]
-    logical = decrypt_manifest_main(main, enc_key) if enc_key is not None else main
+    logical = decrypt_manifest_main(main, enc_key) if encrypted else main
 
     def mode_field(record):
         value = record.get(b"perm")
@@ -57,6 +71,7 @@ def installed_mode_details(receiver, folder, key, source, mode):
     prefix = f"source mode={source_mode:#06o}, installed mode={mode:#06o}"
     try:
         observed = None
+        checkout_python = Path(__file__).resolve().parents[1] / "python"
 
         def indexed():
             nonlocal observed
@@ -64,7 +79,8 @@ def installed_mode_details(receiver, folder, key, source, mode):
             # Pass the synthetic key through stdin only and discard child stderr.
             result = subprocess.run(
                 [sys.executable, "-c", _MODE_PROBE],
-                input=json.dumps([str(receiver.state / "rustle-sync.sqlite3"), folder, key, source.name]),
+                input=json.dumps([str(receiver.state / "rustle-sync.sqlite3"), folder,
+                                  key, source.name, str(checkout_python)]),
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 timeout=3, check=True,
             )
@@ -81,6 +97,8 @@ def installed_mode_details(receiver, folder, key, source, mode):
                 return f"{value:#06o}"
             return value if value in ("absent", "invalid") else "invalid"
 
+        if observed == "requires-cryptography":
+            return f"{prefix}; decoding encrypted permission requires Python cryptography"
         wire, logical = observed
         return f"{prefix}; signed wire perm={mode_field(wire)}, decoded perm={mode_field(logical)}"
     except Exception as error:
