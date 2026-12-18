@@ -406,7 +406,7 @@ def apply_entries(folder, tunnel, verifier, entries):
             if eligible is not None:
                 config, root = eligible
                 cached = download_v2(
-                    tunnel, entry, root, folder.cache_dir,
+                    tunnel, entry, root, None,
                     request_size=request_size(limit, 32768),
                     open_cache=lambda info: folder.open_piece_cache(config, entry, info),
                     install=False, peer_id=tunnel.remote_peer, fail_on_bad_piece=False,

@@ -363,7 +363,9 @@ own output is valid.
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
-The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
+The daemon writes staged data at its final offsets in the receiving share's `.sync/<uppercase path SHA-1>.!sync` file. Hash each raw relative path component followed by a NUL, including the last component. The sparse file has no header; Rustle SQLite holds the signed metadata and durable prefix lengths. The older development-only `storage/pieces/` and `.sync/Parts/` layouts are not read. Downloads with bytes only in those old caches must fetch those bytes again; already installed files are unaffected. Final installation assembles and verifies a temporary file in the destination's own parent directory, then replaces the destination atomically.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
 to combine network and applicable format checks. Restart the same target
@@ -372,7 +374,7 @@ Use disposable data only.
 
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
-Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. The source index and staged file are not modified.
+Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
 
 ### Handoff checklist
 

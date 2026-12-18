@@ -2,14 +2,18 @@
 
 """Verified pieces retained independently of the peer that supplied them."""
 
-import shutil
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import stat
 from threading import Lock
 
 from .codec import sha
 from .encrypted import (
     crypt_piece, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash,
 )
-from .filesystem import install_chunks, open_source, write_file
+from .filesystem import install_chunks, open_directory, open_source, safe_name
 from .protocol import MAX_RECORD
 
 
@@ -49,12 +53,29 @@ def validate_metadata(main, info, *, encrypted=None, hash_fn=sha, digest_size=20
             raise ValueError("Invalid rolling piece checksum length")
 
 
+def staged_path(parts):
+    if not parts or any(not safe_name(part) for part in parts):
+        raise ValueError("Invalid staged file path")
+    name = sha(b"".join(part + b"\0" for part in parts)).hex().upper().encode("ascii") + b".!sync"
+    return b".sync", name
+
+
 class PieceCache:
-    def __init__(self, directory, entry, info, *, encrypted=None, hash_fn=sha, digest_size=20,
-                 baseline=None, on_verified=None):
+    def __init__(self, root, entry, info, *, encrypted=None, hash_fn=sha, digest_size=20,
+                 baseline=None, on_verified=None, store=None, folder=None, disk_path=None,
+                 enc_key=None, legacy_placeholder=False):
         main = entry[b"main"]
         validate_metadata(main, info, encrypted=encrypted, hash_fn=hash_fn, digest_size=digest_size)
-        self.directory = directory
+        self.root = Path(root)
+        self.disk_path = tuple(main[b"path"]) if disk_path is None else tuple(disk_path)
+        self.parts = staged_path(self.disk_path)
+        self.directory = self.root / os.fsdecode(self.parts[0]) / os.fsdecode(self.parts[1])
+        self.path_key = b"/".join(main[b"path"])
+        self.signature = entry[b"sig"]
+        self.store, self.folder = store, folder
+        self.enc_key = enc_key
+        self.pt_hashes = decrypt_epieces(info, enc_key) if enc_key is not None else None
+        self.legacy_placeholder = legacy_placeholder
         self.entry = entry
         self.info = info.copy()
         self.baseline = baseline
@@ -68,14 +89,18 @@ class PieceCache:
         self.length = info[b"piece length"]
         self.hashes = info[b"pieces"]
         self.lock = Lock()
-        if directory.is_symlink():
-            raise ValueError("Version cache is a symbolic link")
-        directory.mkdir(parents=True, exist_ok=True)
         self.pieces = set()
         self.inflight = set()
         self.bad_peers = {}
-        for index, _ in self.checked_files(directory):
-            self.pieces.add(index)
+        self.identity = None
+        self.progress = store.stage_progress(folder, self.path_key, self.signature) if store is not None else {}
+        for index, length in self.progress.items():
+            if 0 <= index < self.count and length == self.piece_size(index):
+                try:
+                    self._verified_disk_piece(index)
+                except (OSError, ValueError):
+                    continue
+                self.pieces.add(index)
 
     def check_source(self, info):
         validate_metadata(self.entry[b"main"], info, encrypted=self.encrypted,
@@ -92,7 +117,7 @@ class PieceCache:
                 return False
             self.retired = True
             # These prefixes were never verified under any layout.
-            shutil.rmtree(self.directory, ignore_errors=True)
+            self._remove_cache()
             return True
 
     def piece_size(self, index):
@@ -102,35 +127,104 @@ class PieceCache:
         size = self.digest_size
         return len(data) == self.piece_size(index) and self.hash_fn(data) == self.hashes[size * index:size * (index + 1)]
 
-    @staticmethod
-    def read(directory, name, size):
-        try:
-            with open_source(directory, (name,)) as file:
-                return file.read(size + 1)
-        except FileNotFoundError:
-            return b""
+    def _crypt(self, index, data):
+        if self.pt_hashes is not None:
+            digest = self.pt_hashes[index * 20:(index + 1) * 20]
+            return crypt_piece(data, self.enc_key, digest, index * self.length)
+        return data
 
-    def checked_files(self, directory):
-        if not directory.is_dir() or directory.is_symlink():
-            return
-        for file in directory.iterdir():
-            name = file.name
-            if not name.isascii() or not name.isdecimal() or len(name) > len(str(self.count)):
-                continue
-            index = int(name)
-            if index >= self.count or name != str(index):
-                continue
+    def _read_range(self, parts, index, size):
+        with open_source(self.root, parts) as fd:
+            status = os.fstat(fd.fileno())
+            if status.st_nlink != 1:
+                raise OSError("Refusing a linked staging file")
+            blob = os.pread(fd.fileno(), size, index * self.length)
+            if parts == self.parts:
+                self.identity = status.st_dev, status.st_ino
+        return blob
+
+    def _verified_disk_piece(self, index):
+        sources = (self.parts,)
+        if self.legacy_placeholder:
+            sources += (self.disk_path[:-1] + (self.disk_path[-1] + b".rsls",),)
+        size = self.piece_size(index)
+        for parts in sources:
             try:
-                data = self.read(directory, name.encode("ascii"), self.piece_size(index))
-            except (OSError, ValueError):
+                data = self._read_range(parts, index, size)
+            except FileNotFoundError:
                 continue
-            if self.matches(index, data):
-                yield index, data
+            wire = self._crypt(index, data)
+            if self.matches(index, wire):
+                return wire
+            # Readable encrypted source state may have an existing wire-format
+            # staged range. Authenticate it without rewriting the stopped source.
+            if self.pt_hashes is not None and self.matches(index, data):
+                return data
+        raise OSError("Staged piece is missing or failed verification")
 
-    def import_verified(self, directory):
-        for index, data in self.checked_files(directory):
-            if index not in self.pieces:
-                self.save(index, data)
+    def _remember(self, index, length):
+        if self.store is not None:
+            if length:
+                self.store.put_stage_progress(self.folder, self.path_key, self.signature, index, length)
+            else:
+                self.store.remove_stage_progress(self.folder, self.path_key, self.signature, index)
+        if length:
+            self.progress[index] = length
+        else:
+            self.progress.pop(index, None)
+
+    @contextmanager
+    def _stage_writer(self):
+        with open_directory(self.root, self.parts[:-1], create=True, mode=0o700) as directory:
+            fd = os.open(self.parts[-1], os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=directory)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                status = os.fstat(fd)
+                current = os.stat(self.parts[-1], dir_fd=directory, follow_symlinks=False)
+                identity = status.st_dev, status.st_ino
+                if (not stat.S_ISREG(status.st_mode) or status.st_nlink != 1
+                        or identity != (current.st_dev, current.st_ino)):
+                    raise OSError("Refusing unsafe staging file")
+                self.identity = identity
+                yield fd
+                os.fsync(directory)
+            finally:
+                os.close(fd)
+
+    def _write_range(self, index, data):
+        data = self._crypt(index, data)
+        start = index * self.length
+        with self._stage_writer() as fd:
+            remaining = memoryview(data)
+            while remaining:
+                count = os.pwrite(fd, remaining, start)
+                if not count:
+                    raise OSError("Incomplete staged write")
+                start += count
+                remaining = remaining[count:]
+            os.fsync(fd)
+        self._remember(index, len(data))
+
+    def _remove_cache(self):
+        if self.store is not None:
+            self.store.remove_stage_progress(self.folder, self.path_key, self.signature)
+        self.progress.clear()
+        if self.identity is None:
+            return
+        try:
+            with open_directory(self.root, self.parts[:-1]) as directory:
+                fd = os.open(self.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    status = os.fstat(fd)
+                    current = os.stat(self.parts[-1], dir_fd=directory, follow_symlinks=False)
+                    if self.identity == (status.st_dev, status.st_ino) == (current.st_dev, current.st_ino):
+                        os.unlink(self.parts[-1], dir_fd=directory)
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
 
     def available(self):
         with self.lock:
@@ -164,16 +258,28 @@ class PieceCache:
             return frozenset(self.bad_peers.get(peer_id, ()))
 
     def prefix(self, index):
-        size = self.piece_size(index)
-        prefix = self.read(self.directory, f"{index}.partial".encode("ascii"), size)
-        return prefix if len(prefix) < size else b""
+        with self.lock:
+            length = self.progress.get(index, 0)
+            if not 0 < length < self.piece_size(index):
+                return b""
+            try:
+                prefix = self._read_range(self.parts, index, length)
+            except FileNotFoundError:
+                return b""
+            return self._crypt(index, prefix) if len(prefix) == length else b""
 
     def save_prefix(self, index, data):
-        if data:
-            write_file(self.directory, (f"{index}.partial".encode("ascii"),), data)
+        if not 0 < len(data) < self.piece_size(index):
+            return
+        with self.lock:
+            if self.retired or index in self.pieces:
+                return
+            self._write_range(index, data)
 
     def discard_prefix(self, index):
-        (self.directory / f"{index}.partial").unlink(missing_ok=True)
+        with self.lock:
+            if not self.retired and index not in self.pieces:
+                self._remember(index, 0)
 
     def save(self, index, data):
         if not self.matches(index, data):
@@ -181,10 +287,9 @@ class PieceCache:
         with self.lock:
             if self.retired:
                 return False
-            write_file(self.directory, (str(index).encode("ascii"),), data)
+            self._write_range(index, data)
             self.pieces.add(index)
             self.inflight.discard(index)
-        self.discard_prefix(index)
         # The callback may take the folder lock, so never hold the cache lock here.
         on_verified = self.on_verified
         if on_verified is not None:
@@ -193,14 +298,14 @@ class PieceCache:
 
     def verified(self, index):
         with self.lock:
+            if self.retired or index not in self.pieces:
+                raise OSError("Staged piece is unavailable")
             try:
-                data = self.read(self.directory, str(index).encode("ascii"), self.piece_size(index))
-                if not self.matches(index, data):
-                    raise OSError("Cached piece is missing or failed verification")
+                return self._verified_disk_piece(index)
             except (OSError, ValueError):
                 self.pieces.discard(index)
+                self._remember(index, 0)
                 raise
-            return data
 
     def read_at(self, start, size):
         end = start + size
@@ -247,7 +352,8 @@ class PieceCache:
 
     def discard(self):
         with self.lock:
-            shutil.rmtree(self.directory, ignore_errors=True)
+            self.retired = True
+            self._remove_cache()
             self.pieces.clear()
             self.inflight.clear()
             self.bad_peers.clear()

@@ -10,7 +10,7 @@ import subprocess
 
 from client_adapters import cli_invocation
 from client_adapters import LOOPBACK
-from disk_contract import encode
+from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for, write
@@ -223,6 +223,17 @@ class CLIWorkflowTests(DaemonTestCase):
                     self.assertEqual(result["recovered_unmarked_pieces"], 1)
                 for path, raw in before.items():
                     self.assertEqual(path.read_bytes(), raw)
+                self.assertFalse((node.state / "pieces").exists())
+                self.assertFalse((node.share / ".sync" / "Parts").exists())
+                db_path = node.state / "rustle-sync.sqlite3"
+                with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                    (folder, indexed_path, raw_entry), = db.execute("SELECT folder,path,entry FROM partial_files")
+                    self.assertEqual(indexed_path, name.encode())
+                    self.assertEqual(
+                        db.execute("SELECT folder,path,signature,piece,length FROM partial_stage_progress ORDER BY piece").fetchall(),
+                        [(folder, indexed_path, decode(raw_entry)[b"sig"], piece, size)
+                         for piece, size in enumerate((32768, 32768, 23))],
+                    )
 
                 target = node.share / name
                 self.assertFalse(target.exists())
@@ -232,9 +243,11 @@ class CLIWorkflowTests(DaemonTestCase):
                     self.assertFalse(node.http("PATCH", "client", {"paused": False})["paused"])
                     # No source daemon was started. Completing proves there
                     # was no opportunity to fetch a missing piece over the wire.
-                    wait_for("fully staged file to install without a peer", 15, target.is_file)
+                    wait_for("fully staged file to install and retire its stage without a peer", 15,
+                             lambda: target.is_file() and not stage.exists())
                     self.assertEqual(target.read_bytes(), payload)
-                    self.assertEqual(stage.read_bytes(), payload)
+                    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                        self.assertEqual(db.execute("SELECT piece FROM partial_stage_progress").fetchall(), [])
                 finally:
                     node.stop()
 

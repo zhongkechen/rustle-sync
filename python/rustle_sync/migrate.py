@@ -24,7 +24,7 @@ from .filesystem import destination, open_source, safe_path, safe_symlink_target
 from .index import disk_stamp
 from .jobs import MAX_SHARE_FILE_TTL
 from .peer import entry_path
-from .pieces import PieceCache, validate_metadata
+from .pieces import PieceCache, staged_path, validate_metadata
 from .protocol import MAX_RECORD, StandardKey
 from .store import FileRecord, FolderConfig, Store
 from .tree import is_sync_path
@@ -173,20 +173,23 @@ def _staged_piece_candidates(fd, length, stop):
 
 
 def _import_cache(store, config, root, row, entry, path, info, key, report, baseline):
-    cache = PieceCache(store.directory / "pieces" / config.id / entry[b"sig"].hex(), entry, info,
-                       encrypted=key.encrypted, hash_fn=key.hash_fn, digest_size=key.digest_size, baseline=baseline)
-    name = sha(b"".join(part + b"\0" for part in path)).hex().upper().encode() + b".!sync"
+    cache = PieceCache(root, entry, info, encrypted=key.encrypted, hash_fn=key.hash_fn,
+                       digest_size=key.digest_size, baseline=baseline, disk_path=path, enc_key=key.enc_key)
+    stage = staged_path(path)
     bitmap = row.get(0x0F)
     if bitmap is not None and not isinstance(bitmap, bytes):
         raise ValueError("Invalid source piece bitmap")
     if row.get(0x26, 0) & 0x100:
-        candidates = [path[:-1] + (path[-1] + b".rsls",), (b".sync", name)]
+        candidates = [stage, path[:-1] + (path[-1] + b".rsls",)]
     else:
-        candidates = [(b".sync", name)]
+        candidates = [stage]
     with _first_source(root, candidates) as (source_path, src):
         if src is not None:
             fd = src.fileno()
-            cap = os.fstat(fd).st_size
+            status = os.fstat(fd)
+            if status.st_nlink != 1:
+                raise ValueError("Refusing a linked staging file")
+            cap = status.st_size
             hashes = decrypt_epieces(info, key.enc_key) if key.enc_key is not None else None
 
             def save_piece(i):
@@ -196,7 +199,10 @@ def _import_cache(store, config, root, row, entry, path, info, key, report, base
                     digest = hashes[i * 20:(i + 1) * 20]
                     if len(blob) == size and sha(blob) == digest:
                         blob = crypt_piece(blob, key.enc_key, digest, i * cache.length)
-                return cache.save(i, blob)
+                if not cache.matches(i, blob):
+                    return False
+                store.put_stage_progress(config.id, b"/".join(entry[b"main"][b"path"]), entry[b"sig"], i, size)
+                return True
 
             limit = min(cache.count, (cap + cache.length - 1) // cache.length)
             indices = range(limit) if bitmap is None else _marked_pieces(bitmap, limit)
@@ -205,7 +211,7 @@ def _import_cache(store, config, root, row, entry, path, info, key, report, base
                     report["verified_pieces"] += 1
                 else:
                     report["rejected_pieces"] += 1
-            if source_path == (b".sync", name) and bitmap is not None:
+            if source_path == stage and bitmap is not None:
                 # Original Sync can stage data before persisting the corresponding bit.
                 # Speculative recovery only probes complete ranges in the signed file.
                 stop = cache.size if cap >= cache.size else cap // cache.length * cache.length

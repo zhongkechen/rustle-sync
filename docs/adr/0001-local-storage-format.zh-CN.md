@@ -46,16 +46,16 @@ Python 和 Rust 守护进程可以先后运行同一个节点。仅同步文件�
   volume.key
   rustle-sync.sqlite3
   objects/<object-id>/<generation>
-  pieces/<folder-id>/…
   .SyncUser…/
   .TransferJobs/<job-id>/{staging,recv}/
 <share-root>/
   .sync/{IgnoreList,StreamsList}
+  .sync/<path-hash>.!sync
   .sync/Archive/
   .sync/Recovery/
 ```
 
-`daemon.lock` 用于进程互斥。结合外部凭据和 `volume.key` 解锁数据库。SQLite 辅助文件与数据库放在一起。`pieces/`、`.SyncUser…/` 和 `.TransferJobs/` 表示解锁后的**逻辑路径**，其私有内容以受保护对象保存在 `objects/` 下。归档在 `.sync/Archive/objects/` 下使用相同布局。两级路径分量分别是 32 字节对象 ID 和 32 字节世代标识的小写十六进制编码。禁止另存明文镜像。
+`daemon.lock` 用于进程互斥。结合外部凭据和 `volume.key` 解锁数据库。SQLite 辅助文件与数据库放在一起。`.SyncUser…/` 和 `.TransferJobs/` 表示解锁后的**逻辑路径**，其私有内容以受保护对象保存在 `objects/` 下。归档在 `.sync/Archive/objects/` 下使用相同布局。两级路径分量分别是 32 字节对象 ID 和 32 字节世代标识的小写十六进制编码。禁止另存明文镜像。
 
 共享根目录下可选的 `IgnoreList` 和 `StreamsList` 是用户管理的本地规则，须原地保留。用户文件同步排除 `.sync/`。密文副本的可移植恢复数据使用下文的独立布局。完整备份须包含停机时一致的卷、相关共享根目录及其元数据，并独立保管解锁凭据。只复制数据库会遗漏文件内容。复制锁文件不能把锁的所有权移交到另一台机器。
 
@@ -70,12 +70,13 @@ Python 和 Rust 守护进程可以先后运行同一个节点。仅同步文件�
 | `advanced_shares(folder)` | `data` 是 bencode 字典。 |
 | `files(folder, path)` | 协议路径是二进制值，`entry`、`stamp?`、`info?` 使用 bencode。 |
 | `partial_files(folder, path)` | 路径和 `entry` 同上，`info` 必填，`baseline?` 为可选的 bencode 指纹。 |
+| `partial_stage_progress(folder, path, piece)` | 二进制网络路径及条目的 `signature`；整数分片编号 `piece` 和已持久化字节数 `length`。 |
 | `archives(folder, root, id)` | `root`、`path`、`stored`、`hash` 和 bencode 指纹 `stamp` 是二进制值，`archived_at`、`mode` 是整数，`reason` 是文本。`(folder, root, stored)` 唯一。 |
 | `transfer_jobs(id)` | `data` 是以 TEXT 保存的 JSON 对象。 |
 | `diagnostic_events(id)` | 整数主键递增，保存 `time`，文本 `kind`、`level`、`folder?`、`message` 和整数 `unread`。 |
 | `diagnostic_alerts(folder)` | 文本 `message`、时间 `first_seen`、`last_seen` 和整数 `acknowledged`。 |
 
-高级共享、文件、未完成下载、归档四张表的 `folder` 外键引用 `folders.id`，删除登记会级联删除相应行。诊断记录可保留旧引用。断开连接只清空登记路径。移除登记须保留防重放所需的共享历史。
+高级共享、文件、未完成下载、暂存进度、归档表的 `folder` 外键引用 `folders.id`，删除登记会级联删除相应行。诊断记录可保留旧引用。断开连接只清空登记路径。移除登记须保留防重放所需的共享历史。
 
 ### v1 新增表
 
@@ -260,14 +261,15 @@ ADR 0003 的快照还须附带离线验证祖先关系所需的父快照签名�
 
 将对端提供的元数据存入 `partial_files` 前，至少校验一片完整分片。未完成的分片前缀不能证明布局有效。非加密文件只接受 `length`、`piece length`、`pieces` 和可选的 `rp`（每个签名分片对应四字节）。
 
-`partial_files` 的每一行保存已签名的条目、用 bencode 编码的分片元数据，以及可选的前一版本文件指纹 `baseline`。现有共享类型的分片相对于卷根目录按以下布局存放。
+`partial_files` 的每一行保存已签名的条目、用 bencode 编码的分片元数据，以及可选的前一版本文件指纹 `baseline`。每个待安装目标在共享根下对应一个稀疏暂存文件：
 
 ```text
-pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>
-pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>.partial
+.sync/<大写十六进制 SHA-1>.!sync
 ```
 
-分片编号从 0 开始，使用无前导零的十进制表示。第一种路径存放已校验的分片，第二种存放尚未接收完整的分片前缀。数据持久化后才能发布对它的引用。复用分片或向对端提供分片前，须按已签名版本中的摘要重新校验。
+以原始字节依次拼接各相对路径分量，每项（包括最后一项）后加一个 NUL，再计算 SHA-1。暂存文件无文件头，按最终偏移写入原始文件字节；仅密文副本保存密文。文件名摘要只用于定位，不验证数据。分片编号从零开始，偏移为编号乘以分片长度。稀疏空洞和文件逻辑长度均不能证明下载进度。
+
+`partial_stage_progress` 按条目签名记录每片已持久化的前缀长度；路径与 `partial_files` 一样用斜杠拼接网络路径分量。先持久化字节，再提交进度。不能向对端提供未收完的前缀；完整分片无论是否有进度记录，都必须根据签名元数据校验后才能复用。不再读写卷内的 `pieces/` 或共享下的 `.sync/Parts/`。ADR 0003 的受保护快照对象仍使用独立格式。
 
 对于 ADR 0003 提议的新加密共享，单独记录共享描述信息、已签名的快照根、清单页、对象引用和完成状态，与旧格式逐路径签名分开。续传分片按文件夹、规范快照消息的定长摘要、对象 ID 和分片编号定位。一份快照可包含多个对象。不得把组合签名用作文件名，也不得根据缺块推断删除。
 
@@ -275,9 +277,9 @@ pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>.partial
 
 假设 A/B 共享的本地登记为 `work`，远端文件路径为 `a/b`。`folders.config` 中的选择列表为 `["612f62"]`。`partial_files` 的键为（`work`，十六进制为 `612f62` 的 BLOB）。签名中的 `main.path` 含两个字节串 `a`、`b`。假设目前仅分片 0 校验通过。
 
-1. 把分片保存为受保护对象。逻辑路径 `pieces/work/<signature-hex>/0` 对应 `object_refs` 中用途为 1、根目录为空的记录。一起提交引用和未完成下载的元数据。
-2. 停止原守护进程。接手方检查签名、解析引用、校验字节后才能把该分片计为可用。未收完的前缀不能计为完整分片。
-3. 其余分片通过校验且复查目标后，安装文件。在同一事务中提交 `files` 行、移除未完成下载记录并解除不再使用的引用。传输中断本身不能导致上一版签名条目或用户修改被清除。
+1. 把通过校验的分片写到稀疏文件 `.sync/<路径摘要>.!sync` 的偏移零处。先持久化数据，再提交进度和未完成下载元数据。
+2. 停止原守护进程。接手方校验签名和暂存字节后，才能把该分片计为可用。未收完的前缀不能计为完整分片。
+3. 其余分片通过校验且复查目标后，使用目标文件系统内的临时文件原子安装。提交完成记录并清除未完成状态。传输中断本身不能导致上一版签名条目或用户修改被清除。
 
 ### 选择性同步占位符
 

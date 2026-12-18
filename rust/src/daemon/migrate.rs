@@ -22,7 +22,8 @@ use crate::decrypt::database::{
     ensure_stopped, fields, has_table, index_main, number, open, value_bytes, Field,
 };
 use crate::folder::{
-    entry_path, open_share_file, stamp, visible_name, Folder, ImportedRecord, Preferences, Stamp,
+    entry_path, next_partial_data, open_share_file, stage_name, stamp, visible_name, Folder,
+    ImportedRecord, Preferences, Stamp,
 };
 use crate::transfer::{content_hash, validate_info};
 
@@ -627,15 +628,7 @@ fn import_pieces(
     predecessor: Option<Stamp>,
     report: &mut Report,
 ) -> Result<()> {
-    let cache = folder
-        .piece_store(entry, predecessor)?
-        .context("import cache in use")?;
-    cache.metadata(entry, info)?;
-    let parts = path
-        .iter()
-        .flat_map(|part| part.iter().copied().chain(std::iter::once(0)))
-        .collect::<Vec<_>>();
-    let legacy = format!("{}.!sync", hex::encode_upper(sha1(&[&parts])));
+    let legacy = stage_name(path);
     let mut candidates = Vec::new();
     if number(row, 0x26, Some(0))? & 0x100 != 0 {
         let mut marker = path.clone();
@@ -674,6 +667,7 @@ fn import_pieces(
     let cap = usize::try_from(partial.metadata()?.len())?.min(size);
     let width = key.digest_size();
     let mut piece = vec![0; length.min(size)];
+    let mut ranges = Vec::new();
     let mut next_data = Some(0);
     for index in 0..cap.div_ceil(length) {
         let unmarked = bitmap.is_some_and(|bitmap| {
@@ -716,7 +710,7 @@ fn import_pieces(
             }
         }
         if actual == expected {
-            cache.put(index, part)?;
+            ranges.push((index, part.len()));
             count(report, "verified_pieces");
             if unmarked {
                 count(report, "recovered_unmarked_pieces");
@@ -725,31 +719,5 @@ fn import_pieces(
             count(report, "rejected_pieces");
         }
     }
-    Ok(())
-}
-
-// None means the platform/filesystem cannot report sparse ranges; the caller
-// still validates complete ranges by digest. MAX denotes no more data.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn next_partial_data(file: &File, offset: u64) -> rustix::io::Result<Option<u64>> {
-    use rustix::{
-        fs::{seek, SeekFrom::Data},
-        io::Errno,
-    };
-
-    match seek(file, Data(offset)) {
-        Ok(next) => Ok(Some(next)),
-        Err(Errno::NXIO) => Ok(Some(u64::MAX)),
-        Err(err)
-            if [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&err) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn next_partial_data(_: &File, _: u64) -> rustix::io::Result<Option<u64>> {
-    Ok(None)
+    folder.import_piece_progress(entry, info, predecessor, &ranges)
 }
