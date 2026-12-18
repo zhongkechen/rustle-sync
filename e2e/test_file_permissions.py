@@ -2,51 +2,87 @@
 
 """Received permissions must keep managed files readable on Linux."""
 
+import json
 import os
 from pathlib import Path
 from stat import S_IMODE
+import subprocess
+import sys
 
-from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for
 
 
+_MODE_PROBE = """
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+from rustle_sync.codec import decode
+from rustle_sync.encrypted import decrypt_manifest_main, encrypt_path
+from rustle_sync.protocol import StandardKey
+
+db_path, folder, key, filename = json.load(sys.stdin)
+enc_key = StandardKey(key).enc_key
+path = (os.fsencode(filename),)
+wire_path = encrypt_path(path, enc_key) if enc_key is not None else path
+with closing(sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)) as db:
+    if db.execute("PRAGMA user_version").fetchone() != (1,):
+        raise ValueError("unexpected index version")
+    rows = db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
+                      (folder, b"/".join(wire_path))).fetchall()
+if not rows:
+    print("null")
+else:
+    [(raw,)] = rows
+    main = decode(raw)[b"main"]
+    logical = decrypt_manifest_main(main, enc_key) if enc_key is not None else main
+
+    def mode_field(record):
+        value = record.get(b"perm")
+        if b"perm" not in record:
+            return "absent"
+        return value if type(value) is int and 0 <= value <= 0o7777 else "invalid"
+
+    print(json.dumps([mode_field(main), mode_field(logical)]))
+"""
+
+
 def installed_mode_details(receiver, folder, key, source, mode):
-    # Only report fixture mode bits; never expose keys, paths or manifest data.
     source_mode = S_IMODE(source.stat().st_mode)
     prefix = f"source mode={source_mode:#06o}, installed mode={mode:#06o}"
     try:
-        from rustle_sync.encrypted import decrypt_manifest_main, encrypt_path
-        from rustle_sync.protocol import StandardKey
-
-        enc_key = StandardKey(key).enc_key
-        path = (os.fsencode(source.name),)
-        wire_path = encrypt_path(path, enc_key) if enc_key is not None else path
-
-        rows = []
+        observed = None
 
         def indexed():
-            rows[:] = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?",
-                           (folder, b"/".join(wire_path)))
-            return bool(rows)
+            nonlocal observed
+            # The runner must not import either daemon implementation.
+            # Pass the synthetic key through stdin only and discard child stderr.
+            result = subprocess.run(
+                [sys.executable, "-c", _MODE_PROBE],
+                input=json.dumps([str(receiver.state / "rustle-sync.sqlite3"), folder, key, source.name]),
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=3, check=True,
+            )
+            observed = json.loads(result.stdout)
+            return observed is not None
 
-        # The file can become visible just before its index transaction commits.
         try:
             wait_for("receiver index entry for mode diagnosis", 2, indexed)
         except RuntimeError:
             return f"{prefix}; no committed receiver index entry yet"
-        [(raw,)] = rows
-        main = decode(raw)[b"main"]
-        logical = decrypt_manifest_main(main, enc_key) if enc_key is not None else main
 
-        def mode_field(record):
-            value = record.get(b"perm")
-            if value is None:
-                return "absent"
-            return f"{value:#06o}" if type(value) is int else "not an integer"
+        def mode_field(value):
+            if type(value) is int and 0 <= value <= 0o7777:
+                return f"{value:#06o}"
+            return value if value in ("absent", "invalid") else "invalid"
 
-        return f"{prefix}; signed wire perm={mode_field(main)}, decoded perm={mode_field(logical)}"
+        wire, logical = observed
+        return f"{prefix}; signed wire perm={mode_field(wire)}, decoded perm={mode_field(logical)}"
     except Exception as error:
         return f"{prefix}; receiver index evidence unavailable ({type(error).__name__})"
 
