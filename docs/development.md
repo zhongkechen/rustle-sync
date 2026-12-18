@@ -163,16 +163,26 @@ Only run trusted clients and adapters.
 
 ### Advanced-share denial interoperability
 
-An explicit denial is authenticated separately from invitation transport. An
-invitation SRP session only proves possession of the invitation secret; it
-does not identify the owner. Rustle Sync verifies the pinned owner certificate
-and a signature bound to the share, invitation, and applicant before saving
-a definitive denial. This also applies to the compatibility response format.
+The legacy `advanced` applicant accepts the exact two-field `access/rejected`
+response on the authenticated stream for its outstanding invitation. It
+records `denied` and clears the invitation, preserving the result offline.
+Invitation SRP proves possession of the invitation secret, not owner identity:
+an unsigned refusal stops enrollment without independent proof of an owner
+decision. It never grants access or changes an enrolled membership.
 
-A Rustle owner can return its signed decision in the format understood by a
-Resilio Sync 3.1.3 applicant. A stock Resilio Sync 3.1.3 owner sends an
-unsigned rejection. A Rustle applicant does not save that as definitive
-denial. A timeout, disconnect, expiry, or missing request is not a denial.
+Rustle owners continue to send signed denials, including in the compatible
+envelope. Signed replies must verify the pinned certificate and bind the
+share, invitation and applicant. Incomplete or invalid proof cannot fall
+back to unsigned handling. Timeouts, disconnects, expiry, missing requests
+and revocation are not refusals. The exception does not apply to
+`advanced-pq`, which requires both owner signatures under
+[ADR 0005](adr/0005-post-quantum-advanced-sharing.md).
+
+`v3` covers both owner directions, offline persistence and browser state.
+The unsigned-owner and replacement-stream cases use explicitly reported
+Python protocol fixtures, not the selected peer. Install `./python` even
+for a Rust target. Signature-specific retry checks remain in `rustle`;
+they do not establish post-quantum coverage.
 
 ### What a profile verifies
 
@@ -300,8 +310,7 @@ runner owns endpoint creation for each role, including both recovery sources.
 Use `--case "*-peer-creates"` to request peer-created shares only. Owner-side
 rejection remains in `v3`: it checks the owner clears the request and does not
 grant access. The member-side lifecycle in `v3` covers approval, role changes,
-and revocation; a definitive, signed `denied` state on the applicant is tested
-separately in `rustle`, including restart and browser cases. Keep private
+revocation and legacy refusal. Signature-specific checks remain in `rustle`. Keep private
 clients, adapter implementations, invocations and logs outside the public repository.
 
 ## Benchmark large signed-history imports

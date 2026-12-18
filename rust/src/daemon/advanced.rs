@@ -14,7 +14,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
 
 use crate::advanced::{
-    entry_digest, entry_id, validate_identity, verified_enrollment_denial, AclStorage, Advanced,
+    entry_digest, entry_id, legacy_enrollment_denial, validate_identity, AclStorage, Advanced,
     Identity, Invitation, TlsRole,
 };
 use crate::bencode::{bytes, dict, frame, int, Dict, Value};
@@ -1223,10 +1223,11 @@ impl Node {
         if reply.data("m")? == b"pending" {
             return Ok(false);
         }
-        if verified_enrollment_denial(&reply, data.data("share")?, secret, &identity.user)? {
+        if legacy_enrollment_denial(&reply, data.data("share")?, secret, &identity.user)? {
             let mut shares = self.advanced.lock().unwrap();
             let registration = shares.shares.get(id).ok_or(NotFound)?;
-            if registration.key.is_some()
+            if self.stopping.load(Ordering::Acquire)
+                || registration.key.is_some()
                 || registration.data.data("secret")? != secret
                 || registration.data.data("share")? != data.data("share")?
                 || !Arc::ptr_eq(&registration.identity, &identity)

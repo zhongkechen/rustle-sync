@@ -236,7 +236,7 @@ def _certificate(user, public, issuer, private, *, ca=False):
 
 
 class InvitationDenied(Exception):
-    """The invited share's owner declined this enrollment request."""
+    """This invitation exchange returned an explicit refusal."""
 
 
 def denial_message(share, invite_id, user):
@@ -529,6 +529,16 @@ def verified_enrollment_denial(response, invitation, identity):
     return True
 
 
+def legacy_enrollment_denial(response, invitation, identity):
+    """Classify a refusal only on the outstanding legacy invitation stream."""
+    # The invitation credential authenticates the exchange, not the owner.
+    # Only the exact legacy record can omit proof. Any extra field, including
+    # partial proof or a credential, must go through the signed path.
+    if response == {b"m": b"access", b"status": b"rejected"}:
+        return True
+    return verified_enrollment_denial(response, invitation, identity)
+
+
 @contextmanager
 def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
     """Keep an authenticated invitation request open until approval or cancellation."""
@@ -543,11 +553,11 @@ def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
                                  b"identity": {b"name": identity.name, b"public_keys": identity.public_keys()}})
 
         def reply():
-            response = tunnel.record(channel)
+            response = tunnel.record(channel, strict=True)
             if response.get(b"m") == b"pending":
                 return None
-            if verified_enrollment_denial(response, invitation, identity):
-                raise InvitationDenied("The owner declined the request")
+            if legacy_enrollment_denial(response, invitation, identity):
+                raise InvitationDenied("The enrollment request was refused")
             if response.get(b"m") != b"access" or response.get(b"status") not in (b"approved", b"revoked"):
                 raise ValueError("The invitation request was refused")
             return Enrollment.approved(response, invitation, identity)

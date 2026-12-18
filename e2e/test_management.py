@@ -261,8 +261,7 @@ class ManagementTests(DaemonTestCase):
     def test_advanced_owner_denies_pending_enrollment(self):
         self.check_advanced_denial(peer_owns=False)
 
-    # The applicant persists only an owner-signed denial after reconnecting.
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_peer_owner_denies_pending_enrollment(self):
         self.check_advanced_denial(peer_owns=True)
 
