@@ -193,13 +193,17 @@ class SyncWorkflowTests(DaemonTestCase):
     def test_download_after_directory_index_preserves_directory_mtime(self):
         owner = self.start_node("owner", command=self.peer_command)
         receiver = self.start_node("receiver")
-        nested = owner.share / "nested"
-        nested.mkdir()
-        payload = b"download after directory metadata"
-        (nested / "child.txt").write_bytes(payload)
-        expected = 1700005000
-        os.utime(nested, (expected, expected))
+        # Register the empty fixture first. Publish the prepared subtree in
+        # one rename so a watcher cannot index it before its mtime is set.
         share = owner.add("ab")
+        staged = owner.root / "staged-nested"
+        staged.mkdir()
+        nested = owner.share / "nested"
+        payload = b"download after directory metadata"
+        (staged / "child.txt").write_bytes(payload)
+        expected = 1700005000
+        os.utime(staged, (expected, expected))
+        staged.rename(nested)
         joined = receiver.http("POST", "folders", {
             "path": str(receiver.share), "secret": share["read_key"],
             "selectivesync": True, "searchlan": False, "searchdht": False,
