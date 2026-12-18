@@ -73,11 +73,11 @@ With separate files, writers must order payload and metadata updates carefully.
   volume.key
   rustle-sync.sqlite3
   objects/<object-id>/<generation>
-  pieces/<folder-id>/…
   .SyncUser…/
   .TransferJobs/<job-id>/{staging,recv}/
 <share-root>/
   .sync/{IgnoreList,StreamsList}
+  .sync/Parts/
   .sync/Archive/
   .sync/Recovery/
 ```
@@ -86,10 +86,10 @@ With separate files, writers must order payload and metadata updates carefully.
 A plain volume uses ordinary SQLite and stores private files at their usual
 paths. It does not create `volume.key` or use the protected object layout.
 For an encrypted volume, `volume.key` unlocks the database with an external
-credential. `pieces/`, `.SyncUser…/` and `.TransferJobs/` then describe
-**logical paths** after unlock. Store their private contents as protected
-objects under `objects/`. Use the same layout under `.sync/Archive/objects/`
-for encrypted archives.
+credential. `.SyncUser…/` and `.TransferJobs/` then describe **logical paths**
+after unlock; store their private contents as protected objects under volume
+`objects/`. Store protected share download payloads in `.sync/Parts/objects/`
+and encrypted archives in `.sync/Archive/objects/`, under their share root.
 The two path components are lowercase hex for the 32-byte object ID and
 32-byte generation. Do not retain a plaintext mirror.
 
@@ -137,7 +137,7 @@ protocol records as their original byte strings.
 
 | Table (key) | Fields in `data` |
 | --- | --- |
-| `object_refs(folder, purpose, root, path)` | `parts` is the ordered object list below. Use the absolute root bytes for archives and an empty root otherwise. |
+| `object_refs(folder, purpose, root, path)` | `parts` is the ordered object list below. Use the absolute share root bytes for share download caches and archives; use an empty root for volume-local objects. |
 | `share_history(share_id)` | `protocol`, pinned `descriptor`, sorted list `heads` and optional `external` checkpoint reference. During an external commit keep `prior_heads` and `pending_heads`. |
 | `snapshots(share_id, snapshot_id)` | Signed `header`, ordered `parents`, inventory `root`, signed deletion evidence `deletions` and integer `complete` (0 or 1). |
 | `snapshot_items(share_id, snapshot_id, digest)` | `kind` (`page` or `block`), `length` and verified local `parts` or a replica ciphertext block reference. A missing row conveys no availability. |
@@ -295,7 +295,7 @@ header and nonce in that order. Reject noncanonical slots, mismatched
 references, truncated data and trailing bytes.
 
 Add a protected SQLite mapping keyed by local folder ID, purpose and
-logical path bytes. For archives also include the root. The `parts` field lists
+logical path bytes. Include the absolute share root for share download caches and archives. The `parts` field lists
 ordered bencoded `[object_id, generation, length]` tuples, with raw 32-byte
 IDs and lengths in bytes. Split payloads over 64 GiB into bounded objects.
 Represent an empty file with one zero-length object. Commit the map with
@@ -533,19 +533,35 @@ a concurrent local edit.
 Before storing peer-supplied metadata in `partial_files`, verify at least one complete piece. An unfinished prefix is not evidence of a valid piece layout. For unencrypted files, accept only `length`, `piece length`, `pieces`, and optional `rp` (four bytes per signed piece).
 
 Each `partial_files` row carries the signed entry, bencoded piece metadata
-and an optional `baseline` fingerprint for the predecessor file. Store
-verified pieces for current share families relative to the volume root
-using this layout.
+and an optional `baseline` fingerprint for the predecessor file. The index
+stays in volume SQLite. Store current share families’ resumable payloads
+relative to the share root using this layout.
 
 ```text
-pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>
-pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>.partial
+.sync/Parts/<lowercase-hex-signature>/<decimal-piece-index>
+.sync/Parts/<lowercase-hex-signature>/<decimal-piece-index>.partial
 ```
 
 Indices start at zero without leading zeros. The second form holds an
 incomplete prefix. Make payloads durable before publishing references
 to them. Recheck pieces against the signed version's digests before
-reuse or serving.
+reuse or serving. Exclude `.sync/Parts/` from synchronization and do not
+follow symlinks when opening the cache. Do not stage new downloads in the
+volume when the share root is unavailable. In an encrypted volume these
+are logical paths; store protected objects under that share's
+`.sync/Parts/objects/` without a plaintext mirror.
+
+An offline import may stage verified pieces under `pieces/<folder-id>/…`
+in the output volume without altering the source. Once the share is
+mounted, the daemon may revalidate and copy complete pieces from that
+staging area or a legacy cache into the new location. Do not count an
+unverified prefix as available, use a cross-filesystem rename to move a
+cache, or write new downloads into the legacy location.
+
+Assemble into a temporary file in the final destination's parent. Verify
+the contents and recheck the destination before atomic replacement.
+Even if a nested mount makes the parent and `.sync/` different file
+systems, installation must not depend on a rename from the cache.
 
 For the proposed encrypted shares in ADR 0003, keep the descriptor,
 signed snapshot root, inventory pages, object references and completion
@@ -562,8 +578,8 @@ BLOB `612f62` in hex). The signed `main.path` contains the two byte strings
 `a` and `b`. Suppose only piece 0 has been verified.
 
 1. Store the piece as a protected object. The logical path
-   `pieces/work/<signature-hex>/0` selects its `object_refs` row with
-   purpose 1 and an empty root. Commit the reference and partial metadata.
+   `.sync/Parts/<signature-hex>/0` selects its `object_refs` row with
+   purpose 1 and the absolute share root. Commit the reference and partial metadata.
 2. Stop the writer. The second daemon checks the signature, resolves the
    reference and verifies the bytes before counting the piece as available.
    An incomplete prefix never counts as a complete piece.

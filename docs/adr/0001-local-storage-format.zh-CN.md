@@ -48,16 +48,16 @@ v1 的本地存储加密是可选功能，与登录独立。新卷默认使用�
   volume.key
   rustle-sync.sqlite3
   objects/<object-id>/<generation>
-  pieces/<folder-id>/…
   .SyncUser…/
   .TransferJobs/<job-id>/{staging,recv}/
 <share-root>/
   .sync/{IgnoreList,StreamsList}
+  .sync/Parts/
   .sync/Archive/
   .sync/Recovery/
 ```
 
-`daemon.lock` 用于进程互斥。SQLite 辅助文件与数据库放在一起。明文卷使用普通 SQLite，私有文件保留在原有路径，不创建 `volume.key`，也不使用受保护对象布局。加密卷用外部凭据和 `volume.key` 解锁数据库。此时 `pieces/`、`.SyncUser…/` 和 `.TransferJobs/` 表示解锁后的**逻辑路径**，其私有内容以受保护对象保存在 `objects/` 下。加密归档在 `.sync/Archive/objects/` 下使用相同布局。两级路径分量分别是 32 字节对象 ID 和 32 字节世代标识的小写十六进制编码。禁止另存明文镜像。
+`daemon.lock` 用于进程互斥。SQLite 辅助文件与数据库放在一起。明文卷使用普通 SQLite，私有文件保留在原有路径，不创建 `volume.key`，也不使用受保护对象布局。加密卷用外部凭据和 `volume.key` 解锁数据库。此时 `.SyncUser…/` 和 `.TransferJobs/` 表示解锁后的**逻辑路径**，其私有内容以受保护对象保存在卷的 `objects/` 下。属于共享的加密续传数据和加密归档分别保存在 `.sync/Parts/objects/` 和 `.sync/Archive/objects/` 下。两级路径分量分别是 32 字节对象 ID 和 32 字节世代标识的小写十六进制编码。禁止另存明文镜像。
 
 共享根目录下可选的 `IgnoreList` 和 `StreamsList` 是用户管理的本地规则，须原地保留。用户文件同步排除 `.sync/`。密文副本的可移植恢复数据使用下文的独立布局。完整备份须包含停机时一致的卷、相关共享根目录及其元数据。只有加密卷才需要另行保管解锁凭据。只复制数据库会遗漏文件内容。复制锁文件不能把锁的所有权移交到另一台机器。
 
@@ -85,7 +85,7 @@ v1 的本地存储加密是可选功能，与登录独立。新卷默认使用�
 
 | 表（主键） | `data` 字段 |
 | --- | --- |
-| `object_refs(folder, purpose, root, path)` | `parts` 是下文的有序对象列表。归档使用绝对根目录的原始字节，其他用途使用空根目录字节串。 |
+| `object_refs(folder, purpose, root, path)` | `parts` 是下文的有序对象列表。属于共享的续传数据和归档使用其绝对根目录的原始字节；卷内对象使用空根目录字节串。 |
 | `share_history(share_id)` | `protocol`、固定的 `descriptor`、排序后的分支头列表 `heads`、可选的外部检查点引用 `external`。跨存储提交期间同时保留 `prior_heads` 和 `pending_heads`。 |
 | `snapshots(share_id, snapshot_id)` | 签名头 `header`、有序父节点 `parents`、清单根 `root`、签名删除证据 `deletions` 和整数 `complete`（0 或 1）。 |
 | `snapshot_items(share_id, snapshot_id, digest)` | `kind`（`page` 或 `block`）、`length`、已验证的本地 `parts` 或副本密文块引用。缺行不表示数据可用。 |
@@ -176,7 +176,7 @@ SQLite 之外的私有文件使用 [AES-256-GCM](https://www.rfc-editor.org/rfc/
 
 HKDF-SHA-384 使用卷 ID 为盐，输出 32 字节，标签以不带终止符的 ASCII `rustle-sync/storage-v1/` 开头。套件 1 使用 AES-256-GCM 封装。各槽从对应的 32 字节外部凭据派生封装密钥，后缀为 `wrap/` 加槽号原始字节。从卷密钥分别派生 `database` 和 `files`。从 `files` 派生各对象密钥，后缀为 `immutable-object/` 加完整对象头。各块用 12 字节序号作 nonce，依次认证卷 ID、对象头和 nonce。拒绝非规范槽、不匹配的引用、截断或尾随数据。
 
-在受保护的 SQLite 中新增映射，以本地文件夹 ID、用途和逻辑路径原始字节为键，归档另加根目录。`parts` 按顺序保存 bencode 元组 `[object_id, generation, length]` 的列表，两个标识均用 32 字节原值，长度以字节为单位。超过 64 GiB 的内容拆成大小受限的对象。空文件使用一个零长度对象。映射与所属记录一起提交。最后一个持久引用消失后才能回收该世代。未提交的文件不能作为登记依据。
+在受保护的 SQLite 中新增映射，以本地文件夹 ID、用途和逻辑路径原始字节为键，属于共享的续传数据和归档另加根目录。`parts` 按顺序保存 bencode 元组 `[object_id, generation, length]` 的列表，两个标识均用 32 字节原值，长度以字节为单位。超过 64 GiB 的内容拆成大小受限的对象。空文件使用一个零长度对象。映射与所属记录一起提交。最后一个持久引用消失后才能回收该世代。未提交的文件不能作为登记依据。
 
 ### 可移植的密文副本恢复
 
@@ -303,14 +303,18 @@ ADR 0003 的快照还须附带离线验证祖先关系所需的父快照签名�
 
 将对端提供的元数据存入 `partial_files` 前，至少校验一片完整分片。未完成的分片前缀不能证明布局有效。非加密文件只接受 `length`、`piece length`、`pieces` 和可选的 `rp`（每个签名分片对应四字节）。
 
-`partial_files` 的每一行保存已签名的条目、用 bencode 编码的分片元数据，以及可选的前一版本文件指纹 `baseline`。现有共享类型的分片相对于卷根目录按以下布局存放。
+`partial_files` 的每一行保存已签名的条目、用 bencode 编码的分片元数据，以及可选的前一版本文件指纹 `baseline`。下载索引仍在卷的 SQLite 中。现有共享类型的分片在共享根目录下按以下布局存放。
 
 ```text
-pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>
-pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>.partial
+.sync/Parts/<lowercase-hex-signature>/<decimal-piece-index>
+.sync/Parts/<lowercase-hex-signature>/<decimal-piece-index>.partial
 ```
 
-分片编号从 0 开始，使用无前导零的十进制表示。第一种路径存放已校验的分片，第二种存放尚未接收完整的分片前缀。数据持久化后才能发布对它的引用。复用分片或向对端提供分片前，须按已签名版本中的摘要重新校验。
+分片编号从 0 开始，使用无前导零的十进制表示。第一种路径存放已校验的分片，第二种存放尚未接收完整的分片前缀。数据持久化后才能发布对它的引用。复用分片或向对端提供分片前，须按已签名版本中的摘要重新校验。`.sync/Parts/` 不参与同步，打开缓存路径时不得跟随符号链接。没有挂载共享根目录时不得退回卷内暂存新下载。加密卷以这些路径为逻辑路径，在同一共享根下的 `.sync/Parts/objects/` 保存受保护对象，不留明文镜像。
+
+离线导入可在新卷的 `pieces/<folder-id>/…` 暂存已验证分片，避免修改来源。启用共享后，可从该位置或旧版缓存重新校验并复制完整分片到新位置；未验证的前缀不能计为可用。不要以跨文件系统重命名的方式搬运缓存，也不要把旧缓存当成新下载的写入位置。
+
+组装最终文件时仍须在目标文件所在目录暂存，校验完毕并复查目标后原子替换。即使目标父目录是共享内的另一个挂载点，最终替换也不依赖从 `.sync` 跨文件系统移动。
 
 对于 ADR 0003 提议的新加密共享，单独记录共享描述信息、已签名的快照根、清单页、对象引用和完成状态，与旧格式逐路径签名分开。续传分片按文件夹、规范快照消息的定长摘要、对象 ID 和分片编号定位。一份快照可包含多个对象。不得把组合签名用作文件名，也不得根据缺块推断删除。
 
@@ -318,7 +322,7 @@ pieces/<folder-id>/<lowercase-hex-signature>/<decimal-piece-index>.partial
 
 假设 A/B 共享的本地登记为 `work`，远端文件路径为 `a/b`。`folders.config` 中的选择列表为 `["612f62"]`。`partial_files` 的键为（`work`，十六进制为 `612f62` 的 BLOB）。签名中的 `main.path` 含两个字节串 `a`、`b`。假设目前仅分片 0 校验通过。
 
-1. 把分片保存为受保护对象。逻辑路径 `pieces/work/<signature-hex>/0` 对应 `object_refs` 中用途为 1、根目录为空的记录。一起提交引用和未完成下载的元数据。
+1. 把分片保存为受保护对象。逻辑路径 `.sync/Parts/<signature-hex>/0` 对应 `object_refs` 中用途为 1、根目录为该共享绝对根路径的记录。一起提交引用和未完成下载的元数据。
 2. 停止原守护进程。接手方检查签名、解析引用、校验字节后才能把该分片计为可用。未收完的前缀不能计为完整分片。
 3. 其余分片通过校验且复查目标后，安装文件。在同一事务中提交 `files` 行、移除未完成下载记录并解除不再使用的引用。传输中断本身不能导致上一版签名条目或用户修改被清除。
 
