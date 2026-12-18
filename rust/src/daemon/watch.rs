@@ -148,10 +148,14 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{relevant_fsevent, FseventPending};
+    #[cfg(test)]
+    use super::{FSEVENT_HISTORY_DONE, FSEVENT_REPLACE_STREAM};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{c_void, CStr};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    use std::path::Path;
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::{Arc, Condvar, Mutex};
@@ -236,8 +240,6 @@ mod platform {
         ) -> FSEventStreamRef;
         fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueue);
         fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
-        #[cfg(test)]
-        fn FSEventStreamFlushSync(stream_ref: FSEventStreamRef);
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
@@ -273,6 +275,8 @@ mod platform {
         let state = &*(client_callback_info as *const CallbackState);
         let paths = event_paths as *const *const libc::c_char;
         let mut affected = FseventPending::default();
+        #[cfg(test)]
+        let mut file_events = BTreeSet::new();
         for index in 0..num_events {
             let flags = *event_flags.add(index);
             affected.record_flags(flags);
@@ -286,6 +290,10 @@ mod platform {
                 "FSEvents path={:?} flags={flags:#010x}",
                 String::from_utf8_lossy(path)
             );
+            #[cfg(test)]
+            if flags & (FSEVENT_HISTORY_DONE | FSEVENT_REPLACE_STREAM | 0x7) == 0 {
+                file_events.insert(path.to_vec());
+            }
             for (root, canonical) in &state.roots {
                 if relevant_fsevent(path, flags, canonical) {
                     affected.roots.insert(root.clone());
@@ -303,6 +311,14 @@ mod platform {
             if let Ok(mut dirty) = lock.lock() {
                 dirty.roots.extend(affected.roots);
                 dirty.replace_stream |= affected.replace_stream;
+                #[cfg(test)]
+                {
+                    let seen = dirty
+                        .expected_test_path
+                        .as_ref()
+                        .is_some_and(|expected| file_events.contains(expected));
+                    dirty.seen_test_path |= seen;
+                }
                 condvar.notify_one();
             }
         }
@@ -457,11 +473,29 @@ mod platform {
         }
 
         #[cfg(test)]
-        pub(super) fn flush_test_events(&self) {
+        pub(super) fn expect_test_event(&self, path: &Path) {
             assert!(!self.stream.is_null(), "FSEvents stream did not start");
-            // SAFETY: the stream is started and this test runs off its callback queue,
-            // without holding the pending-events mutex.
-            unsafe { FSEventStreamFlushSync(self.stream) };
+            let (lock, _) = &*self.signal;
+            let mut pending = lock.lock().expect("FSEvents pending queue");
+            pending.expected_test_path = Some(path.as_os_str().as_bytes().to_vec());
+            pending.seen_test_path = false;
+        }
+
+        #[cfg(test)]
+        pub(super) fn take_test_event(&self, timeout: Duration) -> Option<BTreeSet<PathBuf>> {
+            let (lock, condvar) = &*self.signal;
+            let guard = lock.lock().expect("FSEvents pending queue");
+            let (mut pending, _) = condvar
+                .wait_timeout_while(guard, timeout, |pending| !pending.seen_test_path)
+                .expect("wait for FSEvents callback");
+            // The callback records the path and merges its scan roots under
+            // this same mutex, so the native event is never ahead of its batch.
+            pending.expected_test_path = None;
+            if std::mem::take(&mut pending.seen_test_path) {
+                pending.take_scan()
+            } else {
+                None
+            }
         }
 
         pub(super) fn wait(&mut self, timeout: Duration) -> Option<BTreeSet<PathBuf>> {
@@ -536,6 +570,10 @@ impl Watch {
 struct FseventPending {
     roots: BTreeSet<PathBuf>,
     replace_stream: bool,
+    #[cfg(all(test, target_os = "macos"))]
+    expected_test_path: Option<Vec<u8>>,
+    #[cfg(all(test, target_os = "macos"))]
+    seen_test_path: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -691,49 +729,51 @@ mod tests {
         fs::create_dir_all(&sibling).expect("mkdir sibling");
         roots.insert(sibling.clone());
         watch.refresh(roots);
-        // Deliver any startup events before discarding the all-root reconciliation.
-        // A zero-duration wait alone drains the Rust queue, not the OS event stream.
-        watch.0.flush_test_events();
         assert_eq!(
             watch.wait(Duration::ZERO),
             Some(Some(BTreeSet::from([root.clone(), sibling.clone()]))),
             "FSEvents did not reconcile both registered roots"
         );
 
-        let file = root.join("nested").join("hello.txt");
-        fs::create_dir_all(file.parent().unwrap()).expect("nested");
-        fs::write(&file, b"hello macos").expect("write");
-        let mut seen = false;
-        let mut other_batches = Vec::new();
-        for _ in 0..20 {
-            if let Some(Some(paths)) = watch.wait(Duration::from_millis(200)) {
-                if paths.contains(&root) && !paths.contains(&sibling) {
-                    seen = true;
-                    break;
-                }
-                other_batches.push(paths);
-            }
-        }
+        // A directory-creation record can arrive after the stream starts.
+        // Wait for a later real callback in the sibling, then atomically
+        // discard that callback's batch along with earlier startup events.
+        let timeout = Duration::from_secs(4);
+        let marker = sibling.join("watch-ready.txt");
+        let canonical_sibling = sibling.canonicalize().expect("canonical sibling");
+        watch
+            .0
+            .expect_test_event(&canonical_sibling.join("watch-ready.txt"));
+        fs::write(&marker, b"ready").expect("write startup marker");
         assert!(
-            seen,
-            "FSEvents did not notify only the changed root for nested file creation; other batches: {other_batches:?}"
+            watch
+                .0
+                .take_test_event(timeout)
+                .is_some_and(|paths| paths.contains(&sibling)),
+            "FSEvents did not report the startup marker"
         );
 
-        // Finish delivering events from the first write before testing the rule file;
-        // a late callback for hello.txt must not satisfy the IgnoreList assertion.
-        watch.0.flush_test_events();
-        let _ = watch.wait(Duration::ZERO);
+        let file = root.join("nested").join("hello.txt");
+        let canonical_root = root.canonicalize().expect("canonical share");
+        watch
+            .0
+            .expect_test_event(&canonical_root.join("nested/hello.txt"));
+        fs::create_dir_all(file.parent().unwrap()).expect("nested");
+        fs::write(&file, b"hello macos").expect("write");
+        assert_eq!(
+            watch.0.take_test_event(timeout),
+            Some(BTreeSet::from([root.clone()])),
+            "FSEvents did not notify only the changed root for nested file creation"
+        );
+
+        watch
+            .0
+            .expect_test_event(&canonical_root.join(".sync/IgnoreList"));
         fs::write(&ignore_list, b"*.tmp\n").expect("update ignore list");
-        let mut seen_rules = false;
-        for _ in 0..20 {
-            if watch
-                .wait(Duration::from_millis(200))
-                .is_some_and(|roots| roots.is_some_and(|paths| paths.contains(&root)))
-            {
-                seen_rules = true;
-                break;
-            }
-        }
-        assert!(seen_rules, "FSEvents did not notify for .sync/IgnoreList");
+        assert_eq!(
+            watch.0.take_test_event(timeout),
+            Some(BTreeSet::from([root])),
+            "FSEvents did not notify for .sync/IgnoreList"
+        );
     }
 }
