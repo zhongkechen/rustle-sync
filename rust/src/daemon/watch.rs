@@ -148,10 +148,14 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{relevant_fsevent, FseventPending};
+    #[cfg(test)]
+    use super::{FSEVENT_HISTORY_DONE, FSEVENT_REPLACE_STREAM};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{c_void, CStr};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    use std::path::Path;
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::{Arc, Condvar, Mutex};
