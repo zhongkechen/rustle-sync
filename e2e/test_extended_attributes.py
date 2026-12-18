@@ -151,14 +151,21 @@ def exercise_local_copy(target_command, peer_command, *, remount):
                 writer.http("PATCH", route, {"synclevel": 1})
             joined = reader.add("ab", owner["read_key"])
             enable(reader.share)
+            # Establish both routes before publishing the fixture. The
+            # recovery assertions start only after this initial seed arrives.
             reader.connect(joined["id"], writer)
+            writer.connect(owner["id"], reader)
             source = writer.share / "one"
             replica = reader.share / "one"
             if remount:
                 (writer.share / "empty").touch()
                 wait_for("empty file", 15, (reader.share / "empty").is_file)
-            source.write_bytes(payload)
-            setxattr(source, name, value)
+            # Publish the file and its xattr together; a watcher must not
+            # advertise an intermediate, content-only version.
+            staged = writer.root / "staged-attribute"
+            staged.write_bytes(payload)
+            setxattr(staged, name, value)
+            staged.rename(source)
             wait_for("initial signed attribute", 15, lambda: complete(replica))
             reader.stop()
             if remount:
