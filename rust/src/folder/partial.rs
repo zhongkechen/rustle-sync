@@ -831,6 +831,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("share");
         fs::create_dir(&root)?;
+        let cache = temp.path().join("cache");
+        fs::create_dir(&cache)?;
+        let alias = temp.path().join("cache-alias");
+        std::os::unix::fs::symlink(&cache, &alias)?;
         let key = ShareKey::generate(Some(3), None)?;
         let data: Vec<_> = (0..32768 + 97).map(|i| ((i % 251) as u8) ^ 0x89).collect();
         let source = temp.path().join("source");
@@ -844,7 +848,7 @@ mod tests {
         let folder = Folder::new(
             root.clone(),
             key,
-            temp.path().join("index"),
+            alias.join("index"),
             [1; 20],
             false,
             super::super::Preferences::default(),
@@ -857,7 +861,7 @@ mod tests {
         crypt_piece(&mut wire[32768..], encryption, &plaintext[20..40], 32768, 0);
         let hashes = info.data("pieces")?;
         let raw = root.join(".sync").join(stage_name(&path));
-        let sidecar = temp.path().join("index.stage.sqlite3");
+        let sidecar = alias.join("index.stage.sqlite3");
         // Start from the minimal shared progress schema used by Python's
         // one-shot CLI, including a staged plaintext prefix for this digest.
         let python_state = rusqlite::Connection::open(&sidecar)?;
@@ -875,6 +879,9 @@ mod tests {
             rusqlite::params![wire_path, old.data("sig")?],
         )?;
         drop(python_state);
+        let symlink_leaf = alias.join("symlink.stage.sqlite3");
+        std::os::unix::fs::symlink(cache.join("index.stage.sqlite3"), &symlink_leaf)?;
+        assert!(SqliteStore::open_cli_stage(&symlink_leaf, false).is_err());
 
         let first = folder.piece_store(&old, None)?.context("first stage")?;
         let second = folder.piece_store(&old, None)?.context("second stage")?;

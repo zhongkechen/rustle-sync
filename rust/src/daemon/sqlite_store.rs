@@ -901,19 +901,36 @@ impl SqliteStore {
     /// metadata-only sidecar uses the same tables and values as managed sync.
     pub(crate) fn open_cli_stage(path: &Path, create: bool) -> Result<Option<Self>> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // SQLite NOFOLLOW also rejects symlinked ancestors, including macOS's
+        // /var alias. Resolve the cache directory, never the database leaf.
+        let name = path
+            .file_name()
+            .context("missing CLI stage database name")?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = match parent.canonicalize() {
+            Ok(parent) => parent,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let path = parent.join(name);
         if create {
             match fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .mode(0o600)
-                .open(path)
+                .open(&path)
             {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        match fs::symlink_metadata(path) {
+        match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(
                 metadata.is_file() && metadata.nlink() == 1,
                 "CLI stage database is not a regular file"
@@ -922,7 +939,7 @@ impl SqliteStore {
             Err(error) => return Err(error.into()),
         };
         let db = Connection::open_with_flags(
-            path,
+            &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -954,10 +971,7 @@ impl SqliteStore {
             )?;
         }
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Some(Self {
-            db,
-            storage: path.to_path_buf(),
-        }))
+        Ok(Some(Self { db, storage: path }))
     }
 
     pub(crate) fn stage_ranges(
