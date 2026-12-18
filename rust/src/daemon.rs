@@ -413,7 +413,38 @@ type ContactKey = (String, String, bool);
 #[derive(Default)]
 struct Contacts {
     active: HashSet<ContactKey>,
-    started: HashMap<ContactKey, Instant>,
+    started: HashMap<ContactKey, ContactAttempt>,
+}
+
+struct ContactAttempt {
+    started: Instant,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl ContactAttempt {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            failures: 0,
+            retry_at: None,
+        }
+    }
+
+    fn finish(&mut self, now: Instant, succeeded: bool) {
+        if succeeded {
+            self.failures = 0;
+            self.retry_at = None;
+        } else {
+            self.failures = (self.failures + 1).min(6);
+            // Match the existing Python direct-contact retry range.
+            self.retry_at = Some(now + Duration::from_secs((1u64 << self.failures).min(60)));
+        }
+    }
+
+    fn waiting(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|retry_at| now < retry_at)
+    }
 }
 
 struct Contact<'a> {
@@ -1001,12 +1032,19 @@ impl Node {
         {
             let mut attempts = self.contacts.lock().unwrap();
             if attempts.started.len() >= 8192 {
-                attempts.started.retain(|key, started| {
+                let Contacts { active, started } = &mut *attempts;
+                started.retain(|key, attempt| {
                     state.folders.contains_key(&key.0)
-                        && started.elapsed() < Duration::from_secs(600)
+                        && attempt.started.elapsed() < Duration::from_secs(600)
+                        || active.contains(key)
                 });
             }
-            candidates.sort_by_cached_key(|contact| attempts.started.get(&contact.key()).copied());
+            candidates.sort_by_cached_key(|contact| {
+                attempts
+                    .started
+                    .get(&contact.key())
+                    .map(|attempt| attempt.started)
+            });
         }
         for candidate in candidates {
             self.start_contact_using(candidate);
@@ -1072,13 +1110,18 @@ impl Node {
         let key = candidate.key();
         let (active, relaying, _) = self.contact_status(candidate.folder, candidate.peer);
         let mut contacts = self.contacts.lock().unwrap();
-        if active
-            && (!relaying
-                || contacts
-                    .started
-                    .get(&key)
-                    .is_some_and(|started| started.elapsed() < self.direct_upgrade_interval))
-        {
+        let now = Instant::now();
+        let attempt = contacts.started.get(&key);
+        let defer = if active {
+            // Keep direct upgrades on their configured cadence while a relay
+            // session is already serving the peer.
+            !relaying
+                || attempt
+                    .is_some_and(|a| now.duration_since(a.started) < self.direct_upgrade_interval)
+        } else {
+            attempt.is_some_and(|a| a.waiting(now))
+        };
+        if defer {
             return;
         }
         if contacts.active.len() >= MAX_CONNECTIONS
@@ -1092,7 +1135,11 @@ impl Node {
         {
             return;
         }
-        contacts.started.insert(key.clone(), Instant::now());
+        contacts
+            .started
+            .entry(key.clone())
+            .or_insert_with(|| ContactAttempt::new(now))
+            .started = now;
         let folder = Arc::clone(candidate.folder);
         let Contact {
             host,
@@ -1104,7 +1151,13 @@ impl Node {
         let node = Arc::clone(self);
         thread::spawn(move || {
             let result = node.connect(host, folder, peer, utp_only, tracker_seen);
-            node.contacts.lock().unwrap().active.remove(&key);
+            {
+                let mut contacts = node.contacts.lock().unwrap();
+                contacts.active.remove(&key);
+                if let Some(attempt) = contacts.started.get_mut(&key) {
+                    attempt.finish(Instant::now(), matches!(&result, Ok(true)));
+                }
+            }
             if let Err(error) = &result {
                 let local = node
                     .registered
@@ -1119,7 +1172,7 @@ impl Node {
                     node.diagnostics.observe_folder_error(id, Some(error));
                 }
             }
-            node.log(result);
+            node.log(result.map(|_| ()));
         });
     }
 
@@ -1147,14 +1200,16 @@ impl Node {
         expected: Option<PeerId>,
         utp_only: bool,
         tracker_seen: Option<Instant>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
                     if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
                     {
                         match self.connect_tunnel(stream.into(), &folder, expected) {
-                            Ok(tunnel) => return self.sync_session(tunnel, folder, false),
+                            Ok(tunnel) => {
+                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                            }
                             Err(error) => self.log(Err(error)),
                         }
                     }
@@ -1170,7 +1225,9 @@ impl Node {
                 for address in addresses {
                     if let Ok(stream) = endpoint.connect(address) {
                         match self.connect_tunnel(Stream::Utp(stream, address), &folder, expected) {
-                            Ok(tunnel) => return self.sync_session(tunnel, folder, false),
+                            Ok(tunnel) => {
+                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                            }
                             Err(error) => self.log(Err(error)),
                         }
                     }
@@ -1191,7 +1248,7 @@ impl Node {
             for client in clients {
                 if let Ok(stream) = client.connect(remote) {
                     let tunnel = self.connect_tunnel(stream, &folder, expected)?;
-                    return self.sync_session(tunnel, folder, false);
+                    return self.sync_session(tunnel, folder, false).map(|()| true);
                 }
             }
         }
@@ -1216,7 +1273,7 @@ impl Node {
                 self.diagnostics.observe_folder_error(id, Some(&error));
             }
         }
-        Ok(())
+        Ok(active)
     }
 
     fn connect_tunnel(
@@ -2814,6 +2871,27 @@ mod management_io_tests {
         assert!(ManagementSlot::claim(&in_flight).is_none());
         slots.pop();
         assert!(ManagementSlot::claim(&in_flight).is_some());
+    }
+
+    #[test]
+    fn failed_contacts_back_off_from_completion_and_success_resets() {
+        let mut now = Instant::now();
+        let mut attempt = ContactAttempt::new(now);
+        assert!(!attempt.waiting(now));
+        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+            // A connection may take longer than its retry delay; wait after
+            // completion rather than spending the interval in the handshake.
+            now += Duration::from_secs(70);
+            attempt.finish(now, false);
+            let due = now + Duration::from_secs(seconds);
+            assert!(attempt.waiting(due - Duration::from_millis(1)));
+            assert!(!attempt.waiting(due));
+            now = due;
+        }
+        attempt.finish(now, true);
+        assert!(!attempt.waiting(now));
+        attempt.finish(now, false);
+        assert_eq!(attempt.retry_at, Some(now + Duration::from_secs(2)));
     }
 
     #[test]

@@ -573,7 +573,7 @@ class ServicePersistenceTests(DaemonTestCase):
         target.stop()
         self.assertEqual(self.assert_advanced_member_disk(target, mid, denied=False), stored_identity)
 
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_member_denial_survives_restart(self):
         owner, target, oid, mid, member = self.join_advanced_reader()
         identity = target.http("GET", "client")["peerid"]

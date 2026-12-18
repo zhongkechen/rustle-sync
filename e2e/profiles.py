@@ -63,7 +63,7 @@ CATALOG = (
       for role in ("target", "peer")),
     Case("advanced-target-denies", "v3", "membership", "target", mode="deny"),
     # The member persists only a denial authenticated by the owner.
-    Case("advanced-peer-denies", "rustle", "membership", "peer", mode="deny"),
+    Case("advanced-peer-denies", "v3", "membership", "peer", mode="deny"),
     *(Case(name, tier, "contract") for name, (tier, _) in CONTRACTS.items()),
 )
 

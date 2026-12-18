@@ -31,9 +31,10 @@ class E2EProfileTests(unittest.TestCase):
             {case.name for case in profiles.select_cases(name)}
             for name in ("v2", "v3", "rustle")
         ]
-        self.assertEqual((len(baseline), len(extended), len(full)), (22, 28, 29))
+        self.assertEqual((len(baseline), len(extended), len(full)), (22, 29, 29))
         self.assertEqual(len(profiles.CATALOG), len(full))
-        self.assertTrue(baseline < extended < full)
+        self.assertLess(baseline, extended)
+        self.assertEqual(extended, full)
         self.assertEqual(profiles.select_cases("rustle"), profiles.select_cases("all"))
         self.assertEqual({case.tier for case in profiles.select_cases("v2")}, {"v2"})
         self.assertEqual({case.tier for case in profiles.select_cases("v3")}, {"v2", "v3"})
