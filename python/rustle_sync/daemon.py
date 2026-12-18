@@ -1533,11 +1533,6 @@ class Node:
             item = items[0]
             if not folder.visible(item.path):
                 raise ManagementError("The destination is excluded from synchronization", status=409)
-            previous = folder.records.get(folder.wire_path(item.path))
-            main = folder.logical_main(previous.entry[b"main"]) if previous is not None else {}
-            if (main.get(b"state") == 2 and main.get(b"owner") != folder.peer_id
-                    and main.get(b"size") == item.stamp[2] == 0 and main.get(b"perm") == item.mode):
-                raise ManagementError("The remote deletion marker takes precedence for this empty file", status=409)
             target = destination(root, item.path)
             expected = disk_stamp(target)
             if expected is not None and (len(expected) != 5 or not replace):
