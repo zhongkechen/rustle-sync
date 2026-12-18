@@ -281,6 +281,11 @@ mod platform {
                 continue;
             }
             let path = CStr::from_ptr(raw).to_bytes();
+            #[cfg(test)]
+            eprintln!(
+                "FSEvents path={:?} flags={flags:#010x}",
+                String::from_utf8_lossy(path)
+            );
             for (root, canonical) in &state.roots {
                 if relevant_fsevent(path, flags, canonical) {
                     affected.roots.insert(root.clone());
@@ -564,7 +569,7 @@ fn relevant_fsevent(path: &[u8], flags: u32, root: &[u8]) -> bool {
     if flags & FSEVENT_HISTORY_DONE != 0 {
         return false;
     }
-    if flags & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | FSEVENT_REPLACE_STREAM) != 0 {
+    if flags & (USER_DROPPED | KERNEL_DROPPED | FSEVENT_REPLACE_STREAM) != 0 {
         return true;
     }
     fn trim(mut out: &[u8]) -> &[u8] {
@@ -577,6 +582,18 @@ fn relevant_fsevent(path: &[u8], flags: u32, root: &[u8]) -> bool {
     let root = trim(root);
     if path == root {
         return true;
+    }
+    if flags & MUST_SCAN_SUBDIRS != 0 {
+        // Coalescing requests a recursive scan beneath the reported path.
+        // Only a dropped-event flag makes the rest of the stream unreliable.
+        fn contains(parent: &[u8], child: &[u8]) -> bool {
+            parent == b"/"
+                || child
+                    .strip_prefix(parent)
+                    .is_some_and(|suffix| suffix.starts_with(b"/"))
+        }
+        // An empty event path cannot identify the affected subtree.
+        return path.is_empty() || contains(root, path) || contains(path, root);
     }
     let relative = if root == b"/" {
         path.strip_prefix(b"/")
@@ -639,6 +656,23 @@ mod tests {
             0,
             b"/"
         ));
+    }
+
+    #[test]
+    fn coalesced_fsevents_scan_only_intersecting_roots_unless_events_were_dropped() {
+        let share = b"/private/tmp/share";
+        let sibling = b"/private/tmp/sibling";
+        let nested = b"/private/tmp/share/nested";
+        assert!(relevant_fsevent(nested, 0x1, share));
+        assert!(!relevant_fsevent(nested, 0x1, sibling));
+        assert!(!relevant_fsevent(b"/private/tmp/share-other", 0x1, share));
+        for root in [share.as_slice(), sibling.as_slice()] {
+            assert!(relevant_fsevent(b"/private/tmp/", 0x1, root));
+            assert!(relevant_fsevent(b"/", 0x1, root));
+            assert!(relevant_fsevent(b"", 0x1, root));
+            assert!(relevant_fsevent(nested, 0x1 | 0x2, root));
+            assert!(relevant_fsevent(nested, 0x1 | 0x4, root));
+        }
     }
 
     #[cfg(target_os = "macos")]
