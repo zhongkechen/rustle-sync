@@ -70,6 +70,22 @@ class ClosedGrantCutoffTests(unittest.TestCase):
                 self.assertEqual(verdict.value, expected)
 
 
+    def test_applicant_decision_policy_vectors(self):
+        from rustle_sync.advanced_pq_invitation import classify_applicant_decision
+
+        vectors = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-enrollment-decisions.json"
+        for name, phase, approve, live, matches, ed, pq, expected in json.loads(
+            vectors.read_text(encoding="utf-8")
+        ):
+            with self.subTest(case=name):
+                state = Invitation(Phase(phase), snapshot(1) if phase != "unused" else None)
+                result = classify_applicant_decision(
+                    state, approve=approve, live_request=live, statement_matches=matches,
+                    ed25519_verified=ed, ml_dsa_65_verified=pq,
+                )
+                self.assertEqual(result.value, expected)
+
+
 class InvitationRecordTests(unittest.TestCase):
     def test_guarded_reservation_survives_contention_rollback_and_reopen(self):
         from concurrent.futures import ThreadPoolExecutor

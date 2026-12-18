@@ -557,22 +557,31 @@ class Tunnel:
     def message(self, channel, value):
         self.mux(3, channel, frame(value))
 
-    def raw_record(self, channel):
+    def raw_record(self, channel, *, deadline=None, strict=False):
         buf = self.substream_buffer(channel)
-        deadline = time.monotonic() + OPERATION_TIMEOUT
+        if deadline is None:
+            deadline = time.monotonic() + OPERATION_TIMEOUT
         while len(buf) < 4 or len(buf) < 4 + uint(buf[:4]):
-            self.append_substream(buf, self.receive(channel, 3, deadline=deadline))
+            if strict:
+                op, source, payload = self.read_frame(deadline=deadline)
+                if op != 3 or source != channel:
+                    raise ValueError("Unexpected invitation substream record")
+            else:
+                payload = self.receive(channel, 3, deadline=deadline)
+            self.append_substream(buf, payload)
             if len(buf) > MAX_RECORD + 4 or (len(buf) >= 4 and uint(buf[:4]) > MAX_RECORD):
                 raise ValueError("Invalid record length")
         end = 4 + uint(buf[:4])
+        if strict and len(buf) != end:
+            raise ValueError("Unexpected trailing invitation record")
         raw = bytes(buf[4:end])
         del buf[:end]
         if not buf:
             self.pending.pop(channel, None)
         return raw
 
-    def record(self, channel):
-        return decode_record(self.raw_record(channel))
+    def record(self, channel, **options):
+        return decode_record(self.raw_record(channel, **options))
 
     def expect(self, channel, name):
         for _ in range(32):

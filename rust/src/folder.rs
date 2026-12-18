@@ -1538,6 +1538,32 @@ impl Folder {
         Ok(consumed)
     }
 
+    pub(crate) fn restore_indexed_parent_mtime(&self, child: &[Vec<u8>]) -> Result<()> {
+        if child.len() < 2 || self.key.can_write() {
+            return Ok(());
+        }
+        let path = child[..child.len() - 1].to_vec();
+        let index = self.index.lock().unwrap();
+        let wire = self.key.wire_path(&path);
+        let Some(record) = index.entries.get(&wire) else {
+            return Ok(());
+        };
+        let logical = self.key.logical(record.entry.field("main")?)?;
+        if logical.num("type")? != 2 || logical.num("state")? != 1 {
+            return Ok(());
+        }
+        let Some(prior) = record.stamp else {
+            return Ok(());
+        };
+        let (parent, name) = self.parent(&path, false)?;
+        let directory = parent.child(name, false)?;
+        let actual = stamp(&directory.0.metadata()?);
+        if (prior.dev, prior.ino) == (actual.dev, actual.ino) {
+            modification_time(&directory.0, &logical)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn reset_directory_time(&self, entry: &Value) -> Result<()> {
         let index = self.index.lock().unwrap();
         let wire = entry_path(entry, &self.key)?;

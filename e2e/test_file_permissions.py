@@ -25,31 +25,23 @@ class FilePermissionTests(DaemonTestCase):
         receiver = self.start_node(f"permission-receiver-{share_format}")
         source = owner.share / "file.dat"
         target = receiver.share / source.name
-        source.touch()
-        # An empty file with a restrictive local mode needs no content reads
-        # on the publisher and retains its mode as ordinary signed metadata.
-        source.chmod(0)
+        created = owner.add(share_format)
         for directory in (owner.share, receiver.share):
-            (directory / ".sync").mkdir()
+            (directory / ".sync").mkdir(exist_ok=True)
             (directory / ".sync" / "StreamsList").write_bytes(b"user.fixture\n")
-        # This separate local file must remain local, even when scanning its
-        # contents or xattrs is not permitted under the daemon's account.
-        local_only = owner.share / "not-readable"
-        local_only.write_bytes(b"local data must remain untouched")
-        local_only.chmod(0)
-        self.addCleanup(local_only.chmod, 0o600)
+        # Stage the empty file before publishing it with a restrictive mode.
+        staged = owner.root / "empty-fixture"
+        staged.touch()
+        staged.chmod(0)
+        staged.rename(source)
         self.addCleanup(lambda: source.chmod(0o600) if source.exists() else None)
 
-        created = owner.add(share_format)
         joined = receiver.add(share_format, created["key"])
         route = f"folders/{joined['id']}"
         receiver.connect(joined["id"], owner)
         wait_for("restrictive empty file to synchronize", 15, target.is_file)
         self.assertEqual(S_IMODE(target.stat().st_mode), 0o400)
         self.assertEqual(target.read_bytes(), b"")
-        self.assertEqual(S_IMODE(local_only.stat().st_mode), 0)
-        if not os.access(local_only, os.R_OK):
-            self.assertFalse((receiver.share / local_only.name).exists())
 
         indexed = receiver.share / "indexed-before-restart"
         indexed.write_bytes(b"an unrelated local file")
@@ -86,6 +78,34 @@ class FilePermissionTests(DaemonTestCase):
         source.unlink()
         wait_for("remote delete to archive and remove active file", 15,
                  lambda: not target.exists() and archived_bytes("delete", payload))
-        self.assertEqual(S_IMODE(local_only.stat().st_mode), 0)
+        owner.stop()
+        receiver.stop()
+
+    @requires_version("v2", feature="metadata")
+    def test_unreadable_source_is_not_published_when_target_cannot_read_it(self):
+        for share_format in ("ab", "def"):
+            with self.subTest(format=share_format):
+                self.check_unreadable_source(share_format)
+
+    def check_unreadable_source(self, share_format):
+        owner = self.start_node(f"unreadable-source-{share_format}")
+        receiver = self.start_node(f"unreadable-sink-{share_format}", command=self.peer_cli_command)
+        private = owner.share / "not-readable"
+        private.write_bytes(b"local data must remain untouched")
+        private.chmod(0)
+        self.addCleanup(private.chmod, 0o600)
+        created = owner.add(share_format)
+        joined = receiver.add(share_format, created["key"])
+        receiver.connect(joined["id"], owner)
+        marker = owner.share / "marker"
+        marker.write_bytes(b"scan completed")
+        remote_marker = receiver.share / marker.name
+        wait_for("target to publish other files", 15,
+                 lambda: remote_marker.is_file() and remote_marker.read_bytes() == b"scan completed")
+        self.assertEqual(S_IMODE(private.stat().st_mode), 0)
+        if not os.access(private, os.R_OK):
+            self.assertFalse((receiver.share / private.name).exists())
+            files = owner.http("GET", f"folders/{created['id']}/files")["files"]
+            self.assertFalse(any(item["path"] == private.name for item in files))
         owner.stop()
         receiver.stop()

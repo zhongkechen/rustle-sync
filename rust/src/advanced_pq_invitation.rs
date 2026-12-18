@@ -68,6 +68,45 @@ pub fn owner_decision(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApplicantDecision {
+    NoDecision,
+    Reject,
+    CheckApproval,
+    StageDenial,
+}
+
+/// Classify downstream work, not verify signatures or update state.
+/// The caller must match every bound field and verify both signatures on
+/// the same canonical statement under the pinned authority keys. This policy
+/// is not wired to a daemon and never grants access or consumes a secret.
+/// An approval still needs credential, ACL and checkpoint checks.
+pub fn classify_applicant_decision(
+    state: &Invitation,
+    approve: Option<bool>,
+    live_request: bool,
+    statement_matches: bool,
+    ed25519_verified: bool,
+    ml_dsa_65_verified: bool,
+) -> ApplicantDecision {
+    let Some(approve) = approve else {
+        return ApplicantDecision::NoDecision;
+    };
+    if !(matches!(state, Invitation::Pending(_))
+        && live_request
+        && statement_matches
+        && ed25519_verified
+        && ml_dsa_65_verified)
+    {
+        return ApplicantDecision::Reject;
+    }
+    if approve {
+        ApplicantDecision::CheckApproval
+    } else {
+        ApplicantDecision::StageDenial
+    }
+}
+
 /// Stage a conditional update; false means re-read and reclassify.
 /// The caller verifies both records, the transition, and the immutable
 /// share identity under the share lock. The caller also owns the transaction

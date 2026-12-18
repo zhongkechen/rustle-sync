@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::management_http::{Header, Method, Request, Response};
 use anyhow::{ensure, Context, Result};
 use data_encoding::BASE64;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tiny_http::{Header, Method, Request, Response};
 
 use crate::crypto::{random, ShareKey};
 

@@ -6,12 +6,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 
+use crate::management_http::Method;
 use anyhow::{ensure, Context, Result};
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::SigningKey;
 use openssl::{pkey::PKey, rsa::Rsa};
 use serde_json::{json, Value as Json};
-use tiny_http::Method;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value};
 use crate::crypto::{random, ShareKey};

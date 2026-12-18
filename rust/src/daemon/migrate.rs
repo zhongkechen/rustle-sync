@@ -44,6 +44,13 @@ pub struct Migration {
     dry_run: bool,
 }
 
+impl Migration {
+    /// Whether the migration only previews the import without publishing it.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+}
+
 /// Validate source state and persist a new, paused Rust daemon state directory.
 pub fn migrate_state(options: Migration) -> Result<Report> {
     let source = options.source.canonicalize()?;

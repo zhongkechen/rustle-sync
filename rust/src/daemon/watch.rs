@@ -147,7 +147,8 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::collections::BTreeSet;
+    use super::{relevant_fsevent, FseventPending};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{c_void, CStr};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
@@ -155,8 +156,6 @@ mod platform {
     use std::ptr;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
-
-    use super::relevant_fsevent;
 
     type CFAllocatorRef = *const c_void;
     type CFTypeRef = *const c_void;
@@ -237,6 +236,8 @@ mod platform {
         ) -> FSEventStreamRef;
         fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueue);
         fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        #[cfg(test)]
+        fn FSEventStreamFlushSync(stream_ref: FSEventStreamRef);
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
@@ -248,8 +249,8 @@ mod platform {
     }
 
     struct CallbackState {
-        roots: Vec<Vec<u8>>,
-        signal: Arc<(Mutex<bool>, Condvar)>,
+        roots: Vec<(PathBuf, Vec<u8>)>,
+        signal: Arc<(Mutex<FseventPending>, Condvar)>,
     }
 
     unsafe extern "C" fn release_state(info: *const c_void) {
@@ -271,23 +272,32 @@ mod platform {
         }
         let state = &*(client_callback_info as *const CallbackState);
         let paths = event_paths as *const *const libc::c_char;
-        let mut relevant = false;
+        let mut affected = FseventPending::default();
         for index in 0..num_events {
+            let flags = *event_flags.add(index);
+            affected.record_flags(flags);
             let raw = *paths.add(index);
             if raw.is_null() {
                 continue;
             }
             let path = CStr::from_ptr(raw).to_bytes();
-            let flags = *event_flags.add(index);
-            if relevant_fsevent(path, flags, &state.roots) {
-                relevant = true;
-                break;
+            for (root, canonical) in &state.roots {
+                if relevant_fsevent(path, flags, canonical) {
+                    affected.roots.insert(root.clone());
+                }
             }
         }
-        if relevant {
+        if affected.replace_stream {
+            // Wake the daemon once, even when a lifecycle record has no usable path.
+            affected
+                .roots
+                .extend(state.roots.iter().map(|(root, _)| root.clone()));
+        }
+        if affected.replace_stream || !affected.roots.is_empty() {
             let (lock, condvar) = &*state.signal;
             if let Ok(mut dirty) = lock.lock() {
-                *dirty = true;
+                dirty.roots.extend(affected.roots);
+                dirty.replace_stream |= affected.replace_stream;
                 condvar.notify_one();
             }
         }
@@ -296,8 +306,8 @@ mod platform {
     pub(super) struct Watch {
         queue: DispatchQueue,
         stream: FSEventStreamRef,
-        roots: BTreeSet<PathBuf>,
-        signal: Arc<(Mutex<bool>, Condvar)>,
+        roots: BTreeMap<PathBuf, PathBuf>,
+        signal: Arc<(Mutex<FseventPending>, Condvar)>,
     }
 
     impl Watch {
@@ -311,8 +321,8 @@ mod platform {
             Some(Self {
                 queue,
                 stream: ptr::null_mut(),
-                roots: BTreeSet::new(),
-                signal: Arc::new((Mutex::new(false), Condvar::new())),
+                roots: BTreeMap::new(),
+                signal: Arc::new((Mutex::new(FseventPending::default()), Condvar::new())),
             })
         }
 
@@ -329,12 +339,23 @@ mod platform {
         }
 
         pub(super) fn refresh(&mut self, roots: BTreeSet<PathBuf>) {
-            let resolved: BTreeSet<PathBuf> = roots
+            let resolved: BTreeMap<_, _> = roots
                 .into_iter()
-                .filter_map(|path| fs::canonicalize(&path).ok())
-                .filter(|path| path.is_dir())
+                .filter_map(|path| {
+                    let canonical = fs::canonicalize(&path).ok()?;
+                    canonical.is_dir().then_some((path, canonical))
+                })
                 .collect();
-            if resolved == self.roots && (!self.stream.is_null() || self.roots.is_empty()) {
+            let replace_stream = self
+                .signal
+                .0
+                .lock()
+                .map(|mut pending| pending.take_stream_replacement())
+                .unwrap_or(false);
+            if !replace_stream
+                && resolved == self.roots
+                && (!self.stream.is_null() || self.roots.is_empty())
+            {
                 return;
             }
             self.stop_stream();
@@ -342,13 +363,10 @@ mod platform {
             if self.roots.is_empty() {
                 return;
             }
-            let root_bytes: Vec<Vec<u8>> = self
-                .roots
-                .iter()
-                .map(|path| path.as_os_str().as_bytes().to_vec())
-                .collect();
-            let mut cf_strings = Vec::with_capacity(root_bytes.len());
-            for raw in &root_bytes {
+            let canonical: BTreeSet<_> = self.roots.values().collect();
+            let mut cf_strings = Vec::with_capacity(canonical.len());
+            for path in canonical {
+                let raw = path.as_os_str().as_bytes();
                 // SAFETY: raw points to valid UTF-8/path bytes for the duration of the call.
                 let cf = unsafe {
                     CFStringCreateWithBytes(
@@ -382,7 +400,11 @@ mod platform {
                 return;
             }
             let state = Box::into_raw(Box::new(CallbackState {
-                roots: root_bytes,
+                roots: self
+                    .roots
+                    .iter()
+                    .map(|(root, path)| (root.clone(), path.as_os_str().as_bytes().to_vec()))
+                    .collect(),
                 signal: Arc::clone(&self.signal),
             }));
             let mut context = FSEventStreamContext {
@@ -421,20 +443,29 @@ mod platform {
                 }
             }
             self.stream = stream;
+            // SINCE_NOW does not replay writes made during stream replacement.
+            let (lock, condvar) = &*self.signal;
+            if let Ok(mut pending) = lock.lock() {
+                pending.roots.extend(self.roots.keys().cloned());
+                condvar.notify_one();
+            }
         }
 
-        pub(super) fn wait(&mut self, timeout: Duration) -> bool {
+        #[cfg(test)]
+        pub(super) fn flush_test_events(&self) {
+            assert!(!self.stream.is_null(), "FSEvents stream did not start");
+            // SAFETY: the stream is started and this test runs off its callback queue,
+            // without holding the pending-events mutex.
+            unsafe { FSEventStreamFlushSync(self.stream) };
+        }
+
+        pub(super) fn wait(&mut self, timeout: Duration) -> Option<BTreeSet<PathBuf>> {
             let (lock, condvar) = &*self.signal;
-            let Ok(guard) = lock.lock() else {
-                return false;
-            };
-            let (mut guard, _) = match condvar.wait_timeout_while(guard, timeout, |dirty| !*dirty) {
-                Ok(result) => result,
-                Err(_) => return false,
-            };
-            let changed = *guard;
-            *guard = false;
-            changed
+            let guard = lock.lock().ok()?;
+            let (mut guard, _) = condvar
+                .wait_timeout_while(guard, timeout, |dirty| dirty.roots.is_empty())
+                .ok()?;
+            guard.take_scan()
         }
     }
 
@@ -482,27 +513,58 @@ impl Watch {
         self.0.refresh(roots);
     }
 
-    pub(super) fn wait(&mut self, timeout: Duration) -> bool {
-        self.0.wait(timeout)
+    /// None means no notification; an inner None requests a full scan.
+    pub(super) fn wait(&mut self, timeout: Duration) -> Option<Option<BTreeSet<PathBuf>>> {
+        #[cfg(target_os = "macos")]
+        {
+            self.0.wait(timeout).map(Some)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.0.wait(timeout).then_some(None)
+        }
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn relevant_fsevent(path: &[u8], flags: u32, roots: &[Vec<u8>]) -> bool {
+#[derive(Default)]
+struct FseventPending {
+    roots: BTreeSet<PathBuf>,
+    replace_stream: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl FseventPending {
+    fn record_flags(&mut self, flags: u32) {
+        if flags & FSEVENT_HISTORY_DONE == 0 && flags & FSEVENT_REPLACE_STREAM != 0 {
+            // A replacement or remount can keep exactly the same canonical path.
+            self.replace_stream = true;
+        }
+    }
+
+    fn take_scan(&mut self) -> Option<BTreeSet<PathBuf>> {
+        (!self.roots.is_empty()).then(|| std::mem::take(&mut self.roots))
+    }
+
+    fn take_stream_replacement(&mut self) -> bool {
+        std::mem::take(&mut self.replace_stream)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const FSEVENT_HISTORY_DONE: u32 = 0x0000_0010;
+#[cfg(any(target_os = "macos", test))]
+const FSEVENT_REPLACE_STREAM: u32 = 0x0000_0020 | 0x0000_0040 | 0x0000_0080; // RootChanged | Mount | Unmount
+
+#[cfg(any(target_os = "macos", test))]
+fn relevant_fsevent(path: &[u8], flags: u32, root: &[u8]) -> bool {
     const MUST_SCAN_SUBDIRS: u32 = 0x0000_0001;
     const USER_DROPPED: u32 = 0x0000_0002;
     const KERNEL_DROPPED: u32 = 0x0000_0004;
-    const HISTORY_DONE: u32 = 0x0000_0010;
-    const ROOT_CHANGED: u32 = 0x0000_0020;
-    const MOUNT: u32 = 0x0000_0040;
-    const UNMOUNT: u32 = 0x0000_0080;
-
-    if flags & HISTORY_DONE != 0 {
+    if flags & FSEVENT_HISTORY_DONE != 0 {
         return false;
     }
-    if flags & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT)
-        != 0
-    {
+    if flags & (MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED | FSEVENT_REPLACE_STREAM) != 0 {
         return true;
     }
     fn trim(mut out: &[u8]) -> &[u8] {
@@ -512,31 +574,24 @@ fn relevant_fsevent(path: &[u8], flags: u32, roots: &[Vec<u8>]) -> bool {
         out
     }
     let path = trim(path);
-    for root in roots {
-        let root = trim(root);
-        if path == root {
-            return true;
-        }
-        let Some(relative) = path
-            .strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix(b"/"))
-        else {
-            continue;
-        };
-        if relative == b".sync"
-            || relative == b".sync/IgnoreList"
-            || relative == b".sync/StreamsList"
-        {
-            return true;
-        }
-        if relative.starts_with(b".sync/") {
-            continue;
-        }
-        if relative.split(|&byte| byte == b'/').all(visible_name) {
-            return true;
-        }
+    let root = trim(root);
+    if path == root {
+        return true;
     }
-    false
+    let relative = if root == b"/" {
+        path.strip_prefix(b"/")
+    } else {
+        path.strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix(b"/"))
+    };
+    let Some(relative) = relative else {
+        return false;
+    };
+    match relative {
+        b".sync" | b".sync/IgnoreList" | b".sync/StreamsList" => true,
+        _ if relative.starts_with(b".sync/") => false,
+        _ => relative.split(|&byte| byte == b'/').all(visible_name),
+    }
 }
 
 #[cfg(test)]
@@ -544,9 +599,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn root_lifecycle_notifications_survive_pending_scan_drain() {
+        let root = PathBuf::from("/private/tmp/share");
+        for flag in [0x20, 0x40, 0x80] {
+            let mut pending = FseventPending::default();
+            pending.roots.insert(root.clone());
+            pending.record_flags(flag);
+            assert_eq!(pending.take_scan(), Some(BTreeSet::from([root.clone()])));
+            assert!(pending.take_stream_replacement());
+            assert!(!pending.take_stream_replacement());
+        }
+        let mut pending = FseventPending::default();
+        for flag in [0, 0x1, 0x2, 0x4, FSEVENT_HISTORY_DONE | 0x20] {
+            pending.record_flags(flag);
+            assert!(!pending.take_stream_replacement());
+        }
+    }
+
+    #[test]
     fn fsevent_filter_matches_visible_and_rule_files() {
-        let roots = vec![b"/private/tmp/share".to_vec()];
-        let hit = |path: &[u8], flags: u32| relevant_fsevent(path, flags, &roots);
+        let hit = |path: &[u8], flags: u32| relevant_fsevent(path, flags, b"/private/tmp/share");
         assert!(hit(b"/private/tmp/share/hello.txt", 0));
         assert!(hit(b"/private/tmp/share/nested/file.txt", 0));
         assert!(hit(b"/private/tmp/share/.sync", 0));
@@ -557,6 +629,16 @@ mod tests {
         assert!(!hit(b"/private/tmp/other/hello.txt", 0));
         assert!(!hit(b"/private/tmp/share/hello.txt", 0x0000_0010));
         assert!(hit(b"/private/tmp/other", 0x0000_0020));
+        assert!(!relevant_fsevent(
+            b"/private/tmp/share/nested/file.txt",
+            0,
+            b"/private/tmp/share-sibling"
+        ));
+        assert!(relevant_fsevent(
+            b"/private/tmp/share/nested/file.txt",
+            0,
+            b"/"
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -565,29 +647,55 @@ mod tests {
         use std::fs;
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("share");
-        fs::create_dir_all(&root).expect("mkdir");
+        let ignore_list = root.join(".sync/IgnoreList");
+        fs::create_dir_all(ignore_list.parent().unwrap()).expect("sync dir");
+        fs::write(&ignore_list, b"").expect("initial ignore list");
         let mut watch = Watch::new().expect("macOS FSEvents watcher");
         let mut roots = BTreeSet::new();
         roots.insert(root.clone());
+        let sibling = tmp.path().join("sibling");
+        fs::create_dir_all(&sibling).expect("mkdir sibling");
+        roots.insert(sibling.clone());
         watch.refresh(roots);
+        // Deliver any startup events before discarding the all-root reconciliation.
+        // A zero-duration wait alone drains the Rust queue, not the OS event stream.
+        watch.0.flush_test_events();
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            Some(Some(BTreeSet::from([root.clone(), sibling.clone()]))),
+            "FSEvents did not reconcile both registered roots"
+        );
 
         let file = root.join("nested").join("hello.txt");
         fs::create_dir_all(file.parent().unwrap()).expect("nested");
         fs::write(&file, b"hello macos").expect("write");
         let mut seen = false;
+        let mut other_batches = Vec::new();
         for _ in 0..20 {
-            if watch.wait(Duration::from_millis(200)) {
-                seen = true;
-                break;
+            if let Some(Some(paths)) = watch.wait(Duration::from_millis(200)) {
+                if paths.contains(&root) && !paths.contains(&sibling) {
+                    seen = true;
+                    break;
+                }
+                other_batches.push(paths);
             }
         }
-        assert!(seen, "FSEvents did not notify for nested file creation");
+        assert!(
+            seen,
+            "FSEvents did not notify only the changed root for nested file creation; other batches: {other_batches:?}"
+        );
 
-        fs::create_dir_all(root.join(".sync")).expect("sync dir");
-        fs::write(root.join(".sync/IgnoreList"), b"*.tmp\n").expect("ignore list");
+        // Finish delivering events from the first write before testing the rule file;
+        // a late callback for hello.txt must not satisfy the IgnoreList assertion.
+        watch.0.flush_test_events();
+        let _ = watch.wait(Duration::ZERO);
+        fs::write(&ignore_list, b"*.tmp\n").expect("update ignore list");
         let mut seen_rules = false;
         for _ in 0..20 {
-            if watch.wait(Duration::from_millis(200)) {
+            if watch
+                .wait(Duration::from_millis(200))
+                .is_some_and(|roots| roots.is_some_and(|paths| paths.contains(&root)))
+            {
                 seen_rules = true;
                 break;
             }

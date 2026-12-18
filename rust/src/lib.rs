@@ -16,6 +16,7 @@ pub mod hub;
 mod hub_io;
 mod lan;
 mod links;
+mod management_http;
 mod peer;
 mod rate;
 mod relay;

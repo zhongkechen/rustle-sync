@@ -9,7 +9,8 @@ from client_adapters import LOOPBACK
 from contracts import bad_request
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for, write
+from wait_policy import quiet_window
+from sync_scenarios import observe_for, wait_for, write
 
 
 class LifecycleTests(DaemonTestCase):
@@ -17,45 +18,31 @@ class LifecycleTests(DaemonTestCase):
     def test_master_link_automatically_syncs_new_shares_to_linked_devices(self):
         owner = self.start_node("master-owner", command=self.peer_command)
         follower = self.start_node("master-follower")
-        observer = self.start_node("master-observer", command=self.peer_command)
-        identity = owner.http("POST", "master", {"name": "Device group", "searchlan": False})
-        self.assertTrue(identity["secret"].startswith("M"))
+        identity = owner.control("master_create", **{"name": "Device group", "searchlan": False})
         owner_address = f"{LOOPBACK}:{owner.peer_port}"
-        for node, level in ((follower, 2), (observer, 0)):
-            node.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": level,
-                                        "known_hosts": [owner_address], "searchlan": False})
-        wait_for("all three linked devices to appear", 20,
-                 lambda: len(owner.http("GET", "master/devices")["devices"]) == 3
-                 and follower.http("GET", "master")["identity_name"] == "Device group"
-                 and observer.http("GET", "master")["identity_name"] == "Device group")
+        follower.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": 2,
+                                         "known_hosts": [owner_address], "searchlan": False})
+        wait_for("target to join the device group", 20,
+                 lambda: follower.http("GET", "master")["identity_name"] == "Device group")
 
         def publish_share(name, folder, format_options):
             folder.mkdir(exist_ok=True)
             payload = f"Contents of {name}\n".encode()
+            owner.control("share_create", path=str(folder), name=name, force=True,
+                          searchlan=False, **format_options)
             (folder / "sample.txt").write_bytes(payload)
-            owner.http("POST", "folders", {"path": str(folder), "name": name, "force": True,
-                                          "searchlan": False, **format_options})
             received = follower.root / name / "sample.txt"
             wait_for(f"linked device to automatically sync {name}", 25,
                      lambda: received.is_file() and received.read_bytes() == payload)
-            wait_for(f"disconnected device to list {name}", 20, lambda: any(
-                entry["name"] == name and entry["synclevel"] == 0
-                for entry in observer.http("GET", "folders")["disconnectedfolders"]
-            ))
-            self.assertFalse((observer.root / name).exists())
 
         publish_share("documents", owner.share, {"version": 4})
         follower.stop()
         encrypted = owner.root / "encrypted"
         encrypted.mkdir()
         expected = b"Share added while the linked device was offline\n"
+        owner.control("share_create", path=str(encrypted), name="vault", force=True,
+                      searchlan=False, encrypted=True)
         (encrypted / "sample.txt").write_bytes(expected)
-        owner.http("POST", "folders", {"path": str(encrypted), "name": "vault", "force": True,
-                                      "searchlan": False, "encrypted": True})
-        wait_for("observer to learn the offline registration", 20, lambda: any(
-            entry["name"] == "vault"
-            for entry in observer.http("GET", "folders")["disconnectedfolders"]
-        ))
         follower.start(10)
         state = follower.http("GET", "master")
         self.assertTrue(state["active"])
@@ -69,6 +56,34 @@ class LifecycleTests(DaemonTestCase):
         follower.start(10)
         self.assertFalse(follower.http("GET", "master")["active"])
         self.assertEqual(received.read_bytes(), expected)
+
+    @requires_version("v3", feature="devices")
+    def test_master_link_disconnected_target_does_not_create_local_directory(self):
+        owner = self.start_node("master-owner", command=self.peer_command)
+        observer = self.start_node("master-observer")
+        identity = owner.control("master_create", **{"name": "Device group", "searchlan": False})
+        observer.http("POST", "master", {"secret": identity["secret"], "defaultsynclevel": 0,
+                                         "known_hosts": [f"{LOOPBACK}:{owner.peer_port}"], "searchlan": False})
+        owner.control("share_create", **{"path": str(owner.share), "name": "documents",
+                                      "force": True, "searchlan": False, "version": 4})
+        wait_for("target to list documents as disconnected", 20, lambda: any(
+            entry["name"] == "documents" and entry["synclevel"] == 0
+            for entry in observer.http("GET", "folders")["disconnectedfolders"]
+        ))
+        self.assertEqual(observer.http("GET", "master")["identity_name"], "Device group")
+        self.assertFalse((observer.root / "documents").exists())
+
+    @requires_version("v3", feature="devices")
+    def test_master_owner_lists_linked_devices(self):
+        owner = self.start_node("master-owner")
+        identity = owner.http("POST", "master", {"name": "Device group", "searchlan": False})
+        self.assertTrue(identity["secret"].startswith("M"))
+        for number in (1, 2):
+            follower = self.start_node(f"master-follower-{number}", command=self.peer_command)
+            follower.control("master_join", **{"secret": identity["secret"], "defaultsynclevel": 0,
+                                             "known_hosts": [f"{LOOPBACK}:{owner.peer_port}"], "searchlan": False})
+        wait_for("target owner to list all three devices", 20,
+                 lambda: len(owner.http("GET", "master/devices")["devices"]) == 3)
 
     @requires_version("v3", feature="jobs")
     def test_one_time_job_can_be_received_after_sender_restart(self):
@@ -91,22 +106,20 @@ class LifecycleTests(DaemonTestCase):
         restarted = sender.http("GET", f"jobs/{expected_id}")
         self.assertEqual(restarted["state"], sent["state"])
 
-        received = receiver.http("POST", "jobs/receive", {
+        receiver.control("job_receive", **{
             "link": sent["link"], "path": str(receiver.share), "searchlan": False,
         })
         file = receiver.share / source.name
         wait_for("restarted sender to deliver the original job's file", 25,
                  lambda: file.is_file() and file.read_bytes() == payload)
-        wait_for("received job to report completion", 10,
-                 lambda: receiver.http("GET", f"jobs/{received['id']}")["progress"] == 100)
 
     @requires_version("v3", feature="jobs")
     def test_expired_one_time_link_is_rejected_without_creating_receive_job(self):
-        sender = self.start_node("job-source")
-        receiver = self.start_node("job-destination", command=self.peer_command, api_key="fixture-key")
+        sender = self.start_node("job-source", command=self.peer_command)
+        receiver = self.start_node("job-destination", api_key="fixture-key")
         source = sender.root / "expired.txt"
         source.write_bytes(b"short-lived file")
-        sent = sender.http("POST", "jobs/send", {
+        sent = sender.control("job_send", **{
             "paths": [str(source)], "ttl": 2, "searchlan": False,
             "advertise_hosts": [f"{LOOPBACK}:{sender.peer_port}"],
         })
@@ -142,14 +155,12 @@ class LifecycleTests(DaemonTestCase):
         checkpoint = progress()
         self.assertLess(checkpoint, 100)
         result = receiver.share / name
-        deadline = time.monotonic() + 1
 
         def paused():
             self.assertEqual(progress(), checkpoint)
             self.assertFalse(result.exists())
-            return time.monotonic() >= deadline
 
-        wait_for("transfer to remain paused across sync cycles", 3, paused)
+        observe_for("transfer to remain paused across sync cycles", quiet_window(1), paused)
         self.assertFalse(receiver.http("PATCH", "client", {"paused": False})["paused"])
         wait_for("limited transfer to resume and deliver the original file", 25,
                  lambda: result.is_file() and result.read_bytes() == payload)

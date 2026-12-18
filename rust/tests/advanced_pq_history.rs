@@ -140,6 +140,35 @@ fn shared_invitation_vectors() {
 }
 
 #[test]
+fn shared_applicant_decision_policy_vectors() {
+    use rustle_sync::advanced_pq_invitation::{
+        classify_applicant_decision, ApplicantDecision, Invitation,
+    };
+    type Case = (String, String, Option<bool>, bool, bool, bool, bool, String);
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../resources/vectors/adr0005-enrollment-decisions.json"
+    ))
+    .unwrap();
+    for (name, phase, approve, live, matches, ed, pq, expected) in cases {
+        let invitation = match phase.as_str() {
+            "unused" => Invitation::Unused,
+            "pending" => Invitation::Pending(snapshot(1)),
+            "approved" => Invitation::Approved(snapshot(1)),
+            "denied" => Invitation::Denied(snapshot(1)),
+            _ => panic!("invalid invitation phase fixture"),
+        };
+        let result = classify_applicant_decision(&invitation, approve, live, matches, ed, pq);
+        let result = match result {
+            ApplicantDecision::NoDecision => "no-decision",
+            ApplicantDecision::Reject => "reject",
+            ApplicantDecision::CheckApproval => "check-approval",
+            ApplicantDecision::StageDenial => "stage-denial",
+        };
+        assert_eq!(result, expected, "{name}");
+    }
+}
+
+#[test]
 fn guarded_reservation_survives_contention_rollback_and_reopen() {
     use rusqlite::{params, Connection, TransactionBehavior};
     use rustle_sync::advanced_pq_invitation::stage_verified_record;

@@ -5,6 +5,7 @@
 import os
 import subprocess
 import sys
+from client_adapters import cli_invocation
 from hashlib import shake_256
 
 from fixtures import DaemonTestCase
@@ -18,8 +19,6 @@ class DirectCliTests(DaemonTestCase):
         server = self.start_node("bridge-peer", command=self.peer_cli_command)
         created = server.add("ab")
         (server.share / "bridge.txt").write_bytes(b"data across a process bridge")
-        wait_for("peer to index the file", 10,
-                 lambda: server.http("GET", f"folders/{created['id']}/files")["files"])
         key = self.root / "key"
         key.write_text(created["read_key"], encoding="ascii")
         key.chmod(0o600)
@@ -53,15 +52,20 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
 """, encoding="utf-8")
         docker.chmod(0o700)
         env = {**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
-        prefix = [*self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}", "--key-file", str(key)]
+        prefix = cli_invocation(self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}", "--key-file", str(key))
 
         def run(network):
             return subprocess.run([*prefix, "--docker-network", network, "list"],
                                   cwd=self.root, env=env, capture_output=True, text=True, timeout=20)
 
-        accepted = run("private-test")
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        self.assertIn("bridge.txt", accepted.stdout)
+        def listed():
+            accepted = run("private-test")
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            return "bridge.txt" in accepted.stdout
+
+        # Allow the peer's initial scan to finish, but observe readiness
+        # through the target CLI rather than the peer's own file index.
+        wait_for("file listed by the target over the internal bridge", 10, listed)
         rejected = run("public-test")
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("internal", rejected.stderr)
@@ -77,8 +81,8 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         contents = shake_256(b"one-shot CLI fixture").digest(1200 * 1024 + 29)
         source.write_bytes(contents)
         remote = "nested/跨端.bin"
-        prefix = [*self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}",
-                  "--key-file", str(key)]
+        prefix = cli_invocation(self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}",
+                  "--key-file", str(key))
 
         def call(*args):
             run = subprocess.run([*prefix, *map(str, args)], cwd=self.root, capture_output=True,

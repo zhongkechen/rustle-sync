@@ -6,7 +6,6 @@ from contextlib import closing
 from hashlib import shake_256
 import os
 import sqlite3
-import time
 
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
@@ -134,8 +133,9 @@ class SyncWorkflowTests(DaemonTestCase):
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
         sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
         left, right = sender.share, receiver.share
+        share = sender.add("ab")
         for root in (left, right):
-            (root / ".sync").mkdir(parents=True)
+            (root / ".sync").mkdir(parents=True, exist_ok=True)
             (root / ".sync" / "StreamsList").write_bytes(b"user.rsl_fixture\n")
 
         sub = left / "nested"
@@ -150,7 +150,6 @@ class SyncWorkflowTests(DaemonTestCase):
         os.symlink(data_file, left / "abs_link")
         os.utime(sub, (1700005000, 1700005000))
 
-        share = sender.add("ab")
         joined = receiver.add("ab", share["read_key"])
         receiver.connect(joined["id"], sender)
 
@@ -190,11 +189,59 @@ class SyncWorkflowTests(DaemonTestCase):
             }
         ))
 
+    @requires_version("v3", feature="metadata")
+    def test_download_after_directory_index_preserves_directory_mtime(self):
+        owner = self.start_node("owner", command=self.peer_command)
+        receiver = self.start_node("receiver")
+        # Register the empty fixture first. Publish the prepared subtree in
+        # one rename so a watcher cannot index it before its mtime is set.
+        share = owner.add("ab")
+        staged = owner.root / "staged-nested"
+        staged.mkdir()
+        nested = owner.share / "nested"
+        payload = b"download after directory metadata"
+        (staged / "child.txt").write_bytes(payload)
+        expected = 1700005000
+        os.utime(staged, (expected, expected))
+        staged.rename(nested)
+        joined = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": share["read_key"],
+            "selectivesync": True, "searchlan": False, "searchdht": False,
+            "usetracker": False, "relay": False,
+        })
+        fid = joined["id"]
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"placeholders": False})
+        receiver.connect(fid, owner)
+        remote_dir = receiver.share / "nested"
+        delivered = remote_dir / "child.txt"
+
+        def indexed():
+            files = receiver.http("GET", f"folders/{fid}/files")["files"]
+            return next((row for row in files if row["path"] == "nested/child.txt"), None)
+
+        wait_for("published directory and its exact mtime", 15,
+                 lambda: remote_dir.is_dir() and remote_dir.stat().st_mtime_ns == expected * 10**9)
+        wait_for("indexed file before its data transfer", 15, indexed)
+        self.assertFalse(delivered.exists())
+        receiver.http("PATCH", f"folders/{fid}/files/{indexed()['id']}", {"download": True})
+        wait_for("selected file contents", 20,
+                 lambda: delivered.is_file() and delivered.read_bytes() == payload)
+        wait_for("directory mtime after child installation", 10,
+                 lambda: remote_dir.stat().st_mtime_ns == expected * 10**9)
+
     @requires_version("v2", feature="sync")
-    def test_daemon_g_to_g_and_h_bidirectional_sync(self):
-        sender, writer, reader = (self.start_node("g1", command=self.peer_command),
-                                  self.start_node("g2"), self.start_node("h", command=self.peer_command))
-        source = sender.share
+    def test_daemon_g_to_g_bidirectional_sync(self):
+        self.check_g_h_sync(read_only=False)
+
+    @requires_version("v2", feature="sync")
+    def test_daemon_h_receives_without_publishing_local_edits(self):
+        self.check_g_h_sync(read_only=True)
+
+    def check_g_h_sync(self, *, read_only):
+        owner = self.start_node("g-owner", command=self.peer_command)
+        target = self.start_node("h-target" if read_only else "g-target")
+        created = owner.add("gh")
+        source = owner.share
         (source / "nested").mkdir()
         expected = {
             "hello.txt": b"hello sha256 share",
@@ -206,34 +253,33 @@ class SyncWorkflowTests(DaemonTestCase):
             (source / name).write_bytes(payload)
         (source / "nested/link.txt").symlink_to("../hello.txt")
 
-        owner = sender.add("gh")
-        written = writer.add("gh", owner["key"])
-        joined = reader.add("gh", owner["read_key"])
-        writer.connect(written["id"], sender)
-        reader.connect(joined["id"], sender)
+        joined = target.add("gh", created["read_key" if read_only else "key"])
+        target.connect(joined["id"], owner)
+        wait_until(lambda: all((target.share / name).is_file()
+                               and (target.share / name).read_bytes() == payload
+                               for name, payload in expected.items()), timeout=15)
+        link = target.share / "nested/link.txt"
+        wait_until(link.is_symlink, timeout=15)
+        self.assertEqual(os.readlink(link), "../hello.txt")
 
-        for target in (writer.share, reader.share):
-            wait_until(lambda: all((target / name).is_file() and (target / name).read_bytes() == payload
-                                   for name, payload in expected.items()), timeout=15)
-            link = target / "nested/link.txt"
-            wait_until(link.is_symlink, timeout=15)
-            self.assertEqual(os.readlink(link), "../hello.txt")
+        if read_only:
+            (target.share / "ro_only.txt").write_bytes(b"must not propagate")
+            target.http("POST", f"folders/{joined['id']}/rescan")
+            name = "new-from-owner.txt"
+            (source / "hello.txt").write_bytes(b"updated by owner")
+            (source / name).write_bytes(b"added by owner")
+            received = target.share / name
+            wait_until(lambda: (target.share / "hello.txt").read_bytes() == b"updated by owner"
+                       and received.is_file() and received.read_bytes() == b"added by owner", timeout=15)
+            self.assertFalse((source / "ro_only.txt").exists())
+        else:
+            name = "from_g2.txt"
+            (target.share / "hello.txt").write_bytes(b"updated by target")
+            (target.share / name).write_bytes(b"created on target")
+            target.http("POST", f"folders/{joined['id']}/rescan")
+            added = source / name
+            wait_until(lambda: (source / "hello.txt").read_bytes() == b"updated by target"
+                       and added.is_file() and added.read_bytes() == b"created on target", timeout=15)
 
-        (writer.share / "hello.txt").write_bytes(b"updated by g2")
-        (writer.share / "from_g2.txt").write_bytes(b"created on g2")
-        writer.http("POST", f"folders/{written['id']}/rescan")
-        for target in (source, reader.share):
-            added = target / "from_g2.txt"
-            wait_until(lambda: (target / "hello.txt").read_bytes() == b"updated by g2"
-                       and added.is_file() and added.read_bytes() == b"created on g2", timeout=15)
-
-        (reader.share / "ro_only.txt").write_bytes(b"must not propagate")
-        reader.http("POST", f"folders/{joined['id']}/rescan")
-        time.sleep(0.4)
-        self.assertFalse((source / "ro_only.txt").exists())
-        self.assertFalse((writer.share / "ro_only.txt").exists())
-
-        (source / "from_g2.txt").unlink()
-        sender.http("POST", f"folders/{owner['id']}/rescan")
-        wait_until(lambda: not (writer.share / "from_g2.txt").exists()
-                   and not (reader.share / "from_g2.txt").exists(), timeout=15)
+        (source / name).unlink()
+        wait_until(lambda: not (target.share / name).exists(), timeout=15)

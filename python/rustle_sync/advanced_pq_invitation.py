@@ -72,6 +72,33 @@ def owner_decision(state: Invitation, bound_applicant: bytes | None, *, approve:
     return Decision.DENY
 
 
+class ApplicantDecision(Enum):
+    NO_DECISION = "no-decision"
+    REJECT = "reject"
+    CHECK_APPROVAL = "check-approval"
+    STAGE_DENIAL = "stage-denial"
+
+
+def classify_applicant_decision(
+    state: Invitation, *, approve: bool | None, live_request: bool,
+    statement_matches: bool, ed25519_verified: bool, ml_dsa_65_verified: bool,
+) -> ApplicantDecision:
+    """Classify downstream work, not verify signatures or update state.
+
+    The caller must match every bound field and verify both signatures on
+    the same canonical statement under the pinned authority keys. This
+    policy is not wired to a daemon and never grants access or consumes
+    a secret. An approval still needs credential, ACL and checkpoint checks.
+    """
+    if approve is None:
+        return ApplicantDecision.NO_DECISION
+    if (state.phase is not Phase.PENDING or not isinstance(approve, bool)
+            or not all(flag is True for flag in
+                       (live_request, statement_matches, ed25519_verified, ml_dsa_65_verified))):
+        return ApplicantDecision.REJECT
+    return ApplicantDecision.CHECK_APPROVAL if approve else ApplicantDecision.STAGE_DENIAL
+
+
 def stage_verified_record(connection, folder: str, *, expected: bytes, replacement: bytes) -> bool:
     """Stage a conditional update; False means re-read and reclassify.
 

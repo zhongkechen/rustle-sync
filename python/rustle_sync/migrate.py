@@ -21,6 +21,7 @@ from .decrypt import _has_table, _index_fields, _index_main, _read_database
 from .encrypted import crypt_piece, decrypt_epieces, decrypt_manifest_main, encrypt_manifest_main, encrypted_meta_hash
 from .filesystem import destination, open_source, safe_path, safe_symlink_target
 from .index import disk_stamp
+from .jobs import MAX_SHARE_FILE_TTL
 from .peer import entry_path
 from .pieces import PieceCache, validate_metadata
 from .protocol import MAX_RECORD, StandardKey
@@ -365,6 +366,13 @@ def migrate_state(source, output, *, maps=(), configuration=None, dry_run=False)
                      if type(boot.get(option)) is int and 0 <= boot[option] < 2**31}
             if rates:
                 store.set_setting("transfer_rates", rates)
+            for name in ("folders_storage_path", "files_default_path"):
+                value = boot.get(name)
+                if isinstance(value, str) and value and "\0" not in value:
+                    store.set_setting(name, value)
+            share_ttl = boot.get("share_file_ttl")
+            if type(share_ttl) is int and 0 <= share_ttl <= MAX_SHARE_FILE_TTL:
+                store.set_setting("share_file_ttl", share_ttl)
             for config, root, db_path, key, public, verifier in plans:
                 store.put_folder(config)
                 report["folders"] += 1
