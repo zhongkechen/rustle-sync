@@ -26,7 +26,7 @@ libc = "0.2"
 num-bigint = "0.4"
 openssl = "0.10.82"
 openssl-sys = "0.9"
-rand = "0.8"
+rand = "0.10"
 roxmltree = "0.21"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "net"] }
