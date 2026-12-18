@@ -3,14 +3,13 @@
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::bencode::{bytes, decode, decode_prefix, dict, encode, frame, int, Value, MAX_RECORD};
 use crate::crypto::{crypt_piece, decrypt_piece_hashes, encrypt_piece_hashes, sha1, ShareKey};
-use crate::folder::{stamp, Pieces, Stamp};
+use crate::folder::{stamp, OpenDirectory, Pieces, Stamp};
 use crate::peer::Session;
 use crate::wire::{ChannelId, PeerId};
 
@@ -158,7 +157,7 @@ pub(crate) struct Upload {
 enum Source {
     File(File, Stamp),
     Pieces {
-        directory: PathBuf,
+        directory: OpenDirectory,
         have: Vec<bool>,
         width: usize,
         decimal: bool,
@@ -193,7 +192,7 @@ impl Upload {
     }
 
     pub(crate) fn partial(
-        directory: PathBuf,
+        directory: OpenDirectory,
         have: Vec<bool>,
         decimal: bool,
         info: Value,
@@ -246,11 +245,12 @@ impl Upload {
                 ensure!(have[index], "piece is not in the local cache");
                 let size = self.length.min(self.size - start);
                 let mut piece = vec![0; size];
-                let file = File::open(directory.join(if *decimal {
+                let name = if *decimal {
                     index.to_string()
                 } else {
                     format!("{index:08x}")
-                }))?;
+                };
+                let file = directory.open_file(name.as_bytes())?;
                 file.read_exact_at(&mut piece, 0)?;
                 let expected = &self.info.data("pieces")?[index * *width..(index + 1) * *width];
                 let matches = if *width == 32 {

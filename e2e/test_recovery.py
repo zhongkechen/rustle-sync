@@ -68,7 +68,8 @@ class PartialSourcesTests(DaemonTestCase):
             [(entry, info)] = data(node, "SELECT entry,info FROM partial_files WHERE folder=? AND path=?",
                                    (fid, name.encode()))
             signature = decode(entry)[b"sig"]
-            return node.state / "pieces" / fid / signature.hex(), decode(info)
+            self.assertFalse((node.state / "pieces").exists())
+            return node.share / ".sync" / "Parts" / signature.hex(), decode(info)
 
         # Obtain real signed partial rows through the protocol. The complete
         # publisher must be offline before the receiving node ever starts.
@@ -98,8 +99,17 @@ class PartialSourcesTests(DaemonTestCase):
             for index in range(parity, len(pieces), 2):
                 (directory / str(index)).write_bytes(pieces[index])
 
+        # Exercise the old format on a stopped, disposable target fixture.
+        # Keep the old bytes intact during the upgrade, and require the live
+        # daemon to use the verified pieces in its share-local cache.
+        legacy = even.state / "pieces" / ids[0] / first.name
+        legacy.parent.mkdir(parents=True)
+        first.rename(legacy)
         even.start(10)
         self.assertEqual(percentage(even, ids[0]), 50)
+        for i in range(0, len(pieces), 2):
+            self.assertEqual((first / str(i)).read_bytes(), pieces[i])
+            self.assertEqual((legacy / str(i)).read_bytes(), pieces[i])
         receiver = self.start_node("receiver")
         fid = receiver.add("ab", share["read_key"])["id"]
         destination = receiver.share / name

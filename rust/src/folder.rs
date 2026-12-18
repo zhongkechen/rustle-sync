@@ -1146,8 +1146,13 @@ impl Folder {
                     candidate == path && source.entry.data("sig").ok() == Some(signature)
                 })
                 .context("requested file version is unavailable")?;
+            let directory = if self.stored.is_some() {
+                self.open_shared_pieces(&hex::encode(signature), false)?
+            } else {
+                OpenDirectory::root(&source.directory)?
+            };
             return Upload::partial(
-                source.directory,
+                directory,
                 source.have,
                 self.stored.is_some(),
                 source.info,

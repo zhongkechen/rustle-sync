@@ -858,13 +858,15 @@ class PieceCacheTests(unittest.TestCase):
             data = b"x" * PIECE_SIZE + b"end"
             entry, _ = signed_file(data)
             info = metadata(data)
-            legacy = folder.cache_dir / entry[b"main"][b"hash"].hex()
+            legacy = folder.legacy_cache_dir / entry[b"main"][b"hash"].hex()
             legacy.mkdir(parents=True)
             (legacy / "0").write_bytes(data[:PIECE_SIZE])
             (legacy / "1").write_bytes(b"bad")
             (legacy / "1.partial").write_bytes(b"e")
             cached = folder.open_piece_cache(config, entry, info)
             self.assertEqual(cached.available(), {0})
+            self.assertEqual(cached.directory, share / ".sync" / "Parts" / entry[b"sig"].hex())
+            self.assertEqual((legacy / "0").read_bytes(), data[:PIECE_SIZE])
             self.assertEqual(cached.prefix(1), b"")
             self.assertTrue(cached.save(1, b"end"))
 
@@ -876,6 +878,46 @@ class PieceCacheTests(unittest.TestCase):
             self.assertEqual(next_cache.available(), set())
             self.assertFalse(folder.remote_wins(entry))
             self.assertEqual(folder.tree().entries[(NAME,)][b"sig"], next_entry[b"sig"])
+
+    def test_share_cache_restores_only_verified_legacy_pieces_and_rejects_linked_parts(self):
+        with TemporaryDirectory() as directory, ExitStack() as stack:
+            work = Path(directory)
+            share = work / "share"
+            share.mkdir()
+            store = Store(work / "state")
+            stack.callback(store.close)
+            config = FolderConfig("1", READ_KEY.decode(), "fixture", str(share))
+            store.put_folder(config)
+            data = b"x" * PIECE_SIZE + b"end"
+            entry, _ = signed_file(data)
+            info = metadata(data)
+            store.put_partial_file(config.id, entry, info)
+            legacy = store.directory / "pieces" / config.id / entry[b"sig"].hex()
+            legacy.mkdir(parents=True)
+            (legacy / "0").write_bytes(data[:PIECE_SIZE])
+            (legacy / "1").write_bytes(b"bad")
+            (legacy / "1.partial").write_bytes(b"e")
+
+            folder = Folder(config, store, PEER)
+            cached = folder.partials[(NAME,)]
+            self.assertEqual(cached.available(), {0})
+            self.assertEqual(cached.directory, share / ".sync" / "Parts" / entry[b"sig"].hex())
+            self.assertEqual(cached.verified(0), data[:PIECE_SIZE])
+            self.assertEqual(cached.prefix(1), b"")
+            self.assertEqual((legacy / "1").read_bytes(), b"bad")
+
+            cache_root = cached.directory.parent
+            original = cache_root.with_name("preserved")
+            cache_root.rename(original)
+            outside = work / "unrelated"
+            outside.mkdir()
+            cache_root.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises((OSError, ValueError)):
+                cached.save_prefix(1, b"e")
+            cached.discard()
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual((original / cached.directory.name / "0").read_bytes(), data[:PIECE_SIZE])
+
 
 
 class LanAndMultiSourceTests(unittest.TestCase):
