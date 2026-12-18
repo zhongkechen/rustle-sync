@@ -76,6 +76,8 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 使用共用入口列出用例、运行整个测试集或选择单个用例。列出用例不需要端点；运行测试时必须显式传入两个适配器。
 
+运行 E2E 用例时不要启用 `-O` 或 `PYTHONOPTIMIZE`。Python 优化模式会移除部分断言，运行器会拒绝执行用例；`--list` 仍可使用。
+
 ```sh
 python3 e2e/run.py --list
 python3 e2e/run.py --case def-read-only-peer-creates --list

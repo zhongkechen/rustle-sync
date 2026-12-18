@@ -4,6 +4,7 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from functools import wraps
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,6 +28,30 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_optimized_runner_never_executes_or_writes_a_report(self):
+        env = os.environ.copy()
+        env.pop("PYTHONOPTIMIZE", None)
+        script = str(DIR / "run.py")
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "results.json"
+            report.write_text("existing report")
+            args = ["--profile", "v2", "--report-json", str(report)]
+            for flags, overrides in ((["-O"], {}), ([], {"PYTHONOPTIMIZE": "1"})):
+                with self.subTest(flags=flags, overrides=overrides):
+                    run = subprocess.run([sys.executable, *flags, script, *args],
+                                         env={**env, **overrides}, capture_output=True,
+                                         text=True, timeout=20, check=False)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("E2E execution requires Python assertions", run.stderr)
+                    self.assertEqual(report.read_text(), "existing report")
+            normal = subprocess.run([sys.executable, script, *args], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertIn("--target-adapter is required to run tests", normal.stderr)
+        listed = subprocess.run([sys.executable, "-O", script, "--profile", "v2", "--list"],
+                                env=env, capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("def-read-only-peer-creates", listed.stdout.splitlines())
+
     def test_discovery_reports_import_errors_before_walking_suite(self):
         with patch("run.unittest.TestLoader") as loader:
             loader.return_value.errors = ["Failed to import test module: broken_browser"]

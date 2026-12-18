@@ -80,6 +80,8 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B his
 Use the shared runner to list cases, run the full suite, or select a single
 case. Listing does not require endpoints; execution requires two explicit adapters.
 
+Run E2E tests without `-O` or `PYTHONOPTIMIZE`. The runner refuses optimized test execution because Python removes some assertions; `--list` still works.
+
 ```sh
 python3 e2e/run.py --list
 python3 e2e/run.py --case def-read-only-peer-creates --list
