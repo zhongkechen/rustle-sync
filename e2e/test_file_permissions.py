@@ -108,14 +108,22 @@ def installed_mode_details(receiver, folder, key, source, mode):
 class FilePermissionTests(DaemonTestCase):
     port_pairs = 4
 
+    @requires_version("v2", feature="metadata", peer_fixture="Rustle zero-mode publisher")
+    def test_received_zero_mode_remains_readable_and_archivable_after_restart(self):
+        for share_format in ("ab", "def"):
+            with self.subTest(format=share_format):
+                self.check_permissions(share_format, self.command, 0o000, 0o400)
+
     @requires_version("v2", feature="metadata")
     def test_received_file_remains_readable_and_archivable_after_restart(self):
         for share_format in ("ab", "def"):
             with self.subTest(format=share_format):
-                self.check_permissions(share_format)
+                # A zero-mode source does not make every peer publish a zero-mode
+                # record. Use explicit readable modes for peer interoperability.
+                self.check_permissions(share_format, self.peer_cli_command, 0o644, 0o644)
 
-    def check_permissions(self, share_format):
-        owner = self.start_node(f"permission-owner-{share_format}", command=self.peer_cli_command)
+    def check_permissions(self, share_format, owner_command, source_mode, expected_mode):
+        owner = self.start_node(f"permission-owner-{share_format}", command=owner_command)
         receiver = self.start_node(f"permission-receiver-{share_format}")
         source = owner.share / "file.dat"
         target = receiver.share / source.name
@@ -123,22 +131,22 @@ class FilePermissionTests(DaemonTestCase):
         for directory in (owner.share, receiver.share):
             (directory / ".sync").mkdir(exist_ok=True)
             (directory / ".sync" / "StreamsList").write_bytes(b"user.fixture\n")
-        # Stage the empty file before publishing it with a restrictive mode.
+        # Publish only after applying the intended mode to the empty file.
         staged = owner.root / "empty-fixture"
         staged.touch()
-        staged.chmod(0)
+        staged.chmod(source_mode)
         staged.rename(source)
         self.addCleanup(lambda: source.chmod(0o600) if source.exists() else None)
 
         joined = receiver.add(share_format, created["key"])
-        route = f"folders/{joined['id']}"
         receiver.connect(joined["id"], owner)
-        wait_for("restrictive empty file to synchronize", 15, target.is_file)
+        wait_for("empty file to synchronize", 15, target.is_file)
         mode = S_IMODE(target.stat().st_mode)
-        if mode != 0o400:
-            self.assertEqual(mode, 0o400, installed_mode_details(
+        if mode != expected_mode:
+            self.assertEqual(mode, expected_mode, installed_mode_details(
                 receiver, joined["id"], created["key"], source, mode))
         self.assertEqual(target.read_bytes(), b"")
+        route = f"folders/{joined['id']}"
 
         indexed = receiver.share / "indexed-before-restart"
         indexed.write_bytes(b"an unrelated local file")

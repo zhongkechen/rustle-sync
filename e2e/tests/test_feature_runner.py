@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 from functools import wraps
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -28,6 +30,24 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_manifest_poll_does_not_fail_on_a_transient_database_lock(self):
+        with TemporaryDirectory() as tmp:
+            receiver = SimpleNamespace(state=Path(tmp))
+            with closing(sqlite3.connect(receiver.state / "rustle-sync.sqlite3")) as writer:
+                writer.executescript("""
+                    PRAGMA user_version=1;
+                    CREATE TABLE files (folder TEXT, path BLOB, entry BLOB);
+                """)
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("INSERT INTO files VALUES (?, ?, ?)", ("fixture", b"path", b"entry"))
+                self.assertFalse(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+                writer.commit()
+                self.assertTrue(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+
+                writer.execute("PRAGMA user_version=2")
+                with self.assertRaises(AssertionError):
+                    test_manifest_pages.manifest_index_ready(receiver, "fixture", 1)
+
     def test_optimized_runner_never_executes_or_writes_a_report(self):
         env = os.environ.copy()
         env.pop("PYTHONOPTIMIZE", None)

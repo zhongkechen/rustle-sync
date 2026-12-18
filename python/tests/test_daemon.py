@@ -658,10 +658,9 @@ class DaemonTests(unittest.TestCase):
         self.eventually(lambda: not (output / "empty").exists())
         empty_listing = url + "?" + urlencode({"path": "empty"})
         empty_version = json.loads(request(api, empty_listing)[0])["data"]["versions"][0]["id"]
-        with self.assertRaises(HTTPError) as error:
-            request(api, url + "/" + empty_version + "/restore", "POST")
-        self.assertEqual(error.exception.code, 409)
-        self.assertFalse((output / "empty").exists())
+        request(api, url + "/" + empty_version + "/restore", "POST")
+        self.assertEqual((output / "empty").read_bytes(), b"")
+        self.eventually(lambda: empty.is_file() and empty.read_bytes() == b"")
 
     def test_archive_retention_preserves_tombstones_and_legacy_files(self):
         sender, _ = self.start_node("sender")
