@@ -7,7 +7,7 @@ use aes::Aes128;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use sha3::Keccak256;
@@ -18,7 +18,9 @@ pub(crate) type RelativePath = Vec<Vec<u8>>;
 
 pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut random = [0; N];
-    OsRng.fill_bytes(&mut random);
+    SysRng
+        .try_fill_bytes(&mut random)
+        .expect("OS randomness is unavailable");
     random
 }
 
