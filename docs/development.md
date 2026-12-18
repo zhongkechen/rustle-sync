@@ -363,7 +363,9 @@ own output is valid.
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
-The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and checks recovery of verified pieces from an older cache. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
+Live daemon downloads store piece bytes and prefixes under the receiving share’s `.sync/Parts/<signature>/`; `--storage` still holds `partial_files` and the other SQLite state. Offline import may stage verified pieces under the output volume’s `pieces/` without modifying the share. Live recovery revalidates those bytes before copying them into the share cache. Final installation assembles and verifies a temporary file in the destination’s own parent directory, then replaces the destination atomically.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
 to combine network and applicable format checks. Restart the same target

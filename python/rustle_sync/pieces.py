@@ -2,6 +2,7 @@
 
 """Verified pieces retained independently of the peer that supplied them."""
 
+import os
 import shutil
 from threading import Lock
 
@@ -9,7 +10,7 @@ from .codec import sha
 from .encrypted import (
     crypt_piece, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash,
 )
-from .filesystem import install_chunks, open_source, write_file
+from .filesystem import install_chunks, open_directory, open_source, write_file
 from .protocol import MAX_RECORD
 
 
@@ -51,10 +52,14 @@ def validate_metadata(main, info, *, encrypted=None, hash_fn=sha, digest_size=20
 
 class PieceCache:
     def __init__(self, directory, entry, info, *, encrypted=None, hash_fn=sha, digest_size=20,
-                 baseline=None, on_verified=None):
+                 baseline=None, on_verified=None, share_root=None):
         main = entry[b"main"]
         validate_metadata(main, info, encrypted=encrypted, hash_fn=hash_fn, digest_size=digest_size)
         self.directory = directory
+        self.share_root = share_root
+        self.parts = (b".sync", b"Parts", entry[b"sig"].hex().encode("ascii")) if share_root is not None else ()
+        if share_root is not None and directory != share_root.joinpath(".sync", "Parts", entry[b"sig"].hex()):
+            raise ValueError("Share piece cache path does not match signed version")
         self.entry = entry
         self.info = info.copy()
         self.baseline = baseline
@@ -68,9 +73,13 @@ class PieceCache:
         self.length = info[b"piece length"]
         self.hashes = info[b"pieces"]
         self.lock = Lock()
-        if directory.is_symlink():
-            raise ValueError("Version cache is a symbolic link")
-        directory.mkdir(parents=True, exist_ok=True)
+        if self.share_root is not None:
+            with open_directory(self.share_root, self.parts, create=True, mode=0o700):
+                pass
+        else:
+            if directory.is_symlink():
+                raise ValueError("Version cache is a symbolic link")
+            directory.mkdir(parents=True, exist_ok=True)
         self.pieces = set()
         self.inflight = set()
         self.bad_peers = {}
@@ -92,7 +101,7 @@ class PieceCache:
                 return False
             self.retired = True
             # These prefixes were never verified under any layout.
-            shutil.rmtree(self.directory, ignore_errors=True)
+            self._remove_cache()
             return True
 
     def piece_size(self, index):
@@ -102,19 +111,52 @@ class PieceCache:
         size = self.digest_size
         return len(data) == self.piece_size(index) and self.hash_fn(data) == self.hashes[size * index:size * (index + 1)]
 
-    @staticmethod
-    def read(directory, name, size):
+    def _location(self, directory):
+        if directory == self.directory and self.share_root is not None:
+            return self.share_root, self.parts
+        return directory, ()
+
+    def read(self, directory, name, size):
+        root, parts = self._location(directory)
         try:
-            with open_source(directory, (name,)) as file:
+            with open_source(root, (*parts, name)) as file:
                 return file.read(size + 1)
         except FileNotFoundError:
             return b""
 
-    def checked_files(self, directory):
-        if not directory.is_dir() or directory.is_symlink():
+    def _write(self, name, data):
+        root, parts = self._location(self.directory)
+        write_file(root, (*parts, name), data, create_parents=False)
+
+    def _remove_cache(self):
+        if self.share_root is None:
+            shutil.rmtree(self.directory, ignore_errors=True)
             return
-        for file in directory.iterdir():
-            name = file.name
+        # Use directory descriptors throughout; never recurse through a
+        # directory another process could have put in the shared tree.
+        try:
+            with open_directory(self.share_root, self.parts[:-1]) as parent:
+                with open_directory(self.share_root, self.parts) as directory:
+                    for name in os.listdir(directory):
+                        index = name.removesuffix(".partial")
+                        if (index.isascii() and index.isdecimal()
+                                or name.startswith(".rustle-sync-") and name.endswith(".tmp")):
+                            try:
+                                os.unlink(name, dir_fd=directory)
+                            except OSError:
+                                pass
+                os.rmdir(self.parts[-1], dir_fd=parent)
+        except OSError:
+            pass
+
+    def checked_files(self, directory):
+        root, parts = self._location(directory)
+        try:
+            with open_directory(root, parts) as reader:
+                names = os.listdir(reader)
+        except OSError:
+            return
+        for name in names:
             if not name.isascii() or not name.isdecimal() or len(name) > len(str(self.count)):
                 continue
             index = int(name)
@@ -170,10 +212,17 @@ class PieceCache:
 
     def save_prefix(self, index, data):
         if data:
-            write_file(self.directory, (f"{index}.partial".encode("ascii"),), data)
+            with self.lock:
+                if not self.retired:
+                    self._write(f"{index}.partial".encode("ascii"), data)
 
     def discard_prefix(self, index):
-        (self.directory / f"{index}.partial").unlink(missing_ok=True)
+        root, parts = self._location(self.directory)
+        try:
+            with open_directory(root, parts) as directory:
+                os.unlink(f"{index}.partial".encode("ascii"), dir_fd=directory)
+        except FileNotFoundError:
+            pass
 
     def save(self, index, data):
         if not self.matches(index, data):
@@ -181,10 +230,10 @@ class PieceCache:
         with self.lock:
             if self.retired:
                 return False
-            write_file(self.directory, (str(index).encode("ascii"),), data)
+            self._write(str(index).encode("ascii"), data)
             self.pieces.add(index)
             self.inflight.discard(index)
-        self.discard_prefix(index)
+            self.discard_prefix(index)
         # The callback may take the folder lock, so never hold the cache lock here.
         on_verified = self.on_verified
         if on_verified is not None:
@@ -247,7 +296,8 @@ class PieceCache:
 
     def discard(self):
         with self.lock:
-            shutil.rmtree(self.directory, ignore_errors=True)
+            self.retired = True
+            self._remove_cache()
             self.pieces.clear()
             self.inflight.clear()
             self.bad_peers.clear()

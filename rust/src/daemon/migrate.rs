@@ -628,7 +628,7 @@ fn import_pieces(
     report: &mut Report,
 ) -> Result<()> {
     let cache = folder
-        .piece_store(entry, predecessor)?
+        .import_piece_store(entry, predecessor)?
         .context("import cache in use")?;
     cache.metadata(entry, info)?;
     let parts = path

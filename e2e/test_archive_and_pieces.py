@@ -63,7 +63,7 @@ def verify_archives(db, directory, fid):
         require(reason in ("replace", "delete"), f"unexpected archive reason: {reason}")
 
 
-def verify_pieces(db, state, fid):
+def verify_pieces(db, share_root, fid):
     [(path, raw, metadata)] = db.execute(
         "SELECT path,entry,info FROM partial_files WHERE folder=?", (fid,)
     ).fetchall()
@@ -74,7 +74,7 @@ def verify_pieces(db, state, fid):
     length = info[b"piece length"]
     expected_hashes = b"".join(sha1(PAYLOAD[i:i + length]).digest() for i in range(0, len(PAYLOAD), length))
     require(info[b"pieces"] == expected_hashes, "index does not match the expected piece hashes")
-    cache = state / "pieces" / fid / entry[b"sig"].hex()
+    cache = share_root / ".sync" / "Parts" / entry[b"sig"].hex()
     blobs = sorted(piece for piece in cache.iterdir() if piece.name.isdecimal())
     require(0 < len(blobs) < len(expected_hashes) // 20, "expected a partially populated piece cache")
     for piece in blobs:
@@ -113,13 +113,14 @@ def verify_state(receiver, fid, identity):
         require(not (receiver.share / os.fsdecode(OLD_NAME)).exists(), "deleted file remains on disk")
         require(not (receiver.share / os.fsdecode(PARTIAL_NAME)).exists(), "unfinished payload was published")
         verify_archives(db, receiver.share, fid)
-        damaged = verify_pieces(db, state, fid)
+        require(not (state / "pieces").exists(), "live downloads created a volume-local cache")
+        damaged = verify_pieces(db, receiver.share, fid)
         # Negative control: a full-size chunk with one corrupt byte must fail.
         original = damaged.read_bytes()
         damaged.write_bytes(bytes([original[0] ^ 1]) + original[1:])
         try:
             try:
-                verify_pieces(db, state, fid)
+                verify_pieces(db, receiver.share, fid)
             except AssertionError as error:
                 require("bytes do not match" in str(error), "corruption hit the wrong check")
             else:

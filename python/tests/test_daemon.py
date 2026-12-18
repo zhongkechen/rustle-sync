@@ -307,7 +307,7 @@ class DaemonTests(unittest.TestCase):
         sender.add_folder(str(source), key, force=True, searchlan=False)
         folder = receiver.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
                                      hosts=[f"127.0.0.1:{sender.peer_port}"])
-        cache = receiver.store.directory / "pieces" / folder.config.id
+        cache = output / ".sync" / "Parts"
         self.eventually(lambda: any(cache.glob("*/0")))
         self.assertFalse((output / "payload").exists())
         clock[0] = datetime(2026, 12, 7, 9)
