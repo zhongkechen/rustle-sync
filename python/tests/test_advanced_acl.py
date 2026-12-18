@@ -92,6 +92,20 @@ class AdvancedACLTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 decode_record(bytes.fromhex(vectors[name]))
 
+    def test_legacy_unsigned_refusal_requires_exact_envelope(self):
+        from rustle_sync.advanced import legacy_enrollment_denial
+
+        path = Path(__file__).resolve().parents[2] / "resources/test-vectors/advanced-records.json"
+        vectors = json.loads(path.read_text(encoding="utf-8"))
+        reply = decode_record(bytes.fromhex(vectors["unsigned_rejected"]))
+        invite = Invitation(b"s" * 32, b"i" * 20)
+        self.assertTrue(legacy_enrollment_denial(reply, invite, None))
+        for field in (b"root_cert", b"signature", b"access_cert", b"acl", b"unexpected"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                legacy_enrollment_denial({**reply, field: b""}, invite, None)
+        with self.assertRaises(ValueError):
+            legacy_enrollment_denial({b"m": b"denied"}, invite, None)
+
     def test_signed_denial_binds_owner_invitation_and_applicant(self):
         owner = Identity.generate(b"owner")
         applicant = Identity.generate(b"applicant")
