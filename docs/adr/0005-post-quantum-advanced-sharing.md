@@ -38,8 +38,16 @@ See [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) for ML-DSA. [RFC 10073
 1. **Pin the invitation.** Use a distinct link type that a legacy parser cannot accept. Deliver it through an authenticated channel. Keep the secret in the URL fragment. Never log the link or secret. The owner signs the share ID, root fingerprint, suite, invitation ID, expiry, one-use limit and a commitment to an independent random 32-byte secret. Check the descriptor against the trusted invitation. A self-consistent replacement link from an attacker establishes no trust.
 2. **Open a dedicated connection.** Use a distinct, bounded opening on direct TCP. Discovery and routing hints convey no authority. For enrollment and every subsequent connection require the [ADR 0002](0002-hybrid-post-quantum-transport.md) security level `required` regardless of process defaults. Verify the actual TLS 1.3 group [X25519MLKEM768](https://www.rfc-editor.org/rfc/rfc10024.html#section-4). Disable early data and resumption. Never retry through legacy SRP, the old invitation handler or classical-only TLS.
 3. **Bind the proofs to this session.** Authenticate the owner's device against the pinned root before sending applicant details. Bind both parties' proofs to their roles, IDs, fresh challenges, the request, negotiated parameters and the [TLS channel binding](https://www.rfc-editor.org/rfc/rfc9266.html#section-2). Use one authentication exchange per connection. Close it when that protocol session ends. Use the binding only to identify the channel. The applicant proves possession of the proposed private keys and knowledge of the invitation secret without sending the secret. A forwarded proof must fail on a different connection.
-4. **Require approval.** Atomically reserve the invitation for the first verified request. An authenticated retry by the same applicant can recover the pending or final decision. Reject a different applicant, an attempt to approve an expired invitation or a replay. Bind the signed approval or denial to the invitation and applicant keys. Consume the secret on completion. Denial is terminal. Approval binds the device credential to an owner-signed checkpoint covering both the ACL tip and the minimum snapshot heads. Supply the signed history needed to verify both. Verify them before granting access.
+4. **Require approval.** Atomically reserve the invitation for the first verified request. An authenticated retry by the same applicant can recover the pending or final decision. Reject a different applicant, an attempt to approve an expired invitation or a replay. Verify the owner's decision as specified below. Approval binds the device credential to an owner-signed checkpoint covering both the ACL tip and the minimum snapshot heads. Supply the signed history needed to verify both. Verify them before granting access.
 5. **Authenticate enrolled peers in both directions.** Verify credentials, both access proofs and effective membership. Permit only bounded exchange of signed authorization evidence while reconciling stale ACLs. Release no file names, inventories or blocks until authorization succeeds. Recheck on retries, source changes and ACL updates. Stop affected transfers and invalidate sessions on revocation. A network error cannot revoke a member.
+
+### Enrollment decisions
+
+The protocol pinned to the share determines how the applicant verifies a decision. Only legacy `advanced` may accept an explicit unsigned Resilio rejection for a pending application. Such a rejection carries no independent proof of the owner's decision. An `advanced-pq` applicant must never fall back to legacy processing, including on retry, reconnect or restart.
+
+For **both approval and denial**, the owner signs one canonical statement with its Ed25519 and ML-DSA-65 `authority` keys. Bind the decision value, protocol, version, suite, share ID, invitation ID and applicant device public keys under a dedicated enrollment decision domain. The applicant must match the statement to its outstanding request and verify **both signatures** against the authority keys pinned by the invitation. An authenticated channel alone cannot establish the decision.
+
+On completion, atomically persist the verified outcome and consume the invitation secret. A verified denial is terminal and grants no access. If either signature is missing, invalid or bound to another request, report a verification error. Leave the application and its credentials unchanged. A timeout, disconnect, expired invitation or missing pending request cannot establish denial.
 
 ## Authorization and file history
 
@@ -69,6 +77,14 @@ For remaining legacy readers, an owner may export selected files one way to a se
 An offline device can miss revocation. Peers can withhold updates. No checkpoint proves global freshness or prevents an authorized writer from republishing old content. Revocation cannot erase previously read data. This protocol trusts permitted readers with plaintext. A ciphertext-only role and content key rotation would need a separate design.
 
 ## Shared decision vectors and acceptance
+
+Run the same enrollment vectors in Rust and Python. Start each case with a pending `advanced-pq` application.
+
+| Decision received | Expected result |
+| --- | --- |
+| Matching denial with both valid signatures, including redelivery after reconnect | Persist `denied` once. Restore it offline after restart. Grant no access. |
+| Matching approval with both valid signatures | Require the credential, ACL and checkpoint checks before granting access. |
+| Unsigned legacy rejection, either signature missing or invalid, or a decision for another share, invitation or applicant | Keep the application pending and the secret intact. Never retry as `advanced`. A later valid decision for the live request can still complete it. |
 
 Alice has one enrolled device. ACL `Q1` grants it write access under `g`. Alice signs `A → B` and an offline branch `A → X`. At `Q2` the owner demotes Alice, recording `B` as the cutoff for `g`. At `Q3` the owner grants Alice write access under `h`. Each row starts independently with the stated checkpoint and valid signatures unless specified.
 
