@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Check the persisted Python-format contract without handing off a volume."""
+"""Check the shared persisted contract without handing off a volume."""
 
 from contextlib import closing, contextmanager, suppress
 import errno
@@ -74,19 +74,29 @@ def verify_pieces(db, share_root, fid):
     length = info[b"piece length"]
     expected_hashes = b"".join(sha1(PAYLOAD[i:i + length]).digest() for i in range(0, len(PAYLOAD), length))
     require(info[b"pieces"] == expected_hashes, "index does not match the expected piece hashes")
-    cache = share_root / ".sync" / "Parts" / entry[b"sig"].hex()
-    blobs = sorted(piece for piece in cache.iterdir() if piece.name.isdecimal())
-    require(0 < len(blobs) < len(expected_hashes) // 20, "expected a partially populated piece cache")
-    for piece in blobs:
-        index = int(piece.name)
-        require(piece.name == str(index), f"piece uses noncanonical filename: {piece.name}")
-        require(piece.is_file() and not piece.is_symlink(), "piece is not a regular file")
-        begin = index * length
-        want = PAYLOAD[begin:begin + length]
-        require(bool(want) and piece.read_bytes() == want, f"piece {index} bytes do not match its saved version")
-        require(sha1(want).digest() == expected_hashes[index * 20:(index + 1) * 20],
-                f"piece {index} does not match the indexed digest")
-    return blobs[0]
+    stage = share_root / ".sync" / (sha1(PARTIAL_NAME + b"\0").hexdigest().upper() + ".!sync")
+    require(stage.is_file() and not stage.is_symlink(), "missing regular Resilio-style staged file")
+    require(not (stage.parent / "Parts").exists(), "legacy per-piece files were created")
+    rows = db.execute(
+        "SELECT path,signature,piece,length FROM partial_stage_progress WHERE folder=? ORDER BY piece", (fid,)
+    ).fetchall()
+    verified = []
+    expected_count = len(expected_hashes) // 20
+    with stage.open("rb") as file:
+        for path, signature, index, saved in rows:
+            require(path == PARTIAL_NAME and signature == entry[b"sig"], "progress identifies the wrong version")
+            require(0 <= index < expected_count, f"invalid piece index: {index}")
+            begin = index * length
+            want = PAYLOAD[begin:begin + length]
+            require(0 < saved <= len(want), f"invalid saved prefix: {saved}")
+            file.seek(begin)
+            require(file.read(saved) == want[:saved], f"piece {index} bytes do not match its saved version")
+            if saved == len(want):
+                require(sha1(want).digest() == expected_hashes[index * 20:(index + 1) * 20],
+                        f"piece {index} does not match the indexed digest")
+                verified.append(begin)
+    require(0 < len(verified) < expected_count, "expected a partially populated stage")
+    return stage, verified[0]
 
 
 def verify_state(receiver, fid, identity):
@@ -114,19 +124,23 @@ def verify_state(receiver, fid, identity):
         require(not (receiver.share / os.fsdecode(PARTIAL_NAME)).exists(), "unfinished payload was published")
         verify_archives(db, receiver.share, fid)
         require(not (state / "pieces").exists(), "live downloads created a volume-local cache")
-        damaged = verify_pieces(db, receiver.share, fid)
-        # Negative control: a full-size chunk with one corrupt byte must fail.
-        original = damaged.read_bytes()
-        damaged.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-        try:
+        damaged, offset = verify_pieces(db, receiver.share, fid)
+        # Negative control: corrupt one byte, without changing logical size.
+        with damaged.open("r+b", buffering=0) as file:
+            file.seek(offset)
+            original = file.read(1)
+            file.seek(offset)
+            file.write(bytes([original[0] ^ 1]))
             try:
-                verify_pieces(db, receiver.share, fid)
-            except AssertionError as error:
-                require("bytes do not match" in str(error), "corruption hit the wrong check")
-            else:
-                raise AssertionError("corrupted chunk unexpectedly passed validation")
-        finally:
-            damaged.write_bytes(original)
+                try:
+                    verify_pieces(db, receiver.share, fid)
+                except AssertionError as error:
+                    require("bytes do not match" in str(error), "corruption hit the wrong check")
+                else:
+                    raise AssertionError("corrupted chunk unexpectedly passed validation")
+            finally:
+                file.seek(offset)
+                file.write(original)
 
 
 @contextmanager

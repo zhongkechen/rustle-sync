@@ -2,15 +2,17 @@
 
 """v2 piece transfers with pipelined requests and a verified local resume cache."""
 
-from contextlib import suppress
+from contextlib import closing, nullcontext, suppress
+import os
 import time
 
 from .codec import decode, decode_prefix, encode, frame, pack, rolling_checksum, sha, uint
-from .encrypted import decrypt_file_data, encrypt_path
+from .encrypted import decrypt_file_data, decrypt_path, encrypt_path
 from .filesystem import safe_name, safe_path
 from .manifest import verify_entry
 from .pieces import PieceCache, validate_metadata
 from .protocol import MAX_RECORD, OPERATION_TIMEOUT, StandardKey, open_share
+from .store import StandaloneStageProgress
 
 
 MAGIC = b"\x13BitTorrent proto v2"
@@ -294,25 +296,36 @@ def download_v2(
     remote_peer = getattr(tunnel, "remote_peer", None) if peer_id is None else peer_id
     try:
         info = stream.metadata()
-        cached = open_cache(info) if open_cache is not None else PieceCache(
-            cache / root_hash.hex(), entry, info, hash_fn=hash_fn, digest_size=digest_size,
-        )
-        complete = save_pieces(
-            stream, entry, cached, max_new, max_blocks,
-            peer_id=remote_peer, fail_on_bad_piece=fail_on_bad_piece,
-        )
-        if not install:
-            return cached if complete else None
-        if not complete:
-            return None
-        out, size, digest, _ = cached.install(
-            output, before_replace=before_replace, compare=compare,
-            preserve_metadata=preserve_metadata,
-            enc_key=enc_key, disk_path=disk_path, logical_main=logical_main,
-        )
-        if verbose:
-            print(f"Verified {out.name!r} {size} bytes sha256={digest}", flush=True)
-        return out, cached.info
+        stage_context = nullcontext()
+        if open_cache is None:
+            output.mkdir(parents=True, exist_ok=True)
+            root = output.resolve()
+            identifier = sha(tunnel.share + os.fsencode(root)).hex()
+            stage_context = closing(StandaloneStageProgress(cache / f"cli-{identifier}.stage.sqlite3"))
+        with stage_context as progress:
+            cached = open_cache(info) if open_cache is not None else PieceCache(
+                root, entry, info, hash_fn=hash_fn, digest_size=digest_size,
+                store=progress, folder="cli", enc_key=enc_key,
+                disk_path=decrypt_path(path, enc_key) if disk_path is None and enc_key is not None else disk_path,
+            )
+            complete = save_pieces(
+                stream, entry, cached, max_new, max_blocks,
+                peer_id=remote_peer, fail_on_bad_piece=fail_on_bad_piece,
+            )
+            if not install:
+                return cached if complete else None
+            if not complete:
+                return None
+            out, size, digest, _ = cached.install(
+                output, before_replace=before_replace, compare=compare,
+                preserve_metadata=preserve_metadata,
+                enc_key=enc_key, disk_path=disk_path, logical_main=logical_main,
+            )
+            if progress is not None:
+                cached.discard()
+            if verbose:
+                print(f"Verified {out.name!r} {size} bytes sha256={digest}", flush=True)
+            return out, cached.info
     finally:
         with suppress(EOFError, OSError):
             tunnel.mux(4, stream.channel)

@@ -17,6 +17,15 @@ CREATE TABLE IF NOT EXISTS partial_files (
     path BLOB NOT NULL, entry BLOB NOT NULL, info BLOB NOT NULL, baseline BLOB,
     PRIMARY KEY (folder, path)
 );
+-- BEGIN partial stage tables
+CREATE TABLE IF NOT EXISTS partial_stage_progress (
+    folder TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    path BLOB NOT NULL, signature BLOB NOT NULL,
+    piece INTEGER NOT NULL CHECK (piece >= 0),
+    length INTEGER NOT NULL CHECK (length > 0),
+    PRIMARY KEY (folder, path, piece)
+);
+-- END partial stage tables
 CREATE TABLE IF NOT EXISTS archives (
     folder TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
     root BLOB NOT NULL, id TEXT NOT NULL, path BLOB NOT NULL, stored BLOB NOT NULL,

@@ -136,13 +136,11 @@ class Folder:
         self.public = self.key.public or (bytes.fromhex(stored) if stored else None)
         self.records = store.files(config.id)
         self.archive = Archive(store, config.id, hash_fn=self.key.hash_fn)
-        self.legacy_cache_dir = store.directory / "pieces" / config.id
         self.partials = {}
         for entry, info, baseline in (store.partial_files(config.id) if config.path else ()):
             path = tuple(entry[b"main"][b"path"])
             try:
                 cache = self._piece_cache(config, entry, info, baseline=baseline)
-                self._import_legacy_cache(cache, entry)
                 self.partials[path] = cache
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
@@ -570,29 +568,16 @@ class Folder:
                     partials[wire_p] = pieces
         return Tree(entries, partials, hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
 
-    @property
-    def cache_dir(self):
-        if not self.config.path:
-            raise OSError("Disconnected share has no piece cache")
-        return Path(self.config.path) / ".sync" / "Parts"
-
     def _piece_cache(self, config, entry, info, *, baseline=None, on_verified=None):
         if not config.path:
             raise OSError("Disconnected share has no piece cache")
-        root = Path(config.path)
         return PieceCache(
-            root / ".sync" / "Parts" / entry[b"sig"].hex(), entry, info,
+            Path(config.path), entry, info,
             encrypted=self.key.encrypted, hash_fn=self.key.hash_fn,
             digest_size=self.key.digest_size, baseline=baseline, on_verified=on_verified,
-            share_root=root,
+            store=self.store, folder=config.id, disk_path=self.disk_path(tuple(entry[b"main"][b"path"])),
+            enc_key=self.key.enc_key, legacy_placeholder=config.legacy_placeholders,
         )
-
-    def _import_legacy_cache(self, cached, entry, *, content_hash=True):
-        # Legacy cache bytes (including offline-import bundles) are hints,
-        # not trusted state. Never move or remove the original allocation.
-        cached.import_verified(self.legacy_cache_dir / entry[b"sig"].hex())
-        if content_hash:
-            cached.import_verified(self.legacy_cache_dir / entry[b"main"][b"hash"].hex())
 
     def open_piece_cache(self, config, entry, info):
         wire_p = tuple(entry[b"main"][b"path"])
@@ -622,13 +607,14 @@ class Folder:
                         self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
                         cache.on_verified = None
 
+            if previous is not None and not same_version:
+                # Both generations have the same raw filename: retire the old
+                # owner before opening or publishing the new cache.
+                previous.discard()
             cached = self._piece_cache(config, entry, info, baseline=baseline, on_verified=persist_verified)
-            self._import_legacy_cache(cached, entry, content_hash=previous is None)
             self.partials = {**self.partials, wire_p: cached}
             if cached.available():
                 persist_verified(cached)
-            if previous is not None and not same_version:
-                previous.discard()
             return cached
 
     def finish_cached(self):

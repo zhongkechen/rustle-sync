@@ -21,7 +21,7 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
-from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, validate_metadata
+from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
 from rustle_sync.protocol import open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
@@ -265,7 +265,7 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(stale_dir.exists())
         self.assertTrue(keep_local.exists())
 
-    def test_pull_auto_selects_v2_and_persists_cache_for_file_over_v3_threshold(self):
+    def test_pull_auto_selects_v2_and_cleans_stage_for_file_over_v3_threshold(self):
         size = 1200 * 1024 + 5
         data = ((bytes(range(256)) * 4096) * 2)[:size]
         entry, digest = signed_file(data, name=b"big.bin", perm=0o600, mtime=1700004000)
@@ -299,7 +299,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(out_file.read_bytes(), data)
         self.assertEqual(out_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(int(out_file.stat().st_mtime), 1700004000)
-        self.assertTrue((cache / entry[b"main"][b"hash"].hex() / "0").is_file())
+        self.assertEqual(len(list(cache.glob("cli-*.stage.sqlite3"))), 1)
+        self.assertFalse(out_file.parent.joinpath(*map(os.fsdecode, staged_path((b"big.bin",)))).exists())
 
     def test_accepts_signed_empty_file_without_opening_data_stream(self):
         opening = snapshot(b"")
@@ -845,7 +846,7 @@ class PieceCacheTests(unittest.TestCase):
                     folder.open_piece_cache(config, entry, info)
             self.assertEqual(replacement.available(), {0})
 
-    def test_old_verified_cache_is_imported_but_distinct_signatures_stay_separate(self):
+    def test_legacy_piece_files_are_ignored_and_staged_generations_stay_separate(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
             share = root / "share"
@@ -858,28 +859,32 @@ class PieceCacheTests(unittest.TestCase):
             data = b"x" * PIECE_SIZE + b"end"
             entry, _ = signed_file(data)
             info = metadata(data)
-            legacy = folder.legacy_cache_dir / entry[b"main"][b"hash"].hex()
+            legacy = store.directory / "pieces" / config.id / entry[b"main"][b"hash"].hex()
             legacy.mkdir(parents=True)
             (legacy / "0").write_bytes(data[:PIECE_SIZE])
             (legacy / "1").write_bytes(b"bad")
             (legacy / "1.partial").write_bytes(b"e")
             cached = folder.open_piece_cache(config, entry, info)
-            self.assertEqual(cached.available(), {0})
-            self.assertEqual(cached.directory, share / ".sync" / "Parts" / entry[b"sig"].hex())
+            self.assertEqual(cached.available(), set())
+            expected = codec.sha(NAME + b"\0").hex().upper() + ".!sync"
+            self.assertEqual(cached.directory, share / ".sync" / expected)
             self.assertEqual((legacy / "0").read_bytes(), data[:PIECE_SIZE])
             self.assertEqual(cached.prefix(1), b"")
             self.assertTrue(cached.save(1, b"end"))
+            self.assertEqual(cached.directory.read_bytes(), b"\0" * PIECE_SIZE + b"end")
 
             # This has a distinct signed version even though its content hash is identical.
             main = {**entry[b"main"], b"time": 101, b"otime": 5}
             next_entry = {b"main": main, b"sig": SIGNING.sign(codec.sha(codec.encode(main)))}
             next_cache = folder.open_piece_cache(config, next_entry, info)
-            self.assertNotEqual(cached.directory, next_cache.directory)
+            self.assertEqual(cached.directory, next_cache.directory)
+            self.assertFalse(next_cache.directory.exists())
+            self.assertFalse(cached.save(0, data[:PIECE_SIZE]))
             self.assertEqual(next_cache.available(), set())
             self.assertFalse(folder.remote_wins(entry))
             self.assertEqual(folder.tree().entries[(NAME,)][b"sig"], next_entry[b"sig"])
 
-    def test_share_cache_restores_only_verified_legacy_pieces_and_rejects_linked_parts(self):
+    def test_share_cache_restarts_prefix_and_rejects_linked_staging(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             work = Path(directory)
             share = work / "share"
@@ -891,32 +896,31 @@ class PieceCacheTests(unittest.TestCase):
             data = b"x" * PIECE_SIZE + b"end"
             entry, _ = signed_file(data)
             info = metadata(data)
-            store.put_partial_file(config.id, entry, info)
-            legacy = store.directory / "pieces" / config.id / entry[b"sig"].hex()
-            legacy.mkdir(parents=True)
-            (legacy / "0").write_bytes(data[:PIECE_SIZE])
-            (legacy / "1").write_bytes(b"bad")
-            (legacy / "1.partial").write_bytes(b"e")
+            folder = Folder(config, store, PEER)
+            cached = folder.open_piece_cache(config, entry, info)
+            cached.save_prefix(1, b"e")
+            self.assertEqual(list(store.partial_files(config.id)), [])
+            self.assertTrue(cached.save(0, data[:PIECE_SIZE]))
 
             folder = Folder(config, store, PEER)
             cached = folder.partials[(NAME,)]
             self.assertEqual(cached.available(), {0})
-            self.assertEqual(cached.directory, share / ".sync" / "Parts" / entry[b"sig"].hex())
             self.assertEqual(cached.verified(0), data[:PIECE_SIZE])
-            self.assertEqual(cached.prefix(1), b"")
-            self.assertEqual((legacy / "1").read_bytes(), b"bad")
+            self.assertEqual(cached.prefix(1), b"e")
 
-            cache_root = cached.directory.parent
-            original = cache_root.with_name("preserved")
-            cache_root.rename(original)
+            path = cached.directory
             outside = work / "unrelated"
-            outside.mkdir()
-            cache_root.symlink_to(outside, target_is_directory=True)
-            with self.assertRaises((OSError, ValueError)):
-                cached.save_prefix(1, b"e")
+            outside.write_bytes(b"unrelated")
+            path.unlink()
+            os.link(outside, path)
+            with self.assertRaises(OSError):
+                cached.save_prefix(1, b"en")
+            path.unlink()
+            path.symlink_to(outside)
+            with self.assertRaises(OSError):
+                cached.save_prefix(1, b"en")
             cached.discard()
-            self.assertEqual(list(outside.iterdir()), [])
-            self.assertEqual((original / cached.directory.name / "0").read_bytes(), data[:PIECE_SIZE])
+            self.assertEqual(outside.read_bytes(), b"unrelated")
 
 
 
@@ -1007,7 +1011,9 @@ class LanAndMultiSourceTests(unittest.TestCase):
         t_a = threading.Thread(target=run_faulty_server, daemon=True)
         t_a.start()
 
-        cache = PieceCache(self.folder / "shared_cache", entry, info)
+        share_root = self.folder / "shared_cache"
+        share_root.mkdir()
+        cache = PieceCache(share_root, entry, info)
         out_dir = self.folder / "out"
         # First peer corrupts piece 1, but still supplies pieces 0, 2, 3, 4 on the same substream!
         result_a = download_v2(
