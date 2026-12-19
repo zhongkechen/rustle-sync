@@ -80,6 +80,8 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B his
 Use the shared runner to list cases, run the full suite, or select a single
 case. Listing does not require endpoints; execution requires two explicit adapters.
 
+Run E2E tests without `-O` or `PYTHONOPTIMIZE`. The runner refuses optimized test execution because Python removes some assertions; `--list` still works.
+
 ```sh
 python3 e2e/run.py --list
 python3 e2e/run.py --case def-read-only-peer-creates --list
@@ -161,16 +163,26 @@ Only run trusted clients and adapters.
 
 ### Advanced-share denial interoperability
 
-An explicit denial is authenticated separately from invitation transport. An
-invitation SRP session only proves possession of the invitation secret; it
-does not identify the owner. Rustle Sync verifies the pinned owner certificate
-and a signature bound to the share, invitation, and applicant before saving
-a definitive denial. This also applies to the compatibility response format.
+The legacy `advanced` applicant accepts the exact two-field `access/rejected`
+response on the authenticated stream for its outstanding invitation. It
+records `denied` and clears the invitation, preserving the result offline.
+Invitation SRP proves possession of the invitation secret, not owner identity:
+an unsigned refusal stops enrollment without independent proof of an owner
+decision. It never grants access or changes an enrolled membership.
 
-A Rustle owner can return its signed decision in the format understood by a
-Resilio Sync 3.1.3 applicant. A stock Resilio Sync 3.1.3 owner sends an
-unsigned rejection. A Rustle applicant does not save that as definitive
-denial. A timeout, disconnect, expiry, or missing request is not a denial.
+Rustle owners continue to send signed denials, including in the compatible
+envelope. Signed replies must verify the pinned certificate and bind the
+share, invitation and applicant. Incomplete or invalid proof cannot fall
+back to unsigned handling. Timeouts, disconnects, expiry, missing requests
+and revocation are not refusals. The exception does not apply to
+`advanced-pq`, which requires both owner signatures under
+[ADR 0005](adr/0005-post-quantum-advanced-sharing.md).
+
+`v3` covers both owner directions, offline persistence and browser state.
+The unsigned-owner and replacement-stream cases use explicitly reported
+Python protocol fixtures, not the selected peer. Install `./python` even
+for a Rust target. Signature-specific retry checks remain in `rustle`;
+they do not establish post-quantum coverage.
 
 ### What a profile verifies
 
@@ -298,8 +310,7 @@ runner owns endpoint creation for each role, including both recovery sources.
 Use `--case "*-peer-creates"` to request peer-created shares only. Owner-side
 rejection remains in `v3`: it checks the owner clears the request and does not
 grant access. The member-side lifecycle in `v3` covers approval, role changes,
-and revocation; a definitive, signed `denied` state on the applicant is tested
-separately in `rustle`, including restart and browser cases. Keep private
+revocation and legacy refusal. Signature-specific checks remain in `rustle`. Keep private
 clients, adapter implementations, invocations and logs outside the public repository.
 
 ## Benchmark large signed-history imports
@@ -352,7 +363,9 @@ own output is valid.
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
-The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
+The daemon writes staged data at its final offsets in the receiving share's `.sync/<uppercase path SHA-1>.!sync` file. Hash each raw relative path component followed by a NUL, including the last component. The sparse file has no header; Rustle SQLite holds the signed metadata and durable prefix lengths. The older development-only `storage/pieces/` and `.sync/Parts/` layouts are not read. Downloads with bytes only in those old caches must fetch those bytes again; already installed files are unaffected. Final installation assembles and verifies a temporary file in the destination's own parent directory, then replaces the destination atomically.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
 to combine network and applicable format checks. Restart the same target
@@ -366,6 +379,8 @@ The ADR 0003 recovery generation component test now exercises the real selector 
 The ciphertext staging test verifies bytes before making the digest-named block visible. Short, oversized and corrupt input never publishes a block. A repeat keeps the verified file, and an invalid existing file is not overwritten. The selector is unchanged.
 
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
+
+Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
 
 ### Handoff checklist
 

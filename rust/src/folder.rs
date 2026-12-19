@@ -34,7 +34,7 @@ pub(crate) use stored_index::StoredIndex;
 mod selective;
 mod streams;
 
-pub(crate) use partial::Pieces;
+pub(crate) use partial::{next_partial_data, stage_name, verified_range, Pieces};
 pub(crate) use selective::Preferences;
 use streams::StreamRules;
 
@@ -1147,9 +1147,9 @@ impl Folder {
                 })
                 .context("requested file version is unavailable")?;
             return Upload::partial(
-                source.directory,
+                source.stage,
+                source.marker,
                 source.have,
-                self.stored.is_some(),
                 source.info,
                 &source.entry,
                 &self.key,
@@ -1393,7 +1393,7 @@ impl Folder {
         Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
         let mut temporary = opened_parent.create_temp(".rustle-sync-")?;
         crate::transfer::assemble(
@@ -1411,7 +1411,7 @@ impl Folder {
         temporary.as_file().sync_all()?;
         let mut index = self.index.lock().unwrap();
         if !self.current(&plan, &index)? {
-            return Ok(());
+            return Ok(false);
         }
         let (parent, name) = self.parent(&plan.disk_path, false)?;
         let opened = stamp(&opened_parent.0.metadata()?);
@@ -1432,7 +1432,8 @@ impl Folder {
             temporary.persist_noclobber(&parent, name)?;
         }
         let committed = parent.status(name)?.as_ref().map(stamp);
-        self.record(&mut index, plan, committed, Some(info))
+        self.record(&mut index, plan, committed, Some(info))?;
+        Ok(true)
     }
 
     fn current(&self, plan: &ApplyPlan, index: &Index) -> Result<bool> {
@@ -1536,6 +1537,32 @@ impl Folder {
             self.remove_deleted_placeholder(&path);
         }
         Ok(consumed)
+    }
+
+    pub(crate) fn restore_indexed_parent_mtime(&self, child: &[Vec<u8>]) -> Result<()> {
+        if child.len() < 2 || self.key.can_write() {
+            return Ok(());
+        }
+        let path = child[..child.len() - 1].to_vec();
+        let index = self.index.lock().unwrap();
+        let wire = self.key.wire_path(&path);
+        let Some(record) = index.entries.get(&wire) else {
+            return Ok(());
+        };
+        let logical = self.key.logical(record.entry.field("main")?)?;
+        if logical.num("type")? != 2 || logical.num("state")? != 1 {
+            return Ok(());
+        }
+        let Some(prior) = record.stamp else {
+            return Ok(());
+        };
+        let (parent, name) = self.parent(&path, false)?;
+        let directory = parent.child(name, false)?;
+        let actual = stamp(&directory.0.metadata()?);
+        if (prior.dev, prior.ino) == (actual.dev, actual.ino) {
+            modification_time(&directory.0, &logical)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn reset_directory_time(&self, entry: &Value) -> Result<()> {
@@ -1695,9 +1722,24 @@ fn permission_denied(error: &anyhow::Error) -> bool {
             .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
 }
 
+// A mode-2 Resilio manifest may carry more precise POSIX bits in a
+// signed type-0 ACL record. Ignore ownership and other ACL types; never
+// change the signed manifest or apply ambiguous/unrepresentable values.
+fn posix_acl_mode(logical: &Value) -> Option<u32> {
+    let mut records = logical
+        .get("acl")?
+        .list()
+        .ok()?
+        .iter()
+        .filter(|record| record.get("type") == Some(&Value::Int(0)));
+    let mode = records.next()?.num("perm").ok()?;
+    ((0..=0o777).contains(&mode) && records.next().is_none()).then_some(mode as u32)
+}
+
 fn metadata(file: &File, logical: &Value, directory: bool) -> Result<()> {
-    let mode =
-        u32::try_from(logical.number_or("perm", if directory { 0o755 } else { 0o644 })?)? & 0o777;
+    let legacy_mode =
+        u32::try_from(logical.number_or("perm", if directory { 0o755 } else { 0o644 })?)?;
+    let mode = posix_acl_mode(logical).unwrap_or(legacy_mode & 0o777);
     file.set_permissions(Permissions::from_mode(if directory {
         mode | 0o700
     } else {
@@ -2286,6 +2328,88 @@ mod version_order_tests {
         let mut entry = key.sign(main)?;
         entry.put("have", int(have));
         Ok(entry)
+    }
+
+    #[test]
+    fn signed_posix_acl_modes_override_legacy_permissions_on_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir_all(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro = ShareKey::parse(&rw.read_key())?;
+        let folder = Folder::new(
+            root.clone(),
+            ro,
+            dir.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        for (name, kind, legacy, precise, expected) in [
+            ("empty.txt", 1, 0o644, Some(0o640), 0o640),
+            ("dir", 2, 0o755, Some(0o750), 0o750),
+            ("zero.txt", 1, 0o644, Some(0), 0o400),
+            ("legacy.txt", 1, 0o644, None, 0o644),
+        ] {
+            let entry = signed_file(&rw, &[name.as_bytes()], 0, 0)?;
+            let mut main = entry.field("main")?.clone();
+            main.put("type", int(kind));
+            main.put("perm", int(legacy));
+            if let Some(perm) = precise {
+                main.put(
+                    "acl",
+                    Value::List(vec![dict([
+                        ("type", int(0)),
+                        ("perm", int(perm)),
+                        ("uid", int(42)),
+                        ("gid", int(43)),
+                        ("un", bytes(b"owner")),
+                        ("gn", bytes(b"group")),
+                    ])]),
+                );
+            }
+            let entry = rw.sign(main)?;
+            folder.key.verify_entry(Some(&public), &entry)?;
+            folder.apply_without_data(&entry)?;
+            let status = fs::metadata(root.join(name))?;
+            assert_eq!(status.permissions().mode() & 0o777, expected, "{name}");
+        }
+        // Exercise the piece-staged replacement path as well as direct
+        // installs. The later modes are the only metadata changes in version 3.
+        for (version, payload, perm) in [
+            (2, b"received replacement".as_slice(), 0o640),
+            (3, b"received replacement".as_slice(), 0o600),
+        ] {
+            let source = NamedTempFile::new_in(dir.path())?;
+            fs::write(source.path(), payload)?;
+            let info = make_info(source.as_file(), stamp(&source.as_file().metadata()?), &rw)?;
+            let entry = signed_file(&rw, &[b"empty.txt"], payload.len(), 1)?;
+            let mut main = entry.field("main")?.clone();
+            main.put("hash", bytes(content_hash(&info, &rw)?));
+            main.put("otime", int(version));
+            main.put(
+                "acl",
+                Value::List(vec![dict([("type", int(0)), ("perm", int(perm))])]),
+            );
+            let entry = rw.sign(main)?;
+            folder.key.verify_entry(Some(&public), &entry)?;
+            let incoming = folder.begin(&entry)?.context("expected replacement")?;
+            let cached = folder
+                .piece_store(&entry, incoming.baseline())?
+                .context("expected replacement stage")?;
+            cached.metadata(&entry, &info, &folder.key)?;
+            cached.put(0, payload)?;
+            assert!(folder.finish(incoming, info, &cached)?);
+            cached.clear()?;
+            let target = root.join("empty.txt");
+            assert_eq!(fs::read(&target)?, payload);
+            assert_eq!(
+                fs::metadata(&target)?.permissions().mode() & 0o777,
+                perm as u32
+            );
+        }
+        Ok(())
     }
 
     #[test]

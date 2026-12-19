@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 from functools import wraps
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -27,6 +30,48 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_manifest_poll_does_not_fail_on_a_transient_database_lock(self):
+        with TemporaryDirectory() as tmp:
+            receiver = SimpleNamespace(state=Path(tmp))
+            with closing(sqlite3.connect(receiver.state / "rustle-sync.sqlite3")) as writer:
+                writer.executescript("""
+                    PRAGMA user_version=1;
+                    CREATE TABLE files (folder TEXT, path BLOB, entry BLOB);
+                """)
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("INSERT INTO files VALUES (?, ?, ?)", ("fixture", b"path", b"entry"))
+                self.assertFalse(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+                writer.commit()
+                self.assertTrue(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+
+                writer.execute("PRAGMA user_version=2")
+                with self.assertRaises(AssertionError):
+                    test_manifest_pages.manifest_index_ready(receiver, "fixture", 1)
+
+    def test_optimized_runner_never_executes_or_writes_a_report(self):
+        env = os.environ.copy()
+        env.pop("PYTHONOPTIMIZE", None)
+        script = str(DIR / "run.py")
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "results.json"
+            report.write_text("existing report")
+            args = ["--profile", "v2", "--report-json", str(report)]
+            for flags, overrides in ((["-O"], {}), ([], {"PYTHONOPTIMIZE": "1"})):
+                with self.subTest(flags=flags, overrides=overrides):
+                    run = subprocess.run([sys.executable, *flags, script, *args],
+                                         env={**env, **overrides}, capture_output=True,
+                                         text=True, timeout=20, check=False)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("E2E execution requires Python assertions", run.stderr)
+                    self.assertEqual(report.read_text(), "existing report")
+            normal = subprocess.run([sys.executable, script, *args], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertIn("--target-adapter is required to run tests", normal.stderr)
+        listed = subprocess.run([sys.executable, "-O", script, "--profile", "v2", "--list"],
+                                env=env, capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("def-read-only-peer-creates", listed.stdout.splitlines())
+
     def test_discovery_reports_import_errors_before_walking_suite(self):
         with patch("run.unittest.TestLoader") as loader:
             loader.return_value.errors = ["Failed to import test module: broken_browser"]
@@ -118,13 +163,16 @@ class FeatureRunnerTests(unittest.TestCase):
         rustle = self.list_cases("--profile", "rustle")
         self.assertLess(extended, rustle)
         self.assertEqual(rustle, self.list_cases("--profile", "all"))
-        self.assertTrue({
-            "advanced-peer-denies",
-            "test_owner_redelivers_signed_denial_on_new_substream",
-            "test_advanced_member_denial_survives_restart",
-            "test_headless_chromium_advanced_share_member_signed_denial",
-        } <= rustle - extended)
+        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
+            "advanced-target-denies",
+            "advanced-peer-denies",
+            "test_advanced_peer_owner_denies_pending_enrollment",
+            "test_owner_redelivers_denial_on_new_substream",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_denial",
+            "test_legacy_unsigned_refusal_survives_offline_restart",
+            "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
             "test_dht_only_discovery_transfers_without_known_hosts",
@@ -166,7 +214,7 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, *endpoints), expected)
         cases = self.list_cases("--profile", "v3", "--case", "advanced-*-denies",
                                 "--peer-adapter", "third-party")
-        self.assertEqual(cases, {"advanced-target-denies"})
+        self.assertEqual(cases, {"advanced-target-denies", "advanced-peer-denies"})
         self.assertEqual(self.list_cases("--profile", "rustle", "--case", "advanced-*-denies",
                                          "--peer-adapter", "third-party"),
                          {"advanced-target-denies", "advanced-peer-denies"})
@@ -228,7 +276,7 @@ class FeatureRunnerTests(unittest.TestCase):
                                                  "nonexistent:Adapter"), expected)
         names = self.list_cases("--profile", "v3", "--feature", "advanced")
         self.assertTrue({"advanced-peer-owns", "advanced-target-owns", "advanced-target-denies"} <= names)
-        self.assertNotIn("advanced-peer-denies", names)
+        self.assertIn("advanced-peer-denies", names)
         self.assertIn("advanced-peer-denies", self.list_cases("--profile", "all", "--feature", "advanced"))
         name = "advanced-target-denies"
         self.assertEqual(self.list_cases("--profile", "v3", "--case", name), {name})

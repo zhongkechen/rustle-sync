@@ -57,8 +57,22 @@ def start_selective(receiver, owner, read_key):
     return fid
 
 
-def saved_index(receiver, fid):
-    return data(receiver, "SELECT path, entry FROM files WHERE folder=? ORDER BY path", (fid,))
+def saved_index(receiver, fid, *, timeout=5):
+    return data(receiver, "SELECT path, entry FROM files WHERE folder=? ORDER BY path", (fid,),
+                timeout=timeout)
+
+
+def manifest_index_ready(receiver, fid, expected_count):
+    # The daemon may be committing the index. Keep retries in the caller's
+    # existing polling window, without treating a busy database as an index.
+    try:
+        return len(saved_index(receiver, fid, timeout=0)) == expected_count
+    except sqlite3.OperationalError as error:
+        code = getattr(error, "sqlite_errorcode", None)
+        if ((code is not None and code & 0xff == sqlite3.SQLITE_BUSY)
+                or (code is None and str(error) == "database is locked")):
+            return False
+        raise
 
 
 class ManifestPageTests(DaemonTestCase):
@@ -101,13 +115,11 @@ class ManifestPageTests(DaemonTestCase):
             first = f"get_files {limit} {remaining}"
             last = f"get_files_next {remaining % limit or limit} 0"
 
-            def indexed():
-                return len(saved_index(receiver, fid)) == expected_count
-
             wait_for(
                 f"{limit}-entry signed page, continuation and complete index",
                 25,
-                lambda: {first, last} <= set(sent.read_text().splitlines()) and indexed(),
+                lambda: ({first, last} <= set(sent.read_text().splitlines())
+                         and manifest_index_ready(receiver, fid, expected_count)),
             )
             self.assertTrue(set(paths) <= {row["path"] for row in receiver.http("GET", route + "/files")["files"]})
             self.assertFalse(any((receiver.share / path).is_file() for path in paths))
