@@ -1,0 +1,20 @@
+[
+  ["unauthenticated cannot reserve", "request", "unused", null, null, true, false, "reject"],
+  ["first request must prove secret", "request", "unused", null, 1, false, false, "reject"],
+  ["expired invitation cannot reserve", "request", "unused", null, 1, true, true, "reject"],
+  ["first verified applicant can reserve", "request", "unused", null, 1, true, false, "reserve"],
+  ["different verified applicant cannot replace pending", "request", "pending", 1, 2, true, false, "reject"],
+  ["bound pending retry reads decision", "request", "pending", 1, 1, false, false, "pending"],
+  ["authenticated final retry reads prior approval", "request", "approved", 1, 1, false, true, "approved"],
+  ["authenticated final retry reads terminal denial", "request", "denied", 1, 1, false, true, "denied"],
+  ["other applicant cannot read final approval", "request", "approved", 1, 2, true, false, "reject"],
+  ["missing fresh proof cannot read final approval", "request", "approved", 1, null, true, false, "reject"],
+  ["cannot approve before reservation", "owner", "unused", null, 1, true, false, "reject"],
+  ["valid owner approval still requires commit", "owner", "pending", 1, 1, true, false, "approve"],
+  ["approval at or after expiry rejected", "owner", "pending", 1, 1, true, true, "reject"],
+  ["owner decision must match applicant", "owner", "pending", 1, 2, true, false, "reject"],
+  ["unverified owner decision cannot approve", "owner", "pending", 1, null, true, false, "reject"],
+  ["owner can deny pending request", "owner", "pending", 1, 1, false, false, "deny"],
+  ["owner cannot reverse denial", "owner", "denied", 1, 1, true, false, "reject"],
+  ["replayed approval cannot apply twice", "owner", "approved", 1, 1, true, false, "reject"]
+]

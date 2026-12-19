@@ -1,0 +1,15 @@
+[
+  ["matching-approval", "pending", true, true, true, true, true, "check-approval"],
+  ["matching-denial-after-reconnect", "pending", false, true, true, true, true, "stage-denial"],
+  ["denial-redelivered-after-commit", "denied", false, true, true, true, true, "reject"],
+  ["denial-cannot-replace-approval", "approved", false, true, true, true, true, "reject"],
+  ["unsigned-legacy-rejection", "pending", false, true, false, false, false, "reject"],
+  ["missing-or-invalid-ed25519-denial", "pending", false, true, true, false, true, "reject"],
+  ["missing-or-invalid-ml-dsa-65-denial", "pending", false, true, true, true, false, "reject"],
+  ["missing-or-invalid-ed25519-approval", "pending", true, true, true, false, true, "reject"],
+  ["missing-or-invalid-ml-dsa-65-approval", "pending", true, true, true, true, false, "reject"],
+  ["wrong-bound-request", "pending", false, true, false, true, true, "reject"],
+  ["expired-request", "pending", false, false, true, true, true, "reject"],
+  ["no-pending-request", "unused", false, false, true, true, true, "reject"],
+  ["timeout-or-disconnect", "pending", null, true, false, false, false, "no-decision"]
+]

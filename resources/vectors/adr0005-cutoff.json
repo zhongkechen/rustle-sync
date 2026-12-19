@@ -1,0 +1,67 @@
+[
+  {
+    "name": "B is cutoff head",
+    "candidate": 2, "heads": [2], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "historical-only"
+  },
+  {
+    "name": "A is older history, not live permission",
+    "candidate": 1, "heads": [2], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "historical-only"
+  },
+  {
+    "name": "X is an offline sibling of cutoff B",
+    "candidate": 3, "heads": [2], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "outside"
+  },
+  {
+    "name": "backdated child of B cannot use closed grant",
+    "candidate": 4, "heads": [2], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "outside"
+  },
+  {
+    "name": "allow proof through a second parent",
+    "candidate": 3, "heads": [5], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "historical-only"
+  },
+  {
+    "name": "unverified cutoff header cannot prove itself",
+    "candidate": 2, "heads": [2], "parents": {"1": [], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "incomplete"
+  },
+  {
+    "name": "missing interior header does not prove absence",
+    "candidate": 3, "heads": [5], "parents": {"1": [], "2": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "incomplete"
+  },
+  {
+    "name": "unrelated missing branch does not negate verified ancestry",
+    "candidate": 2, "heads": [2, 3], "parents": {"1": [], "2": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 32, "expected": "historical-only"
+  },
+  {
+    "name": "verified empty cutoff excludes all history",
+    "candidate": 1, "heads": [], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 0, "max_edges": 0, "expected": "outside"
+  },
+  {
+    "name": "head count bounded before traversal",
+    "candidate": 1, "heads": [2, 3], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 1, "max_edges": 32, "expected": "incomplete"
+  },
+  {
+    "name": "traversal node budget causes deferral",
+    "candidate": 1, "heads": [2], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 1, "max_edges": 32, "expected": "incomplete"
+  },
+  {
+    "name": "traversal edge budget causes deferral",
+    "candidate": 1, "heads": [2], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 16, "max_edges": 0, "expected": "incomplete"
+  },
+  {
+    "name": "exact budget admits verified A",
+    "candidate": 1, "heads": [2], "parents": {"1": [], "2": [1], "3": [1], "4": [2], "5": [2, 3]},
+    "max_nodes": 2, "max_edges": 1, "expected": "historical-only"
+  }
+]
