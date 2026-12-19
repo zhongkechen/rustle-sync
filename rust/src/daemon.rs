@@ -82,6 +82,7 @@ pub struct Options {
     pub http: Option<String>,
     pub link_url: Option<String>,
     pub interval: Option<f64>,
+    pub max_parallel_peers: Option<usize>,
     pub verbose: bool,
 }
 
@@ -377,6 +378,7 @@ struct Node {
     direct_upgrade_interval: Duration,
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
+    lan_discovered_peers: Mutex<Discovered>,
     peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
     sync_max_time_diff: u64,
@@ -538,11 +540,7 @@ impl Node {
         )?;
         let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
         let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
-        let max_parallel_peers = config.max_parallel_peers.unwrap_or(1);
-        ensure!(
-            (1..=16).contains(&max_parallel_peers),
-            "max_parallel_peers must be between 1 and 16"
-        );
+        let max_parallel_peers = outbound_peer_limit(config.max_parallel_peers)?;
         let relay_fallback = config.relay_fallback_delay.unwrap_or(5.0);
         let direct_upgrade = config.direct_upgrade_interval.unwrap_or(10.0);
         ensure!(
@@ -586,6 +584,7 @@ impl Node {
             direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
+            lan_discovered_peers: Mutex::new(Discovered::new()),
             peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
             relay_clients: Mutex::new(Vec::new()),
@@ -1105,6 +1104,7 @@ impl Node {
         if state.persisted.folders.get(&id).is_some_and(|entry| {
             !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
         }) {
+            self.observe_lan_peer(&id, remote, address);
             self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
         }
     }
@@ -2038,10 +2038,11 @@ fn folder_peer_response(
     registration: &Registration,
     peer: &[&str],
 ) -> Result<Value> {
-    let statuses = node.peer_statuses(
-        &key.share,
-        registration.disconnected || registration.prefs.paused,
-    );
+    let unavailable = registration.disconnected || registration.prefs.paused;
+    let mut statuses = node.peer_statuses(&key.share, unavailable);
+    if !unavailable && !node.paused.load(Ordering::Acquire) {
+        node.extend_candidate_roster(&hex::encode(&key.share), &registration.prefs, &mut statuses);
+    }
     match peer {
         [] => Ok(json!({"peers": statuses})),
         [id] => statuses
@@ -2423,8 +2424,18 @@ fn read_config(path: &Path) -> Result<Value> {
 }
 
 /// Run the daemon until the process is stopped.
+fn outbound_peer_limit(configured: Option<usize>) -> Result<usize> {
+    let limit = configured.unwrap_or(10);
+    ensure!(
+        (1..=16).contains(&limit),
+        "max_parallel_peers must be an integer from 1 to 16"
+    );
+    Ok(limit)
+}
+
 pub fn serve(options: Options) -> Result<()> {
-    let config = load_config(options.config.as_deref())?;
+    let mut config = load_config(options.config.as_deref())?;
+    config.max_parallel_peers = options.max_parallel_peers.or(config.max_parallel_peers);
     let storage = options
         .storage
         .clone()
@@ -2914,6 +2925,16 @@ mod management_io_tests {
         assert!(!attempt.waiting(now));
         attempt.finish(now, false);
         assert_eq!(attempt.retry_at, Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn outbound_peer_limit_defaults_to_ten_and_enforces_the_supported_range() -> Result<()> {
+        assert_eq!(outbound_peer_limit(None)?, 10);
+        assert_eq!(outbound_peer_limit(Some(1))?, 1);
+        assert_eq!(outbound_peer_limit(Some(16))?, 16);
+        assert!(outbound_peer_limit(Some(0)).is_err());
+        assert!(outbound_peer_limit(Some(17)).is_err());
+        Ok(())
     }
 
     #[test]

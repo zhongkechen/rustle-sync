@@ -33,6 +33,10 @@ Authentication is required to bind the management interface to a non-loopback ad
 
 Management requests are handled with bounded application concurrency. On Linux, accepted Rust management connections inherit the listener’s write timeout. macOS does not inherit it; the application concurrency limit still applies. Socket reads and TLS handshakes are handled separately from application requests. Use a trusted network or a rate-limited reverse proxy if remote management is required.
 
+### Concurrent outgoing peers per share
+
+By default, the daemon schedules up to **10** outgoing peers concurrently per share. Set `"max_parallel_peers": 4` at the top level of the startup JSON or add `--max-parallel-peers 4` to the serve command. The supported range is **1–16**, the command line takes precedence, and changes take effect on restart. This option does not limit the peer roster or change inbound or daemon-wide connection limits.
+
 ## POSIX ownership and permissions
 
 Set `posix_fs_acl_mode` at the top level of the startup JSON. Only the integers below are accepted. Restart to apply the setting to the daemon's user shares. Changing it does not rewrite signed history.

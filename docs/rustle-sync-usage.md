@@ -77,9 +77,9 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 
 ### See a share's peers
 
-Open **Manage → Peers** for a standard or advanced share. The list updates while it is open, with one row per remote Peer ID known to this node for that share. It keeps the last reported device name when a peer goes offline; an unnamed peer shows a short Peer ID. The full ID distinguishes devices with identical names. The list is runtime connection history, not the advanced membership list or the list of configured addresses that have never connected. Restarting the local daemon clears that history.
+Open **Manage → Peers** for a standard or advanced share. The list updates while it is open and keeps the last reported name of peers that go offline. For standard shares, fresh LAN, Tracker, or DHT candidates without a session appear as **Discovered**, not as online. An address may be shown before the device identity is known. A configured address alone is not evidence of discovery. Restarting the daemon clears runtime observations. The roster is not the advanced membership list.
 
-`GET /api/v2/folders/{id}/peers` returns the same share-scoped rows, including the device-reported `name` (or `null`), `id`, `online`, `address`, `transport`, and `lastseen`. A device name is a label, not an identity or permission.
+`GET /api/v2/folders/{id}/peers` returns the same share-scoped rows, including `name`, `id`, `online`, `address`, `transport`, and `lastseen`. Discovery-only rows have `discovered: true`, `online: false`, and null name and transport. An address-only row uses an `addr:` ID. Discovery and names do not establish identity or permissions.
 
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
