@@ -40,6 +40,21 @@ def safe_symlink_target(target):
     )
 
 
+def manifest_mode(logical, default=None):
+    """Prefer unambiguous POSIX mode bits in a verified manifest's ACL."""
+    records = logical.get(b"acl")
+    if isinstance(records, list):
+        posix = [
+            record for record in records
+            if isinstance(record, dict) and type(record.get(b"type")) is int and record[b"type"] == 0
+        ]
+        if len(posix) == 1:
+            mode = posix[0].get(b"perm")
+            if type(mode) is int and 0 <= mode <= 0o777:
+                return mode
+    return logical.get(b"perm", default)
+
+
 def validate_metadata(perm, mtime):
     """Check the representable wire ranges before metadata can affect the filesystem."""
     if perm is not None and (type(perm) is not int or not 0 <= perm <= 0xFFFFFFFF):

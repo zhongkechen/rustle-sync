@@ -167,7 +167,9 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | Discovery and relay | Distinguish known addresses, LAN discovery, Tracker, DHT, and Relay. Verify the route actually used so fallback doesn't hide a failure. |
 | Third-party clients | Record the exact version, platform, share type, and direction. Report only what you observed. |
 
-Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link.
+Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link. Unsupported links, such as absolute links, are not installed and do not prevent unrelated entries from syncing. Resilio's share-root ACL marker is not installed as a user file or used to change the receiver's share-root permissions.
+
+For files and directories, Rustle Sync prefers valid POSIX mode bits in authenticated per-entry metadata when provided by the peer, and otherwise uses the legacy permission field. Rustle Sync still keeps the local owner access it needs to manage the entry; it does not change local ownership or install named-user, named-group, or default ACLs.
 
 When opening an issue, include minimal reproduction steps, expected and actual results, and log excerpts with real keys, private addresses, and personal file names removed. Don't submit third-party binaries, state databases, licenses, or raw packet captures. For automated checks and adapter usage, see [development and tests](development.md).
 This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, relay, or third-party client compatibility.
