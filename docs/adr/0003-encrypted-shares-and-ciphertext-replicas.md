@@ -78,3 +78,37 @@ Extend the [recovery](../../e2e/test_recovery.py) and [persisted-state contracts
 - Publish nested, empty and multi-piece files. Stop all writers, restart the replica and recover with a fresh reader using only that replica. Then stop all peers and recover independently using the reader key and then the writer key, without replica volume credentials. Compare paths and bytes. Verify reuse of checked pieces after interruption and source changes.
 - Check that replica files, indexes, caches, logs and management responses expose no plaintext names, file contents, read secrets or signing credentials. Reject replica-only decryption and reader or replica attempts to publish, replace or delete files across CLI, API and peer paths.
 - Reject changed role tags that attempt escalation, substituted descriptors, single signatures, cross-share blocks, reordered or missing pieces and altered tags. Exercise a valid signed deletion and a crash before commit. Confirm old D/E/F fixtures still pass separately and no mixed-format connection silently downgrades.
+
+## Candidate encrypted object encoding
+
+The internal Rust and Python object helpers implement the following candidate
+encoding. No daemon, CLI, HTTP endpoint or share-link parser uses it yet. A
+successful object check does not establish publication authority, inventory
+completeness or snapshot freshness.
+
+In the table below, concatenation is written `||`. Labels are ASCII, `00`
+denotes one zero byte, and share and version IDs are raw 32-byte values. An
+immutable object's version is generated at random before the first piece.
+The kind is exactly `metadata` or `content`.
+
+| Field | Encoding |
+| --- | --- |
+| AES key | HKDF-SHA384 with input `R`, salt `share_id`, info `"rustle-sync/v5/object/" \|\| kind \|\| 00 \|\| version_id`, output 32 bytes |
+| Nonce | Four zero bytes followed by the zero-based piece index as a big-endian 64-bit integer |
+| Additional authenticated data | `"rustle-sync/v5/piece" \|\| 00 \|\| share_id \|\| kind \|\| 00 \|\| version_id \|\| be64(index) \|\| be32(plaintext_length)` |
+| Ciphertext object | AES-256-GCM ciphertext followed by the 16-byte tag |
+| Public reference | Plaintext length and SHA-256 of the complete ciphertext object, covered by the verified inventory |
+
+A piece may be empty or at most 1 MiB. Reserve the maximum 64-bit index as the
+exhausted state. A sealer writes consecutive indexes and abandons the version
+on provider failure. After a restart, copy already verified ciphertext
+unchanged or create a fresh version; never restart encryption using an
+existing version ID. A replica can verify length and digest without `R`, but
+must authenticate the inventory before trusting a reference. The common
+[object vectors](../../rust/src/encrypted_objects_vectors.json) use public
+synthetic secrets only.
+
+Remaining work includes the portable role keys, pinned descriptor and dual
+signatures, signed inventory and history admission, network transfers,
+on-disk recovery layout, and CLI/API/UI integration. Keep this format
+experimental until the full acceptance checks pass in both implementations.

@@ -1,0 +1,29 @@
+{
+  "share_id": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "read_secret": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "replica_membership": "857260e14d2e4dab5d39afe0c461869cbc4d560bbe30e8dd941e3a4299bd5089",
+  "version": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "pieces": [
+    {
+      "kind": "metadata",
+      "index": 0,
+      "plaintext": "6e65737465642fe8b7a8e7abaf2e62696e",
+      "ciphertext": "bef44d6886b6292dd64f6e39f6e8925a91b6d88d0f12e859d027fe80b1ac356286",
+      "digest": "6bbb23a314e2d8816c7897a40f470f7800ede73b2caf5900aab4d39eaaf8ffd4"
+    },
+    {
+      "kind": "content",
+      "index": 0,
+      "plaintext": "007061796c6f6164",
+      "ciphertext": "7fc5f3c68ebfcef157aea932b71b50dce7b589dcd04bf4a8",
+      "digest": "d2aa30eaaedcb4015e5b3e5580c564d003fd99894a30c0a3869b5ac58e49d00b"
+    },
+    {
+      "kind": "content",
+      "index": 1,
+      "plaintext": "",
+      "ciphertext": "0342e0d8e49245ec2f58f3c0c34da608",
+      "digest": "6e4f9ff5c02e233066516c67b1b4af00343543a85d914a7108ae70f9c35b9213"
+    }
+  ]
+}

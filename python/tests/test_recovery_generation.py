@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: MPL-2.0
+
+import json
+import os
+from io import BytesIO
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, stage_ciphertext_block, verify_ciphertext_block
+
+
+class RecoveryGenerationTests(unittest.TestCase):
+    def test_stage_ciphertext_without_overwriting_existing_block(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            blocks = recovery / "blocks"
+            blocks.mkdir(parents=True)
+            current = recovery / "CURRENT"
+            current.write_bytes(b"a" * 64 + b"\n")
+            payload = b"x" * (2 * 65536 + 3)
+            digest = sha256(payload).digest()
+            target = blocks / digest.hex()
+
+            def stage(data):
+                stage_ciphertext_block(root, BytesIO(data), len(payload), digest)
+
+            for bad in (payload[:-1], payload + b"x", b"y" + payload[1:]):
+                with self.assertRaises(ValueError):
+                    stage(bad)
+                self.assertEqual(list(blocks.iterdir()), [])
+            stage(payload)
+            inode = target.stat().st_ino
+            verify_ciphertext_block(root, len(payload), digest)
+            stage(payload)
+            self.assertEqual(target.stat().st_ino, inode)
+            target.write_bytes(b"corrupt")
+            with self.assertRaises(ValueError):
+                stage(payload)
+            self.assertEqual(target.read_bytes(), b"corrupt")
+            self.assertEqual(list(blocks.iterdir()), [target])
+            self.assertEqual(current.read_bytes(), b"a" * 64 + b"\n")
+
+    def test_read_only_selected_generation_no_fallback(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            old, new = "a" * 64, "b" * 64
+            old_index, new_index = recovery / old / "index", recovery / new / "index"
+            for path, content in ((old_index, b"old"), (new_index, b"new")):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(content)
+            current = recovery / "CURRENT"
+            current.write_bytes(f"{old}\n".encode("ascii"))
+            self.assertEqual(selected_index(root, 3), (old, b"old"))
+            with self.assertRaises(ValueError):
+                selected_index(root, 2)
+            current.write_bytes(f"{new}\n".encode("ascii"))
+            self.assertEqual(selected_index(root, 3), (new, b"new"))
+            new_index.unlink()
+            with self.assertRaises(OSError):
+                selected_index(root, 3)
+            new_index.symlink_to(old_index)
+            with self.assertRaises(OSError):
+                selected_index(root, 3)
+            for bad in (new, f"{new.upper()}\n", f"{new}\n\n"):
+                current.write_bytes(bad.encode("ascii"))
+                with self.assertRaises(ValueError):
+                    selected_index(root, 3)
+            self.assertEqual(old_index.read_bytes(), b"old")
+
+    def test_immutable_block_must_match_authenticated_reference(self):
+        from hashlib import sha256
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocks = root / ".sync" / "Recovery" / "blocks"
+            blocks.mkdir(parents=True)
+            payload = b"x" * (2 * 65_536 + 3)
+            digest = sha256(payload).digest()
+            target = blocks / digest.hex()
+            with self.assertRaises(OSError):
+                verify_ciphertext_block(root, len(payload), digest)
+
+            target.write_bytes(payload)
+            verify_ciphertext_block(root, len(payload), digest)
+            for length in (len(payload) + 1, len(payload) - 1):
+                with self.assertRaisesRegex(ValueError, "length mismatch"):
+                    verify_ciphertext_block(root, length, digest)
+
+            target.write_bytes(b"y" * len(payload))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                verify_ciphertext_block(root, len(payload), digest)
+            target.unlink()
+            unrelated = root / "other"
+            unrelated.write_bytes(payload)
+            target.symlink_to(unrelated)
+            with self.assertRaises(OSError):
+                verify_ciphertext_block(root, len(payload), digest)
+            self.assertEqual(unrelated.read_bytes(), payload)
+
+
+    def test_selected_recovery_generation_matches_shared_disk_contract(self):
+        vectors = Path(__file__).resolve().parents[2] / "rust/src/recovery_generation_vectors.json"
+        old, new = json.loads(vectors.read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            blocks = recovery / "blocks"
+            blocks.mkdir(parents=True)
+            for item in (old, new):
+                index_path = recovery / item["id"] / "index"
+                index_path.parent.mkdir()
+                index_path.write_bytes(item["index"].encode("ascii"))
+            current = recovery / "CURRENT"
+            def publish(item, expected, *, known_index=None):
+                raw = item["index"].encode("ascii") if known_index is None else known_index
+                publish_recovery_generation(
+                    root, bytes.fromhex(item["id"]), bytes.fromhex(expected) if expected else None,
+                    (len(raw), sha256(raw).digest()),
+                    [(len(item["block"]), bytes.fromhex(item["digest"]))],
+                )
+
+            (blocks / old["digest"]).write_bytes(old["block"].encode("ascii"))
+            publish(old, None)
+
+            def verify_selected():
+                # These synthetic references are trusted test inputs. This is
+                # not a signed index or an end-to-end v5 restore.
+                generation, index = selected_index(root, 64)
+                item = {case["id"]: case for case in (old, new)}[generation]
+                self.assertEqual(index, item["index"].encode("ascii"))
+                verify_ciphertext_block(root, len(item["block"]), bytes.fromhex(item["digest"]))
+                return generation
+
+            # A staged but incomplete replacement never becomes selected.
+            with self.assertRaises(FileNotFoundError):
+                publish(new, old["id"])
+            self.assertEqual(verify_selected(), old["id"])
+            # A full-length but corrupted staged block must also leave CURRENT alone.
+            (blocks / new["digest"]).write_bytes(b"X" * len(new["block"]))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                publish(new, old["id"])
+            self.assertEqual(verify_selected(), old["id"])
+            (blocks / new["digest"]).write_bytes(new["block"].encode("ascii"))
+            with self.assertRaisesRegex(ValueError, "selector changed"):
+                publish(new, None)
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                publish(new, old["id"], known_index=b"x" * len(new["index"]))
+            self.assertEqual(verify_selected(), old["id"])
+            third = b"c" * 64 + b"\n"
+            fsync = os.fsync
+
+            def change_current_after_pointer_sync(fd):
+                fsync(fd)
+                if list(recovery.glob(".CURRENT-*")):
+                    competing = recovery / ".competing"
+                    competing.write_bytes(third)
+                    competing.replace(current)
+
+            with patch("rustle_sync.recovery_generation.os.fsync", side_effect=change_current_after_pointer_sync):
+                with self.assertRaisesRegex(ValueError, "selector changed"):
+                    publish(new, old["id"])
+            self.assertEqual(current.read_bytes(), third)
+            self.assertFalse(list(recovery.glob(".CURRENT-*")))
+            current.write_bytes((old["id"] + "\n").encode("ascii"))
+            publish(new, old["id"])
+            self.assertEqual(verify_selected(), new["id"])
+            self.assertFalse(list(recovery.glob(".CURRENT-*")))
+
+            # A corrupt committed block is an error, not a reason to prefer
+            # the still complete preceding generation.
+            (blocks / new["digest"]).write_bytes(b"HELLO")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                verify_selected()
+            self.assertEqual(current.read_bytes(), (new["id"] + "\n").encode("ascii"))
+            self.assertEqual((blocks / old["digest"]).read_bytes(), old["block"].encode("ascii"))

@@ -372,6 +372,12 @@ to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
 
+The portable recovery component tests exercise the selected index and the exact length and SHA-256 digest of an immutable ciphertext block. The caller still has to authenticate the reference and reverify bytes used for restore. These checks do not verify an inventory or publish a generation.
+
+The ADR 0003 recovery generation component test now exercises the real selector commit. It verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
+
+The ciphertext staging test verifies bytes before making the digest-named block visible. Short, oversized and corrupt input never publishes a block. A repeat keeps the verified file, and an invalid existing file is not overwritten. The selector is unchanged.
+
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.

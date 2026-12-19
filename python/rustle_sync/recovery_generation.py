@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Read the selected offline v5 recovery index without trusting its content."""
+
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+from pathlib import Path
+from secrets import token_hex
+import os
+import re
+import stat
+from typing import Sequence
+
+
+def _generation(selector: bytes) -> str:
+    if re.fullmatch(rb"[0-9a-f]{64}\n", selector) is None:
+        raise ValueError("Invalid recovery selector")
+    return selector[:-1].decode("ascii")
+
+
+def selected_index(share_root: Path, max_index_bytes: int) -> tuple[str, bytes]:
+    """Return opaque index bytes; this does not authenticate or restore a snapshot.
+
+    Read the selector once from a stopped replica. Never inspect other
+    generations when the selected one is missing or invalid.
+    """
+    if not 0 <= max_index_bytes < (1 << 63) - 1:
+        raise ValueError("Invalid recovery index limit")
+    with _recovery_directory(share_root) as (recovery, directory, _, _):
+        with _regular_file("CURRENT", recovery) as selector:
+            generation = _generation(_read_bounded(selector, 65))
+        with _regular_file("index", directory(generation, recovery)) as index:
+            return generation, _read_bounded(index, max_index_bytes)
+
+
+@contextmanager
+def _recovery_directory(share_root: Path):
+    with ExitStack() as stack:
+        def directory(name, parent=None):
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        root = directory(share_root)
+        metadata = directory(".sync", root)
+        yield directory("Recovery", metadata), directory, metadata, root
+
+
+@contextmanager
+def _regular_file(name, parent):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Recovery entry is not a regular file")
+        yield stream
+
+
+def _read_bounded(stream, maximum):
+    data = bytearray()
+    while block := stream.read(min(65536, maximum + 1 - len(data))):
+        data.extend(block)
+        if len(data) > maximum:
+            raise ValueError("Recovery entry exceeds its size limit")
+    return bytes(data)
+
+
+def verify_ciphertext_block(share_root: Path, length: int, digest: bytes) -> None:
+    """Verify a block against a reference authenticated by the caller.
+
+    A local match proves only ciphertext length and digest. It does not
+    authenticate an index, decrypt or install data, or establish that a
+    generation is complete. Future consumers must reverify on use.
+    """
+    _validate_reference(length, digest)
+    with _recovery_directory(share_root) as (recovery, directory, _, _):
+        with _regular_file(digest.hex(), directory("blocks", recovery)) as stream:
+            _verify_ciphertext_stream(stream, length, digest)
+
+
+def _validate_reference(length, digest):
+    if type(length) is not int or not 0 <= length < 1 << 63:
+        raise ValueError("Invalid recovery object length")
+    if not isinstance(digest, bytes) or len(digest) != 32:
+        raise ValueError("Invalid recovery object digest")
+
+def _verify_ciphertext_stream(stream, length, digest, sink=None):
+    actual = sha256()
+    remaining = length
+    while remaining:
+        chunk = stream.read(min(65536, remaining))
+        if not chunk:
+            raise ValueError("Recovery block length mismatch")
+        actual.update(chunk)
+        if sink is not None:
+            sink.write(chunk)
+        remaining -= len(chunk)
+    if stream.read(1):
+        raise ValueError("Recovery block length mismatch")
+    if actual.digest() != digest:
+        raise ValueError("Recovery block digest mismatch")
+
+
+def stage_ciphertext_block(share_root: Path, source, length: int, digest: bytes) -> None:
+    """Stream and publish one authenticated reference without replacing a block.
+
+    The caller holds the share lock and supplies a bounded ciphertext stream.
+    This does not change CURRENT or establish completeness or freshness.
+    """
+    _validate_reference(length, digest)
+    with _recovery_directory(share_root) as (recovery, directory, _, _):
+        blocks = directory("blocks", recovery)
+        temporary = ".block-" + token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=blocks)
+        try:
+            with os.fdopen(fd, "wb") as sink:
+                _verify_ciphertext_stream(source, length, digest, sink)
+                sink.flush()
+                os.fsync(sink.fileno())
+            try:
+                os.link(temporary, digest.hex(), src_dir_fd=blocks, dst_dir_fd=blocks, follow_symlinks=False)
+            except FileExistsError:
+                with _regular_file(digest.hex(), blocks) as existing:
+                    _verify_ciphertext_stream(existing, length, digest)
+                    os.fsync(existing.fileno())
+        finally:
+            os.unlink(temporary, dir_fd=blocks)
+        os.fsync(blocks)
+
+
+def _require_current(recovery, expected):
+    try:
+        with _regular_file("CURRENT", recovery) as selector:
+            current = bytes.fromhex(_generation(_read_bounded(selector, 65)))
+    except FileNotFoundError:
+        current = None
+    if current != expected:
+        raise ValueError("Recovery selector changed")
+
+
+def publish_recovery_generation(
+    share_root: Path,
+    generation: bytes,
+    expected_current: bytes | None,
+    index: tuple[int, bytes],
+    blocks: Sequence[tuple[int, bytes]],
+) -> None:
+    """Select a staged generation after verifying and syncing its files.
+
+    The caller holds the exclusive share lock, checked freshness, and
+    authenticated the index and its complete, bounded reference list. This
+    function does not authorize a snapshot or modify or prune its objects.
+    If the final sync fails, the rename may already be visible; re-read CURRENT.
+    """
+    if not isinstance(generation, bytes) or len(generation) != 32 or (
+        expected_current is not None
+        and (not isinstance(expected_current, bytes) or len(expected_current) != 32)
+    ):
+        raise ValueError("Invalid recovery generation ID")
+    _validate_reference(*index)
+    with _recovery_directory(share_root) as (recovery, directory, metadata, root):
+        _require_current(recovery, expected_current)
+        staged = directory(generation.hex(), recovery)
+        with _regular_file("index", staged) as stream:
+            _verify_ciphertext_stream(stream, *index)
+            os.fsync(stream.fileno())
+        if blocks:
+            block_dir = directory("blocks", recovery)
+            for length, digest in blocks:
+                _validate_reference(length, digest)
+                with _regular_file(digest.hex(), block_dir) as stream:
+                    _verify_ciphertext_stream(stream, length, digest)
+                    os.fsync(stream.fileno())
+            os.fsync(block_dir)
+        os.fsync(staged)
+        os.fsync(recovery)
+        os.fsync(metadata)
+        os.fsync(root)
+
+        temporary = ".CURRENT-" + token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=recovery)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(generation.hex().encode("ascii") + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Retain the exclusive lock; detect drift during verification.
+            _require_current(recovery, expected_current)
+            os.replace(temporary, "CURRENT", src_dir_fd=recovery, dst_dir_fd=recovery)
+            os.fsync(recovery)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=recovery)
+            except FileNotFoundError:
+                pass
