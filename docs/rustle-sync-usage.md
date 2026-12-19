@@ -174,4 +174,9 @@ For files and directories, Rustle Sync prefers valid POSIX mode bits in authenti
 When opening an issue, include minimal reproduction steps, expected and actual results, and log excerpts with real keys, private addresses, and personal file names removed. Don't submit third-party binaries, state databases, licenses, or raw packet captures. For automated checks and adapter usage, see [development and tests](development.md).
 This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, relay, or third-party client compatibility.
 
+
+### Publish POSIX file metadata
+
+Set top-level `"posix_fs_acl_mode": 1` or `2` in the startup JSON and restart to publish the complete POSIX owner, group and permission record on newly signed regular files. Both values enable the same **outgoing-only** behavior in Rustle. Omit the setting or use `0` (default) to disable it. This does not rewrite signed history or set the receiving user's owner or group. If either local name cannot be resolved, Rustle omits the whole record and still publishes ordinary permissions. These account names and IDs are visible to peers of an unencrypted share; in an encrypted share they are in the encrypted part of the file metadata. Enable only where sharing this information is appropriate.
+
 [Back to the documentation index](../README.md#more-documentation)

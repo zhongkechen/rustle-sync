@@ -239,6 +239,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                 peer,
                 false,
                 registration.prefs.clone(),
+                false,
             )?;
             import_index(&folder, &database, public, &mut report)?;
         } else {

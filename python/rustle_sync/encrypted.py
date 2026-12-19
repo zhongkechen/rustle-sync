@@ -344,6 +344,8 @@ def encrypt_manifest_main(plain_main: dict, enc_key: bytes) -> dict:
     if b"write_times" in plain_main:
         inner[b"write_times"] = plain_main[b"write_times"]
     if entry_type == 1:
+        if b"acl" in plain_main:
+            inner[b"acl"] = plain_main[b"acl"]
         if b"mtime" in plain_main:
             inner[b"mtime"] = plain_main[b"mtime"]
         if b"perm" in plain_main:
@@ -414,6 +416,8 @@ def decrypt_manifest_main(wire_main: dict, enc_key: bytes) -> dict:
     if b"write_times" in inner:
         plain[b"write_times"] = inner[b"write_times"]
     if real_type == 1:
+        if b"acl" in inner:
+            plain[b"acl"] = inner[b"acl"]
         plain[b"size"] = wire_main.get(b"size", 0)
         if b"mtime" in inner:
             plain[b"mtime"] = inner[b"mtime"]

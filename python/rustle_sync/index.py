@@ -6,6 +6,8 @@ from contextlib import contextmanager
 import hashlib
 import logging
 import os
+import pwd
+import grp
 from pathlib import Path
 import secrets
 import stat
@@ -117,13 +119,26 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
     return {path: (kind, status, stamp, payload) for path, kind, status, stamp, payload in walk(root, ())}
 
 
+def publication_acl(status):
+    try:
+        user = os.fsencode(pwd.getpwuid(status.st_uid).pw_name)
+        group = os.fsencode(grp.getgrgid(status.st_gid).gr_name)
+    except (KeyError, OSError):
+        return None
+    if not user or not group:
+        return None
+    return {b"type": 0, b"perm": status.st_mode & 0o777,
+            b"uid": status.st_uid, b"gid": status.st_gid, b"un": user, b"gn": group}
+
+
 class Folder:
     def __init__(
         self, config, store, peer_id, *,
-        ignore_symlinks=False, sync_extended_attributes=True, key=None,
+        ignore_symlinks=False, sync_extended_attributes=True, key=None, publish_posix_acl=False,
     ):
         self.config = config
         self.store = store
+        self.publish_posix_acl = publish_posix_acl
         self.peer_id = peer_id
         self.marker_tag = hashlib.sha256(peer_id + b":" + config.id.encode()).hexdigest().encode()
         self.ignore_symlinks = bool(ignore_symlinks)
@@ -304,6 +319,8 @@ class Folder:
                 b"time": version, b"otime": counter, b"owner": self.peer_id, b"write_times": 1}
         if not directory:
             main[b"size"] = status.st_size
+            if self.publish_posix_acl and (acl := publication_acl(status)) is not None:
+                main[b"acl"] = [acl]
         return main
 
     def scan(self, watch=None):

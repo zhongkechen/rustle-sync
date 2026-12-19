@@ -101,6 +101,8 @@ struct Config {
     enable_ipv6: Option<bool>,
     network_check_interval: Option<f64>,
     sync_extended_attributes: Option<bool>,
+    #[serde(default)]
+    posix_fs_acl_mode: u8,
     ignore_symlinks: Option<bool>,
     enable_file_system_notifications: Option<bool>,
     shared_folders: Option<Vec<StartupFolder>>,
@@ -323,6 +325,7 @@ fn open_registration(
     peer: PeerId,
     extended: bool,
     prefs: Preferences,
+    publish_posix_acl: bool,
 ) -> Result<Folder> {
     let root = registration.path.clone();
     let id = registration
@@ -340,6 +343,7 @@ fn open_registration(
             id: id.clone(),
         },
     )
+    .map(|folder| folder.with_posix_acl_publication(publish_posix_acl))
 }
 
 struct Node {
@@ -387,6 +391,7 @@ struct Node {
     incoming: AtomicUsize,
     extended_attributes: bool,
     ignore_symlinks: bool,
+    publish_posix_acl: bool,
     rates: Arc<Rates>,
     verbose: bool,
 }
@@ -477,6 +482,11 @@ impl Node {
         sync_interval: Duration,
         utp: Option<Arc<utp::Endpoint>>,
     ) -> Result<Self> {
+        ensure!(
+            config.posix_fs_acl_mode <= 2,
+            "posix_fs_acl_mode must be an integer from 0 to 2"
+        );
+        let publish_posix_acl = config.posix_fs_acl_mode != 0;
         let compression = CompressionConfig {
             enabled: config.tunnel_compress_stream.unwrap_or_default(),
             threshold: config.tunnel_compress_delay_size.unwrap_or(102400),
@@ -508,6 +518,7 @@ impl Node {
                 persisted.peer,
                 extended_attributes && registration.user_share(),
                 prefs,
+                publish_posix_acl && registration.user_share(),
             )?;
             folders.insert(id.clone(), Arc::new(folder));
         }
@@ -517,7 +528,12 @@ impl Node {
             "invalid transfer lifetime"
         );
         let rates = Rates::new(effective.download, effective.upload)?;
-        let advanced = advanced::Shares::load(&storage, persisted.peer, extended_attributes)?;
+        let advanced = advanced::Shares::load(
+            &storage,
+            persisted.peer,
+            extended_attributes,
+            publish_posix_acl,
+        )?;
         let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
         let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
         let max_parallel_peers = config.max_parallel_peers.unwrap_or(1);
@@ -597,6 +613,7 @@ impl Node {
             incoming: AtomicUsize::new(0),
             extended_attributes,
             ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
+            publish_posix_acl,
             rates: Arc::new(rates),
             verbose: options.verbose || std::env::var_os("RUSTLE_SYNC_DEBUG").is_some(),
         })
@@ -724,6 +741,7 @@ impl Node {
             self.peer,
             self.extended_attributes,
             prefs,
+            self.publish_posix_acl,
         )?);
         let mut next = state.persisted.clone();
         next.folders.insert(id.clone(), entry);
@@ -1890,6 +1908,7 @@ fn transition_mount(
                 node.peer,
                 node.extended_attributes,
                 next.prefs.clone(),
+                node.publish_posix_acl && next.user_share(),
             )?;
             folder.reset_local_observations();
             Some(Arc::new(folder))

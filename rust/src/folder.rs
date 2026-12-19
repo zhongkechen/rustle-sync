@@ -608,6 +608,7 @@ pub(crate) struct Folder {
     pub(crate) active: AtomicBool,
     pub(crate) last_sync: AtomicI64,
     extended_attributes: bool,
+    publish_posix_acl: bool,
     prefs: RwLock<Preferences>,
     cli_cache: Option<PathBuf>,
     peer: PeerId,
@@ -657,6 +658,7 @@ impl Folder {
             last_sync: AtomicI64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
+            publish_posix_acl: false,
             cli_cache: Some(storage),
             peer,
             index,
@@ -683,6 +685,7 @@ impl Folder {
             last_sync: AtomicI64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
+            publish_posix_acl: false,
             cli_cache: None,
             peer,
             index,
@@ -690,6 +693,11 @@ impl Folder {
             tree_cache: Mutex::new(None),
             placeholder_state: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn with_posix_acl_publication(mut self, enabled: bool) -> Self {
+        self.publish_posix_acl = enabled;
+        self
     }
 
     pub(crate) fn reset_local_observations(&self) {
@@ -1722,6 +1730,51 @@ fn permission_denied(error: &anyhow::Error) -> bool {
             .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
 }
 
+fn publication_acl(status: &EntryMeta) -> Option<Value> {
+    let (uid, gid) = (status.0.st_uid, status.0.st_gid);
+    let user = account_name(|buf, len, name| {
+        let mut account = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: account, result and the caller's writable buffer are live during this call.
+        let error = unsafe { libc::getpwuid_r(uid, account.as_mut_ptr(), buf, len, &mut result) };
+        if error == 0 && !result.is_null() {
+            // SAFETY: success with a nonnull result initialized the passwd structure.
+            *name = unsafe { (*result).pw_name };
+        }
+    })?;
+    let group = account_name(|buf, len, name| {
+        let mut account = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: account, result and the caller's writable buffer are live during this call.
+        let error = unsafe { libc::getgrgid_r(gid, account.as_mut_ptr(), buf, len, &mut result) };
+        if error == 0 && !result.is_null() {
+            // SAFETY: success with a nonnull result initialized the group structure.
+            *name = unsafe { (*result).gr_name };
+        }
+    })?;
+    Some(dict([
+        ("type", int(0)),
+        ("perm", int((status.mode() & 0o777) as usize)),
+        ("uid", Value::Int(i64::from(uid))),
+        ("gid", Value::Int(i64::from(gid))),
+        ("un", bytes(user)),
+        ("gn", bytes(group)),
+    ]))
+}
+
+// A bounded reentrant NSS buffer. Only accept a nonempty name contained in it.
+fn account_name(
+    lookup: impl FnOnce(*mut libc::c_char, usize, &mut *mut libc::c_char),
+) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; 65536];
+    let mut name = std::ptr::null_mut();
+    lookup(buffer.as_mut_ptr().cast(), buffer.len(), &mut name);
+    let offset = (name as usize).checked_sub(buffer.as_ptr() as usize)?;
+    let tail = buffer.get(offset..)?;
+    let end = tail.iter().position(|&b| b == 0)?;
+    (end != 0).then(|| tail[..end].to_vec())
+}
+
 // A mode-2 Resilio manifest may carry more precise POSIX bits in a
 // signed type-0 ACL record. Ignore ownership and other ACL types; never
 // change the signed manifest or apply ambiguous/unrepresentable values.
@@ -2116,6 +2169,11 @@ impl Scan<'_> {
             main.put("perm", int((status.mode() & 0o777) as usize));
             main.put("mtime", Value::Int(status.mtime().max(0)));
             if status.is_file() {
+                if self.folder.publish_posix_acl {
+                    if let Some(acl) = publication_acl(&status) {
+                        main.put("acl", Value::List(vec![acl]));
+                    }
+                }
                 main.put("size", int(current.size.try_into()?));
                 if current.size != 0 {
                     let value = match dir
@@ -2328,6 +2386,49 @@ mod version_order_tests {
         let mut entry = key.sign(main)?;
         entry.put("have", int(have));
         Ok(entry)
+    }
+
+    #[test]
+    fn scanned_file_versions_publish_complete_posix_acl_only_when_enabled() -> Result<()> {
+        for encrypted in [false, true] {
+            for enabled in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let root = dir.path().join("share");
+                fs::create_dir_all(root.join("child"))?;
+                let file = root.join("file.txt");
+                fs::write(&file, b"outgoing metadata")?;
+                fs::set_permissions(&file, Permissions::from_mode(0o640))?;
+                let key = ShareKey::generate(Some(if encrypted { 3 } else { 2 }), Some(encrypted))?;
+                let folder = Folder::new(
+                    root,
+                    key,
+                    dir.path().join("index"),
+                    [2; 20],
+                    false,
+                    Preferences::default(),
+                )?
+                .with_posix_acl_publication(enabled);
+                folder.scan()?;
+                let index = folder.index.lock().unwrap();
+                let file = &index.entries[&folder.key.wire_path(&[b"file.txt".to_vec()])].entry;
+                let main = file.field("main")?;
+                let logical = folder.key.logical(main)?;
+                if enabled {
+                    let acl = logical.field("acl")?.list()?;
+                    assert_eq!(acl.len(), 1);
+                    assert_eq!(acl[0].num("type")?, 0);
+                    assert_eq!(acl[0].num("perm")?, 0o640);
+                    assert!(acl[0].num("uid")? >= 0 && acl[0].num("gid")? >= 0);
+                    assert!(!acl[0].data("un")?.is_empty() && !acl[0].data("gn")?.is_empty());
+                } else {
+                    assert!(logical.get("acl").is_none());
+                }
+                if encrypted {
+                    assert!(main.get("acl").is_none());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

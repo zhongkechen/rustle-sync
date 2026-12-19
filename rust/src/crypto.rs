@@ -381,7 +381,7 @@ pub(crate) fn encrypt_main(logical: Value, key: &Key) -> Result<Value> {
     let mut inner = dict([("type", Value::Int(kind))]);
     copy_fields(&logical, &mut inner, &["write_times"]);
     match kind {
-        1 => copy_fields(&logical, &mut inner, &["mtime", "perm"]),
+        1 => copy_fields(&logical, &mut inner, &["mtime", "perm", "acl"]),
         2 => copy_fields(&logical, &mut inner, &["perm"]),
         3 => copy_fields(&logical, &mut inner, &["link"]),
         5 => {}
@@ -428,6 +428,9 @@ fn decrypt_main(wire: &Value, key: &Key) -> Result<Value> {
         &mut logical,
         &["write_times", "perm", "mtime", "link"],
     );
+    if kind == 1 {
+        copy_fields(&inner, &mut logical, &["acl"]);
+    }
     Ok(logical)
 }
 

@@ -189,6 +189,10 @@ class Node:
     def __init__(self, store, config, *, network_snapshot_provider=None, utp_socket=None):
         self.store = store
         self.config = config
+        mode = config.get("posix_fs_acl_mode", 0)
+        if type(mode) is not int or mode not in (0, 1, 2):
+            raise ValueError("posix_fs_acl_mode must be an integer from 0 to 2")
+        self.publish_posix_acl = mode != 0
         self.link_url = normalize_link_url(config.get("link_url", config.get("link_domain")))
         self.lock = RLock()
         self.stopping = Event()
@@ -371,6 +375,7 @@ class Node:
                 continue
             folder_obj = Folder(
                 folder_cfg, store, self.peer_id,
+                publish_posix_acl=self.publish_posix_acl and not folder_cfg.service,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1623,6 +1628,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
+                publish_posix_acl=self.publish_posix_acl,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1701,6 +1707,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
+                publish_posix_acl=self.publish_posix_acl,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
