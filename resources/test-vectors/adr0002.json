@@ -1,0 +1,56 @@
+{
+  "srp_upgrade": [
+    ["external PSK and hybrid DHE", 772, 4588, 4866, "external", false, true],
+    ["ticket is not external PSK", 772, 4588, 4866, "ticket", false, false],
+    ["certificate fallback", 772, 4588, 4866, "certificate", false, false],
+    ["unknown authentication", 772, 4588, 4866, null, false, false],
+    ["PSK without DHE", 772, 0, 4866, "external", false, false],
+    ["classical X25519", 772, 29, 4866, "external", false, false],
+    ["wrong cipher suite", 772, 4588, 4865, "external", false, false],
+    ["wrong TLS version", 771, 4588, 4866, "external", false, false],
+    ["early data", 772, 4588, 4866, "external", true, false]
+  ],
+  "session": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627",
+  "derivation": {
+    "digest": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    "share": "306b849b0af4dcb6e13a665c5feeaedc608631b74d72a03feef76de3e6cbca75d41ff270670cd5a1fa1a35c4626f3d8e",
+    "invite": "a9f74ee2946c41b306994f12d1af65c91ed200cdd75be9dffa0157907be09334e41fb8328f77e6c909538f17d8af8230"
+  },
+  "transcript": {
+    "frames": [
+      "0000004464353a6e6f6e636531363a000102030405060708090a0b0c0d0e0f353a72735f7071693165353a736861726532303a000102030405060708090a0b0c0d0e0f1011121365",
+      "0000002d64343a73616c7431363a30313233343536373839616263646566333a707562313a76353a72735f707169316565",
+      "0000002764333a707562313a77343a7265737032303a000102030405060708090a0b0c0d0e0f1011121365",
+      "0000003964353a6e6f6e636531363a101112131415161718191a1b1c1d1e1f343a7265737032303a1415161718191a1b1c1d1e1f202122232425262765"
+    ],
+    "digest": "68c38bf0a28b7a24761d6de0df0c381397e685079d6816ef92a400350093dccc334713ed1b0161c319ac54caee4a95c6",
+    "share": "0be6df08c81732a7c14fe0b77c5259336c4fe945cf7d210ee127883d7cb2adef6139e3c8096c342de95983398472a006",
+    "invite": "db158c80859445dada258df1885c740f83d0327867162e4ea429398d39d9a6e3a241a8f081726a96a1b4d282fa490da7"
+  },
+  "new_share_floor": [
+    {"name": "v5 fresh hybrid", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": true},
+    {"name": "v5 no provider", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": null, "accept": false},
+    {"name": "v5 legacy opening", "pinned": "v5", "opening": null, "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "v5 mismatched opening", "pinned": "v5", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "v5 unverified route", "pinned": "v5", "opening": "v5", "route": null, "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "v5 other verified route", "pinned": "v5", "opening": "v5", "route": "other-verified", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": true},
+    {"name": "v5 TLS 1.2", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": {"version": 771, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "v5 classical group", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": {"version": 772, "group": 29, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "v5 unreported group", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": {"version": 772, "group": 0, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "v5 resumed", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": true, "exporter": true}, "accept": false},
+    {"name": "v5 early data", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": true, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "v5 exporter unavailable", "pinned": "v5", "opening": "v5", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": false}, "accept": true},
+    {"name": "advanced-pq fresh hybrid", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": true},
+    {"name": "advanced-pq no provider", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": null, "accept": false},
+    {"name": "advanced-pq legacy opening", "pinned": "advanced-pq", "opening": null, "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq mismatched opening", "pinned": "advanced-pq", "opening": "v5", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq unverified route", "pinned": "advanced-pq", "opening": "advanced-pq", "route": null, "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq other verified route", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "other-verified", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq TLS 1.2", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 771, "group": 4588, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq classical group", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 29, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq unreported group", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 0, "early_data": false, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq resumed", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": true, "exporter": true}, "accept": false},
+    {"name": "advanced-pq early data", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": true, "resumed": false, "exporter": true}, "accept": false},
+    {"name": "advanced-pq exporter unavailable", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": false}, "accept": false}
+  ]
+}

@@ -90,9 +90,27 @@ Once selected, **any failure closes the connection**. A timeout, reset, invalid 
 
 On Linux at Rustle Sync `0f055ae`, the Python responder did not echo `rs_pq=1` when it was added to the opening over local pipes. It completed SRP and exchanged legacy frames in both directions for A/B, D/E, D/F, G/H, M and invitation credentials. Separately, OpenSSL 3.5.10 completed an in-memory hybrid handshake with a random external PSK and rejected a mismatched PSK and an X25519-only server. These checks leave the proposed binding, Rust and third-party interoperability unverified.
 
+### Implementation checkpoint (not enabled)
+
+Both implementations now share test vectors for exact wire-byte transcript hashing
+and purpose-separated PSK derivation. Python bounds the initiating side's SRP
+offer and proof to 4096 bytes before reading their bodies, matching its responder
+and Rust. This does not send or select `rs_pq`.
+
+The [optional provider probe](../../e2e/tools/probe_pq_tls.c) uses OpenSSL 3.5 or
+later to check the required external PSK, TLS version, group and cipher over a
+fragmented in-memory byte stream. It rejects missing and mismatched PSKs and an
+X25519-only server. This demonstrates provider behavior with synthetic PSKs,
+not SRP integration or protection of daemon traffic. The Python standard
+`ssl` interface does not expose the required TLS 1.3 session callbacks and
+negotiated-group check; the Rust OpenSSL binding in use does not expose the
+required external-PSK session callbacks. An audited provider adapter and shipped
+runtime support remain required, as do connection-mode configuration,
+fail-closed negotiation, advanced mutual TLS and route-level compatibility tests.
+
 ### Rollout and acceptance
 
-1. Review the SRP-to-TLS binding independently. Prove that both language bindings and shipped images can select and inspect the group, enforce the external PSK mode and handle fragmented reads. The Python initiator currently relies on the general 16 MiB read limit for SRP replies. Apply the same 4096-byte handshake limit as Rust and the Python responder. Keep the feature experimental until both implementations pass.
+1. Review the SRP-to-TLS binding independently. Prove that both language bindings and shipped images can select and inspect the group, enforce the external PSK mode and handle fragmented reads. Keep the feature experimental until both implementations pass.
 2. Share positive and negative vectors. For a derivation-only check, use synthetic SRP secret bytes `00..27` and transcript digest bytes `00..2f` (inclusive hex ranges). Expected 48-byte outputs are below. Also test real handshakes with stripped, malformed and replayed offers, altered transcripts, wrong proofs, missing PSKs, classical-only groups, truncated records and invalid tags. Assert that failed upgrades release no application data and never retry in legacy mode.
 
    ```text

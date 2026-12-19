@@ -23,7 +23,10 @@ const MODULUS: &str = concat!(
     "690894bc1f65e00de15b4b2aa6d87100c9ecc2527e45eb849deb14bb2049b163",
     "ea04187fd27c1bd9c7958cd40ce7067a9c024f9b7c5a0b4f5003686161f0605b"
 );
+mod pq_transcript;
+
 const GREETING: &[u8] = b"RESSN\0";
+const SRP_DICTIONARY_LIMIT: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const READ_CHUNK: usize = 64 * 1024;
@@ -189,7 +192,10 @@ fn read_message(mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Value> 
     let mut header = [0; 4];
     read(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
-    ensure!((1..=4096).contains(&length), "invalid greeting length");
+    ensure!(
+        (1..=SRP_DICTIONARY_LIMIT).contains(&length),
+        "invalid greeting length"
+    );
     let mut data = vec![0; length];
     read(&mut data)?;
     decode(&data)

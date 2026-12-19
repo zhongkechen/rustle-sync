@@ -288,17 +288,24 @@ class Ipv6AndNatTests(unittest.TestCase):
             node_a.start()
             node_b.start()
             node_a.add_folder(str(dir_a), key, force=True, searchlan=False)
+            ipv6_endpoint = f"[::1]:{node_a.peer_port}"
             folder_b = node_b.add_folder(
                 str(dir_b), key, force=True, searchlan=False,
-                hosts=[f"[::1]:{node_a.peer_port}"],
+                hosts=[ipv6_endpoint],
             )
-            eventually(
-                lambda: (dir_b / "hello_v6.txt").is_file()
-                and (dir_b / "hello_v6.txt").read_bytes() == b"synced directly over ipv6 tcp",
-                timeout=15,
-            )
-            with folder_b.lock:
-                self.assertTrue(folder_b.peers[f"[::1]:{node_a.peer_port}"]["online"])
+
+            def synced_over_ipv6_tcp():
+                # File publication can finish before the outgoing peer state is recorded.
+                with folder_b.lock:
+                    peer = folder_b.peers.get(ipv6_endpoint, {})
+                    if not (peer.get("online") and peer.get("transport") == "tcp"):
+                        return False
+                return (
+                    (dir_b / "hello_v6.txt").is_file()
+                    and (dir_b / "hello_v6.txt").read_bytes() == b"synced directly over ipv6 tcp"
+                )
+
+            eventually(synced_over_ipv6_tcp, timeout=15)
 
             # Verify direct Client works against dual-stack node_a via BOTH IPv6 ::1 and IPv4 127.0.0.1!
             c6 = Client("::1", node_a.peer_port, key.key)
