@@ -258,7 +258,7 @@ class Node:
                 raise ValueError("bind_interface must be a non-empty string")
             self.bind_interface = self.bind_interface.strip()
             validate_bind_interface(self.bind_interface)
-        self.max_parallel_peers = config.get("max_parallel_peers", 1)
+        self.max_parallel_peers = config.get("max_parallel_peers", 10)
         if type(self.max_parallel_peers) is not int or not 1 <= self.max_parallel_peers <= 16:
             raise ValueError("max_parallel_peers must be an integer from 1 to 16")
         self.sync_max_time_diff = config.get("sync_max_time_diff", 0)
@@ -2992,6 +2992,8 @@ def serve_main(args):
         config["listening_address"], config["listening_port"] = endpoint(args.listen, allow_zero=True)
     if args.interval is not None:
         config["folder_rescan_interval"] = args.interval
+    if args.max_parallel_peers is not None:
+        config["max_parallel_peers"] = args.max_parallel_peers
     if args.link_url is not None:
         config["link_url"] = args.link_url
     elif args.link_domain is not None:

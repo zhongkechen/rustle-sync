@@ -97,6 +97,35 @@ def legacy_session(base):
 
 
 class DaemonTests(unittest.TestCase):
+    def test_outbound_peer_limit_default_and_serve_cli_override(self):
+        from rustle_sync.__main__ import _build_parser
+        from rustle_sync.daemon import serve_main
+
+        self.assertEqual(self.start_node("default")[0].max_parallel_peers, 10)
+        self.assertEqual(self.start_node("configured", max_parallel_peers=1)[0].max_parallel_peers, 1)
+        config = self.root / "peer-limit.json"
+        config.write_text(json.dumps({"max_parallel_peers": 17}))
+        parser, _ = _build_parser()
+
+        def observed(store, startup):
+            node = Node(store, startup)
+            self.addCleanup(node.close)
+            self.assertEqual(node.max_parallel_peers, 16)
+            raise RuntimeError("startup probe")
+
+        args = parser.parse_args([
+            "serve", "--storage", str(self.root / "cli"), "--config", str(config),
+            "--max-parallel-peers", "16",
+        ])
+        with (patch("rustle_sync.daemon.Node", side_effect=observed),
+              self.assertRaisesRegex(RuntimeError, "startup probe")):
+            serve_main(args)
+        for value in (0, 17):
+            args.max_parallel_peers = value
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "max_parallel_peers must be an integer from 1 to 16"):
+                serve_main(args)
+
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
