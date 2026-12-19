@@ -13,7 +13,7 @@ from .codec import sha
 from .encrypted import (
     crypt_piece, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash,
 )
-from .filesystem import install_chunks, open_directory, open_source, safe_name
+from .filesystem import install_chunks, manifest_mode, open_directory, open_source, safe_name
 from .protocol import MAX_RECORD
 
 
@@ -331,7 +331,7 @@ class PieceCache:
 
     def install(
         self, output, *, before_replace=None, compare=False, preserve_metadata=False,
-        enc_key=None, disk_path=None, logical_main=None,
+        enc_key=None, disk_path=None, logical_main=None, owner=None,
     ):
         output.mkdir(parents=True, exist_ok=True)
         main = self.entry[b"main"]
@@ -346,8 +346,8 @@ class PieceCache:
         return install_chunks(
             output, target_path, stream,
             before_replace=before_replace, compare=compare,
-            perm=meta_main.get(b"perm", 0o644) if preserve_metadata else None,
-            mtime=meta_main.get(b"mtime") if preserve_metadata else None,
+            perm=manifest_mode(meta_main, 0o644) if preserve_metadata else None,
+            mtime=meta_main.get(b"mtime") if preserve_metadata else None, owner=owner,
         )
 
     def discard(self):

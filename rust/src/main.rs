@@ -41,6 +41,9 @@ enum Command {
         link_url: Option<String>,
         #[arg(long)]
         interval: Option<f64>,
+        /// Maximum concurrent outgoing peers per share (1-16; default: 10).
+        #[arg(long)]
+        max_parallel_peers: Option<usize>,
         #[arg(long)]
         verbose: bool,
     },
@@ -97,6 +100,7 @@ fn main() -> Result<()> {
             http,
             link_url,
             interval,
+            max_parallel_peers,
             verbose,
         } => serve_with_storage_protection(
             Options {
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
                 http,
                 link_url,
                 interval,
+                max_parallel_peers,
                 verbose,
             },
             storage_protection,

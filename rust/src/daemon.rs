@@ -82,6 +82,7 @@ pub struct Options {
     pub http: Option<String>,
     pub link_url: Option<String>,
     pub interval: Option<f64>,
+    pub max_parallel_peers: Option<usize>,
     pub verbose: bool,
 }
 
@@ -101,6 +102,8 @@ struct Config {
     enable_ipv6: Option<bool>,
     network_check_interval: Option<f64>,
     sync_extended_attributes: Option<bool>,
+    #[serde(default)]
+    posix_fs_acl_mode: u8,
     ignore_symlinks: Option<bool>,
     enable_file_system_notifications: Option<bool>,
     shared_folders: Option<Vec<StartupFolder>>,
@@ -323,6 +326,7 @@ fn open_registration(
     peer: PeerId,
     extended: bool,
     prefs: Preferences,
+    posix_fs_acl_mode: u8,
 ) -> Result<Folder> {
     let root = registration.path.clone();
     let id = registration
@@ -340,6 +344,13 @@ fn open_registration(
             id: id.clone(),
         },
     )
+    .map(|folder| {
+        folder.with_posix_acl_mode(if registration.user_share() {
+            posix_fs_acl_mode
+        } else {
+            0
+        })
+    })
 }
 
 struct Node {
@@ -367,6 +378,7 @@ struct Node {
     direct_upgrade_interval: Duration,
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
+    lan_discovered_peers: Mutex<Discovered>,
     peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
     sync_max_time_diff: u64,
@@ -387,6 +399,7 @@ struct Node {
     incoming: AtomicUsize,
     extended_attributes: bool,
     ignore_symlinks: bool,
+    posix_fs_acl_mode: u8,
     rates: Arc<Rates>,
     verbose: bool,
 }
@@ -477,6 +490,7 @@ impl Node {
         sync_interval: Duration,
         utp: Option<Arc<utp::Endpoint>>,
     ) -> Result<Self> {
+        let posix_fs_acl_mode = config.posix_fs_acl_mode;
         let compression = CompressionConfig {
             enabled: config.tunnel_compress_stream.unwrap_or_default(),
             threshold: config.tunnel_compress_delay_size.unwrap_or(102400),
@@ -508,6 +522,7 @@ impl Node {
                 persisted.peer,
                 extended_attributes && registration.user_share(),
                 prefs,
+                posix_fs_acl_mode,
             )?;
             folders.insert(id.clone(), Arc::new(folder));
         }
@@ -517,14 +532,15 @@ impl Node {
             "invalid transfer lifetime"
         );
         let rates = Rates::new(effective.download, effective.upload)?;
-        let advanced = advanced::Shares::load(&storage, persisted.peer, extended_attributes)?;
+        let advanced = advanced::Shares::load(
+            &storage,
+            persisted.peer,
+            extended_attributes,
+            posix_fs_acl_mode,
+        )?;
         let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
         let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
-        let max_parallel_peers = config.max_parallel_peers.unwrap_or(1);
-        ensure!(
-            (1..=16).contains(&max_parallel_peers),
-            "max_parallel_peers must be between 1 and 16"
-        );
+        let max_parallel_peers = outbound_peer_limit(config.max_parallel_peers)?;
         let relay_fallback = config.relay_fallback_delay.unwrap_or(5.0);
         let direct_upgrade = config.direct_upgrade_interval.unwrap_or(10.0);
         ensure!(
@@ -568,6 +584,7 @@ impl Node {
             direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
+            lan_discovered_peers: Mutex::new(Discovered::new()),
             peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
             relay_clients: Mutex::new(Vec::new()),
@@ -597,6 +614,7 @@ impl Node {
             incoming: AtomicUsize::new(0),
             extended_attributes,
             ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
+            posix_fs_acl_mode,
             rates: Arc::new(rates),
             verbose: options.verbose || std::env::var_os("RUSTLE_SYNC_DEBUG").is_some(),
         })
@@ -724,6 +742,7 @@ impl Node {
             self.peer,
             self.extended_attributes,
             prefs,
+            self.posix_fs_acl_mode,
         )?);
         let mut next = state.persisted.clone();
         next.folders.insert(id.clone(), entry);
@@ -1085,6 +1104,7 @@ impl Node {
         if state.persisted.folders.get(&id).is_some_and(|entry| {
             !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
         }) {
+            self.observe_lan_peer(&id, remote, address);
             self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
         }
     }
@@ -1890,6 +1910,7 @@ fn transition_mount(
                 node.peer,
                 node.extended_attributes,
                 next.prefs.clone(),
+                node.posix_fs_acl_mode,
             )?;
             folder.reset_local_observations();
             Some(Arc::new(folder))
@@ -2017,10 +2038,11 @@ fn folder_peer_response(
     registration: &Registration,
     peer: &[&str],
 ) -> Result<Value> {
-    let statuses = node.peer_statuses(
-        &key.share,
-        registration.disconnected || registration.prefs.paused,
-    );
+    let unavailable = registration.disconnected || registration.prefs.paused;
+    let mut statuses = node.peer_statuses(&key.share, unavailable);
+    if !unavailable && !node.paused.load(Ordering::Acquire) {
+        node.extend_candidate_roster(&hex::encode(&key.share), &registration.prefs, &mut statuses);
+    }
     match peer {
         [] => Ok(json!({"peers": statuses})),
         [id] => statuses
@@ -2348,7 +2370,13 @@ fn decode_query(value: &str) -> Result<Vec<u8>> {
 fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(path) => {
-            Ok(serde_json::from_value(read_config(path)?).context("invalid daemon config")?)
+            let config: Config =
+                serde_json::from_value(read_config(path)?).context("invalid daemon config")?;
+            ensure!(
+                config.posix_fs_acl_mode <= 2,
+                "posix_fs_acl_mode must be an integer from 0 to 2"
+            );
+            Ok(config)
         }
         None => Ok(Config::default()),
     }
@@ -2395,6 +2423,15 @@ fn read_config(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&decoded).context("invalid startup JSON configuration")?)
 }
 
+fn outbound_peer_limit(configured: Option<usize>) -> Result<usize> {
+    let limit = configured.unwrap_or(10);
+    ensure!(
+        (1..=16).contains(&limit),
+        "max_parallel_peers must be an integer from 1 to 16"
+    );
+    Ok(limit)
+}
+
 /// Requested local storage policy, independent of management authentication.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum StorageProtection {
@@ -2418,7 +2455,8 @@ pub fn serve_with_storage_protection(
         protection != StorageProtection::Encrypted,
         "Encrypted daemon storage is not yet available"
     );
-    let config = load_config(options.config.as_deref())?;
+    let mut config = load_config(options.config.as_deref())?;
+    config.max_parallel_peers = options.max_parallel_peers.or(config.max_parallel_peers);
     let storage = options
         .storage
         .clone()
@@ -2863,6 +2901,29 @@ mod management_io_tests {
     use super::*;
 
     #[test]
+    fn posix_owner_mapping_requires_explicit_integer_mode() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("config.json");
+        assert_eq!(load_config(None)?.posix_fs_acl_mode, 0);
+        for value in [
+            json!(true),
+            json!(1.0),
+            json!("2"),
+            json!(null),
+            json!(-1),
+            json!(3),
+        ] {
+            fs::write(&path, json!({"posix_fs_acl_mode":value}).to_string())?;
+            assert!(load_config(Some(&path)).is_err());
+        }
+        for mode in 0..=2 {
+            fs::write(&path, json!({"posix_fs_acl_mode":mode}).to_string())?;
+            assert_eq!(load_config(Some(&path))?.posix_fs_acl_mode, mode);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn application_slots_are_bounded_and_reusable() {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let mut slots: Vec<_> = (0..MANAGEMENT_WORKERS)
@@ -2892,6 +2953,16 @@ mod management_io_tests {
         assert!(!attempt.waiting(now));
         attempt.finish(now, false);
         assert_eq!(attempt.retry_at, Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn outbound_peer_limit_defaults_to_ten_and_enforces_the_supported_range() -> Result<()> {
+        assert_eq!(outbound_peer_limit(None)?, 10);
+        assert_eq!(outbound_peer_limit(Some(1))?, 1);
+        assert_eq!(outbound_peer_limit(Some(16))?, 16);
+        assert!(outbound_peer_limit(Some(0)).is_err());
+        assert!(outbound_peer_limit(Some(17)).is_err());
+        Ok(())
     }
 
     #[test]

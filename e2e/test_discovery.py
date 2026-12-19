@@ -49,9 +49,9 @@ class DiscoveryTests(DaemonTestCase):
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK) as origin:
             config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 0.5,
-                      "tracker_protocols": ["tcp"], "lan_discovery": False}
+                      "lan_discovery": False, "enable_dht": False}
             owner = self.start_node("advanced-tracker-owner", command=self.peer_command, **config)
-            member = self.start_node("advanced-tracker-member", **config)
+            member = self.start_node("advanced-tracker-member", tracker_protocols=["tcp"], **config)
             self.check_advanced_discovery(owner, member, tracker=True)
 
     @requires_version("v3", feature="advanced")
@@ -91,7 +91,7 @@ class DiscoveryTests(DaemonTestCase):
 
             config = {"tunnel_protocols": ["utp"], "tracker_protocols": ["utp"],
                       "enable_utp": True, "sync_conf_url": origin + "/sync.conf",
-                      "tracker_refresh_interval": 1.0}
+                      "tracker_refresh_interval": 1.0, "lan_discovery": False, "enable_dht": False}
             sender = self.start_node("tracker-python", command=self.peer_cli_command, **config)
             receiver = self.start_node("tracker-target", **config)
             content = b"discovered using the shared uTP Tracker socket"
@@ -137,9 +137,10 @@ class DiscoveryTests(DaemonTestCase):
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK, relay_port=relay_port) as origin:
             config = {"sync_conf_url": origin + "/sync.conf", "tunnel_protocols": ["relay"],
-                      "tracker_refresh_interval": 1.0, "relay_fallback_delay": 0.0}
+                      "tracker_refresh_interval": 1.0, "relay_fallback_delay": 0.0,
+                      "lan_discovery": False, "enable_dht": False}
             sender = self.start_node("relay-sender", command=self.peer_cli_command, **config)
-            receiver = self.start_node("relay-receiver", **config)
+            receiver = self.start_node("relay-receiver", tracker_protocols=["tcp"], **config)
             content = b"transferred through a TCP relay" * 65536
             prefs = {"searchlan": False, "usetracker": True, "relay": True, "searchdht": False}
             owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
@@ -156,8 +157,9 @@ class DiscoveryTests(DaemonTestCase):
         _, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:{dht_port}",
                             "--public-host", LOOPBACK) as origin:
+            # Bootstrap via the test Hub's sync.conf, not public DHT nodes or known hosts.
             config = {"sync_conf_url": origin + "/sync.conf", "enable_dht": True,
-                      "dht_refresh_interval": 1.0}
+                      "lan_discovery": False, "dht_refresh_interval": 1.0}
             sender = self.start_node("dht-sender", command=self.peer_cli_command, **config)
             receiver = self.start_node("dht-receiver", **config)
             content = b"discovered through DHT only"
@@ -182,7 +184,7 @@ class DiscoveryTests(DaemonTestCase):
                             "--public-host", LOOPBACK) as origin:
             with HTTP.open(origin + "/sync.conf", timeout=5) as response:
                 dht_nodes = json.load(response)["dht_nodes"]
-            config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"],
+            config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"], "lan_discovery": False,
                       "dht_refresh_interval": 1.0, "dht_query_timeout": 0.5,
                       "folder_defaults": {"use_dht": True}, "folder_config": {"dht_nodes": dht_nodes}}
             sender = self.start_node("dht-utp-sender", command=self.peer_command,
@@ -202,11 +204,12 @@ class DiscoveryTests(DaemonTestCase):
             if force_fallback:
                 self.assertNotEqual(settings["udp_port"], settings["listeningport"])
             payload = b"IPv4 DHT discovered a peer on its shared uTP socket"
-            created = sender.control("share_create", path=str(sender.share), version=2,
-                                     searchlan=False, searchdht=True)
+            prefs = {"searchlan": False, "searchdht": True, "usetracker": False, "relay": False}
+            created = sender.control("share_create", path=str(sender.share), version=2, **prefs)
             (sender.share / "dht-utp.txt").write_bytes(payload)
-            followed = receiver.http("POST", "folders", {"path": str(receiver.share),
-                                                        "secret": created["rosecret"], "searchlan": False})
+            followed = receiver.http("POST", "folders", {
+                "path": str(receiver.share), "secret": created["rosecret"], **prefs,
+            })
             self.assertTrue(receiver.http("GET", f"folders/{followed['id']}/prefs")["searchdht"])
             received = receiver.share / "dht-utp.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=25)
@@ -231,16 +234,17 @@ class DiscoveryTests(DaemonTestCase):
         tracker_port, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK, "--refresh", "60") as origin:
-            config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 1.0}
+            config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 1.0,
+                      "lan_discovery": False, "enable_dht": False}
             sender = self.start_node("tracker-sender", command=self.peer_command, **config)
-            receiver = self.start_node("tracker-receiver", **config)
+            receiver = self.start_node("tracker-receiver", tracker_protocols=["tcp"],
+                                       tunnel_protocols=["tcp"], **config)
             content = b"discovered via tcp tracker!\n"
             # No known hosts and no LAN discovery.
-            owner = sender.control("share_create", path=str(sender.share), version=2,
-                                   searchlan=False, usetracker=True, relay=False)
+            prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
+            owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
             (sender.share / "from_tracker.txt").write_bytes(content)
-            receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["secret"],
-                                              "searchlan": False, "usetracker": True, "relay": False})
+            receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["secret"], **prefs})
             received = receiver.share / "from_tracker.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=15)
             reply = b"bidirectional over tracker discovery"

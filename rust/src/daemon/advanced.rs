@@ -182,7 +182,12 @@ pub(super) struct Shares {
 }
 
 impl Shares {
-    pub(super) fn load(storage: &Path, peer: PeerId, extended: bool) -> Result<Self> {
+    pub(super) fn load(
+        storage: &Path,
+        peer: PeerId,
+        extended: bool,
+        posix_fs_acl_mode: u8,
+    ) -> Result<Self> {
         let mut result = Self {
             volume: storage.to_path_buf(),
             shares: BTreeMap::new(),
@@ -278,6 +283,7 @@ impl Shares {
                         peer,
                         extended,
                         registration.prefs.clone(),
+                        posix_fs_acl_mode,
                     )?));
                 }
                 tls_revocations = Share::tls_revocations(&data, &advanced)?;
@@ -932,6 +938,7 @@ impl Node {
                 self.peer,
                 self.extended_attributes,
                 registration.prefs.clone(),
+                self.posix_fs_acl_mode,
             )?))
         };
         shares.persist_record(&id, &data, Some(&registration), None)?;
@@ -1272,6 +1279,7 @@ impl Node {
             self.peer,
             self.extended_attributes,
             reg.prefs.clone(),
+            self.posix_fs_acl_mode,
         )?);
         let mut next = share.data.clone();
         next.put("enrollment", enrollment);

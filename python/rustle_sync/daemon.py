@@ -189,6 +189,10 @@ class Node:
     def __init__(self, store, config, *, network_snapshot_provider=None, utp_socket=None):
         self.store = store
         self.config = config
+        mode = config.get("posix_fs_acl_mode", 0)
+        if type(mode) is not int or mode not in (0, 1, 2):
+            raise ValueError("posix_fs_acl_mode must be an integer from 0 to 2")
+        self.posix_fs_acl_mode = mode
         self.link_url = normalize_link_url(config.get("link_url", config.get("link_domain")))
         self.lock = RLock()
         self.stopping = Event()
@@ -254,7 +258,7 @@ class Node:
                 raise ValueError("bind_interface must be a non-empty string")
             self.bind_interface = self.bind_interface.strip()
             validate_bind_interface(self.bind_interface)
-        self.max_parallel_peers = config.get("max_parallel_peers", 1)
+        self.max_parallel_peers = config.get("max_parallel_peers", 10)
         if type(self.max_parallel_peers) is not int or not 1 <= self.max_parallel_peers <= 16:
             raise ValueError("max_parallel_peers must be an integer from 1 to 16")
         self.sync_max_time_diff = config.get("sync_max_time_diff", 0)
@@ -372,6 +376,7 @@ class Node:
                 continue
             folder_obj = Folder(
                 folder_cfg, store, self.peer_id,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -390,6 +395,7 @@ class Node:
         for fid in stale_job_folders:
             store.remove_folder(fid)
         self.discoveries = {}
+        self.discovery_peer_ids = {}
         self.tracker_peers = {}
         self.dht_peers = {}
         self.next_scan = {}
@@ -1110,9 +1116,57 @@ class Node:
                 self.discoveries[folder.config.id] = {key: seen for key, seen in peers.items() if now - seen < 30}
                 if len(self.discoveries[folder.config.id]) < 128 or address in peers:
                     self.discoveries[folder.config.id][address] = now
+                current = self.discoveries[folder.config.id]
+                ids = self.discovery_peer_ids.setdefault(folder.config.id, {})
+                self.discovery_peer_ids[folder.config.id] = {
+                    host: pid for host, pid in ids.items() if host in current and host != address
+                }
+                if address in current and peer_id is not None:
+                    self.discovery_peer_ids[folder.config.id][address] = peer_id
             cleared = self._reset_host_backoff(folder, (address,))
             if now - previous >= 30 or cleared:
                 self.rescan(folder.config.id)
+
+    def folder_peer_statuses(self, folder):
+        rows = folder.peer_statuses(paused=self.paused)
+        config = folder.config
+        if self.paused or config.paused or not config.path:
+            return rows
+        now = time.monotonic()
+        candidates = []
+        with self.lock:
+            if config.searchlan:
+                lan_ids = self.discovery_peer_ids.get(config.id, {})
+                candidates.extend((lan_ids.get(address), address, seen)
+                                  for address, seen in self.discoveries.get(config.id, {}).items()
+                                  if now - seen < 30)
+            if config.usetracker:
+                candidates.extend((pid, address, info["seen"])
+                                  for pid, info in self.tracker_peers.get(config.id, {}).items()
+                                  if now - info["seen"] < 600
+                                  for address in (*info["hosts"], *info["utp_hosts"]))
+            if config.searchdht:
+                candidates.extend((None, address, seen)
+                                  for address, seen in self.dht_peers.get(config.id, {}).items()
+                                  if now - seen < 600)
+        known = {row["id"] for row in rows}
+        addresses = {a.removeprefix("utp:") for row in rows if (a := row.get("address"))}
+        addresses.update(address for peer, address, _ in candidates if peer is not None)
+        local = self.peer_id.hex()
+        wall = time.time()
+        added = {}
+        for peer, address, seen in sorted(candidates, key=lambda entry: (-entry[2], entry[1])):
+            if peer is None and address in addresses:
+                continue
+            ident = peer.hex() if peer is not None else f"addr:{address}"
+            if ident == local or ident in known or ident in added:
+                continue
+            added[ident] = {"id": ident, "address": address, "name": None, "online": False,
+                            "transport": None, "lastseen": max(0, int(wall - (now - seen))),
+                            "discovered": True}
+            if len(added) >= 4096:
+                break
+        return rows + [added[ident] for ident in sorted(added)]
 
     def schedule(self):
         while not self.stopping.is_set():
@@ -1624,6 +1678,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1702,6 +1757,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1791,7 +1847,8 @@ class Node:
             self.watcher.forget(fid)
         self.store.remove_folder(fid)
         self.folders.pop(fid, None)
-        for mapping in (self.next_scan, self.next_sync, self.discoveries, self.tracker_peers, self.dht_peers):
+        for mapping in (self.next_scan, self.next_sync, self.discoveries, self.discovery_peer_ids,
+                        self.tracker_peers, self.dht_peers):
             mapping.pop(fid, None)
 
     def remove_folder_from_master(self, fid):
@@ -1989,6 +2046,7 @@ class Node:
             self.next_scan.pop(MASTER_FOLDER_ID, None)
             self.next_sync.pop(MASTER_FOLDER_ID, None)
             self.discoveries.pop(MASTER_FOLDER_ID, None)
+            self.discovery_peer_ids.pop(MASTER_FOLDER_ID, None)
             self.tracker_peers.pop(MASTER_FOLDER_ID, None)
             self.dht_peers.pop(MASTER_FOLDER_ID, None)
             self.store.remove_folder(MASTER_FOLDER_ID)
@@ -2116,6 +2174,7 @@ class Node:
         self.next_scan.pop(jfid, None)
         self.next_sync.pop(jfid, None)
         self.discoveries.pop(jfid, None)
+        self.discovery_peer_ids.pop(jfid, None)
         self.tracker_peers.pop(jfid, None)
         self.dht_peers.pop(jfid, None)
         return folder
@@ -2934,6 +2993,8 @@ def serve_main(args):
         config["listening_address"], config["listening_port"] = endpoint(args.listen, allow_zero=True)
     if args.interval is not None:
         config["folder_rescan_interval"] = args.interval
+    if args.max_parallel_peers is not None:
+        config["max_parallel_peers"] = args.max_parallel_peers
     if args.link_url is not None:
         config["link_url"] = args.link_url
     elif args.link_domain is not None:

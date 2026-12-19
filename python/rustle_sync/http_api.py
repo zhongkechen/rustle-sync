@@ -811,7 +811,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
             files = [item for item in file_views(folder) if item["path"].rpartition("/")[0] == parent]
             return value({"files": files, "totalsize": len(files), "requestid": params.get("requestid", "")})
         if action == "getpeers":
-            return value(folder.peer_statuses(paused=node.paused))
+            return value(node.folder_peer_statuses(folder))
         if action == "setselectivesync":
             node.set_selective(fid, flag(params["selectivesync"]), clear=flag(params.get("clearfoldercontents", False)))
             return value({"folderid": fid})
@@ -1048,7 +1048,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if endpoint_name == "activity" and len(path) == 3 and method == "GET":
             return folder_view(folder)
         if endpoint_name == "peers" and method == "GET":
-            peers = folder.peer_statuses(paused=node.paused)
+            peers = node.folder_peer_statuses(folder)
             if len(path) == 3:
                 return {"peers": peers}
             if len(path) == 4:

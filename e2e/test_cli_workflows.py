@@ -103,6 +103,29 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    @requires_version("v2", feature="management")
+    def test_serve_parallel_peer_limit_uses_cli_override_and_validates_range(self):
+        def make_node(role, cli_limit):
+            return self.command.make(
+                role, self.root / role, *next(self.ports),
+                config={"directory_root": str(self.root), "max_parallel_peers": 0},
+                serve_args=("--max-parallel-peers", str(cli_limit)),
+            )
+
+        node = make_node("valid-limit", 4)
+        self.addCleanup(self.stop_node, node)
+        node.start(10)
+        self.assertIsInstance(node.http("GET", "client"), dict)
+
+        for limit in (0, 17):
+            with self.subTest(limit=limit):
+                invalid = make_node(f"invalid-limit-{limit}", limit)
+                result = subprocess.run(
+                    invalid.launch_command(), cwd=invalid.root, capture_output=True, text=True, timeout=8,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("max_parallel_peers must be an integer from 1 to 16", result.stderr)
+
     @requires_version("v2", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
         daemon = self.start_node("cli-peer", command=self.peer_command)
