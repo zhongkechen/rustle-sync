@@ -169,9 +169,13 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 
 Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link. Unsupported links, such as absolute links, are not installed and do not prevent unrelated entries from syncing. Resilio's share-root ACL marker is not installed as a user file or used to change the receiver's share-root permissions.
 
-For files and directories, Rustle Sync prefers valid POSIX mode bits in authenticated per-entry metadata when provided by the peer, and otherwise uses the legacy permission field. Rustle Sync still keeps the local owner access it needs to manage the entry; it does not change local ownership or install named-user, named-group, or default ACLs.
+For files and directories, Rustle Sync prefers unambiguous POSIX permission bits from the verified version and falls back to the legacy `perm` field. By default, it never changes ownership based on a peer's account information.
 
 When opening an issue, include minimal reproduction steps, expected and actual results, and log excerpts with real keys, private addresses, and personal file names removed. Don't submit third-party binaries, state databases, licenses, or raw packet captures. For automated checks and adapter usage, see [development and tests](development.md).
 This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, relay, or third-party client compatibility.
+
+### Sync POSIX owners and groups
+
+Only if you trust every writer, set top-level `"posix_fs_acl_mode": 1` (numeric IDs) or `2` (local name lookup) in the startup JSON and restart. This affects both sending and receiving. Use `ls -ln` on both ends of a test share to check files, empty files and subdirectories, especially when the same name has different IDs on the two nodes. See [daemon configuration](rustle-sync-daemon.md#posix-ownership-and-permissions).
 
 [Back to the documentation index](../README.md#more-documentation)

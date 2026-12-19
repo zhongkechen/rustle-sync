@@ -2,13 +2,16 @@
 
 """Received permissions must keep managed files readable on Linux."""
 
+import grp
 import json
 import os
 from pathlib import Path
+import pwd
 from stat import S_IMODE
 import subprocess
 import sys
 
+from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for
@@ -106,7 +109,46 @@ def installed_mode_details(receiver, folder, key, source, mode):
 
 
 class FilePermissionTests(DaemonTestCase):
-    port_pairs = 4
+    port_pairs = 6
+
+    @requires_version("rustle", feature="metadata")
+    def test_posix_acl_versions_survive_update_and_deletion(self):
+        for mode in (0, 1, 2):
+            with self.subTest(mode=mode):
+                self.check_signed_versions(mode)
+
+    def check_signed_versions(self, mode):
+        writer = self.start_node(f"acl-writer-{mode}", posix_fs_acl_mode=mode)
+        reader = self.start_node(f"acl-reader-{mode}", command=self.peer_command, posix_fs_acl_mode=mode)
+        share = writer.add("ab")
+        joined = reader.add("ab", share["read_key"])
+        reader.connect(joined["id"], writer)
+        writer.connect(share["id"], reader)
+        source, target = writer.share / "item", reader.share / "item"
+
+        def entry():
+            rows = data(writer, "SELECT entry FROM files WHERE folder=? AND path=?", (share["id"], b"item"))
+            return decode(rows[0][0])[b"main"] if rows else {}
+
+        for bits, payload in ((0o600, b"initial"), (0o640, b"replacement")):
+            staging = writer.root / "staging"
+            staging.write_bytes(payload)
+            staging.chmod(bits)
+            staging.rename(source)
+            wait_for("peer to install signed file", 15, lambda: target.is_file() and target.read_bytes() == payload)
+            self.assertEqual(S_IMODE(target.stat().st_mode), bits)
+            status = source.stat()
+            expected = [{b"type": 0, b"perm": bits, b"uid": status.st_uid, b"gid": status.st_gid,
+                         b"un": os.fsencode(pwd.getpwuid(status.st_uid).pw_name),
+                         b"gn": os.fsencode(grp.getgrgid(status.st_gid).gr_name)}] if mode else None
+            self.assertEqual(entry().get(b"acl"), expected)
+        source.unlink()
+        wait_for("peer to remove file", 15, lambda: not target.exists())
+        deleted = entry()
+        self.assertEqual(deleted[b"state"], 2)
+        self.assertEqual(deleted.get(b"acl"), expected)
+        writer.stop()
+        reader.stop()
 
     @requires_version("v2", feature="metadata", peer_fixture="Rustle zero-mode publisher")
     def test_received_zero_mode_remains_readable_and_archivable_after_restart(self):
@@ -120,11 +162,12 @@ class FilePermissionTests(DaemonTestCase):
             with self.subTest(format=share_format):
                 # A zero-mode source does not make every peer publish a zero-mode
                 # record. Use explicit readable modes for peer interoperability.
-                self.check_permissions(share_format, self.peer_cli_command, 0o644, 0o644)
+                self.check_permissions(share_format, self.peer_cli_command, 0o644, 0o644, acl_mode=2)
 
-    def check_permissions(self, share_format, owner_command, source_mode, expected_mode):
-        owner = self.start_node(f"permission-owner-{share_format}", command=owner_command)
-        receiver = self.start_node(f"permission-receiver-{share_format}")
+    def check_permissions(self, share_format, owner_command, source_mode, expected_mode, *, acl_mode=0):
+        owner = self.start_node(f"permission-owner-{share_format}", command=owner_command,
+                                posix_fs_acl_mode=acl_mode)
+        receiver = self.start_node(f"permission-receiver-{share_format}", posix_fs_acl_mode=acl_mode)
         source = owner.share / "file.dat"
         target = receiver.share / source.name
         created = owner.add(share_format)
