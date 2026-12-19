@@ -1,0 +1,43 @@
+{
+  "origin": "a7060f27b26a89c801d7c7eaa1190bbaae38f9a8e7f655c578652bd72209b943",
+  "headers": [
+    ["A", 17, ["G"], "2331b2bd777f09cd9b66c43523f90eb29705e955ac6c33c9d99dafcb2ed8f6e7"],
+    ["B", 34, ["A"], "21264087d4bfa81dc48074680f912727b4254bf1554901e2c6a0d70c1fe31300"],
+    ["C", 51, ["B"], "c535a8e29279b096874b151361ed243f4b67b9ff68d0f61a65be3f5ebbc4bfef"],
+    ["D", 68, ["A"], "606554a9b944bdb5821b2714e4f38772c39eba799196064dfd4be94be8d0ccb8"],
+    ["M", 85, ["D", "C"], "7524082dd264a0aa228aa9974df1bf6c5e4066206f28ec1271b2dbca09dcef95"]
+  ],
+  "decisions": [
+    [["G"], "A", ["A"], "advance", "A"],
+    [["A"], "B", ["B"], "advance", "B"],
+    [["B"], "A", ["B"], "replay", null],
+    [["B"], "C", ["C"], "advance", "C"],
+    [["C"], "B", ["C"], "replay", null],
+    [["C"], "C", ["C"], "resume", "C"],
+    [["C"], "D", ["D", "C"], "conflict", null],
+    [["D", "C"], "D", ["D", "C"], "resume", null],
+    [["D", "C"], "B", ["D", "C"], "replay", null],
+    [["D", "C"], "M", ["M"], "advance", "M"],
+    [["M"], "D", ["M"], "replay", null]
+  ],
+  "install_plans": [
+    ["B", ["B"], ["B"], 0, "resume"],
+    ["B", ["B"], ["B", "D"], 100, "suspend"],
+    ["B", ["B", "D"], ["D", "C"], 100, "suspend"],
+    ["B", ["D", "C"], ["M"], 100, "replace"],
+    ["B", ["B"], ["C"], 100, "replace"],
+    ["B", ["B", "D"], ["C"], 100, "defer"],
+    ["B", ["B", "D"], ["B"], 100, "defer"],
+    ["B", ["B"], ["A"], 100, "defer"],
+    ["B", ["B"], ["?"], 100, "defer"],
+    ["B", ["B"], ["M"], 1, "defer"]
+  ],
+  "install_paths": [
+    ["unchanged completed deletion", "complete", false, true, "complete"],
+    ["file recreated after a completed deletion", "complete", true, false, "block"],
+    ["replacement not yet performed", "planned", true, false, "unfinished"],
+    ["verified result after stop before receipt", "planned", false, true, "complete"],
+    ["neither result nor original verified", "planned", false, false, "block"],
+    ["blocked path carries forward after successor", "blocked", false, true, "block"]
+  ]
+}

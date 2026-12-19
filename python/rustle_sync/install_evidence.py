@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Read-only leaf evidence for interrupted snapshot installation on Linux."""
+from dataclasses import dataclass
+from hashlib import sha256
+import os
+import stat
+
+from .snapshot_history import reconcile_install_path
+
+
+@dataclass(frozen=True)
+class Regular:
+    fingerprint: tuple[int, ...]
+    digest: bytes
+
+
+# None is unknown rather than absence. A concrete absent observation can
+# only come from an absent leaf in the already resolved parent.
+ABSENT = "absent"
+
+
+def _fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def observe_regular_leaf(parent_fd: int, name: bytes, *, byte_limit: int):
+    """Observe under the share lock and a verified parent; never write."""
+    if (not name or name in (b".", b"..") or b"/" in name or b"\0" in name
+            or byte_limit < 0):
+        return None
+    try:
+        leading = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return ABSENT
+    except OSError:
+        return None
+    if not stat.S_ISREG(leading.st_mode) or not 0 <= leading.st_size <= byte_limit:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    except OSError:
+        return None
+    try:
+        initial = os.fstat(fd)
+        if _fingerprint(initial) != _fingerprint(leading):
+            return None
+        digest = sha256()
+        remaining = initial.st_size
+        while remaining:
+            block = os.read(fd, min(remaining, 65536))
+            if not block:
+                return None
+            digest.update(block)
+            remaining -= len(block)
+        after = os.fstat(fd)
+        path = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        fingerprint = _fingerprint(initial)
+        if _fingerprint(after) != fingerprint or _fingerprint(path) != fingerprint:
+            return None
+        return Regular(fingerprint, digest.digest())
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def observe_regular_path(root_fd: int, path: bytes, *, byte_limit: int):
+    """Observe below a verified, pinned root under the share lock.
+
+    A missing ancestor is unknown, not evidence of a deleted leaf. Recheck
+    each directory entry after reading so a detached parent cannot prove a
+    path result. This read does not authorize a later filesystem mutation.
+    """
+    if not 0 < len(path) < 4096 or b"\0" in path:
+        return None
+    parts = path.split(b"/")
+    if len(parts) > 256 or any(part in (b"", b".", b"..") for part in parts):
+        return None
+    chain = []
+    parent = root_fd
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            chain.append((parent, part, child))
+            parent = child
+        leaf_parent = parent
+        leaf = parts[-1]
+        result = observe_regular_leaf(leaf_parent, leaf, byte_limit=byte_limit)
+        if result is None:
+            return None
+        for parent, part, child in reversed(chain):
+            opened = os.fstat(child)
+            named = os.stat(part, dir_fd=parent, follow_symlinks=False)
+            if (not stat.S_ISDIR(named.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+                return None
+        # The leaf may have changed while rechecking the parent chain.
+        try:
+            final = os.stat(leaf, dir_fd=leaf_parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return ABSENT if result == ABSENT else None
+        if isinstance(result, Regular) and _fingerprint(final) == result.fingerprint:
+            return result
+        return None
+    except OSError:
+        return None
+    finally:
+        for _, _, child in reversed(chain):
+            os.close(child)
+
+
+def reconcile_observed_path(*, phase, before, after, observed):
+    """Unknown observations never match, even against unknown records."""
+    return reconcile_install_path(
+        phase=phase, proves_before=observed is not None and observed == before,
+        proves_after=observed is not None and observed == after,
+    )

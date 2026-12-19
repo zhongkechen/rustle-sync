@@ -376,6 +376,8 @@ The selective A/B history case checks an independently decoded, authorized signa
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
 
+The ADR 0004 installation evidence test reads real files. It checks that a completed deletion is recognized, a locally recreated file is preserved, and unreadable or ambiguous paths are not treated as absent. For nested paths it also checks that a missing or symlinked parent, or a parent replaced during reading, cannot prove absence or the contents of the current path. It does not exercise daemon restart or commit a snapshot.
+
 ### Handoff checklist
 
 This is a manual deployment check for the exact builds you will deploy,

@@ -4,6 +4,8 @@ English | [简体中文](0004-snapshot-replay-and-rollback-protection.zh-CN.md)
 
 **Proposed · 2026-12-12** · Rust and Python. Applies to the new encrypted shares in [ADR 0003](0003-encrypted-shares-and-ciphertext-replicas.md). Neither daemon implements this decision yet.
 
+The experimental ancestry module implements canonical headers, bounded parent traversal the head-decision rules, and the maximal union of local and external checkpoints against already verified evidence. It is not connected to live sync. Signature and inventory verification, protected checkpoint persistence, external checkpoint authentication, and crash-safe installation are still required before this feature can be enabled.
+
 ## Decision
 
 A replica can replay a genuine deletion after a writer has recreated the file. Both signatures on the deletion still verify, even over a fresh [ADR 0002 connection](0002-hybrid-post-quantum-transport.md). A node that has seen the recreation must never apply that deletion again.
