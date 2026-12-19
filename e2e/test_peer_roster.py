@@ -2,8 +2,6 @@
 
 """Remote names and connection status from real, isolated share sessions."""
 
-from base64 import b32decode
-from hashlib import sha1
 import json
 import os
 from pathlib import Path
@@ -84,8 +82,12 @@ class PeerRosterTests(DaemonTestCase):
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}") as origin:
             owner = self.start_node("roster-target", sync_conf_url=origin + "/sync.conf",
                                     tracker_refresh_interval=0.5, tracker_protocols=["tcp"])
+            # Public A/B protocol fixture: a read-only key with an all-zero body,
+            # and its corresponding on-wire Tracker share ID. No generated key is read.
+            fixture_read_key = "B" + "A" * 32
+            fixture_tracker_share = bytes.fromhex("6768033e216468247bd031a0a2d9876d79818f8f")
             folder = owner.http("POST", "folders", {
-                "path": str(owner.share), "version": 2,
+                "path": str(owner.share), "secret": fixture_read_key,
                 "searchlan": False, "searchdht": False, "usetracker": True, "relay": False,
             })
             fid = folder["id"]
@@ -96,7 +98,7 @@ class PeerRosterTests(DaemonTestCase):
                 unreachable.bind((LOOPBACK, 0))
                 port = unreachable.getsockname()[1]
                 request = encode({
-                    b"m": b"get_peers", b"peer": identity, b"share": sha1(b32decode(folder["rosecret"][1:])).digest(),
+                    b"m": b"get_peers", b"peer": identity, b"share": fixture_tracker_share,
                     b"lp": port,
                 })
                 tracker.sendall(len(request).to_bytes(4, "big") + request)
