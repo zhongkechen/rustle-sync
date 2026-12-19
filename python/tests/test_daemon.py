@@ -452,7 +452,8 @@ class DaemonTests(unittest.TestCase):
     def test_64_mib_transfer_switches_to_another_source_after_disconnect(self):
         primary, first_resources = self.start_node("primary")
         backup, _ = self.start_node("backup")
-        receiver, _ = self.start_node("receiver", download_limit=8192)
+        # Exercise failover from a single active source, even when the product defaults to parallel dialing.
+        receiver, _ = self.start_node("receiver", download_limit=8192, max_parallel_peers=1)
         root, spare, output = (self.root / name for name in ("primary-files", "backup-files", "receiver-files"))
         for path in (root, spare, output):
             path.mkdir()
