@@ -331,7 +331,7 @@ class PieceCache:
 
     def install(
         self, output, *, before_replace=None, compare=False, preserve_metadata=False,
-        enc_key=None, disk_path=None, logical_main=None,
+        enc_key=None, disk_path=None, logical_main=None, owner=None,
     ):
         output.mkdir(parents=True, exist_ok=True)
         main = self.entry[b"main"]
@@ -347,7 +347,7 @@ class PieceCache:
             output, target_path, stream,
             before_replace=before_replace, compare=compare,
             perm=manifest_mode(meta_main, 0o644) if preserve_metadata else None,
-            mtime=meta_main.get(b"mtime") if preserve_metadata else None,
+            mtime=meta_main.get(b"mtime") if preserve_metadata else None, owner=owner,
         )
 
     def discard(self):

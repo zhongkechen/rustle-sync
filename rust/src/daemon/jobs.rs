@@ -436,7 +436,7 @@ impl Node {
             self.peer,
             false,
             job.prefs.clone(),
-            false,
+            0,
         )?);
         Ok((id, entry, folder))
     }

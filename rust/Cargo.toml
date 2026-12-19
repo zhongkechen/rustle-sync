@@ -23,6 +23,7 @@ flate2 = "1"
 fs2 = "0.4"
 hex = "0.4"
 libc = "0.2"
+nix = { version = "0.31", default-features = false, features = ["user"] }
 num-bigint = "0.4"
 openssl = "0.10.82"
 openssl-sys = "0.9"

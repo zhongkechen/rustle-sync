@@ -325,7 +325,7 @@ fn open_registration(
     peer: PeerId,
     extended: bool,
     prefs: Preferences,
-    publish_posix_acl: bool,
+    posix_fs_acl_mode: u8,
 ) -> Result<Folder> {
     let root = registration.path.clone();
     let id = registration
@@ -343,7 +343,13 @@ fn open_registration(
             id: id.clone(),
         },
     )
-    .map(|folder| folder.with_posix_acl_publication(publish_posix_acl))
+    .map(|folder| {
+        folder.with_posix_acl_mode(if registration.user_share() {
+            posix_fs_acl_mode
+        } else {
+            0
+        })
+    })
 }
 
 struct Node {
@@ -391,7 +397,7 @@ struct Node {
     incoming: AtomicUsize,
     extended_attributes: bool,
     ignore_symlinks: bool,
-    publish_posix_acl: bool,
+    posix_fs_acl_mode: u8,
     rates: Arc<Rates>,
     verbose: bool,
 }
@@ -482,11 +488,7 @@ impl Node {
         sync_interval: Duration,
         utp: Option<Arc<utp::Endpoint>>,
     ) -> Result<Self> {
-        ensure!(
-            config.posix_fs_acl_mode <= 2,
-            "posix_fs_acl_mode must be an integer from 0 to 2"
-        );
-        let publish_posix_acl = config.posix_fs_acl_mode != 0;
+        let posix_fs_acl_mode = config.posix_fs_acl_mode;
         let compression = CompressionConfig {
             enabled: config.tunnel_compress_stream.unwrap_or_default(),
             threshold: config.tunnel_compress_delay_size.unwrap_or(102400),
@@ -518,7 +520,7 @@ impl Node {
                 persisted.peer,
                 extended_attributes && registration.user_share(),
                 prefs,
-                publish_posix_acl && registration.user_share(),
+                posix_fs_acl_mode,
             )?;
             folders.insert(id.clone(), Arc::new(folder));
         }
@@ -532,7 +534,7 @@ impl Node {
             &storage,
             persisted.peer,
             extended_attributes,
-            publish_posix_acl,
+            posix_fs_acl_mode,
         )?;
         let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
         let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
@@ -613,7 +615,7 @@ impl Node {
             incoming: AtomicUsize::new(0),
             extended_attributes,
             ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
-            publish_posix_acl,
+            posix_fs_acl_mode,
             rates: Arc::new(rates),
             verbose: options.verbose || std::env::var_os("RUSTLE_SYNC_DEBUG").is_some(),
         })
@@ -741,7 +743,7 @@ impl Node {
             self.peer,
             self.extended_attributes,
             prefs,
-            self.publish_posix_acl,
+            self.posix_fs_acl_mode,
         )?);
         let mut next = state.persisted.clone();
         next.folders.insert(id.clone(), entry);
@@ -1908,7 +1910,7 @@ fn transition_mount(
                 node.peer,
                 node.extended_attributes,
                 next.prefs.clone(),
-                node.publish_posix_acl && next.user_share(),
+                node.posix_fs_acl_mode,
             )?;
             folder.reset_local_observations();
             Some(Arc::new(folder))
@@ -2367,7 +2369,13 @@ fn decode_query(value: &str) -> Result<Vec<u8>> {
 fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(path) => {
-            Ok(serde_json::from_value(read_config(path)?).context("invalid daemon config")?)
+            let config: Config =
+                serde_json::from_value(read_config(path)?).context("invalid daemon config")?;
+            ensure!(
+                config.posix_fs_acl_mode <= 2,
+                "posix_fs_acl_mode must be an integer from 0 to 2"
+            );
+            Ok(config)
         }
         None => Ok(Config::default()),
     }
@@ -2852,6 +2860,29 @@ fn route_snapshot() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
+
+    #[test]
+    fn posix_owner_mapping_requires_explicit_integer_mode() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("config.json");
+        assert_eq!(load_config(None)?.posix_fs_acl_mode, 0);
+        for value in [
+            json!(true),
+            json!(1.0),
+            json!("2"),
+            json!(null),
+            json!(-1),
+            json!(3),
+        ] {
+            fs::write(&path, json!({"posix_fs_acl_mode":value}).to_string())?;
+            assert!(load_config(Some(&path)).is_err());
+        }
+        for mode in 0..=2 {
+            fs::write(&path, json!({"posix_fs_acl_mode":mode}).to_string())?;
+            assert_eq!(load_config(Some(&path))?.posix_fs_acl_mode, mode);
+        }
+        Ok(())
+    }
 
     #[test]
     fn application_slots_are_bounded_and_reusable() {

@@ -192,7 +192,7 @@ class Node:
         mode = config.get("posix_fs_acl_mode", 0)
         if type(mode) is not int or mode not in (0, 1, 2):
             raise ValueError("posix_fs_acl_mode must be an integer from 0 to 2")
-        self.publish_posix_acl = mode != 0
+        self.posix_fs_acl_mode = mode
         self.link_url = normalize_link_url(config.get("link_url", config.get("link_domain")))
         self.lock = RLock()
         self.stopping = Event()
@@ -375,7 +375,7 @@ class Node:
                 continue
             folder_obj = Folder(
                 folder_cfg, store, self.peer_id,
-                publish_posix_acl=self.publish_posix_acl and not folder_cfg.service,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1628,7 +1628,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
-                publish_posix_acl=self.publish_posix_acl,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1707,7 +1707,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
-                publish_posix_acl=self.publish_posix_acl,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )

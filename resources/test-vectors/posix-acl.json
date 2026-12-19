@@ -1,0 +1,73 @@
+[
+  {
+    "name": "missing",
+    "main": "de",
+    "expected": null
+  },
+  {
+    "name": "other type",
+    "main": "d3:aclld4:typei1eeee",
+    "expected": null
+  },
+  {
+    "name": "numeric",
+    "main": "d3:aclld3:gidi1235e2:gn25:missing-group-rustle-test4:permi416e4:typei0e3:uidi1234e2:un24:missing-user-rustle-testeee",
+    "expected": [
+      1234,
+      1235
+    ]
+  },
+  {
+    "name": "duplicate",
+    "main": "d3:aclld3:gidi1235e2:gn25:missing-group-rustle-test4:permi416e4:typei0e3:uidi1234e2:un24:missing-user-rustle-tested3:gidi1235e2:gn25:missing-group-rustle-test4:permi416e4:typei0e3:uidi1234e2:un24:missing-user-rustle-testeee",
+    "expected": "invalid"
+  },
+  {
+    "name": "sentinel",
+    "main": "d3:aclld3:gidi1235e2:gn25:missing-group-rustle-test4:permi416e4:typei0e3:uidi4294967295e2:un24:missing-user-rustle-testeee",
+    "expected": "invalid"
+  },
+  {
+    "name": "negative",
+    "main": "d3:aclld3:gidi-1e2:gn25:missing-group-rustle-test4:permi416e4:typei0e3:uidi1234e2:un24:missing-user-rustle-testeee",
+    "expected": "invalid"
+  },
+  {
+    "name": "special bits",
+    "main": "d3:aclld3:gidi1235e2:gn25:missing-group-rustle-test4:permi2464e4:typei0e3:uidi1234e2:un24:missing-user-rustle-testeee",
+    "expected": "invalid"
+  },
+  {
+    "name": "wrong shape",
+    "main": "d3:acld3:gidi1235e2:gn25:missing-group-rustle-test4:permi416e4:typei0e3:uidi1234e2:un24:missing-user-rustle-testee",
+    "expected": "invalid"
+  },
+  {
+    "name": "missing name",
+    "main": "d3:aclld3:gidi12e2:gn0:4:permi416e4:typei0e3:uidi34eeee",
+    "expected": "invalid"
+  },
+  {
+    "name": "missing id",
+    "main": "d3:aclld3:gidi12e2:gn0:4:permi416e4:typei0e2:un0:eee",
+    "expected": "invalid"
+  },
+  {
+    "name": "missing permissions",
+    "main": "d3:aclld3:gidi12e2:gn0:4:typei0e3:uidi34e2:un0:eee",
+    "expected": "invalid"
+  },
+  {
+    "name": "nul name",
+    "main": "d3:aclld3:gidi12e2:gn0:4:permi416e4:typei0e3:uidi34e2:un3:a\u0000beee",
+    "expected": "invalid"
+  },
+  {
+    "name": "empty names",
+    "main": "d3:aclld3:gidi12e2:gn0:4:permi416e4:typei0e3:uidi34e2:un0:eee",
+    "expected": [
+      34,
+      12
+    ]
+  }
+]

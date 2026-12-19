@@ -382,7 +382,7 @@ pub(crate) fn encrypt_main(logical: Value, key: &Key) -> Result<Value> {
     copy_fields(&logical, &mut inner, &["write_times"]);
     match kind {
         1 => copy_fields(&logical, &mut inner, &["mtime", "perm", "acl"]),
-        2 => copy_fields(&logical, &mut inner, &["perm"]),
+        2 => copy_fields(&logical, &mut inner, &["perm", "acl"]),
         3 => copy_fields(&logical, &mut inner, &["link"]),
         5 => {}
         _ => bail!("unsupported manifest type"),
@@ -428,7 +428,7 @@ fn decrypt_main(wire: &Value, key: &Key) -> Result<Value> {
         &mut logical,
         &["write_times", "perm", "mtime", "link"],
     );
-    if kind == 1 {
+    if matches!(kind, 1 | 2) {
         copy_fields(&inner, &mut logical, &["acl"]);
     }
     Ok(logical)

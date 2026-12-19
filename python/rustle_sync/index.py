@@ -6,8 +6,6 @@ from contextlib import contextmanager
 import hashlib
 import logging
 import os
-import pwd
-import grp
 from pathlib import Path
 import secrets
 import stat
@@ -23,12 +21,13 @@ from .encrypted import (
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
-    apply_metadata, destination, install_chunks, manifest_mode, open_directory, open_source,
+    apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, open_directory, open_source,
     safe_share_symlink, safe_symlink_target, validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
+from .posix_acl import publication_acl, resolve_acl
 from .protocol import StandardKey
 from .store import FileRecord
 from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
@@ -119,31 +118,19 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
     return {path: (kind, status, stamp, payload) for path, kind, status, stamp, payload in walk(root, ())}
 
 
-def publication_acl(status):
-    try:
-        user = os.fsencode(pwd.getpwuid(status.st_uid).pw_name)
-        group = os.fsencode(grp.getgrgid(status.st_gid).gr_name)
-    except (KeyError, OSError):
-        return None
-    if not user or not group:
-        return None
-    return {b"type": 0, b"perm": status.st_mode & 0o777,
-            b"uid": status.st_uid, b"gid": status.st_gid, b"un": user, b"gn": group}
-
-
 class Folder:
     def __init__(
         self, config, store, peer_id, *,
-        ignore_symlinks=False, sync_extended_attributes=True, key=None, publish_posix_acl=False,
+        ignore_symlinks=False, sync_extended_attributes=True, key=None, posix_fs_acl_mode=0,
     ):
         self.config = config
         self.store = store
-        self.publish_posix_acl = publish_posix_acl
         self.peer_id = peer_id
         self.marker_tag = hashlib.sha256(peer_id + b":" + config.id.encode()).hexdigest().encode()
         self.ignore_symlinks = bool(ignore_symlinks)
         self.sync_extended_attributes = bool(sync_extended_attributes)
         self.key = StandardKey(config.key) if key is None else key
+        self.posix_fs_acl_mode = 0 if config.service or self.key.is_ciphertext_only else posix_fs_acl_mode
         # Older Rust builds used the protocol share ID instead of the local ID.
         legacy_tag = hashlib.sha256(peer_id + b":" + self.key.share.hex().encode()).hexdigest().encode()
         self.marker_tags = (self.marker_tag, legacy_tag)
@@ -319,9 +306,23 @@ class Folder:
                 b"time": version, b"otime": counter, b"owner": self.peer_id, b"write_times": 1}
         if not directory:
             main[b"size"] = status.st_size
-            if self.publish_posix_acl and (acl := publication_acl(status)) is not None:
-                main[b"acl"] = [acl]
+        if (acl := publication_acl(status, self.posix_fs_acl_mode)) is not None:
+            main[b"acl"] = [acl]
         return main
+
+    def _directory_owner_changed(self, previous, status):
+        # Directory timestamps also change on child writes. Only our own
+        # signed IDs are known to refer to local accounts.
+        if not self.posix_fs_acl_mode:
+            return False
+        logical = self.logical_main(previous.entry[b"main"])
+        if logical.get(b"owner") != self.peer_id:
+            return False
+        try:
+            prior = resolve_acl(logical, 1)
+        except ValueError:
+            return False
+        return prior is not None and prior != (status.st_uid, status.st_gid)
 
     def scan(self, watch=None):
         with self.lock:
@@ -383,7 +384,8 @@ class Folder:
                 wire_p = self.wire_path(disk_p)
                 previous = records.get(wire_p)
                 if previous and previous.stamp == stamp and self.entry_is_authorized(previous.entry):
-                    continue
+                    if kind != "dir" or not self._directory_owner_changed(previous, status):
+                        continue
                 cached = partials.get(wire_p)
                 # An imported, verified predecessor is not a new local edit.
                 if cached is not None and cached.baseline == stamp:
@@ -647,6 +649,7 @@ class Folder:
                 c.install(
                     root, before_replace=check_install, preserve_metadata=True,
                     enc_key=self.key.enc_key, disk_path=dp, logical_main=lm,
+                    owner=resolve_acl(lm, self.posix_fs_acl_mode),
                 )
                 return c.info
 
@@ -774,7 +777,7 @@ class Folder:
             if config.path is None or record is None or record.stamp is None:
                 return
             logical = self.logical_main(record.entry[b"main"])
-            mtime = logical.get(b"mtime")
+            mtime = directory_mtime(logical)
             if logical[b"type"] != 2 or logical[b"state"] != 1 or mtime is None or mtime < 0:
                 return
             with open_directory(Path(config.path), parent) as fd:
@@ -983,13 +986,29 @@ class Folder:
                 else:
                     target.unlink(missing_ok=True)
         elif entry_type == 2:
+            owner = resolve_acl(logical, self.posix_fs_acl_mode)
             with check_install(target):
-                destination(root, disk_p, create=True).mkdir(exist_ok=True)
+                directory = destination(root, disk_p, create=True)
+                try:
+                    directory.mkdir(mode=0o700 if owner is not None else 0o777)
+                    created = True
+                except FileExistsError:
+                    if expected is None or disk_stamp(directory) != expected:
+                        raise OSError("Destination directory changed") from None
+                    created = False
+                try:
+                    apply_metadata(directory, perm=manifest_mode(logical), mtime=directory_mtime(logical),
+                                   is_dir=True, owner=owner, expected_identity=None if created else expected[:2])
+                except BaseException:
+                    if created:
+                        directory.rmdir()
+                    raise
         elif entry_type == 3:
             write_symlink(root, disk_p, logical[b"link"], before_replace=check_install)
         elif logical[b"size"] == 0:
             install_chunks(root, disk_p, (), before_replace=check_install,
-                           perm=manifest_mode(logical, 0o644), mtime=logical.get(b"mtime"))
+                           perm=manifest_mode(logical, 0o644), mtime=logical.get(b"mtime"),
+                           owner=resolve_acl(logical, self.posix_fs_acl_mode))
         elif entry.get(b"have", 0) > 0:
             info = fetch(root, check_install)
             if info is None:
@@ -1002,8 +1021,6 @@ class Folder:
                 return False
             stamp = None
             if logical[b"state"] == 1:
-                if entry_type == 2:
-                    apply_metadata(target, perm=manifest_mode(logical), mtime=logical.get(b"mtime"), is_dir=True)
                 stamp = disk_stamp(target)
             self.commit({wire_p: FileRecord(entry, stamp, info)})
             if self.present is None:

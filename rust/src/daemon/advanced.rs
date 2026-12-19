@@ -186,7 +186,7 @@ impl Shares {
         storage: &Path,
         peer: PeerId,
         extended: bool,
-        publish_posix_acl: bool,
+        posix_fs_acl_mode: u8,
     ) -> Result<Self> {
         let mut result = Self {
             volume: storage.to_path_buf(),
@@ -283,7 +283,7 @@ impl Shares {
                         peer,
                         extended,
                         registration.prefs.clone(),
-                        publish_posix_acl,
+                        posix_fs_acl_mode,
                     )?));
                 }
                 tls_revocations = Share::tls_revocations(&data, &advanced)?;
@@ -938,7 +938,7 @@ impl Node {
                 self.peer,
                 self.extended_attributes,
                 registration.prefs.clone(),
-                self.publish_posix_acl,
+                self.posix_fs_acl_mode,
             )?))
         };
         shares.persist_record(&id, &data, Some(&registration), None)?;
@@ -1279,7 +1279,7 @@ impl Node {
             self.peer,
             self.extended_attributes,
             reg.prefs.clone(),
-            self.publish_posix_acl,
+            self.posix_fs_acl_mode,
         )?);
         let mut next = share.data.clone();
         next.put("enrollment", enrollment);

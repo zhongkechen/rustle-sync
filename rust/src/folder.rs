@@ -29,6 +29,7 @@ use crate::wire::{Credential, PeerId};
 
 mod archive;
 mod partial;
+mod posix_acl;
 mod stored_index;
 pub(crate) use stored_index::StoredIndex;
 mod selective;
@@ -608,7 +609,7 @@ pub(crate) struct Folder {
     pub(crate) active: AtomicBool,
     pub(crate) last_sync: AtomicI64,
     extended_attributes: bool,
-    publish_posix_acl: bool,
+    posix_fs_acl_mode: u8,
     prefs: RwLock<Preferences>,
     cli_cache: Option<PathBuf>,
     peer: PeerId,
@@ -658,7 +659,7 @@ impl Folder {
             last_sync: AtomicI64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
-            publish_posix_acl: false,
+            posix_fs_acl_mode: 0,
             cli_cache: Some(storage),
             peer,
             index,
@@ -685,7 +686,7 @@ impl Folder {
             last_sync: AtomicI64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
-            publish_posix_acl: false,
+            posix_fs_acl_mode: 0,
             cli_cache: None,
             peer,
             index,
@@ -695,8 +696,8 @@ impl Folder {
         })
     }
 
-    pub(crate) fn with_posix_acl_publication(mut self, enabled: bool) -> Self {
-        self.publish_posix_acl = enabled;
+    pub(crate) fn with_posix_acl_mode(mut self, mode: u8) -> Self {
+        self.posix_fs_acl_mode = if self.key.kind == b'F' { 0 } else { mode };
         self
     }
 
@@ -1219,9 +1220,20 @@ impl Folder {
             return Ok(parent.read_link(name)? == logical.data("link")?);
         }
         if status.is_dir() {
-            return Ok(
-                (prior.dev, prior.ino, prior.mode) == (current.dev, current.ino, current.mode)
-            );
+            if (prior.dev, prior.ino, prior.mode) != (current.dev, current.ino, current.mode) {
+                return Ok(false);
+            }
+            // Child writes change directory times. Compare our own signed IDs
+            // to detect chown without treating a peer's IDs as local ones.
+            if self.posix_fs_acl_mode != 0 {
+                let logical = self.key.logical(record.entry.field("main")?)?;
+                if logical.data("owner")? == self.peer {
+                    if let Ok(Some(owner)) = posix_acl::resolve(&logical, 1) {
+                        return Ok(owner.matches(status));
+                    }
+                }
+            }
+            return Ok(true);
         }
         Ok(prior == current)
     }
@@ -1415,7 +1427,8 @@ impl Folder {
         // every piece, advertise our complete copy without changing signed data.
         let count = plan.entry.field("main")?.num("npieces")?;
         plan.entry.put("have", Value::Int(count));
-        metadata(temporary.as_file(), &plan.logical, false)?;
+        let owner = posix_acl::resolve(&plan.logical, self.posix_fs_acl_mode)?;
+        metadata(temporary.as_file(), &plan.logical, false, owner.as_ref())?;
         temporary.as_file().sync_all()?;
         let mut index = self.index.lock().unwrap();
         if !self.current(&plan, &index)? {
@@ -1609,6 +1622,11 @@ impl Folder {
         };
         let deleted = plan.logical.num("state")? == 2;
         let kind = plan.logical.num("type")?;
+        let owner = if !deleted && matches!(kind, 1 | 2) {
+            posix_acl::resolve(&plan.logical, self.posix_fs_acl_mode)?
+        } else {
+            None
+        };
         let (parent, name) = match self.parent(&plan.disk_path, !deleted) {
             Ok(location) => location,
             Err(error) if deleted && missing_parent(&error) => {
@@ -1645,16 +1663,59 @@ impl Folder {
                 unix::unlinkat(&parent.0, name_os, flags)?;
             }
         } else if kind == 2 {
-            if status.as_ref().is_some_and(|status| !status.is_dir()) {
-                unix::unlinkat(&parent.0, name_os, unix::AtFlags::empty())?;
+            if owner.is_some() && !status.as_ref().is_some_and(EntryMeta::is_dir) {
+                // Validate ownership on a private directory before replacing a local file.
+                let staged = format!(".rustle-sync-{}.tmp", hex::encode(random::<12>()));
+                ensure!(
+                    parent.reserve_private_child(staged.as_bytes())?,
+                    "directory staging collision"
+                );
+                let install = || -> Result<()> {
+                    let child = parent.child(staged.as_bytes(), false)?;
+                    metadata(&child.0, &plan.logical, true, owner.as_ref())?;
+                    ensure!(
+                        parent.status(name)?.as_ref().map(stamp) == plan.initial,
+                        "destination changed"
+                    );
+                    let flags = if status.is_some() {
+                        unix::RenameFlags::EXCHANGE
+                    } else {
+                        unix::RenameFlags::NOREPLACE
+                    };
+                    unix::renameat_with(&parent.0, &staged, &parent.0, name_os, flags)?;
+                    if status.is_some() {
+                        unix::unlinkat(&parent.0, &staged, unix::AtFlags::empty())?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = install() {
+                    let _ = unix::unlinkat(&parent.0, &staged, unix::AtFlags::REMOVEDIR);
+                    return Err(error);
+                }
+            } else {
+                if status.as_ref().is_some_and(|status| !status.is_dir()) {
+                    unix::unlinkat(&parent.0, name_os, unix::AtFlags::empty())?;
+                }
+                let child = parent.child(name, true)?;
+                if let Some(previous) = status.as_ref().filter(|s| s.is_dir()) {
+                    let opened = stamp(&child.0.metadata()?);
+                    let initial = stamp(previous);
+                    ensure!(
+                        (initial.dev, initial.ino) == (opened.dev, opened.ino),
+                        "directory changed"
+                    );
+                }
+                metadata(&child.0, &plan.logical, true, owner.as_ref())?;
             }
-            let child = parent.child(name, true)?;
-            metadata(&child.0, &plan.logical, true)?;
         } else {
-            if status.as_ref().is_some_and(EntryMeta::is_dir) {
-                unix::unlinkat(&parent.0, name_os, unix::AtFlags::REMOVEDIR)?;
-            }
+            let remove_dir = || -> Result<()> {
+                if status.as_ref().is_some_and(EntryMeta::is_dir) {
+                    unix::unlinkat(&parent.0, name_os, unix::AtFlags::REMOVEDIR)?;
+                }
+                Ok(())
+            };
             if kind == 3 {
+                remove_dir()?;
                 let staged = format!(".rustle-sync-{}.tmp", hex::encode(random::<12>()));
                 unix::symlinkat(
                     OsStr::from_bytes(plan.logical.data("link")?),
@@ -1679,8 +1740,9 @@ impl Folder {
                 }
             } else {
                 let temporary = parent.create_temp(".rustle-sync-")?;
-                metadata(temporary.as_file(), &plan.logical, false)?;
+                metadata(temporary.as_file(), &plan.logical, false, owner.as_ref())?;
                 temporary.as_file().sync_all()?;
+                remove_dir()?;
                 if plan.initial.is_some() {
                     temporary.persist(&parent, name)?;
                 } else {
@@ -1730,53 +1792,8 @@ fn permission_denied(error: &anyhow::Error) -> bool {
             .is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
 }
 
-fn publication_acl(status: &EntryMeta) -> Option<Value> {
-    let (uid, gid) = (status.0.st_uid, status.0.st_gid);
-    let user = account_name(|buf, len, name| {
-        let mut account = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result = std::ptr::null_mut();
-        // SAFETY: account, result and the caller's writable buffer are live during this call.
-        let error = unsafe { libc::getpwuid_r(uid, account.as_mut_ptr(), buf, len, &mut result) };
-        if error == 0 && !result.is_null() {
-            // SAFETY: success with a nonnull result initialized the passwd structure.
-            *name = unsafe { (*result).pw_name };
-        }
-    })?;
-    let group = account_name(|buf, len, name| {
-        let mut account = std::mem::MaybeUninit::<libc::group>::uninit();
-        let mut result = std::ptr::null_mut();
-        // SAFETY: account, result and the caller's writable buffer are live during this call.
-        let error = unsafe { libc::getgrgid_r(gid, account.as_mut_ptr(), buf, len, &mut result) };
-        if error == 0 && !result.is_null() {
-            // SAFETY: success with a nonnull result initialized the group structure.
-            *name = unsafe { (*result).gr_name };
-        }
-    })?;
-    Some(dict([
-        ("type", int(0)),
-        ("perm", int((status.mode() & 0o777) as usize)),
-        ("uid", Value::Int(i64::from(uid))),
-        ("gid", Value::Int(i64::from(gid))),
-        ("un", bytes(user)),
-        ("gn", bytes(group)),
-    ]))
-}
-
-// A bounded reentrant NSS buffer. Only accept a nonempty name contained in it.
-fn account_name(
-    lookup: impl FnOnce(*mut libc::c_char, usize, &mut *mut libc::c_char),
-) -> Option<Vec<u8>> {
-    let mut buffer = vec![0u8; 65536];
-    let mut name = std::ptr::null_mut();
-    lookup(buffer.as_mut_ptr().cast(), buffer.len(), &mut name);
-    let offset = (name as usize).checked_sub(buffer.as_ptr() as usize)?;
-    let tail = buffer.get(offset..)?;
-    let end = tail.iter().position(|&b| b == 0)?;
-    (end != 0).then(|| tail[..end].to_vec())
-}
-
 // A mode-2 Resilio manifest may carry more precise POSIX bits in a
-// signed type-0 ACL record. Ignore ownership and other ACL types; never
+// signed type-0 ACL record. Resolve ownership separately and never
 // change the signed manifest or apply ambiguous/unrepresentable values.
 fn posix_acl_mode(logical: &Value) -> Option<u32> {
     let mut records = logical
@@ -1789,10 +1806,18 @@ fn posix_acl_mode(logical: &Value) -> Option<u32> {
     ((0..=0o777).contains(&mode) && records.next().is_none()).then_some(mode as u32)
 }
 
-fn metadata(file: &File, logical: &Value, directory: bool) -> Result<()> {
+fn metadata(
+    file: &File,
+    logical: &Value,
+    directory: bool,
+    owner: Option<&posix_acl::Owner>,
+) -> Result<()> {
     let legacy_mode =
         u32::try_from(logical.number_or("perm", if directory { 0o755 } else { 0o644 })?)?;
     let mode = posix_acl_mode(logical).unwrap_or(legacy_mode & 0o777);
+    if let Some(owner) = owner {
+        owner.apply(file)?;
+    }
     file.set_permissions(Permissions::from_mode(if directory {
         mode | 0o700
     } else {
@@ -1803,7 +1828,15 @@ fn metadata(file: &File, logical: &Value, directory: bool) -> Result<()> {
 }
 
 fn modification_time(file: &File, logical: &Value) -> Result<()> {
-    if let Some(mtime) = logical.get("mtime") {
+    // A POSIX directory manifest can carry only the version timestamp.
+    let mtime = logical.get("mtime").or_else(|| {
+        if logical.get("type") == Some(&int(2)) && posix_acl_mode(logical).is_some() {
+            logical.get("time")
+        } else {
+            None
+        }
+    });
+    if let Some(mtime) = mtime {
         let time = UNIX_EPOCH
             .checked_add(Duration::from_secs(mtime.int()?.try_into()?))
             .context("file modification time is out of range")?;
@@ -2168,12 +2201,10 @@ impl Scan<'_> {
             main.put("type", int(if status.is_dir() { 2 } else { 1 }));
             main.put("perm", int((status.mode() & 0o777) as usize));
             main.put("mtime", Value::Int(status.mtime().max(0)));
+            if let Some(acl) = posix_acl::publication_acl(&status, self.folder.posix_fs_acl_mode) {
+                main.put("acl", Value::List(vec![acl]));
+            }
             if status.is_file() {
-                if self.folder.publish_posix_acl {
-                    if let Some(acl) = publication_acl(&status) {
-                        main.put("acl", Value::List(vec![acl]));
-                    }
-                }
                 main.put("size", int(current.size.try_into()?));
                 if current.size != 0 {
                     let value = match dir
@@ -2391,43 +2422,103 @@ mod version_order_tests {
     #[test]
     fn scanned_file_versions_publish_complete_posix_acl_only_when_enabled() -> Result<()> {
         for encrypted in [false, true] {
-            for enabled in [false, true] {
+            for mode in 0..=2 {
                 let dir = tempfile::tempdir()?;
                 let root = dir.path().join("share");
                 fs::create_dir_all(root.join("child"))?;
                 let file = root.join("file.txt");
                 fs::write(&file, b"outgoing metadata")?;
                 fs::set_permissions(&file, Permissions::from_mode(0o640))?;
+                fs::set_permissions(root.join("child"), Permissions::from_mode(0o750))?;
                 let key = ShareKey::generate(Some(if encrypted { 3 } else { 2 }), Some(encrypted))?;
                 let folder = Folder::new(
-                    root,
+                    root.clone(),
                     key,
                     dir.path().join("index"),
                     [2; 20],
                     false,
                     Preferences::default(),
                 )?
-                .with_posix_acl_publication(enabled);
+                .with_posix_acl_mode(mode);
+                let check = |name: &str, bits: i64, state: i64| -> Result<()> {
+                    let index = folder.index.lock().unwrap();
+                    let disk_path = vec![name.as_bytes().to_vec()];
+                    let path = folder.key.wire_path(&disk_path);
+                    let main = index.entries[&path].entry.field("main")?;
+                    let logical = folder.key.logical(main)?;
+                    assert_eq!(logical.num("state")?, state);
+                    if encrypted {
+                        assert!(main.get("acl").is_none());
+                    }
+                    if mode == 0 {
+                        assert!(logical.get("acl").is_none());
+                    } else {
+                        let acl = logical.field("acl")?.list()?;
+                        assert_eq!(acl.len(), 1);
+                        assert_eq!(acl[0].num("type")?, 0);
+                        assert_eq!(acl[0].num("perm")?, bits);
+                        if state == 1 {
+                            let status = fs::metadata(root.join(name))?;
+                            assert_eq!(acl[0].num("uid")?, i64::from(status.uid()));
+                            assert_eq!(acl[0].num("gid")?, i64::from(status.gid()));
+                        }
+                        assert!(!acl[0].data("un")?.is_empty() && !acl[0].data("gn")?.is_empty());
+                    }
+                    Ok(())
+                };
                 folder.scan()?;
-                let index = folder.index.lock().unwrap();
-                let file = &index.entries[&folder.key.wire_path(&[b"file.txt".to_vec()])].entry;
-                let main = file.field("main")?;
-                let logical = folder.key.logical(main)?;
-                if enabled {
-                    let acl = logical.field("acl")?.list()?;
-                    assert_eq!(acl.len(), 1);
-                    assert_eq!(acl[0].num("type")?, 0);
-                    assert_eq!(acl[0].num("perm")?, 0o640);
-                    assert!(acl[0].num("uid")? >= 0 && acl[0].num("gid")? >= 0);
-                    assert!(!acl[0].data("un")?.is_empty() && !acl[0].data("gn")?.is_empty());
-                } else {
-                    assert!(logical.get("acl").is_none());
-                }
-                if encrypted {
-                    assert!(main.get("acl").is_none());
-                }
+                check("file.txt", 0o640, 1)?;
+                check("child", 0o750, 1)?;
+                fs::set_permissions(&file, Permissions::from_mode(0o600))?;
+                folder.scan()?;
+                check("file.txt", 0o600, 1)?;
+                fs::remove_file(&file)?;
+                folder.scan()?;
+                check("file.txt", 0o600, 2)?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unmapped_posix_owner_cannot_replace_a_previous_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.read_key())?,
+            dir.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_posix_acl_mode(2);
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        let original = signed_file(&rw, &[b"item"], 0, 0)?;
+        folder.key.verify_entry(Some(&public), &original)?;
+        folder.apply_without_data(&original)?;
+        let path = root.join("item");
+        let before = stamp(&fs::metadata(&path)?);
+        let mut main = original.field("main")?.clone();
+        main.put("otime", int(2));
+        main.put("time", int(11));
+        main.put(
+            "acl",
+            Value::List(vec![dict([
+                ("type", int(0)),
+                ("perm", int(0o600)),
+                ("uid", int(0)),
+                ("gid", int(0)),
+                ("un", bytes(b"")),
+                ("gn", bytes(b"")),
+            ])]),
+        );
+        let replacement = rw.sign(main)?;
+        folder.key.verify_entry(Some(&public), &replacement)?;
+        assert!(folder.apply_without_data(&replacement).is_err());
+        assert_eq!(stamp(&fs::metadata(&path)?), before);
         Ok(())
     }
 

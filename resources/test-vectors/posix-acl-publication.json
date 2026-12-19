@@ -1,0 +1,11 @@
+[
+  {"mode":0,"user":"ada","group":"staff","publish":false},
+  {"mode":1,"user":"ada","group":"staff","publish":true},
+  {"mode":1,"user":"","group":"staff","publish":true},
+  {"mode":1,"user":"ada","group":"","publish":true},
+  {"mode":1,"user":"","group":"","publish":true},
+  {"mode":2,"user":"ada","group":"staff","publish":true},
+  {"mode":2,"user":"","group":"staff","publish":false},
+  {"mode":2,"user":"ada","group":"","publish":false},
+  {"mode":2,"user":"","group":"","publish":false}
+]
