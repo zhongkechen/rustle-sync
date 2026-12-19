@@ -21,8 +21,8 @@ from .encrypted import (
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
-    apply_metadata, destination, install_chunks, open_directory, open_source, safe_share_symlink, safe_symlink_target,
-    validate_metadata, write_symlink,
+    apply_metadata, destination, install_chunks, manifest_mode, open_directory, open_source,
+    safe_share_symlink, safe_symlink_target, validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
@@ -972,7 +972,7 @@ class Folder:
             write_symlink(root, disk_p, logical[b"link"], before_replace=check_install)
         elif logical[b"size"] == 0:
             install_chunks(root, disk_p, (), before_replace=check_install,
-                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
+                           perm=manifest_mode(logical, 0o644), mtime=logical.get(b"mtime"))
         elif entry.get(b"have", 0) > 0:
             info = fetch(root, check_install)
             if info is None:
@@ -986,7 +986,7 @@ class Folder:
             stamp = None
             if logical[b"state"] == 1:
                 if entry_type == 2:
-                    apply_metadata(target, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"), is_dir=True)
+                    apply_metadata(target, perm=manifest_mode(logical), mtime=logical.get(b"mtime"), is_dir=True)
                 stamp = disk_stamp(target)
             self.commit({wire_p: FileRecord(entry, stamp, info)})
             if self.present is None:

@@ -211,6 +211,32 @@ class ClientTests(unittest.TestCase):
             self.assertEqual((self.folder / "demo.bin").read_bytes(), b"updated")
         self.assertEqual(self.transport.call_count, 2)
 
+    def test_pull_installs_precise_signed_posix_acl_mode(self):
+        data = b"content with precise permissions"
+        directory, _ = signed_dir([b"dir"], perm=0o755)
+        file, _ = signed_file(data, path=[b"dir", NAME], perm=0o644)
+        for entry, perm in ((directory, 0o750), (file, 0o640)):
+            entry[b"main"][b"acl"] = [
+                {b"type": 0, b"perm": perm, b"uid": 42, b"gid": 43, b"un": b"owner", b"gn": b"group"}
+            ]
+            entry[b"sig"] = SIGNING.sign(codec.sha(codec.encode(entry[b"main"])))
+        tree = Tree({(b"dir",): directory, (b"dir", NAME): file})
+        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel.open.return_value = b"data"
+        tunnel.expect.side_effect = [
+            {b"nodes": {b"/": {b"offset": 0, b"children": tree.children[()]}}},
+            {b"files": [directory, file]},
+            {b"nodes": {b"/dir/": {b"offset": 0, b"children": tree.children[(b"dir",)],
+                                  b"file": tree.leaves[(b"dir",)]}}},
+        ]
+        tunnel.record.return_value = {b"data": data, b"meta": codec.encode({b"info": metadata(data)})}
+        with patch("rustle_sync.download.open_share", return_value=(tunnel, b"stat", PUBLIC, tree.root)):
+            self.assertEqual(self.client.pull(self.folder), 1)
+        target = self.folder / "dir" / os.fsdecode(NAME)
+        self.assertEqual(target.read_bytes(), data)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(target.parent.stat().st_mode & 0o777, 0o750)
+
     def test_pull_creates_dirs_preserves_metadata_and_applies_deletes(self):
         stale_dir = self.folder / "removed_dir"
         stale_dir.mkdir()
