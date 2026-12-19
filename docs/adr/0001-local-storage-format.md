@@ -77,7 +77,7 @@ With separate files, writers must order payload and metadata updates carefully.
   .TransferJobs/<job-id>/{staging,recv}/
 <share-root>/
   .sync/{IgnoreList,StreamsList}
-  .sync/Parts/
+  .sync/<path-hash>.!sync
   .sync/Archive/
   .sync/Recovery/
 ```
@@ -88,8 +88,8 @@ paths. It does not create `volume.key` or use the protected object layout.
 For an encrypted volume, `volume.key` unlocks the database with an external
 credential. `.SyncUser…/` and `.TransferJobs/` then describe **logical paths**
 after unlock; store their private contents as protected objects under volume
-`objects/`. Store protected share download payloads in `.sync/Parts/objects/`
-and encrypted archives in `.sync/Archive/objects/`, under their share root.
+`objects/`. Store encrypted archives in `.sync/Archive/objects/` under their share root.
+The raw `.!sync` entry above is for the current plain-volume runtime only.
 The two path components are lowercase hex for the 32-byte object ID and
 32-byte generation. Do not retain a plaintext mirror.
 
@@ -114,13 +114,14 @@ marked `?` may be absent as SQL NULL in a valid record.
 | `advanced_shares(folder)` | `data` is a bencoded dictionary. |
 | `files(folder, path)` | Binary wire path, bencoded `entry`, `stamp?` and `info?`. |
 | `partial_files(folder, path)` | Same path and `entry`, required `info` and optional bencoded `baseline?`. |
+| `partial_stage_progress(folder, path, piece)` | Binary wire path and entry `signature`; integer `piece` and durable byte `length`. |
 | `archives(folder, root, id)` | Binary `root`, `path`, `stored`, `hash` and bencoded `stamp`, integer `archived_at` and `mode`, text `reason`. Unique on `(folder, root, stored)`. |
 | `transfer_jobs(id)` | `data` is a JSON object in TEXT. |
 | `diagnostic_events(id)` | Increasing INTEGER key, `time`, text `kind`, `level`, `folder?` and `message`, integer `unread`. |
 | `diagnostic_alerts(folder)` | Text `message`, `first_seen`, `last_seen` and integer `acknowledged`. |
 
-`folder` references `folders.id` with cascading deletion in the four tables
-for advanced shares, files, partials and archives. Diagnostic references
+`folder` references `folders.id` with cascading deletion for advanced shares, files,
+partials, partial stage progress and archives. Diagnostic references
 survive removal. Disconnecting only clears the registered path. Removing
 a registration must preserve share history needed for replay checks.
 
@@ -533,35 +534,37 @@ a concurrent local edit.
 Before storing peer-supplied metadata in `partial_files`, verify at least one complete piece. An unfinished prefix is not evidence of a valid piece layout. For unencrypted files, accept only `length`, `piece length`, `pieces`, and optional `rp` (four bytes per signed piece).
 
 Each `partial_files` row carries the signed entry, bencoded piece metadata
-and an optional `baseline` fingerprint for the predecessor file. The index
-stays in volume SQLite. Store current share families’ resumable payloads
-relative to the share root using this layout.
+and an optional `baseline` fingerprint for the predecessor file. Use one
+sparse staging file per destination under the share root:
 
 ```text
-.sync/Parts/<lowercase-hex-signature>/<decimal-piece-index>
-.sync/Parts/<lowercase-hex-signature>/<decimal-piece-index>.partial
+.sync/<uppercase-hex-sha1>.!sync
 ```
 
-Indices start at zero without leading zeros. The second form holds an
-incomplete prefix. Make payloads durable before publishing references
-to them. Recheck pieces against the signed version's digests before
-reuse or serving. Exclude `.sync/Parts/` from synchronization and do not
-follow symlinks when opening the cache. Do not stage new downloads in the
-volume when the share root is unavailable. In an encrypted volume these
-are logical paths; store protected objects under that share's
-`.sync/Parts/objects/` without a plaintext mirror.
+Hash the raw destination-relative path components, each followed by one
+NUL byte, including the last. Store raw file bytes at their destination
+offsets without a header. Use a ciphertext payload for a ciphertext-only
+replica. The filename hash selects a location; it does not verify data.
+The offset of zero-based piece `i` is `i × piece length`. Sparse holes and
+file size alone never establish progress.
 
-An offline import may stage verified pieces under `pieces/<folder-id>/…`
-in the output volume without altering the source. Once the share is
-mounted, the daemon may revalidate and copy complete pieces from that
-staging area or a legacy cache into the new location. Do not count an
-unverified prefix as available, use a cross-filesystem rename to move a
-cache, or write new downloads into the legacy location.
+Use `partial_stage_progress` to track durable per-piece byte prefixes for
+the current entry signature. Its path is the same slash-joined wire path
+used by `partial_files`. Publish progress only after the corresponding
+bytes are durable. An incomplete prefix cannot be served. Always recheck
+complete pieces against signed metadata before reuse, regardless of any
+bitmap or progress row. The older volume-local `pieces/` and share-local
+`.sync/Parts/` formats are not read or written. Keep ADR 0003 protected
+snapshot objects separate from this legacy-share staging format.
 
-Assemble into a temporary file in the final destination's parent. Verify
-the contents and recheck the destination before atomic replacement.
-Even if a nested mount makes the parent and `.sync/` different file
-systems, installation must not depend on a rename from the cache.
+Open the staging location without following symlinks. Do not stage new
+downloads in the volume when the share root is unavailable. Assemble into
+a verified temporary file in the destination's own parent and recheck the
+destination before atomic replacement, even when it is a separate mount.
+
+The proposed encrypted-volume runtime must not write raw staging files
+or fall back to the old cache. It requires protected object references
+and a separate protected staging contract before it can be enabled.
 
 For the proposed encrypted shares in ADR 0003, keep the descriptor,
 signed snapshot root, inventory pages, object references and completion
@@ -577,16 +580,16 @@ in `folders.config` is `["612f62"]`. The `partial_files` key is (`work`,
 BLOB `612f62` in hex). The signed `main.path` contains the two byte strings
 `a` and `b`. Suppose only piece 0 has been verified.
 
-1. Store the piece as a protected object. The logical path
-   `.sync/Parts/<signature-hex>/0` selects its `object_refs` row with
-   purpose 1 and the absolute share root. Commit the reference and partial metadata.
-2. Stop the writer. The second daemon checks the signature, resolves the
-   reference and verifies the bytes before counting the piece as available.
-   An incomplete prefix never counts as a complete piece.
+1. Write the verified piece at offset zero of the sparse `.sync/<path-hash>.!sync`
+   file. Sync its bytes before committing progress and partial metadata.
+2. Stop the writer. The second daemon checks the signed entry and staged
+   bytes before counting the piece as available. An incomplete prefix
+   never counts as a complete piece.
 3. After verifying the remaining pieces and rechecking the destination,
-   install the file. Commit its `files` row, retire the partial row and
-   release unused references together. Never erase the previous signed
-   entry or the user's edits merely because the transfer stopped.
+   install the file atomically from a temporary file on the destination
+   filesystem. Commit the completed row and retire partial state. Never
+   erase the previous signed entry or the user's edits merely because the
+   transfer stopped.
 
 ### Selective-sync placeholders
 

@@ -848,7 +848,7 @@ impl Session {
                     continue;
                 };
                 match folder.finish(incoming, info, &cache) {
-                    Ok(()) => {
+                    Ok(true) => {
                         cache.clear()?;
                         if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
                             self.file_error(error)?;
@@ -860,6 +860,7 @@ impl Session {
                             ));
                         }
                     }
+                    Ok(false) => {}
                     Err(error) => self.file_error(error)?,
                 }
             }

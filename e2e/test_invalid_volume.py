@@ -73,7 +73,7 @@ class InvalidVolumeTests(DaemonTestCase):
             "file index path mismatch", disconnect=True,
         )
 
-    def check_invalid_transfer_job(self, field, value, message):
+    def check_invalid_transfer_job(self, field, value, message, *, without_stage_table=False):
         node = self.make_node("target")
         source = node.root / "job-source"
         contents = b"staged data must not be cleaned up on refusal"
@@ -93,6 +93,8 @@ class InvalidVolumeTests(DaemonTestCase):
             self.assertEqual(staged.read_bytes(), contents)
             # A successful DHT initialization would now write the missing ID.
             db.execute("DELETE FROM settings WHERE name='dht_node_id'")
+            if without_stage_table:
+                db.execute("DROP TABLE partial_stage_progress")
             if field is None:
                 db.execute("DELETE FROM folders WHERE id=?", ("__job_" + job["id"],))
             else:
@@ -110,7 +112,8 @@ class InvalidVolumeTests(DaemonTestCase):
 
     @requires_version("rustle", feature="jobs")
     def test_refuses_transfer_job_with_api_version_state(self):
-        self.check_invalid_transfer_job("state", 13, "unsupported transfer job state")
+        self.check_invalid_transfer_job("state", 13, "unsupported transfer job state",
+                                        without_stage_table=True)
 
     @requires_version("rustle", feature="jobs")
     def test_refuses_transfer_job_with_wrong_direction(self):

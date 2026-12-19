@@ -65,6 +65,56 @@ class ArchivedFile:
     stamp: tuple[int, ...]
 
 
+def _stage_schema():
+    schema = files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8")
+    return schema.split("-- BEGIN partial stage tables", 1)[1].split("-- END partial stage tables", 1)[0]
+
+
+class StageProgress:
+    def stage_progress(self, folder, path, signature):
+        with self.transaction() as db:
+            return dict(db.execute("""
+                SELECT piece, length FROM partial_stage_progress WHERE folder=? AND path=? AND signature=?
+            """, (folder, path, signature)))
+
+    def put_stage_progress(self, folder, path, signature, piece, length):
+        with self.transaction() as db:
+            db.execute("""
+                INSERT INTO partial_stage_progress (folder, path, signature, piece, length) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(folder, path, piece) DO UPDATE SET signature=excluded.signature, length=excluded.length
+            """, (folder, path, signature, piece, length))
+
+    def remove_stage_progress(self, folder, path, signature, piece=None):
+        with self.transaction() as db:
+            if piece is None:
+                db.execute("DELETE FROM partial_stage_progress WHERE folder=? AND path=? AND signature=?",
+                           (folder, path, signature))
+            else:
+                db.execute("DELETE FROM partial_stage_progress WHERE folder=? AND path=? AND signature=? AND piece=?",
+                           (folder, path, signature, piece))
+
+
+class StandaloneStageProgress(StageProgress):
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        self.db = sqlite3.connect(path)
+        try:
+            self.db.executescript(_stage_schema())
+        except BaseException:
+            self.db.close()
+            raise
+
+    @contextmanager
+    def transaction(self):
+        with self.db:
+            yield self.db
+
+    def close(self):
+        self.db.close()
+
+
 def _check_advanced_tags(record):
     if not isinstance(record, dict):
         raise ValueError("Invalid stored advanced share record")
@@ -117,7 +167,7 @@ def _merge_job_items(previous, current, identity):
         yield merged
 
 
-class Store:
+class Store(StageProgress):
     def __init__(self, directory, *, initial_peer=None, protection="auto"):
         if protection not in ("auto", "plain", "encrypted"):
             raise ValueError("Invalid storage protection mode")
@@ -166,6 +216,17 @@ class Store:
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported shared state format (application_id={app_id}, version={version})")
             validate_advanced_rows(self._db)
+            if not self._db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='partial_stage_progress'"
+            ).fetchone():
+                # Keep the v1 preflight ahead of the additive schema upgrade.
+                from .jobs import TransferJobRecord, validate_job_registrations
+
+                self.peer_id()
+                jobs = (TransferJobRecord.from_disk(raw, self.directory) for raw in self.jobs())
+                validate_job_registrations({job.id: job for job in jobs},
+                                           {folder.id: folder for folder in self.folders()})
+                self._db.executescript(_stage_schema())
         except Exception:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -232,6 +293,7 @@ class Store:
                 db.execute("UPDATE files SET stamp = NULL WHERE folder = ?", (config.id,))
             if reset_index or reset_observations:
                 db.execute("DELETE FROM partial_files WHERE folder = ?", (config.id,))
+                db.execute("DELETE FROM partial_stage_progress WHERE folder = ?", (config.id,))
 
     def root_identity(self, folder_id):
         with self.transaction() as db:
@@ -266,6 +328,7 @@ class Store:
 
     def remove_folder(self, folder_id):
         with self.transaction() as db:
+            db.execute("DELETE FROM partial_stage_progress WHERE folder = ?", (folder_id,))
             db.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
 
     def files(self, folder):

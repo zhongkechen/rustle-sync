@@ -34,7 +34,7 @@ pub(crate) use stored_index::StoredIndex;
 mod selective;
 mod streams;
 
-pub(crate) use partial::Pieces;
+pub(crate) use partial::{next_partial_data, stage_name, verified_range, Pieces};
 pub(crate) use selective::Preferences;
 use streams::StreamRules;
 
@@ -1147,9 +1147,9 @@ impl Folder {
                 })
                 .context("requested file version is unavailable")?;
             return Upload::partial(
-                source.directory,
+                source.stage,
+                source.marker,
                 source.have,
-                self.stored.is_some(),
                 source.info,
                 &source.entry,
                 &self.key,
@@ -1393,7 +1393,7 @@ impl Folder {
         Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
         let mut temporary = opened_parent.create_temp(".rustle-sync-")?;
         crate::transfer::assemble(
@@ -1411,7 +1411,7 @@ impl Folder {
         temporary.as_file().sync_all()?;
         let mut index = self.index.lock().unwrap();
         if !self.current(&plan, &index)? {
-            return Ok(());
+            return Ok(false);
         }
         let (parent, name) = self.parent(&plan.disk_path, false)?;
         let opened = stamp(&opened_parent.0.metadata()?);
@@ -1432,7 +1432,8 @@ impl Folder {
             temporary.persist_noclobber(&parent, name)?;
         }
         let committed = parent.status(name)?.as_ref().map(stamp);
-        self.record(&mut index, plan, committed, Some(info))
+        self.record(&mut index, plan, committed, Some(info))?;
+        Ok(true)
     }
 
     fn current(&self, plan: &ApplyPlan, index: &Index) -> Result<bool> {

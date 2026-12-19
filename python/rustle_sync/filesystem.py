@@ -225,14 +225,14 @@ def destination(output, path, *, create=False):
 
 
 @contextmanager
-def open_directory(root, parents, *, create=False):
+def open_directory(root, parents, *, create=False, mode=0o777):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
     directory = os.open(root, flags)
     try:
         for part in parents:
             if create:
                 try:
-                    os.mkdir(part, dir_fd=directory)
+                    os.mkdir(part, mode, dir_fd=directory)
                 except FileExistsError:
                     pass
             next_directory = os.open(part, flags, dir_fd=directory)
@@ -262,7 +262,8 @@ def file_chunks(file):
         yield chunk
 
 
-def install_chunks(output, path, chunks, *, before_replace=None, compare=False, mode=None, perm=None, mtime=None):
+def install_chunks(output, path, chunks, *, before_replace=None, compare=False, mode=None,
+                   perm=None, mtime=None, create_parents=True):
     """Install verified chunks atomically and return the path, size and SHA-256."""
     out = destination(output, path)
     name = path[-1]
@@ -274,7 +275,7 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
     if file_mode is None and perm is not None:
         # Allow the daemon to read, archive and rescan its installed file.
         file_mode = (perm & 0o777) | 0o400
-    with open_directory(output, path[:-1], create=True) as directory:
+    with open_directory(output, path[:-1], create=create_parents) as directory:
         fd = os.open(replacement, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "wb") as temp:
@@ -316,6 +317,7 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
     return out, size, digest.hexdigest(), True
 
 
-def write_file(output, path, data, *, perm=None, mtime=None):
-    out, _, _, changed = install_chunks(output, path, (data,), compare=True, perm=perm, mtime=mtime)
+def write_file(output, path, data, *, perm=None, mtime=None, create_parents=True):
+    out, _, _, changed = install_chunks(output, path, (data,), compare=True, perm=perm, mtime=mtime,
+                                        create_parents=create_parents)
     return out, changed

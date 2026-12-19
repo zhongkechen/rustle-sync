@@ -29,13 +29,13 @@ libc = "0.2"
 num-bigint = "0.4"
 openssl = "0.10.82"
 openssl-sys = "0.9"
-rand = "0.8"
+rand = "0.10"
 roxmltree = "0.21"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.10"
+sha1 = "0.11"
 sha2 = "0.10"
 sha3 = "0.10"
 subtle = "2"

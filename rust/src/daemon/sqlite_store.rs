@@ -338,6 +338,22 @@ impl SqliteStore {
         let store = Self::open(storage)?;
         validate_advanced_rows(&store.db, storage)?;
         store.read_jobs()?;
+        if store
+            .db
+            .prepare("SELECT length FROM partial_stage_progress LIMIT 0")
+            .is_err()
+        {
+            store
+                .peer_id()?
+                .context("missing peer ID in existing shared volume")?;
+            let (_, schema) = SCHEMA
+                .split_once("-- BEGIN partial stage tables")
+                .context("missing partial-stage schema")?;
+            let (schema, _) = schema
+                .split_once("-- END partial stage tables")
+                .context("invalid partial-stage schema")?;
+            store.db.execute_batch(schema)?;
+        }
         Ok(store)
     }
 
@@ -619,6 +635,7 @@ impl SqliteStore {
         {
             tx.execute("DELETE FROM files WHERE folder=?1", [id])?;
             tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+            tx.execute("DELETE FROM partial_stage_progress WHERE folder=?1", [id])?;
             data.remove("root_identity");
             tx.execute(
                 "DELETE FROM settings WHERE name=?1",
@@ -634,6 +651,7 @@ impl SqliteStore {
             // Only the signed history belongs to the share rather than its root.
             tx.execute("UPDATE files SET stamp=NULL WHERE folder=?1", [id])?;
             tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
+            tx.execute("DELETE FROM partial_stage_progress WHERE folder=?1", [id])?;
             data.remove("root_identity");
         }
         write_disk_preferences(&mut data, &entry.prefs);
@@ -1181,6 +1199,164 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// A standalone CLI has no v1 folder registration. Its separate
+    /// metadata-only sidecar uses the same tables and values as managed sync.
+    pub(crate) fn open_cli_stage(path: &Path, create: bool) -> Result<Option<Self>> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // SQLite NOFOLLOW also rejects symlinked ancestors, including macOS's
+        // /var alias. Resolve the cache directory, never the database leaf.
+        let name = path
+            .file_name()
+            .context("missing CLI stage database name")?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = match parent.canonicalize() {
+            Ok(parent) => parent,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let path = parent.join(name);
+        if create {
+            match fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => ensure!(
+                metadata.is_file() && metadata.nlink() == 1,
+                "CLI stage database is not a regular file"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if app == 0 && version == 0 {
+            // Python's one-shot CLI creates only the progress table. Adopt
+            // those rows as-is when we first receive signed metadata rather
+            // than treating a valid handoff as an unsupported state DB.
+            let unrelated: i64 = db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name != 'partial_stage_progress' AND name NOT LIKE 'sqlite_autoindex_partial_stage_progress_%'",
+                [], |r| r.get(0),
+            )?;
+            ensure!(unrelated == 0, "unsupported CLI stage database contents");
+            if !create {
+                return Ok(None);
+            }
+            db.execute_batch(SCHEMA)?;
+        } else {
+            ensure!(
+                app == APPLICATION_ID && version == SCHEMA_VERSION,
+                "unsupported CLI stage database schema markers"
+            );
+        }
+        if create {
+            db.execute(
+                "INSERT OR IGNORE INTO folders(id,config) VALUES ('cli','{}')",
+                [],
+            )?;
+        }
+        db.pragma_update(None, "foreign_keys", true)?;
+        Ok(Some(Self { db, storage: path }))
+    }
+
+    pub(crate) fn stage_ranges(
+        &self,
+        folder: &str,
+        path: &[u8],
+        signature: &[u8],
+    ) -> Result<std::collections::BTreeMap<usize, usize>> {
+        let mut stmt = self.db.prepare(
+            "SELECT piece,length FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3",
+        )?;
+        let rows = stmt.query_map(params![folder, path, signature], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn stage_len(
+        &self,
+        folder: &str,
+        path: &[u8],
+        signature: &[u8],
+        piece: usize,
+    ) -> Result<usize> {
+        Ok(self.db.query_row(
+            "SELECT length FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3 AND piece=?4",
+            params![folder, path, signature, piece], |r| r.get(0),
+        ).optional()?.unwrap_or(0))
+    }
+
+    pub(crate) fn set_stage_len(
+        &self,
+        folder: &str,
+        path: &[u8],
+        signature: &[u8],
+        piece: usize,
+        length: usize,
+    ) -> Result<()> {
+        if length == 0 {
+            self.db.execute(
+                "DELETE FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3 AND piece=?4",
+                params![folder,path,signature,piece],
+            )?;
+        } else {
+            self.db.execute(
+                "INSERT INTO partial_stage_progress(folder,path,signature,piece,length) VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(folder,path,piece) DO UPDATE SET signature=excluded.signature,length=excluded.length",
+                params![folder,path,signature,piece,length],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_partial_stage(
+        &self,
+        folder: &str,
+        path: &[u8],
+        signature: &[u8],
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3",
+            params![folder, path, signature],
+        )?;
+        let previous: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT entry FROM partial_files WHERE folder=?1 AND path=?2",
+                params![folder, path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous {
+            if decode(&previous)?.data("sig")? == signature {
+                tx.execute(
+                    "DELETE FROM partial_files WHERE folder=?1 AND path=?2",
+                    params![folder, path],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn partials(&self, folder: &str) -> Result<Vec<FileRow>> {
         let mut stmt = self.db.prepare(
             "SELECT path, entry, baseline, info FROM partial_files WHERE folder = ?1 ORDER BY path",
@@ -1196,7 +1372,6 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    #[cfg(test)]
     pub(crate) fn partial_entry(&self, folder: &str, path: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut stmt = self
             .db
@@ -1266,6 +1441,10 @@ impl SqliteStore {
                     .optional()?;
                 if partial.is_some_and(|part| finished(row, &part)) {
                     delete.execute(params![folder, row.path])?;
+                    tx.execute(
+                        "DELETE FROM partial_stage_progress WHERE folder=?1 AND path=?2",
+                        params![folder, row.path],
+                    )?;
                 }
             }
         }
@@ -1292,6 +1471,10 @@ impl SqliteStore {
         for path in finished {
             tx.execute(
                 "DELETE FROM partial_files WHERE folder = ?1 AND path = ?2",
+                params![folder, path],
+            )?;
+            tx.execute(
+                "DELETE FROM partial_stage_progress WHERE folder=?1 AND path=?2",
                 params![folder, path],
             )?;
         }

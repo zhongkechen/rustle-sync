@@ -715,6 +715,13 @@ impl Tunnel {
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
+                // No unread bytes remain and the transport was idle. Release
+                // the large receive allocation without churning it during
+                // active transfers or dropping a partially buffered frame.
+                if self.packed.capacity() > READ_CHUNK {
+                    self.packed = Vec::new();
+                    self.position = 0;
+                }
                 Ok(false)
             }
             Err(error) => Err(error.into()),
@@ -931,5 +938,32 @@ fn invitation_records_accept_plain_and_fragmented_zlib_only() -> Result<()> {
     );
     assert!(receive("truncated_zlib").is_err());
     assert!(receive("trailing_byte").is_err());
+    Ok(())
+}
+
+#[test]
+fn idle_tunnel_releases_consumed_large_receive_buffer() -> Result<()> {
+    let (mut sender, mut receiver) = test_tunnels(&[1; 20])?;
+    let channel = [3; 4];
+    // Normal frames crossing the tunnel, without using the record-size limit.
+    let payload = vec![7; 128 * 1024];
+    let send = std::thread::spawn(move || -> Result<Tunnel> {
+        sender.mux(3, channel, &payload)?;
+        sender.mux(3, channel, b"queued")?;
+        Ok(sender)
+    });
+    assert_eq!(receiver.receive()?.payload, vec![7; 128 * 1024]);
+    let mut sender = send.join().expect("sender thread must finish")?;
+    let before_idle = receiver.packed.capacity();
+    assert!(before_idle > READ_CHUNK);
+    assert!(receiver.ready(Duration::from_millis(10))?);
+    assert_eq!(receiver.packed.capacity(), before_idle);
+    assert_eq!(receiver.receive()?.payload, b"queued");
+    assert!(!receiver.ready(Duration::from_millis(10))?);
+    assert!(receiver.packed.capacity() <= READ_CHUNK);
+
+    sender.mux(3, channel, b"after idle")?;
+    assert!(receiver.ready(Duration::from_millis(10))?);
+    assert_eq!(receiver.receive()?.payload, b"after idle");
     Ok(())
 }
