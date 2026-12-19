@@ -11,6 +11,7 @@ from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+from test_file_permissions import installed_mode_details
 from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 
@@ -170,7 +171,10 @@ class SyncWorkflowTests(DaemonTestCase):
             getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
             b"v1-attr",
         )
-        self.assertEqual((right / "nested").stat().st_mode & 0o777, 0o750)
+        directory_mode = (right / "nested").stat().st_mode & 0o777
+        if directory_mode != 0o750:
+            self.assertEqual(directory_mode, 0o750, installed_mode_details(
+                receiver, joined["id"], share["read_key"], sub, directory_mode))
         wait_until(lambda: int((right / "nested").stat().st_mtime) == 1700005000)
 
         # Update symlink target, remove xattr, and delete dangling symlink

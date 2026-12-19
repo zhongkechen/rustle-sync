@@ -171,7 +171,10 @@ class FilePermissionTests(DaemonTestCase):
         source.write_bytes(payload)
         wait_for("replacement to synchronize after restart", 15,
                  lambda: target.is_file() and target.read_bytes() == payload)
-        self.assertEqual(S_IMODE(target.stat().st_mode), 0o640)
+        replacement_mode = S_IMODE(target.stat().st_mode)
+        if replacement_mode != 0o640:
+            self.assertEqual(replacement_mode, 0o640, installed_mode_details(
+                receiver, joined["id"], created["key"], source, replacement_mode))
 
         def archived_bytes(reason, expected):
             records = receiver.http("GET", f"{route}/archive")["versions"]
