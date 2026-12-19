@@ -89,6 +89,8 @@ def main(argv=None):
         parser.add_argument(f"--{role}-command", metavar="PATH",
                             help=f"Executable path for the {role} adapter, if needed")
     args = parser.parse_args(argv)
+    if sys.flags.optimize and not args.list:
+        parser.error("E2E execution requires Python assertions; remove -O and unset PYTHONOPTIMIZE")
     timeout = 60 if args.timeout is None else args.timeout
     quiet_time = 5 if args.quiet_time is None else args.quiet_time
     if not 0 < quiet_time <= timeout < float("inf"):

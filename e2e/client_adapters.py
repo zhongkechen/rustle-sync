@@ -5,6 +5,7 @@ from contextlib import nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+import socket
 import secrets
 import subprocess
 from urllib.request import ProxyHandler, build_opener
@@ -89,12 +90,31 @@ class AdapterSpec(PeerSpec):
         return self.adapter.cli_command(deepcopy(self.options), *args)
 
 
+def allocate_lan_port(*specs, host=LOOPBACK):
+    """Agree on an available UDP port before starting either endpoint."""
+    fixed = {port for spec in specs
+             if (port := getattr(spec.adapter, "required_lan_port", None)) is not None}
+    if len(fixed) > 1:
+        raise ValueError("Adapters require different LAN discovery ports")
+    port = next(iter(fixed), 0)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((host, port))
+        except OSError as exc:
+            raise RuntimeError(f"LAN discovery UDP port unavailable: {host}:{port}") from exc
+        return probe.getsockname()[1]
+
+
+
 def cli_invocation(spec, *args):
     return spec.cli(*args)
 
 
 class PeerAdapter:
     """Lifecycle, observations and semantic actions needed by an assisting client."""
+
+    required_lan_port = None
 
     def __init__(self, role, root, peer_port, http_port, *,
                  options=None, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):

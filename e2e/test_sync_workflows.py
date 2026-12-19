@@ -11,6 +11,7 @@ from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+from test_file_permissions import installed_mode_details
 from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 
@@ -170,7 +171,10 @@ class SyncWorkflowTests(DaemonTestCase):
             getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
             b"v1-attr",
         )
-        self.assertEqual((right / "nested").stat().st_mode & 0o777, 0o750)
+        directory_mode = (right / "nested").stat().st_mode & 0o777
+        if directory_mode != 0o750:
+            self.assertEqual(directory_mode, 0o750, installed_mode_details(
+                receiver, joined["id"], share["read_key"], sub, directory_mode))
         wait_until(lambda: int((right / "nested").stat().st_mtime) == 1700005000)
 
         # Update symlink target, remove xattr, and delete dangling symlink
@@ -188,6 +192,46 @@ class SyncWorkflowTests(DaemonTestCase):
                 os.fsencode(name) for name in listxattr(right / "nested" / "data.txt", follow_symlinks=False)
             }
         ))
+
+    @requires_version("v3", feature="metadata")
+    def test_download_after_directory_index_preserves_directory_mtime(self):
+        owner = self.start_node("owner", command=self.peer_command)
+        receiver = self.start_node("receiver")
+        # Register the empty fixture first. Publish the prepared subtree in
+        # one rename so a watcher cannot index it before its mtime is set.
+        share = owner.add("ab")
+        staged = owner.root / "staged-nested"
+        staged.mkdir()
+        nested = owner.share / "nested"
+        payload = b"download after directory metadata"
+        (staged / "child.txt").write_bytes(payload)
+        expected = 1700005000
+        os.utime(staged, (expected, expected))
+        staged.rename(nested)
+        joined = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": share["read_key"],
+            "selectivesync": True, "searchlan": False, "searchdht": False,
+            "usetracker": False, "relay": False,
+        })
+        fid = joined["id"]
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"placeholders": False})
+        receiver.connect(fid, owner)
+        remote_dir = receiver.share / "nested"
+        delivered = remote_dir / "child.txt"
+
+        def indexed():
+            files = receiver.http("GET", f"folders/{fid}/files")["files"]
+            return next((row for row in files if row["path"] == "nested/child.txt"), None)
+
+        wait_for("published directory and its exact mtime", 15,
+                 lambda: remote_dir.is_dir() and remote_dir.stat().st_mtime_ns == expected * 10**9)
+        wait_for("indexed file before its data transfer", 15, indexed)
+        self.assertFalse(delivered.exists())
+        receiver.http("PATCH", f"folders/{fid}/files/{indexed()['id']}", {"download": True})
+        wait_for("selected file contents", 20,
+                 lambda: delivered.is_file() and delivered.read_bytes() == payload)
+        wait_for("directory mtime after child installation", 10,
+                 lambda: remote_dir.stat().st_mtime_ns == expected * 10**9)
 
     @requires_version("v2", feature="sync")
     def test_daemon_g_to_g_bidirectional_sync(self):

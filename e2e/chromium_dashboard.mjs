@@ -169,7 +169,7 @@ async function advancedWorkflow() {
         await go(url);
         const member = await joinAsTarget(advanced.memberPath);
         const act = (action, role) => peer("advanced_set_member", {id, member, action, role});
-        if (advanced.signedDenial) {
+        if (advanced.denyPending) {
             await act("deny");
             await waitRole("denied", true);
             return;

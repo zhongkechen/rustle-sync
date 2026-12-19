@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request
 
-from client_adapters import HTTP, LOOPBACK, cli_invocation
+from client_adapters import HTTP, LOOPBACK, allocate_lan_port, cli_invocation
 from compat import allocate_ports
 from sync_scenarios import wait_for, write
 
@@ -132,9 +132,7 @@ def ciphertext_replica_contract(target, peer, timeout):
 
 
 def lan_discovery_contract(target, peer, timeout):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.bind((LOOPBACK, 0))
-        port = probe.getsockname()[1]
+    port = allocate_lan_port(target.spec, peer.spec)
     lan_mode = 1 if sys.platform == "darwin" else 2
     for node in (target, peer):
         node.config.update(lan_discovery=True, lan_port=port, lan_discovery_mode=lan_mode,

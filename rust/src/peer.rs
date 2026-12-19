@@ -742,11 +742,17 @@ impl Session {
         let split = sorted.partition_point(|(order, ..)| order.0 == 0);
         let rest = sorted.split_off(split);
         let mut directories = Vec::new();
-        for (_, _, entry, logical) in sorted {
+        for (_, path, entry, logical) in sorted {
             self.check_active()?;
             match folder.apply_without_data_deferred(&entry) {
-                Ok(()) if logical.get("mtime").is_some() => directories.push(entry),
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
+                        self.file_error(error)?;
+                    }
+                    if logical.get("mtime").is_some() {
+                        directories.push(entry);
+                    }
+                }
                 // A local type conflict or a concurrent edit can block one
                 // path without making the rest of this snapshot unusable.
                 Err(error) => self.file_error(error)?,
@@ -821,7 +827,11 @@ impl Session {
             let no_data = kind != 1 || size == 0;
             if deleted || no_data {
                 match folder.apply_without_data_deferred(&entry) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
+                            self.file_error(error)?;
+                        }
+                    }
                     // A local type conflict or a concurrent edit can block one
                     // path without making the rest of this snapshot unusable.
                     Err(error) => self.file_error(error)?,
@@ -838,8 +848,11 @@ impl Session {
                     continue;
                 };
                 match folder.finish(incoming, info, &cache) {
-                    Ok(()) => {
+                    Ok(true) => {
                         cache.clear()?;
+                        if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
+                            self.file_error(error)?;
+                        }
                         if let Some(diagnostic) = &self.diagnostic {
                             diagnostic(&format!(
                                 "File received: {}",
@@ -847,6 +860,7 @@ impl Session {
                             ));
                         }
                     }
+                    Ok(false) => {}
                     Err(error) => self.file_error(error)?,
                 }
             }

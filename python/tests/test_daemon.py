@@ -307,12 +307,22 @@ class DaemonTests(unittest.TestCase):
         sender.add_folder(str(source), key, force=True, searchlan=False)
         folder = receiver.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
                                      hosts=[f"127.0.0.1:{sender.peer_port}"])
-        cache = receiver.store.directory / "pieces" / folder.config.id
-        self.eventually(lambda: any(cache.glob("*/0")))
+        stage = output / ".sync" / (sha(b"payload\0").hex().upper() + ".!sync")
+
+        def verified_first_piece():
+            with folder.lock:
+                cache = folder.partials.get((b"payload",))
+                if cache is None or 0 not in cache.available() or not stage.is_file():
+                    return False
+                length = cache.piece_size(0)
+            with stage.open("rb") as staged:
+                return staged.read(length) == content[:length]
+
+        self.eventually(verified_first_piece)
         self.assertFalse((output / "payload").exists())
         clock[0] = datetime(2026, 12, 7, 9)
         self.eventually(lambda: legacy("pause")["value"]["sources"] == [4] and not receiver.sockets)
-        self.assertTrue(any(cache.glob("*/0")))
+        self.assertTrue(verified_first_piece())
         legacy("setpause", value="true")
         self.assertEqual(legacy("pause")["value"]["sources"], [1, 4])
 
@@ -565,7 +575,7 @@ class DaemonTests(unittest.TestCase):
                 record = folder.records.get(name)
                 return (record is not None and record.entry[b"sig"] == entry[b"sig"]
                         and record.stamp is not None and name not in folder.partials
-                        and not (folder.cache_dir / entry[b"sig"].hex()).exists())
+                        and not (output / ".sync" / (sha(name[0] + b"\0").hex().upper() + ".!sync")).exists())
 
         self.eventually(committed_download)
         self.assertEqual((output / "swarm.bin").read_bytes(), data)
@@ -658,10 +668,9 @@ class DaemonTests(unittest.TestCase):
         self.eventually(lambda: not (output / "empty").exists())
         empty_listing = url + "?" + urlencode({"path": "empty"})
         empty_version = json.loads(request(api, empty_listing)[0])["data"]["versions"][0]["id"]
-        with self.assertRaises(HTTPError) as error:
-            request(api, url + "/" + empty_version + "/restore", "POST")
-        self.assertEqual(error.exception.code, 409)
-        self.assertFalse((output / "empty").exists())
+        request(api, url + "/" + empty_version + "/restore", "POST")
+        self.assertEqual((output / "empty").read_bytes(), b"")
+        self.eventually(lambda: empty.is_file() and empty.read_bytes() == b"")
 
     def test_archive_retention_preserves_tombstones_and_legacy_files(self):
         sender, _ = self.start_node("sender")

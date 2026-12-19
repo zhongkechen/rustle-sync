@@ -1200,7 +1200,23 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 entry = format_host_port(host, port)
                 self.node.update_folder(folder.config.id, hosts=[*hosts, entry])
                 return self.host_view(entry)
-            if method == "DELETE" and len(tail) <= 1:
+            if not tail and method in ("PUT", "PATCH"):
+                raw_hosts = params["hosts"]
+                if isinstance(raw_hosts, str):
+                    raw_hosts = raw_hosts.split(",")
+                if not isinstance(raw_hosts, list) or not all(isinstance(host, str) for host in raw_hosts):
+                    raise ValueError("Expected a list of known host addresses")
+                candidates = [host.strip() for host in raw_hosts if host.strip()]
+                for entry in candidates:
+                    host, _ = endpoint(entry)
+                    if not (re.fullmatch(r"[a-zA-Z0-9.-]{1,253}", host)
+                            or (":" in host and "%" not in host)):
+                        raise ValueError("Invalid known peer address")
+                hosts = host_list(candidates)
+                if len(hosts) > 64:
+                    raise ValueError("Too many known peers")
+                self.node.update_folder(folder.config.id, hosts=hosts)
+            elif method == "DELETE" and len(tail) <= 1:
                 if tail and not any(self.host_view(host)["id"] == tail[0] for host in hosts):
                     raise ManagementError("Unknown known host", status=404)
                 hosts = [host for host in hosts if self.host_view(host)["id"] != tail[0]] if tail else []

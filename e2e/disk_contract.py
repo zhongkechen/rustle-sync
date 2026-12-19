@@ -86,9 +86,9 @@ def decode(payload):
     return value
 
 
-def data(node, query, parameters=()):
+def data(node, query, parameters=(), *, timeout=5):
     path = node.state / "rustle-sync.sqlite3"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (1,)
         return db.execute(query, parameters).fetchall()
 

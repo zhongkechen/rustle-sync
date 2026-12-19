@@ -8,7 +8,6 @@ import logging
 import os
 from pathlib import Path
 import secrets
-import shutil
 import stat
 from threading import Lock, RLock
 import time
@@ -22,8 +21,8 @@ from .encrypted import (
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
-    apply_metadata, destination, install_chunks, open_source, safe_share_symlink, safe_symlink_target,
-    validate_metadata, write_symlink,
+    apply_metadata, destination, install_chunks, manifest_mode, open_directory, open_source,
+    safe_share_symlink, safe_symlink_target, validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
@@ -137,16 +136,12 @@ class Folder:
         self.public = self.key.public or (bytes.fromhex(stored) if stored else None)
         self.records = store.files(config.id)
         self.archive = Archive(store, config.id, hash_fn=self.key.hash_fn)
-        self.cache_dir = store.directory / "pieces" / config.id
         self.partials = {}
-        for entry, info, baseline in store.partial_files(config.id):
+        for entry, info, baseline in (store.partial_files(config.id) if config.path else ()):
             path = tuple(entry[b"main"][b"path"])
             try:
-                self.partials[path] = PieceCache(
-                    self.cache_dir / entry[b"sig"].hex(), entry, info,
-                    encrypted=self.key.encrypted,
-                    hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
-                )
+                cache = self._piece_cache(config, entry, info, baseline=baseline)
+                self.partials[path] = cache
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
         self.present = None
@@ -573,6 +568,17 @@ class Folder:
                     partials[wire_p] = pieces
         return Tree(entries, partials, hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
 
+    def _piece_cache(self, config, entry, info, *, baseline=None, on_verified=None):
+        if not config.path:
+            raise OSError("Disconnected share has no piece cache")
+        return PieceCache(
+            Path(config.path), entry, info,
+            encrypted=self.key.encrypted, hash_fn=self.key.hash_fn,
+            digest_size=self.key.digest_size, baseline=baseline, on_verified=on_verified,
+            store=self.store, folder=config.id, disk_path=self.disk_path(tuple(entry[b"main"][b"path"])),
+            enc_key=self.key.enc_key, legacy_placeholder=config.legacy_placeholders,
+        )
+
     def open_piece_cache(self, config, entry, info):
         wire_p = tuple(entry[b"main"][b"path"])
         disk_p = self.disk_path(wire_p)
@@ -601,21 +607,14 @@ class Folder:
                         self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
                         cache.on_verified = None
 
-            cached = PieceCache(
-                self.cache_dir / entry[b"sig"].hex(), entry, info,
-                encrypted=self.key.encrypted,
-                hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
-                on_verified=persist_verified,
-            )
-            # Earlier daemon caches used the content hash as the directory name.
-            legacy = self.cache_dir / entry[b"main"][b"hash"].hex()
-            cached.import_verified(legacy)
+            if previous is not None and not same_version:
+                # Both generations have the same raw filename: retire the old
+                # owner before opening or publishing the new cache.
+                previous.discard()
+            cached = self._piece_cache(config, entry, info, baseline=baseline, on_verified=persist_verified)
             self.partials = {**self.partials, wire_p: cached}
             if cached.available():
                 persist_verified(cached)
-            shutil.rmtree(legacy, ignore_errors=True)
-            if previous is not None and not same_version:
-                previous.discard()
             return cached
 
     def finish_cached(self):
@@ -746,6 +745,26 @@ class Folder:
             if not target.is_symlink() and target.is_dir() and any(target.iterdir()):
                 return None
             return (config, root, expected) if snapshot else (config, root)
+
+    def restore_indexed_parent_mtime(self, path):
+        """Restore the signed timestamp after applying a child on a read-only share."""
+        parent = path[:-1]
+        if not parent or self.key.signer is not None:
+            return
+        with self.lock:
+            config = self.config
+            record = self.records.get(self.wire_path(parent))
+            if config.path is None or record is None or record.stamp is None:
+                return
+            logical = self.logical_main(record.entry[b"main"])
+            mtime = logical.get(b"mtime")
+            if logical[b"type"] != 2 or logical[b"state"] != 1 or mtime is None or mtime < 0:
+                return
+            with open_directory(Path(config.path), parent) as fd:
+                actual = os.fstat(fd)
+                if (record.stamp[:2] == (actual.st_dev, actual.st_ino)
+                        and actual.st_mtime_ns != mtime * 10**9):
+                    os.utime(fd, ns=(actual.st_atime_ns, mtime * 10**9))
 
     def archive_file(self, root, path, expected, reason):
         previous = self.records.get(self.wire_path(path))
@@ -953,7 +972,7 @@ class Folder:
             write_symlink(root, disk_p, logical[b"link"], before_replace=check_install)
         elif logical[b"size"] == 0:
             install_chunks(root, disk_p, (), before_replace=check_install,
-                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
+                           perm=manifest_mode(logical, 0o644), mtime=logical.get(b"mtime"))
         elif entry.get(b"have", 0) > 0:
             info = fetch(root, check_install)
             if info is None:
@@ -967,7 +986,7 @@ class Folder:
             stamp = None
             if logical[b"state"] == 1:
                 if entry_type == 2:
-                    apply_metadata(target, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"), is_dir=True)
+                    apply_metadata(target, perm=manifest_mode(logical), mtime=logical.get(b"mtime"), is_dir=True)
                 stamp = disk_stamp(target)
             self.commit({wire_p: FileRecord(entry, stamp, info)})
             if self.present is None:
