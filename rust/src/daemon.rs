@@ -377,6 +377,7 @@ struct Node {
     direct_upgrade_interval: Duration,
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
+    lan_discovered_peers: Mutex<Discovered>,
     peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
     sync_max_time_diff: u64,
@@ -586,6 +587,7 @@ impl Node {
             direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
+            lan_discovered_peers: Mutex::new(Discovered::new()),
             peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
             relay_clients: Mutex::new(Vec::new()),
@@ -1105,6 +1107,7 @@ impl Node {
         if state.persisted.folders.get(&id).is_some_and(|entry| {
             !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
         }) {
+            self.observe_lan_peer(&id, remote, address);
             self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
         }
     }
@@ -2038,10 +2041,11 @@ fn folder_peer_response(
     registration: &Registration,
     peer: &[&str],
 ) -> Result<Value> {
-    let statuses = node.peer_statuses(
-        &key.share,
-        registration.disconnected || registration.prefs.paused,
-    );
+    let unavailable = registration.disconnected || registration.prefs.paused;
+    let mut statuses = node.peer_statuses(&key.share, unavailable);
+    if !unavailable && !node.paused.load(Ordering::Acquire) {
+        node.extend_candidate_roster(&hex::encode(&key.share), &registration.prefs, &mut statuses);
+    }
     match peer {
         [] => Ok(json!({"peers": statuses})),
         [id] => statuses

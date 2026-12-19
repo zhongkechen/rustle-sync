@@ -28,6 +28,47 @@ from rustle_sync.streams import _listxattr, _setxattr
 from rustle_sync.watch import FSEVENT_FLAG_HISTORY_DONE, FSEVENT_FLAG_ROOT_CHANGED, _match_fsevents
 
 
+class DiscoveredRosterTests(unittest.TestCase):
+    def test_unconnected_candidates_remain_offline_deduplicate_and_expire(self):
+        from threading import RLock
+        from types import SimpleNamespace
+
+        local, recorded, tracker, lan = (bytes([i]) * 20 for i in range(1, 5))
+        a, b, c, d = ("127.0.0.1:6001", "127.0.0.1:6002", "127.0.0.1:6003", "[::1]:6004")
+        history = [{"id": recorded.hex(), "online": True, "address": f"utp:{a}"}]
+        folder = SimpleNamespace(
+            config=SimpleNamespace(id="folder", path="/fixture", paused=False, searchlan=True,
+                                   usetracker=True, searchdht=True),
+            peer_statuses=lambda **kw: history,
+        )
+        node = SimpleNamespace(
+            lock=RLock(), paused=False, peer_id=local,
+            discoveries={"folder": {c: 99.0, "127.0.0.1:6005": 30.0}},
+            discovery_peer_ids={"folder": {c: lan}},
+            tracker_peers={"folder": {
+                recorded: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+                tracker: {"seen": 98.0, "hosts": (b,), "utp_hosts": (b,)},
+                lan: {"seen": 96.0, "hosts": (c,), "utp_hosts": ()},
+                local: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+            }},
+            dht_peers={"folder": {a: 97.0, b: 99.0, d: 99.0,
+                                  "127.0.0.1:6006": -700.0}},
+        )
+        with patch("rustle_sync.daemon.time.monotonic", return_value=100.0), \
+                patch("rustle_sync.daemon.time.time", return_value=1000.0):
+            rows = Node.folder_peer_statuses(node, folder)
+        self.assertEqual(rows[0], history[0])
+        folder.config.paused = True
+        self.assertEqual(Node.folder_peer_statuses(node, folder), history)
+        self.assertEqual({p["id"] for p in rows[1:]}, {tracker.hex(), lan.hex(), f"addr:{d}"})
+        for row in rows[1:]:
+            self.assertTrue(row["discovered"])
+            self.assertFalse(row["online"])
+            self.assertIsNone(row["name"])
+            self.assertIsNone(row["transport"])
+        self.assertEqual(next(p["lastseen"] for p in rows if p["id"] == tracker.hex()), 998)
+
+
 AUTH = "Basic " + base64.b64encode(b"admin:fixture-password").decode()
 
 
