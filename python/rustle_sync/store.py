@@ -115,8 +115,64 @@ class StandaloneStageProgress(StageProgress):
         self.db.close()
 
 
+def _check_advanced_tags(record):
+    if not isinstance(record, dict):
+        raise ValueError("Invalid stored advanced share record")
+    if record.get(b"protocol") != b"advanced" or type(record.get(b"version")) is not int or record[b"version"] != 1:
+        raise ValueError("Unsupported stored advanced share protocol or version")
+
+
+def _decode_advanced_record(raw):
+    record = decode(raw)
+    _check_advanced_tags(record)
+    return record
+
+
+def _encode_advanced_record(record):
+    if not isinstance(record, dict):
+        raise ValueError("Invalid stored advanced share record")
+    if b"protocol" in record or b"version" in record:
+        _check_advanced_tags(record)
+    return encode({**record, b"protocol": b"advanced", b"version": 1})
+
+
+def validate_advanced_rows(db):
+    """Reject records this implementation cannot preserve, before mutation."""
+    from .advanced import validate_disk_identity
+
+    shares = set()
+    for (raw,) in db.execute("SELECT data FROM advanced_shares"):
+        record = _decode_advanced_record(raw)
+        try:
+            share = validate_disk_identity(record)
+            if share in shares:
+                raise ValueError("Duplicate advanced registration")
+            shares.add(share)
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
+            raise ValueError("Incomplete advanced share record") from exc
+
+
+def _merge_job_items(previous, current, identity):
+    """Preserve extensions only for the same source, snapshot or delivery."""
+    prior = {item[identity]: item for item in previous}
+    if len(prior) != len(previous):
+        raise ValueError("Ambiguous persisted job path")
+    for item in current:
+        old = prior.pop(item[identity], {})
+        merged = {**old, **item}
+        if identity == "src_path":
+            merged["files"] = list(_merge_job_items(old.get("files", ()), item["files"], "path"))
+        elif identity == "path" and "ino" not in item:
+            merged.pop("ino", None)
+        yield merged
+
+
 class Store(StageProgress):
-    def __init__(self, directory, *, initial_peer=None):
+    def __init__(self, directory, *, initial_peer=None, protection="auto"):
+        if protection not in ("auto", "plain", "encrypted"):
+            raise ValueError("Invalid storage protection mode")
+        if protection == "encrypted":
+            raise RuntimeError("Encrypted daemon storage is not yet available")
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = RLock()
@@ -129,6 +185,16 @@ class Store(StageProgress):
             raise RuntimeError("The storage directory is already in use") from None
         path = self.directory / "rustle-sync.sqlite3"
         try:
+            # Do not read or initialize plaintext SQLite when a protection header
+            # is present, even if the header is invalid or a dangling symlink.
+            try:
+                (self.directory / "volume.key").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if protection == "plain":
+                    raise RuntimeError("Plain mode refuses a protected volume")
+                raise RuntimeError("Protected volume requires an encrypted storage backend")
             if os.path.lexists(self.directory / "state.json"):
                 raise RuntimeError(
                     "Found legacy Rust state in this directory; refusing to open it as Python state"
@@ -149,8 +215,18 @@ class Store(StageProgress):
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported shared state format (application_id={app_id}, version={version})")
-            # Existing v1 stores predate the additive staging progress table.
-            self._db.executescript(_stage_schema())
+            validate_advanced_rows(self._db)
+            if not self._db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='partial_stage_progress'"
+            ).fetchone():
+                # Keep the v1 preflight ahead of the additive schema upgrade.
+                from .jobs import TransferJobRecord, validate_job_registrations
+
+                self.peer_id()
+                jobs = (TransferJobRecord.from_disk(raw, self.directory) for raw in self.jobs())
+                validate_job_registrations({job.id: job for job in jobs},
+                                           {folder.id: folder for folder in self.folders()})
+                self._db.executescript(_stage_schema())
         except Exception:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -235,19 +311,19 @@ class Store(StageProgress):
     def advanced_share(self, folder_id):
         with self.transaction() as db:
             row = db.execute("SELECT data FROM advanced_shares WHERE folder = ?", (folder_id,)).fetchone()
-        return decode(row[0]) if row else None
+        return _decode_advanced_record(row[0]) if row else None
 
     def put_advanced_share(self, config, value):
         with self.transaction() as db:
             self._put_folder(db, config)
             db.execute("INSERT INTO advanced_shares VALUES (?, ?) ON CONFLICT(folder) DO UPDATE SET data = excluded.data",
-                       (config.id, encode(value)))
+                       (config.id, _encode_advanced_record(value)))
 
     def update_advanced_data(self, folder_id, value):
         # Invites and ACL updates do not own folder preferences or their defaults.
         with self.transaction() as db:
             if db.execute("UPDATE advanced_shares SET data=? WHERE folder=?",
-                          (encode(value), folder_id)).rowcount != 1:
+                          (_encode_advanced_record(value), folder_id)).rowcount != 1:
                 raise ValueError("Missing advanced share registration")
 
     def remove_folder(self, folder_id):
@@ -349,10 +425,17 @@ class Store(StageProgress):
                 db.execute("DELETE FROM folders WHERE id = ?", ("__job_" + job_id,))
             previous = db.execute("SELECT data FROM transfer_jobs WHERE id = ?", (job_id,)).fetchone()
             row = json.loads(previous[0]) if previous else {}
-            row.update(data)
+            from .jobs import TransferJobRecord
+            updated = {**row, **data}
+            TransferJobRecord.from_disk(updated, self.directory)
+            for field, identity in (("sources", "src_path"), ("delivered_files", "dest_path")):
+                if field in data:
+                    updated[field] = list(_merge_job_items(row.get(field, ()), data[field], identity))
+            if row == updated:
+                return
             db.execute(
                 "INSERT INTO transfer_jobs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                (job_id, json.dumps(row)),
+                (job_id, json.dumps(updated)),
             )
 
     def remove_job(self, job_id):

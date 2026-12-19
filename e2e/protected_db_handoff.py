@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: MPL-2.0
+"""SQLCipher database handoff helper; invoked by rust/tests/protected_db.rs."""
+
+import json
+import os
+import sys
+from pathlib import Path
+from contextlib import closing
+from unittest.mock import patch
+
+from rustle_sync import protected_db
+from rustle_sync.protected_object import decode_reference_record, encode_reference_record
+from rustle_sync.volume_key import VolumeKey
+
+MARKER = "adr1-secret-synthetic-database-fixture"
+
+
+def transfer(mode, dbfile, keyfile):
+    # Keys here are public, deterministic test fixtures, never user credentials.
+    key = VolumeKey.unlock(Path(keyfile).read_bytes(), bytes(range(32)))
+    if mode in ("crash-wal", "crash-journal"):
+        db = protected_db.create(Path(dbfile), key)
+        if mode == "crash-wal":
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("UPDATE settings SET value=? WHERE name='required_features'", ('["future-v2"]',))
+        db.commit()
+        if mode == "crash-journal":
+            # The unsupported feature is committed. The next transaction spills dirty pages.
+            db.execute("PRAGMA cache_size=2")
+            db.execute("UPDATE settings SET value='[]' WHERE name='required_features'")
+            db.execute("INSERT INTO settings VALUES ('spill', zeroblob(262144))")
+        os._exit(73)
+    if mode == "preflight":
+        from rustle_sync.advanced import DirectAuthority, Identity
+        from rustle_sync.codec import encode
+        from rustle_sync.protocol import StandardKey
+        path = Path(dbfile)
+        identity = Identity.generate(b"owner")
+        _, enrollment = DirectAuthority.create(identity, bytes(20))
+        record = {b"protocol": b"advanced", b"version": 1, b"identity": identity.private_data(),
+                  b"owner": 1, b"root": enrollment.root, b"access": enrollment.access, b"acl": enrollment.acl}
+        job = dict(id="j", master=True, job_type=4, state=1, key=StandardKey.generate().key.decode(),
+                   name="test", dest_path="", staging_path=str(path.resolve().parent / ".TransferJobs/j/staging"),
+                   created_at=1)
+        with closing(protected_db.create(path, key)) as db:
+            db.execute("INSERT INTO folders VALUES ('owner', ?)", (json.dumps(
+                dict(id="owner", key="", name="test", path=None, format="advanced")),))
+            db.execute("INSERT INTO advanced_shares VALUES ('owner', ?)", (encode(record),))
+            db.execute("INSERT INTO transfer_jobs VALUES ('j', ?)", (json.dumps(job),))
+            db.commit()
+        with closing(protected_db.open_existing(path, key)) as db:
+            assert db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone() == ("[]",)
+        return
+    if mode == "denied-with-invite":
+        from rustle_sync.codec import decode, encode
+        with closing(protected_db.open_existing(Path(dbfile), key)) as db:
+            record = decode(db.execute("SELECT data FROM advanced_shares").fetchone()[0])
+            for field in (b"access", b"root", b"acl"):
+                del record[field]
+            record.update({b"owner": 0, b"denied": 1, b"invite": bytes(20), b"share": bytes(32)})
+            db.execute("UPDATE advanced_shares SET data=?", (encode(record),))
+            db.commit()
+        return
+    if mode == "legacy-baseline":
+        with closing(protected_db.open_existing(Path(dbfile), key)) as db:
+            assert db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone() is None
+        return
+    if mode == "reject-feature":
+        try:
+            with closing(protected_db.open_existing(Path(dbfile), key)):
+                raise AssertionError("unexpectedly accepted a future volume")
+        except ValueError as exc:
+            assert "Unsupported required" in str(exc)
+        return
+    if mode == "reject-preflight":
+        from sqlcipher3 import dbapi2
+        path = Path(dbfile)
+        before = path.read_bytes()
+        try:
+            with closing(protected_db.open_existing(path, key)):
+                raise AssertionError("invalid protected database opened")
+        except (ValueError, dbapi2.DatabaseError):
+            pass
+        assert path.read_bytes() == before
+        return
+    if mode == "bootstrap-crash":
+        def crash_before_identity(_nbytes):
+            os._exit(73)
+
+        with patch.object(protected_db, "token_hex", side_effect=crash_before_identity):
+            with closing(protected_db.create(Path(dbfile), key)):
+                raise AssertionError("crash hook was not reached")
+    if mode == "bootstrap-failure":
+        path = Path(dbfile)
+        with patch.object(protected_db, "token_hex", return_value="invalid"):
+            try:
+                with closing(protected_db.create(path, key)):
+                    raise AssertionError("invalid device identity was accepted")
+            except ValueError as exc:
+                assert "Invalid persisted peer ID" in str(exc)
+        assert not path.exists()
+        assert not list(path.parent.glob(".protected-db-*"))
+        with closing(protected_db.create(path, key)) as db:
+            assert db.execute("SELECT count(*) FROM settings WHERE name='peer_id'").fetchone() == (1,)
+        return
+    if mode in ("unsupported-advanced", "unsupported-schema"):
+        path = Path(dbfile)
+        before = path.read_bytes()
+        expected = (
+            "Unsupported protected shared state" if mode == "unsupported-schema"
+            else "Unsupported stored advanced share protocol or version"
+        )
+        try:
+            with closing(protected_db.open_existing(path, key)):
+                raise AssertionError("unsupported protected database opened")
+        except ValueError as exc:
+            assert expected in str(exc)
+        assert path.read_bytes() == before
+        return
+    if mode == "missing":
+        path = Path(dbfile)
+        before = path.read_bytes()
+        try:
+            with closing(protected_db.open_existing(path, key)):
+                raise AssertionError("database without peer identity opened")
+        except ValueError as exc:
+            assert "Missing peer ID" in str(exc)
+        assert path.read_bytes() == before
+        return
+    method = protected_db.create if mode == "create" else protected_db.open_existing
+    with closing(method(Path(dbfile), key)) as db:
+        assert db.execute("PRAGMA temp_store").fetchone() == (2,)
+        with db:
+            if mode == "update":
+                assert db.execute("SELECT value FROM settings WHERE name='rust'").fetchone() == (MARKER,)
+            db.execute("INSERT OR REPLACE INTO settings VALUES('python', ?)", (MARKER,))
+            if mode == "update":
+                record, = db.execute(
+                    "SELECT data FROM object_refs WHERE folder='rust-folder' "
+                    "AND purpose=2 AND root=? AND path=?", (b"/archive", b"rust-stored"),
+                ).fetchone()
+                assert decode_reference_record(record, 2) == [(b"r" * 32, b"R" * 32, 4)]
+            elif mode == "create":
+                db.execute("INSERT INTO folders VALUES ('python-folder', ?)",
+                           ('{"id":"python-folder","key":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","name":"test","path":null,"format":"B"}',))
+                db.execute(
+                    "INSERT INTO archives VALUES ('python-folder', ?, 'p', ?, ?, ?, 0, 0, 'fixture', ?)",
+                    (b"/archive", b"old", b"python-stored", b"h", b"le"),
+                )
+                db.execute(
+                    "INSERT INTO object_refs VALUES ('python-folder', 2, ?, ?, ?)",
+                    (b"/archive", b"python-stored", encode_reference_record([(b"p" * 32, b"P" * 32, 6)], 2)),
+                )
+
+
+if __name__ == "__main__":
+    transfer(*sys.argv[1:])

@@ -16,10 +16,18 @@ mod lan;
 mod links;
 mod management_http;
 mod peer;
+#[doc(hidden)]
+pub mod protected_credentials;
+#[cfg(feature = "protected-db")]
+#[doc(hidden)]
+pub mod protected_db;
+#[doc(hidden)]
+pub mod protected_object;
 mod rate;
 mod relay;
 mod tracker;
 mod transfer;
 mod udp_limits;
 mod utp;
+pub mod volume_key;
 mod wire;

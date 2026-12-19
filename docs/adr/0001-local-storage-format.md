@@ -41,10 +41,14 @@ directory scan could publish an unintended change or lose an access decision.
 
 Both daemons use one versioned format under `--storage`. Stop the current
 daemon before starting the other with the same volume and mounted share
-paths. Give both daemons access to the same local
+paths. For an encrypted volume, give both daemons access to the same local
 unlock credential. Both implementations read and write v1 directly without
 invoking the other runtime, exporting state, copying payloads or rejoining
 shares.
+
+Local storage encryption is optional in v1 and independent of login. Plain
+storage is the default for new volumes. An upgrade or implementation handoff
+preserves an existing volume's protection mode rather than converting it.
 
 The [shared SQL](../../resources/sql/storage-v1.sql) implements the base
 tables below. This ADR also specifies the records required for protected
@@ -78,11 +82,14 @@ With separate files, writers must order payload and metadata updates carefully.
   .sync/Recovery/
 ```
 
-`daemon.lock` is the process lock. `volume.key` unlocks the database with
-an external credential. Keep SQLite sidecars beside the database.
-`.SyncUser…/` and `.TransferJobs/` describe **logical paths**
-after unlock. Store their private contents as protected objects under
-`objects/`. Use the same layout under `.sync/Archive/objects/` for archives.
+`daemon.lock` is the process lock. Keep SQLite sidecars beside the database.
+A plain volume uses ordinary SQLite and stores private files at their usual
+paths. It does not create `volume.key` or use the protected object layout.
+For an encrypted volume, `volume.key` unlocks the database with an external
+credential. `.SyncUser…/` and `.TransferJobs/` then describe **logical paths**
+after unlock; store their private contents as protected objects under volume
+`objects/`. Store encrypted archives in `.sync/Archive/objects/` under their share root.
+The raw `.!sync` entry above is for the current plain-volume runtime only.
 The two path components are lowercase hex for the 32-byte object ID and
 32-byte generation. Do not retain a plaintext mirror.
 
@@ -90,7 +97,8 @@ The root's optional `IgnoreList` and `StreamsList` are user-managed local
 rules. Preserve them in place. Exclude `.sync/` from user synchronization.
 A replica's portable recovery data has its own layout below. A full backup
 requires a consistent stopped volume, associated roots and their metadata,
-and an independently held unlock credential. Copying the database alone
+and, for encrypted volumes only, an independently held unlock credential.
+Copying the database alone
 omits payloads. The lock file conveys no ownership across machines.
 
 ### Base tables
@@ -130,7 +138,7 @@ protocol records as their original byte strings.
 
 | Table (key) | Fields in `data` |
 | --- | --- |
-| `object_refs(folder, purpose, root, path)` | `parts` is the ordered object list below. Use the absolute root bytes for archives and an empty root otherwise. |
+| `object_refs(folder, purpose, root, path)` | `parts` is the ordered object list below. Use the absolute share root bytes for share download caches and archives; use an empty root for volume-local objects. |
 | `share_history(share_id)` | `protocol`, pinned `descriptor`, sorted list `heads` and optional `external` checkpoint reference. During an external commit keep `prior_heads` and `pending_heads`. |
 | `snapshots(share_id, snapshot_id)` | Signed `header`, ordered `parents`, inventory `root`, signed deletion evidence `deletions` and integer `complete` (0 or 1). |
 | `snapshot_items(share_id, snapshot_id, digest)` | `kind` (`page` or `block`), `length` and verified local `parts` or a replica ciphertext block reference. A missing row conveys no availability. |
@@ -164,6 +172,14 @@ report the conflict without substituting a different name.
 
 ## Local protection in v1
 
+### Select the volume protection mode
+
+Both implementations support the same `serve --storage-protection auto|plain|encrypted` policy. `auto` is the default: a new empty volume starts plain; an existing volume uses its recorded format. `plain` explicitly selects an ordinary SQLite volume and unencrypted daemon-managed files. `encrypted` requires full volume protection before normal writes. Encrypted mode becomes usable only after the protected database and all private file paths are connected and verified. Until then, both daemons reject `encrypted` and protected-volume opens before writing state.
+
+Treat any `volume.key` directory entry, including a broken symlink or invalid header, as a protected-format candidate. An explicit `plain` request must refuse it. An unrecognized database, ambiguous partial initialization or a protection error must never be reinterpreted as plain. Explicit mode selection does not convert an existing volume. Converting existing data, in either direction, requires a separate verified migration; deleting `volume.key` is not a conversion.
+
+Volume credentials are independent of Web UI login, management API credentials, transport keys and share keys. Plain mode needs no volume credential; the service-account permissions and common schema rules still apply. Plain volume copies and backups provide no application-level protection against offline disclosure. For encrypted volumes the requirements below apply.
+
 Protect a stopped volume, daemon-managed files and backups against offline
 disclosure and undetected modification. A running, unlocked daemon can
 access its own state. The protection does not hide sizes or timing, prevent
@@ -175,7 +191,7 @@ have separate keys and lifetimes.
 
 ### Unlock and recovery
 
-- Generate a random 256-bit volume key for each new volume. Keep only an
+- Generate a random 256-bit volume key for each new encrypted volume. Keep only an
   authenticated, wrapped copy in a small `volume.key` header next to the
   database. Bind the format, random volume ID, algorithm suite and key slot
   to the wrapping operation. Bound all fields before processing the header.
@@ -194,6 +210,51 @@ have separate keys and lifetimes.
   before retiring the old slot. Old backups retain their old credentials.
   If the volume key leaks, re-encrypt under a fresh key and rotate any
   credentials the leak may have exposed.
+
+#### Tested components, not daemon support
+
+Python and Rust share the envelope and [synthetic fixture](../../resources/vectors/volume-key-v1.json).
+Their component tests also exchange an authenticated SQLCipher 4 database and
+AES-GCM protected objects. The database profile uses a raw 32-byte database key,
+SQLCipher compatibility 4 (4096-byte pages, authenticated pages and encrypted
+journal data), and in-memory SQLite scratch space. Rust enables the development
+profile with `--features protected-db`; Python uses the `protected-db` extra.
+Neither option enables protected volumes in the daemon.
+
+The protected-object codec uses an 81-byte header: 8-byte magic `RSLSOF\x00\x01`,
+one-byte purpose (1 partial, 2 archive, 3 linked device, 4 transfer), 32-byte opaque
+object ID, 32-byte random generation and unsigned 64-bit big-endian extent. The
+key is derived from the volume's file key, volume ID and label suffix
+`immutable-object/` followed by the header. The header is followed by a 16-byte
+empty-plaintext tag at index 0, then independently authenticated 1 MiB chunks
+(the last can be shorter). The 96-bit big-endian index is the nonce. Associated
+data is the volume ID, header and nonce in order. Reject unexpected generation,
+purpose, extent and trailing data. The prototype limits one immutable object to
+64 GiB; larger payloads will need multiple independent objects when integrated.
+
+The offline rotation components take the same exclusive daemon lock and verify
+the replacement envelope before an fsynced rename. Rotation keeps the same
+underlying volume key. A private regular, singly linked 32-byte file outside the
+volume is a portable credential source. The daemon still refuses all protection
+headers: protected archives, resume, device links, transfer staging, portable F
+recovery and real encrypted-daemon handoff are not yet connected or verified.
+
+The binary envelope contains an eight-byte magic (`52 53 4c 53 56 4b 00 01`),
+one byte for suite 1 (AES-256-GCM), one for the slot count (1 or 2), and a
+16-byte random volume ID. It then contains fixed 61-byte slots in order:
+one-byte slot number (1 primary, 2 recovery), 12-byte random nonce, and the
+32-byte encrypted volume key with a 16-byte tag. Reject truncated headers,
+trailing data and noncanonical slots. Associated data is the entire
+26-byte prefix plus the slot number; removing a slot and changing the count
+invalidates the remaining tag. Each slot is authenticated independently.
+
+All labels start with ASCII `rustle-sync/storage-v1/` and contain no
+terminator. For slot wrapping, HKDF-SHA-384 derives a 32-byte key from
+the external 32-byte credential with the volume ID as salt and label
+suffix ASCII `wrap/` followed by the raw slot byte. For database and file
+keys, derive separately from the volume key with the same salt and label
+suffixes ASCII `database` and `files`. Rewrapping produces new nonces but
+does not itself persist or rotate anything on disk.
 
 ### What must be protected
 
@@ -235,7 +296,7 @@ header and nonce in that order. Reject noncanonical slots, mismatched
 references, truncated data and trailing bytes.
 
 Add a protected SQLite mapping keyed by local folder ID, purpose and
-logical path bytes. For archives also include the root. The `parts` field lists
+logical path bytes. Include the absolute share root for share download caches and archives. The `parts` field lists
 ordered bencoded `[object_id, generation, length]` tuples, with raw 32-byte
 IDs and lengths in bytes. Split payloads over 64 GiB into bounded objects.
 Represent an empty file with one zero-length object. Commit the map with
@@ -291,13 +352,15 @@ must leave that checkpoint and the live working tree untouched.
 
 1. Acquire the exclusive `daemon.lock` in the volume root before opening
    or modifying state. Only one daemon may own a volume at a time.
-2. For a new, empty volume, initialize protection before the first database
-   write. For an existing volume, authenticate `volume.key` and unlock
-   `rustle-sync.sqlite3` before reading records.
-   Reject missing credentials, a bad tag or an unknown suite without
-   creating replacement state or falling back to plaintext.
-   Enable foreign keys. Run the shared initialization SQL only on a new
-   volume. Restrict private state to the service account.
+2. Validate the requested mode against the detected format before opening
+   the database for writes. Initialize new encrypted volumes before the
+   first database write. On existing encrypted volumes, authenticate
+   `volume.key` and unlock `rustle-sync.sqlite3` before reading records.
+   Reject mode mismatches, missing credentials, a bad tag, an unavailable
+   provider or an unknown suite without creating replacement state or
+   falling back to plaintext. Enable foreign keys on both modes. Run the
+   shared initialization SQL only on a new volume. Restrict private state
+   to the service account.
 3. Check both `application_id = 0x52534c53` (1381190739) and
    `user_version = 1` when opening v1. A newer daemon may migrate a recognized
    stable format only through the upgrade procedure below. Reject unknown
@@ -493,6 +556,15 @@ complete pieces against signed metadata before reuse, regardless of any
 bitmap or progress row. The older volume-local `pieces/` and share-local
 `.sync/Parts/` formats are not read or written. Keep ADR 0003 protected
 snapshot objects separate from this legacy-share staging format.
+
+Open the staging location without following symlinks. Do not stage new
+downloads in the volume when the share root is unavailable. Assemble into
+a verified temporary file in the destination's own parent and recheck the
+destination before atomic replacement, even when it is a separate mount.
+
+The proposed encrypted-volume runtime must not write raw staging files
+or fall back to the old cache. It requires protected object references
+and a separate protected staging contract before it can be enabled.
 
 For the proposed encrypted shares in ADR 0003, keep the descriptor,
 signed snapshot root, inventory pages, object references and completion
@@ -726,8 +798,11 @@ tables when initializing a volume.
 
 ## Consequences and compatibility
 
-- Protection is part of v1 from creation. A matching `user_version = 1`
-  in a development database confers no support. Refuse incompatible state
+- Both plain and encrypted volumes are valid v1 layouts. Existing supported
+  plain volumes remain usable without a credential or migration. An encrypted
+  volume must be protected from its first write; an existing plain volume may
+  only become encrypted through an explicit, verified migration. A matching
+  `user_version = 1` in a development database confers no support. Refuse incompatible state
   unchanged. No probing, migration or converter is required for development
   or prerelease volumes.
 - The independent `migrate` workflow imports supported, stopped Resilio Sync
@@ -742,11 +817,85 @@ tables when initializing a volume.
   Run the [storage checks](../development.md#verify-local-storage) with
   disposable data.
 
+### Feature negotiation and reference evolution
+
+- Use SQLite `user_version` for the overall schema. New protected volumes
+  store `required_features` in encrypted `settings` as a JSON array of
+  distinct, versioned feature names. The baseline is `[]`. Treat absence in
+  the original draft as the baseline without backfilling it on open. Reject
+  malformed lists and unknown requirements before normal writes, cleanup,
+  recovery or object collection. Both readers currently support only the
+  baseline. Preserve unknown optional settings and fields on updates.
+- A writer must commit a new requirement together with the first state
+  that depends on it. Where files are involved, publish the requirement
+  with the migration progress marker before exposing any new references.
+  Remove a requirement only after verifying that no dependent state remains.
+  For example, a snapshot checkpoint or PQ authorization history requires
+  a reader that understands its retention and verification rules, even if
+  no table changes. Installing a newer binary alone never changes a share's
+  protocol. Keep the two implementations' feature names and fixtures identical.
+- The canonical `object_refs.data` dictionary containing only `parts` is
+  implicitly v1. Keep these bytes unchanged. A future encoding must carry
+  an explicit integer `version` and require its own feature. Assign new
+  purpose numbers without reusing old ones and migrate the SQL constraint
+  explicitly. Reject unknown versions, purposes or fields in this closed
+  record before reclaiming any generation. The v1 decoder allows at most
+  65,535 parts per mapping under its 262,144-node budget. Apply smaller
+  per-operation limits when staging content.
+- Dispatch advanced records by `(protocol, version)`. Reserve `descriptor`,
+  `share_id`, `keypairs`, `device_credential`, `acl_tip`, `cutoffs` and
+  `reservations` for non-legacy state. Reject those fields in legacy v1.
+  Verify the local identity and distinguish pending invitations from enrolled
+  records with certificates and signed ACLs before opening folders.
+- Apply job defaults only to missing fields. An omitted `ttl` means 259200
+  seconds. An explicit zero stays zero. Never recompute `expiration` on
+  load. Reject invalid types and out-of-range values before job cleanup.
+- The current protected component checks the implemented tables and columns,
+  foreign keys, folder and job registrations, advanced enrollments and
+  reference encoding. Opening it does not authenticate external file contents
+  or implement the future tables and migration engine. Verify all referenced
+  content before use and keep daemon activation gated on the remaining checks.
+
+### Read-only preflight and handoff invariants
+
+Both implementations follow the same order under the exclusive volume lock.
+
+1. Check the database and recovery files before opening a writable connection.
+   When neither WAL nor rollback journal exists, inspect the database using
+   an immutable read-only connection. Otherwise copy the encrypted database
+   and its WAL or rollback journal into a private temporary directory. Let
+   SQLite recover that copy and rebuild its own shared-memory index. Check
+   the resulting committed state, including requirements committed only to
+   WAL. Opening the main file alone as immutable would miss those commits.
+   Budget temporary space for the ciphertext and recovery work. On any error
+   including insufficient space, stop without checkpointing, deleting or
+   modifying the original database or its recovery files.
+2. Validate feature requirements, registration roles and unique share IDs.
+   Reserve `__master__` for the M-key service and `__job_` for transfer
+   services. Check the structure of file and partial index records and
+   match their byte paths even for disconnected folders. Verify signatures
+   and authorization before using records. A pending member has a 20-byte
+   invitation. A denied member has an empty invitation and no enrollment.
+   Enrolled members cannot retain a pending invitation or denial. Only
+   enrolled records can carry a revocation.
+3. Apply identical job validation before persistence and on reload. Reject
+   duplicate link parameters and numeric fields outside 0 through 2^63−1.
+   Keep the three-day default, explicit zero and 365-day sender limit.
+   Preserve optional fields at every nesting level. Match source records
+   by `src_path`, file snapshots by `path` within that source, and deliveries
+   by `dest_path`. Reject ambiguous matches. Array positions are unstable.
+   Both encoders and readers enforce the 65,535-part ceiling, even when
+   callers allow more.
+4. Only after successful preflight may a writer reopen the original and
+   perform recovery. Test refusal after abrupt exit in both journal modes
+   by comparing every original file and its bytes. Test accepted optional
+   fields through restart, a settings update and handoff in both directions.
+
 ### Stable-volume upgrades
 
 - Starting with the first official stable release, each newer stable release
   must open a volume from the immediately preceding stable release in place
-  (with the same mounts and credentials). This covers features released as
+  (with the same mounts, protection mode and any required credentials). This covers features released as
   non-experimental. Preserve device and share identities, registrations,
   permissions and revocations, snapshot history and checkpoints, and resumable
   transfers, including verified pieces. Do not require users to rejoin shares

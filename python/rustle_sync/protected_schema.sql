@@ -1,0 +1,1 @@
+../../resources/sql/storage-v1-protected.sql

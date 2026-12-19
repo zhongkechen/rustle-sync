@@ -61,15 +61,18 @@ class DiskContractTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)
             try:
-                stage = str(Path(tmp) / ".TransferJobs" / "fixture-a" / "recv")
-                job = {"id": "fixture-a", "key": "fixture", "staging_path": stage}
-                wrong = FolderConfig("__job_fixture-a", "fixture", "fixture", "/wrong", service=True)
+                stage = str(store.directory / ".TransferJobs" / "fixture-a" / "recv")
+                key = "B" + "A" * 32
+                job = {"id": "fixture-a", "key": key, "staging_path": stage, "master": False,
+                       "name": "fixture", "job_type": 5, "state": 3, "created_at": 42,
+                       "dest_path": str(Path(tmp).parent / "dest")}
+                wrong = FolderConfig("__job_fixture-a", key, "fixture", "/wrong", service=True)
                 with self.assertRaisesRegex(ValueError, "registration does not match"):
                     store.put_job("fixture-a", job, folder=wrong)
                 self.assertEqual(list(store.jobs()), [])
                 self.assertEqual(list(store.folders()), [])
 
-                config = FolderConfig("__job_fixture-a", "fixture", "fixture", stage, service=True)
+                config = FolderConfig("__job_fixture-a", key, "fixture", stage, service=True)
                 with store.transaction() as db:
                     db.execute("""CREATE TRIGGER reject_job AFTER INSERT ON transfer_jobs
                                   BEGIN SELECT RAISE(ABORT, 'test job write failed'); END""")

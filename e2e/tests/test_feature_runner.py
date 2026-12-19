@@ -163,6 +163,8 @@ class FeatureRunnerTests(unittest.TestCase):
         rustle = self.list_cases("--profile", "rustle")
         self.assertLess(extended, rustle)
         self.assertEqual(rustle, self.list_cases("--profile", "all"))
+        self.assertEqual(rustle, self.list_cases())
+        self.assertIn("test_refuses_protected_volume_without_plaintext_fallback", rustle - extended)
         self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
             "advanced-target-denies",

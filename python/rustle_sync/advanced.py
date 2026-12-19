@@ -213,6 +213,45 @@ class Enrollment:
         return cls(root, access, document)
 
 
+def validate_disk_identity(record):
+    """Verify legacy enrollment before opening any folders or updating state."""
+    if any(field in record for field in (b"descriptor", b"share_id", b"keypairs", b"device_credential",
+                                         b"acl_tip", b"cutoffs", b"reservations")):
+        raise ValueError("Mixed advanced share protocols")
+    owner = record[b"owner"]
+    if owner not in (0, 1) or any(record.get(k, 0) not in (0, 1) for k in (b"revoked", b"denied")):
+        raise ValueError("Invalid advanced share flags")
+    identity = Identity.from_private_data(record[b"identity"])
+    identity.name.decode("utf-8")
+    if not (isinstance(identity.access, rsa.RSAPrivateKey) and isinstance(identity.authority, rsa.RSAPrivateKey)
+            and isinstance(identity.file, ed25519.Ed25519PrivateKey)):
+        raise ValueError("Invalid advanced identity keys")
+    denied = bool(record.get(b"denied"))
+    if b"root" not in record:
+        if (record.get(b"revoked") or owner or b"access" in record or b"acl" in record or not isinstance(record[b"share"], bytes)
+                or len(record[b"share"]) != 32 or not isinstance(record[b"invite"], bytes)
+                or len(record[b"invite"]) != (0 if denied else 20)):
+            raise ValueError("Invalid pending or denied advanced enrollment")
+        return record[b"share"]
+    if denied or record.get(b"invite", b"") != b"":
+        raise ValueError("Enrolled share has an outstanding invitation or denial")
+    root, access, acl = record[b"root"], record[b"access"], record[b"acl"]
+    share = keccak256(root)
+    if record.get(b"share", share) != share:
+        raise ValueError("Stored advanced root differs from invitation")
+    certificate = x509.load_der_x509_certificate(access)
+    authority = certificate_name_id(x509.load_der_x509_certificate(root).subject)[:32]
+    if (verify_direct_access_certificate(access, root)[:32] != identity.user
+            or rsa_der(certificate.public_key()) != rsa_der(identity.access.public_key())
+            or (authority == identity.user) != bool(owner)):
+        raise ValueError("Stored advanced enrollment differs from identity")
+    verify_document(acl, root)
+    if not any(entry[b"main"][b"type"] == 1 and acl_entry_id(entry) == identity.user
+               for entry in acl[b"entries"]):
+        raise ValueError("Stored ACL omits local identity")
+    return share
+
+
 def _pem_private(key):
     return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                              serialization.NoEncryption())

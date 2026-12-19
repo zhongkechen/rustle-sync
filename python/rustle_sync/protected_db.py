@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: MPL-2.0
+"""SQLCipher backend for ADR 0001. Not yet available in the daemon."""
+
+import json
+import os
+import shutil
+import stat
+import tempfile
+from contextlib import closing, contextmanager
+from secrets import token_hex
+from string import hexdigits
+from pathlib import Path
+from importlib.resources import files
+
+from .codec import decode
+from .filesystem import safe_name
+from .jobs import TransferJobRecord, is_job_folder_id, validate_job_registrations
+from .protected_object import MAX_REFERENCE_PARTS, decode_reference_record
+from .protocol import StandardKey
+from .state_contract import valid_folder_id
+from .store import APPLICATION_ID, SCHEMA_VERSION, FolderConfig, validate_advanced_rows
+from .volume_key import VolumeKey
+
+
+def create(path: Path, key: VolumeKey):
+    """Initialize a new database under the caller's exclusive volume lock."""
+    # Verify provider availability before modifying the directory.
+    provider = _provider()
+    path = Path(path).absolute()
+    schema = files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8")
+    body, suffix, tail = schema.rpartition("\nCOMMIT;")
+    if not suffix or tail.strip():
+        raise RuntimeError("Invalid shared schema transaction")
+    protected = files(__package__).joinpath("protected_schema.sql").read_text(encoding="utf-8")
+    # Keep SQLite and any sidecars private until the complete database is durable.
+    with tempfile.TemporaryDirectory(prefix=".protected-db-", dir=path.parent) as staging:
+        stage = Path(staging) / "database"
+        fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        with closing(_connect(stage, key, provider)) as db:
+            if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise RuntimeError("Could not initialize protected rollback journal")
+            db.executescript(body + "\n" + protected)
+            db.execute("INSERT INTO settings VALUES ('peer_id', ?)", (json.dumps(token_hex(20)),))
+            _validate(db)
+            db.commit()
+        with stage.open("rb") as handle:
+            os.fsync(handle.fileno())
+        # No replacement even if the destination is a broken symlink.
+        os.link(stage, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return open_existing(path, key)
+
+
+@contextmanager
+def _inspection_path(path):
+    # Caller holds daemon.lock. Never let SQLite checkpoint or roll back the
+    # original before we know that the recovered state is supported.
+    logs = []
+    for suffix in ("", "-wal", "-journal", "-shm"):
+        file = path.with_name(path.name + suffix)
+        try:
+            mode = file.lstat().st_mode
+        except FileNotFoundError:
+            if not suffix:
+                raise
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError("Protected state must use regular files")
+        if suffix != "-shm":
+            logs.append((suffix, file))
+    if len(logs) == 1:
+        yield path, True
+        return
+    # Copy only encrypted files. SQLite rebuilds the transient WAL index.
+    with tempfile.TemporaryDirectory(prefix=".protected-check-") as directory:
+        for suffix, source in logs:
+            shutil.copyfile(source, Path(directory) / ("state" + suffix))
+        yield Path(directory) / "state", False
+
+
+def open_existing(path: Path, key: VolumeKey):
+    """Open existing state under the caller's exclusive volume lock."""
+    provider = _provider()
+    path = Path(path).absolute()
+    with _inspection_path(path) as (inspection, immutable):
+        with closing(_connect(inspection, key, provider, immutable=immutable)) as db:
+            _validate(db)
+            _preflight(db, path.resolve().parent)
+    db = _connect(path, key, provider)
+    try:
+        _validate(db)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _provider():
+    try:
+        from sqlcipher3 import dbapi2
+    except ImportError:
+        raise RuntimeError("SQLCipher provider is required") from None
+    return dbapi2
+
+
+def _connect(path: Path, key: VolumeKey, provider, *, immutable=False):
+    # The caller is responsible for a locked service-private directory.
+    path = Path(path).absolute()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Protected database must be a regular file")
+    mode = "?mode=ro&immutable=1" if immutable else "?mode=rw"
+    db = provider.connect(path.as_uri() + mode, uri=True, check_same_thread=False)
+    try:
+        row = db.execute("PRAGMA cipher_version").fetchone()
+        if row is None or not row[0].startswith("4."):
+            raise RuntimeError("Unsupported SQLCipher provider")
+        raw = key.database_key().hex()
+        # Only generated hex is interpolated. Never trace or report this SQL.
+        try:
+            db.execute(f"""PRAGMA key = "x'{raw}'" """)
+        except provider.Error:
+            raise RuntimeError("Could not set database key") from None
+        db.execute("PRAGMA cipher_compatibility = 4")
+        db.execute("PRAGMA cipher_use_hmac = ON")
+        db.execute("PRAGMA temp_store = MEMORY")
+        db.execute("PRAGMA foreign_keys = ON")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _validate(db):
+    app = db.execute("PRAGMA application_id").fetchone()[0]
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if (app, version) != (APPLICATION_ID, SCHEMA_VERSION):
+        raise ValueError("Unsupported protected shared state")
+    db.execute(files(__package__).joinpath("protected_preflight.sql").read_text(encoding="utf-8"))
+    features = db.execute("SELECT value FROM settings WHERE name='required_features'").fetchone()
+    # The original draft predates the manifest. No post-v1 features are supported yet.
+    if features is not None and json.loads(features[0]) != []:
+        raise ValueError("Unsupported required volume features")
+    row = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchone()
+    if row is None:
+        raise ValueError("Missing peer ID in existing protected volume")
+    peer_id = json.loads(row[0])
+    if not isinstance(peer_id, str) or len(peer_id) != 40 or any(c not in hexdigits for c in peer_id):
+        raise ValueError("Invalid persisted peer ID")
+
+
+def _preflight(db, storage):
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise ValueError("Dangling protected volume registration")
+    validate_advanced_rows(db)
+    if db.execute(
+            "SELECT 1 FROM archives a LEFT JOIN object_refs o ON o.folder=a.folder AND o.purpose=2 "
+            "AND o.root=a.root AND o.path=a.stored WHERE o.folder IS NULL LIMIT 1").fetchone():
+        raise ValueError("Missing protected archive reference")
+    max_parts = MAX_REFERENCE_PARTS
+    for purpose, root, path, data in db.execute(
+            "SELECT purpose, root, path, CASE WHEN length(data)<=? THEN data END FROM object_refs",
+            (90 * max_parts + 11,)):
+        if (data is None or purpose not in (1, 2, 3, 4) or not path
+                or (not root.startswith(b"/") if purpose == 2 else root != b"")):
+            raise ValueError("Invalid protected object mapping")
+        decode_reference_record(data, max_parts)
+    jobs = {}
+    for job_id, data in db.execute("SELECT id, data FROM transfer_jobs"):
+        job = TransferJobRecord.from_disk(json.loads(data), storage)
+        if job.id != job_id:
+            raise ValueError("Persisted transfer job ID does not match its row")
+        jobs[job_id] = job
+    configs = {}
+    shares = set()
+    for fid, raw, advanced in db.execute(
+            "SELECT f.id, f.config, a.folder IS NOT NULL FROM folders f "
+            "LEFT JOIN advanced_shares a ON a.folder=f.id"):
+        config = json.loads(raw)
+        if (not valid_folder_id(fid) or not isinstance(config, dict) or config.get("id") != fid
+                or not isinstance(config.get("name"), str) or "path" not in config
+                or (config["path"] is not None and (not isinstance(config["path"], str)
+                                                    or not Path(config["path"]).is_absolute()))):
+            raise ValueError("Invalid protected folder registration")
+        key = config.get("key")
+        if not isinstance(key, str) or (not key) != bool(advanced):
+            raise ValueError("Invalid advanced registration")
+        service = config.get("service", False)
+        is_master = fid == "__master__"
+        if (type(service) is not bool or service != (is_master or is_job_folder_id(fid))
+                or (service and advanced) or is_master != key.startswith("M")):
+            raise ValueError("Invalid protected service registration")
+        if is_master:
+            root = Path(config["path"] or "")
+            if root.parent != storage or not root.name.startswith(".SyncUser"):
+                raise ValueError("Invalid device-link directory")
+        if key:
+            parsed = StandardKey(key)
+            if parsed.key.decode("ascii") != key or parsed.share in shares:
+                raise ValueError("Invalid or duplicate protected folder key")
+            shares.add(parsed.share)
+        if config.get("format") != ("advanced" if advanced else key[0]):
+            raise ValueError("Unsupported protected folder format")
+        configs[fid] = FolderConfig(fid, key, config["name"], config["path"], service=service)
+    validate_job_registrations(jobs, configs)
+    _validate_indexes(db)
+
+
+def _validate_indexes(db):
+    # Structural checks also apply to disconnected roots. Signature verification
+    # against the share's authorization state remains mandatory before use.
+    for path, raw, info, stamp, folder in db.execute(
+            "SELECT path, entry, info, stamp, folder FROM files UNION ALL "
+            "SELECT path, entry, info, baseline, folder FROM partial_files"):
+        entry = decode(raw)
+        main = entry.get(b"main") if isinstance(entry, dict) else None
+        parts = main.get(b"path") if isinstance(main, dict) else None
+        if (folder is None or not isinstance(parts, list) or not 1 <= len(parts) <= 32
+                or not all(map(safe_name, parts)) or b"/".join(parts) != path
+                or not isinstance(entry.get(b"sig"), bytes) or len(entry[b"sig"]) != 64
+                or not isinstance(main.get(b"owner"), bytes) or len(main[b"owner"]) != 20
+                or main.get(b"type") not in (1, 2, 3, 5) or main.get(b"state") not in (1, 2)
+                or type(main.get(b"time")) is not int or not -(1 << 63) <= main[b"time"] < (1 << 63)
+                or (info is not None and not isinstance(decode(info), dict))
+                or (stamp is not None and not isinstance(decode(stamp), list))):
+            raise ValueError("Invalid protected file index")

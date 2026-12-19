@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MPL-2.0
+//! SQLCipher backend for ADR 0001. It is not yet available in the daemon.
+
+use anyhow::{ensure, Context, Result};
+use openssl::rand::rand_bytes;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
+
+use crate::{
+    daemon::sqlite_store::{validate_advanced_rows, SqliteStore},
+    protected_object::{decode_reference_record, MAX_REFERENCE_PARTS},
+    volume_key::VolumeKey,
+};
+
+const SCHEMA: &str = include_str!("daemon/storage_schema.sql");
+const PROTECTED_SCHEMA: &str = include_str!("protected_schema.sql");
+const APPLICATION_ID: i64 = 0x52534c53;
+const SCHEMA_VERSION: i64 = 1;
+
+/// Initialize a new database. The caller owns the private directory and holds
+/// the volume lock. Never use this to convert or replace an existing database.
+pub fn create(path: &Path, key: &VolumeKey) -> Result<Connection> {
+    create_with_identity(path, key, || {
+        let mut peer_id = [0u8; 20];
+        rand_bytes(&mut peer_id)?;
+        Ok(hex::encode(peer_id))
+    })
+}
+
+fn create_with_identity(
+    path: &Path,
+    key: &VolumeKey,
+    new_identity: impl FnOnce() -> Result<String>,
+) -> Result<Connection> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (body, tail) = SCHEMA
+        .rsplit_once("\nCOMMIT;")
+        .context("Invalid shared schema transaction")?;
+    ensure!(tail.trim().is_empty(), "Invalid shared schema transaction");
+    let staging = tempfile::Builder::new()
+        .prefix(".protected-db-")
+        .tempdir_in(parent)?;
+    let stage = staging.path().join("database");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stage)?;
+    {
+        let db = connect(&stage, key, false)?;
+        let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        ensure!(
+            mode == "delete",
+            "Could not initialize protected rollback journal"
+        );
+        db.execute_batch(body)?;
+        db.execute_batch(PROTECTED_SCHEMA)?;
+        db.execute(
+            "INSERT INTO settings VALUES ('peer_id', ?1)",
+            [serde_json::to_string(&new_identity()?)?],
+        )?;
+        validate(&db)?;
+        db.execute_batch("COMMIT;")?;
+        db.close().map_err(|(_, error)| error)?;
+    }
+    file.sync_all()?;
+    fs::hard_link(&stage, path)?;
+    fs::File::open(parent)?.sync_all()?;
+    open(path, key)
+}
+
+/// Open existing state under the caller's exclusive volume lock.
+pub fn open(path: &Path, key: &VolumeKey) -> Result<Connection> {
+    let absolute = std::path::absolute(path)?;
+    let storage = absolute
+        .parent()
+        .context("missing volume directory")?
+        .canonicalize()?;
+    let name = absolute.file_name().context("missing volume filename")?;
+    let mut files = Vec::new();
+    for suffix in ["", "-wal", "-journal", "-shm"] {
+        let mut leaf = name.to_owned();
+        leaf.push(suffix);
+        let file = storage.join(leaf);
+        match file.symlink_metadata() {
+            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => ensure!(result?.is_file(), "Protected state must use regular files"),
+        }
+        if suffix != "-shm" {
+            files.push((suffix, file));
+        }
+    }
+    // A writable connection can checkpoint even on a failed open. Immutable
+    // readers ignore WAL, so recover outstanding logs on private copies only.
+    if files.len() == 1 {
+        preflight(&connect(&absolute, key, true)?, &storage)?;
+    } else {
+        let temp = tempfile::Builder::new()
+            .prefix(".protected-check-")
+            .tempdir()?;
+        for (suffix, source) in files {
+            fs::copy(source, temp.path().join(format!("state{suffix}")))?;
+        }
+        preflight(&connect(&temp.path().join("state"), key, false)?, &storage)?;
+    }
+    let db = connect(&absolute, key, false)?;
+    validate(&db)?;
+    Ok(db)
+}
+
+fn preflight(db: &Connection, storage: &Path) -> Result<()> {
+    validate(db)?;
+    ensure!(
+        !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
+        "dangling protected volume registration"
+    );
+    validate_advanced_rows(db, storage)?;
+    SqliteStore::validate_registrations(db, storage)?;
+    validate_references(db)
+}
+
+fn connect(path: &Path, key: &VolumeKey, immutable: bool) -> Result<Connection> {
+    let db = if immutable {
+        let mut uri =
+            url::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("invalid database path"))?;
+        uri.set_query(Some("mode=ro&immutable=1"));
+        Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    } else {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    };
+    // No schema query or page read before setting the key. Ensure unknown
+    // PRAGMAs cannot silently devolve into using stock, plaintext SQLite.
+    let version: String = db
+        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+        .context("SQLCipher provider is required")?;
+    ensure!(version.starts_with("4."), "Unsupported SQLCipher provider");
+    // SQLCipher's literal x'...' bypasses passphrase derivation. Only hex
+    // generated from a fixed-width key is interpolated; never trace this SQL.
+    let raw = key.database_key()?;
+    db.pragma_update(None, "key", format!("x'{}'", hex::encode(raw)))
+        .map_err(|_| anyhow::anyhow!("Could not set database key"))?;
+    db.execute_batch(
+        "PRAGMA cipher_compatibility = 4;
+         PRAGMA cipher_use_hmac = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(db)
+}
+
+fn validate(db: &Connection) -> Result<()> {
+    let app: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        (app, version) == (APPLICATION_ID, SCHEMA_VERSION),
+        "Unsupported protected shared state"
+    );
+    db.prepare(include_str!("protected_preflight.sql"))?;
+    let features: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE name='required_features'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // The original draft predates the manifest. No post-v1 features are supported yet.
+    if let Some(raw) = features {
+        ensure!(
+            serde_json::from_str::<Vec<String>>(&raw)?.is_empty(),
+            "Unsupported required volume features"
+        );
+    }
+    let name: String = db
+        .query_row(
+            "SELECT value FROM settings WHERE name='peer_id'",
+            [],
+            |row| row.get(0),
+        )
+        .context("Missing peer ID in existing protected volume")?;
+    let peer_id: String = serde_json::from_str(&name).context("Invalid persisted peer ID")?;
+    ensure!(
+        peer_id.len() == 40 && peer_id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid persisted peer ID"
+    );
+    Ok(())
+}
+
+fn validate_references(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.prepare(
+            "SELECT 1 FROM archives a LEFT JOIN object_refs o ON o.folder=a.folder AND o.purpose=2
+        AND o.root=a.root AND o.path=a.stored WHERE o.folder IS NULL LIMIT 1"
+        )?
+        .exists([])?,
+        "missing protected archive reference"
+    );
+    let mut query = db.prepare("SELECT purpose, root, path, data FROM object_refs")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let purpose: i64 = row.get(0)?;
+        let root = row.get_ref(1)?.as_blob()?;
+        let path = row.get_ref(2)?.as_blob()?;
+        ensure!(
+            !path.is_empty()
+                && match purpose {
+                    2 => root.starts_with(b"/"),
+                    1 | 3 | 4 => root.is_empty(),
+                    _ => false,
+                },
+            "invalid protected object mapping"
+        );
+        decode_reference_record(row.get_ref(3)?.as_blob()?, MAX_REFERENCE_PARTS)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_bootstrap_leaves_destination_absent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("database");
+        let key = VolumeKey::generate()?;
+        assert!(create_with_identity(&path, &key, || Ok("invalid".into())).is_err());
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+        let db = create(&path, &key)?;
+        validate(&db)?;
+        Ok(())
+    }
+}

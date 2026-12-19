@@ -2423,7 +2423,6 @@ fn read_config(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&decoded).context("invalid startup JSON configuration")?)
 }
 
-/// Run the daemon until the process is stopped.
 fn outbound_peer_limit(configured: Option<usize>) -> Result<usize> {
     let limit = configured.unwrap_or(10);
     ensure!(
@@ -2433,7 +2432,29 @@ fn outbound_peer_limit(configured: Option<usize>) -> Result<usize> {
     Ok(limit)
 }
 
+/// Requested local storage policy, independent of management authentication.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum StorageProtection {
+    #[default]
+    Auto,
+    Plain,
+    Encrypted,
+}
+
+/// Run the daemon until the process is stopped, using automatic mode selection.
 pub fn serve(options: Options) -> Result<()> {
+    serve_with_storage_protection(options, StorageProtection::Auto)
+}
+
+/// Run the daemon with an explicit local storage policy.
+pub fn serve_with_storage_protection(
+    options: Options,
+    protection: StorageProtection,
+) -> Result<()> {
+    ensure!(
+        protection != StorageProtection::Encrypted,
+        "Encrypted daemon storage is not yet available"
+    );
     let mut config = load_config(options.config.as_deref())?;
     config.max_parallel_peers = options.max_parallel_peers.or(config.max_parallel_peers);
     let storage = options
@@ -2453,6 +2474,13 @@ pub fn serve(options: Options) -> Result<()> {
         .write(true)
         .open(storage.join("daemon.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
+    if protection == StorageProtection::Plain {
+        match fs::symlink_metadata(storage.join("volume.key")) {
+            Ok(_) => bail!("Plain mode refuses a protected volume"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("checking for volume protection"),
+        }
+    }
     match fs::symlink_metadata(storage.join("state.json")) {
         Ok(_) => bail!("Legacy Rust volume is not supported; v1 requires a separate volume"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

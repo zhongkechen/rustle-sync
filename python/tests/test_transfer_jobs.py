@@ -14,6 +14,7 @@ from unittest.mock import patch
 from rustle_sync.daemon import ManagementError, Node
 from rustle_sync.dht import DhtNode
 from rustle_sync.jobs import (
+    TransferJobRecord,
     JOB_STATE_ERROR,
     JOB_STATE_EXPIRED,
     JOB_STATE_FINISHED,
@@ -43,6 +44,17 @@ def wait_until(predicate, timeout=15.0, interval=0.05):
 
 
 class TransferJobCodecAndStageTests(unittest.TestCase):
+    def test_persisted_job_defaults_only_apply_to_missing_fields(self):
+        raw = dict(id="j", master=True, job_type=4, state=1, key=StandardKey.generate().key.decode(),
+                   name="test", dest_path="", staging_path="/v/.TransferJobs/j/staging", created_at=1,
+                   expiration=42)
+        self.assertEqual(TransferJobRecord.from_disk(raw, Path("/v")).ttl, 3 * 86400)
+        unlimited = TransferJobRecord.from_disk(dict(raw, ttl=0), Path("/v"))
+        self.assertEqual((unlimited.ttl, unlimited.expiration), (0, 42))
+        for patch in (dict(expiration="123"), dict(ttl=False), dict(total_files=-1), dict(relay=0)):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                TransferJobRecord.from_disk({**raw, **patch}, Path("/v"))
+
     def test_link_encode_parse_schemes_and_expiry(self):
         key = StandardKey.generate(version=4)
         exp = int(time.time()) + 3600
@@ -407,8 +419,13 @@ class TransferJobDaemonTests(unittest.TestCase):
                 self.assertEqual(c1["state"], JOB_STATE_SEEDING)
 
                 f1.write_text("v2-changed-content", encoding="utf-8")
-                self.assertTrue(wait_until(lambda: n1.get_job(j1["id"])["state"] == JOB_STATE_EXPIRED, timeout=5.0))
-                self.assertNotIn(j1["id"], n1.job_folders)
+                # Expiration is persisted first; the daemon then detaches the
+                # job folder. Wait for both steps under one unchanged deadline.
+                self.assertTrue(wait_until(
+                    lambda: n1.get_job(j1["id"])["state"] == JOB_STATE_EXPIRED
+                    and j1["id"] not in n1.job_folders,
+                    timeout=5.0,
+                ), "Expired sender job should no longer have an attached folder")
                 # Source list still accessible for re-share
                 self.assertEqual(n1.job_files(j1["id"])[0]["path"], str(f1.resolve()))
 

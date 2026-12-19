@@ -59,6 +59,8 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
+ADR 0001 component tests compare the exact bencoded bytes of protected object references in Python and Rust. They cover the complete `object_refs.data` dictionary, ordered extents, the empty-file representation, and rejection of unknown or duplicate fields. The [protected SQL schema](../resources/sql/storage-v1-protected.sql) creates the table only in protected databases. SQLCipher component tests read reference rows written by the other implementation and verify that a failed reference update rolls back the owning archive change. The cross-language object test also rejects otherwise valid ciphertext when its referenced extent differs, before writing any plaintext. The fixture also reconstructs ordered multi-object records in a private destination-side temporary file and exposes no file when a referenced extent cannot be opened and authenticated. The daemons do not yet use this mapping or open protected volumes.
+
 ## End-to-end tests
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
@@ -122,7 +124,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | --- | --- |
 | `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. This includes verifying a signed denial delivered over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `rustle` or `all` (default) | Rustle Sync extension behavior, including startup refusal of unsupported protected volumes and invalid standalone transfer-job or advanced-share state, and verification of signed denial over a replacement invitation substream. `rustle` and `all` also include every case under `v2` and `v3`. |
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -372,6 +374,8 @@ to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
 
+The invalid-volume suite also checks that daemons without ADR 0005 support accept only records explicitly tagged `advanced` at version 1, and reject untagged or unsupported advanced share state. The stopped-volume fixture compares the database and the user file before and after refusal. The suite also verifies that invalid transfer job states, directions, stage paths and missing service registrations are rejected before startup writes, with staged files unchanged.
+
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
@@ -456,6 +460,21 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
       changes until reconciliation. Interrupt the checkpoint update and file
       installation separately, then resume with the other daemon. A historical
       export must leave the live checkpoint and files untouched.
+
+### Stable-volume upgrade verification
+
+Follow the [ADR 0001 upgrade contract](adr/0001-local-storage-format.md#stable-volume-upgrades).
+There is no preceding stable protected-volume format yet. Component tests
+verify that both implementations refuse an unsupported version without
+rewriting the encrypted database. This does not verify a release upgrade.
+
+Starting with the first stable release, keep disposable representative volumes
+written by both released implementations, with the exact release versions and
+test credentials recorded. On each subsequent stable release, use those
+fixtures for in-place upgrade, interrupted upgrade and cross-implementation
+restart, and unsupported downgrade checks. Use the shared E2E runner for
+daemon behavior; current-schema fixtures cannot substitute for the previous
+release's output.
 
 ## Publish to PyPI
 
