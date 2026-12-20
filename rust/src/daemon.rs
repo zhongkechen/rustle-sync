@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::crypto::{random, read_path, sha1, ShareKey};
-use crate::folder::{display_path, visible_name, Folder, Preferences};
+use crate::folder::{display_path, visible_name, ArchiveDestinationExcluded, Folder, Preferences};
 use crate::lan::Lan;
 use crate::peer::Session;
 use crate::rate::Rates;
@@ -2321,7 +2321,14 @@ fn folder_request(
                 .get("replace")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Ok(json!({"id": version, "path": folder.restore(version, replace)?}))
+            let path = folder.restore(version, replace).map_err(|error| {
+                if error.is::<ArchiveDestinationExcluded>() {
+                    RequestError(409, "The destination is excluded from synchronization").into()
+                } else {
+                    error
+                }
+            })?;
+            Ok(json!({"id": version, "path": path}))
         }
         _ => Err(NotFound.into()),
     }

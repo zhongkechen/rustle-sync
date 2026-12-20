@@ -259,6 +259,68 @@ class ArchiveAndPieceContractTests(DaemonTestCase):
         wait_for("restored empty file on peer", 20,
                  lambda: original.is_file() and original.read_bytes() == b"")
 
+    @requires_version("v3", feature="archive")
+    def test_archive_restore_refuses_ignored_destination_and_ancestor(self):
+        target = self.start_node("target")
+        folder = target.http("POST", "folders", {
+            "path": str(target.share), "version": 2, "selectivesync": True,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })
+        route = f"folders/{folder['id']}"
+        archive = f"{route}/archive"
+        name = "nested/restore.txt"
+        payload = b"archive restoration fixture"
+        path = target.share / name
+        write(target, name, payload)
+
+        def files():
+            return {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+
+        wait_for("file indexed before eviction", 20, lambda: name in files())
+        target.http("PATCH", f"{route}/files/{files()[name]['id']}", {"download": True})
+        target.http("PATCH", f"{route}/files/{files()[name]['id']}", {"download": False})
+        self.assertFalse(path.exists())
+
+        def versions():
+            return [row for row in target.http("GET", archive)["versions"] if row["path"] == name]
+
+        wait_for("evicted file archived", 20, versions)
+        [item] = versions()
+        archived = Path(item["archive_path"])
+        self.assertEqual(archived.read_bytes(), payload)
+        ignore = target.share / ".sync" / "IgnoreList"
+
+        def rescan(rules, stage):
+            ignore.write_bytes(rules)
+            marker = f"barrier-{stage}.txt"
+            write(target, marker, stage.encode())
+            target.http("POST", f"{route}/rescan")
+            wait_for("ignore rules rescanned", 20, lambda: marker in files())
+
+        for rule, stage in ((b"nested/restore.txt\n", "file"), (b"nested\n", "ancestor")):
+            with self.subTest(stage=stage):
+                rescan(rule, stage)
+                if stage == "ancestor":
+                    path.parent.rmdir()
+                for replace in (False, True):
+                    status, _, body = raw_request(
+                        target.http_port, "POST", f"/api/v2/{archive}/{item['id']}/restore",
+                        headers={"Content-Type": "application/json"},
+                        body=json.dumps({"replace": replace}))
+                    self.assertEqual(status, 409)
+                    self.assertEqual(json.loads(body), {
+                        "status": 409, "error": "The destination is excluded from synchronization"})
+                    self.assertFalse(path.exists())
+                    if stage == "ancestor":
+                        self.assertFalse(path.parent.exists())
+                    self.assertEqual([row["id"] for row in versions()], [item["id"]])
+                    self.assertEqual(archived.read_bytes(), payload)
+
+        rescan(b"", "allowed")
+        target.http("POST", f"{archive}/{item['id']}/restore", {})
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertEqual(archived.read_bytes(), payload)
+
     @requires_version("v2", feature="archive")
     def test_archive_retention_preserves_tombstones_and_legacy_files(self):
         owner = self.start_node("owner", command=self.peer_command)
