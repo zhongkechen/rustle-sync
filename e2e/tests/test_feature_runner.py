@@ -190,6 +190,15 @@ os._exit(0)
         self.assertIn("test_read_only_archive_persists_across_restart", archive)
         self.assertFalse(sync & archive)
 
+    def test_ipv4_lan_multicast_and_existing_lan_cases_are_selected_independently(self):
+        names = {"test_lan_discovery_syncs_without_known_hosts",
+                 "test_ipv4_multicast_lan_discovery_syncs_without_known_hosts"}
+        arguments = ("--profile", "v2", "--feature", "discovery")
+        self.assertLessEqual(names, self.list_cases(*arguments))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(self.list_cases(*arguments, "--case", name), {name})
+
     def test_standard_workflow_profiles_follow_the_share_protocol(self):
         baseline = self.list_cases("--profile", "v2")
         extended = self.list_cases("--profile", "v3")
