@@ -63,6 +63,8 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
+The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
+
 Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need

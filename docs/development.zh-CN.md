@@ -63,6 +63,8 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513），并在 JSON 报告和 CI Summary 中明确标注。只选中该用例时，不启动或初始化指定的对端。其结果只验证被测接收端处理分页边界的行为，不证明与指定对端互通；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
 
+CLI 批量发布用例核对完整目录和每个文件的内容。`test_cli_bulk_publish_to_peer_daemon` 发布 300 个文件。`test_cli_publish_payload_after_full_manifest_page` 将唯一的非空文件排在一个目录和 127 个空文件之后。Rust CLI 每页最多发布 128 条，每页新开状态子流，核对签名快照后再继续。该页大小由发送端选择，协议允许使用其他大小。
+
 在 Linux 或 macOS（Apple Silicon）上使用 Python 3.10 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium（或 Google Chrome）和 Node.js。高级共享和 A/B 签名历史的磁盘契约还需要 OpenSSL 3 命令行工具（macOS 可通过 `brew install openssl@3` 安装）。
 
 | 测试目标 | 入口 |
