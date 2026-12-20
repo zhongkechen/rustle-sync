@@ -9,6 +9,7 @@ from select import select
 import subprocess
 import sys
 
+from client_adapters import LOOPBACK
 from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
