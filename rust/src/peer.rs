@@ -260,6 +260,33 @@ impl Session {
         self.tunnel.mux(3, id, payload)
     }
 
+    pub(crate) fn start_file_login(
+        &mut self,
+        channel: &mut ChannelId,
+        request: &[u8],
+    ) -> Result<()> {
+        self.send(*channel, request)?;
+        let mut header = self.read_channel(*channel, V2.len());
+        // A peer can retire a previous transfer by closing just this
+        // channel. Retry an unanswered one-shot login once, never a
+        // partial reply, a tunnel failure or an operation that writes data.
+        if self.strict
+            && header.is_err()
+            && self
+                .outbound
+                .get(channel)
+                .is_some_and(|c| c.closed && c.buffer.is_empty())
+        {
+            self.outbound.remove(channel);
+            std::thread::sleep(Duration::from_secs(1));
+            *channel = self.open()?;
+            self.send(*channel, request)?;
+            header = self.read_channel(*channel, V2.len());
+        }
+        ensure!(header? == V2, "v2 login did not verify");
+        Ok(())
+    }
+
     pub(crate) fn read_channel(&mut self, id: ChannelId, size: usize) -> Result<Vec<u8>> {
         self.read_channel_before(id, size, Instant::now() + OPERATION_TIMEOUT)
     }
@@ -1473,6 +1500,50 @@ mod tests {
             ("peer", bytes(session.tunnel.remote)),
             ("share", bytes(&session.tunnel.share)),
         ])
+    }
+
+    #[test]
+    fn one_shot_retries_only_an_unanswered_file_login() -> Result<()> {
+        for (one_shot, partial, second_close) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (mut session, mut peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+            if one_shot {
+                session.one_shot();
+            }
+            let retry = one_shot && !partial;
+            let responder = std::thread::spawn(move || -> Result<()> {
+                for attempt in 0..=usize::from(retry) {
+                    let open = peer.receive()?;
+                    assert_eq!(open.op, 1);
+                    peer.mux(2, open.channel, &[])?;
+                    let request = peer.receive()?;
+                    assert_eq!((request.op, request.channel), (3, open.channel));
+                    assert_eq!(request.payload, b"same login");
+                    if attempt == 1 && !second_close {
+                        peer.mux(3, open.channel, V2)?;
+                    } else {
+                        if partial {
+                            peer.mux(3, open.channel, &V2[..3])?;
+                        }
+                        peer.mux(4, open.channel, &[])?;
+                    }
+                }
+                Ok(())
+            });
+            let mut channel = session.open()?;
+            let first = channel;
+            let result = session.start_file_login(&mut channel, b"same login");
+            responder.join().expect("responder failed")?;
+            assert_eq!(result.is_ok(), retry && !second_close);
+            assert_eq!(channel != first, retry);
+            assert_eq!(session.outbound.len(), 1);
+        }
+        Ok(())
     }
 
     #[test]

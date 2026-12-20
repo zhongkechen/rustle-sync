@@ -402,8 +402,9 @@ impl Tunnel {
         if credential.encrypted {
             hello.put("type", int(4));
         }
-        stream.write_all(GREETING)?;
-        stream.write_all(&frame(&hello)?)?;
+        // Match the Python client. With TCP_NODELAY separate writes
+        // can deliver the six-byte greeting before the opening record.
+        stream.write_all(&[GREETING, &frame(&hello)?].concat())?;
         let offer = receive_plain(&mut stream)?;
         let salt = offer.data("salt")?;
         let remote_public = offer.data("pub")?;

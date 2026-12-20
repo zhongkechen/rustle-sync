@@ -25,6 +25,9 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 | `publish SOURCE [--remote-path PATH] [--replace]` | 发布文件或目录树。只有明确允许覆盖时才使用 `--replace`。 |
 | `delete PATH [--recursive]` | 向共享发布删除记录；删除非空目录需要 `--recursive`。 |
 
+如果对端在回复前关闭了 v2 文件子流，`pull` 会在同一隧道内另开子流，重试该文件请求一次。
+收到部分回复或无效回复时仍按校验失败处理。此重试不会重放发布或删除操作。
+
 标准共享为 `A/B`、`G/H`，加密共享为 `D/E/F`，设备关联使用 `M`。发布和删除要求读写密钥；`F` 是不能解密的密文副本。请把密钥文件和持久化对端 ID 存放在共享目录之外，不要把读写密钥贴到日志或 Issue。首次操作请使用测试目录和独立副本。
 
 

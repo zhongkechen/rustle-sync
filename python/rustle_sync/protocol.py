@@ -270,6 +270,10 @@ def decode_record_sized(raw):
     return value, len(raw)
 
 
+class SubstreamClosed(EOFError):
+    """The peer explicitly closed a single channel of the active tunnel."""
+
+
 class Tunnel:
     compress_stream = False
     compress_delay_size = DEFAULT_COMPRESS_DELAY_SIZE
@@ -490,7 +494,7 @@ class Tunnel:
                     return payload
                 if op == 4:
                     self.pending.pop(channel, None)
-                    raise EOFError("Peer closed the requested substream")
+                    raise SubstreamClosed("Peer closed the requested substream")
             if self.on_unmatched is not None:
                 self.on_unmatched(op, source, payload)
             elif op == 1:

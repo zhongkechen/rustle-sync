@@ -149,7 +149,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
             with cache_ctx as cache_dir:
                 if download_v2(
                     tunnel, entry, output, Path(cache_dir),
-                    verbose=True, compare=True, preserve_metadata=True,
+                    verbose=True, compare=True, preserve_metadata=True, retry_closed=True,
                     enc_key=material.enc_key, disk_path=path, logical_main=logical,
                     hash_fn=material.hash_fn, digest_size=material.digest_size,
                 ) is None:
@@ -183,7 +183,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
             skipped += 1
             continue
         data, _ = download_v2_bytes(
-            tunnel, verifier, digest, entry,
+            tunnel, verifier, digest, entry, retry_closed=True,
             encrypted=material.encrypted, enc_key=material.enc_key,
             hash_fn=material.hash_fn, digest_size=material.digest_size, sign_raw=material.sign_raw,
         )
