@@ -125,7 +125,7 @@ curl -fsS http://127.0.0.1:8888/api/v2/folders
 
 | REST 路径 | 用途 |
 | --- | --- |
-| `/api/v2/folders` | 列举或创建共享。 |
+| `/api/v2/folders` | 列举、创建或加入共享。创建或加入非空本地目录必须显式设置 `"force": true`；否则返回 HTTP 400，不注册目录或建立索引。 |
 | `/api/v2/folders/{id}/files`、`/api/v2/folders/{id}/prefs`、`/api/v2/folders/{id}/knownhosts` | 查看共享文件、管理偏好和已知地址。 |
 | `/api/v2/client`、`/api/v2/client/settings` | 查询节点状态、暂停或恢复、修改设置。 |
 | `/api/v2/jobs`、`/api/v2/master` | 分别管理临时文件发送和设备身份。 |
