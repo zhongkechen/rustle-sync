@@ -28,6 +28,7 @@ use crate::transfer::{content_hash, make_info, Upload};
 use crate::wire::{Credential, PeerId};
 
 mod archive;
+pub(crate) use archive::ArchiveDestinationExcluded;
 mod partial;
 mod posix_acl;
 mod stored_index;
