@@ -533,10 +533,16 @@ def publish(
     if length < 0:
         raise ValueError("Expected nonnegative file data")
 
+    tunnel = Tunnel(wire, address, port, material, peer_id=peer_id)
+    return _publish_on_tunnel(tunnel, material, parts, data, length, replace=replace, perm=perm, mtime=mtime)
+
+
+def _publish_on_tunnel(tunnel, material, parts, data, length, *, replace=False, perm=None, mtime=None):
+    if material.signer is None or tunnel.share != material.share:
+        raise ValueError("Publishing requires the authenticated writable share")
     signing, public, password, enc_key = material.signer, material.public, material.password, material.enc_key
     hash_fn, digest_size, sign_raw = material.hash_fn, material.digest_size, material.sign_raw
     wire_path = _wire_parts(parts, enc_key)
-    tunnel = Tunnel(wire, address, port, material, peer_id=peer_id)
 
     preflight, verifier, remote_root = open_state(
         tunnel, public, password, bytes(digest_size), verify_public=material.verify_public,

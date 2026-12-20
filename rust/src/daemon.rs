@@ -834,7 +834,11 @@ impl Node {
         });
     }
 
-    fn accept(&self, mut stream: Stream, expected: Option<PeerId>) -> Result<()> {
+    fn accept(self: &Arc<Self>, mut stream: Stream, expected: Option<PeerId>) -> Result<()> {
+        if stream.standard_tls_opening()? {
+            ensure!(expected.is_none(), "standard TLS-PSK requires direct TCP");
+            return self.accept_standard_tls(stream.into_tcp()?);
+        }
         let prefix = stream.prefix()?;
         if prefix != *b"RESS" {
             ensure!(expected.is_none(), "advanced shares require direct TCP");
@@ -874,6 +878,125 @@ impl Node {
         let Some(folder) = selected else {
             return self.serve_invitation(tunnel);
         };
+        self.configure_tunnel(&mut tunnel);
+        self.sync_session(tunnel, folder, true)
+    }
+
+    fn standard_psk_folder(&self, share: &[u8]) -> Option<Arc<Folder>> {
+        if self.paused.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.registered.lock().unwrap();
+        let id = hex::encode(share);
+        if !state
+            .persisted
+            .folders
+            .get(&id)
+            .is_some_and(Registration::user_share)
+        {
+            return None;
+        }
+        state
+            .folders
+            .get(&id)
+            .filter(|folder| folder.running() && matches!(folder.key.kind, b'A' | b'B'))
+            .cloned()
+    }
+
+    fn accept_standard_tls(self: &Arc<Self>, socket: TcpStream) -> Result<()> {
+        use data_encoding::BASE32_NOPAD;
+        use openssl::dh::Dh;
+        use openssl::ssl::{
+            ErrorCode, Ssl, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
+            SslStream, SslVersion,
+        };
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let mut context = SslContextBuilder::new(SslMethod::tls_server())?;
+        context.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        context.set_max_proto_version(Some(SslVersion::TLS1_2))?;
+        context.set_cipher_list("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")?;
+        let params = Dh::params_from_pem(include_bytes!("ffdhe2048.pem"))?;
+        context.set_tmp_dh(&params)?;
+        context.set_options(SslOptions::NO_TICKET | SslOptions::NO_RENEGOTIATION);
+        context.set_session_cache_mode(SslSessionCacheMode::OFF);
+        let selected = Arc::new(Mutex::new(None::<Arc<Folder>>));
+        let result = Arc::clone(&selected);
+        let node = Arc::clone(self);
+        context.set_psk_server_callback(move |_, identity, psk| {
+            let mut selected = result.lock().unwrap();
+            *selected = None;
+            let Some(identity) = identity.filter(|identity| identity.len() == 32) else {
+                return Ok(0);
+            };
+            let Ok(share) = BASE32_NOPAD.decode(identity) else {
+                return Ok(0);
+            };
+            if BASE32_NOPAD.encode(&share).as_bytes() != identity {
+                return Ok(0);
+            }
+            let Some(folder) = node.standard_psk_folder(&share) else {
+                return Ok(0);
+            };
+            let password = &folder.key.password;
+            if password.len() != 20 || psk.len() < password.len() {
+                return Ok(0);
+            }
+            psk[..password.len()].copy_from_slice(password);
+            *selected = Some(Arc::clone(&folder));
+            Ok(password.len())
+        });
+        // OpenSSL's blocking read timeout is per operation; enforce one
+        // monotonic deadline even if a ClientHello is split across TCP reads.
+        socket.set_nonblocking(true)?;
+        let mut tls = SslStream::new(Ssl::new(&context.build())?, socket)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            ensure!(
+                Instant::now() < deadline
+                    && !self.stopping.load(Ordering::Acquire)
+                    && !self.paused.load(Ordering::Acquire),
+                "standard TLS-PSK handshake interrupted"
+            );
+            let flags = match tls.accept() {
+                Ok(()) => break,
+                Err(error) if error.code() == ErrorCode::WANT_READ => PollFlags::IN,
+                Err(error) if error.code() == ErrorCode::WANT_WRITE => PollFlags::OUT,
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "standard TLS-PSK authentication failed: {error}"
+                    ))
+                }
+            };
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1));
+            let timeout = Timespec::try_from(remaining)?;
+            let mut fds = [PollFd::new(tls.get_ref(), flags)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        tls.get_ref().set_nonblocking(false)?;
+        let folder = selected
+            .lock()
+            .unwrap()
+            .take()
+            .context("standard TLS-PSK identity unavailable")?;
+        ensure!(
+            self.standard_psk_folder(&folder.key.share)
+                .is_some_and(|active| Arc::ptr_eq(&active, &folder)),
+            "standard TLS-PSK share unavailable"
+        );
+        let mut tunnel = Tunnel::accept_standard_tls(tls, self.peer, &folder.key.share)?;
+        ensure!(
+            self.standard_psk_folder(&folder.key.share)
+                .is_some_and(|active| Arc::ptr_eq(&active, &folder)),
+            "standard TLS-PSK share unavailable"
+        );
         self.configure_tunnel(&mut tunnel);
         self.sync_session(tunnel, folder, true)
     }

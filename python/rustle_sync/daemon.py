@@ -7,6 +7,8 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import json
+import base64
+import ssl
 import logging
 import os
 from pathlib import Path
@@ -117,6 +119,12 @@ class PeerHandler(socketserver.BaseRequestHandler):
                    **node._tunnel_compression_kwargs()}
         try:
             with node.track_socket(self.request, timeout=30) as wire:
+                # Peek only the record type; the TLS implementation consumes the entire ClientHello.
+                self.request.settimeout(30)
+                first = self.request.recv(1, socket.MSG_PEEK)
+                if first == b"\x16":
+                    self.accept_standard_tls(node, options)
+                    return
                 prefix = wire.read(4)
                 if prefix == b"RESS":
                     wire.prefix = prefix
@@ -137,6 +145,48 @@ class PeerHandler(socketserver.BaseRequestHandler):
                                 **options)
         except (EOFError, OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature) as error:
             log.debug("Closed incoming peer connection: %s", error)
+
+
+    def accept_standard_tls(self, node, options):
+        # TLS-PSK is an independent A/B transport, never an advanced invitation.
+        if not getattr(ssl, "HAS_PSK", False):
+            raise ValueError("Standard TLS-PSK requires Python 3.13+ with PSK support")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")
+        context.load_dh_params(str(Path(__file__).with_name("ffdhe2048.pem")))
+        context.options |= ssl.OP_NO_TICKET | ssl.OP_NO_RENEGOTIATION
+        selected = None
+
+        def lookup(identity):
+            nonlocal selected
+            selected = None
+            if not isinstance(identity, str) or len(identity) != 32:
+                return b""
+            try:
+                share = base64.b32decode(identity)
+            except (ValueError, TypeError):
+                return b""
+            if base64.b32encode(share).decode("ascii") != identity:
+                return b""
+            folder = node.get_share(share)
+            if (folder is None or folder.config.service or not isinstance(folder.key, StandardKey)
+                    or folder.key.kind not in ("A", "B")):
+                return b""
+            selected = folder
+            return folder.key.password
+
+        context.set_psk_server_callback(lookup)
+        with context.wrap_socket(self.request, server_side=True, do_handshake_on_connect=False) as connection:
+            with node.track_socket(connection, timeout=30) as wire:
+                connection.settimeout(30)
+                connection.do_handshake()
+                if selected is None or node.get_share(selected.key.share) is not selected:
+                    raise ValueError("Standard TLS-PSK share unavailable")
+                def authenticated_folder(share):
+                    return selected if share == selected.key.share and node.get_share(share) is selected else None
+                accept_peer(wire, authenticated_folder, node.peer_id, node.name.encode(),
+                            secure_share=selected.key.share, **options)
 
 
 class PeerServer(socketserver.ThreadingTCPServer):

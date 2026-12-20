@@ -2,7 +2,7 @@
 
 Rustle Sync is a peer-to-peer file synchronization client and daemon. The Python implementation includes a Web UI, management HTTP API, one-shot CLI, and a self-hosted discovery and relay Hub.
 
-Build or install from this directory with Python 3.10 or later.
+Build or install from this directory with Python 3.10 or later. For direct incoming A/B TLS-PSK interoperability, use Python 3.13+ with `ssl.HAS_PSK`; older interpreters retain existing SRP and advanced certificate TLS support.
 
 ```sh
 python3 -m pip install .
