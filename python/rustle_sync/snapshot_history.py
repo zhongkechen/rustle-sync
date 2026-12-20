@@ -195,6 +195,10 @@ class _ParentGraph:
             h != self._origin and h not in self._parents for h in (*previous_heads, *current_heads)
         ):
             return PlanAction.DEFER
+        remaining = [budget]
+        if (not self._maximal_heads(previous_heads, remaining)
+                or not self._maximal_heads(current_heads, remaining)):
+            return PlanAction.DEFER
         if len(current_heads) > 1:
             return PlanAction.SUSPEND
         target = current_heads[0]
@@ -203,7 +207,7 @@ class _ParentGraph:
         required = set(previous_heads) | {pending}
         required.discard(target)
         if required:
-            ancestors = self._ancestors(target, [budget])
+            ancestors = self._ancestors(target, remaining)
             if ancestors is None or not required <= ancestors:
                 return PlanAction.DEFER
         return PlanAction.RESUME if target == pending else PlanAction.REPLACE
@@ -222,6 +226,18 @@ class _ParentGraph:
                     stack.append(parent)
         return visited
 
+    def _maximal_heads(self, heads, budget):
+        # A durable checkpoint must be an antichain. Never normalize
+        # corrupt input into a checkpoint that could authorize changes.
+        if len(heads) == 1:
+            return True
+        members = set(heads)
+        for head in heads:
+            older = self._ancestors(head, budget)
+            if older is None or not members.isdisjoint(older):
+                return False
+        return True
+
     def reconcile_trusted_heads(
         self, local: tuple[bytes, ...], external: tuple[bytes, ...], *, budget: int = 100_000
     ) -> tuple[bytes, ...] | None:
@@ -235,8 +251,10 @@ class _ParentGraph:
         combined = set(local).union(external)
         if any(h != self._origin and h not in self._parents for h in combined):
             return None
-        maximal = combined.copy()
         remaining = [budget]
+        if not self._maximal_heads(local, remaining) or not self._maximal_heads(external, remaining):
+            return None
+        maximal = combined.copy()
         # Stable order also keeps results aligned with the Rust implementation.
         for item in sorted(combined):
             older = self._ancestors(item, remaining)
@@ -251,10 +269,12 @@ class _ParentGraph:
         if (candidate not in self._parents or
                 any(h != self._origin and h not in self._parents for h in heads)):
             return Decision(Outcome.DEFER, heads)
+        remaining = [budget]
+        if not self._maximal_heads(heads, remaining):
+            return Decision(Outcome.DEFER, heads)
         if candidate in heads:
             return Decision(Outcome.RESUME, heads, candidate if len(heads) == 1 else None)
 
-        remaining = [budget]
         older = self._ancestors(candidate, remaining)
         if older is None:
             return Decision(Outcome.DEFER, heads)

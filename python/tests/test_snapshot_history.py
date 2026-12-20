@@ -36,6 +36,13 @@ class SnapshotHistoryTests(unittest.TestCase):
         self.assertIsNone(graph.reconcile_trusted_heads((ids["M"],), (b"?" * 32,)))
         self.assertIsNone(graph.reconcile_trusted_heads((ids["M"],), (ids["D"],), budget=1))
 
+        self.assertIsNone(graph.reconcile_trusted_heads((ids["B"], ids["C"]), (ids["M"],)))
+        self.assertIsNone(graph.reconcile_trusted_heads((ids["M"],), (ids["B"], ids["C"])))
+
+        exhausted = graph.decide((ids["D"], ids["C"]), ids["C"], budget=0)
+        self.assertEqual(exhausted.outcome, Outcome.DEFER)
+        self.assertIsNone(exhausted.installable)
+
         ids["?"] = b"?" * 32
         for pending, previous, current, budget, expected in VECTORS["install_plans"]:
             with self.subTest(pending=pending, previous=previous, current=current, budget=budget):

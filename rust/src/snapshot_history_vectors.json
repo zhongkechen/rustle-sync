@@ -18,7 +18,9 @@
     [["D", "C"], "D", ["D", "C"], "resume", null],
     [["D", "C"], "B", ["D", "C"], "replay", null],
     [["D", "C"], "M", ["M"], "advance", "M"],
-    [["M"], "D", ["M"], "replay", null]
+    [["M"], "D", ["M"], "replay", null],
+    [["B", "C"], "B", ["B", "C"], "defer", null],
+    [["B", "C"], "M", ["B", "C"], "defer", null]
   ],
   "install_plans": [
     ["B", ["B"], ["B"], 0, "resume"],
@@ -30,7 +32,10 @@
     ["B", ["B", "D"], ["B"], 100, "defer"],
     ["B", ["B"], ["A"], 100, "defer"],
     ["B", ["B"], ["?"], 100, "defer"],
-    ["B", ["B"], ["M"], 1, "defer"]
+    ["B", ["B"], ["M"], 1, "defer"],
+    ["B", ["B", "C"], ["M"], 100, "defer"],
+    ["B", ["B"], ["B", "C"], 100, "defer"],
+    ["B", ["B"], ["B", "D"], 0, "defer"]
   ],
   "install_paths": [
     ["unchanged completed deletion", "complete", false, true, "complete"],

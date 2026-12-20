@@ -247,6 +247,11 @@ impl ParentGraph {
         {
             return Ok(PlanAction::Defer);
         }
+        if !self.maximal_heads(previous_heads, &mut budget)
+            || !self.maximal_heads(current_heads, &mut budget)
+        {
+            return Ok(PlanAction::Defer);
+        }
         if current_heads.len() > 1 {
             return Ok(PlanAction::Suspend);
         }
@@ -282,6 +287,24 @@ impl ParentGraph {
         Ok(())
     }
 
+    // A durable checkpoint must be an antichain. Do not normalize corrupt
+    // input into a checkpoint that could authorize changes.
+    fn maximal_heads(&self, heads: &[Id], budget: &mut usize) -> bool {
+        if heads.len() == 1 {
+            return true;
+        }
+        let members: HashSet<Id> = heads.iter().copied().collect();
+        for head in heads {
+            let Some(older) = self.ancestors(*head, budget) else {
+                return false;
+            };
+            if !members.is_disjoint(&older) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Calculate the maximal union of local heads and an external checkpoint.
     /// The caller must authenticate the external checkpoint and its freshness.
     /// A successful join alone confers no installation authority.
@@ -300,6 +323,9 @@ impl ParentGraph {
             .iter()
             .any(|id| *id != self.start && !self.parents.contains_key(id))
         {
+            return Ok(None);
+        }
+        if !self.maximal_heads(local, &mut budget) || !self.maximal_heads(external, &mut budget) {
             return Ok(None);
         }
         let mut maximal: HashSet<Id> = combined.iter().copied().collect();
@@ -336,6 +362,9 @@ impl ParentGraph {
                 .iter()
                 .any(|h| *h != self.start && !self.parents.contains_key(h))
         {
+            return Ok(unchanged(Outcome::Defer, None));
+        }
+        if !self.maximal_heads(heads, &mut budget) {
             return Ok(unchanged(Outcome::Defer, None));
         }
         if heads.contains(&candidate) {
@@ -455,6 +484,21 @@ mod tests {
             assert_eq!(actual.installable, row[4].as_str().map(|n| ids[n]));
         }
 
+        assert_eq!(
+            history
+                .reconcile_trusted_heads(&[ids["B"], ids["C"]], &[ids["M"]], 200)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            history
+                .reconcile_trusted_heads(&[ids["M"]], &[ids["B"], ids["C"]], 200)
+                .unwrap(),
+            None
+        );
+        let exhausted = history.decide(&[ids["D"], ids["C"]], ids["C"], 0).unwrap();
+        assert_eq!(exhausted.outcome, Outcome::Defer);
+        assert_eq!(exhausted.installable, None);
         for row in vectors["install_plans"].as_array().unwrap() {
             let result = history
                 .plan_interrupted_install(
