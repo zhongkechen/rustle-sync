@@ -7,7 +7,7 @@ import unittest
 from rustle_sync.codec import decode, frame, pack
 from rustle_sync.pq_transcript import GREETING, SRP_DICTIONARY_LIMIT, Purpose, derive_psk, transcript_digest
 from rustle_sync.pq_transcript import (
-    NegotiatedTransport, NewShareProtocol, PskSelection, VerifiedRoute,
+    EnabledMode, SrpSelection, classify_srp_selection, NegotiatedTransport, NewShareProtocol, PskSelection, VerifiedRoute,
     meets_new_share_transport_floor, verifies_srp_upgrade,
 )
 from rustle_sync.protocol import authenticate, authenticate_responder
@@ -34,6 +34,19 @@ class ScriptedWire:
 
 
 class PqTranscriptTest(unittest.TestCase):
+    def test_classifies_mutual_opt_in_and_rejects_invalid_extension_fields(self):
+        for case in VECTORS["srp_selection"]:
+            with self.subTest(case=case["name"], mode=case["mode"]):
+                frames = [bytes.fromhex(value) for value in VECTORS["transcript"]["frames"]]
+                for index, replacement in case["replacements"].items():
+                    frames[int(index)] = bytes.fromhex(replacement)
+                mode = EnabledMode(case["mode"])
+                if case["expect"] == "reject":
+                    with self.assertRaises(ValueError):
+                        classify_srp_selection(mode, *frames)
+                else:
+                    self.assertIs(classify_srp_selection(mode, *frames), SrpSelection(case["expect"]))
+
     def test_requires_the_actual_srp_external_psk_and_negotiated_parameters(self):
         for name, version, group, suite, selected, early_data, accept in VECTORS["srp_upgrade"]:
             with self.subTest(case=name):

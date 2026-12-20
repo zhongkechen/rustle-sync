@@ -95,7 +95,14 @@ On Linux at Rustle Sync `0f055ae`, the Python responder did not echo `rs_pq=1` w
 Both implementations now share test vectors for exact wire-byte transcript hashing
 and purpose-separated PSK derivation. Python bounds the initiating side's SRP
 offer and proof to 4096 bytes before reading their bodies, matching its responder
-and Rust. This does not send or select `rs_pq`.
+and Rust. The disconnected selection validator in both implementations uses
+46 shared raw-wire cases to reject invalid or duplicate dictionaries,
+wrong-type or misplaced `rs_pq` fields, unsolicited selection and missing
+selection in `required`. A valid unselected `prefer` exchange remains legacy;
+mutual opt-in only selects the intended next handshake, not an authenticated
+TLS connection. Numeric tokens must use valid bencode syntax, while the
+transcript preserves the original dictionary order. This does not send or
+select `rs_pq` on a live connection or change the default legacy parser.
 
 The [optional provider probe](../../e2e/tools/probe_pq_tls.c) uses OpenSSL 3.5 or
 later to check the required external PSK, TLS version, group and cipher over a

@@ -130,10 +130,14 @@ pub(crate) fn encode(value: &Value) -> Vec<u8> {
 }
 
 pub(crate) fn decode_prefix(input: &mut &[u8]) -> Result<Value> {
-    decode_prefix_with_limit(input, MAX_DECODED_NODES)
+    decode_prefix_with_limit(input, MAX_DECODED_NODES, false)
 }
 
-fn decode_prefix_with_limit(input: &mut &[u8], mut nodes: usize) -> Result<Value> {
+fn decode_prefix_with_limit(
+    input: &mut &[u8],
+    mut nodes: usize,
+    strict_numbers: bool,
+) -> Result<Value> {
     fn token<'a>(input: &mut &'a [u8], delimiter: u8, max: usize) -> Result<&'a str> {
         let end = input
             .iter()
@@ -145,21 +149,35 @@ fn decode_prefix_with_limit(input: &mut &[u8], mut nodes: usize) -> Result<Value
         Ok(value)
     }
 
-    fn parse(input: &mut &[u8], depth: usize, nodes: &mut usize) -> Result<Value> {
-        ensure!(depth <= 40, "bencode nesting exceeds limit");
+    fn parse(
+        input: &mut &[u8],
+        depth: usize,
+        nodes: &mut usize,
+        strict_numbers: bool,
+    ) -> Result<Value> {
+        ensure!(
+            depth <= if strict_numbers { 32 } else { 40 },
+            "bencode nesting exceeds limit"
+        );
         *nodes = nodes
             .checked_sub(1)
             .context("bencode node limit exceeded")?;
         match input.first().copied().context("truncated bencode value")? {
             b'i' => {
                 *input = &input[1..];
-                Ok(Value::Int(token(input, b'e', 21)?.parse()?))
+                let digits = token(input, b'e', 21)?;
+                let value: i64 = digits.parse()?;
+                ensure!(
+                    !strict_numbers || digits == value.to_string(),
+                    "invalid bencode integer"
+                );
+                Ok(Value::Int(value))
             }
             b'l' => {
                 *input = &input[1..];
                 let mut items = Vec::new();
                 while input.first() != Some(&b'e') {
-                    items.push(parse(input, depth + 1, nodes)?);
+                    items.push(parse(input, depth + 1, nodes, strict_numbers)?);
                 }
                 *input = &input[1..];
                 Ok(Value::List(items))
@@ -172,10 +190,10 @@ fn decode_prefix_with_limit(input: &mut &[u8], mut nodes: usize) -> Result<Value
                         input.first().is_some_and(u8::is_ascii_digit),
                         "invalid dictionary key"
                     );
-                    let Value::Bytes(key) = parse(input, depth + 1, nodes)? else {
+                    let Value::Bytes(key) = parse(input, depth + 1, nodes, strict_numbers)? else {
                         unreachable!()
                     };
-                    let value = parse(input, depth + 1, nodes)?;
+                    let value = parse(input, depth + 1, nodes, strict_numbers)?;
                     ensure!(
                         fields.insert(key, value).is_none(),
                         "duplicate dictionary key"
@@ -185,7 +203,12 @@ fn decode_prefix_with_limit(input: &mut &[u8], mut nodes: usize) -> Result<Value
                 Ok(Value::Dict(fields))
             }
             b'0'..=b'9' => {
-                let size = token(input, b':', 12)?.parse::<usize>()?;
+                let digits = token(input, b':', 12)?;
+                let size = digits.parse::<usize>()?;
+                ensure!(
+                    !strict_numbers || digits == size.to_string(),
+                    "invalid bencode byte string length"
+                );
                 let (value, rest) = input
                     .split_at_checked(size)
                     .context("truncated byte string")?;
@@ -196,11 +219,20 @@ fn decode_prefix_with_limit(input: &mut &[u8], mut nodes: usize) -> Result<Value
         }
     }
 
-    parse(input, 0, &mut nodes)
+    parse(input, 0, &mut nodes, strict_numbers)
 }
 
 pub(crate) fn decode(mut input: &[u8]) -> Result<Value> {
     let value = decode_prefix(&mut input)?;
+    ensure!(input.is_empty(), "trailing bencode data");
+    Ok(value)
+}
+
+/// Strict numeric syntax for negotiated protocol extensions. Dictionary order
+/// remains significant to transcript hashing and is not normalized here.
+#[allow(dead_code)]
+pub(crate) fn decode_strict_numbers(mut input: &[u8]) -> Result<Value> {
+    let value = decode_prefix_with_limit(&mut input, MAX_DECODED_NODES, true)?;
     ensure!(input.is_empty(), "trailing bencode data");
     Ok(value)
 }
@@ -227,10 +259,10 @@ mod tests {
         let value = dict([("list", Value::List(vec![int(7)]))]);
         let encoded = encode(&value);
         assert_eq!(
-            decode_prefix_with_limit(&mut encoded.as_slice(), 4).unwrap(),
+            decode_prefix_with_limit(&mut encoded.as_slice(), 4, false).unwrap(),
             value
         );
-        assert!(decode_prefix_with_limit(&mut encoded.as_slice(), 3).is_err());
+        assert!(decode_prefix_with_limit(&mut encoded.as_slice(), 3, false).is_err());
     }
 
     #[test]

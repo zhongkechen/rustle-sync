@@ -10,6 +10,7 @@ use openssl::pkey_ctx::PkeyCtx;
 use sha2::{Digest, Sha384};
 
 use super::{GREETING, SRP_DICTIONARY_LIMIT};
+use crate::bencode;
 
 const OUTPUT_LEN: usize = 48;
 const LABEL: &[u8] = b"rustle-sync/pq1/tls13/";
@@ -30,6 +31,60 @@ impl Purpose {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EnabledMode {
+    Prefer,
+    Required,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SrpSelection {
+    Legacy,
+    Hybrid,
+}
+
+fn frame_body(frame: &[u8]) -> Result<&[u8]> {
+    ensure!(frame.len() >= 4, "truncated SRP frame header");
+    let length = u32::from_be_bytes(frame[..4].try_into()?) as usize;
+    ensure!(
+        (1..=SRP_DICTIONARY_LIMIT).contains(&length) && frame.len() - 4 == length,
+        "invalid SRP frame length"
+    );
+    Ok(&frame[4..])
+}
+
+/// Validate extension placement and mutual opt-in before tunnel admission.
+/// Applies only to enabled SRP paths; callers still verify all SRP fields
+/// and proofs and close on any error after selection. This does not establish
+/// provider capability or apply to new share protocols.
+#[allow(dead_code)]
+pub(super) fn classify_srp_selection(
+    mode: EnabledMode,
+    frames: [&[u8]; 4],
+) -> Result<SrpSelection> {
+    let mut selected = [false; 4];
+    for (index, frame) in frames.into_iter().enumerate() {
+        let value = bencode::decode_strict_numbers(frame_body(frame)?)?;
+        if let Some(value) = value.map()?.get(b"rs_pq".as_slice()) {
+            ensure!(index <= 1 && value.int()? == 1, "invalid SRP upgrade field");
+            selected[index] = true;
+        }
+    }
+    let [offered, echoed, _, _] = selected;
+    ensure!(!echoed || offered, "unsolicited SRP upgrade selection");
+    ensure!(
+        echoed || mode != EnabledMode::Required,
+        "required SRP upgrade not selected"
+    );
+    Ok(if echoed {
+        SrpSelection::Hybrid
+    } else {
+        SrpSelection::Legacy
+    })
+}
+
 /// Hash the originally transmitted bytes in protocol order. Do not decode
 /// and re-encode a dictionary or synthesize its header from parsed values.
 /// Framing checks here do not replace SRP proof or offer verification.
@@ -38,12 +93,7 @@ pub(super) fn digest(frames: [&[u8]; 4]) -> Result<[u8; OUTPUT_LEN]> {
     let mut hash = Sha384::new();
     hash.update(GREETING);
     for frame in frames {
-        ensure!(frame.len() >= 4, "truncated SRP frame header");
-        let length = u32::from_be_bytes(frame[..4].try_into()?) as usize;
-        ensure!(
-            (1..=SRP_DICTIONARY_LIMIT).contains(&length) && frame.len() - 4 == length,
-            "invalid SRP frame length"
-        );
+        frame_body(frame)?;
         hash.update(frame);
     }
     Ok(hash.finalize().into())
@@ -158,6 +208,31 @@ mod tests {
 
     fn bytes(value: &Value) -> Vec<u8> {
         hex::decode(value.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn classifies_mutual_opt_in_and_rejects_invalid_extension_fields() {
+        let vectors = vectors();
+        for case in vectors["srp_selection"].as_array().unwrap() {
+            let mut frames: [Vec<u8>; 4] =
+                std::array::from_fn(|i| bytes(&vectors["transcript"]["frames"][i]));
+            for (index, replacement) in case["replacements"].as_object().unwrap() {
+                frames[index.parse::<usize>().unwrap()] = bytes(replacement);
+            }
+            let mode = match case["mode"].as_str().unwrap() {
+                "prefer" => EnabledMode::Prefer,
+                "required" => EnabledMode::Required,
+                _ => panic!("unknown mode"),
+            };
+            let result =
+                classify_srp_selection(mode, std::array::from_fn(|i| frames[i].as_slice()));
+            match case["expect"].as_str().unwrap() {
+                "reject" => assert!(result.is_err(), "{case}"),
+                "legacy" => assert_eq!(result.unwrap(), SrpSelection::Legacy, "{case}"),
+                "hybrid" => assert_eq!(result.unwrap(), SrpSelection::Hybrid, "{case}"),
+                _ => panic!("unknown expectation"),
+            }
+        }
     }
 
     #[test]

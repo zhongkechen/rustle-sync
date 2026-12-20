@@ -9,6 +9,8 @@ from hashlib import sha384
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from .codec import decode
+
 
 GREETING = b"RESSN\0"
 SRP_DICTIONARY_LIMIT = 4096
@@ -19,6 +21,53 @@ _LABEL = b"rustle-sync/pq1/tls13/"
 class Purpose(Enum):
     SHARE = b"share"
     INVITE = b"invite"
+
+
+class EnabledMode(Enum):
+    PREFER = "prefer"
+    REQUIRED = "required"
+
+
+class SrpSelection(Enum):
+    LEGACY = "legacy"
+    HYBRID = "hybrid"
+
+
+def _frame_body(frame):
+    if len(frame) < 4:
+        raise ValueError("truncated SRP frame header")
+    size = int.from_bytes(frame[:4], "big")
+    if not 0 < size <= SRP_DICTIONARY_LIMIT or size != len(frame) - 4:
+        raise ValueError("invalid SRP frame length")
+    return frame[4:]
+
+
+def classify_srp_selection(mode: EnabledMode, opening, offer,
+                           initiator_proof, responder_proof) -> SrpSelection:
+    """Validate the extension placement and mutual opt-in, before tunnel admission.
+
+    This is only for enabled SRP paths. The caller still validates the SRP
+    fields and proofs and must close on any error after selection, never
+    falling back to a legacy cipher. It must not use this for new share
+    protocols or to decide provider capability.
+    """
+    if not isinstance(mode, EnabledMode):
+        raise ValueError("expected an enabled SRP policy")
+    selected = []
+    for index, frame in enumerate((opening, offer, initiator_proof, responder_proof)):
+        fields = decode(_frame_body(frame), strict_numbers=True)
+        if not isinstance(fields, dict):
+            raise ValueError("expected SRP dictionary")
+        present = b"rs_pq" in fields
+        if present and (index > 1 or fields[b"rs_pq"] != 1):
+            raise ValueError("invalid SRP upgrade field")
+        selected.append(present)
+    offered, echoed = selected[:2]
+    if echoed and not offered:
+        raise ValueError("unsolicited SRP upgrade selection")
+    if not echoed and mode is EnabledMode.REQUIRED:
+        raise ValueError("required SRP upgrade not selected")
+    return SrpSelection.HYBRID if echoed else SrpSelection.LEGACY
 
 
 class PskSelection(Enum):
@@ -89,11 +138,7 @@ def transcript_digest(opening, offer, initiator_proof, responder_proof):
     """Hash the actual length-prefixed bytes, not re-encoded dictionaries."""
     digest = sha384(GREETING)
     for frame in (opening, offer, initiator_proof, responder_proof):
-        if len(frame) < 4:
-            raise ValueError("truncated SRP frame header")
-        size = int.from_bytes(frame[:4], "big")
-        if not 0 < size <= SRP_DICTIONARY_LIMIT or size != len(frame) - 4:
-            raise ValueError("invalid SRP frame length")
+        _frame_body(frame)
         digest.update(frame)
     return digest.digest()
 
