@@ -168,8 +168,9 @@ def lan_discovery_contract(target, peer, timeout):
 
 
 def filesystem_contract(target, peer, timeout):
-    # Exercise the checked-in text format as a user would, before the daemon scans.
-    rules = b"# Black-box fixture\n*.tmp\n!keep.tmp\n"
+    # Exercise only the target's rules. Some receivers exclude *.tmp by
+    # default, which would hide the target's successful exception.
+    rules = b"# Black-box fixture\n*.ignore-fixture\n!keep.ignore-fixture\n"
     ignore = target.share / ".sync" / "IgnoreList"
     ignore.parent.mkdir()
     ignore.write_bytes(rules)
@@ -182,15 +183,15 @@ def filesystem_contract(target, peer, timeout):
     route = f"folders/{quote(str(receiver['id']), safe='')}"
     (target.share / "nested").mkdir(exist_ok=True)
 
-    write(target, "nested/exclude.tmp", b"local file to exclude\n")
-    write(target, "nested/keep.tmp", b"exception to ignore rule\n")
+    write(target, "nested/exclude.ignore-fixture", b"local file to exclude\n")
+    write(target, "nested/keep.ignore-fixture", b"exception to ignore rule\n")
     wait_for("peer to receive the exception to the ignore rule", timeout,
-             lambda: _contains(peer.share / "nested/keep.tmp", b"exception to ignore rule\n"))
-    require(not (peer.share / "nested/exclude.tmp").exists(), "Ignored file was synchronized")
+             lambda: _contains(peer.share / "nested/keep.ignore-fixture", b"exception to ignore rule\n"))
+    require(not (peer.share / "nested/exclude.ignore-fixture").exists(), "Ignored file was synchronized")
     files = target.http("GET", f"{route}/files").get("files", [])
-    require(any(f.get("path") == "nested/keep.tmp" and f.get("size") == len(b"exception to ignore rule\n")
+    require(any(f.get("path") == "nested/keep.ignore-fixture" and f.get("size") == len(b"exception to ignore rule\n")
                 for f in files), "HTTP file index omitted the expected path or size")
-    require(not any(f.get("path") == "nested/exclude.tmp" for f in files),
+    require(not any(f.get("path") == "nested/exclude.ignore-fixture" for f in files),
             "Ignored file is present in the HTTP index")
 
     active = target.share / "nested/history.txt"
@@ -217,7 +218,7 @@ def filesystem_contract(target, peer, timeout):
     target.start(timeout)
     wait_for("archive to remain visible after restart", timeout, archived_version)
     require(ignore.read_bytes() == rules, "Restart changed the user-managed ignore file")
-    require(not (peer.share / "nested/exclude.tmp").exists(), "Ignored file escaped after restart")
+    require(not (peer.share / "nested/exclude.ignore-fixture").exists(), "Ignored file escaped after restart")
     require(active.read_bytes() == b"replacement remote content\n", "Restart changed active file")
     archived_id = quote(str(archived_version()), safe="")
     target.http("POST", f"{route}/archive/{archived_id}/restore", {"replace": True})
