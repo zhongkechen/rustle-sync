@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Read-only leaf evidence for interrupted snapshot installation on Linux."""
 from dataclasses import dataclass
+from enum import Enum
 from hashlib import sha256
 import os
 import stat
@@ -115,4 +116,77 @@ def reconcile_observed_path(*, phase, before, after, observed):
     return reconcile_install_path(
         phase=phase, proves_before=observed is not None and observed == before,
         proves_after=observed is not None and observed == after,
+    )
+
+
+class RecoveryAction(Enum):
+    UNFINISHED = "unfinished"
+    VERIFY_RESULT = "verify_result"
+    COMPLETE = "complete"
+    BLOCK = "block"
+
+
+@dataclass(frozen=True)
+class PathCheckpoint:
+    """Per-path recovery evidence, scoped by the caller to a locked plan.
+
+    The expected result is known before installation. The observed result is
+    recorded only after syncing the completed operation and parent directory.
+    This component validates/classifies records; it does not persist them.
+    """
+
+    operation: str
+    expected_digest: bytes | None
+    before: Regular | str
+    phase: str
+    result: Regular | str | None = None
+
+    def __post_init__(self):
+        if not (self.operation == "replace" and type(self.expected_digest) is bytes
+                and len(self.expected_digest) == 32
+                or self.operation == "delete" and self.expected_digest is None):
+            raise ValueError("invalid expected result")
+        if not _known_observation(self.before):
+            raise ValueError("invalid before observation")
+        if self.phase not in ("planned", "complete", "blocked"):
+            raise ValueError("invalid installation phase")
+        if (self.result is not None and
+                (not _known_observation(self.result) or not self._matches_expected(self.result))):
+            raise ValueError("invalid recorded result")
+        if (self.phase == "planned" and self.result is not None
+                or self.phase == "complete" and self.result is None):
+            raise ValueError("invalid phase/result combination")
+
+    def _matches_expected(self, observed):
+        if self.operation == "delete":
+            return observed == ABSENT
+        return isinstance(observed, Regular) and observed.digest == self.expected_digest
+
+    def recover(self, observed) -> RecoveryAction:
+        """Classify under the share lock; no result alone authorizes a write.
+
+        A matching digest after interruption is evidence to verify, not a
+        completed checkpoint. The caller must verify the required metadata,
+        sync the result/parent, and record the exact observation first.
+        """
+        if self.phase == "blocked" or not _known_observation(observed):
+            return RecoveryAction.BLOCK
+        if self.phase == "complete":
+            return RecoveryAction.COMPLETE if observed == self.result else RecoveryAction.BLOCK
+        # Same bytes can still require metadata changes. The old fingerprint
+        # proves an unfinished operation, even if its digest already matches.
+        if observed == self.before:
+            return RecoveryAction.UNFINISHED
+        if self._matches_expected(observed):
+            return RecoveryAction.VERIFY_RESULT
+        return RecoveryAction.BLOCK
+
+
+def _known_observation(observed):
+    return observed == ABSENT or (
+        isinstance(observed, Regular) and type(observed.digest) is bytes
+        and len(observed.digest) == 32 and type(observed.fingerprint) is tuple
+        and len(observed.fingerprint) == 6
+        and all(type(field) is int and -(1 << 127) <= field < (1 << 127)
+                for field in observed.fingerprint)
     )

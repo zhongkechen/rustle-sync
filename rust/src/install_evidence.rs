@@ -164,6 +164,87 @@ pub fn reconcile_observed_path(
     )
 }
 
+/// The desired effect of an operation, known before filesystem mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedResult {
+    Replace([u8; 32]),
+    Delete,
+}
+
+impl ExpectedResult {
+    fn matches(&self, observed: &Observation) -> bool {
+        match (self, observed) {
+            (Self::Delete, Observation::Absent) => true,
+            (Self::Replace(expected), Observation::Regular { digest, .. }) => expected == digest,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Unfinished,
+    VerifyResult,
+    Complete,
+    Block,
+}
+
+/// Per-path evidence, scoped by the caller to a locked plan. Expected and
+/// observed effects are separate: only the latter is recorded after syncing
+/// the resulting file and parent directory. This does not persist a record.
+pub struct PathCheckpoint {
+    expected: ExpectedResult,
+    before: Observation,
+    phase: InstallPhase,
+    result: Option<Observation>,
+}
+
+impl PathCheckpoint {
+    pub fn new(
+        expected: ExpectedResult,
+        before: Observation,
+        phase: InstallPhase,
+        result: Option<Observation>,
+    ) -> Result<Self, &'static str> {
+        if result.as_ref().is_some_and(|r| !expected.matches(r)) {
+            return Err("invalid recorded result");
+        }
+        if (phase == InstallPhase::Planned && result.is_some())
+            || (phase == InstallPhase::Complete && result.is_none())
+        {
+            return Err("invalid phase/result combination");
+        }
+        Ok(Self {
+            expected,
+            before,
+            phase,
+            result,
+        })
+    }
+
+    /// Classify under the share lock. A result matching the expected digest
+    /// after interruption still requires metadata verification, fsync and
+    /// a durable record; it is not by itself a completed checkpoint.
+    pub fn recover(&self, observed: Option<&Observation>) -> RecoveryAction {
+        let Some(observed) = observed else {
+            return RecoveryAction::Block;
+        };
+        match self.phase {
+            InstallPhase::Blocked => RecoveryAction::Block,
+            InstallPhase::Complete if self.result.as_ref() == Some(observed) => {
+                RecoveryAction::Complete
+            }
+            InstallPhase::Complete => RecoveryAction::Block,
+            // Same bytes can still require metadata changes.
+            InstallPhase::Planned if &self.before == observed => RecoveryAction::Unfinished,
+            InstallPhase::Planned if self.expected.matches(observed) => {
+                RecoveryAction::VerifyResult
+            }
+            InstallPhase::Planned => RecoveryAction::Block,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +336,107 @@ mod tests {
         });
         assert!(evidence.is_none());
         assert_eq!(fs::read(path.join("parent/leaf")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn expected_and_observed_checkpoint_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("leaf");
+        let parent = File::open(temp.path()).unwrap();
+        let observe = || observe_regular_leaf(&parent, OsStr::new("leaf"), 16);
+        fs::write(&path, b"old").unwrap();
+        let before = observe().unwrap();
+        let expected = ExpectedResult::Replace(Sha256::digest(b"next").into());
+        let planned = PathCheckpoint::new(
+            expected.clone(),
+            before.clone(),
+            InstallPhase::Planned,
+            None,
+        )
+        .unwrap();
+        assert_eq!(planned.recover(Some(&before)), RecoveryAction::Unfinished);
+        assert_eq!(planned.recover(None), RecoveryAction::Block);
+        assert_eq!(
+            planned.recover(Some(&Observation::Absent)),
+            RecoveryAction::Block
+        );
+        let same = PathCheckpoint::new(
+            ExpectedResult::Replace(Sha256::digest(b"old").into()),
+            before.clone(),
+            InstallPhase::Planned,
+            None,
+        )
+        .unwrap();
+        assert_eq!(same.recover(Some(&before)), RecoveryAction::Unfinished);
+
+        fs::write(&path, b"next").unwrap();
+        let result = observe().unwrap();
+        assert_eq!(planned.recover(Some(&result)), RecoveryAction::VerifyResult);
+        let complete = PathCheckpoint::new(
+            expected.clone(),
+            before.clone(),
+            InstallPhase::Complete,
+            Some(result.clone()),
+        )
+        .unwrap();
+        assert_eq!(complete.recover(Some(&result)), RecoveryAction::Complete);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let modified = observe().unwrap();
+        assert!(expected.matches(&modified));
+        assert_eq!(complete.recover(Some(&modified)), RecoveryAction::Block);
+        let blocked = PathCheckpoint::new(
+            expected.clone(),
+            before.clone(),
+            InstallPhase::Blocked,
+            Some(result.clone()),
+        )
+        .unwrap();
+        assert_eq!(blocked.recover(Some(&result)), RecoveryAction::Block);
+
+        let delete = PathCheckpoint::new(
+            ExpectedResult::Delete,
+            modified.clone(),
+            InstallPhase::Planned,
+            None,
+        )
+        .unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            delete.recover(observe().as_ref()),
+            RecoveryAction::VerifyResult
+        );
+        let deleted = PathCheckpoint::new(
+            ExpectedResult::Delete,
+            modified,
+            InstallPhase::Complete,
+            Some(Observation::Absent),
+        )
+        .unwrap();
+        assert_eq!(
+            deleted.recover(observe().as_ref()),
+            RecoveryAction::Complete
+        );
+        fs::write(&path, b"next").unwrap();
+        assert_eq!(deleted.recover(observe().as_ref()), RecoveryAction::Block);
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+
+        for (expected, phase, result) in [
+            (expected.clone(), InstallPhase::Complete, None),
+            (
+                expected.clone(),
+                InstallPhase::Planned,
+                Some(result.clone()),
+            ),
+            (
+                expected.clone(),
+                InstallPhase::Complete,
+                Some(before.clone()),
+            ),
+            (expected, InstallPhase::Complete, Some(Observation::Absent)),
+            (ExpectedResult::Delete, InstallPhase::Complete, Some(result)),
+        ] {
+            assert!(PathCheckpoint::new(expected, before.clone(), phase, result).is_err());
+        }
     }
 }
