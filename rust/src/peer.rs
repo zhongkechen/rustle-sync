@@ -25,6 +25,7 @@ const MAX_PACKETS_PER_DISPATCH: usize = 128;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
 const OFFER_PAGE: usize = 128;
+const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OFFER_WINDOW: usize = OFFER_PAGE * 2;
 const MAX_PENDING_OFFERS: usize = FILE_PAGE * 8;
 const MAX_PENDING_OFFER_BYTES: usize = MAX_RECORD * 8;
@@ -926,7 +927,7 @@ impl Session {
             }
             offers.push(entry.clone());
         }
-        self.send_offers(channel, &offers, pending)
+        self.send_offers(channel, local.root(), &offers, pending)
     }
 
     fn file_error(&self, error: anyhow::Error) -> Result<()> {
@@ -991,7 +992,7 @@ impl Session {
             .map(|(path, _)| path.clone())
             .collect();
         let offers: Vec<_> = tree.entries.values().cloned().collect();
-        self.send_offers(channel, &offers, pending)?;
+        self.send_offers(channel, tree.root(), &offers, pending)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let remote = self.snapshot()?;
@@ -1008,7 +1009,7 @@ impl Session {
                 Instant::now() < deadline,
                 "remote peer did not commit the signed changes"
             );
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(OFFER_POLL_INTERVAL);
         }
     }
 
@@ -1135,11 +1136,20 @@ impl Session {
 
     fn send_offers(
         &mut self,
-        channel: ChannelId,
+        mut channel: ChannelId,
+        local_root: &[u8],
         offers: &[Value],
         pending: HashSet<RelativePath>,
     ) -> Result<()> {
-        let mut windows = offers.chunks(OFFER_WINDOW).peekable();
+        // Some peers consume only the first files message on a state channel.
+        // A one-shot publisher cannot rely on a later reconciliation pass, so
+        // confirm each page and open a new channel for the next one.
+        let window_size = if self.strict {
+            OFFER_PAGE
+        } else {
+            OFFER_WINDOW
+        };
+        let mut windows = offers.chunks(window_size).peekable();
         while let Some(window) = windows.next() {
             self.check_active()?;
             let paths = window
@@ -1161,14 +1171,19 @@ impl Session {
             // signed snapshot as the fence for an intermediate offer window:
             // a control-channel reply alone doesn't prove the receiver has
             // finished processing offers (it can reply during a download).
-            if windows.peek().is_some() && !self.confirm_offer_window(window, &paths, &pending)? {
+            if windows.peek().is_none() {
+                break;
+            }
+            if self.strict {
                 self.close(channel)?;
                 ensure!(
-                    !self.strict,
+                    self.confirm_offer_window(window, &paths, &pending)?,
                     "remote peer did not commit the signed changes"
                 );
+                channel = self.open_state(local_root)?.0;
+            } else if !self.confirm_offer_window(window, &paths, &pending)? {
                 // Daemon sync can reconcile again on its next pass.
-                return Ok(());
+                break;
             }
         }
         self.close(channel)
@@ -1217,6 +1232,12 @@ impl Session {
         let wait = if self.strict { 20 } else { 2 };
         let idle = Duration::from_secs(wait);
         let mut deadline = Instant::now() + idle;
+        // A metadata-only page has no file request to pace the next query.
+        // Some peers close an immediate state probe while applying the page.
+        // Count the first poll interval against the existing idle budget.
+        if self.strict && paths.iter().all(|path| !pending.contains(path)) {
+            std::thread::sleep(OFFER_POLL_INTERVAL);
+        }
         let mut best = 0;
         loop {
             self.check_active()?;
@@ -1253,7 +1274,7 @@ impl Session {
             if !self.strict {
                 self.apply_offers()?;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(OFFER_POLL_INTERVAL);
         }
     }
 
