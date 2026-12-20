@@ -48,6 +48,26 @@ class FeatureRunnerTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     test_manifest_pages.manifest_index_ready(receiver, "fixture", 1)
 
+    def test_signed_history_poll_retries_a_busy_index_but_requires_exact_states(self):
+        matches = test_manifest_pages.signed_history_matches
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            with closing(sqlite3.connect(node.state / "rustle-sync.sqlite3")) as writer:
+                writer.executescript("""
+                    PRAGMA user_version=1;
+                    CREATE TABLE files (folder TEXT, path BLOB, entry BLOB);
+                """)
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("INSERT INTO files VALUES (?, ?, ?)",
+                               ("share", b"gone", encode({b"main": {b"state": 2}})))
+                self.assertFalse(matches(node, "share", {}))
+                writer.commit()
+                self.assertFalse(matches(node, "share", {"gone": 1}))
+                self.assertTrue(matches(node, "share", {"gone": 2}))
+                writer.execute("DROP TABLE files")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+                    matches(node, "share", {})
+
     def test_optimized_runner_never_executes_or_writes_a_report(self):
         env = os.environ.copy()
         env.pop("PYTHONOPTIMIZE", None)
