@@ -20,7 +20,7 @@ DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
     from client_adapters import AdapterHTTPError, PeerAdapter, PeerSpec, TargetAdapter
     from rustle_adapter import RustleAdapter
-    from disk_contract import data, decode, encode
+    from disk_contract import data, decode, encode, stopped_data
     from fixtures import DaemonTestCase
     import run as runner
     from run import main
@@ -30,6 +30,32 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            path = node.state / "rustle-sync.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    PRAGMA journal_mode=DELETE;
+                    PRAGMA user_version=1;
+                    CREATE TABLE sample(value);
+                    INSERT INTO sample VALUES (42);
+                """)
+            # Spill dirty pages, then exit without SQLite cleaning up.
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("PRAGMA cache_size=3; PRAGMA cache_spill=ON; BEGIN IMMEDIATE; UPDATE sample SET value=0;")
+db.executemany("INSERT INTO sample VALUES (zeroblob(4096))", [()] * 64)
+os._exit(0)
+""", str(path)], check=True, timeout=10)
+            before = {f.name: f.read_bytes() for f in node.state.iterdir()}
+            self.assertIn(path.name + "-journal", before)
+            with self.assertRaises(sqlite3.OperationalError):
+                data(node, "SELECT value FROM sample")
+            self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
+            self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
+
     def test_manifest_poll_does_not_fail_on_a_transient_database_lock(self):
         with TemporaryDirectory() as tmp:
             receiver = SimpleNamespace(state=Path(tmp))
