@@ -10,6 +10,8 @@ import re
 import stat
 from typing import Sequence
 
+from .encrypted_objects import MAX_PIECE, _TAG_SIZE, ObjectKind, open_piece
+
 
 def _generation(selector: bytes) -> str:
     if re.fullmatch(rb"[0-9a-f]{64}\n", selector) is None:
@@ -199,6 +201,32 @@ def verify_selected_generation(
                 with _regular_file(digest.hex(), block_dir) as stream:
                     _verify_ciphertext_stream(stream, length, digest)
         _require_current(recovery, generation)
+
+
+def open_selected_piece(
+    share_root: Path, generation: bytes, read_secret: bytes, share_id: bytes,
+    kind: ObjectKind, version: bytes, index: int, length: int, digest: bytes,
+) -> bytes:
+    """Read and authenticate one actual recovery block before returning plaintext.
+
+    The caller has authenticated the selected index and inventory, verified
+    completeness, and authorized reading with a reader or writer key. This
+    consumes the same bounded bytes that are checked, not a reopened block.
+    No output is installed. Keep the replica stopped and stage any eventual
+    installation until all pieces and decrypted paths have been validated.
+    """
+    if not isinstance(generation, bytes) or len(generation) != 32:
+        raise ValueError("Invalid recovery generation ID")
+    _validate_reference(length, digest)
+    if length > MAX_PIECE:
+        raise ValueError("invalid object piece length")
+    with _recovery_directory(share_root) as (recovery, directory, _, _):
+        _require_current(recovery, generation)
+        with _regular_file(digest.hex(), directory("blocks", recovery)) as stream:
+            ciphertext = _read_bounded(stream, length + _TAG_SIZE)
+        plaintext = open_piece(read_secret, share_id, kind, version, index, length, ciphertext, digest)
+        _require_current(recovery, generation)
+        return plaintext
 
 
 def publish_recovery_generation(

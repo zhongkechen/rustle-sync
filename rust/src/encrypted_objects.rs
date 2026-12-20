@@ -13,8 +13,8 @@ use openssl::{
 };
 use sha2::{Digest, Sha256};
 
-const MAX_PIECE: usize = 1 << 20;
-const TAG_SIZE: usize = 16;
+pub(crate) const MAX_PIECE: usize = 1 << 20;
+pub(crate) const TAG_SIZE: usize = 16;
 type Bytes32 = [u8; 32];
 
 #[derive(Copy, Clone)]

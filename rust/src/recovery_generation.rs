@@ -2,6 +2,7 @@
 
 //! Read the selected offline v5 recovery index without trusting its content.
 
+use crate::encrypted_objects::{open_piece, ObjectKind, PieceRef, MAX_PIECE, TAG_SIZE};
 use anyhow::{ensure, Result};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
@@ -273,6 +274,34 @@ pub fn verify_selected_generation(
     require_current(&recovery, Some(id))
 }
 
+/// Authenticate the bounded bytes actually consumed, without reopening a block.
+/// The caller has authenticated and authorized the selected inventory and
+/// verified completeness. No output is installed. Keep the replica stopped;
+/// stage eventual installation until every piece and path has been validated.
+#[allow(dead_code)]
+pub(crate) fn open_selected_piece(
+    share_root: &Path,
+    id: &[u8; 32],
+    read_secret: &[u8; 32],
+    share_id: &[u8; 32],
+    kind: ObjectKind,
+    version: &[u8; 32],
+    reference: &PieceRef<'_>,
+) -> Result<Vec<u8>> {
+    ensure!(reference.length <= MAX_PIECE, "invalid object piece length");
+    let recovery = recovery_directory(share_root)?;
+    require_current(&recovery, Some(id))?;
+    let blocks = directory(&recovery, "blocks")?;
+    let ciphertext = file(
+        &blocks,
+        &hex::encode(reference.digest),
+        (reference.length + TAG_SIZE) as u64,
+    )?;
+    let plaintext = open_piece(read_secret, share_id, kind, version, reference, &ciphertext)?;
+    require_current(&recovery, Some(id))?;
+    Ok(plaintext)
+}
+
 fn replace_selector(
     recovery: &OwnedFd,
     temporary: &str,
@@ -348,6 +377,66 @@ pub fn publish_recovery_generation(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn selected_piece_authenticates_actual_bytes() -> Result<()> {
+        use crate::encrypted_objects::{replica_membership, ObjectSealer};
+        let root = tempfile::tempdir()?;
+        let recovery = root.path().join(".sync/Recovery");
+        let blocks = recovery.join("blocks");
+        fs::create_dir_all(&blocks)?;
+        let id = [b'g'; 32];
+        let current = recovery.join("CURRENT");
+        let selector = format!("{}\n", hex::encode(id));
+        fs::write(&current, &selector)?;
+        let key = [b'k'; 32];
+        let share = [b's'; 32];
+        let mut sealer = ObjectSealer::new(&key, share, ObjectKind::Content)?;
+        let ciphertext = sealer.seal_next(b"fixture")?;
+        let digest = Sha256::digest(&ciphertext).into();
+        let block = blocks.join(hex::encode(digest));
+        fs::write(&block, &ciphertext)?;
+        let read = |secret: &[u8; 32], index, length, digest: &[u8; 32]| {
+            open_selected_piece(
+                root.path(),
+                &id,
+                secret,
+                &share,
+                ObjectKind::Content,
+                sealer.version(),
+                &PieceRef {
+                    index,
+                    length,
+                    digest,
+                },
+            )
+        };
+        assert_eq!(read(&key, 0, 7, &digest)?, b"fixture");
+        assert!(read(&replica_membership(&key, &share)?, 0, 7, &digest).is_err());
+        assert!(read(&key, 1, 7, &digest).is_err());
+        assert!(read(&key, 0, 6, &digest).is_err());
+        assert!(read(&key, 0, MAX_PIECE + 1, &digest).is_err());
+        let mut tamper = ciphertext.clone();
+        tamper[0] ^= 1;
+        fs::write(&block, &tamper)?;
+        assert!(read(&key, 0, 7, &digest).is_err());
+        let bad_digest = Sha256::digest(&tamper).into();
+        let bad_path = blocks.join(hex::encode(bad_digest));
+        fs::write(&bad_path, &tamper)?;
+        assert!(read(&key, 0, 7, &bad_digest).is_err());
+        fs::write(&block, [&ciphertext[..], b"x"].concat())?;
+        assert!(read(&key, 0, 7, &digest).is_err());
+        fs::remove_file(&block)?;
+        assert!(read(&key, 0, 7, &digest).is_err());
+        symlink(&bad_path, &block)?;
+        assert!(read(&key, 0, 7, &digest).is_err());
+        fs::remove_file(&block)?;
+        fs::write(&block, &ciphertext)?;
+        fs::write(&current, format!("{}\n", "0".repeat(64)))?;
+        assert!(read(&key, 0, 7, &digest).is_err());
+        assert_eq!(fs::read(&block)?, ciphertext);
+        Ok(())
+    }
 
     #[test]
     fn stage_index_keeps_current_and_refuses_replacement() -> Result<()> {

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from rustle_sync import recovery_generation
 from rustle_sync.recovery_generation import (
+    open_selected_piece,
     publish_recovery_generation,
     selected_index,
     stage_ciphertext_block,
@@ -21,6 +22,66 @@ from rustle_sync.recovery_generation import (
 
 
 class RecoveryGenerationTests(unittest.TestCase):
+    def test_selected_piece_authenticates_actual_bytes(self):
+        from rustle_sync.encrypted_objects import ObjectKind, ObjectSealer, MAX_PIECE, replica_membership
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            blocks = recovery / "blocks"
+            blocks.mkdir(parents=True)
+            generation = b"g" * 32
+            current = recovery / "CURRENT"
+            selector = generation.hex().encode("ascii") + b"\n"
+            current.write_bytes(selector)
+            key, share = b"k" * 32, b"s" * 32
+            sealer = ObjectSealer(key, share, ObjectKind.CONTENT)
+            ciphertext = sealer.seal_next(b"fixture")
+            digest = sha256(ciphertext).digest()
+            block = blocks / digest.hex()
+            block.write_bytes(ciphertext)
+
+            def read(secret=key, index=0, length=7, expected=digest):
+                return open_selected_piece(root, generation, secret, share,
+                                           ObjectKind.CONTENT, sealer.version, index, length, expected)
+
+            self.assertEqual(read(), b"fixture")
+            for options in ({"secret": replica_membership(key, share)}, {"index": 1}, {"length": 6},
+                            {"length": MAX_PIECE + 1}):
+                with self.assertRaises(ValueError):
+                    read(**options)
+            tamper = bytes([ciphertext[0] ^ 1]) + ciphertext[1:]
+            block.write_bytes(tamper)
+            with self.assertRaises(ValueError):
+                read()
+            bad_digest = sha256(tamper).digest()
+            (blocks / bad_digest.hex()).write_bytes(tamper)
+            with self.assertRaises(ValueError):
+                read(expected=bad_digest)
+            block.write_bytes(ciphertext + b"x")
+            with self.assertRaises(ValueError):
+                read()
+            block.unlink()
+            with self.assertRaises(FileNotFoundError):
+                read()
+            block.symlink_to(blocks / bad_digest.hex())
+            with self.assertRaises(OSError):
+                read()
+            block.unlink()
+            block.write_bytes(ciphertext)
+            decrypt = recovery_generation.open_piece
+
+            def drift(*args):
+                result = decrypt(*args)
+                current.write_bytes(b"0" * 64 + b"\n")
+                return result
+
+            with patch.object(recovery_generation, "open_piece", side_effect=drift):
+                with self.assertRaisesRegex(ValueError, "selector changed"):
+                    read()
+            self.assertEqual(block.read_bytes(), ciphertext)
+            with self.assertRaises(ValueError):
+                read()
+
     def test_stage_index_keeps_current_and_refuses_replacement(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
