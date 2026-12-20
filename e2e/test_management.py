@@ -16,6 +16,43 @@ from profiles import requires_version
 
 
 class ManagementTests(DaemonTestCase):
+    @requires_version("v2", feature="management")
+    def test_new_peer_ids_use_standard_prefix_and_existing_identity_is_preserved(self):
+        identities = set()
+        for i in range(3):
+            with self.subTest(volume=i):
+                node = self.start_node(f"peer-id-{i}")
+                db_path = node.state / "rustle-sync.sqlite3"
+
+                def persisted():
+                    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                        row = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchone()
+                    return json.loads(row[0])
+
+                try:
+                    peer_id = node.http("GET", "client")["peerid"]
+                    self.assertRegex(peer_id, r"^20[0-9a-f]{38}$")
+                    self.assertNotIn(peer_id, identities)
+                    identities.add(peer_id)
+                    self.assertEqual(persisted(), peer_id)
+                finally:
+                    node.stop()
+                node.start(10)
+                try:
+                    self.assertEqual(node.http("GET", "client")["peerid"], peer_id)
+                    self.assertEqual(persisted(), peer_id)
+                finally:
+                    node.stop()
+
+        # Seed a historical ID in this disposable, stopped volume. New-ID
+        # generation must not rewrite it or normalize its first byte.
+        old = "1f" + "a5" * 19
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE settings SET value=? WHERE name='peer_id'", (json.dumps(old),))
+        node.start(10)
+        self.assertEqual(node.http("GET", "client")["peerid"], old)
+        self.assertEqual(persisted(), old)
+
     @requires_version("rustle", feature="management")
     def test_receive_directory_prompt_setting_is_shared_and_persistent(self):
         node = self.start_node("receive-directory-prefs")

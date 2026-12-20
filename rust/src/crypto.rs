@@ -24,6 +24,13 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
     random
 }
 
+/// Generate a new daemon or direct-client peer ID, not a share key or DHT ID.
+pub(crate) fn generate_peer_id() -> [u8; 20] {
+    let mut id = random::<20>();
+    id[0] = 0x20;
+    id
+}
+
 pub(crate) fn sha1(parts: &[&[u8]]) -> [u8; 20] {
     let mut digest = Sha1::new();
     for part in parts {

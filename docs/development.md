@@ -128,7 +128,11 @@ with an A/B share's binary password and canonical Base32 share ID, checks
 both DHE-PSK AES-GCM suites, fragmented ClientHello, unknown/wrong credentials,
 paused shares and wrong-share credentials, then publishes signed file data
 and verifies the read-only target's disk contents and isolation from another share.
-The real reference-client LAN test remains separate. Existing SRP and advanced
+New daemon and direct-client peer IDs are 20 bytes: byte zero is `0x20`,
+and the remaining 19 bytes are OS-generated randomness. Persisted, imported
+and explicitly supplied 20-byte IDs are preserved even with other prefixes;
+this is a generation rule, not an admission check. DHT node IDs and share
+credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
 certificate TLS use their original dispatch paths. The Python daemon needs
 Python 3.13+ with PSK support for direct standard TLS-PSK; earlier Python
 versions retain SRP and certificate TLS but reject this opening explicitly.

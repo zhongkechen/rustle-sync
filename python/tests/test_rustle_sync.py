@@ -756,11 +756,20 @@ class PeerIdAndCliTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.folder = Path(stack.enter_context(TemporaryDirectory()))
 
+    def test_peer_id_generation_replaces_entire_first_byte(self):
+        from rustle_sync.identity import generate_peer_id
+        raw = bytes([0xff]) + bytes(range(19))
+        with patch("rustle_sync.identity.token_bytes", return_value=raw) as rng:
+            self.assertEqual(generate_peer_id(), bytes([0x20]) + raw[1:])
+        rng.assert_called_once_with(20)
+
     def test_peer_id_persistence_hex_and_raw(self):
         id_file = self.folder / "state" / "peer.id"
         first = load_or_create_peer_id(id_file)
         self.assertEqual(len(first), 20)
+        self.assertEqual(first[0], 0x20)
         self.assertEqual(load_or_create_peer_id(id_file), first)
+        self.assertEqual(Client(ADDRESS, PORT, READ_KEY).peer_id[0], 0x20)
 
         c1 = Client(ADDRESS, PORT, READ_KEY, peer_id_file=id_file)
         c2 = Client(ADDRESS, PORT, READ_KEY, peer_id_file=id_file)
