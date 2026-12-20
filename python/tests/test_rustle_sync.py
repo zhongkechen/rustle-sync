@@ -22,10 +22,10 @@ from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
-from rustle_sync.protocol import open_state
+from rustle_sync.protocol import SubstreamClosed, open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
-from rustle_sync.resume import METADATA_BLOCK_SIZE, download_v2, resume
+from rustle_sync.resume import MAGIC, METADATA_BLOCK_SIZE, PieceStream, download_v2, resume
 from rustle_sync.store import FolderConfig, Store
 from rustle_sync.streams import StreamRules, _getxattr, _setxattr
 from rustle_sync.tree import Tree
@@ -290,6 +290,31 @@ class ClientTests(unittest.TestCase):
         self.assertFalse((stale_dir / "gone.bin").exists())
         self.assertFalse(stale_dir.exists())
         self.assertTrue(keep_local.exists())
+
+    def test_unanswered_file_login_reopens_once_on_the_same_tunnel(self):
+        login = {b"f": b"fixture", b"sig": b"signed entry"}
+        request = MAGIC + codec.frame(login)
+        cases = [
+            ([SubstreamClosed(), request], True, 2, None),
+            ([SubstreamClosed(), SubstreamClosed()], True, 2, SubstreamClosed),
+            ([SubstreamClosed()], False, 1, SubstreamClosed),
+            ([EOFError()], True, 1, EOFError),
+            ([MAGIC[:3], SubstreamClosed()], True, 1, SubstreamClosed),
+            ([MAGIC + codec.frame({b"f": b"different"})], True, 1, ValueError),
+        ]
+        for frames, retry, count, failure in cases:
+            with self.subTest(count=count, failure=failure), patch("rustle_sync.resume.time.sleep"):
+                tunnel = Mock()
+                tunnel.open.side_effect = [b"orig", b"next"]
+                tunnel.substream_buffer.side_effect = lambda _: bytearray()
+                tunnel.append_substream.side_effect = bytearray.extend
+                tunnel.receive.side_effect = frames
+                with self.assertRaises(failure) if failure else nullcontext():
+                    stream = PieceStream(tunnel, login, 1, retry_closed=retry)
+                    self.assertEqual(stream.channel, b"next")
+                self.assertEqual(tunnel.open.call_count, count)
+                self.assertEqual([c.args for c in tunnel.mux.call_args_list[:count]],
+                                 [(3, ch, request) for ch in [b"orig", b"next"][:count]])
 
     def test_pull_auto_selects_v2_and_cleans_stage_for_file_over_v3_threshold(self):
         size = 1200 * 1024 + 5
