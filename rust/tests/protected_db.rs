@@ -242,7 +242,9 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
 
 #[test]
 fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
-    use rustle_sync::protected_object::{open_object, seal_durable, stage_referenced, Purpose};
+    use rustle_sync::protected_object::{
+        open_object, seal_durable, stage_referenced, verify_referenced, Purpose,
+    };
     use std::io::Read;
     let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
         .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;
@@ -291,6 +293,22 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         .success());
     assert_eq!(fs::read(tmp.path().join("python-verified"))?, payload);
     let python_parts = fs::read(tmp.path().join("python-parts"))?;
+    verify_referenced(
+        &objects,
+        &key,
+        Purpose::Transfer,
+        &python_parts,
+        2,
+        payload.len() as u64,
+    )?;
+    for (purpose, limit) in [
+        (Purpose::Archive, payload.len()),
+        (Purpose::Transfer, payload.len() - 1),
+    ] {
+        assert!(
+            verify_referenced(&objects, &key, purpose, &python_parts, 2, limit as u64).is_err()
+        );
+    }
     let mut staged = Vec::new();
     stage_referenced(
         &objects,
@@ -308,9 +326,43 @@ fn rust_and_python_exchange_authenticated_objects() -> Result<()> {
         .join(hex::encode(tail.object_id))
         .join(hex::encode(tail.generation));
     let original_tail = fs::read(&path)?;
+    let mut corrupt = original_tail.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&path, &corrupt)?;
+    assert!(verify_referenced(
+        &objects,
+        &key,
+        Purpose::Transfer,
+        &python_parts,
+        2,
+        payload.len() as u64,
+    )
+    .is_err());
+    assert_eq!(fs::read(&path)?, corrupt);
+    fs::write(&path, &original_tail)?;
     let saved = path.with_extension("saved");
     fs::rename(&path, &saved)?;
+    assert!(verify_referenced(
+        &objects,
+        &key,
+        Purpose::Transfer,
+        &python_parts,
+        2,
+        payload.len() as u64,
+    )
+    .is_err());
+
     std::os::unix::fs::symlink(&saved, &path)?;
+    assert!(verify_referenced(
+        &objects,
+        &key,
+        Purpose::Transfer,
+        &python_parts,
+        2,
+        payload.len() as u64,
+    )
+    .is_err());
+
     assert!(stage_referenced(
         &objects,
         &stage,

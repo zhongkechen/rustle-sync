@@ -5,7 +5,7 @@ import sys
 from io import BytesIO
 from pathlib import Path
 from rustle_sync.protected_object import (
-    decode_reference_record, encode_reference_record, open_object, seal_durable, stage_referenced, Purpose,
+    decode_reference_record, encode_reference_record, open_object, seal_durable, stage_referenced, verify_referenced, Purpose,
 )
 from rustle_sync.volume_key import VolumeKey
 
@@ -34,6 +34,15 @@ with (base / "python-verified").open("rb") as src:
 
 stage = base / "stage"
 ordered = (base / "rust-parts").read_bytes()
+verify_referenced(objects, key, Purpose.ARCHIVE, ordered, max_parts=2, max_bytes=length)
+for purpose, limit in ((Purpose.TRANSFER, length), (Purpose.ARCHIVE, length - 1)):
+    try:
+        verify_referenced(objects, key, purpose, ordered, max_parts=2, max_bytes=limit)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("verified wrong purpose or byte budget")
+
 with stage_referenced(objects, stage, key, Purpose.ARCHIVE, ordered, max_parts=2, max_bytes=length) as reconstructed:
     assert reconstructed.read() == (base / "python-verified").read_bytes()
 try:
@@ -47,8 +56,33 @@ tail_id, tail_generation, _ = decode_reference_record(ordered, 2)[-1]
 tail = objects / tail_id.hex() / tail_generation.hex()
 preserved = tail.with_suffix(".saved")
 original = tail.read_bytes()
+corrupt = original[:-1] + bytes([original[-1] ^ 1])
+tail.write_bytes(corrupt)
+try:
+    verify_referenced(objects, key, Purpose.ARCHIVE, ordered, max_parts=2, max_bytes=length)
+except ValueError:
+    pass
+else:
+    raise AssertionError("verified corrupted final extent")
+assert tail.read_bytes() == corrupt
+tail.write_bytes(original)
+
 tail.rename(preserved)
+try:
+    verify_referenced(objects, key, Purpose.ARCHIVE, ordered, max_parts=2, max_bytes=length)
+except OSError:
+    pass
+else:
+    raise AssertionError("verified missing final extent")
+
 tail.symlink_to(preserved)
+try:
+    verify_referenced(objects, key, Purpose.ARCHIVE, ordered, max_parts=2, max_bytes=length)
+except OSError:
+    pass
+else:
+    raise AssertionError("verified symlink replacing final extent")
+
 try:
     stage_referenced(objects, stage, key, Purpose.ARCHIVE, ordered, max_parts=2, max_bytes=length)
 except OSError:

@@ -193,6 +193,50 @@ def decode_reference_record(raw: bytes, max_parts: int):
     return decode_parts(raw[8:-1], max_parts)
 
 
+def _bounded_parts(record, max_parts, max_bytes):
+    parts = decode_reference_record(record, max_parts)
+    if sum(length for _, _, length in parts) > max_bytes:
+        raise ValueError("Protected object total exceeds its limit")
+    return parts
+
+
+def _read_referenced(objects, output, key, purpose, parts):
+    from stat import S_ISREG
+
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    root = os.open(objects, directory_flags)
+    try:
+        for object_id, generation, length in parts:
+            parent = os.open(object_id.hex(), directory_flags, dir_fd=root)
+            try:
+                fd = os.open(generation.hex(), leaf_flags, dir_fd=parent)
+                with os.fdopen(fd, "rb") as source:
+                    if not S_ISREG(os.fstat(source.fileno()).st_mode):
+                        raise ValueError("Protected generation is not a regular file")
+                    open_object(source, output, key, purpose, object_id, generation, length)
+            finally:
+                os.close(parent)
+    finally:
+        os.close(root)
+
+
+class _Discard:
+    def write(self, data):
+        return len(data)
+
+
+def verify_referenced(objects, key, purpose, record, *, max_parts, max_bytes):
+    """Authenticate every referenced extent without staging any plaintext.
+
+    The caller holds the volume lock and supplies an already validated owner
+    reference and object store. This verifies bytes only, not ownership or
+    eligibility for collection; it never modifies the object store.
+    """
+    parts = _bounded_parts(record, max_parts, max_bytes)
+    _read_referenced(objects, _Discard(), key, purpose, parts)
+
+
 def stage_referenced(
         objects, destination_directory, key, purpose, record, *, max_parts, max_bytes):
     """Return a private, rewound file only after authenticating every extent.
@@ -200,32 +244,14 @@ def stage_referenced(
     Hold the volume lock and pass an already trusted object store and destination
     directory. The temporary plaintext belongs in the destination, never the store.
     """
-    from stat import S_ISREG
     from tempfile import TemporaryFile
 
-    parts = decode_reference_record(record, max_parts)
-    if sum(length for _, _, length in parts) > max_bytes:
-        raise ValueError("Protected object total exceeds its limit")
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    root = os.open(objects, directory_flags)
+    parts = _bounded_parts(record, max_parts, max_bytes)
+    output = TemporaryFile(mode="w+b", dir=destination_directory)
     try:
-        output = TemporaryFile(mode="w+b", dir=destination_directory)
-        try:
-            for object_id, generation, length in parts:
-                parent = os.open(object_id.hex(), directory_flags, dir_fd=root)
-                try:
-                    fd = os.open(generation.hex(), leaf_flags, dir_fd=parent)
-                    with os.fdopen(fd, "rb") as source:
-                        if not S_ISREG(os.fstat(source.fileno()).st_mode):
-                            raise ValueError("Protected generation is not a regular file")
-                        open_object(source, output, key, purpose, object_id, generation, length)
-                finally:
-                    os.close(parent)
-            output.seek(0)
-            return output
-        except BaseException:
-            output.close()
-            raise
-    finally:
-        os.close(root)
+        _read_referenced(objects, output, key, purpose, parts)
+        output.seek(0)
+        return output
+    except BaseException:
+        output.close()
+        raise

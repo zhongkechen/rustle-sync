@@ -293,21 +293,7 @@ pub fn decode_reference_record(raw: &[u8], max_parts: usize) -> Result<Vec<Objec
     decode_parts(body, max_parts)
 }
 
-/// Return a private, rewound file only after authenticating every extent.
-/// Hold the volume lock and pass trusted object-store and destination roots.
-/// The temporary plaintext belongs in the destination, never the store.
-pub fn stage_referenced(
-    objects: &std::path::Path,
-    destination_directory: &std::path::Path,
-    key: &VolumeKey,
-    purpose: Purpose,
-    record: &[u8],
-    max_parts: usize,
-    max_bytes: u64,
-) -> Result<std::fs::File> {
-    use rustix::fs::{open, openat, Mode, OFlags};
-    use std::io::{Seek, SeekFrom};
-
+fn bounded_parts(record: &[u8], max_parts: usize, max_bytes: u64) -> Result<Vec<ObjectPart>> {
     let parts = decode_reference_record(record, max_parts)?;
     let mut remaining = max_bytes;
     for part in &parts {
@@ -315,10 +301,20 @@ pub fn stage_referenced(
             .checked_sub(part.length)
             .context("Protected object total exceeds its limit")?;
     }
+    Ok(parts)
+}
+
+fn read_referenced(
+    objects: &std::path::Path,
+    mut output: impl Write,
+    key: &VolumeKey,
+    purpose: Purpose,
+    parts: Vec<ObjectPart>,
+) -> Result<()> {
+    use rustix::fs::{open, openat, Mode, OFlags};
     let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let root = open(objects, directory_flags, Mode::empty())?;
-    let mut output = tempfile::tempfile_in(destination_directory)?;
     for part in parts {
         let parent = openat(
             &root,
@@ -346,6 +342,41 @@ pub fn stage_referenced(
             part.length,
         )?;
     }
+    Ok(())
+}
+
+/// Authenticate every referenced extent without staging any plaintext.
+/// Hold the volume lock and supply an already validated owner reference and
+/// object store. This verifies bytes only, not ownership or collection
+/// eligibility; it never modifies the object store.
+pub fn verify_referenced(
+    objects: &std::path::Path,
+    key: &VolumeKey,
+    purpose: Purpose,
+    record: &[u8],
+    max_parts: usize,
+    max_bytes: u64,
+) -> Result<()> {
+    let parts = bounded_parts(record, max_parts, max_bytes)?;
+    read_referenced(objects, std::io::sink(), key, purpose, parts)
+}
+
+/// Return a private, rewound file only after authenticating every extent.
+/// Hold the volume lock and pass trusted object-store and destination roots.
+/// The temporary plaintext belongs in the destination, never the store.
+pub fn stage_referenced(
+    objects: &std::path::Path,
+    destination_directory: &std::path::Path,
+    key: &VolumeKey,
+    purpose: Purpose,
+    record: &[u8],
+    max_parts: usize,
+    max_bytes: u64,
+) -> Result<std::fs::File> {
+    use std::io::{Seek, SeekFrom};
+    let parts = bounded_parts(record, max_parts, max_bytes)?;
+    let mut output = tempfile::tempfile_in(destination_directory)?;
+    read_referenced(objects, &mut output, key, purpose, parts)?;
     output.seek(SeekFrom::Start(0))?;
     Ok(output)
 }
