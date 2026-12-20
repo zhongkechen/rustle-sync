@@ -1516,7 +1516,7 @@ mod tests {
                 session.one_shot();
             }
             let retry = one_shot && !partial;
-            let responder = std::thread::spawn(move || -> Result<()> {
+            let responder = std::thread::spawn(move || -> Result<Tunnel> {
                 for attempt in 0..=usize::from(retry) {
                     let open = peer.receive()?;
                     assert_eq!(open.op, 1);
@@ -1533,13 +1533,15 @@ mod tests {
                         peer.mux(4, open.channel, &[])?;
                     }
                 }
-                Ok(())
+                // Keep the transport alive until the client has consumed the
+                // last frame. Only the substream should close in this test.
+                Ok(peer)
             });
             let mut channel = session.open()?;
             let first = channel;
             let result = session.start_file_login(&mut channel, b"same login");
-            responder.join().expect("responder failed")?;
-            assert_eq!(result.is_ok(), retry && !second_close);
+            let _peer = responder.join().expect("responder failed")?;
+            assert_eq!(result.is_ok(), retry && !second_close, "{result:?}");
             assert_eq!(channel != first, retry);
             assert_eq!(session.outbound.len(), 1);
         }
