@@ -116,6 +116,12 @@ additional reader use `--peer-adapter`. The LAN and TCP tracker discovery workfl
 use `--peer-adapter` for the sender and `--target-adapter` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer-adapter` receiver.
 
+On Linux, `test_lan_discovery_syncs_without_known_hosts` uses IPv4 broadcast
+(mode 2), while `test_ipv4_multicast_lan_discovery_syncs_without_known_hosts`
+uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
+Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
+LAN port, and no known hosts, DHT, Tracker or Relay.
+
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
 Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.

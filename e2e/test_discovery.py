@@ -13,6 +13,7 @@ from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
+from sync_scenarios import progress, wait_for
 
 
 class DiscoveryTests(DaemonTestCase):
@@ -214,20 +215,37 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "dht-utp.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=25)
 
+    def check_ipv4_lan_discovery(self, mode):
+        lan_port = allocate_lan_port(self.command, self.peer_command, host=LOOPBACK)
+        # An IPv4 literal disables the IPv6 LAN socket. Mode 1 sends IPv4
+        # multicast only; mode 2 sends broadcast only. No other rendezvous
+        # mechanism or previously learned endpoint is available in these
+        # fresh installations.
+        config = {"lan_discovery": True, "lan_port": lan_port,
+                  "lan_discovery_mode": mode, "bind_interface": LOOPBACK,
+                  "enable_dht": False}
+        prefs = {"searchlan": True, "searchdht": False, "usetracker": False, "relay": False}
+        description = f"IPv4 LAN mode={mode} UDP port={lan_port}"
+        progress(f"{description}: starting fresh endpoints")
+        sender = self.start_node("lan-sender", command=self.peer_command, listen_host=LOOPBACK, **config)
+        receiver = self.start_node("lan-receiver", listen_host=LOOPBACK, **config)
+        progress(f"{description}: both endpoints ready")
+        owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+        content = b"found over udp lan"
+        (sender.share / "discovered.txt").write_bytes(content)
+        receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["rosecret"], **prefs})
+        progress(f"{description}: owner and reader registered")
+        received = receiver.share / "discovered.txt"
+        wait_for(f"{description} exact file contents", 10,
+                 lambda: received.is_file() and received.read_bytes() == content)
+
     @requires_version("v2", feature="discovery")
     def test_lan_discovery_syncs_without_known_hosts(self):
-        lan_port = allocate_lan_port(self.command, self.peer_command)
-        lan_mode = 1 if sys.platform == "darwin" else 2
-        config = {"lan_discovery": True, "lan_port": lan_port,
-                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
-        sender = self.start_node("lan-sender", command=self.peer_command, **config)
-        receiver = self.start_node("lan-receiver", **config)
-        owner = sender.control("share_create", path=str(sender.share), version=2, searchlan=True)
-        (sender.share / "discovered.txt").write_bytes(b"found over udp lan")
-        receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["rosecret"],
-                                          "searchlan": True})
-        received = receiver.share / "discovered.txt"
-        wait_until(lambda: received.is_file() and received.read_bytes() == b"found over udp lan")
+        self.check_ipv4_lan_discovery(1 if sys.platform == "darwin" else 2)
+
+    @requires_version("v2", feature="discovery")
+    def test_ipv4_multicast_lan_discovery_syncs_without_known_hosts(self):
+        self.check_ipv4_lan_discovery(1)
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):
