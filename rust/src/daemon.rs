@@ -696,6 +696,9 @@ impl Node {
             !self.advanced.lock().unwrap().overlaps(&root),
             "folder overlaps an advanced share"
         );
+        if !input.force && fs::read_dir(&root)?.next().transpose()?.is_some() {
+            return Err(NonemptyDirectory(if key.signer.is_some() { 105 } else { 106 }).into());
+        }
         let previous = state
             .persisted
             .folders
@@ -778,6 +781,8 @@ impl Node {
                 encrypted: None,
                 name: None,
                 selective: share.selective_sync,
+                // Explicit startup configuration intentionally registers existing data.
+                force: true,
                 prefs: json!({
                     "searchlan": share.search_lan.unwrap_or(self.folder_defaults.searchlan),
                     "searchdht": share.use_dht.unwrap_or(self.folder_defaults.searchdht),
@@ -1445,8 +1450,21 @@ struct AddFolder {
     name: Option<String>,
     #[serde(rename = "selectivesync", alias = "selective_sync")]
     selective: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_force")]
+    force: bool,
     #[serde(flatten)]
     prefs: Value,
+}
+
+fn deserialize_force<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    match Value::deserialize(deserializer)? {
+        Value::Bool(value) => Ok(value),
+        Value::String(value) if matches!(value.as_str(), "true" | "1") => Ok(true),
+        Value::String(value) if matches!(value.as_str(), "false" | "0") => Ok(false),
+        Value::Number(value) if value.as_f64() == Some(1.0) => Ok(true),
+        Value::Number(value) if value.as_f64() == Some(0.0) => Ok(false),
+        _ => Err(serde::de::Error::custom("Expected a boolean")),
+    }
 }
 
 fn key_view(key: &ShareKey) -> Value {
@@ -1551,6 +1569,15 @@ struct NotFound;
 struct Forbidden;
 #[derive(Debug)]
 struct RequestError(u16, &'static str);
+
+#[derive(Debug)]
+struct NonemptyDirectory(u16);
+impl std::fmt::Display for NonemptyDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The shared directory is not empty")
+    }
+}
+impl std::error::Error for NonemptyDirectory {}
 impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.1)

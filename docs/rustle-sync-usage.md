@@ -125,7 +125,7 @@ Send the configured API key in `X-Api-Key` (not in the URL), or use configured B
 
 | REST path | Purpose |
 | --- | --- |
-| `/api/v2/folders` | List or create shares. |
+| `/api/v2/folders` | List or create/join shares. Creating or joining a non-empty local directory requires explicit `"force": true`; otherwise HTTP 400 is returned without registering or indexing the directory. |
 | `/api/v2/folders/{id}/files`, `/api/v2/folders/{id}/prefs`, `/api/v2/folders/{id}/knownhosts` | View files, manage preferences, and manage known peer addresses. |
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
