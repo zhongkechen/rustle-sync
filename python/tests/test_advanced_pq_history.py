@@ -154,3 +154,60 @@ class InvitationRecordTests(unittest.TestCase):
                 self.assertEqual(read(c, "two"), legacy)
                 c.execute("BEGIN IMMEDIATE")
                 self.assertFalse(stage_verified_record(c, "one", expected=winner, replacement=unused))
+
+
+class SignaturePrimitiveTests(unittest.TestCase):
+    def test_shared_signature_primitive_vectors(self):
+        """Provider capability only; not an application-message verifier."""
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        try:
+            from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+        except ImportError:
+            MLDSA65PublicKey = None
+
+        vectors = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-signature-primitives.json"
+        fixture = json.loads(vectors.read_text(encoding="utf-8"))
+
+        def raw(field, name):
+            return bytes.fromhex(fixture[field][name])
+
+        def verify(key_type, public_key, signature, message, sizes):
+            if (len(public_key), len(signature)) != sizes:
+                return False
+            if key_type is None:
+                return None   # provider unavailable, never accepted
+            try:
+                key_type.from_public_bytes(public_key).verify(signature, message)
+            except (InvalidSignature, ValueError):
+                return False
+            except UnsupportedAlgorithm:
+                return None
+            return True
+
+        # Probe capability explicitly using the positive vector; unavailable
+        # providers must not report any well-shaped ML-DSA signature as valid.
+        available = verify(
+            MLDSA65PublicKey, raw("ml_dsa_65_keys", "pinned"),
+            raw("ml_dsa_65_signatures", "original"), raw("statements", "original"),
+            (1952, 3309),
+        )
+        self.assertIsNot(available, False, "provider rejected the known-valid ML-DSA-65 signature")
+        print("ML-DSA-65 primitive:", "available" if available is True else "unavailable")
+        for name, message, ed_key, ed_sig, pq_key, pq_sig, expected_ed, expected_pq in fixture["cases"]:
+            with self.subTest(case=name):
+                statement = raw("statements", message)
+                ed = verify(
+                    Ed25519PublicKey, raw("ed25519_keys", ed_key),
+                    raw("ed25519_signatures", ed_sig), statement, (32, 64),
+                )
+                pq_public = raw("ml_dsa_65_keys", pq_key)
+                pq_signature = raw("ml_dsa_65_signatures", pq_sig)
+                pq = verify(MLDSA65PublicKey, pq_public, pq_signature, statement, (1952, 3309))
+                self.assertIs(ed, expected_ed)
+                if available is True or (len(pq_public), len(pq_signature)) != (1952, 3309):
+                    self.assertIs(pq, expected_pq)
+                else:
+                    self.assertIsNone(pq)
+                self.assertEqual(ed is True and pq is True, available is True and expected_ed and expected_pq)

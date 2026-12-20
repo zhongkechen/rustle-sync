@@ -270,3 +270,109 @@ fn guarded_reservation_survives_contention_rollback_and_reopen() {
     let tx = c.transaction().unwrap();
     assert!(!stage_verified_record(&tx, "one", winner, &unused).unwrap());
 }
+
+#[test]
+fn shared_signature_primitive_vectors() {
+    // Provider capability only, not application-message verification.
+    use openssl::pkey::{Id, PKey, Public};
+    use openssl::sign::Verifier;
+
+    type Case = (String, String, String, String, String, String, bool, bool);
+    #[derive(Deserialize)]
+    struct Fixture {
+        statements: HashMap<String, String>,
+        ed25519_keys: HashMap<String, String>,
+        ml_dsa_65_keys: HashMap<String, String>,
+        ed25519_signatures: HashMap<String, String>,
+        ml_dsa_65_signatures: HashMap<String, String>,
+        cases: Vec<Case>,
+    }
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../resources/vectors/adr0005-signature-primitives.json"
+    ))
+    .unwrap();
+    let bytes = |map: &HashMap<String, String>, name: &str| hex::decode(&map[name]).unwrap();
+
+    // RFC 9881 SubjectPublicKeyInfo with parameterless ML-DSA-65 OID
+    // and a 1952-byte raw public key as the BIT STRING. This is only a
+    // provider key-import wrapper, not a proposed application encoding.
+    fn pq_key(raw: &[u8]) -> Result<PKey<Public>, openssl::error::ErrorStack> {
+        let prefix = hex::decode("308207b2300b0609608648016503040312038207a100").unwrap();
+        PKey::public_key_from_der(&[prefix.as_slice(), raw].concat())
+    }
+    fn verify(key: &PKey<Public>, signature: &[u8], message: &[u8]) -> bool {
+        Verifier::new_without_digest(key)
+            .unwrap()
+            .verify_oneshot(signature, message)
+            .unwrap_or(false)
+    }
+
+    let available = match pq_key(&bytes(&fixture.ml_dsa_65_keys, "pinned")) {
+        Ok(key) => {
+            assert!(
+                verify(
+                    &key,
+                    &bytes(&fixture.ml_dsa_65_signatures, "original"),
+                    &bytes(&fixture.statements, "original"),
+                ),
+                "provider rejected known-valid ML-DSA-65 signature"
+            );
+            true
+        }
+        Err(err) => {
+            // Stock OpenSSL before 3.5 has no ML-DSA provider. Explicitly
+            // verify the unavailable case rather than pretending it passed.
+            assert!(
+                openssl::version::number() < 0x3050_0000,
+                "ML-DSA-65 key import failed: {err}"
+            );
+            false
+        }
+    };
+    eprintln!(
+        "ML-DSA-65 primitive: {}",
+        if available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+    for (name, statement, ed_key, ed_sig, ml_key, ml_sig, expected_ed, expected_pq) in
+        &fixture.cases
+    {
+        let message = bytes(&fixture.statements, statement);
+        let ed_pub = bytes(&fixture.ed25519_keys, ed_key);
+        let ed_signature = bytes(&fixture.ed25519_signatures, ed_sig);
+        let ed = ed_pub.len() == 32
+            && ed_signature.len() == 64
+            && verify(
+                &PKey::public_key_from_raw_bytes(&ed_pub, Id::ED25519).unwrap(),
+                &ed_signature,
+                &message,
+            );
+        let pq_pub = bytes(&fixture.ml_dsa_65_keys, ml_key);
+        let pq_signature = bytes(&fixture.ml_dsa_65_signatures, ml_sig);
+        let pq = if pq_pub.len() != 1952 || pq_signature.len() != 3309 {
+            Some(false)
+        } else if available {
+            Some(verify(&pq_key(&pq_pub).unwrap(), &pq_signature, &message))
+        } else {
+            assert!(
+                pq_key(&pq_pub).is_err(),
+                "{name}: unexpectedly imported ML-DSA key"
+            );
+            None
+        };
+        assert_eq!(ed, *expected_ed, "{name}: Ed25519");
+        if available || pq_pub.len() != 1952 || pq_signature.len() != 3309 {
+            assert_eq!(pq, Some(*expected_pq), "{name}: ML-DSA-65");
+        } else {
+            assert_eq!(pq, None, "{name}: ML-DSA-65 unavailable");
+        }
+        assert_eq!(
+            ed && pq == Some(true),
+            available && *expected_ed && *expected_pq,
+            "{name}: dual outcome"
+        );
+    }
+}
