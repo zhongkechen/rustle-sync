@@ -5,7 +5,8 @@
 use anyhow::{ensure, Result};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
-    fstat, fsync, linkat, open, openat, renameat, unlinkat, AtFlags, FileType, Mode, OFlags,
+    fstat, fsync, linkat, mkdirat, open, openat, renameat, unlinkat, AtFlags, FileType, Mode,
+    OFlags,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -144,11 +145,21 @@ pub fn stage_ciphertext_block(
     let recovery = recovery_directory(share_root)?;
     let blocks = directory(&recovery, "blocks")?;
     let target = hex::encode(block.digest);
+    stage_immutable_file(&blocks, &target, ".block-", source, block)
+}
+
+fn stage_immutable_file(
+    parent: &OwnedFd,
+    target: &str,
+    prefix: &str,
+    source: &mut impl Read,
+    block: &RecoveryReference,
+) -> Result<()> {
     let mut nonce = [0u8; 16];
     openssl::rand::rand_bytes(&mut nonce)?;
-    let temporary = format!(".block-{}", hex::encode(nonce));
+    let temporary = format!("{prefix}{}", hex::encode(nonce));
     let fd = openat(
-        &blocks,
+        parent,
         temporary.as_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
@@ -157,16 +168,10 @@ pub fn stage_ciphertext_block(
         let mut sink = File::from(fd);
         verify_and_copy(source, block.length, &block.digest, &mut sink)?;
         sink.sync_all()?;
-        match linkat(
-            &blocks,
-            temporary.as_str(),
-            &blocks,
-            target.as_str(),
-            AtFlags::empty(),
-        ) {
+        match linkat(parent, temporary.as_str(), parent, target, AtFlags::empty()) {
             Ok(()) => {}
             Err(rustix::io::Errno::EXIST) => {
-                let mut existing = regular_file(&blocks, &target)?;
+                let mut existing = regular_file(parent, target)?;
                 verify_stream(&mut existing, block.length, &block.digest)?;
                 existing.sync_all()?;
             }
@@ -174,10 +179,50 @@ pub fn stage_ciphertext_block(
         }
         Ok(())
     })();
-    let cleanup = unlinkat(&blocks, temporary.as_str(), AtFlags::empty());
+    let cleanup = unlinkat(parent, temporary.as_str(), AtFlags::empty());
     result?;
     cleanup?;
-    fsync(&blocks)?;
+    fsync(parent)?;
+    Ok(())
+}
+
+/// Stage caller-authenticated opaque index bytes without selecting them.
+/// Hold the share lock. Never repair a selected generation here; selection
+/// independently verifies every block. Failures may leave an unselected
+/// directory, but never publish an index with unverified contents.
+pub fn stage_recovery_index(
+    share_root: &Path,
+    generation: &[u8; 32],
+    expected_current: Option<&[u8; 32]>,
+    source: &mut impl Read,
+    index: &RecoveryReference,
+) -> Result<()> {
+    ensure!(
+        Some(generation) != expected_current,
+        "Invalid recovery staging generation"
+    );
+    ensure!(
+        index.length <= i64::MAX as u64,
+        "Invalid recovery object length"
+    );
+    let root = open(share_root, directory_flags(), Mode::empty())?;
+    let metadata = directory(&root, ".sync")?;
+    let recovery = directory(&metadata, "Recovery")?;
+    require_current(&recovery, expected_current)?;
+    let name = hex::encode(generation);
+    match mkdirat(
+        &recovery,
+        name.as_str(),
+        Mode::RUSR | Mode::WUSR | Mode::XUSR,
+    ) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+        Err(e) => return Err(e.into()),
+    }
+    let staged = directory(&recovery, &name)?;
+    stage_immutable_file(&staged, "index", ".index-", source, index)?;
+    fsync(&recovery)?;
+    fsync(&metadata)?;
+    fsync(&root)?;
     Ok(())
 }
 
@@ -269,6 +314,56 @@ pub fn publish_recovery_generation(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn stage_index_keeps_current_and_refuses_replacement() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir()?;
+        let recovery = root.path().join(".sync/Recovery");
+        let old = [0; 32];
+        let new = [1; 32];
+        let old_path = recovery.join(hex::encode(old)).join("index");
+        fs::create_dir_all(old_path.parent().unwrap())?;
+        fs::write(&old_path, b"old")?;
+        fs::write(recovery.join("CURRENT"), format!("{}\n", hex::encode(old)))?;
+        let target = recovery.join(hex::encode(new)).join("index");
+        let payload = b"synthetic authenticated index";
+        let reference = RecoveryReference {
+            length: payload.len() as u64,
+            digest: Sha256::digest(payload).into(),
+        };
+        let stage = |mut raw: &[u8], expected, generation| {
+            stage_recovery_index(root.path(), generation, expected, &mut raw, &reference)
+        };
+        assert!(stage(payload, None, &new).is_err());
+        assert!(!target.parent().unwrap().exists());
+        let long = [&payload[..], b"x"].concat();
+        let corrupt = [b"x", &payload[1..]].concat();
+        for raw in [&payload[..payload.len() - 1], &long, &corrupt] {
+            assert!(stage(raw, Some(&old), &new).is_err());
+            assert_eq!(fs::read_dir(target.parent().unwrap())?.count(), 0);
+        }
+        stage(payload, Some(&old), &new)?;
+        let inode = fs::metadata(&target)?.ino();
+        stage(payload, Some(&old), &new)?;
+        assert_eq!(fs::metadata(&target)?.ino(), inode);
+        assert_eq!(fs::read(&target)?, payload);
+        assert_eq!(
+            selected_index(root.path(), 3)?,
+            (hex::encode(old), b"old".to_vec())
+        );
+        fs::write(&target, b"corrupt")?;
+        assert!(stage(payload, Some(&old), &new).is_err());
+        assert_eq!(fs::read(&target)?, b"corrupt");
+        assert!(stage(payload, Some(&old), &old).is_err());
+        assert_eq!(fs::read(&old_path)?, b"old");
+        fs::remove_file(&target)?;
+        symlink(&old_path, &target)?;
+        assert!(stage(payload, Some(&old), &new).is_err());
+        assert_eq!(fs::read(&old_path)?, b"old");
+        assert_eq!(fs::read_dir(target.parent().unwrap())?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn stage_ciphertext_without_overwriting_existing_block() -> Result<()> {
@@ -413,9 +508,13 @@ mod tests {
         let blocks = recovery.join("blocks");
         fs::create_dir_all(&blocks)?;
         for item in &cases {
-            let dir = recovery.join(&item.id);
-            fs::create_dir(&dir)?;
-            fs::write(dir.join("index"), &item.index)?;
+            let id = hex::decode(&item.id)?.try_into().unwrap();
+            let raw = item.index.as_bytes();
+            let index = RecoveryReference {
+                length: raw.len() as u64,
+                digest: Sha256::digest(raw).into(),
+            };
+            stage_recovery_index(root.path(), &id, None, &mut &raw[..], &index)?;
         }
         let current = recovery.join("CURRENT");
         let publish = |item: &Generation, expected: Option<&Generation>, known_index: &[u8]| {

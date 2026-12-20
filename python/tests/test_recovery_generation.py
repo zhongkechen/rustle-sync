@@ -9,10 +9,54 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, stage_ciphertext_block, verify_ciphertext_block
+from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, stage_ciphertext_block, stage_recovery_index, verify_ciphertext_block
 
 
 class RecoveryGenerationTests(unittest.TestCase):
+    def test_stage_index_keeps_current_and_refuses_replacement(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            old, new = bytes(32), bytes([1]) * 32
+            old_path = recovery / old.hex() / "index"
+            old_path.parent.mkdir(parents=True)
+            old_path.write_bytes(b"old")
+            current = recovery / "CURRENT"
+            current.write_bytes(old.hex().encode("ascii") + b"\n")
+            index = recovery / new.hex() / "index"
+            payload = b"synthetic authenticated index"
+            digest = sha256(payload).digest()
+
+            def stage(raw, expected=old, generation=new):
+                stage_recovery_index(root, generation, expected, BytesIO(raw), len(payload), digest)
+
+            with self.assertRaises(ValueError):
+                stage(payload, expected=None)
+            self.assertFalse(index.parent.exists())
+            for raw in (payload[:-1], payload + b"x", b"x" + payload[1:]):
+                with self.assertRaises(ValueError):
+                    stage(raw)
+                self.assertEqual(list(index.parent.iterdir()), [])
+            stage(payload)
+            inode = index.stat().st_ino
+            stage(payload)
+            self.assertEqual(index.stat().st_ino, inode)
+            self.assertEqual(index.read_bytes(), payload)
+            self.assertEqual(selected_index(root, 3), (old.hex(), b"old"))
+            index.write_bytes(b"corrupt")
+            with self.assertRaises(ValueError):
+                stage(payload)
+            self.assertEqual(index.read_bytes(), b"corrupt")
+            with self.assertRaises(ValueError):
+                stage(payload, generation=old)
+            self.assertEqual(old_path.read_bytes(), b"old")
+            index.unlink()
+            index.symlink_to(old_path)
+            with self.assertRaises(OSError):
+                stage(payload)
+            self.assertEqual(old_path.read_bytes(), b"old")
+            self.assertEqual(list(index.parent.iterdir()), [index])
+
     def test_stage_ciphertext_without_overwriting_existing_block(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -113,9 +157,9 @@ class RecoveryGenerationTests(unittest.TestCase):
             blocks = recovery / "blocks"
             blocks.mkdir(parents=True)
             for item in (old, new):
-                index_path = recovery / item["id"] / "index"
-                index_path.parent.mkdir()
-                index_path.write_bytes(item["index"].encode("ascii"))
+                raw = item["index"].encode("ascii")
+                stage_recovery_index(root, bytes.fromhex(item["id"]), None,
+                                     BytesIO(raw), len(raw), sha256(raw).digest())
             current = recovery / "CURRENT"
             def publish(item, expected, *, known_index=None):
                 raw = item["index"].encode("ascii") if known_index is None else known_index

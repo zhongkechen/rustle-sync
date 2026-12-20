@@ -108,22 +108,54 @@ def stage_ciphertext_block(share_root: Path, source, length: int, digest: bytes)
     _validate_reference(length, digest)
     with _recovery_directory(share_root) as (recovery, directory, _, _):
         blocks = directory("blocks", recovery)
-        temporary = ".block-" + token_hex(16)
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=blocks)
+        _stage_immutable_file(blocks, digest.hex(), ".block-", source, length, digest)
+
+
+def _stage_immutable_file(parent, name, prefix, source, length, digest):
+    temporary = prefix + token_hex(16)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as sink:
+            _verify_ciphertext_stream(source, length, digest, sink)
+            sink.flush()
+            os.fsync(sink.fileno())
         try:
-            with os.fdopen(fd, "wb") as sink:
-                _verify_ciphertext_stream(source, length, digest, sink)
-                sink.flush()
-                os.fsync(sink.fileno())
-            try:
-                os.link(temporary, digest.hex(), src_dir_fd=blocks, dst_dir_fd=blocks, follow_symlinks=False)
-            except FileExistsError:
-                with _regular_file(digest.hex(), blocks) as existing:
-                    _verify_ciphertext_stream(existing, length, digest)
-                    os.fsync(existing.fileno())
-        finally:
-            os.unlink(temporary, dir_fd=blocks)
-        os.fsync(blocks)
+            os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        except FileExistsError:
+            with _regular_file(name, parent) as existing:
+                _verify_ciphertext_stream(existing, length, digest)
+                os.fsync(existing.fileno())
+    finally:
+        os.unlink(temporary, dir_fd=parent)
+    os.fsync(parent)
+
+
+def stage_recovery_index(share_root: Path, generation: bytes, expected_current: bytes | None,
+                         source, length: int, digest: bytes) -> None:
+    """Stage caller-authenticated opaque index bytes without selecting them.
+
+    Hold the share lock; a selected generation must never be repaired here.
+    A failed staging operation may leave an unselected directory but not an
+    index with unverified content. Selection still verifies every block.
+    """
+    if (not isinstance(generation, bytes) or len(generation) != 32 or
+            (expected_current is not None and
+             (not isinstance(expected_current, bytes) or len(expected_current) != 32)) or
+            generation == expected_current):
+        raise ValueError("Invalid recovery staging generation")
+    _validate_reference(length, digest)
+    with _recovery_directory(share_root) as (recovery, directory, metadata, root):
+        _require_current(recovery, expected_current)
+        name = generation.hex()
+        try:
+            os.mkdir(name, 0o700, dir_fd=recovery)
+        except FileExistsError:
+            pass
+        staged = directory(name, recovery)
+        _stage_immutable_file(staged, "index", ".index-", source, length, digest)
+        os.fsync(recovery)
+        os.fsync(metadata)
+        os.fsync(root)
 
 
 def _require_current(recovery, expected):
