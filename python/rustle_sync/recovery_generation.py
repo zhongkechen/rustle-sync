@@ -168,6 +168,39 @@ def _require_current(recovery, expected):
         raise ValueError("Recovery selector changed")
 
 
+def verify_selected_generation(
+    share_root: Path,
+    generation: bytes,
+    authenticated_index: bytes,
+    blocks: Sequence[tuple[int, bytes]],
+) -> None:
+    """Check that the authenticated index is still selected and its blocks exist.
+
+    The caller has verified the exact index bytes, share, history, signatures
+    and inventory, and extracted the complete bounded list of references.
+    Keep the replica stopped. This is read-only preflight, not installation,
+    freshness or authorization; verify block bytes again when consuming them.
+    """
+    if not isinstance(generation, bytes) or len(generation) != 32:
+        raise ValueError("Invalid recovery generation ID")
+    if not isinstance(authenticated_index, bytes):
+        raise ValueError("Invalid authenticated recovery index")
+    index = (len(authenticated_index), sha256(authenticated_index).digest())
+    _validate_reference(*index)
+    with _recovery_directory(share_root) as (recovery, directory, _, _):
+        _require_current(recovery, generation)
+        selected = directory(generation.hex(), recovery)
+        with _regular_file("index", selected) as stream:
+            _verify_ciphertext_stream(stream, *index)
+        if blocks:
+            block_dir = directory("blocks", recovery)
+            for length, digest in blocks:
+                _validate_reference(length, digest)
+                with _regular_file(digest.hex(), block_dir) as stream:
+                    _verify_ciphertext_stream(stream, length, digest)
+        _require_current(recovery, generation)
+
+
 def publish_recovery_generation(
     share_root: Path,
     generation: bytes,

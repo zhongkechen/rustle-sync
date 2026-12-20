@@ -376,6 +376,14 @@ The portable recovery component tests exercise the selected index and the exact 
 
 The ADR 0003 recovery generation component test exercises immutable index staging and the real selector commit. It streams and verifies the new index before creating its final name without overwriting an existing index; staging cannot change or repair a selected generation. It then verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
 
+The read-only recovery preflight binds the selected generation to the exact
+index bytes authenticated by the caller and verifies the caller's complete,
+bounded ciphertext reference list. It checks the selector before and after
+verification, rejects substitutions, invalid blocks and a changed selection,
+and neither writes output nor searches older generations. The caller must
+still authenticate the index and its inventory and verify the block bytes
+again when consuming them; this is not a restore or freshness decision.
+
 The ciphertext staging test verifies bytes before making the digest-named block visible. Short, oversized and corrupt input never publishes a block. A repeat keeps the verified file, and an invalid existing file is not overwritten. The selector is unchanged.
 
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.

@@ -9,7 +9,15 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from rustle_sync.recovery_generation import publish_recovery_generation, selected_index, stage_ciphertext_block, stage_recovery_index, verify_ciphertext_block
+from rustle_sync import recovery_generation
+from rustle_sync.recovery_generation import (
+    publish_recovery_generation,
+    selected_index,
+    stage_ciphertext_block,
+    stage_recovery_index,
+    verify_ciphertext_block,
+    verify_selected_generation,
+)
 
 
 class RecoveryGenerationTests(unittest.TestCase):
@@ -172,6 +180,59 @@ class RecoveryGenerationTests(unittest.TestCase):
             (blocks / old["digest"]).write_bytes(old["block"].encode("ascii"))
             publish(old, None)
 
+            def check_selected(item, *, authenticated_index=None):
+                raw = item["index"].encode("ascii") if authenticated_index is None else authenticated_index
+                verify_selected_generation(
+                    root, bytes.fromhex(item["id"]), raw,
+                    [(len(item["block"]), bytes.fromhex(item["digest"]))],
+                )
+
+            check_selected(old)
+            with self.assertRaisesRegex(ValueError, "selector changed"):
+                check_selected(new)
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                check_selected(old, authenticated_index=b"x" * len(old["index"]))
+            with self.assertRaisesRegex(ValueError, "length mismatch"):
+                check_selected(old, authenticated_index=b"x")
+
+            # A subsequent trusted read must not follow another generation or
+            # an attacker-substituted index or block. No recovery write is made.
+            old_index = recovery / old["id"] / "index"
+            old_path = blocks / old["digest"]
+            raw = old_index.read_bytes()
+            old_index.write_bytes(b"x" * len(raw))
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                check_selected(old)
+            old_index.write_bytes(raw)
+            raw_block = old_path.read_bytes()
+            old_path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                check_selected(old)
+            old_path.symlink_to(old_index)
+            with self.assertRaises(OSError):
+                check_selected(old)
+            old_path.unlink()
+            old_path.write_bytes(raw_block)
+
+            # Change CURRENT after successful block verification, using the
+            # actual on-disk selector; the read-only preflight must refuse.
+            verify_stream = recovery_generation._verify_ciphertext_stream
+
+            def change_after_block(stream, length, digest):
+                verify_stream(stream, length, digest)
+                if digest.hex() == old["digest"]:
+                    competing = recovery / ".competing"
+                    competing.write_bytes((new["id"] + "\n").encode("ascii"))
+                    competing.replace(current)
+
+            with patch.object(recovery_generation, "_verify_ciphertext_stream", side_effect=change_after_block):
+                with self.assertRaisesRegex(ValueError, "selector changed"):
+                    check_selected(old)
+            self.assertEqual(current.read_bytes(), (new["id"] + "\n").encode("ascii"))
+            self.assertEqual(old_index.read_bytes(), raw)
+            self.assertEqual(old_path.read_bytes(), raw_block)
+            current.write_bytes((old["id"] + "\n").encode("ascii"))
+
             def verify_selected():
                 # These synthetic references are trusted test inputs. This is
                 # not a signed index or an end-to-end v5 restore.
@@ -214,6 +275,9 @@ class RecoveryGenerationTests(unittest.TestCase):
             current.write_bytes((old["id"] + "\n").encode("ascii"))
             publish(new, old["id"])
             self.assertEqual(verify_selected(), new["id"])
+            check_selected(new)
+            with self.assertRaisesRegex(ValueError, "selector changed"):
+                check_selected(old)
             self.assertFalse(list(recovery.glob(".CURRENT-*")))
 
             # A corrupt committed block is an error, not a reason to prefer
@@ -221,5 +285,7 @@ class RecoveryGenerationTests(unittest.TestCase):
             (blocks / new["digest"]).write_bytes(b"HELLO")
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 verify_selected()
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                check_selected(new)
             self.assertEqual(current.read_bytes(), (new["id"] + "\n").encode("ascii"))
             self.assertEqual((blocks / old["digest"]).read_bytes(), old["block"].encode("ascii"))

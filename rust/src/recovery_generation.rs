@@ -239,6 +239,40 @@ fn require_current(recovery: &OwnedFd, expected_current: Option<&[u8; 32]>) -> R
     Ok(())
 }
 
+/// Check that the authenticated index is still selected and its blocks exist.
+///
+/// The caller has verified the exact index bytes, share, history, signatures
+/// and inventory, and extracted the complete bounded list of references.
+/// Keep the replica stopped. This is read-only preflight, not installation,
+/// freshness or authorization; verify block bytes again when consuming them.
+pub fn verify_selected_generation(
+    share_root: &Path,
+    id: &[u8; 32],
+    authenticated_index: &[u8],
+    blocks: &[RecoveryReference],
+) -> Result<()> {
+    let recovery = recovery_directory(share_root)?;
+    require_current(&recovery, Some(id))?;
+    let selected = directory(&recovery, &hex::encode(id))?;
+    let index_digest = Sha256::digest(authenticated_index).into();
+    verify_stream(
+        &mut regular_file(&selected, "index")?,
+        authenticated_index.len().try_into()?,
+        &index_digest,
+    )?;
+    if !blocks.is_empty() {
+        let block_dir = directory(&recovery, "blocks")?;
+        for block in blocks {
+            verify_stream(
+                &mut regular_file(&block_dir, &hex::encode(block.digest))?,
+                block.length,
+                &block.digest,
+            )?;
+        }
+    }
+    require_current(&recovery, Some(id))
+}
+
 fn replace_selector(
     recovery: &OwnedFd,
     temporary: &str,
@@ -533,6 +567,41 @@ mod tests {
         };
         fs::write(blocks.join(&old.digest), &old.block)?;
         publish(old, None, old.index.as_bytes())?;
+        let check_selected = |item: &Generation, known_index: &[u8]| {
+            let id = hex::decode(&item.id).unwrap().try_into().unwrap();
+            let block = RecoveryReference {
+                length: item.block.len() as u64,
+                digest: hex::decode(&item.digest).unwrap().try_into().unwrap(),
+            };
+            verify_selected_generation(root.path(), &id, known_index, &[block])
+        };
+        check_selected(old, old.index.as_bytes())?;
+        assert!(check_selected(new, new.index.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("selector changed"));
+        assert!(check_selected(old, &vec![b'x'; old.index.len()])
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        assert!(check_selected(old, b"x")
+            .unwrap_err()
+            .to_string()
+            .contains("length mismatch"));
+        let old_index = recovery.join(&old.id).join("index");
+        let old_path = blocks.join(&old.digest);
+        fs::write(&old_index, vec![b'x'; old.index.len()])?;
+        assert!(check_selected(old, old.index.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        fs::write(&old_index, &old.index)?;
+        fs::remove_file(&old_path)?;
+        assert!(check_selected(old, old.index.as_bytes()).is_err());
+        symlink(&old_index, &old_path)?;
+        assert!(check_selected(old, old.index.as_bytes()).is_err());
+        fs::remove_file(&old_path)?;
+        fs::write(&old_path, &old.block)?;
         let verify_selected = || -> Result<String> {
             // Trusted synthetic metadata, not a signed index or a v5 restore.
             let (generation, index) = selected_index(root.path(), 64)?;
@@ -563,6 +632,11 @@ mod tests {
         assert_eq!(verify_selected()?, old.id);
         publish(new, Some(old), new.index.as_bytes())?;
         assert_eq!(verify_selected()?, new.id);
+        check_selected(new, new.index.as_bytes())?;
+        assert!(check_selected(old, old.index.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("selector changed"));
         assert!(fs::read_dir(&recovery)?.all(|entry| !entry
             .unwrap()
             .file_name()
@@ -570,6 +644,10 @@ mod tests {
             .starts_with(".CURRENT-")));
         fs::write(blocks.join(&new.digest), b"HELLO")?;
         assert!(verify_selected()
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        assert!(check_selected(new, new.index.as_bytes())
             .unwrap_err()
             .to_string()
             .contains("digest mismatch"));
