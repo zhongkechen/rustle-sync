@@ -27,9 +27,15 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
     from sync_scenarios import wait_for
     from profiles import select_cases
     import test_manifest_pages
+    from standard_tls_peer import exchange
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_standard_tls_fixture_child_failure_is_not_reported_as_success(self):
+        with self.assertRaisesRegex(AssertionError, r"Standard TLS peer failed \(exit [1-9]\d*\)"):
+            exchange({"operation": "invalid fixture operation"})
+        self.assertNotIn("rustle_sync", sys.modules)
+
     def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
         with TemporaryDirectory() as tmp:
             node = SimpleNamespace(state=Path(tmp))
