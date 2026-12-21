@@ -127,6 +127,28 @@ class CLIWorkflowTests(DaemonTestCase):
                 self.assertIn("max_parallel_peers must be an integer from 1 to 16", result.stderr)
 
     @requires_version("v2", feature="sync")
+    def test_direct_cli_generates_and_preserves_peer_id_file(self):
+        daemon = self.start_node("cli-peer-id", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "peer-id.key"
+        key_file.write_text(owner["read_key"])
+        key_file.chmod(0o600)
+        peer_id_file = self.root / "client.id"
+        args = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file,
+                "--peer-id-file", peer_id_file, "list")
+        self.run_cli(*args)
+        raw = peer_id_file.read_bytes()
+        self.assertRegex(raw.strip(), rb"^20[0-9a-f]{38}$")
+        self.run_cli(*args)
+        self.assertEqual(peer_id_file.read_bytes(), raw)
+        # Both historical raw and textual IDs are accepted without rewriting.
+        identity = bytes([0xff]) + bytes(range(19))
+        for stored in (identity, identity.hex().encode("ascii") + b"\n"):
+            peer_id_file.write_bytes(stored)
+            self.run_cli(*args)
+            self.assertEqual(peer_id_file.read_bytes(), stored)
+
+    @requires_version("v2", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
         daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
@@ -303,6 +325,8 @@ class CLIWorkflowTests(DaemonTestCase):
                 self.assertRegex(peer_id, r"^[0-9a-f]{40}$")
                 if expected is not None:
                     self.assertEqual(peer_id, expected.hex())
+                else:
+                    self.assertTrue(peer_id.startswith("20"))
 
                 for _ in range(2):
                     try:

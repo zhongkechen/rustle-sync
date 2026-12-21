@@ -23,6 +23,8 @@ pub fn create(path: &Path, key: &VolumeKey) -> Result<Connection> {
     create_with_identity(path, key, || {
         let mut peer_id = [0u8; 20];
         rand_bytes(&mut peer_id)?;
+        // Preserve the standard new-ID prefix while retaining fallible entropy.
+        peer_id[0] = 0x20;
         Ok(hex::encode(peer_id))
     })
 }

@@ -651,6 +651,40 @@ class DaemonTests(unittest.TestCase):
         self.eventually(committed_download)
         self.assertEqual((output / "swarm.bin").read_bytes(), data)
 
+    def test_interleaved_state_channels_keep_their_advertised_tree(self):
+        from ipaddress import IPv4Address
+        from rustle_sync.protocol import Tunnel, open_state, transport
+        from rustle_sync.tree import Tree
+
+        sender, _ = self.start_node("snapshots")
+        source = self.root / "files"
+        source.mkdir()
+        (source / "first.txt").write_bytes(b"first")
+        key = StandardKey.generate(version=2)
+        folder = sender.add_folder(str(source), key, force=True, searchlan=False)
+        folder.scan()
+        address = IPv4Address("127.0.0.1")
+        with transport(address, sender.peer_port) as wire:
+            tunnel = Tunnel(wire, address, sender.peer_port, key.password, verbose=False)
+            first = open_state(tunnel, key.public, key.password)
+            (source / "second.txt").write_bytes(b"second")
+            folder.scan()
+            second = open_state(tunnel, key.public, key.password)
+            self.assertNotEqual(first[2], second[2])
+
+            for channel, verifier, root in (first, second):
+                tunnel.message(channel, {b"m": b"get_files", b"paths": [b"/"]})
+                entries = tunnel.expect(channel, b"files")[b"files"]
+                tree = Tree({tuple(e[b"main"][b"path"]): e for e in entries})
+                tree.verify(verifier, root)
+                tunnel.message(channel, {b"m": b"get_nodes", b"paths": [b"/"]})
+                nodes = tunnel.expect(channel, b"nodes")[b"nodes"]
+                self.assertEqual(nodes[b"/"], tree.node((), 0, 1000))
+                tunnel.message(channel, {b"m": b"get_have_pieces"})
+                have = tunnel.expect(channel, b"have_pieces")
+                self.assertEqual(have[b"hash"], tree.availability()[0])
+                tunnel.mux(4, channel)
+
     def test_clock_skew_rejects_out_of_sync_peer(self):
         sender, _ = self.start_node("skew-sender", sync_max_time_diff=60)
         left = self.root / "skew_left"

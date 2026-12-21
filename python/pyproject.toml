@@ -7,7 +7,7 @@ name = "rustle-sync"
 version = "0.5.0a1"
 description = "Rustle Sync: peer-to-peer file synchronization client and daemon"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 license = "MPL-2.0"
 license-files = ["LICENSE"]
 dependencies = ["cryptography>=40"]
@@ -22,4 +22,4 @@ rustle-sync = "rustle_sync.__main__:main"
 packages = ["rustle_sync"]
 
 [tool.setuptools.package-data]
-rustle_sync = ["assets/*", "state_schema.sql", "protected_schema.sql", "protected_preflight.sql"]
+rustle_sync = ["assets/*", "state_schema.sql", "protected_schema.sql", "protected_preflight.sql", "ffdhe2048.pem"]

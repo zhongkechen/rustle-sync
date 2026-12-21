@@ -16,6 +16,43 @@ from profiles import requires_version
 
 
 class ManagementTests(DaemonTestCase):
+    @requires_version("v2", feature="management")
+    def test_new_peer_ids_use_standard_prefix_and_existing_identity_is_preserved(self):
+        identities = set()
+        for i in range(3):
+            with self.subTest(volume=i):
+                node = self.start_node(f"peer-id-{i}")
+                db_path = node.state / "rustle-sync.sqlite3"
+
+                def persisted():
+                    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                        row = db.execute("SELECT value FROM settings WHERE name='peer_id'").fetchone()
+                    return json.loads(row[0])
+
+                try:
+                    peer_id = node.http("GET", "client")["peerid"]
+                    self.assertRegex(peer_id, r"^20[0-9a-f]{38}$")
+                    self.assertNotIn(peer_id, identities)
+                    identities.add(peer_id)
+                    self.assertEqual(persisted(), peer_id)
+                finally:
+                    node.stop()
+                node.start(10)
+                try:
+                    self.assertEqual(node.http("GET", "client")["peerid"], peer_id)
+                    self.assertEqual(persisted(), peer_id)
+                finally:
+                    node.stop()
+
+        # Seed a historical ID in this disposable, stopped volume. New-ID
+        # generation must not rewrite it or normalize its first byte.
+        old = "1f" + "a5" * 19
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE settings SET value=? WHERE name='peer_id'", (json.dumps(old),))
+        node.start(10)
+        self.assertEqual(node.http("GET", "client")["peerid"], old)
+        self.assertEqual(persisted(), old)
+
     @requires_version("rustle", feature="management")
     def test_receive_directory_prompt_setting_is_shared_and_persistent(self):
         node = self.start_node("receive-directory-prefs")
@@ -307,6 +344,113 @@ class ManagementTests(DaemonTestCase):
         (owner.share / "advertised.txt").write_bytes(payload)
         received = destination / "Advertised" / "advertised.txt"
         wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=20)
+
+    @requires_version("v2", feature="management")
+    def test_folder_registration_requires_force_for_nonempty_directory(self):
+        node = self.start_node("nonempty-registration")
+        api = node.http
+        database = node.state / "rustle-sync.sqlite3"
+
+        def registration_state():
+            with closing(sqlite3.connect(database)) as db:
+                return tuple(db.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+                             for table in ("folders", "files", "partial_files"))
+
+        for join in (False, True):
+            for populated in (False, True):
+                for force in (None, False, True):
+                    with self.subTest(join=join, populated=populated, force=force):
+                        root = node.root / f"registration-{join}-{populated}-{force}"
+                        root.mkdir()
+                        if populated:
+                            (root / "existing").write_bytes(b"local fixture")
+                        payload = {"path": str(root), "version": 2, "searchlan": False,
+                                   "searchdht": False, "usetracker": False, "relay": False}
+                        if join:
+                            payload["secret"] = api("POST", "secret", {"version": 2})["secret"]
+                        if force is not None:
+                            payload["force"] = force
+                        if populated and not force:
+                            before = api("GET", "folders")
+                            saved = registration_state()
+                            with self.assertRaises(AdapterHTTPError) as rejected:
+                                api("POST", "folders", payload)
+                            self.assertEqual(rejected.exception.status, 400)
+                            self.assertEqual(api("GET", "folders"), before)
+                            self.assertEqual(registration_state(), saved)
+                            self.assertEqual(sorted(p.name for p in root.iterdir()), ["existing"])
+                            self.assertEqual((root / "existing").read_bytes(), b"local fixture")
+                        else:
+                            added = api("POST", "folders", payload)
+                            self.assertEqual(added["path"], str(root))
+                            if populated:
+                                wait_until(lambda: any(item["path"] == "existing" for item in
+                                           api("GET", f"folders/{added['id']}/files")["files"]),
+                                           timeout=10)
+                            api("DELETE", f"folders/{added['id']}")
+
+        # Invalid force values cannot silently authorize registration either.
+        root = node.root / "invalid-force"
+        root.mkdir()
+        (root / "existing").write_bytes(b"local fixture")
+        before = api("GET", "folders")
+        saved = registration_state()
+        for force in (None, "yes", 2, []):
+            with self.subTest(invalid_force=force):
+                with self.assertRaises(AdapterHTTPError) as rejected:
+                    api("POST", "folders", {"path": str(root), "version": 2, "force": force})
+                self.assertEqual(rejected.exception.status, 400)
+                self.assertEqual(api("GET", "folders"), before)
+                self.assertEqual(registration_state(), saved)
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["existing"])
+                self.assertEqual((root / "existing").read_bytes(), b"local fixture")
+
+        # Legacy calls use string-valued force, with the same refusal and no
+        # registration or local changes. Preserve its writable/read-only error codes.
+        _, legacy = legacy_session(node)
+        for readonly, error in ((False, 105), (True, 106)):
+            root = node.root / f"legacy-nonempty-{readonly}"
+            root.mkdir()
+            (root / "existing").write_bytes(b"local fixture")
+            secrets = api("POST", "secret", {"version": 2})
+            params = {"path": str(root), "secret": secrets["rosecret" if readonly else "secret"],
+                      "searchlan": "false", "searchdht": "false", "usetracker": "false", "relay": "false"}
+            before = api("GET", "folders")
+            saved = registration_state()
+            for fields in ({}, {"force": "false"}):
+                status, result = legacy("addsyncfolder", **params, **fields)
+                self.assertEqual(status, 200)
+                self.assertEqual(result["value"]["error"], error)
+                self.assertEqual(api("GET", "folders"), before)
+                self.assertEqual(registration_state(), saved)
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["existing"])
+                self.assertEqual((root / "existing").read_bytes(), b"local fixture")
+            status, result = legacy("addsyncfolder", **params, force="true")
+            self.assertEqual(status, 200)
+            self.assertEqual(result["value"]["path"], str(root))
+            added = [folder for folder in api("GET", "folders")["folders"] if folder["path"] == str(root)]
+            self.assertEqual(len(added), 1)
+            api("DELETE", f"folders/{added[0]['id']}")
+
+        # Explicit startup configuration retains its existing opt-in behavior.
+        configured = node.root / "configured"
+        configured.mkdir()
+        (configured / "existing").write_bytes(b"configured fixture")
+        key = api("POST", "secret", {"version": 2})["secret"]
+        node.stop()
+        node.config["shared_folders"] = [{"dir": str(configured), "secret": key,
+                                          "search_lan": False, "use_dht": False,
+                                          "use_tracker": False, "use_relay_server": False}]
+        node.start(10)
+        added = [folder for folder in api("GET", "folders")["folders"] if folder["path"] == str(configured)]
+        self.assertEqual(len(added), 1)
+        wait_until(lambda: any(item["path"] == "existing" for item in
+                               api("GET", f"folders/{added[0]['id']}/files")["files"]))
+        node.stop()
+        node.start(10)
+        again = [folder for folder in api("GET", "folders")["folders"] if folder["path"] == str(configured)]
+        self.assertEqual([folder["id"] for folder in again], [added[0]["id"]])
+        self.assertEqual((configured / "existing").read_bytes(), b"configured fixture")
 
     @requires_version("v2", feature="management")
     def test_folder_patch_rejects_invalid_preferences_without_saving_other_fields(self):

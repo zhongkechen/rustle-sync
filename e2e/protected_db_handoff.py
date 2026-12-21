@@ -85,15 +85,15 @@ def transfer(mode, dbfile, keyfile):
         assert path.read_bytes() == before
         return
     if mode == "bootstrap-crash":
-        def crash_before_identity(_nbytes):
+        def crash_before_identity():
             os._exit(73)
 
-        with patch.object(protected_db, "token_hex", side_effect=crash_before_identity):
+        with patch.object(protected_db, "generate_peer_id", side_effect=crash_before_identity):
             with closing(protected_db.create(Path(dbfile), key)):
                 raise AssertionError("crash hook was not reached")
     if mode == "bootstrap-failure":
         path = Path(dbfile)
-        with patch.object(protected_db, "token_hex", return_value="invalid"):
+        with patch.object(protected_db, "generate_peer_id", return_value=b"invalid"):
             try:
                 with closing(protected_db.create(path, key)):
                     raise AssertionError("invalid device identity was accepted")

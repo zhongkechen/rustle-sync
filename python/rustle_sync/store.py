@@ -10,11 +10,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
-from secrets import token_hex
 import sqlite3
 from threading import RLock
 
 from .codec import decode, encode
+from .identity import generate_peer_id
 from .state_contract import (
     APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, read_record, valid_folder_id, write_record,
 )
@@ -210,7 +210,7 @@ class Store(StageProgress):
             self._db.execute("PRAGMA foreign_keys = ON")
             if created:
                 self._db.executescript(files(__package__).joinpath("state_schema.sql").read_text(encoding="utf-8"))
-                self.set_setting("peer_id", initial_peer.hex() if initial_peer is not None else token_hex(20))
+                self.set_setting("peer_id", (initial_peer if initial_peer is not None else generate_peer_id()).hex())
             app_id = self._db.execute("PRAGMA application_id").fetchone()[0]
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):

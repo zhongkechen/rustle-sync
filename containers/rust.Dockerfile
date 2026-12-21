@@ -8,6 +8,8 @@ COPY rust/src/ ./src/
 COPY resources/assets/ ./assets/
 COPY resources/sql/storage-v1.sql ./src/daemon/storage_schema.sql
 COPY resources/sql/storage-v1-protected.sql ./src/protected_schema.sql
+COPY resources/sql/storage-v1-preflight.sql ./src/protected_preflight.sql
+COPY resources/tls/ffdhe2048.pem ./src/ffdhe2048.pem
 RUN cargo build --locked --release --bin rustle-sync
 
 FROM debian:bookworm-slim

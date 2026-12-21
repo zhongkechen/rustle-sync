@@ -2,11 +2,44 @@
 
 """Exercise the owner-facing lifecycle of ordinary advanced invitations."""
 
+from contextlib import contextmanager
+import json
+from pathlib import Path
+from select import select
+import subprocess
+import sys
+
 from client_adapters import LOOPBACK
 from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for
+
+
+@contextmanager
+def invitation_peer(role):
+    # Keep the wire implementation in a separate process. Exchange fixture
+    # tokens only on private pipes, never on the command line or in reports.
+    script = Path(__file__).with_name("invitation_peer.py")
+    with subprocess.Popen([sys.executable, "-u", str(script), role],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+        def exchange(message):
+            print(json.dumps(message), file=peer.stdin, flush=True)
+            if not select([peer.stdout], [], [], 15)[0]:
+                raise TimeoutError("No reply from invitation fixture")
+            line = peer.stdout.readline()
+            if not line:
+                raise RuntimeError("Invitation fixture exited before its reply")
+            return json.loads(line)
+
+        try:
+            yield exchange
+            peer.stdin.close()
+            if peer.wait(timeout=15):
+                raise AssertionError("Invitation fixture failed")
+        finally:
+            if peer.poll() is None:
+                peer.kill()
 
 
 class InvitationLifecycleTests(DaemonTestCase):
@@ -84,109 +117,31 @@ class InvitationLifecycleTests(DaemonTestCase):
         self.check_denial_retry(verify_signature=True)
 
     def check_denial_retry(self, *, verify_signature):
-        from ipaddress import ip_address
-        import socket
-
-        from cryptography.exceptions import InvalidSignature
-        from rustle_sync.advanced import Identity, Invitation, verify_denial
-        from rustle_sync.codec import sha
-        from rustle_sync.protocol import SocketWire, Tunnel
-
         owner = self.start_node("retry-owner")
         folder = owner.control("advanced_create")["id"]
-        token = owner.control("advanced_invite", id=folder, role="read", require_approval=True)["invite"]
-        invite = Invitation.parse(token)
-        first = Identity.generate(b"applicant")
-        barrier = Identity.generate(b"other applicant")
 
-        with socket.create_connection((LOOPBACK, owner.peer_port), timeout=5) as sock:
-            tunnel = Tunnel(SocketWire(sock, timeout=5), ip_address(LOOPBACK), owner.peer_port,
-                            invite.secret, bytes(range(1, 21)), share=sha(invite.secret), verbose=False)
+        def invite():
+            return owner.control("advanced_invite", id=folder, role="read", require_approval=True)["invite"]
 
-            def request(identity, tunnel=tunnel):
-                channel = tunnel.open()
-                tunnel.message(channel, {b"m": b"get_access", b"version": 0x03010003,
-                                         b"identity": {b"name": identity.name,
-                                                       b"public_keys": identity.public_keys()}})
-                return channel, tunnel.record(channel)
-
-            old, reply = request(first)
-            self.assertEqual(reply[b"m"], b"pending")
-            tunnel.mux(4, old)
-            # Another pending reply proves the owner has processed the first
-            # close, before we change the decision for that first applicant.
-            other, reply = request(barrier)
-            self.assertEqual(reply[b"m"], b"pending")
-            owner.control("advanced_set_member", id=folder, member=first.user.hex(), action="deny")
-            tunnel.mux(4, other)
-            latest, reply = request(first)
-            self.assertNotIn(latest, (old, other))
-            self.assertEqual((reply[b"m"], reply[b"status"]), (b"access", b"rejected"))
-            if verify_signature:
-                verify_denial(reply, invite, first)
-                with self.assertRaises(InvalidSignature):
-                    verify_denial(reply, invite, barrier)
-                with self.assertRaises(InvalidSignature):
-                    verify_denial(reply, Invitation(invite.share, bytes(len(invite.secret))), first)
+        with invitation_peer("applicant") as exchange:
+            first, barrier = exchange([owner.peer_port, invite(), verify_signature])
+            owner.control("advanced_set_member", id=folder, member=first, action="deny")
+            self.assertEqual(exchange("retry"), "rejected")
             self.assertEqual([r["id"] for r in owner.control("advanced_pending", id=folder)["requests"]],
-                             [barrier.user.hex()])
-
-        other_token = owner.control("advanced_invite", id=folder, role="read",
-                                    require_approval=True)["invite"]
-        other_invite = Invitation.parse(other_token)
-        self.assertNotEqual(other_invite.secret, invite.secret)
-        with socket.create_connection((LOOPBACK, owner.peer_port), timeout=5) as sock:
-            other_tunnel = Tunnel(
-                SocketWire(sock, timeout=5), ip_address(LOOPBACK), owner.peer_port,
-                other_invite.secret, bytes(range(1, 21)), share=sha(other_invite.secret), verbose=False,
-            )
-            with self.assertRaises(EOFError):
-                request(first, other_tunnel)
+                             [barrier])
+            self.assertEqual(exchange(invite()), "closed")
 
     @requires_version("v3", feature="advanced", peer_fixture="legacy invitation owner")
     def test_legacy_unsigned_refusal_survives_offline_restart(self):
-        import secrets
-        import socket
-        from concurrent.futures import ThreadPoolExecutor
-
-        from rustle_sync.advanced import DirectAuthority, Identity, Invitation
-        from rustle_sync.codec import sha
-        from rustle_sync.encrypted import keccak256
-        from rustle_sync.protocol import SocketWire, Tunnel
-
-        peer_id = secrets.token_bytes(20)
-        _, authority = DirectAuthority.create(Identity.generate(b"Fixture owner"), peer_id)
-        invitation = Invitation(keccak256(authority.root), secrets.token_bytes(20))
-        route = sha(invitation.secret)
         target = self.start_node("legacy-denial-applicant")
-
-        with socket.socket() as listener:
-            listener.bind((LOOPBACK, 0))
-            listener.listen()
-            listener.settimeout(10)
-            address = f"{LOOPBACK}:{listener.getsockname()[1]}"
-
-            def send_refusal():
-                conn, _ = listener.accept()
-                with conn:
-                    tunnel = Tunnel.accept(SocketWire(conn, timeout=8),
-                                           lambda found: invitation.secret if found == route else None,
-                                           peer_id)
-                    operation, channel, payload = tunnel.read_frame()
-                    self.assertEqual((operation, payload), (1, b""))
-                    tunnel.mux(2, channel)
-                    self.assertEqual(tunnel.record(channel, strict=True)[b"m"], b"get_access")
-                    tunnel.message(channel, {b"m": b"access", b"status": b"rejected"})
-                    tunnel.flush_compressed()
-
-            with ThreadPoolExecutor(max_workers=1) as workers:
-                reply = workers.submit(send_refusal)
-                fid = target.http("POST", "advanced", {
-                    "path": str(target.share), "invite": invitation.link("Fixture"), "address": address,
-                })["id"]
-                reply.result(timeout=15)
-                wait_for("legacy refusal consumed by the target", 20,
-                         lambda: target.http("GET", f"advanced/{fid}")["role"] == "denied")
+        with invitation_peer("owner") as exchange:
+            invitation, address = exchange("listen")
+            fid = target.http("POST", "advanced", {
+                "path": str(target.share), "invite": invitation, "address": address,
+            })["id"]
+            self.assertEqual(exchange("confirm"), "rejected")
+            wait_for("legacy refusal consumed by the target", 20,
+                     lambda: target.http("GET", f"advanced/{fid}")["role"] == "denied")
 
         target.stop()
         [(raw,)] = data(target, "SELECT data FROM advanced_shares WHERE folder = ?", (fid,))

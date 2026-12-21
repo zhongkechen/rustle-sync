@@ -139,7 +139,9 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
     );
     assert_ciphertext(&boot)?;
     let identity = value(&protected_db::open(&boot, &key)?, "peer_id")?;
-    assert_eq!(serde_json::from_str::<String>(&identity)?.len(), 40);
+    let generated: String = serde_json::from_str(&identity)?;
+    assert_eq!(generated.len(), 40);
+    assert!(generated.starts_with("20"));
     let bytes = fs::read(&boot)?;
     assert!(protected_db::create(&boot, &key).is_err());
     assert_eq!(fs::read(&boot)?, bytes);
@@ -559,10 +561,9 @@ fn missing_protected_peer_id_is_not_silently_replaced() -> Result<()> {
     let key = VolumeKey::generate()?;
     {
         let db = protected_db::create(&database, &key)?;
-        assert_eq!(
-            serde_json::from_str::<String>(&value(&db, "peer_id")?)?.len(),
-            40
-        );
+        let generated: String = serde_json::from_str(&value(&db, "peer_id")?)?;
+        assert_eq!(generated.len(), 40);
+        assert!(generated.starts_with("20"));
         db.execute("DELETE FROM settings WHERE name='peer_id'", [])?;
     }
     let bytes = fs::read(&database)?;

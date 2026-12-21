@@ -7,13 +7,13 @@ import shutil
 import stat
 import tempfile
 from contextlib import closing, contextmanager
-from secrets import token_hex
 from string import hexdigits
 from pathlib import Path
 from importlib.resources import files
 
 from .codec import decode
 from .filesystem import safe_name
+from .identity import generate_peer_id
 from .jobs import TransferJobRecord, is_job_folder_id, validate_job_registrations
 from .protected_object import MAX_REFERENCE_PARTS, decode_reference_record
 from .protocol import StandardKey
@@ -41,7 +41,7 @@ def create(path: Path, key: VolumeKey):
             if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                 raise RuntimeError("Could not initialize protected rollback journal")
             db.executescript(body + "\n" + protected)
-            db.execute("INSERT INTO settings VALUES ('peer_id', ?)", (json.dumps(token_hex(20)),))
+            db.execute("INSERT INTO settings VALUES ('peer_id', ?)", (json.dumps(generate_peer_id().hex()),))
             _validate(db)
             db.commit()
         with stage.open("rb") as handle:

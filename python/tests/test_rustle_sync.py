@@ -22,10 +22,10 @@ from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
-from rustle_sync.protocol import open_state
+from rustle_sync.protocol import StandardKey, SubstreamClosed, open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
-from rustle_sync.resume import METADATA_BLOCK_SIZE, download_v2, resume
+from rustle_sync.resume import MAGIC, METADATA_BLOCK_SIZE, PieceStream, download_v2, resume
 from rustle_sync.store import FolderConfig, Store
 from rustle_sync.streams import StreamRules, _getxattr, _setxattr
 from rustle_sync.tree import Tree
@@ -291,6 +291,31 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(stale_dir.exists())
         self.assertTrue(keep_local.exists())
 
+    def test_unanswered_file_login_reopens_once_on_the_same_tunnel(self):
+        login = {b"f": b"fixture", b"sig": b"signed entry"}
+        request = MAGIC + codec.frame(login)
+        cases = [
+            ([SubstreamClosed(), request], True, 2, None),
+            ([SubstreamClosed(), SubstreamClosed()], True, 2, SubstreamClosed),
+            ([SubstreamClosed()], False, 1, SubstreamClosed),
+            ([EOFError()], True, 1, EOFError),
+            ([MAGIC[:3], SubstreamClosed()], True, 1, SubstreamClosed),
+            ([MAGIC + codec.frame({b"f": b"different"})], True, 1, ValueError),
+        ]
+        for frames, retry, count, failure in cases:
+            with self.subTest(count=count, failure=failure), patch("rustle_sync.resume.time.sleep"):
+                tunnel = Mock()
+                tunnel.open.side_effect = [b"orig", b"next"]
+                tunnel.substream_buffer.side_effect = lambda _: bytearray()
+                tunnel.append_substream.side_effect = bytearray.extend
+                tunnel.receive.side_effect = frames
+                with self.assertRaises(failure) if failure else nullcontext():
+                    stream = PieceStream(tunnel, login, 1, retry_closed=retry)
+                    self.assertEqual(stream.channel, b"next")
+                self.assertEqual(tunnel.open.call_count, count)
+                self.assertEqual([c.args for c in tunnel.mux.call_args_list[:count]],
+                                 [(3, ch, request) for ch in [b"orig", b"next"][:count]])
+
     def test_pull_auto_selects_v2_and_cleans_stage_for_file_over_v3_threshold(self):
         size = 1200 * 1024 + 5
         data = ((bytes(range(256)) * 4096) * 2)[:size]
@@ -399,11 +424,27 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.transport.call_count, 2)
         self.assertEqual(resume_call.call_args_list[0], resume_call.call_args_list[1])
 
+    def test_publish_rejects_tunnel_authenticated_for_another_share(self):
+        source = self.folder / "wrong-share.txt"
+        source.write_bytes(b"must not publish")
+        writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
+        tunnel = Mock(peer=PEER, share=bytes(20))
+        self.assertNotEqual(tunnel.share, StandardKey(WRITE_KEY).share)
+        with (
+            patch("rustle_sync.publish.Tunnel", return_value=tunnel),
+            patch("rustle_sync.publish.open_state") as opening,
+        ):
+            with self.assertRaisesRegex(ValueError, "authenticated writable share"):
+                writer.publish(source)
+        opening.assert_not_called()
+        tunnel.message.assert_not_called()
+
     def test_publish_same_path_requires_opt_in_and_increments_version(self):
         source = self.folder / "demo.bin"
         source.write_bytes(b"new content")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         tunnel, state, _, tree = snapshot(b"original")
+        tunnel.share = StandardKey(WRITE_KEY).share
         with (
             patch("rustle_sync.publish.Tunnel", return_value=tunnel),
             patch("rustle_sync.publish.open_state", return_value=(state, PUBLIC, tree)),
@@ -427,7 +468,7 @@ class ClientTests(unittest.TestCase):
         source.write_bytes(b"recreated")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         old_del, old_digest = signed_file(b"original", state=2, time_val=200, otime=7)
-        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel = Mock(peer=PEER, share=StandardKey(WRITE_KEY).share)
         tunnel.expect.side_effect = [
             {b"nodes": {b"/": {b"offset": 0, b"children": {NAME: old_digest}}}},
             {b"files": [old_del]},
@@ -448,7 +489,7 @@ class ClientTests(unittest.TestCase):
         source = self.folder / "empty.txt"
         source.write_bytes(b"")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
-        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel = Mock(peer=PEER, share=StandardKey(WRITE_KEY).share)
         tunnel.expect.side_effect = [{b"nodes": {b"/": {b"offset": 0, b"children": {}}}}]
         with (
             patch("rustle_sync.publish.Tunnel", return_value=tunnel),
@@ -731,11 +772,20 @@ class PeerIdAndCliTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.folder = Path(stack.enter_context(TemporaryDirectory()))
 
+    def test_peer_id_generation_replaces_entire_first_byte(self):
+        from rustle_sync.identity import generate_peer_id
+        raw = bytes([0xff]) + bytes(range(19))
+        with patch("rustle_sync.identity.token_bytes", return_value=raw) as rng:
+            self.assertEqual(generate_peer_id(), bytes([0x20]) + raw[1:])
+        rng.assert_called_once_with(20)
+
     def test_peer_id_persistence_hex_and_raw(self):
         id_file = self.folder / "state" / "peer.id"
         first = load_or_create_peer_id(id_file)
         self.assertEqual(len(first), 20)
+        self.assertEqual(first[0], 0x20)
         self.assertEqual(load_or_create_peer_id(id_file), first)
+        self.assertEqual(Client(ADDRESS, PORT, READ_KEY).peer_id[0], 0x20)
 
         c1 = Client(ADDRESS, PORT, READ_KEY, peer_id_file=id_file)
         c2 = Client(ADDRESS, PORT, READ_KEY, peer_id_file=id_file)

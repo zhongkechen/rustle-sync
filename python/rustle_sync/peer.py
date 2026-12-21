@@ -101,6 +101,7 @@ def request_size(rate, maximum):
 class Channel:
     kind: str = ""
     buffer: bytearray = field(default_factory=bytearray)
+    tree: Tree | None = None
     files: list = field(default_factory=list)
     offset: int = 0
     upload: V2Upload | None = None
@@ -301,7 +302,12 @@ class PeerSession:
                     })
                     raise ValueError(f"Peer clock skew ({skew}s) exceeds sync_max_time_diff ({self.max_time_diff}s)")
             self.refresh_tree()
-            root = {b"m": b"root", b"hash": self.tree.root, b"time": now,
+            # An incoming offer or another channel can refresh the session tree
+            # between get_root and the queries for this particular snapshot.
+            channel.tree = self.tree
+            channel.files = []
+            channel.offset = 0
+            root = {b"m": b"root", b"hash": channel.tree.root, b"time": now,
                     b"your_time": message.get(b"time", 0), b"extra": {}}
             if self.advanced is not None:
                 root[b"acl_hash"] = self.advanced.acl[b"hash"]
@@ -319,23 +325,24 @@ class PeerSession:
             self.advanced.accept_entries(message[b"list"])
             send(channel_id, {b"m": b"acl_entries_accepted"})
         elif kind == b"get_nodes":
+            tree = channel.tree or self.tree
             nodes = {}
             for query in message[b"paths"]:
                 key, offset = (query[b"path"], query.get(b"from", 0)) if isinstance(query, dict) else (query, 0)
                 path = tuple(segment for segment in key.split(b"/") if segment)
                 if not isinstance(offset, int) or offset < 0:
                     raise ValueError("Invalid directory offset")
-                nodes[key] = self.tree.node(path, offset, max(1, 1000 // max(1, len(message[b"paths"]))))
+                nodes[key] = tree.node(path, offset, max(1, 1000 // max(1, len(message[b"paths"]))))
             send(channel_id, {b"m": b"nodes", b"nodes": nodes})
         elif kind in (b"get_files", b"get_files_next"):
             if kind == b"get_files":
-                channel.files = self.tree.query(message[b"paths"])
+                channel.files = (channel.tree or self.tree).query(message[b"paths"])
                 channel.offset = 0
             page = channel.files[channel.offset:channel.offset + 256]
             channel.offset += len(page)
             send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
         elif kind == b"get_have_pieces":
-            availability, bits = self.tree.availability()
+            availability, bits = (channel.tree or self.tree).availability()
             response = {
                 b"m": b"have_pieces", b"hash": availability,
                 b"prev_hash": message.get(b"prev_hash", bytes(self.folder.key.digest_size)),
