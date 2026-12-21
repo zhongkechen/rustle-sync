@@ -19,7 +19,9 @@ use crate::bencode::{bytes, dict, int, Value};
 use crate::crypto::{
     generate_peer_id, path_value, read_path, safe_link, sha1, RelativePath, ShareKey,
 };
-use crate::folder::{display_path, now, save, stamp, visible_name, Folder, Preferences, Tree};
+use crate::folder::{
+    display_path, now, read_marker_file, save, stamp, visible_name, Folder, Preferences, Tree,
+};
 use crate::peer::{Published, Session};
 use crate::rate::Rates;
 use crate::transfer::{content_hash, make_info};
@@ -321,7 +323,7 @@ pub fn run(args: Direct) -> Result<()> {
                     let child = child?;
                     let name = child.file_name().as_bytes().to_vec();
                     if visible_name(&name) {
-                        plan.visit(&child.path(), &mut vec![name])?;
+                        plan.visit(&child.path(), &mut vec![name], false)?;
                     }
                 }
             } else {
@@ -336,7 +338,7 @@ pub fn run(args: Direct) -> Result<()> {
                 for depth in 1..path.len() {
                     plan.directory(path[..depth].to_vec(), 0o755, now())?;
                 }
-                plan.visit(&source, &mut path)?;
+                plan.visit(&source, &mut path, true)?;
             }
             link.publish(plan.entries)?;
         }
@@ -436,7 +438,7 @@ impl Publication<'_> {
         )
     }
 
-    fn visit(&mut self, source: &Path, path: &mut RelativePath) -> Result<()> {
+    fn visit(&mut self, source: &Path, path: &mut RelativePath, explicit: bool) -> Result<()> {
         ensure!(
             (1..=32).contains(&path.len()) && path.iter().all(|part| visible_name(part)),
             "unsupported source path"
@@ -453,7 +455,7 @@ impl Publication<'_> {
                 let name = item.file_name().as_bytes().to_vec();
                 if visible_name(&name) {
                     path.push(name);
-                    self.visit(&item.path(), path)?;
+                    self.visit(&item.path(), path, false)?;
                     path.pop();
                 }
             }
@@ -485,6 +487,14 @@ impl Publication<'_> {
                 stamp(&file.metadata()?) == snapshot,
                 "source changed during publication"
             );
+            let name = source.file_name().context("source needs a filename")?;
+            if read_marker_file(&file, name.as_bytes()).is_some() {
+                ensure!(
+                    !explicit,
+                    "Download the file before publishing its placeholder"
+                );
+                return Ok(());
+            }
             let mut main = dict([
                 ("path", path_value(path)),
                 ("type", int(1)),

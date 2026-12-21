@@ -188,6 +188,52 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual((pulled / name).read_bytes(), fixture)
 
 
+    @requires_version("v2", feature="sync")
+    def test_cli_publish_never_transfers_managed_placeholders(self):
+        daemon = self.start_node("cli-placeholder-peer", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "placeholder.key"
+        key_file.write_text(owner["key"])
+        key_file.chmod(0o600)
+        peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+        source = self.root / "docs"
+        source.mkdir()
+        marker = (b"Rustle Sync placeholder v1\nThe file is not on this device. "
+                  b"Use Download in the Rustle Sync Web UI.\n" + b"a" * 64 + b"\n")
+        managed = source / "missing.rsls"
+        managed.write_bytes(marker)
+        legacy = source / "old.rustlelink"
+        legacy.write_bytes(marker)
+        ordinary = source / "ordinary.rsls"
+        ordinary.write_bytes(b"ordinary user file, not a managed placeholder")
+        (source / "note.txt").write_bytes(b"keep this file")
+
+        aliases = ("marker-copy-new", "marker-copy-old")
+        for path, alias in zip((managed, legacy), aliases):
+            with self.subTest(name=path.name):
+                result = subprocess.run(cli_invocation(self.command, *map(str, (
+                    *peer, "publish", path, "--remote-path", alias))), cwd=self.root,
+                    capture_output=True, text=True, timeout=40)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Download the file before publishing its placeholder", result.stderr)
+                self.assertFalse((daemon.share / alias).exists())
+        self.run_cli(*peer, "publish", source, "--remote-path", "published")
+        self.run_cli(*peer, "publish", ordinary, "--remote-path", "ordinary-copy")
+        remote = daemon.share / "published"
+        wait_for("ordinary publication", 15,
+                 lambda: (remote / "note.txt").is_file()
+                 and (remote / "ordinary.rsls").is_file()
+                 and (daemon.share / "ordinary-copy").is_file())
+        self.assertEqual((remote / "note.txt").read_bytes(), b"keep this file")
+        self.assertEqual((remote / ordinary.name).read_bytes(), ordinary.read_bytes())
+        self.assertEqual((daemon.share / "ordinary-copy").read_bytes(), ordinary.read_bytes())
+        listing = self.run_cli(*peer, "list", "--all")
+        for name in (managed.name, legacy.name, *aliases):
+            self.assertNotIn(name, listing)
+        self.assertFalse((remote / managed.name).exists())
+        self.assertFalse((remote / legacy.name).exists())
+
+
     @requires_version("v2", feature="migration")
     def test_old_daemon_formats_are_rejected_without_rewriting(self):
         for old_format in ("rust-json", "unversioned-sqlite", "future-sqlite"):
