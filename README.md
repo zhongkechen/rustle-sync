@@ -15,7 +15,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 
 ### Design comparison
 
-All three sync files between peers without requiring central cloud storage. They differ in how peers are admitted, how they connect, and what they keep locally.
+Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without requiring central cloud storage. They differ in how peers are admitted, how they connect, and what they keep locally.
 
 | Design area | Rustle Sync | Resilio Sync | Syncthing |
 | --- | --- | --- | --- |
