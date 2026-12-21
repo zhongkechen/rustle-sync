@@ -67,7 +67,7 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 CLI 批量发布用例核对完整目录和每个文件的内容。`test_cli_bulk_publish_to_peer_daemon` 发布 300 个文件。`test_cli_publish_payload_after_full_manifest_page` 将唯一的非空文件排在一个目录和 127 个空文件之后。Rust CLI 每页最多发布 128 条，每页新开状态子流，核对签名快照后再继续。该页大小由发送端选择，协议允许使用其他大小。
 
-在 Linux 或 macOS（Apple Silicon）上运行完整 E2E 套件需要 Python 3.13 或更高版本及支持 `ssl.HAS_PSK` 的 OpenSSL。从仓库根目录运行以下命令；现有功能的 Python 实现测试也继续覆盖 3.10 和 3.12。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium（或 Google Chrome）和 Node.js。高级共享和 A/B 签名历史的磁盘契约还需要 OpenSSL 3 命令行工具（macOS 可通过 `brew install openssl@3` 安装）。
+在 Linux 或 macOS（Apple Silicon）上使用 Python 3.13 或更高版本，从仓库根目录运行以下命令；完整 E2E 套件还要求 Python 的 OpenSSL 构建启用 `ssl.HAS_PSK`。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium（或 Google Chrome）和 Node.js。高级共享和 A/B 签名历史的磁盘契约还需要 OpenSSL 3 命令行工具（macOS 可通过 `brew install openssl@3` 安装）。
 
 | 测试目标 | 入口 |
 | --- | --- |

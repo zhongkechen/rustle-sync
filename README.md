@@ -40,7 +40,7 @@ All three sync files between peers without requiring central cloud storage. They
 
 ### Installation
 
-Requires Python 3.10 or newer on Linux or macOS. From the repository root:
+Requires Python 3.13 or newer on Linux or macOS. From the repository root:
 
 ```sh
 python3 -m pip install ./python

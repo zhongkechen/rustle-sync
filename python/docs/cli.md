@@ -2,7 +2,7 @@
 
 English | [简体中文](cli.zh-CN.md)
 
-On Linux with Python 3.10 or later, install from the repository root:
+On Linux with Python 3.13 or later, install from the repository root:
 
 ```sh
 python3 -m pip install ./python
