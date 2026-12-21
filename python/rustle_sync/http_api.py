@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__ as VERSION
 from .archive import ARCHIVE, retention_days
 from .codec import sha
-from .daemon import ManagementError, endpoint, host_list
+from .daemon import ManagementError, endpoint, host_list, validate_default_sync_level, validate_share_file_ttl
 from .diagnostics import PREFERENCES, preferences
 from .protocol import StandardKey
 from .schedule import rate
@@ -564,8 +564,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
             show_always = params["files_default_show_always"]
             if not isinstance(show_always, bool):
                 raise ValueError("show_always must be a boolean")
-        share_ttl = int(params["share_file_ttl"]) if "share_file_ttl" in params else None
-        default_sync = int(params["defaultsynclevel"]) if "defaultsynclevel" in params else None
+        # The setters validate these ranges too, but a multi-field request
+        # must be rejected before any earlier setting is saved or published.
+        share_ttl = validate_share_file_ttl(params["share_file_ttl"]) if "share_file_ttl" in params else None
+        default_sync = validate_default_sync_level(params["defaultsynclevel"]) if "defaultsynclevel" in params else None
         node = self.node
         with node.lock:
             if name is not None:

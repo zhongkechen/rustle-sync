@@ -53,6 +53,57 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(node.http("GET", "client")["peerid"], old)
         self.assertEqual(persisted(), old)
 
+    @requires_version("v2", feature="management")
+    def test_rejected_client_settings_update_leaves_all_values_unchanged(self):
+        node = self.start_node("settings-validation")
+        initial = {"devicename": "Before", "defaultsynclevel": 2,
+                   "share_file_ttl": 3600, "dlrate": 256}
+        node.http("PATCH", "client/settings", initial)
+
+        def assert_settings(expected):
+            current = node.http("GET", "client/settings")
+            self.assertEqual({key: current[key] for key in expected}, expected)
+            _, legacy = legacy_session(node)
+            status, value = legacy("settings")
+            self.assertEqual(status, 200)
+            self.assertEqual({key: value["value"][key] for key in expected}, expected)
+
+        def patch_settings(legacy_api, values):
+            if legacy_api:
+                _, legacy = legacy_session(node)
+                status, result = legacy("setsettings", **values)
+                return status, result["value"] if status == 200 else None
+            try:
+                return 200, node.http("PATCH", "client/settings", values)
+            except AdapterHTTPError as exc:
+                return exc.status, None
+
+        for legacy_api in (False, True):
+            for invalid in ({"defaultsynclevel": 9}, {"share_file_ttl": 365 * 86400 + 1},
+                            {"share_file_ttl": -1}):
+                with self.subTest(legacy=legacy_api, invalid=invalid):
+                    # A valid multi-field prefix must not be applied when a
+                    # later field makes the complete request invalid.
+                    node.http("PATCH", "client/settings", initial)
+                    update = {"devicename": "Rejected", "defaultsynclevel": 1,
+                              "share_file_ttl": 7200, "dlrate": 512, **invalid}
+                    status, _ = patch_settings(legacy_api, update)
+                    self.assertEqual(status, 400)
+                    assert_settings(initial)
+                    node.stop()
+                    node.start(10)
+                    assert_settings(initial)
+
+            updated = {"devicename": "Accepted", "defaultsynclevel": 1,
+                       "share_file_ttl": 7200, "dlrate": 512}
+            status, result = patch_settings(legacy_api, updated)
+            self.assertEqual(status, 200)
+            self.assertEqual({key: result[key] for key in updated}, updated)
+            assert_settings(updated)
+            node.stop()
+            node.start(10)
+            assert_settings(updated)
+
     @requires_version("rustle", feature="management")
     def test_receive_directory_prompt_setting_is_shared_and_persistent(self):
         node = self.start_node("receive-directory-prefs")
