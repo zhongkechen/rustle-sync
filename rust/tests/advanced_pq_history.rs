@@ -376,3 +376,57 @@ fn shared_signature_primitive_vectors() {
         );
     }
 }
+
+#[test]
+fn shared_write_grant_continuity_vectors() {
+    use rustle_sync::advanced_pq_history::{classify_write_grant, GrantResult, GrantRevision};
+    type Revision = (i64, u8, Option<u8>, bool, Option<Vec<u8>>);
+    type Case = (
+        String,
+        u8,
+        (i64, u8),
+        (i64, u8),
+        Vec<Revision>,
+        usize,
+        String,
+    );
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../resources/vectors/adr0005-grant-continuity.json"
+    ))
+    .unwrap();
+    let parents = HashMap::from([
+        (snapshot(1), vec![]),
+        (snapshot(2), vec![snapshot(1)]),
+        (snapshot(3), vec![snapshot(1)]),
+        (snapshot(4), vec![snapshot(2)]),
+    ]);
+    for (name, candidate, cited, tip, revisions, limit, expected) in cases {
+        let revisions: Vec<_> = revisions
+            .into_iter()
+            .map(|(epoch, digest, previous, active, cutoff)| GrantRevision {
+                epoch,
+                digest: snapshot(digest),
+                previous: previous.map(snapshot),
+                active,
+                new_cutoff: cutoff.map(|heads| heads.into_iter().map(snapshot).collect()),
+            })
+            .collect();
+        let result = classify_write_grant(
+            &snapshot(candidate),
+            (cited.0, &snapshot(cited.1)),
+            (tip.0, &snapshot(tip.1)),
+            &revisions,
+            &parents,
+            limit,
+            8,
+            16,
+        );
+        let result = match result {
+            GrantResult::Continuing => "continuing",
+            GrantResult::HistoricalOnly => "historical-only",
+            GrantResult::Reject => "reject",
+            GrantResult::NeedHistory => "need-history",
+        };
+        assert_eq!(result, expected, "{name}");
+    }
+}

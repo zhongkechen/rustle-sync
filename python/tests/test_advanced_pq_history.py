@@ -211,3 +211,22 @@ class SignaturePrimitiveTests(unittest.TestCase):
                 else:
                     self.assertIsNone(pq)
                 self.assertEqual(ed is True and pq is True, available is True and expected_ed and expected_pq)
+
+
+class WriteGrantContinuityTests(unittest.TestCase):
+    def test_shared_vectors(self):
+        from rustle_sync.advanced_pq_history import classify_write_grant
+
+        path = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-grant-continuity.json"
+        parents = {snapshot(1): [], snapshot(2): [snapshot(1)], snapshot(3): [snapshot(1)],
+                   snapshot(4): [snapshot(2)]}
+        for name, candidate, cited, tip, revisions, limit, expected in json.loads(path.read_text()):
+            with self.subTest(case=name):
+                result = classify_write_grant(
+                    snapshot(candidate), (cited[0], snapshot(cited[1])), (tip[0], snapshot(tip[1])),
+                    [(epoch, snapshot(digest), snapshot(prev) if prev is not None else None,
+                      active, [snapshot(head) for head in heads] if heads is not None else None)
+                     for epoch, digest, prev, active, heads in revisions],
+                    parents, limit, 8, 16,
+                )
+                self.assertEqual(result.value, expected)

@@ -1,0 +1,21 @@
+[
+  ["unrelated ACL revision leaves grant active", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, true, null]], 8, "continuing"],
+  ["old grant may support accepted cutoff history", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, [2]]], 8, "historical-only"],
+  ["old grant can verify ancestors", 1, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, [2]]], 8, "historical-only"],
+  ["backdated child cannot use closed grant", 4, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, [2]]], 8, "reject"],
+  ["offline sibling cannot use closed grant", 3, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, [2]]], 8, "reject"],
+  ["fresh grant does not reopen old grant", 4, [1, 11], [3, 13], [[1, 11, null, true, null], [2, 12, 11, false, [2]], [3, 13, 12, false, null]], 8, "reject"],
+  ["fresh exact grant citing Q3 allowed", 4, [3, 13], [3, 13], [[3, 13, 12, true, null]], 8, "continuing"],
+  ["closed ID cannot reopen", 4, [1, 11], [3, 13], [[1, 11, null, true, null], [2, 12, 11, false, [2]], [3, 13, 12, true, null]], 8, "reject"],
+  ["read grant never permits writes", 2, [1, 11], [1, 11], [[1, 11, null, false, null]], 8, "reject"],
+  ["wrong cited digest", 2, [1, 10], [2, 12], [[1, 11, null, true, null], [2, 12, 11, true, null]], 8, "reject"],
+  ["wrong accepted tip digest", 2, [1, 11], [2, 13], [[1, 11, null, true, null], [2, 12, 11, true, null]], 8, "need-history"],
+  ["missing middle revision", 2, [1, 11], [3, 13], [[1, 11, null, true, null], [3, 13, 11, true, null]], 8, "need-history"],
+  ["wrong predecessor digest", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 10, true, null]], 8, "need-history"],
+  ["missing cutoff ancestry", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, [9]]], 8, "need-history"],
+  ["closure requires signed cutoff", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, null]], 8, "reject"],
+  ["explicit empty cutoff excludes all", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, []]], 8, "reject"],
+  ["cutoff may not be replaced", 4, [1, 11], [3, 13], [[1, 11, null, true, null], [2, 12, 11, false, [2]], [3, 13, 12, false, [4]]], 8, "reject"],
+  ["bounded history", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, true, null]], 1, "need-history"],
+  ["invalid cited future epoch", 2, [3, 13], [2, 12], [], 8, "reject"]
+]

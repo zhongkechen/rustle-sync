@@ -123,3 +123,83 @@ pub fn classify_acl_revision(
         AclResult::NeedHistory
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantResult {
+    Continuing,
+    HistoricalOnly,
+    Reject,
+    NeedHistory,
+}
+
+/// An authenticated revision's authorization summary for one exact grant.
+pub struct GrantRevision {
+    pub epoch: i64,
+    pub digest: AclDigest,
+    pub previous: Option<AclDigest>,
+    pub active: bool,
+    pub new_cutoff: Option<Vec<SnapshotId>>,
+}
+
+/// Check continuity of one already authenticated snapshot's exact grant.
+///
+/// The caller verifies signatures, extracts the exact member/device/file-key/grant
+/// binding, and validates grant ID freshness before this check. Supply only the
+/// contiguous authenticated range from the cited ACL revision to the accepted tip.
+/// Continuing isn't authorization to install or serve a snapshot: ancestry,
+/// contents and checkpoint still require verification. This classification
+/// neither resolves an ACL fork nor delays revocation.
+pub fn classify_write_grant(
+    candidate: &SnapshotId,
+    cited_revision: (i64, &AclDigest),
+    accepted_tip: (i64, &AclDigest),
+    revisions: &[GrantRevision],
+    verified_parents: &HashMap<SnapshotId, Vec<SnapshotId>>,
+    max_revisions: usize,
+    max_nodes: usize,
+    max_edges: usize,
+) -> GrantResult {
+    if cited_revision.0 <= 0 || cited_revision.0 > accepted_tip.0 {
+        return GrantResult::Reject;
+    }
+    let count = accepted_tip.0 - cited_revision.0 + 1;
+    if usize::try_from(count).ok() != Some(revisions.len()) || revisions.len() > max_revisions {
+        return GrantResult::NeedHistory;
+    }
+    let mut previous_digest = None;
+    let mut closing_heads = None;
+    for (index, revision) in revisions.iter().enumerate() {
+        if revision.epoch != cited_revision.0 + index as i64
+            || (index != 0 && revision.previous.as_ref() != previous_digest)
+        {
+            return GrantResult::NeedHistory;
+        }
+        if index == 0 && (&revision.digest != cited_revision.1 || !revision.active) {
+            return GrantResult::Reject;
+        }
+        if revision.active {
+            if closing_heads.is_some() || revision.new_cutoff.is_some() {
+                return GrantResult::Reject;
+            }
+        } else if closing_heads.is_none() {
+            let Some(heads) = revision.new_cutoff.as_deref() else {
+                return GrantResult::Reject;
+            };
+            closing_heads = Some(heads);
+        } else if revision.new_cutoff.is_some() {
+            return GrantResult::Reject;
+        }
+        previous_digest = Some(&revision.digest);
+    }
+    if previous_digest != Some(accepted_tip.1) {
+        return GrantResult::NeedHistory;
+    }
+    let Some(heads) = closing_heads else {
+        return GrantResult::Continuing;
+    };
+    match closed_grant_cutoff(candidate, heads, verified_parents, max_nodes, max_edges) {
+        Cutoff::HistoricalOnly => GrantResult::HistoricalOnly,
+        Cutoff::Outside => GrantResult::Reject,
+        Cutoff::Incomplete => GrantResult::NeedHistory,
+    }
+}

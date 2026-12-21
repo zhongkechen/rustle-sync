@@ -91,3 +91,65 @@ def classify_acl_revision(
     if epoch == tip_epoch + 1 and previous == tip_digest:
         return AclResult.ADVANCE
     return AclResult.NEED_HISTORY
+
+
+class GrantResult(Enum):
+    CONTINUING = "continuing"
+    HISTORICAL_ONLY = "historical-only"
+    REJECT = "reject"
+    NEED_HISTORY = "need-history"
+
+
+def classify_write_grant(
+    candidate: bytes,
+    cited_revision: tuple[int, bytes],
+    accepted_tip: tuple[int, bytes],
+    revisions: Sequence[tuple[int, bytes, bytes | None, bool, Sequence[bytes] | None]],
+    verified_parents: Mapping[bytes, Sequence[bytes]],
+    max_revisions: int, max_nodes: int, max_edges: int,
+) -> GrantResult:
+    """Check continuity of one already authenticated snapshot's exact grant.
+
+    Each revision describes (epoch, digest, previous, exact grant active,
+    newly signed cutoff heads or None). The caller must verify signatures,
+    extract the exact member/device/file-key/grant binding, and validate
+    grant ID freshness before this check. Only the contiguous authenticated
+    range from the snapshot's cited revision to the accepted tip is supplied.
+    A continuing result is not authorization to install or serve a snapshot:
+    its ancestry, contents and checkpoint still require verification. This
+    classification neither resolves an ACL fork nor delays revocation.
+    """
+    if not 0 < cited_revision[0] <= accepted_tip[0] < 1 << 63:
+        return GrantResult.REJECT
+    count = accepted_tip[0] - cited_revision[0] + 1
+    if len(revisions) != count or count > max_revisions:
+        return GrantResult.NEED_HISTORY
+    previous_digest = None
+    closing_heads = None
+    for index, (epoch, digest, previous, active, cutoff) in enumerate(revisions):
+        if epoch != cited_revision[0] + index or (index and previous != previous_digest):
+            return GrantResult.NEED_HISTORY
+        if not isinstance(active, bool):
+            return GrantResult.REJECT
+        if not index and (digest != cited_revision[1] or not active):
+            return GrantResult.REJECT
+        if active:
+            if closing_heads is not None or cutoff is not None:
+                return GrantResult.REJECT
+        elif closing_heads is None:
+            if cutoff is None:
+                return GrantResult.REJECT
+            closing_heads = cutoff
+        elif cutoff is not None:
+            return GrantResult.REJECT
+        previous_digest = digest
+    if previous_digest != accepted_tip[1]:
+        return GrantResult.NEED_HISTORY
+    if closing_heads is None:
+        return GrantResult.CONTINUING
+    outcome = closed_grant_cutoff(candidate, closing_heads, verified_parents, max_nodes, max_edges)
+    return {
+        Cutoff.HISTORICAL_ONLY: GrantResult.HISTORICAL_ONLY,
+        Cutoff.OUTSIDE: GrantResult.REJECT,
+        Cutoff.INCOMPLETE: GrantResult.NEED_HISTORY,
+    }[outcome]
