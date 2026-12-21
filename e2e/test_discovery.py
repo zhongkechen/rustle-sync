@@ -155,7 +155,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "relayed.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=40)
 
-    @requires_version("v2", feature="discovery")
+    @requires_version("rustle", feature="discovery")
     def test_daemon_discovers_peer_via_dht_sync_conf(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind((LOOPBACK, 0))
@@ -176,11 +176,11 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "dht.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
 
-    @requires_version("v2", feature="discovery")
+    @requires_version("rustle", feature="discovery")
     def test_dht_discovers_peer_on_shared_utp_socket(self):
         self.check_dht_on_shared_utp_socket(listen_host="::")
 
-    @requires_version("v2", feature="discovery")
+    @requires_version("rustle", feature="discovery")
     def test_dht_discovers_peer_after_shared_utp_port_fallback(self):
         self.check_dht_on_shared_utp_socket(listen_host=LOOPBACK, force_fallback=True)
 
