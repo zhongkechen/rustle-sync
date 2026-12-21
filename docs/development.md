@@ -67,7 +67,7 @@ An open state channel answers file, node and availability queries from the tree 
 
 The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
 
-Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.13 or later.
+Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.13 or later. The full E2E suite requires a Python OpenSSL build with `ssl.HAS_PSK` enabled.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
 Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B history disk contracts use OpenSSL 3 (`brew install openssl@3` on macOS).
@@ -121,6 +121,21 @@ On Linux, `test_lan_discovery_syncs_without_known_hosts` uses IPv4 broadcast
 uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
+
+`test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` uses an
+explicit TLS-PSK protocol fixture, not the selected peer. It authenticates
+with an A/B share's binary password and canonical Base32 share ID, checks
+both DHE-PSK AES-GCM suites, fragmented ClientHello, unknown/wrong credentials,
+paused shares and wrong-share credentials, then publishes signed file data
+and verifies the read-only target's disk contents and isolation from another share.
+New daemon and direct-client peer IDs are 20 bytes: byte zero is `0x20`,
+and the remaining 19 bytes are OS-generated randomness. Persisted, imported
+and explicitly supplied 20-byte IDs are preserved even with other prefixes;
+this is a generation rule, not an admission check. DHT node IDs and share
+credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
+certificate TLS use their original dispatch paths. The Python daemon needs
+Python 3.13+ with PSK support for direct standard TLS-PSK; earlier Python
+versions retain SRP and certificate TLS but reject this opening explicitly.
 
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 

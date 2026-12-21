@@ -3,6 +3,10 @@
 """LAN and Tracker discovery workflows."""
 
 import hashlib
+import base64
+import ssl
+import time
+from ipaddress import ip_address
 import json
 import socket
 import sys
@@ -238,6 +242,93 @@ class DiscoveryTests(DaemonTestCase):
         received = receiver.share / "discovered.txt"
         wait_for(f"{description} exact file contents", 10,
                  lambda: received.is_file() and received.read_bytes() == content)
+
+    @requires_version("v2", feature="discovery", peer_fixture="standard TLS-PSK client")
+    def test_inbound_standard_tls_psk_authenticates_share_and_transfers_file(self):
+        from rustle_sync.protocol import StandardKey, SocketWire, Tunnel
+        from rustle_sync.filesystem import safe_path
+        from rustle_sync.publish import _publish_on_tunnel
+
+        # This protocol fixture is an active TLS client, not the selected peer.
+        # Both real target implementations must accept the same encrypted bytes.
+        self.assertTrue(getattr(ssl, "HAS_PSK", False), "TLS-PSK fixture requires Python 3.13+ with PSK support")
+        target = self.start_node("psk-receiver", listen_host=LOOPBACK)
+        key = StandardKey.generate(version=2)
+        entry = target.http("POST", "folders", {"path": str(target.share), "secret": key.read_key,
+                                          "searchlan": False, "searchdht": False, "usetracker": False, "relay": False})
+        sibling = target.root / "other-share"
+        sibling.mkdir()
+        other = StandardKey.generate(version=2)
+        target.http("POST", "folders", {"path": str(sibling), "secret": other.read_key,
+                                          "searchlan": False, "searchdht": False, "usetracker": False, "relay": False})
+        identity = base64.b32encode(key.share).decode("ascii")
+
+        def context(identity, password, cipher):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE  # mutually authenticated PSK; no certificate cipher
+            ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+            ctx.set_ciphers(cipher)
+            ctx.set_psk_client_callback(lambda _: (identity, password))
+            return ctx
+
+        def rejected(identity, password):
+            ctx = context(identity, password, "DHE-PSK-AES128-GCM-SHA256")
+            with socket.create_connection((LOOPBACK, target.peer_port), timeout=5) as sock:
+                with self.assertRaises((ssl.SSLError, ConnectionError)):
+                    ctx.wrap_socket(sock)
+            self.assertEqual(list(target.share.glob("*.bin")), [])
+
+        rejected(base64.b32encode(bytes(20)).decode(), key.password)
+        rejected(identity, bytes(20))
+        rejected(identity.lower(), key.password)
+        rejected(base64.b32encode(other.share).decode(), key.password)
+        target.http("PATCH", f"folders/{entry['id']}/prefs", {"paused": True})
+        rejected(identity, key.password)
+        target.http("PATCH", f"folders/{entry['id']}/prefs", {"paused": False})
+
+        # A fragmented first record must reach the TLS library intact, not be
+        # consumed as the four-byte length of an advanced certificate opening.
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        fragmented = context(identity, key.password, "DHE-PSK-AES128-GCM-SHA256").wrap_bio(incoming, outgoing)
+        with socket.create_connection((LOOPBACK, target.peer_port), timeout=5) as sock:
+            with self.assertRaises(ssl.SSLWantReadError):
+                fragmented.do_handshake()
+            hello = outgoing.read()
+            self.assertEqual(hello[0], 0x16)
+            self.assertGreater(len(hello), 5)
+            for part in (hello[:1], hello[1:3], hello[3:]):
+                sock.sendall(part)
+                time.sleep(0.02)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fragmented.do_handshake()
+                    sock.sendall(outgoing.read())
+                    break
+                except ssl.SSLWantReadError:
+                    sock.sendall(outgoing.read())
+                    sock.settimeout(max(0.001, deadline - time.monotonic()))
+                    data = sock.recv(65536)
+                    self.assertTrue(data)
+                    incoming.write(data)
+            self.assertEqual(fragmented.cipher()[0], "DHE-PSK-AES128-GCM-SHA256")
+
+        for i, cipher in enumerate(("DHE-PSK-AES128-GCM-SHA256", "DHE-PSK-AES256-GCM-SHA384")):
+            with self.subTest(cipher=cipher):
+                ctx = context(identity, key.password, cipher)
+                with socket.create_connection((LOOPBACK, target.peer_port), timeout=5) as sock:
+                    with ctx.wrap_socket(sock) as tls:
+                        self.assertEqual(tls.cipher()[0], cipher)
+                        tunnel = Tunnel(SocketWire(tls, timeout=10), ip_address(LOOPBACK),
+                                        target.peer_port, key, secure_share=key.share,
+                                        peer_id=bytes([0x20 + i]) + bytes(19), verbose=False)
+                        name = f"tls-{i}.bin"
+                        payload = b"verified standard TLS-PSK file" * (i + 1)
+                        self.assertTrue(_publish_on_tunnel(tunnel, key, safe_path(name), payload, len(payload)))
+                wait_for("TLS-PSK published contents", 15,
+                         lambda: (target.share / name).is_file() and (target.share / name).read_bytes() == payload)
+                self.assertFalse((sibling / name).exists())
 
     @requires_version("v2", feature="discovery")
     def test_lan_discovery_syncs_without_known_hosts(self):

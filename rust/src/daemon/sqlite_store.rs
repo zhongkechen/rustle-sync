@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::{jobs::Job, settings::Settings, KnownHost, PeerId, Registration, State};
 use crate::bencode::{bytes, decode, dict, encode, int, Value as BValue};
-use crate::crypto::{random, ShareKey};
+use crate::crypto::{generate_peer_id, ShareKey};
 use crate::folder::Preferences;
 
 // A local registration ID is also a directory component in the piece cache.
@@ -175,7 +175,7 @@ impl SqliteStore {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
             db.execute_batch(SCHEMA)?;
-            let peer = initial_peer.unwrap_or_else(random);
+            let peer = initial_peer.unwrap_or_else(generate_peer_id);
             db.execute(
                 "INSERT INTO settings VALUES ('peer_id', ?1)",
                 [json!(hex::encode(peer)).to_string()],

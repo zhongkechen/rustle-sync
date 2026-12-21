@@ -4,6 +4,7 @@ COPY python/pyproject.toml python/README.md python/LICENSE ./
 COPY python/rustle_sync/ ./rustle_sync/
 COPY resources/assets/ ./rustle_sync/assets/
 COPY resources/sql/storage-v1.sql ./rustle_sync/state_schema.sql
+COPY resources/tls/ffdhe2048.pem ./rustle_sync/ffdhe2048.pem
 RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels .
 
 FROM python:3.13-slim-bookworm

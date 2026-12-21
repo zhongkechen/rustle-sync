@@ -67,7 +67,7 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 CLI 批量发布用例核对完整目录和每个文件的内容。`test_cli_bulk_publish_to_peer_daemon` 发布 300 个文件。`test_cli_publish_payload_after_full_manifest_page` 将唯一的非空文件排在一个目录和 127 个空文件之后。Rust CLI 每页最多发布 128 条，每页新开状态子流，核对签名快照后再继续。该页大小由发送端选择，协议允许使用其他大小。
 
-在 Linux 或 macOS（Apple Silicon）上使用 Python 3.13 或更高版本，从仓库根目录运行以下命令。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium（或 Google Chrome）和 Node.js。高级共享和 A/B 签名历史的磁盘契约还需要 OpenSSL 3 命令行工具（macOS 可通过 `brew install openssl@3` 安装）。
+在 Linux 或 macOS（Apple Silicon）上使用 Python 3.13 或更高版本，从仓库根目录运行以下命令；完整 E2E 套件还要求 Python 的 OpenSSL 构建启用 `ssl.HAS_PSK`。[测试入口](../e2e/run.py)只依赖 Python 标准库。请先安装待测的命令行程序。界面和链接相关测试还需要 Chromium（或 Google Chrome）和 Node.js。高级共享和 A/B 签名历史的磁盘契约还需要 OpenSSL 3 命令行工具（macOS 可通过 `brew install openssl@3` 安装）。
 
 | 测试目标 | 入口 |
 | --- | --- |
@@ -102,6 +102,8 @@ python3 -m unittest discover -s e2e/tests -v
 按节点角色选择命令。命令行用例用 `--target-adapter` 执行 CLI，用 `--peer-adapter` 启动服务端。关联设备和密文副本的重启用例用 `--target-adapter` 启动需要重启的节点，所有者和额外的只读节点都用 `--peer-adapter`。局域网和 TCP Tracker 发现用例以 `--peer-adapter` 发送、`--target-adapter` 接收。REST 和旧版 API 文件传输用例以 `--target-adapter` 发送、`--peer-adapter` 接收。
 
 在 Linux 上，`test_lan_discovery_syncs_without_known_hosts` 使用 IPv4 广播（模式 2），`test_ipv4_multicast_lan_discovery_syncs_without_known_hosts` 使用 IPv4 组播（模式 1）。macOS 上原有 LAN 用例仍使用组播。两个用例均使用全新只读共享、IPv4 回环绑定和双方协商的 LAN 端口，不使用已知对端、DHT、Tracker 或 Relay。
+
+`test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` 使用独立的 TLS-PSK 协议夹具，而非指定的对端。使用 A/B 共享的二进制凭据和规范 Base32 共享标识认证，验证两个 DHE-PSK AES-GCM 套件、分段 ClientHello、未知或错误凭据、暂停共享及其他共享凭据，随后发送签名文件并验证只读被测端落盘及共享隔离。新建守护进程和直连客户端的 Peer ID 为 20 字节，首字节固定 `0x20`，其余 19 字节来自操作系统随机源。已有、迁移导入及显式指定的 20 字节身份不改写，即使首字节不同；此规则仅用于生成，不用于拒绝来访节点。DHT 节点 ID 和共享凭据不变。原版 LAN 互操作测试独立运行。SRP 与高级共享证书 TLS 保留原有分流。Python 守护进程直接 TLS-PSK 需要 Python 3.13+ 及 PSK 支持，旧版本仍支持 SRP 和证书 TLS，但明确拒绝此开场。
 
 用例断言只验证 `--target-adapter`（被测端）的行为，`--peer-adapter` 仅用于配合测试，不应添加判断对端是否行为正确的断言。可以通过检查对端共享目录中的文件变化（或未被改写）来观察被测端的出站协议效果，但不要断言对端的管理 HTTP 响应与错误码、重启对端验证其自身持久化、在对端制造本地故障来测试其容错，或校验对端的 Web UI。若协议的双向角色都需要验证（例如拥有者与成员、发送端与接收端），应分别通过由 `--target-adapter` 扮演对应角色的用例覆盖。
 

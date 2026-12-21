@@ -16,7 +16,9 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
 
 use crate::bencode::{bytes, dict, int, Value};
-use crate::crypto::{path_value, random, read_path, safe_link, sha1, RelativePath, ShareKey};
+use crate::crypto::{
+    generate_peer_id, path_value, read_path, safe_link, sha1, RelativePath, ShareKey,
+};
 use crate::folder::{display_path, now, save, stamp, visible_name, Folder, Preferences, Tree};
 use crate::peer::{Published, Session};
 use crate::rate::Rates;
@@ -80,8 +82,9 @@ enum Operation {
 }
 
 fn peer_id(path: Option<&Path>) -> Result<PeerId> {
-    let id = random();
-    let Some(path) = path else { return Ok(id) };
+    let Some(path) = path else {
+        return Ok(generate_peer_id());
+    };
     match fs::symlink_metadata(path) {
         Ok(status) => {
             ensure!(
@@ -97,6 +100,7 @@ fn peer_id(path: Option<&Path>) -> Result<PeerId> {
                 .map_err(|_| anyhow::anyhow!("invalid peer ID length"))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let id = generate_peer_id();
             let parent = path
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
