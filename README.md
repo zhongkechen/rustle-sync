@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface for setting up and managing sync.
 
-- **Join with a single share key.** Paste the key and choose a local folder. The key grants read-only or read-write access; there's no separate device-pairing step.
+- **Create or join a share easily.** Choose a folder to create a share key. On another device, simply paste the key and choose a local folder to join, with no separate device pairing. The key grants read-only or read-write access.
 - **Send files once.** Create an expiring link without setting up a permanent share.
 - **Resume interrupted transfers.** Pick up where you left off, even from another peer that has the same file version.
 - **Choose what each device keeps.** Sync only the files you need, keep a ciphertext-only replica, or restore older versions when archiving is enabled.
