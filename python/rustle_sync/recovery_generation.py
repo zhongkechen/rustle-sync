@@ -8,6 +8,7 @@ from secrets import token_hex
 import os
 import re
 import stat
+from tempfile import TemporaryFile
 from typing import Sequence
 
 from .encrypted_objects import MAX_PIECE, _TAG_SIZE, ObjectKind, open_piece
@@ -256,6 +257,82 @@ def open_selected_piece(
         plaintext = open_piece(read_secret, share_id, kind, version, index, length, ciphertext, digest)
         _require_current(recovery, generation)
         return plaintext
+
+
+def stage_selected_content(
+    share_root: Path, staging_directory: Path, generation: bytes, authenticated_index: bytes,
+    read_secret: bytes, share_id: bytes, version: bytes, pieces: Sequence[tuple[int, int, bytes]],
+    expected_length: int, max_plaintext_bytes: int,
+):
+    """Reconstruct one authenticated content object into an anonymous staging file.
+
+    The caller has authenticated the descriptor, exact selected inventory and
+    complete ordered piece list, authorized reading, and supplied a trusted
+    staging directory on a trusted device outside the stopped replica. This
+    helper does not parse paths, establish authorization or install files.
+    A zero-length object still needs an authenticated piece before staging.
+    On failure no staging handle or named plaintext output is returned.
+    """
+    if (type(expected_length) is not int or type(max_plaintext_bytes) is not int or
+            not 0 <= expected_length <= max_plaintext_bytes < 1 << 63 or not pieces):
+        raise ValueError("Invalid recovery content size or piece list")
+    if not isinstance(generation, bytes) or len(generation) != 32:
+        raise ValueError("Invalid recovery generation ID")
+    if not isinstance(authenticated_index, bytes):
+        raise ValueError("Invalid authenticated recovery index")
+    index_ref = (len(authenticated_index), sha256(authenticated_index).digest())
+    _validate_reference(*index_ref)
+    remaining = expected_length
+    for position, (index, length, digest) in enumerate(pieces):
+        _validate_reference(length, digest)
+        if (type(index) is not int or index != position or length > MAX_PIECE or
+                length > remaining or (length == 0 and (expected_length != 0 or len(pieces) != 1))):
+            raise ValueError("Invalid recovery content piece")
+        remaining -= length
+    if remaining:
+        raise ValueError("Recovery content length mismatch")
+
+    staging_directory = staging_directory.resolve(strict=True)
+    if staging_directory.is_relative_to(share_root.resolve(strict=True)):
+        raise ValueError("Plaintext staging must be outside the replica")
+    with _recovery_directory(share_root) as (recovery, directory, _, _):
+        _require_current(recovery, generation)
+
+        def verify_index():
+            with _regular_file("index", directory(generation.hex(), recovery)) as stream:
+                _verify_ciphertext_stream(stream, *index_ref)
+
+        verify_index()
+        block_dir = directory("blocks", recovery)
+
+        def read_piece(reference):
+            index, length, digest = reference
+            _require_current(recovery, generation)
+            with _regular_file(digest.hex(), block_dir) as stream:
+                ciphertext = _read_bounded(stream, length + _TAG_SIZE)
+            plaintext = open_piece(read_secret, share_id, ObjectKind.CONTENT, version,
+                                   index, length, ciphertext, digest)
+            _require_current(recovery, generation)
+            return plaintext
+
+        # Authenticate before opening any plaintext output, including empty files.
+        first = read_piece(pieces[0])
+        staged = TemporaryFile(mode="w+b", dir=staging_directory)
+        try:
+            staged.write(first)
+            del first
+            for position in range(1, len(pieces)):
+                staged.write(read_piece(pieces[position]))
+            staged.flush()
+            if staged.tell() != expected_length:
+                raise ValueError("Recovery content length mismatch")
+            verify_index()
+            _require_current(recovery, generation)
+            staged.seek(0)
+            return staged
+        except BaseException:
+            staged.close()
+            raise
 
 
 def publish_recovery_generation(

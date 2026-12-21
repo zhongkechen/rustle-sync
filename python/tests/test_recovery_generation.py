@@ -16,6 +16,7 @@ from rustle_sync.recovery_generation import (
     publish_recovery_generation,
     selected_index,
     stage_ciphertext_block,
+    stage_selected_content,
     stage_recovery_index,
     verify_ciphertext_block,
     verify_selected_generation,
@@ -108,6 +109,110 @@ class RecoveryGenerationTests(unittest.TestCase):
             self.assertEqual(block.read_bytes(), ciphertext)
             with self.assertRaises(ValueError):
                 read()
+
+    def test_stage_selected_content_requires_all_authenticated_pieces(self):
+        from rustle_sync.encrypted_objects import ObjectKind, ObjectSealer, MAX_PIECE, replica_membership
+        with TemporaryDirectory() as tmp:
+            root, staging = Path(tmp) / "replica", Path(tmp) / "staging"
+            blocks = root / ".sync/Recovery/blocks"
+            blocks.mkdir(parents=True)
+            staging.mkdir()
+            sentinel = staging / "existing.txt"
+            sentinel.write_bytes(b"keep")
+            generation, secret, share = b"g" * 32, b"k" * 32, b"s" * 32
+            selector = blocks.parent / "CURRENT"
+            original_selector = generation.hex().encode("ascii") + b"\n"
+            selector.write_bytes(original_selector)
+            index = blocks.parent / generation.hex() / "index"
+            index.parent.mkdir()
+            index_bytes = b"authenticated inventory fixture"
+            index.write_bytes(index_bytes)
+
+            def fixture(values):
+                sealer = ObjectSealer(secret, share, ObjectKind.CONTENT)
+                refs = []
+                for index, value in enumerate(values):
+                    ciphertext = sealer.seal_next(value)
+                    digest = sha256(ciphertext).digest()
+                    (blocks / digest.hex()).write_bytes(ciphertext)
+                    refs.append((index, len(value), digest))
+                return sealer.version, refs
+
+            payload = [b"a" * MAX_PIECE, b"last"]
+            version, refs = fixture(payload)
+            total = sum(map(len, payload))
+
+            def stage(pieces=refs, length=total, maximum=total, key=secret, out=staging, object_version=version):
+                return stage_selected_content(root, out, generation, index_bytes, key, share, object_version,
+                                              pieces, length, maximum)
+
+            with stage() as recovered:
+                self.assertEqual(recovered.read(), b"".join(payload))
+                self.assertEqual(list(staging.iterdir()), [sentinel])
+            # Replica secret must not open a plaintext output at all.
+            with patch.object(recovery_generation, "TemporaryFile") as temporary:
+                with self.assertRaises(ValueError):
+                    stage(key=replica_membership(secret, share))
+                temporary.assert_not_called()
+            reindexed = [(index, length, digest)
+                         for index, (_, length, digest) in enumerate(refs[::-1])]
+            for options in ({"pieces": refs[::-1]}, {"pieces": reindexed},
+                            {"pieces": refs[:1]}, {"pieces": []},
+                            {"maximum": total - 1}, {"length": total + 1, "maximum": total + 1},
+                            {"out": root}):
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    stage(**options)
+            late = blocks / refs[-1][2].hex()
+            contents = late.read_bytes()
+            late.unlink()
+            with self.assertRaises(FileNotFoundError):
+                stage()
+            late.write_bytes(b"x" + contents[1:])
+            with self.assertRaises(ValueError):
+                stage()
+            late.write_bytes(contents)
+            index.unlink()
+            with self.assertRaises(FileNotFoundError):
+                stage()
+            index.write_bytes(b"changed index")
+            with self.assertRaises(ValueError):
+                stage()
+            index.write_bytes(index_bytes)
+            decrypt = recovery_generation.open_piece
+
+            def drift_index(*args):
+                result = decrypt(*args)
+                if args[4] == 1:
+                    index.write_bytes(b"changed during reconstruction")
+                return result
+
+            with patch.object(recovery_generation, "open_piece", side_effect=drift_index):
+                with self.assertRaises(ValueError):
+                    stage()
+            index.write_bytes(index_bytes)
+
+            def drift(*args):
+                result = decrypt(*args)
+                if args[4] == 1:
+                    selector.write_bytes(b"0" * 64 + b"\n")
+                return result
+
+            with patch.object(recovery_generation, "open_piece", side_effect=drift):
+                with self.assertRaisesRegex(ValueError, "selector changed"):
+                    stage()
+            self.assertEqual(selector.read_bytes(), b"0" * 64 + b"\n")
+            selector.write_bytes(original_selector)
+
+            empty_version, empty_refs = fixture([b""])
+            with stage(pieces=empty_refs, length=0, maximum=0, object_version=empty_version) as recovered:
+                self.assertEqual(recovered.read(), b"")
+            with patch.object(recovery_generation, "TemporaryFile") as temporary:
+                with self.assertRaises(ValueError):
+                    stage(pieces=empty_refs, length=0, maximum=0, object_version=empty_version,
+                          key=replica_membership(secret, share))
+                temporary.assert_not_called()
+            self.assertEqual(list(staging.iterdir()), [sentinel])
+            self.assertEqual(sentinel.read_bytes(), b"keep")
 
     def test_stage_index_keeps_current_and_refuses_replacement(self):
         with TemporaryDirectory() as tmp:

@@ -12,7 +12,7 @@ use rustix::fs::{
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -327,6 +327,99 @@ pub(crate) fn open_selected_piece(
     Ok(plaintext)
 }
 
+/// Reconstruct an authenticated content object into anonymous trusted staging.
+/// The caller has authenticated the descriptor, exact selected inventory and
+/// complete ordered piece list, authorized reading, and supplied a trusted
+/// staging directory outside the stopped replica. No paths are parsed and
+/// no files are installed. An empty object still needs an authenticated piece.
+#[allow(dead_code)]
+pub(crate) fn stage_selected_content(
+    share_root: &Path,
+    staging_directory: &Path,
+    id: &[u8; 32],
+    authenticated_index: &[u8],
+    read_secret: &[u8; 32],
+    share_id: &[u8; 32],
+    version: &[u8; 32],
+    pieces: &[PieceRef<'_>],
+    expected_length: u64,
+    max_plaintext_bytes: u64,
+) -> Result<File> {
+    ensure!(
+        expected_length <= max_plaintext_bytes
+            && max_plaintext_bytes <= i64::MAX as u64
+            && !pieces.is_empty(),
+        "Invalid recovery content size or piece list"
+    );
+    let mut remaining = expected_length;
+    for (index, piece) in pieces.iter().enumerate() {
+        ensure!(
+            piece.index == u64::try_from(index)?
+                && piece.length <= MAX_PIECE
+                && piece.length as u64 <= remaining
+                && (piece.length != 0 || (expected_length == 0 && pieces.len() == 1)),
+            "Invalid recovery content piece"
+        );
+        remaining -= piece.length as u64;
+    }
+    ensure!(remaining == 0, "Recovery content length mismatch");
+
+    let staging_directory = staging_directory.canonicalize()?;
+    ensure!(
+        !staging_directory.starts_with(share_root.canonicalize()?),
+        "Plaintext staging must be outside the replica"
+    );
+    let recovery = recovery_directory(share_root)?;
+    require_current(&recovery, Some(id))?;
+    let index_digest = Sha256::digest(authenticated_index).into();
+    let verify_index = || -> Result<()> {
+        let selected = directory(&recovery, &hex::encode(id))?;
+        verify_stream(
+            &mut regular_file(&selected, "index")?,
+            authenticated_index.len().try_into()?,
+            &index_digest,
+        )
+    };
+    verify_index()?;
+    let block_dir = directory(&recovery, "blocks")?;
+    let read_piece = |piece: &PieceRef<'_>| -> Result<Vec<u8>> {
+        require_current(&recovery, Some(id))?;
+        let ciphertext = file(
+            &block_dir,
+            &hex::encode(piece.digest),
+            (piece.length + TAG_SIZE) as u64,
+        )?;
+        let plaintext = open_piece(
+            read_secret,
+            share_id,
+            ObjectKind::Content,
+            version,
+            piece,
+            &ciphertext,
+        )?;
+        require_current(&recovery, Some(id))?;
+        Ok(plaintext)
+    };
+
+    // Authenticate before opening any plaintext output, even for an empty file.
+    let first = read_piece(&pieces[0])?;
+    let mut staged = tempfile::tempfile_in(staging_directory)?;
+    staged.write_all(&first)?;
+    drop(first);
+    for piece in &pieces[1..] {
+        staged.write_all(&read_piece(piece)?)?;
+    }
+    staged.flush()?;
+    ensure!(
+        staged.stream_position()? == expected_length,
+        "Recovery content length mismatch"
+    );
+    verify_index()?;
+    require_current(&recovery, Some(id))?;
+    staged.seek(SeekFrom::Start(0))?;
+    Ok(staged)
+}
+
 fn replace_selector(
     recovery: &OwnedFd,
     temporary: &str,
@@ -490,6 +583,167 @@ mod tests {
         fs::write(&current, format!("{}\n", "0".repeat(64)))?;
         assert!(read(&key, 0, 7, &digest).is_err());
         assert_eq!(fs::read(&block)?, ciphertext);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_selected_content_requires_all_authenticated_pieces() -> Result<()> {
+        use crate::encrypted_objects::{replica_membership, ObjectSealer};
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("replica");
+        let staging = tmp.path().join("staging");
+        let recovery = root.join(".sync/Recovery");
+        let blocks = recovery.join("blocks");
+        fs::create_dir_all(&blocks)?;
+        fs::create_dir(&staging)?;
+        let sentinel = staging.join("existing.txt");
+        fs::write(&sentinel, b"keep")?;
+        let id = [b'g'; 32];
+        let current = recovery.join("CURRENT");
+        let selector = format!("{}\n", hex::encode(id));
+        fs::write(&current, &selector)?;
+        let index_path = recovery.join(hex::encode(id)).join("index");
+        fs::create_dir_all(index_path.parent().unwrap())?;
+        let index_bytes = b"authenticated inventory fixture";
+        fs::write(&index_path, index_bytes)?;
+        let secret = [b'k'; 32];
+        let share = [b's'; 32];
+        let mut sealer = ObjectSealer::new(&secret, share, ObjectKind::Content)?;
+        let first = vec![b'a'; MAX_PIECE];
+        let last = b"last";
+        let c1 = sealer.seal_next(&first)?;
+        let c2 = sealer.seal_next(last)?;
+        let d1: [u8; 32] = Sha256::digest(&c1).into();
+        let d2: [u8; 32] = Sha256::digest(&c2).into();
+        fs::write(blocks.join(hex::encode(d1)), &c1)?;
+        let late = blocks.join(hex::encode(d2));
+        fs::write(&late, &c2)?;
+        let refs = [
+            PieceRef {
+                index: 0,
+                length: first.len(),
+                digest: &d1,
+            },
+            PieceRef {
+                index: 1,
+                length: last.len(),
+                digest: &d2,
+            },
+        ];
+        let total = (first.len() + last.len()) as u64;
+        let stage = |pieces: &[PieceRef<'_>], length, maximum, key: &[u8; 32], out: &Path| {
+            stage_selected_content(
+                &root,
+                out,
+                &id,
+                index_bytes,
+                key,
+                &share,
+                sealer.version(),
+                pieces,
+                length,
+                maximum,
+            )
+        };
+        let mut restored = stage(&refs, total, total, &secret, &staging)?;
+        let mut result = Vec::new();
+        restored.read_to_end(&mut result)?;
+        assert_eq!(result, [&first[..], last].concat());
+        assert_eq!(fs::read_dir(&staging)?.count(), 1);
+        assert!(stage(
+            &refs,
+            total,
+            total,
+            &replica_membership(&secret, &share)?,
+            &staging
+        )
+        .is_err());
+        let reversed = [
+            PieceRef {
+                index: 1,
+                length: last.len(),
+                digest: &d2,
+            },
+            PieceRef {
+                index: 0,
+                length: first.len(),
+                digest: &d1,
+            },
+        ];
+        assert!(stage(&reversed, total, total, &secret, &staging).is_err());
+        let reindexed = [
+            PieceRef {
+                index: 0,
+                length: last.len(),
+                digest: &d2,
+            },
+            PieceRef {
+                index: 1,
+                length: first.len(),
+                digest: &d1,
+            },
+        ];
+        assert!(stage(&reindexed, total, total, &secret, &staging).is_err());
+        assert!(stage(&refs[..1], total, total, &secret, &staging).is_err());
+        assert!(stage(&[], total, total, &secret, &staging).is_err());
+        assert!(stage(&refs, total, total - 1, &secret, &staging).is_err());
+        assert!(stage(&refs, total + 1, total + 1, &secret, &staging).is_err());
+        assert!(stage(&refs, total, total, &secret, &root).is_err());
+        fs::remove_file(&late)?;
+        assert!(stage(&refs, total, total, &secret, &staging).is_err());
+        let mut tampered = c2.clone();
+        tampered[0] ^= 1;
+        fs::write(&late, tampered)?;
+        assert!(stage(&refs, total, total, &secret, &staging).is_err());
+        fs::write(&late, &c2)?;
+        fs::remove_file(&index_path)?;
+        assert!(stage(&refs, total, total, &secret, &staging).is_err());
+        fs::write(&index_path, b"changed index")?;
+        assert!(stage(&refs, total, total, &secret, &staging).is_err());
+        fs::write(&index_path, index_bytes)?;
+        fs::write(&current, format!("{}\n", "0".repeat(64)))?;
+        assert!(stage(&refs, total, total, &secret, &staging).is_err());
+        fs::write(&current, &selector)?;
+        let mut empty = ObjectSealer::new(&secret, share, ObjectKind::Content)?;
+        let encrypted_empty = empty.seal_next(b"")?;
+        let digest: [u8; 32] = Sha256::digest(&encrypted_empty).into();
+        fs::write(blocks.join(hex::encode(digest)), encrypted_empty)?;
+        let empty_ref = [PieceRef {
+            index: 0,
+            length: 0,
+            digest: &digest,
+        }];
+        let mut recovered = stage_selected_content(
+            &root,
+            &staging,
+            &id,
+            index_bytes,
+            &secret,
+            &share,
+            empty.version(),
+            &empty_ref,
+            0,
+            0,
+        )?;
+        let mut bytes = Vec::new();
+        recovered.read_to_end(&mut bytes)?;
+        assert!(bytes.is_empty());
+        assert!(stage_selected_content(
+            &root,
+            &staging,
+            &id,
+            index_bytes,
+            &replica_membership(&secret, &share)?,
+            &share,
+            empty.version(),
+            &empty_ref,
+            0,
+            0
+        )
+        .is_err());
+        assert_eq!(fs::read_dir(&staging)?.count(), 1);
+        assert_eq!(fs::read(&sentinel)?, b"keep");
+        assert_eq!(fs::read(&current)?, selector.as_bytes());
         Ok(())
     }
 

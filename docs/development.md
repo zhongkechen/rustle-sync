@@ -437,6 +437,8 @@ again when consuming them; this is not a restore or freshness decision.
 
 The selected-piece reader rechecks the selector around a bounded block read and authenticates the exact bytes it consumes with AES-GCM, rejecting tampered, missing or substituted data and a replica secret. It returns one in-memory piece to a caller that already authenticated the inventory, without installing output.
 
+The content staging component tests reconstruct an ordered object from bounded authenticated pieces into an anonymous temporary file outside the replica. They recheck the authenticated index before and after reconstruction and reject an incorrect total, missing/reordered/tampered pieces, a changed index or selector, and a replica secret even for an authenticated empty piece. No named plaintext file or replacement is installed. The caller must still verify the descriptor, signed inventory and authorization, supply a trusted staging directory and validate decrypted paths before any installation; the helper does not establish the final v5 encoding or expose recovery through the daemon.
+
 The ciphertext staging test verifies bytes before making the digest-named block visible. Short, oversized and corrupt input never publishes a block. A repeat keeps the verified file, and an invalid existing file is not overwritten. The selector is unchanged.
 
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
