@@ -344,6 +344,7 @@ pub(crate) struct Tunnel {
     rx: Option<StreamCipher>,
     packed: Vec<u8>,
     position: usize,
+    rx_heartbeats: usize,
     compression: Option<CompressionBuffer>,
     compressed_tx_bytes: (u64, u64),
     pub(crate) share: Vec<u8>,
@@ -459,6 +460,7 @@ impl Tunnel {
             rx: Some(StreamCipher::new(&session[20..], answer.data("nonce")?)?),
             packed: Vec::new(),
             position: 0,
+            rx_heartbeats: 0,
             compression: None,
             compressed_tx_bytes: (0, 0),
             share: share.to_vec(),
@@ -527,6 +529,7 @@ impl Tunnel {
             rx: Some(StreamCipher::new(&session[..20], remote_nonce)?),
             packed: Vec::new(),
             position: 0,
+            rx_heartbeats: 0,
             compression: None,
             compressed_tx_bytes: (0, 0),
             share: share.to_vec(),
@@ -632,6 +635,7 @@ impl Tunnel {
             rx: None,
             packed: Vec::new(),
             position: 0,
+            rx_heartbeats: 0,
             compression: None,
             compressed_tx_bytes: (0, 0),
             share: share.to_vec(),
@@ -660,6 +664,7 @@ impl Tunnel {
             rx: None,
             packed: Vec::new(),
             position: 0,
+            rx_heartbeats: 0,
             compression: None,
             compressed_tx_bytes: (0, 0),
             share: share.to_vec(),
@@ -892,6 +897,27 @@ impl Tunnel {
     }
 
     pub(crate) fn receive_before(&mut self, deadline: Instant) -> Result<MuxFrame> {
+        self.receive_frame_before(deadline, false)
+    }
+
+    pub(crate) fn receive_idle(&mut self) -> Result<MuxFrame> {
+        self.receive_frame_before(Instant::now() + OPERATION_TIMEOUT, true)
+    }
+
+    fn received_heartbeat(&mut self) -> Result<()> {
+        self.rx_heartbeats += 1;
+        ensure!(
+            self.rx_heartbeats < 64,
+            "too many consecutive tunnel heartbeats"
+        );
+        Ok(())
+    }
+
+    fn receive_frame_before(
+        &mut self,
+        deadline: Instant,
+        yield_heartbeat: bool,
+    ) -> Result<MuxFrame> {
         self.flush()?;
         for _ in 0..64 {
             self.fill(10, deadline)?;
@@ -903,13 +929,19 @@ impl Tunnel {
             self.fill(length, deadline)?;
             let start = self.position;
             self.position += length;
-            if header[5] != 5 {
-                return Ok(MuxFrame {
-                    op: header[5],
-                    channel: header[6..].try_into().unwrap(),
-                    payload: self.packed[start + 10..start + length].to_vec(),
-                });
+            if header[5] == 5 {
+                self.received_heartbeat()?;
+                if !yield_heartbeat {
+                    continue;
+                }
+            } else {
+                self.rx_heartbeats = 0;
             }
+            return Ok(MuxFrame {
+                op: header[5],
+                channel: header[6..].try_into().unwrap(),
+                payload: self.packed[start + 10..start + length].to_vec(),
+            });
         }
         bail!("too many consecutive tunnel heartbeats")
     }
@@ -934,6 +966,11 @@ impl Tunnel {
                 let size = (length - 10 - payload.len()).min(block.len());
                 self.read_until(&mut block[..size], deadline)?;
                 payload.extend_from_slice(&block[..size]);
+            }
+            if header[5] == 5 && !self.packed.is_empty() {
+                // An outer heartbeat is not part of a partial inner frame.
+                self.received_heartbeat()?;
+                continue;
             }
             if header[5] == 6 {
                 let inflated = inflate(&payload)?;
@@ -1033,6 +1070,7 @@ pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
         rx: None,
         packed: Vec::new(),
         position: 0,
+        rx_heartbeats: 0,
         compression: None,
         compressed_tx_bytes: (0, 0),
         share: share.to_vec(),
@@ -1089,5 +1127,55 @@ fn idle_tunnel_releases_consumed_large_receive_buffer() -> Result<()> {
     sender.mux(3, channel, b"after idle")?;
     assert!(receiver.ready(Duration::from_millis(10))?);
     assert_eq!(receiver.receive()?.payload, b"after idle");
+    Ok(())
+}
+
+#[test]
+fn idle_heartbeat_preserves_next_frame_partial_compression_and_limit() -> Result<()> {
+    let (mut sender, mut receiver) = test_tunnels(&[1; 20])?;
+    let channel = *b"test";
+    sender.mux(5, [0; 4], &[])?;
+    sender.mux(3, channel, b"next")?;
+    assert_eq!(receiver.receive_idle()?.op, 5);
+    assert_eq!(receiver.receive()?.payload, b"next");
+    sender.mux(5, [0; 4], &[])?;
+    sender.mux(3, channel, b"active")?;
+    assert_eq!(receiver.receive()?.payload, b"active");
+
+    let payload = b"fragmented".repeat(80);
+    let mut inner = vec![2];
+    inner.extend(((10 + payload.len()) as u32).to_be_bytes());
+    inner.push(3);
+    inner.extend(channel);
+    inner.extend(&payload);
+    let compressed = |sender: &mut Tunnel, part: &[u8]| -> Result<()> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(part)?;
+        let data = encoder.finish()?;
+        let mut frame = vec![2];
+        frame.extend(((10 + data.len()) as u32).to_be_bytes());
+        frame.extend([6, 0, 0, 0, 0]);
+        frame.extend(data);
+        sender.send(&frame)
+    };
+    compressed(&mut sender, &inner[..7])?;
+    sender.mux(5, [0; 4], &[])?;
+    compressed(&mut sender, &inner[7..])?;
+    let received = receiver.receive_idle()?;
+    assert_eq!(received.op, 3);
+    assert_eq!(received.channel, channel);
+    assert_eq!(received.payload, payload);
+
+    for _ in 0..63 {
+        sender.mux(5, [0; 4], &[])?;
+        assert_eq!(receiver.receive_idle()?.op, 5);
+    }
+    sender.mux(5, [0; 4], &[])?;
+    assert!(receiver
+        .receive_idle()
+        .err()
+        .expect("heartbeat limit must be enforced")
+        .to_string()
+        .contains("too many consecutive tunnel heartbeats"));
     Ok(())
 }

@@ -184,10 +184,10 @@ class PeerSession:
     def refresh_tree(self):
         self.tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
 
-    def receive(self, *, deadline=None):
+    def receive(self, *, deadline=None, yield_heartbeat=False):
         if self.folder.config != self.config:
             raise EOFError("Folder settings changed")
-        self.frame(*self.tunnel.read_frame(deadline=deadline))
+        self.frame(*self.tunnel.read_frame(deadline=deadline, yield_heartbeat=yield_heartbeat))
 
     def apply_offers(self):
         while self.offers:
@@ -740,7 +740,9 @@ def accept_peer(
                 delay = max(0, next_poll - time.monotonic())
                 session.tunnel.flush_compressed()
                 if session.tunnel.has_buffered_rx() or (delay > 0 and select.select([connection], [], [], delay)[0]):
-                    session.receive()
+                    # A complete heartbeat is an idle event, not a reason
+                    # to wait for another frame past the reconciliation poll.
+                    session.receive(yield_heartbeat=True)
                 else:
                     reconcile(session)
                     with folder.lock:

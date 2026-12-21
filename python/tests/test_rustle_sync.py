@@ -128,6 +128,8 @@ def make_tunnel_pair():
         t.verbose = False
         t.on_unmatched = None
         t.last_tx = 0.0
+        # This socketpair fixture bypasses the real Tunnel constructors.
+        t._rx_heartbeats = 0
         return t
 
     t1 = build(f1_in, f1_out, StreamCipher(key_a, nonce_a), StreamCipher(key_b, nonce_b), PEER, REMOTE_PEER)
