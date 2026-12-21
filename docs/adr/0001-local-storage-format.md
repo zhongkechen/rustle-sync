@@ -138,7 +138,7 @@ protocol records as their original byte strings.
 
 | Table (key) | Fields in `data` |
 | --- | --- |
-| `object_refs(folder, purpose, root, path)` | `parts` is the ordered object list below. Use the absolute share root bytes for share download caches and archives; use an empty root for volume-local objects. |
+| `object_refs(folder, purpose, root, path)` | `parts` is the ordered object list below. Use the absolute root bytes for archives and an empty root otherwise. |
 | `share_history(share_id)` | `protocol`, pinned `descriptor`, sorted list `heads` and optional `external` checkpoint reference. During an external commit keep `prior_heads` and `pending_heads`. |
 | `snapshots(share_id, snapshot_id)` | Signed `header`, ordered `parents`, inventory `root`, signed deletion evidence `deletions` and integer `complete` (0 or 1). |
 | `snapshot_items(share_id, snapshot_id, digest)` | `kind` (`page` or `block`), `length` and verified local `parts` or a replica ciphertext block reference. A missing row conveys no availability. |
@@ -296,7 +296,7 @@ header and nonce in that order. Reject noncanonical slots, mismatched
 references, truncated data and trailing bytes.
 
 Add a protected SQLite mapping keyed by local folder ID, purpose and
-logical path bytes. Include the absolute share root for share download caches and archives. The `parts` field lists
+logical path bytes. For archives also include the root. The `parts` field lists
 ordered bencoded `[object_id, generation, length]` tuples, with raw 32-byte
 IDs and lengths in bytes. Split payloads over 64 GiB into bounded objects.
 Represent an empty file with one zero-length object. Commit the map with

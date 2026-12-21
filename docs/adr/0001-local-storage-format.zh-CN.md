@@ -86,7 +86,7 @@ v1 的本地存储加密是可选功能，与登录独立。新卷默认使用�
 
 | 表（主键） | `data` 字段 |
 | --- | --- |
-| `object_refs(folder, purpose, root, path)` | `parts` 是下文的有序对象列表。属于共享的续传数据和归档使用其绝对根目录的原始字节；卷内对象使用空根目录字节串。 |
+| `object_refs(folder, purpose, root, path)` | `parts` 是下文的有序对象列表。归档使用绝对根目录原始字节，其他用途使用空根目录字节串。 |
 | `share_history(share_id)` | `protocol`、固定的 `descriptor`、排序后的分支头列表 `heads`、可选的外部检查点引用 `external`。跨存储提交期间同时保留 `prior_heads` 和 `pending_heads`。 |
 | `snapshots(share_id, snapshot_id)` | 签名头 `header`、有序父节点 `parents`、清单根 `root`、签名删除证据 `deletions` 和整数 `complete`（0 或 1）。 |
 | `snapshot_items(share_id, snapshot_id, digest)` | `kind`（`page` 或 `block`）、`length`、已验证的本地 `parts` 或副本密文块引用。缺行不表示数据可用。 |
@@ -177,7 +177,7 @@ SQLite 之外的私有文件使用 [AES-256-GCM](https://www.rfc-editor.org/rfc/
 
 HKDF-SHA-384 使用卷 ID 为盐，输出 32 字节，标签以不带终止符的 ASCII `rustle-sync/storage-v1/` 开头。套件 1 使用 AES-256-GCM 封装。各槽从对应的 32 字节外部凭据派生封装密钥，后缀为 `wrap/` 加槽号原始字节。从卷密钥分别派生 `database` 和 `files`。从 `files` 派生各对象密钥，后缀为 `immutable-object/` 加完整对象头。各块用 12 字节序号作 nonce，依次认证卷 ID、对象头和 nonce。拒绝非规范槽、不匹配的引用、截断或尾随数据。
 
-在受保护的 SQLite 中新增映射，以本地文件夹 ID、用途和逻辑路径原始字节为键，属于共享的续传数据和归档另加根目录。`parts` 按顺序保存 bencode 元组 `[object_id, generation, length]` 的列表，两个标识均用 32 字节原值，长度以字节为单位。超过 64 GiB 的内容拆成大小受限的对象。空文件使用一个零长度对象。映射与所属记录一起提交。最后一个持久引用消失后才能回收该世代。未提交的文件不能作为登记依据。
+在受保护的 SQLite 中新增映射，以本地文件夹 ID、用途和逻辑路径原始字节为键，归档另加根目录。`parts` 按顺序保存 bencode 元组 `[object_id, generation, length]` 的列表，两个标识均用 32 字节原值，长度以字节为单位。超过 64 GiB 的内容拆成大小受限的对象。空文件使用一个零长度对象。映射与所属记录一起提交。最后一个持久引用消失后才能回收该世代。未提交的文件不能作为登记依据。
 
 ### 可移植的密文副本恢复
 

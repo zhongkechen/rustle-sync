@@ -515,6 +515,7 @@ impl Node {
                 peer: *peer,
                 utp_only: *utp,
                 tracker_seen: peer.map(|_| observation.first_seen),
+                standard_lan: false,
             });
         }
         contacts

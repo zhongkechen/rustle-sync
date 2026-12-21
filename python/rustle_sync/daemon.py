@@ -1313,9 +1313,13 @@ class Node:
         with self.lock:
             addresses = dict.fromkeys(config.hosts if config.usehosts else ())
             now = time.monotonic()
+            lan_peer_ids = {}
             if config.searchlan:
-                addresses.update(dict.fromkeys(host for host, seen in self.discoveries.get(config.id, {}).items()
-                                               if now - seen < 30))
+                discovered = dict.fromkeys(host for host, seen in self.discoveries.get(config.id, {}).items()
+                                           if now - seen < 30)
+                addresses.update(discovered)
+                lan_peer_ids = {host: pid for host, pid in self.discovery_peer_ids.get(config.id, {}).items()
+                                if host in discovered}
             if config.searchdht:
                 addresses.update(dict.fromkeys(host for host, seen in self.dht_peers.get(config.id, {}).items()
                                                if now - seen < 1800))
@@ -1361,6 +1365,7 @@ class Node:
                 peer = sync_peer(
                     folder, address, port, self.name.encode(),
                     track=self.track_socket, max_time_diff=self.sync_max_time_diff,
+                    lan_peer_id=lan_peer_ids.get(host),
                     **self._tunnel_compression_kwargs(),
                 )
             except TransferInterrupted:
