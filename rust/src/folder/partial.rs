@@ -669,7 +669,7 @@ impl Folder {
             .collect()
     }
 
-    pub(crate) fn finish_cached(&self) -> Result<()> {
+    pub(crate) fn finish_cached<G>(&self, commit: impl Fn() -> Result<G>) -> Result<()> {
         let sources = {
             let index = self.index.lock().unwrap();
             self.partial_sources(&index)?
@@ -685,7 +685,7 @@ impl Folder {
                 continue;
             };
             cache.metadata(&source.entry, &source.info, &self.key)?;
-            match self.finish(plan, source.info, &cache) {
+            match self.finish(plan, source.info, &cache, &commit) {
                 Ok(true) => cache.clear()?,
                 Ok(false) => {}
                 Err(error) if error.is::<crate::transfer::CachedPieceLost>() => {}

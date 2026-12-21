@@ -30,6 +30,32 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_manifest_download_timeout_summary_is_target_only(self):
+        with TemporaryDirectory() as tmp:
+            share = Path(tmp)
+            (share / "exact").write_bytes(b"same")
+            (share / "different").write_bytes(b"wrong")
+            paths = {"exact": b"same", "different": b"expected", "missing": b"later"}
+            def http(method, route):
+                self.assertEqual(method, "GET")
+                if route == "folders/id/files":
+                    return {"files": [{"path": "exact", "progress": 100},
+                                      {"path": "different", "progress": 50},
+                                      {"path": "missing", "progress": 0}]}
+                self.assertEqual(route, "folders/id")
+                return {"synclevel": 2}
+            node = SimpleNamespace(share=share, http=http)
+            self.assertEqual(test_manifest_pages.manifest_download_summary(node, "id", paths), {
+                "exact": 1, "missing": 1, "different": 1, "unreadable": 0,
+                "indexed": 3, "partial": 1, "reported_complete": 1, "synclevel": 2,
+            })
+            def unavailable(*args):
+                raise TimeoutError("management timeout")
+            node.http = unavailable
+            summary = test_manifest_pages.manifest_download_summary(node, "id", paths)
+            self.assertEqual(summary["target_api"], "TimeoutError")
+            self.assertEqual(summary["exact"], 1)
+
     def test_standard_tls_fixture_child_failure_is_not_reported_as_success(self):
         # CI may run the implementation suite first in this interpreter.
         # Verify the fixture's isolation in a genuinely fresh runner process,

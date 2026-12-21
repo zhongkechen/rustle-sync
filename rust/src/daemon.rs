@@ -1109,7 +1109,9 @@ impl Node {
                                 self.diagnostics.clear_folder(id);
                             }
                         }
-                        self.log(scan.and_then(|_| folder.finish_cached()));
+                        self.log(scan.and_then(|_| {
+                            folder.finish_cached(|| self.rates.download_commit(&self.paused))
+                        }));
                         if expire && !suspect_root {
                             self.log(folder.expire_archive(retention));
                         }

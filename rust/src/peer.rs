@@ -179,6 +179,13 @@ impl Session {
             .wait(size, || self.check_active().is_ok())
     }
 
+    /// Guard the local durable portion only, never while waiting for a peer.
+    pub(crate) fn download_commit(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.rates.download_commit(&self.paused)?;
+        self.check_active()?;
+        Ok(guard)
+    }
+
     fn upload_bytes(&mut self, channel: ChannelId, data: &[u8]) -> Result<()> {
         for part in data.chunks(self.rates.upload.chunk_size(MAX_RECORD)) {
             self.rates
@@ -886,7 +893,7 @@ impl Session {
                 else {
                     continue;
                 };
-                match folder.finish(incoming, info, &cache) {
+                match folder.finish(incoming, info, &cache, || self.download_commit()) {
                     Ok(true) => {
                         cache.clear()?;
                         if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
