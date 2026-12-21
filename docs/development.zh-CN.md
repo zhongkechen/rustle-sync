@@ -103,7 +103,7 @@ python3 -m unittest discover -s e2e/tests -v
 
 在 Linux 上，`test_lan_discovery_syncs_without_known_hosts` 使用 IPv4 广播（模式 2），`test_ipv4_multicast_lan_discovery_syncs_without_known_hosts` 使用 IPv4 组播（模式 1）。macOS 上原有 LAN 用例仍使用组播。两个用例均使用全新只读共享、IPv4 回环绑定和双方协商的 LAN 端口，不使用已知对端、DHT、Tracker 或 Relay。
 
-`test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` 使用独立的 TLS-PSK 协议夹具，而非指定的对端。使用 A/B 共享的二进制凭据和规范 Base32 共享标识认证，验证两个 DHE-PSK AES-GCM 套件、分段 ClientHello、未知或错误凭据、暂停共享及其他共享凭据，随后发送签名文件并验证只读被测端落盘及共享隔离。新建守护进程和直连客户端的 Peer ID 为 20 字节，首字节固定 `0x20`，其余 19 字节来自操作系统随机源。已有、迁移导入及显式指定的 20 字节身份不改写，即使首字节不同；此规则仅用于生成，不用于拒绝来访节点。DHT 节点 ID 和共享凭据不变。原版 LAN 互操作测试独立运行。SRP 与高级共享证书 TLS 保留原有分流。Python 守护进程直接 TLS-PSK 需要 Python 3.13+ 及 PSK 支持，旧版本仍支持 SRP 和证书 TLS，但明确拒绝此开场。
+`test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` 使用独立的 TLS-PSK 协议夹具，而非指定的对端。使用 A/B 共享的二进制凭据和规范 Base32 共享标识认证，验证两个 DHE-PSK AES-GCM 套件、分段 ClientHello、未知或错误凭据、暂停共享及其他共享凭据，随后发送签名文件并验证只读被测端落盘及共享隔离。签名及密钥生成在夹具子进程中执行，通过私有管道传递参数，黑盒运行器不导入实现。新建守护进程和直连客户端的 Peer ID 为 20 字节，首字节固定 `0x20`，其余 19 字节来自操作系统随机源。已有、迁移导入及显式指定的 20 字节身份不改写，即使首字节不同；此规则仅用于生成，不用于拒绝来访节点。DHT 节点 ID 和共享凭据不变。原版 LAN 互操作测试独立运行。SRP 与高级共享证书 TLS 保留原有分流。Python 守护进程直接 TLS-PSK 需要 Python 3.13+ 及 PSK 支持，不支持 PSK 的 Python 构建会明确拒绝此开场。
 
 用例断言只验证 `--target-adapter`（被测端）的行为，`--peer-adapter` 仅用于配合测试，不应添加判断对端是否行为正确的断言。可以通过检查对端共享目录中的文件变化（或未被改写）来观察被测端的出站协议效果，但不要断言对端的管理 HTTP 响应与错误码、重启对端验证其自身持久化、在对端制造本地故障来测试其容错，或校验对端的 Web UI。若协议的双向角色都需要验证（例如拥有者与成员、发送端与接收端），应分别通过由 `--target-adapter` 扮演对应角色的用例覆盖。
 

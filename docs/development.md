@@ -128,14 +128,16 @@ with an A/B share's binary password and canonical Base32 share ID, checks
 both DHE-PSK AES-GCM suites, fragmented ClientHello, unknown/wrong credentials,
 paused shares and wrong-share credentials, then publishes signed file data
 and verifies the read-only target's disk contents and isolation from another share.
+The signing and key generation run in fixture subprocesses over private pipes;
+the black-box runner never imports the implementation.
 New daemon and direct-client peer IDs are 20 bytes: byte zero is `0x20`,
 and the remaining 19 bytes are OS-generated randomness. Persisted, imported
 and explicitly supplied 20-byte IDs are preserved even with other prefixes;
 this is a generation rule, not an admission check. DHT node IDs and share
 credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
 certificate TLS use their original dispatch paths. The Python daemon needs
-Python 3.13+ with PSK support for direct standard TLS-PSK; earlier Python
-versions retain SRP and certificate TLS but reject this opening explicitly.
+Python 3.13+ with PSK support for direct standard TLS-PSK; a Python build
+without PSK support rejects this opening explicitly.
 
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
