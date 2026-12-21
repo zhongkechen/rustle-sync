@@ -4,11 +4,16 @@
 use anyhow::{ensure, Context, Result};
 use openssl::rand::rand_bytes;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     daemon::sqlite_store::{validate_advanced_rows, SqliteStore},
-    protected_object::{decode_reference_record, MAX_REFERENCE_PARTS},
+    protected_object::{decode_reference_record, verify_referenced, Purpose, MAX_REFERENCE_PARTS},
     volume_key::VolumeKey,
 };
 
@@ -77,6 +82,18 @@ fn create_with_identity(
 /// Open existing state under the caller's exclusive volume lock.
 pub fn open(path: &Path, key: &VolumeKey) -> Result<Connection> {
     let absolute = std::path::absolute(path)?;
+    inspect(&absolute, key, preflight)?;
+    let db = connect(&absolute, key, false)?;
+    validate(&db)?;
+    Ok(db)
+}
+
+fn inspect(
+    path: &Path,
+    key: &VolumeKey,
+    inspect_view: impl FnOnce(&Connection, &Path) -> Result<()>,
+) -> Result<()> {
+    let absolute = std::path::absolute(path)?;
     let storage = absolute
         .parent()
         .context("missing volume directory")?
@@ -98,7 +115,7 @@ pub fn open(path: &Path, key: &VolumeKey) -> Result<Connection> {
     // A writable connection can checkpoint even on a failed open. Immutable
     // readers ignore WAL, so recover outstanding logs on private copies only.
     if files.len() == 1 {
-        preflight(&connect(&absolute, key, true)?, &storage)?;
+        inspect_view(&connect(&absolute, key, true)?, &storage)?;
     } else {
         let temp = tempfile::Builder::new()
             .prefix(".protected-check-")
@@ -106,11 +123,64 @@ pub fn open(path: &Path, key: &VolumeKey) -> Result<Connection> {
         for (suffix, source) in files {
             fs::copy(source, temp.path().join(format!("state{suffix}")))?;
         }
-        preflight(&connect(&temp.path().join("state"), key, false)?, &storage)?;
+        inspect_view(&connect(&temp.path().join("state"), key, false)?, &storage)?;
     }
-    let db = connect(&absolute, key, false)?;
-    validate(&db)?;
-    Ok(db)
+    Ok(())
+}
+
+/// Authenticate all committed object references from the read-only recovered
+/// view. Hold the volume lock. Resolve archive roots through the caller's
+/// trusted store mapping, never by interpreting persisted bytes as a path.
+/// Budgets cover all mappings and repeated extents; no ownership or GC claim.
+pub fn verify_volume_references(
+    path: &Path,
+    key: &VolumeKey,
+    volume_objects: &Path,
+    archive_objects: &BTreeMap<Vec<u8>, PathBuf>,
+    mut max_mappings: usize,
+    mut max_parts: usize,
+    mut max_bytes: u64,
+) -> Result<()> {
+    inspect(path, key, |db, storage| {
+        preflight(db, storage)?;
+        let mut query = db.prepare(
+            "SELECT purpose, root, data FROM object_refs ORDER BY folder, purpose, root, path",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            max_mappings = max_mappings
+                .checked_sub(1)
+                .context("Protected volume mapping budget exceeded")?;
+            let purpose = match row.get::<_, i64>(0)? {
+                1 => Purpose::Partial,
+                2 => Purpose::Archive,
+                3 => Purpose::DeviceLink,
+                4 => Purpose::Transfer,
+                _ => anyhow::bail!("Invalid protected object purpose"),
+            };
+            let root = row.get_ref(1)?.as_blob()?;
+            let record = row.get_ref(2)?.as_blob()?;
+            let parts = decode_reference_record(record, max_parts)?;
+            let mut size = 0u64;
+            for part in &parts {
+                max_bytes = max_bytes
+                    .checked_sub(part.length)
+                    .context("Protected volume byte budget exceeded")?;
+                size += part.length;
+            }
+            max_parts -= parts.len();
+            let objects = if matches!(purpose, Purpose::Archive) {
+                archive_objects
+                    .get(root)
+                    .context("Missing trusted archive object store")?
+                    .as_path()
+            } else {
+                volume_objects
+            };
+            verify_referenced(objects, key, purpose, record, parts.len(), size)?;
+        }
+        Ok(())
+    })
 }
 
 fn preflight(db: &Connection, storage: &Path) -> Result<()> {

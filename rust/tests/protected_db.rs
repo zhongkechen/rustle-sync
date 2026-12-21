@@ -117,6 +117,175 @@ fn invalid_reference_rolls_back_with_archive_owner() -> Result<()> {
 }
 
 #[test]
+fn authenticate_complete_volume_inventory_without_original_writes() -> Result<()> {
+    use rustle_sync::protected_object::{seal_durable, Purpose};
+    use std::collections::BTreeMap;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("database");
+    let volume_objects = tmp.path().join("volume-objects");
+    let archive_objects = tmp.path().join("archive-objects");
+    fs::create_dir(&volume_objects)?;
+    fs::create_dir(&archive_objects)?;
+    let key = VolumeKey::generate()?;
+    let credential = std::array::from_fn(|i| i as u8);
+    let keyfile = tmp.path().join("key");
+    fs::write(&keyfile, key.wrap(&credential, None)?)?;
+    let mut parts = Vec::new();
+    for (object_id, bytes) in [([1; 32], &b"abc"[..]), ([2; 32], &b"de"[..])] {
+        parts.push(ObjectPart {
+            object_id,
+            generation: seal_durable(
+                bytes,
+                &volume_objects,
+                &key,
+                Purpose::Partial,
+                &object_id,
+                bytes.len() as u64,
+            )?,
+            length: bytes.len() as u64,
+        });
+    }
+    let object_id = [3; 32];
+    let generation = seal_durable(
+        &b"arch"[..],
+        &archive_objects,
+        &key,
+        Purpose::Archive,
+        &object_id,
+        4,
+    )?;
+    let archive = archive_objects
+        .join(hex::encode(object_id))
+        .join(hex::encode(generation));
+    {
+        let mut db = protected_db::create(&path, &key)?;
+        put_rust_archive(&mut db)?;
+        db.execute(
+            "UPDATE object_refs SET data=?1 WHERE purpose=2",
+            [encode_reference_record(
+                &[ObjectPart {
+                    object_id,
+                    generation,
+                    length: 4,
+                }],
+                1,
+            )?],
+        )?;
+        db.execute(
+            "INSERT INTO object_refs VALUES ('rust-folder', 1, X'', X'70617274', ?1)",
+            [encode_reference_record(&parts, 2)?],
+        )?;
+    }
+    let before = fs::read(&path)?;
+    let stores = BTreeMap::from([(b"/archive".to_vec(), archive_objects)]);
+    protected_db::verify_volume_references(&path, &key, &volume_objects, &stores, 2, 3, 9)?;
+    for (mappings, parts, bytes) in [(1, 3, 9), (2, 2, 9), (2, 3, 8)] {
+        assert!(protected_db::verify_volume_references(
+            &path,
+            &key,
+            &volume_objects,
+            &stores,
+            mappings,
+            parts,
+            bytes
+        )
+        .is_err());
+    }
+    assert!(protected_db::verify_volume_references(
+        &path,
+        &key,
+        &volume_objects,
+        &BTreeMap::new(),
+        2,
+        3,
+        9
+    )
+    .is_err());
+    assert_eq!(fs::read(&path)?, before);
+    let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
+        .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_db_handoff.py");
+    ensure!(Command::new(&python)
+        .arg(&script)
+        .arg("inventory-verify")
+        .arg(&path)
+        .arg(&keyfile)
+        .status()?
+        .success());
+    let mut damaged = fs::read(&archive)?;
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&archive, &damaged)?;
+    assert!(
+        protected_db::verify_volume_references(&path, &key, &volume_objects, &stores, 2, 3, 9)
+            .is_err()
+    );
+    ensure!(Command::new(&python)
+        .arg(&script)
+        .arg("inventory-reject")
+        .arg(&path)
+        .arg(&keyfile)
+        .status()?
+        .success());
+    assert_eq!(fs::read(&path)?, before);
+    assert_eq!(fs::read(&archive)?, damaged);
+    // Restore the valid archive; commit another reference only to WAL which
+    // names a missing object, then abruptly exit before checkpoint.
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&archive, damaged)?;
+    assert_eq!(
+        Command::new(&python)
+            .arg(&script)
+            .arg("inventory-wal-crash")
+            .arg(&path)
+            .arg(&keyfile)
+            .status()?
+            .code(),
+        Some(73)
+    );
+    let snapshot = || -> Result<BTreeMap<String, Vec<u8>>> {
+        [
+            "database",
+            "database-wal",
+            "database-shm",
+            "database-journal",
+        ]
+        .into_iter()
+        .filter(|name| tmp.path().join(name).exists())
+        .map(|name| Ok((name.to_string(), fs::read(tmp.path().join(name))?)))
+        .collect()
+    };
+    let before_wal = snapshot()?;
+    assert!(before_wal.contains_key("database-wal"));
+    assert!(before_wal["database"] == fs::read(tmp.path().join("wal-baseline"))?);
+    assert!(protected_db::verify_volume_references(
+        &path,
+        &key,
+        &volume_objects,
+        &stores,
+        3,
+        4,
+        10
+    )
+    .is_err());
+    ensure!(
+        snapshot()? == before_wal,
+        "Read-only inventory verification changed original database or log files"
+    );
+    ensure!(Command::new(&python)
+        .arg(&script)
+        .arg("inventory-wal-reject")
+        .arg(&path)
+        .arg(&keyfile)
+        .status()?
+        .success());
+    ensure!(
+        snapshot()? == before_wal,
+        "Read-only inventory verification changed original database or log files"
+    );
+    Ok(())
+}
+
+#[test]
 fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
     let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
         .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;

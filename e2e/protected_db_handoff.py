@@ -31,6 +31,53 @@ def transfer(mode, dbfile, keyfile):
             db.execute("UPDATE settings SET value='[]' WHERE name='required_features'")
             db.execute("INSERT INTO settings VALUES ('spill', zeroblob(262144))")
         os._exit(73)
+    if mode == "inventory-wal-crash":
+        db = protected_db.open_existing(Path(dbfile), key)
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        # Entering WAL changes the main database's encrypted header. Capture
+        # its bytes after that transition and before committing the extra row.
+        path = Path(dbfile)
+        (path.parent / "wal-baseline").write_bytes(path.read_bytes())
+        db.execute("INSERT INTO object_refs VALUES ('rust-folder', 1, X'', X'7A7A', ?)",
+                   (encode_reference_record([(bytes([4]) * 32, bytes([5]) * 32, 1)], 1),))
+        db.commit()
+        os._exit(73)
+    if mode in ("inventory-verify", "inventory-reject", "inventory-wal-reject"):
+        path = Path(dbfile)
+        before = path.read_bytes()
+        stores = {b"/archive": path.parent / "archive-objects"}
+
+        def verify(mappings=2, parts=3, size=9, archives=stores):
+            protected_db.verify_volume_references(
+                path, key, path.parent / "volume-objects", archives,
+                max_mappings=mappings, max_parts=parts, max_bytes=size)
+
+        if mode == "inventory-verify":
+            verify()
+            for options in (dict(mappings=1), dict(parts=2), dict(size=8), dict(archives={})):
+                try:
+                    verify(**options)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("accepted incomplete inventory or exhausted budget")
+        elif mode == "inventory-wal-reject":
+            try:
+                verify(mappings=3, parts=4, size=10)
+            except FileNotFoundError:
+                pass
+            else:
+                raise AssertionError("missed missing object committed only to WAL")
+        else:
+            try:
+                verify()
+            except ValueError as exc:
+                assert "authentication" in str(exc)
+            else:
+                raise AssertionError("accepted corrupted protected inventory")
+        assert path.read_bytes() == before
+        return
     if mode == "preflight":
         from rustle_sync.advanced import DirectAuthority, Identity
         from rustle_sync.codec import encode

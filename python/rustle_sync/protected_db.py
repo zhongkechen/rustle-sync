@@ -15,7 +15,7 @@ from .codec import decode
 from .filesystem import safe_name
 from .identity import generate_peer_id
 from .jobs import TransferJobRecord, is_job_folder_id, validate_job_registrations
-from .protected_object import MAX_REFERENCE_PARTS, decode_reference_record
+from .protected_object import MAX_REFERENCE_PARTS, Purpose, decode_reference_record, verify_referenced
 from .protocol import StandardKey
 from .state_contract import valid_folder_id
 from .store import APPLICATION_ID, SCHEMA_VERSION, FolderConfig, validate_advanced_rows
@@ -98,6 +98,47 @@ def open_existing(path: Path, key: VolumeKey):
     except BaseException:
         db.close()
         raise
+
+
+def verify_volume_references(path, key, volume_objects, archive_objects, *,
+                             max_mappings, max_parts, max_bytes):
+    """Authenticate all committed object references from a read-only recovered view.
+
+    The caller holds the volume lock and supplies trusted store roots: archive
+    roots are matched by exact persisted bytes against the supplied mapping,
+    never interpreted as paths. Budgets apply across all mappings (including
+    repeated extents). No ownership, collection or live-daemon authority.
+    """
+    if any(type(value) is not int or value < 0
+           for value in (max_mappings, max_parts, max_bytes)):
+        raise ValueError("Invalid protected volume verification budget")
+    provider = _provider()
+    path = Path(path).absolute()
+    with _inspection_path(path) as (inspection, immutable):
+        with closing(_connect(inspection, key, provider, immutable=immutable)) as db:
+            _validate(db)
+            _preflight(db, path.resolve().parent)
+            for purpose, root, data in db.execute(
+                    "SELECT purpose, root, CASE WHEN length(data)<=? THEN data END "
+                    "FROM object_refs ORDER BY folder, purpose, root, path",
+                    (90 * MAX_REFERENCE_PARTS + 11,)):
+                if max_mappings == 0 or data is None:
+                    raise ValueError("Protected volume mapping budget exceeded")
+                max_mappings -= 1
+                parts = decode_reference_record(data, max_parts)
+                size = sum(length for _, _, length in parts)
+                if size > max_bytes:
+                    raise ValueError("Protected volume byte budget exceeded")
+                max_parts -= len(parts)
+                max_bytes -= size
+                if purpose == Purpose.ARCHIVE:
+                    if root not in archive_objects:
+                        raise ValueError("Missing trusted archive object store")
+                    objects = archive_objects[root]
+                else:
+                    objects = volume_objects
+                verify_referenced(objects, key, Purpose(purpose), data,
+                                  max_parts=len(parts), max_bytes=size)
 
 
 def _provider():
