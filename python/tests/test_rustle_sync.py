@@ -22,7 +22,7 @@ from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
-from rustle_sync.protocol import SubstreamClosed, open_state
+from rustle_sync.protocol import StandardKey, SubstreamClosed, open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
 from rustle_sync.resume import MAGIC, METADATA_BLOCK_SIZE, PieceStream, download_v2, resume
@@ -424,11 +424,27 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.transport.call_count, 2)
         self.assertEqual(resume_call.call_args_list[0], resume_call.call_args_list[1])
 
+    def test_publish_rejects_tunnel_authenticated_for_another_share(self):
+        source = self.folder / "wrong-share.txt"
+        source.write_bytes(b"must not publish")
+        writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
+        tunnel = Mock(peer=PEER, share=bytes(20))
+        self.assertNotEqual(tunnel.share, StandardKey(WRITE_KEY).share)
+        with (
+            patch("rustle_sync.publish.Tunnel", return_value=tunnel),
+            patch("rustle_sync.publish.open_state") as opening,
+        ):
+            with self.assertRaisesRegex(ValueError, "authenticated writable share"):
+                writer.publish(source)
+        opening.assert_not_called()
+        tunnel.message.assert_not_called()
+
     def test_publish_same_path_requires_opt_in_and_increments_version(self):
         source = self.folder / "demo.bin"
         source.write_bytes(b"new content")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         tunnel, state, _, tree = snapshot(b"original")
+        tunnel.share = StandardKey(WRITE_KEY).share
         with (
             patch("rustle_sync.publish.Tunnel", return_value=tunnel),
             patch("rustle_sync.publish.open_state", return_value=(state, PUBLIC, tree)),
@@ -452,7 +468,7 @@ class ClientTests(unittest.TestCase):
         source.write_bytes(b"recreated")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         old_del, old_digest = signed_file(b"original", state=2, time_val=200, otime=7)
-        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel = Mock(peer=PEER, share=StandardKey(WRITE_KEY).share)
         tunnel.expect.side_effect = [
             {b"nodes": {b"/": {b"offset": 0, b"children": {NAME: old_digest}}}},
             {b"files": [old_del]},
@@ -473,7 +489,7 @@ class ClientTests(unittest.TestCase):
         source = self.folder / "empty.txt"
         source.write_bytes(b"")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
-        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel = Mock(peer=PEER, share=StandardKey(WRITE_KEY).share)
         tunnel.expect.side_effect = [{b"nodes": {b"/": {b"offset": 0, b"children": {}}}}]
         with (
             patch("rustle_sync.publish.Tunnel", return_value=tunnel),
