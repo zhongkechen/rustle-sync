@@ -103,6 +103,51 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    @requires_version("v2", feature="management")
+    def test_serve_parallel_peer_limit_uses_cli_override_and_validates_range(self):
+        def make_node(role, cli_limit):
+            return self.command.make(
+                role, self.root / role, *next(self.ports),
+                config={"directory_root": str(self.root), "max_parallel_peers": 0},
+                serve_args=("--max-parallel-peers", str(cli_limit)),
+            )
+
+        node = make_node("valid-limit", 4)
+        self.addCleanup(self.stop_node, node)
+        node.start(10)
+        self.assertIsInstance(node.http("GET", "client"), dict)
+
+        for limit in (0, 17):
+            with self.subTest(limit=limit):
+                invalid = make_node(f"invalid-limit-{limit}", limit)
+                result = subprocess.run(
+                    invalid.launch_command(), cwd=invalid.root, capture_output=True, text=True, timeout=8,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("max_parallel_peers must be an integer from 1 to 16", result.stderr)
+
+    @requires_version("v2", feature="sync")
+    def test_direct_cli_generates_and_preserves_peer_id_file(self):
+        daemon = self.start_node("cli-peer-id", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "peer-id.key"
+        key_file.write_text(owner["read_key"])
+        key_file.chmod(0o600)
+        peer_id_file = self.root / "client.id"
+        args = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file,
+                "--peer-id-file", peer_id_file, "list")
+        self.run_cli(*args)
+        raw = peer_id_file.read_bytes()
+        self.assertRegex(raw.strip(), rb"^20[0-9a-f]{38}$")
+        self.run_cli(*args)
+        self.assertEqual(peer_id_file.read_bytes(), raw)
+        # Both historical raw and textual IDs are accepted without rewriting.
+        identity = bytes([0xff]) + bytes(range(19))
+        for stored in (identity, identity.hex().encode("ascii") + b"\n"):
+            peer_id_file.write_bytes(stored)
+            self.run_cli(*args)
+            self.assertEqual(peer_id_file.read_bytes(), stored)
+
     @requires_version("v2", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
         daemon = self.start_node("cli-peer", command=self.peer_command)
@@ -280,6 +325,8 @@ class CLIWorkflowTests(DaemonTestCase):
                 self.assertRegex(peer_id, r"^[0-9a-f]{40}$")
                 if expected is not None:
                     self.assertEqual(peer_id, expected.hex())
+                else:
+                    self.assertTrue(peer_id.startswith("20"))
 
                 for _ in range(2):
                     try:

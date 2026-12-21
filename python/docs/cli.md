@@ -2,7 +2,7 @@
 
 English | [简体中文](cli.zh-CN.md)
 
-On Linux with Python 3.10 or later, install from the repository root:
+On Linux with Python 3.13 or later, install from the repository root:
 
 ```sh
 python3 -m pip install ./python
@@ -24,6 +24,10 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 | `resume PATH OUTPUT CACHE [--fallback-peer HOST:PORT]` | Resumes a download for one path relative to the share. Repeat `--fallback-peer` to specify more than one alternate source. |
 | `publish SOURCE [--remote-path PATH] [--replace]` | Publishes a file or directory tree. Only use `--replace` if you intend to overwrite existing entries. |
 | `delete PATH [--recursive]` | Publishes a deletion record for an entry in the share. Deleting a nonempty directory requires `--recursive`. |
+
+When a peer closes a v2 file channel before sending any reply, `pull` retries
+that file request once on a fresh channel in the same tunnel. A partial or
+invalid reply fails verification. This retry does not replay a publication or deletion.
 
 Standard shares use `A/B` or `G/H`; encrypted shares use `D/E/F`. Device linking uses `M`. Publishing and deleting require a read-write key. An `F` replica stores ciphertext and cannot decrypt it. Keep your key file and persistent peer ID outside shared directories. Don't paste read-write keys into logs or issues. Try commands on test directories and independent copies first.
 

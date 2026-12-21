@@ -24,6 +24,13 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
     random
 }
 
+/// Generate a new daemon or direct-client peer ID, not a share key or DHT ID.
+pub(crate) fn generate_peer_id() -> [u8; 20] {
+    let mut id = random::<20>();
+    id[0] = 0x20;
+    id
+}
+
 pub(crate) fn sha1(parts: &[&[u8]]) -> [u8; 20] {
     let mut digest = Sha1::new();
     for part in parts {
@@ -381,8 +388,8 @@ pub(crate) fn encrypt_main(logical: Value, key: &Key) -> Result<Value> {
     let mut inner = dict([("type", Value::Int(kind))]);
     copy_fields(&logical, &mut inner, &["write_times"]);
     match kind {
-        1 => copy_fields(&logical, &mut inner, &["mtime", "perm"]),
-        2 => copy_fields(&logical, &mut inner, &["perm"]),
+        1 => copy_fields(&logical, &mut inner, &["mtime", "perm", "acl"]),
+        2 => copy_fields(&logical, &mut inner, &["perm", "acl"]),
         3 => copy_fields(&logical, &mut inner, &["link"]),
         5 => {}
         _ => bail!("unsupported manifest type"),
@@ -428,6 +435,9 @@ fn decrypt_main(wire: &Value, key: &Key) -> Result<Value> {
         &mut logical,
         &["write_times", "perm", "mtime", "link"],
     );
+    if matches!(kind, 1 | 2) {
+        copy_fields(&inner, &mut logical, &["acl"]);
+    }
     Ok(logical)
 }
 

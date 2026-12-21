@@ -28,6 +28,47 @@ from rustle_sync.streams import _listxattr, _setxattr
 from rustle_sync.watch import FSEVENT_FLAG_HISTORY_DONE, FSEVENT_FLAG_ROOT_CHANGED, _match_fsevents
 
 
+class DiscoveredRosterTests(unittest.TestCase):
+    def test_unconnected_candidates_remain_offline_deduplicate_and_expire(self):
+        from threading import RLock
+        from types import SimpleNamespace
+
+        local, recorded, tracker, lan = (bytes([i]) * 20 for i in range(1, 5))
+        a, b, c, d = ("127.0.0.1:6001", "127.0.0.1:6002", "127.0.0.1:6003", "[::1]:6004")
+        history = [{"id": recorded.hex(), "online": True, "address": f"utp:{a}"}]
+        folder = SimpleNamespace(
+            config=SimpleNamespace(id="folder", path="/fixture", paused=False, searchlan=True,
+                                   usetracker=True, searchdht=True),
+            peer_statuses=lambda **kw: history,
+        )
+        node = SimpleNamespace(
+            lock=RLock(), paused=False, peer_id=local,
+            discoveries={"folder": {c: 99.0, "127.0.0.1:6005": 30.0}},
+            discovery_peer_ids={"folder": {c: lan}},
+            tracker_peers={"folder": {
+                recorded: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+                tracker: {"seen": 98.0, "hosts": (b,), "utp_hosts": (b,)},
+                lan: {"seen": 96.0, "hosts": (c,), "utp_hosts": ()},
+                local: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+            }},
+            dht_peers={"folder": {a: 97.0, b: 99.0, d: 99.0,
+                                  "127.0.0.1:6006": -700.0}},
+        )
+        with patch("rustle_sync.daemon.time.monotonic", return_value=100.0), \
+                patch("rustle_sync.daemon.time.time", return_value=1000.0):
+            rows = Node.folder_peer_statuses(node, folder)
+        self.assertEqual(rows[0], history[0])
+        folder.config.paused = True
+        self.assertEqual(Node.folder_peer_statuses(node, folder), history)
+        self.assertEqual({p["id"] for p in rows[1:]}, {tracker.hex(), lan.hex(), f"addr:{d}"})
+        for row in rows[1:]:
+            self.assertTrue(row["discovered"])
+            self.assertFalse(row["online"])
+            self.assertIsNone(row["name"])
+            self.assertIsNone(row["transport"])
+        self.assertEqual(next(p["lastseen"] for p in rows if p["id"] == tracker.hex()), 998)
+
+
 AUTH = "Basic " + base64.b64encode(b"admin:fixture-password").decode()
 
 
@@ -56,6 +97,35 @@ def legacy_session(base):
 
 
 class DaemonTests(unittest.TestCase):
+    def test_outbound_peer_limit_default_and_serve_cli_override(self):
+        from rustle_sync.__main__ import _build_parser
+        from rustle_sync.daemon import serve_main
+
+        self.assertEqual(self.start_node("default")[0].max_parallel_peers, 10)
+        self.assertEqual(self.start_node("configured", max_parallel_peers=1)[0].max_parallel_peers, 1)
+        config = self.root / "peer-limit.json"
+        config.write_text(json.dumps({"max_parallel_peers": 17}))
+        parser, _ = _build_parser()
+
+        def observed(store, startup):
+            node = Node(store, startup)
+            self.addCleanup(node.close)
+            self.assertEqual(node.max_parallel_peers, 16)
+            raise RuntimeError("startup probe")
+
+        args = parser.parse_args([
+            "serve", "--storage", str(self.root / "cli"), "--config", str(config),
+            "--max-parallel-peers", "16",
+        ])
+        with (patch("rustle_sync.daemon.Node", side_effect=observed),
+              self.assertRaisesRegex(RuntimeError, "startup probe")):
+            serve_main(args)
+        for value in (0, 17):
+            args.max_parallel_peers = value
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "max_parallel_peers must be an integer from 1 to 16"):
+                serve_main(args)
+
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -382,7 +452,8 @@ class DaemonTests(unittest.TestCase):
     def test_64_mib_transfer_switches_to_another_source_after_disconnect(self):
         primary, first_resources = self.start_node("primary")
         backup, _ = self.start_node("backup")
-        receiver, _ = self.start_node("receiver", download_limit=8192)
+        # Exercise failover from a single active source, even when the product defaults to parallel dialing.
+        receiver, _ = self.start_node("receiver", download_limit=8192, max_parallel_peers=1)
         root, spare, output = (self.root / name for name in ("primary-files", "backup-files", "receiver-files"))
         for path in (root, spare, output):
             path.mkdir()
@@ -579,6 +650,40 @@ class DaemonTests(unittest.TestCase):
 
         self.eventually(committed_download)
         self.assertEqual((output / "swarm.bin").read_bytes(), data)
+
+    def test_interleaved_state_channels_keep_their_advertised_tree(self):
+        from ipaddress import IPv4Address
+        from rustle_sync.protocol import Tunnel, open_state, transport
+        from rustle_sync.tree import Tree
+
+        sender, _ = self.start_node("snapshots")
+        source = self.root / "files"
+        source.mkdir()
+        (source / "first.txt").write_bytes(b"first")
+        key = StandardKey.generate(version=2)
+        folder = sender.add_folder(str(source), key, force=True, searchlan=False)
+        folder.scan()
+        address = IPv4Address("127.0.0.1")
+        with transport(address, sender.peer_port) as wire:
+            tunnel = Tunnel(wire, address, sender.peer_port, key.password, verbose=False)
+            first = open_state(tunnel, key.public, key.password)
+            (source / "second.txt").write_bytes(b"second")
+            folder.scan()
+            second = open_state(tunnel, key.public, key.password)
+            self.assertNotEqual(first[2], second[2])
+
+            for channel, verifier, root in (first, second):
+                tunnel.message(channel, {b"m": b"get_files", b"paths": [b"/"]})
+                entries = tunnel.expect(channel, b"files")[b"files"]
+                tree = Tree({tuple(e[b"main"][b"path"]): e for e in entries})
+                tree.verify(verifier, root)
+                tunnel.message(channel, {b"m": b"get_nodes", b"paths": [b"/"]})
+                nodes = tunnel.expect(channel, b"nodes")[b"nodes"]
+                self.assertEqual(nodes[b"/"], tree.node((), 0, 1000))
+                tunnel.message(channel, {b"m": b"get_have_pieces"})
+                have = tunnel.expect(channel, b"have_pieces")
+                self.assertEqual(have[b"hash"], tree.availability()[0])
+                tunnel.mux(4, channel)
 
     def test_clock_skew_rejects_out_of_sync_peer(self):
         sender, _ = self.start_node("skew-sender", sync_max_time_diff=60)

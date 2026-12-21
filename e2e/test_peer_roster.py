@@ -5,10 +5,12 @@
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 
 from browser_helpers import find_browser, requires_browser
 from client_adapters import LOOPBACK
+from disk_contract import encode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for
@@ -73,6 +75,44 @@ class PeerRosterTests(DaemonTestCase):
         self.assertEqual(owner.http("GET", f"folders/{fid}/peers/{pid}")["name"], "Laptop")
         laptop.start(10)
         wait_for("same Peer ID becomes online again", 25, named_roster)
+
+    @requires_version("v2", feature="management")
+    def test_share_peer_roster_includes_discovered_peer_without_a_session(self):
+        tracker_port, hub_port = next(self.ports)
+        with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}") as origin:
+            owner = self.start_node("roster-target", sync_conf_url=origin + "/sync.conf",
+                                    tracker_refresh_interval=0.5, tracker_protocols=["tcp"])
+            # Public A/B protocol fixture: a read-only key with an all-zero body,
+            # and its corresponding on-wire Tracker share ID. No generated key is read.
+            fixture_read_key = "B" + "A" * 32
+            fixture_tracker_share = bytes.fromhex("6768033e216468247bd031a0a2d9876d79818f8f")
+            folder = owner.http("POST", "folders", {
+                "path": str(owner.share), "secret": fixture_read_key,
+                "searchlan": False, "searchdht": False, "usetracker": True, "relay": False,
+            })
+            fid = folder["id"]
+            identity = b"discovery-fixture-id"
+            self.assertEqual(len(identity), 20)
+            with socket.socket() as unreachable, socket.create_connection((LOOPBACK, tracker_port), timeout=3) as tracker:
+                # Hold the TCP port without listening, so the announcement cannot become a session.
+                unreachable.bind((LOOPBACK, 0))
+                port = unreachable.getsockname()[1]
+                request = encode({
+                    b"m": b"get_peers", b"peer": identity, b"share": fixture_tracker_share,
+                    b"lp": port,
+                })
+                tracker.sendall(len(request).to_bytes(4, "big") + request)
+                pid = identity.hex()
+                wait_for("tracker candidate in peer roster without a session", 10,
+                         lambda: self.roster(owner, fid).get(pid, {}).get("discovered") is True)
+                row = owner.http("GET", f"folders/{fid}/peers/{pid}")
+                self.assertIs(row["online"], False)
+                self.assertIs(row["discovered"], True)
+                self.assertIsNone(row["name"])
+                self.assertIsNone(row["transport"])
+                self.assertEqual(row["address"], f"{LOOPBACK}:{port}")
+                owner.http("PATCH", f"folders/{fid}/prefs", {"usetracker": False})
+                self.assertNotIn(pid, self.roster(owner, fid))
 
     @requires_version("v3", feature="advanced")
     def test_advanced_share_peer_roster_uses_authenticated_name(self):

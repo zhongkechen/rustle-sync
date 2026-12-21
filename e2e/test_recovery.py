@@ -16,7 +16,7 @@ from threading import Thread
 from typing import Callable
 
 from client_adapters import LOOPBACK
-from disk_contract import data, decode
+from disk_contract import data, decode, stopped_data
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import progress, wait_for, write
@@ -66,8 +66,8 @@ class PartialSourcesTests(DaemonTestCase):
             return next((row["progress"] for row in files if row["path"] == name), 0)
 
         def cache(node, fid):
-            [(entry, info)] = data(node, "SELECT entry,info FROM partial_files WHERE folder=? AND path=?",
-                                   (fid, name.encode()))
+            [(entry, info)] = stopped_data(node, "SELECT entry,info FROM partial_files WHERE folder=? AND path=?",
+                                           (fid, name.encode()))
             signature = decode(entry)[b"sig"]
             self.assertFalse((node.state / "pieces").exists())
             return node.share / ".sync" / (sha1(b"nested\0sparse.bin\0").hexdigest().upper() + ".!sync"), decode(info), signature
@@ -146,12 +146,12 @@ class PartialSourcesTests(DaemonTestCase):
         self.assertEqual(sha256(destination.read_bytes()).digest(), sha256(payload).digest())
         odd.stop()
         receiver.stop()
-        self.assertEqual(data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)), [])
-        [(entry,)] = data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, name.encode()))
+        self.assertEqual(stopped_data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)), [])
+        [(entry,)] = stopped_data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?", (fid, name.encode()))
         completed = decode(entry)
         self.assertEqual(completed[b"sig"], signature)
         self.assertFalse(saved.exists())
-        self.assertEqual(data(receiver, "SELECT piece FROM partial_stage_progress WHERE folder=?", (fid,)), [])
+        self.assertEqual(stopped_data(receiver, "SELECT piece FROM partial_stage_progress WHERE folder=?", (fid,)), [])
         self.assertEqual(completed[b"have"], len(pieces))
         receiver.start(10)
         self.assertEqual(percentage(receiver, fid), 100)

@@ -23,13 +23,14 @@ flate2 = "1"
 fs2 = "0.4"
 hex = "0.4"
 libc = "0.2"
+nix = { version = "0.31", default-features = false, features = ["user"] }
 num-bigint = "0.4"
 openssl = "0.10.82"
 openssl-sys = "0.9"
 rand = "0.10"
 roxmltree = "0.21"
 rusqlite = { version = "0.32", features = ["bundled"] }
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["event", "fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"

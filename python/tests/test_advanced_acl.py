@@ -282,7 +282,7 @@ class AdvancedMembershipTests(unittest.TestCase):
                 root.mkdir()
                 node = SimpleNamespace(
                     lock=RLock(), peer_id=b"o" * 20, store=store, folders={},
-                    ignore_symlinks=False, sync_extended_attributes=False, changed=Event(),
+                    ignore_symlinks=False, sync_extended_attributes=False, posix_fs_acl_mode=0, changed=Event(),
                 )
                 service = AdvancedShares(node)
                 config = FolderConfig("owner", "", root.name, str(root))

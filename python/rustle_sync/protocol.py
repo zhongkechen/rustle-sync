@@ -21,6 +21,7 @@ from .advanced import reconcile_acl
 from .bandwidth import IO_CHUNK
 from .codec import decode, encode, frame, number, pack, sha, sha256, uint
 from .encrypted import keccak256
+from .identity import generate_peer_id
 
 
 MODULUS = bytes.fromhex(
@@ -270,6 +271,10 @@ def decode_record_sized(raw):
     return value, len(raw)
 
 
+class SubstreamClosed(EOFError):
+    """The peer explicitly closed a single channel of the active tunnel."""
+
+
 class Tunnel:
     compress_stream = False
     compress_delay_size = DEFAULT_COMPRESS_DELAY_SIZE
@@ -317,7 +322,7 @@ class Tunnel:
                 print("SRP proof verified", flush=True)
         else:
             self.share, self.tx, self.rx = secure_share, None, None
-        self.peer = secrets.token_bytes(20) if peer_id is None else peer_id
+        self.peer = generate_peer_id() if peer_id is None else peer_id
         self.last_tx = time.monotonic()
         wire_addr = getattr(address, "ipv4_mapped", None) or address
         self.send(frame({
@@ -490,7 +495,7 @@ class Tunnel:
                     return payload
                 if op == 4:
                     self.pending.pop(channel, None)
-                    raise EOFError("Peer closed the requested substream")
+                    raise SubstreamClosed("Peer closed the requested substream")
             if self.on_unmatched is not None:
                 self.on_unmatched(op, source, payload)
             elif op == 1:
@@ -690,7 +695,7 @@ def load_or_create_peer_id(path):
             except (UnicodeDecodeError, ValueError) as error:
                 raise ValueError("Peer ID file must contain 20 raw bytes or 40 hex characters") from error
         raise ValueError("Peer ID file must contain 20 raw bytes or 40 hex characters")
-    peer_id = secrets.token_bytes(20)
+    peer_id = generate_peer_id()
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
         replacement = Path(temp.name)

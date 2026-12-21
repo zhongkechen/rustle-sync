@@ -15,8 +15,8 @@ use serde_json::Value as Json;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value, MAX_RECORD};
 use crate::crypto::{
-    crypt_piece, decrypt_piece_hashes, encrypt_main, random, read_path, safe_component, safe_link,
-    sha1, RelativePath, ShareKey,
+    crypt_piece, decrypt_piece_hashes, encrypt_main, generate_peer_id, read_path, safe_component,
+    safe_link, sha1, RelativePath, ShareKey,
 };
 use crate::decrypt::database::{
     ensure_stopped, fields, has_table, index_main, number, open, value_bytes, Field,
@@ -82,7 +82,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
         .data("peer_id")
         .ok()
         .and_then(|value| value.try_into().ok())
-        .unwrap_or_else(random);
+        .unwrap_or_else(generate_peer_id);
     let mut destination_settings = Settings::startup(&defaults)?;
     if let Some(name) = original
         .data("device")
@@ -239,6 +239,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                 peer,
                 false,
                 registration.prefs.clone(),
+                0,
             )?;
             import_index(&folder, &database, public, &mut report)?;
         } else {

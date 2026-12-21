@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use super::sqlite_store::SqliteStore;
 use crate::relay::Client;
 use crate::tracker::{self, Endpoint, SyncConf};
 use crate::wire::PeerId;
 
-use super::{Config, Contact, KnownHost, Node, Registered};
+use super::{Config, Contact, KnownHost, Node, Preferences, Registered};
 
 type PeerAddresses = (String, Option<PeerId>, SocketAddr, bool);
 pub(super) type Discovered = HashMap<PeerAddresses, Observation>;
@@ -22,6 +23,7 @@ pub(super) type Discovered = HashMap<PeerAddresses, Observation>;
 pub(super) struct Observation {
     first_seen: Instant,
     expires: Instant,
+    last_seen: i64,
 }
 
 impl Observation {
@@ -29,12 +31,20 @@ impl Observation {
         let now = Instant::now();
         if let Some(existing) = peers.get_mut(&address) {
             existing.expires = now + ttl;
-        } else if peers.len() < 4096 {
+            existing.last_seen = crate::folder::now();
+        } else {
+            if peers.len() >= 4096 {
+                peers.retain(|_, observation| observation.expires > now);
+            }
+            if peers.len() >= 4096 {
+                return;
+            }
             peers.insert(
                 address,
                 Self {
                     first_seen: now,
                     expires: now + ttl,
+                    last_seen: crate::folder::now(),
                 },
             );
         }
@@ -438,6 +448,45 @@ impl Node {
         }
     }
 
+    pub(super) fn observe_lan_peer(&self, share: &str, peer: PeerId, address: SocketAddr) {
+        if peer != self.peer {
+            Observation::observe(
+                &mut self.lan_discovered_peers.lock().unwrap(),
+                (share.to_owned(), Some(peer), address, false),
+                Duration::from_secs(60),
+            );
+        }
+    }
+
+    pub(super) fn extend_candidate_roster(
+        &self,
+        share: &str,
+        prefs: &Preferences,
+        statuses: &mut Vec<Value>,
+    ) {
+        let now = Instant::now();
+        let mut candidates = Vec::new();
+        for (store, lan) in [
+            (&self.discovered_peers, false),
+            (&self.lan_discovered_peers, true),
+        ] {
+            let store = store.lock().unwrap();
+            for ((id, peer, address, _), observation) in store.iter() {
+                let enabled = if lan {
+                    prefs.searchlan
+                } else if peer.is_some() {
+                    prefs.usetracker
+                } else {
+                    prefs.searchdht
+                };
+                if enabled && id == share && observation.expires > now {
+                    candidates.push((*peer, *address, observation.last_seen));
+                }
+            }
+        }
+        append_candidate_roster(statuses, candidates);
+    }
+
     pub(super) fn discovered_contacts<'a>(&self, state: &'a Registered) -> Vec<Contact<'a>> {
         let mut peers = self.discovered_peers.lock().unwrap();
         let now = Instant::now();
@@ -469,5 +518,73 @@ impl Node {
             });
         }
         contacts
+    }
+}
+
+fn append_candidate_roster(
+    statuses: &mut Vec<Value>,
+    mut candidates: Vec<(Option<PeerId>, SocketAddr, i64)>,
+) {
+    let mut ids: BTreeSet<String> = statuses
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut addresses: BTreeSet<SocketAddr> = statuses
+        .iter()
+        .filter_map(|row| row["address"].as_str()?.parse().ok())
+        .collect();
+    addresses.extend(
+        candidates
+            .iter()
+            .filter_map(|(peer, address, _)| peer.map(|_| *address)),
+    );
+    candidates.sort_by_key(|(peer, address, seen)| {
+        (peer.is_none(), std::cmp::Reverse(*seen), *address, *peer)
+    });
+    for (peer, address, seen) in candidates {
+        let id = if let Some(peer) = peer {
+            hex::encode(peer)
+        } else {
+            if !addresses.insert(address) {
+                continue;
+            }
+            format!("addr:{address}")
+        };
+        if ids.insert(id.clone()) {
+            statuses.push(json!({"id": id, "name": null, "online": false, "transport": null, "address": address.to_string(), "lastseen": seen, "discovered": true}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_roster_preserves_history_and_deduplicates_endpoints() {
+        let existing: SocketAddr = "127.0.0.1:1000".parse().unwrap();
+        let found: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+        let anonymous: SocketAddr = "[::1]:1002".parse().unwrap();
+        let trusted =
+            json!({"id": hex::encode([1;20]), "address": existing.to_string(), "online": true});
+        let mut rows = vec![trusted.clone()];
+        append_candidate_roster(
+            &mut rows,
+            vec![
+                (Some([1; 20]), existing, 3),
+                (None, existing, 4),
+                (Some([2; 20]), found, 6),
+                (Some([2; 20]), found, 5),
+                (None, found, 7),
+                (None, anonymous, 8),
+            ],
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], trusted);
+        assert_eq!(rows[1]["id"], hex::encode([2; 20]));
+        assert_eq!(rows[1]["lastseen"], 6);
+        assert_eq!(rows[1]["online"], false);
+        assert_eq!(rows[1]["discovered"], true);
+        assert_eq!(rows[2]["id"], "addr:[::1]:1002");
     }
 }

@@ -3,6 +3,9 @@
 """LAN and Tracker discovery workflows."""
 
 import hashlib
+import base64
+import ssl
+import time
 import json
 import socket
 import sys
@@ -13,6 +16,8 @@ from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
+from sync_scenarios import progress, wait_for
+from standard_tls_peer import context, exchange
 
 
 class DiscoveryTests(DaemonTestCase):
@@ -49,9 +54,9 @@ class DiscoveryTests(DaemonTestCase):
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK) as origin:
             config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 0.5,
-                      "tracker_protocols": ["tcp"], "lan_discovery": False}
+                      "lan_discovery": False, "enable_dht": False}
             owner = self.start_node("advanced-tracker-owner", command=self.peer_command, **config)
-            member = self.start_node("advanced-tracker-member", **config)
+            member = self.start_node("advanced-tracker-member", tracker_protocols=["tcp"], **config)
             self.check_advanced_discovery(owner, member, tracker=True)
 
     @requires_version("v3", feature="advanced")
@@ -91,7 +96,7 @@ class DiscoveryTests(DaemonTestCase):
 
             config = {"tunnel_protocols": ["utp"], "tracker_protocols": ["utp"],
                       "enable_utp": True, "sync_conf_url": origin + "/sync.conf",
-                      "tracker_refresh_interval": 1.0}
+                      "tracker_refresh_interval": 1.0, "lan_discovery": False, "enable_dht": False}
             sender = self.start_node("tracker-python", command=self.peer_cli_command, **config)
             receiver = self.start_node("tracker-target", **config)
             content = b"discovered using the shared uTP Tracker socket"
@@ -137,9 +142,10 @@ class DiscoveryTests(DaemonTestCase):
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK, relay_port=relay_port) as origin:
             config = {"sync_conf_url": origin + "/sync.conf", "tunnel_protocols": ["relay"],
-                      "tracker_refresh_interval": 1.0, "relay_fallback_delay": 0.0}
+                      "tracker_refresh_interval": 1.0, "relay_fallback_delay": 0.0,
+                      "lan_discovery": False, "enable_dht": False}
             sender = self.start_node("relay-sender", command=self.peer_cli_command, **config)
-            receiver = self.start_node("relay-receiver", **config)
+            receiver = self.start_node("relay-receiver", tracker_protocols=["tcp"], **config)
             content = b"transferred through a TCP relay" * 65536
             prefs = {"searchlan": False, "usetracker": True, "relay": True, "searchdht": False}
             owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
@@ -156,8 +162,9 @@ class DiscoveryTests(DaemonTestCase):
         _, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:{dht_port}",
                             "--public-host", LOOPBACK) as origin:
+            # Bootstrap via the test Hub's sync.conf, not public DHT nodes or known hosts.
             config = {"sync_conf_url": origin + "/sync.conf", "enable_dht": True,
-                      "dht_refresh_interval": 1.0}
+                      "lan_discovery": False, "dht_refresh_interval": 1.0}
             sender = self.start_node("dht-sender", command=self.peer_cli_command, **config)
             receiver = self.start_node("dht-receiver", **config)
             content = b"discovered through DHT only"
@@ -182,7 +189,7 @@ class DiscoveryTests(DaemonTestCase):
                             "--public-host", LOOPBACK) as origin:
             with HTTP.open(origin + "/sync.conf", timeout=5) as response:
                 dht_nodes = json.load(response)["dht_nodes"]
-            config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"],
+            config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"], "lan_discovery": False,
                       "dht_refresh_interval": 1.0, "dht_query_timeout": 0.5,
                       "folder_defaults": {"use_dht": True}, "folder_config": {"dht_nodes": dht_nodes}}
             sender = self.start_node("dht-utp-sender", command=self.peer_command,
@@ -202,45 +209,135 @@ class DiscoveryTests(DaemonTestCase):
             if force_fallback:
                 self.assertNotEqual(settings["udp_port"], settings["listeningport"])
             payload = b"IPv4 DHT discovered a peer on its shared uTP socket"
-            created = sender.control("share_create", path=str(sender.share), version=2,
-                                     searchlan=False, searchdht=True)
+            prefs = {"searchlan": False, "searchdht": True, "usetracker": False, "relay": False}
+            created = sender.control("share_create", path=str(sender.share), version=2, **prefs)
             (sender.share / "dht-utp.txt").write_bytes(payload)
-            followed = receiver.http("POST", "folders", {"path": str(receiver.share),
-                                                        "secret": created["rosecret"], "searchlan": False})
+            followed = receiver.http("POST", "folders", {
+                "path": str(receiver.share), "secret": created["rosecret"], **prefs,
+            })
             self.assertTrue(receiver.http("GET", f"folders/{followed['id']}/prefs")["searchdht"])
             received = receiver.share / "dht-utp.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=25)
 
+    def check_ipv4_lan_discovery(self, mode):
+        lan_port = allocate_lan_port(self.command, self.peer_command, host=LOOPBACK)
+        # An IPv4 literal disables the IPv6 LAN socket. Mode 1 sends IPv4
+        # multicast only; mode 2 sends broadcast only. No other rendezvous
+        # mechanism or previously learned endpoint is available in these
+        # fresh installations.
+        config = {"lan_discovery": True, "lan_port": lan_port,
+                  "lan_discovery_mode": mode, "bind_interface": LOOPBACK,
+                  "enable_dht": False}
+        prefs = {"searchlan": True, "searchdht": False, "usetracker": False, "relay": False}
+        description = f"IPv4 LAN mode={mode} UDP port={lan_port}"
+        progress(f"{description}: starting fresh endpoints")
+        sender = self.start_node("lan-sender", command=self.peer_command, listen_host=LOOPBACK, **config)
+        receiver = self.start_node("lan-receiver", listen_host=LOOPBACK, **config)
+        progress(f"{description}: both endpoints ready")
+        owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+        content = b"found over udp lan"
+        (sender.share / "discovered.txt").write_bytes(content)
+        receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["rosecret"], **prefs})
+        progress(f"{description}: owner and reader registered")
+        received = receiver.share / "discovered.txt"
+        wait_for(f"{description} exact file contents", 10,
+                 lambda: received.is_file() and received.read_bytes() == content)
+
+    @requires_version("v2", feature="discovery", peer_fixture="standard TLS-PSK client")
+    def test_inbound_standard_tls_psk_authenticates_share_and_transfers_file(self):
+        # This protocol fixture is an active TLS client, not the selected peer.
+        # Both real target implementations must accept the same encrypted bytes.
+        self.assertTrue(getattr(ssl, "HAS_PSK", False), "TLS-PSK fixture requires Python 3.13+ with PSK support")
+        target = self.start_node("psk-receiver", listen_host=LOOPBACK)
+        key = exchange({"operation": "generate"})
+        entry = target.http("POST", "folders", {"path": str(target.share), "secret": key["read_key"],
+                                          "searchlan": False, "searchdht": False, "usetracker": False, "relay": False})
+        sibling = target.root / "other-share"
+        sibling.mkdir()
+        other = exchange({"operation": "generate"})
+        target.http("POST", "folders", {"path": str(sibling), "secret": other["read_key"],
+                                          "searchlan": False, "searchdht": False, "usetracker": False, "relay": False})
+        identity = base64.b32encode(bytes.fromhex(key["share"])).decode("ascii")
+        password = bytes.fromhex(key["password"])
+
+        def rejected(identity, password):
+            ctx = context(identity, password, "DHE-PSK-AES128-GCM-SHA256")
+            with socket.create_connection((LOOPBACK, target.peer_port), timeout=5) as sock:
+                with self.assertRaises((ssl.SSLError, ConnectionError)):
+                    ctx.wrap_socket(sock)
+            self.assertEqual(list(target.share.glob("*.bin")), [])
+
+        rejected(base64.b32encode(bytes(20)).decode(), password)
+        rejected(identity, bytes(20))
+        rejected(identity.lower(), password)
+        rejected(base64.b32encode(bytes.fromhex(other["share"])).decode(), password)
+        target.http("PATCH", f"folders/{entry['id']}/prefs", {"paused": True})
+        rejected(identity, password)
+        target.http("PATCH", f"folders/{entry['id']}/prefs", {"paused": False})
+
+        # A fragmented first record must reach the TLS library intact, not be
+        # consumed as the four-byte length of an advanced certificate opening.
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        fragmented = context(identity, password, "DHE-PSK-AES128-GCM-SHA256").wrap_bio(incoming, outgoing)
+        with socket.create_connection((LOOPBACK, target.peer_port), timeout=5) as sock:
+            with self.assertRaises(ssl.SSLWantReadError):
+                fragmented.do_handshake()
+            hello = outgoing.read()
+            self.assertEqual(hello[0], 0x16)
+            self.assertGreater(len(hello), 5)
+            for part in (hello[:1], hello[1:3], hello[3:]):
+                sock.sendall(part)
+                time.sleep(0.02)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fragmented.do_handshake()
+                    sock.sendall(outgoing.read())
+                    break
+                except ssl.SSLWantReadError:
+                    sock.sendall(outgoing.read())
+                    sock.settimeout(max(0.001, deadline - time.monotonic()))
+                    data = sock.recv(65536)
+                    self.assertTrue(data)
+                    incoming.write(data)
+            self.assertEqual(fragmented.cipher()[0], "DHE-PSK-AES128-GCM-SHA256")
+
+        for i, cipher in enumerate(("DHE-PSK-AES128-GCM-SHA256", "DHE-PSK-AES256-GCM-SHA384")):
+            with self.subTest(cipher=cipher):
+                name = f"tls-{i}.bin"
+                payload = b"verified standard TLS-PSK file" * (i + 1)
+                self.assertIs(exchange({"operation": "publish", "write_key": key["write_key"],
+                                        "port": target.peer_port, "cipher": cipher, "index": i,
+                                        "name": name, "payload": payload.hex()}), True)
+                wait_for("TLS-PSK published contents", 15,
+                         lambda: (target.share / name).is_file() and (target.share / name).read_bytes() == payload)
+                self.assertFalse((sibling / name).exists())
+        self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
+
     @requires_version("v2", feature="discovery")
     def test_lan_discovery_syncs_without_known_hosts(self):
-        lan_port = allocate_lan_port(self.command, self.peer_command)
-        lan_mode = 1 if sys.platform == "darwin" else 2
-        config = {"lan_discovery": True, "lan_port": lan_port,
-                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
-        sender = self.start_node("lan-sender", command=self.peer_command, **config)
-        receiver = self.start_node("lan-receiver", **config)
-        owner = sender.control("share_create", path=str(sender.share), version=2, searchlan=True)
-        (sender.share / "discovered.txt").write_bytes(b"found over udp lan")
-        receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["rosecret"],
-                                          "searchlan": True})
-        received = receiver.share / "discovered.txt"
-        wait_until(lambda: received.is_file() and received.read_bytes() == b"found over udp lan")
+        self.check_ipv4_lan_discovery(1 if sys.platform == "darwin" else 2)
+
+    @requires_version("v2", feature="discovery")
+    def test_ipv4_multicast_lan_discovery_syncs_without_known_hosts(self):
+        self.check_ipv4_lan_discovery(1)
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):
         tracker_port, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
                             "--public-host", LOOPBACK, "--refresh", "60") as origin:
-            config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 1.0}
+            config = {"sync_conf_url": origin + "/sync.conf", "tracker_refresh_interval": 1.0,
+                      "lan_discovery": False, "enable_dht": False}
             sender = self.start_node("tracker-sender", command=self.peer_command, **config)
-            receiver = self.start_node("tracker-receiver", **config)
+            receiver = self.start_node("tracker-receiver", tracker_protocols=["tcp"],
+                                       tunnel_protocols=["tcp"], **config)
             content = b"discovered via tcp tracker!\n"
             # No known hosts and no LAN discovery.
-            owner = sender.control("share_create", path=str(sender.share), version=2,
-                                   searchlan=False, usetracker=True, relay=False)
+            prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
+            owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
             (sender.share / "from_tracker.txt").write_bytes(content)
-            receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["secret"],
-                                              "searchlan": False, "usetracker": True, "relay": False})
+            receiver.http("POST", "folders", {"path": str(receiver.share), "secret": owner["secret"], **prefs})
             received = receiver.share / "from_tracker.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=15)
             reply = b"bidirectional over tracker discovery"

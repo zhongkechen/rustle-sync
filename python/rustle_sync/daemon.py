@@ -7,6 +7,8 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import json
+import base64
+import ssl
 import logging
 import os
 from pathlib import Path
@@ -117,6 +119,12 @@ class PeerHandler(socketserver.BaseRequestHandler):
                    **node._tunnel_compression_kwargs()}
         try:
             with node.track_socket(self.request, timeout=30) as wire:
+                # Peek only the record type; the TLS implementation consumes the entire ClientHello.
+                self.request.settimeout(30)
+                first = self.request.recv(1, socket.MSG_PEEK)
+                if first == b"\x16":
+                    self.accept_standard_tls(node, options)
+                    return
                 prefix = wire.read(4)
                 if prefix == b"RESS":
                     wire.prefix = prefix
@@ -137,6 +145,48 @@ class PeerHandler(socketserver.BaseRequestHandler):
                                 **options)
         except (EOFError, OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature) as error:
             log.debug("Closed incoming peer connection: %s", error)
+
+
+    def accept_standard_tls(self, node, options):
+        # TLS-PSK is an independent A/B transport, never an advanced invitation.
+        if not getattr(ssl, "HAS_PSK", False):
+            raise ValueError("Standard TLS-PSK requires Python 3.13+ with PSK support")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")
+        context.load_dh_params(str(Path(__file__).with_name("ffdhe2048.pem")))
+        context.options |= ssl.OP_NO_TICKET | ssl.OP_NO_RENEGOTIATION
+        selected = None
+
+        def lookup(identity):
+            nonlocal selected
+            selected = None
+            if not isinstance(identity, str) or len(identity) != 32:
+                return b""
+            try:
+                share = base64.b32decode(identity)
+            except (ValueError, TypeError):
+                return b""
+            if base64.b32encode(share).decode("ascii") != identity:
+                return b""
+            folder = node.get_share(share)
+            if (folder is None or folder.config.service or not isinstance(folder.key, StandardKey)
+                    or folder.key.kind not in ("A", "B")):
+                return b""
+            selected = folder
+            return folder.key.password
+
+        context.set_psk_server_callback(lookup)
+        with context.wrap_socket(self.request, server_side=True, do_handshake_on_connect=False) as connection:
+            with node.track_socket(connection, timeout=30) as wire:
+                connection.settimeout(30)
+                connection.do_handshake()
+                if selected is None or node.get_share(selected.key.share) is not selected:
+                    raise ValueError("Standard TLS-PSK share unavailable")
+                def authenticated_folder(share):
+                    return selected if share == selected.key.share and node.get_share(share) is selected else None
+                accept_peer(wire, authenticated_folder, node.peer_id, node.name.encode(),
+                            secure_share=selected.key.share, **options)
 
 
 class PeerServer(socketserver.ThreadingTCPServer):
@@ -189,6 +239,10 @@ class Node:
     def __init__(self, store, config, *, network_snapshot_provider=None, utp_socket=None):
         self.store = store
         self.config = config
+        mode = config.get("posix_fs_acl_mode", 0)
+        if type(mode) is not int or mode not in (0, 1, 2):
+            raise ValueError("posix_fs_acl_mode must be an integer from 0 to 2")
+        self.posix_fs_acl_mode = mode
         self.link_url = normalize_link_url(config.get("link_url", config.get("link_domain")))
         self.lock = RLock()
         self.stopping = Event()
@@ -254,7 +308,7 @@ class Node:
                 raise ValueError("bind_interface must be a non-empty string")
             self.bind_interface = self.bind_interface.strip()
             validate_bind_interface(self.bind_interface)
-        self.max_parallel_peers = config.get("max_parallel_peers", 1)
+        self.max_parallel_peers = config.get("max_parallel_peers", 10)
         if type(self.max_parallel_peers) is not int or not 1 <= self.max_parallel_peers <= 16:
             raise ValueError("max_parallel_peers must be an integer from 1 to 16")
         self.sync_max_time_diff = config.get("sync_max_time_diff", 0)
@@ -371,6 +425,7 @@ class Node:
                 continue
             folder_obj = Folder(
                 folder_cfg, store, self.peer_id,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -389,6 +444,7 @@ class Node:
         for fid in stale_job_folders:
             store.remove_folder(fid)
         self.discoveries = {}
+        self.discovery_peer_ids = {}
         self.tracker_peers = {}
         self.dht_peers = {}
         self.next_scan = {}
@@ -1109,9 +1165,57 @@ class Node:
                 self.discoveries[folder.config.id] = {key: seen for key, seen in peers.items() if now - seen < 30}
                 if len(self.discoveries[folder.config.id]) < 128 or address in peers:
                     self.discoveries[folder.config.id][address] = now
+                current = self.discoveries[folder.config.id]
+                ids = self.discovery_peer_ids.setdefault(folder.config.id, {})
+                self.discovery_peer_ids[folder.config.id] = {
+                    host: pid for host, pid in ids.items() if host in current and host != address
+                }
+                if address in current and peer_id is not None:
+                    self.discovery_peer_ids[folder.config.id][address] = peer_id
             cleared = self._reset_host_backoff(folder, (address,))
             if now - previous >= 30 or cleared:
                 self.rescan(folder.config.id)
+
+    def folder_peer_statuses(self, folder):
+        rows = folder.peer_statuses(paused=self.paused)
+        config = folder.config
+        if self.paused or config.paused or not config.path:
+            return rows
+        now = time.monotonic()
+        candidates = []
+        with self.lock:
+            if config.searchlan:
+                lan_ids = self.discovery_peer_ids.get(config.id, {})
+                candidates.extend((lan_ids.get(address), address, seen)
+                                  for address, seen in self.discoveries.get(config.id, {}).items()
+                                  if now - seen < 30)
+            if config.usetracker:
+                candidates.extend((pid, address, info["seen"])
+                                  for pid, info in self.tracker_peers.get(config.id, {}).items()
+                                  if now - info["seen"] < 600
+                                  for address in (*info["hosts"], *info["utp_hosts"]))
+            if config.searchdht:
+                candidates.extend((None, address, seen)
+                                  for address, seen in self.dht_peers.get(config.id, {}).items()
+                                  if now - seen < 600)
+        known = {row["id"] for row in rows}
+        addresses = {a.removeprefix("utp:") for row in rows if (a := row.get("address"))}
+        addresses.update(address for peer, address, _ in candidates if peer is not None)
+        local = self.peer_id.hex()
+        wall = time.time()
+        added = {}
+        for peer, address, seen in sorted(candidates, key=lambda entry: (-entry[2], entry[1])):
+            if peer is None and address in addresses:
+                continue
+            ident = peer.hex() if peer is not None else f"addr:{address}"
+            if ident == local or ident in known or ident in added:
+                continue
+            added[ident] = {"id": ident, "address": address, "name": None, "online": False,
+                            "transport": None, "lastseen": max(0, int(wall - (now - seen))),
+                            "discovered": True}
+            if len(added) >= 4096:
+                break
+        return rows + [added[ident] for ident in sorted(added)]
 
     def schedule(self):
         while not self.stopping.is_set():
@@ -1623,6 +1727,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1701,6 +1806,7 @@ class Node:
             self.store.put_folder(config)
             folder = Folder(
                 config, self.store, self.peer_id,
+                posix_fs_acl_mode=self.posix_fs_acl_mode,
                 ignore_symlinks=self.ignore_symlinks,
                 sync_extended_attributes=self.sync_extended_attributes,
             )
@@ -1790,7 +1896,8 @@ class Node:
             self.watcher.forget(fid)
         self.store.remove_folder(fid)
         self.folders.pop(fid, None)
-        for mapping in (self.next_scan, self.next_sync, self.discoveries, self.tracker_peers, self.dht_peers):
+        for mapping in (self.next_scan, self.next_sync, self.discoveries, self.discovery_peer_ids,
+                        self.tracker_peers, self.dht_peers):
             mapping.pop(fid, None)
 
     def remove_folder_from_master(self, fid):
@@ -1988,6 +2095,7 @@ class Node:
             self.next_scan.pop(MASTER_FOLDER_ID, None)
             self.next_sync.pop(MASTER_FOLDER_ID, None)
             self.discoveries.pop(MASTER_FOLDER_ID, None)
+            self.discovery_peer_ids.pop(MASTER_FOLDER_ID, None)
             self.tracker_peers.pop(MASTER_FOLDER_ID, None)
             self.dht_peers.pop(MASTER_FOLDER_ID, None)
             self.store.remove_folder(MASTER_FOLDER_ID)
@@ -2115,6 +2223,7 @@ class Node:
         self.next_scan.pop(jfid, None)
         self.next_sync.pop(jfid, None)
         self.discoveries.pop(jfid, None)
+        self.discovery_peer_ids.pop(jfid, None)
         self.tracker_peers.pop(jfid, None)
         self.dht_peers.pop(jfid, None)
         return folder
@@ -2933,6 +3042,8 @@ def serve_main(args):
         config["listening_address"], config["listening_port"] = endpoint(args.listen, allow_zero=True)
     if args.interval is not None:
         config["folder_rescan_interval"] = args.interval
+    if args.max_parallel_peers is not None:
+        config["max_parallel_peers"] = args.max_parallel_peers
     if args.link_url is not None:
         config["link_url"] = args.link_url
     elif args.link_domain is not None:
