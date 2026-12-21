@@ -11,7 +11,7 @@ from .encrypted import decrypt_file_data, decrypt_path, encrypt_path
 from .filesystem import safe_name, safe_path
 from .manifest import verify_entry
 from .pieces import PieceCache, validate_metadata
-from .protocol import MAX_RECORD, OPERATION_TIMEOUT, StandardKey, open_share
+from .protocol import MAX_RECORD, OPERATION_TIMEOUT, StandardKey, SubstreamClosed, open_share
 from .store import StandaloneStageProgress
 
 
@@ -26,18 +26,28 @@ class PieceRejected(OSError):
 
 
 class PieceStream:
-    def __init__(self, tunnel, login, count):
+    def __init__(self, tunnel, login, count, *, retry_closed=False):
         self.tunnel = tunnel
-        self.channel = tunnel.open()
-        self.buffer = tunnel.substream_buffer(self.channel)
         self.verbose = True
         self.request_size = 8192
         self.max_request = 32768
         self.remote_reqq = MAX_PIPELINE
         self.count = count
         self.available = None
-        tunnel.mux(3, self.channel, MAGIC + frame(login))
-        if self.read(len(MAGIC)) != MAGIC or decode(self.packet()) != login:
+        request = MAGIC + frame(login)
+        for attempt in range(2):
+            self.channel = tunnel.open()
+            self.buffer = tunnel.substream_buffer(self.channel)
+            tunnel.mux(3, self.channel, request)
+            try:
+                header = self.read(len(MAGIC))
+                break
+            except SubstreamClosed:
+                # Only retry an unanswered file login on the same tunnel.
+                if not retry_closed or attempt or self.buffer:
+                    raise
+                time.sleep(1)
+        if header != MAGIC or decode(self.packet()) != login:
             raise ValueError("Peer did not echo the v2 file login")
         self.send(20, b"\0" + encode({
             b"m": {b"ut_metadata": METADATA_EXTENSION},
@@ -219,7 +229,7 @@ _UNPATCHED_BLOCK = PieceStream.block
 
 def download_v2_bytes(
     tunnel, verifier, expected_hash, entry, *, request_size=None, verbose=False,
-    encrypted=None, enc_key=None, hash_fn=sha, digest_size=20, sign_raw=False,
+    encrypted=None, enc_key=None, hash_fn=sha, digest_size=20, sign_raw=False, retry_closed=False,
 ):
     """Download a verified v2 payload (such as a `type=5` extended attribute) into memory."""
     main = entry[b"main"]
@@ -231,7 +241,7 @@ def download_v2_bytes(
     root_hash = main[b"hash"]
     stream = PieceStream(tunnel, {
         b"f": b"/".join(path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
-    }, main[b"npieces"])
+    }, main[b"npieces"], retry_closed=retry_closed)
     stream.verbose = verbose
     stream.request_size = 32768 if request_size is None else request_size
     try:
@@ -272,7 +282,7 @@ def download_v2(
     tunnel, entry, output, cache, *, max_new=None, max_blocks=None,
     before_replace=None, verbose=False, compare=False, request_size=None,
     open_cache=None, preserve_metadata=False, install=True,
-    peer_id=None, fail_on_bad_piece=True,
+    peer_id=None, fail_on_bad_piece=True, retry_closed=False,
     enc_key=None, disk_path=None, logical_main=None,
     hash_fn=sha, digest_size=20,
 ):
@@ -287,7 +297,7 @@ def download_v2(
     root_hash = main[b"hash"]
     stream = PieceStream(tunnel, {
         b"f": b"/".join(path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
-    }, main[b"npieces"])
+    }, main[b"npieces"], retry_closed=retry_closed)
     stream.verbose = verbose
     if request_size is not None:
         stream.request_size = request_size

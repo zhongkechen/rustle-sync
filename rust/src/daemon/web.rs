@@ -621,12 +621,18 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
         }
         "addsyncfolder" => {
             let mut body = preferences(fields);
-            for name in ["path", "secret", "link", "name", "known_hosts"] {
+            for name in ["path", "secret", "link", "name", "known_hosts", "force"] {
                 if let Some(value) = fields.get(name) {
                     body[name] = json!(value);
                 }
             }
-            route(&Method::Post, &["folders"], body)?
+            match route(&Method::Post, &["folders"], body) {
+                Ok(value) => value,
+                Err(error) => match error.downcast_ref::<super::NonemptyDirectory>() {
+                    Some(nonempty) => json!({"error": nonempty.0, "message": nonempty.to_string()}),
+                    None => return Err(error),
+                },
+            }
         }
         "filejobpath" => {
             let data = route(&Method::Get, &["jobs"], json!({}))?;

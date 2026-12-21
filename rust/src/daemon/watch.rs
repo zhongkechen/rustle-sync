@@ -739,12 +739,14 @@ mod tests {
         // Wait for a later real callback in the sibling, then atomically
         // discard that callback's batch along with earlier startup events.
         let timeout = Duration::from_secs(4);
-        let marker = sibling.join("watch-ready.txt");
+        // Creating and writing a file can deliver two callbacks. A late
+        // write to the sibling would pollute the next root-only assertion.
+        let marker = sibling.join("watch-ready");
         let canonical_sibling = sibling.canonicalize().expect("canonical sibling");
         watch
             .0
-            .expect_test_event(&canonical_sibling.join("watch-ready.txt"));
-        fs::write(&marker, b"ready").expect("write startup marker");
+            .expect_test_event(&canonical_sibling.join("watch-ready"));
+        fs::create_dir(&marker).expect("create startup marker");
         assert!(
             watch
                 .0

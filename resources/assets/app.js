@@ -696,15 +696,16 @@
       }
       const [name, status, address, transport, id, seen] = row.cells;
       const shortId = `${peer.id.slice(0, 10)}…${peer.id.slice(-6)}`;
-      name.textContent = peer.name || shortId;
+      const addressOnly = peer.discovered && peer.id.startsWith("addr:");
+      name.textContent = peer.name || (addressOnly ? peer.address || "未知设备" : shortId);
       const badge = status.firstElementChild;
-      badge.textContent = peer.online ? "在线" : "离线";
+      badge.textContent = peer.online ? "在线" : (peer.discovered ? "已发现" : "离线");
       badge.className = peer.online ? "badge ok" : "badge subtle";
       address.className = "mono";
       address.textContent = peer.address || "—";
       transport.textContent = peer.transport || "—";
       id.className = "mono break-all";
-      id.textContent = peer.id;
+      id.textContent = addressOnly ? "—" : peer.id;
       seen.textContent = formatTime(peer.lastseen);
     }
     for (const row of old.values()) row.remove();

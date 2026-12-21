@@ -9,6 +9,8 @@ from pathlib import Path
 import secrets
 import stat
 
+from .posix_acl import apply_owner
+
 
 MAX_PATH_DEPTH = 32
 
@@ -40,8 +42,7 @@ def safe_symlink_target(target):
     )
 
 
-def manifest_mode(logical, default=None):
-    """Prefer unambiguous POSIX mode bits in a verified manifest's ACL."""
+def _posix_mode(logical):
     records = logical.get(b"acl")
     if isinstance(records, list):
         posix = [
@@ -52,7 +53,20 @@ def manifest_mode(logical, default=None):
             mode = posix[0].get(b"perm")
             if type(mode) is int and 0 <= mode <= 0o777:
                 return mode
-    return logical.get(b"perm", default)
+    return None
+
+
+def manifest_mode(logical, default=None):
+    """Prefer unambiguous POSIX mode bits in a verified manifest's ACL."""
+    mode = _posix_mode(logical)
+    return logical.get(b"perm", default) if mode is None else mode
+
+
+def directory_mtime(logical):
+    # A POSIX directory manifest can carry only the version timestamp.
+    if b"mtime" not in logical and _posix_mode(logical) is not None:
+        return logical.get(b"time")
+    return logical.get(b"mtime")
 
 
 def validate_metadata(perm, mtime):
@@ -116,10 +130,10 @@ def safe_share_symlink(root, path, target):
     return False
 
 
-def apply_metadata(target, *, perm=None, mtime=None, is_dir=False):
+def apply_metadata(target, *, perm=None, mtime=None, is_dir=False, owner=None, expected_identity=None):
     """Apply sanitized permissions and timestamps via a no-follow file descriptor."""
     validate_metadata(perm, mtime)
-    if perm is None and (mtime is None or mtime < 0):
+    if owner is None and perm is None and (mtime is None or mtime < 0):
         return
     target = Path(target).absolute()
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -128,8 +142,13 @@ def apply_metadata(target, *, perm=None, mtime=None, is_dir=False):
     with open_directory(target.anchor, target.parts[1:-1]) as directory:
         fd = os.open(target.name, flags, dir_fd=directory)
         try:
-            if not is_dir and not stat.S_ISREG(os.fstat(fd).st_mode):
+            status = os.fstat(fd)
+            if expected_identity is not None and (status.st_dev, status.st_ino) != expected_identity:
+                raise OSError("Destination changed during metadata update")
+            if not is_dir and not stat.S_ISREG(status.st_mode):
                 raise ValueError("Destination must be a regular file")
+            if owner is not None:
+                apply_owner(fd, owner)
             if perm is not None:
                 mode = perm & 0o777
                 os.fchmod(fd, mode | 0o700 if is_dir else mode | 0o400)
@@ -278,7 +297,7 @@ def file_chunks(file):
 
 
 def install_chunks(output, path, chunks, *, before_replace=None, compare=False, mode=None,
-                   perm=None, mtime=None, create_parents=True):
+                   perm=None, mtime=None, create_parents=True, owner=None):
     """Install verified chunks atomically and return the path, size and SHA-256."""
     out = destination(output, path)
     name = path[-1]
@@ -299,6 +318,8 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
                     digest.update(chunk)
                     size += len(chunk)
                 temp.flush()
+                if owner is not None:
+                    apply_owner(temp.fileno(), owner)
                 if file_mode is not None:
                     os.fchmod(temp.fileno(), file_mode)
                 if mtime is not None:
@@ -311,7 +332,7 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
                     status = None
                 if status is not None and not stat.S_ISREG(status.st_mode):
                     raise ValueError("Destination must be a regular file")
-                if compare and status is not None and status.st_size == size:
+                if compare and owner is None and status is not None and status.st_size == size:
                     existing = hashlib.sha256()
                     current = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
                     with os.fdopen(current, "rb") as file:

@@ -179,6 +179,7 @@ impl Node {
             self.peer,
             false,
             prefs,
+            0,
         )?);
         registered.persisted = next;
         if let Some(previous) = old {
@@ -433,6 +434,7 @@ impl Node {
                         self.peer,
                         self.extended_attributes,
                         prefs,
+                        self.posix_fs_acl_mode,
                     )
                 })();
                 match result {

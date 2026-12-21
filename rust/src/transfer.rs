@@ -543,12 +543,11 @@ fn download_from(
 ) -> Result<Option<Value>> {
     // Python's v2 downloader sends only the fields tied to the signed manifest.
     let login = login(entry, key, None)?;
-    let channel = session.open()?;
+    let mut channel = session.open()?;
     let result = (|| {
-        session.send(channel, &[V2, &frame(&login)?].concat())?;
+        session.start_file_login(&mut channel, &[V2, &frame(&login)?].concat())?;
         ensure!(
-            session.read_channel(channel, V2.len())? == V2
-                && decode(&session.packet(channel)?)? == login,
+            decode(&session.packet(channel)?)? == login,
             "v2 login did not verify"
         );
         let hello = encode(&dict([

@@ -77,9 +77,9 @@ This setting is off by default and applies only to selective, non-ciphertext sha
 
 ### See a share's peers
 
-Open **Manage → Peers** for a standard or advanced share. The list updates while it is open, with one row per remote Peer ID known to this node for that share. It keeps the last reported device name when a peer goes offline; an unnamed peer shows a short Peer ID. The full ID distinguishes devices with identical names. The list is runtime connection history, not the advanced membership list or the list of configured addresses that have never connected. Restarting the local daemon clears that history.
+Open **Manage → Peers** for a standard or advanced share. The list updates while it is open and keeps the last reported name of peers that go offline. For standard shares, fresh LAN, Tracker, or DHT candidates without a session appear as **Discovered**, not as online. An address may be shown before the device identity is known. A configured address alone is not evidence of discovery. Restarting the daemon clears runtime observations. The roster is not the advanced membership list.
 
-`GET /api/v2/folders/{id}/peers` returns the same share-scoped rows, including the device-reported `name` (or `null`), `id`, `online`, `address`, `transport`, and `lastseen`. A device name is a label, not an identity or permission.
+`GET /api/v2/folders/{id}/peers` returns the same share-scoped rows, including `name`, `id`, `online`, `address`, `transport`, and `lastseen`. Discovery-only rows have `discovered: true`, `online: false`, and null name and transport. An address-only row uses an `addr:` ID. Discovery and names do not establish identity or permissions.
 
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
@@ -91,7 +91,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 - Use the Web UI's file sending feature to create a temporary link with an expiration date without setting up a persistent share. The link grants access to the files, so share it only with intended recipients. Before receiving files, check the link, destination, and available disk space.
 - A receive link must include a positive file count (`fc`). Ask the sender to generate a new link if an older one omits it. The receiver keeps downloaded staging files if delivery fails; do not remove a failed job before recovering any files you still need.
-- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. `sync_trash_ttl` controls archive retention in days. An archive isn't a separate backup.
+- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. An ignored file or ignored ancestor prevents restoration (HTTP 409); the archived version is retained. `sync_trash_ttl` controls archive retention in days. An archive isn't a separate backup.
 
 ## Status and diagnostics
 
@@ -125,7 +125,7 @@ Send the configured API key in `X-Api-Key` (not in the URL), or use configured B
 
 | REST path | Purpose |
 | --- | --- |
-| `/api/v2/folders` | List or create shares. |
+| `/api/v2/folders` | List or create/join shares. Creating or joining a non-empty local directory requires explicit `"force": true`; otherwise HTTP 400 is returned without registering or indexing the directory. |
 | `/api/v2/folders/{id}/files`, `/api/v2/folders/{id}/prefs`, `/api/v2/folders/{id}/knownhosts` | View files, manage preferences, and manage known peer addresses. |
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |
@@ -169,9 +169,13 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 
 Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link. Unsupported links, such as absolute links, are not installed and do not prevent unrelated entries from syncing. Resilio's share-root ACL marker is not installed as a user file or used to change the receiver's share-root permissions.
 
-For files and directories, Rustle Sync prefers valid POSIX mode bits in authenticated per-entry metadata when provided by the peer, and otherwise uses the legacy permission field. Rustle Sync still keeps the local owner access it needs to manage the entry; it does not change local ownership or install named-user, named-group, or default ACLs.
+For files and directories, Rustle Sync prefers unambiguous POSIX permission bits from the verified version and falls back to the legacy `perm` field. By default, it never changes ownership based on a peer's account information.
 
 When opening an issue, include minimal reproduction steps, expected and actual results, and log excerpts with real keys, private addresses, and personal file names removed. Don't submit third-party binaries, state databases, licenses, or raw packet captures. For automated checks and adapter usage, see [development and tests](development.md).
 This checks a same-host Rustle-to-Rustle direct connection, not WAN discovery, relay, or third-party client compatibility.
+
+### Sync POSIX owners and groups
+
+Only if you trust every writer, set top-level `"posix_fs_acl_mode": 1` (numeric IDs) or `2` (local name lookup) in the startup JSON and restart. This affects both sending and receiving. Use `ls -ln` on both ends of a test share to check files, empty files and subdirectories, especially when the same name has different IDs on the two nodes. See [daemon configuration](rustle-sync-daemon.md#posix-ownership-and-permissions).
 
 [Back to the documentation index](../README.md#more-documentation)

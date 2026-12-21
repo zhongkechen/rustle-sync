@@ -6,13 +6,13 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import os
 from pathlib import Path
-import secrets
 import time
 
 from .download import V3_MAX_SIZE, pull
 from .encrypted import decrypt_manifest_main
 from .filedata import FileSource
 from .filesystem import safe_path
+from .identity import generate_peer_id
 from .manifest import file_entries, node_children, snapshot_entries, verify_entry
 from .placeholders import read_marker
 from .protocol import StandardKey, load_or_create_peer_id, open_share, transport
@@ -62,7 +62,7 @@ class Client:
             peer_id = load_or_create_peer_id(peer_id_file)
         if peer_id is not None and (not isinstance(peer_id, bytes) or len(peer_id) != 20):
             raise ValueError("Expected a 20-byte peer ID")
-        self.peer_id = secrets.token_bytes(20) if peer_id is None else peer_id
+        self.peer_id = generate_peer_id() if peer_id is None else peer_id
         self.docker_network = docker_network
 
     def list_files(self) -> list[RemoteFile]:

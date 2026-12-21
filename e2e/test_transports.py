@@ -32,12 +32,12 @@ class TransportTests(DaemonTestCase):
                             relay_port=relay_port):
             settings = {
                 "trackers": [f"{LOOPBACK}:{tracker_port}"], "relays": [f"{LOOPBACK}:{relay_port}"],
-                "tunnel_protocols": ["tcp", "relay"], "tracker_protocols": ["tcp"],
+                "tunnel_protocols": ["tcp", "relay"], "lan_discovery": False, "enable_dht": False,
                 "external_port": unreachable_port, "relay_fallback_delay": 0.3,
                 "direct_upgrade_interval": 0.5, "tracker_refresh_interval": 0.5,
             }
             sender = self.start_node("relay-source", command=self.peer_command, **settings)
-            receiver = self.start_node("relay-recipient", **settings)
+            receiver = self.start_node("relay-recipient", tracker_protocols=["tcp"], **settings)
             toggles = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": True}
             owner = sender.control("share_create", path=str(sender.share), version=2, **toggles)
             follower = receiver.http("POST", "folders", {
@@ -78,7 +78,7 @@ class TransportTests(DaemonTestCase):
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",
                             "--public-host", LOOPBACK) as origin:
             settings = {"enable_dht": True, "sync_conf_url": origin + "/sync.conf",
-                        "dht_query_timeout": 1, "dht_refresh_interval": 0.5}
+                        "lan_discovery": False, "dht_query_timeout": 1, "dht_refresh_interval": 0.5}
             sender = self.start_node("dht-source", command=self.peer_command, **settings)
             receiver = self.start_node("dht-recipient", **settings)
             toggles = {"searchlan": False, "searchdht": True, "usetracker": False, "relay": False}

@@ -267,6 +267,24 @@ impl Stream {
         }
     }
 
+    /// Inspect a direct TCP record without consuming any TLS bytes.
+    pub(crate) fn standard_tls_opening(&self) -> Result<bool> {
+        let Self::Tcp(socket) = self else {
+            return Ok(false);
+        };
+        socket.set_read_timeout(Some(IO_TIMEOUT))?;
+        let mut first = [0];
+        ensure!(socket.peek(&mut first)? == 1, "peer closed before opening");
+        Ok(first[0] == 0x16)
+    }
+
+    pub(crate) fn into_tcp(self) -> Result<TcpStream> {
+        match self {
+            Self::Tcp(socket) => Ok(socket),
+            _ => bail!("standard TLS-PSK requires direct TCP"),
+        }
+    }
+
     pub(crate) fn prefix(&mut self) -> Result<[u8; 4]> {
         self.prepare()?;
         let mut prefix = [0; 4];
@@ -402,8 +420,9 @@ impl Tunnel {
         if credential.encrypted {
             hello.put("type", int(4));
         }
-        stream.write_all(GREETING)?;
-        stream.write_all(&frame(&hello)?)?;
+        // Match the Python client. With TCP_NODELAY separate writes
+        // can deliver the six-byte greeting before the opening record.
+        stream.write_all(&[GREETING, &frame(&hello)?].concat())?;
         let offer = receive_plain(&mut stream)?;
         let salt = offer.data("salt")?;
         let remote_public = offer.data("pub")?;
@@ -506,6 +525,31 @@ impl Tunnel {
             stream,
             tx: Some(StreamCipher::new(&session[20..], &nonce)?),
             rx: Some(StreamCipher::new(&session[..20], remote_nonce)?),
+            packed: Vec::new(),
+            position: 0,
+            compression: None,
+            compressed_tx_bytes: (0, 0),
+            share: share.to_vec(),
+            local,
+            remote: [0; 20],
+            remote_user: None,
+        };
+        tunnel.receive_hello(b"tunnel_connect")?;
+        tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
+        Ok(tunnel)
+    }
+
+    pub(crate) fn accept_standard_tls(
+        stream: SslStream<TcpStream>,
+        local: PeerId,
+        share: &[u8],
+    ) -> Result<Self> {
+        let stream = Stream::Tls(Box::new(stream));
+        stream.prepare()?;
+        let mut tunnel = Self {
+            stream,
+            tx: None,
+            rx: None,
             packed: Vec::new(),
             position: 0,
             compression: None,
