@@ -608,6 +608,7 @@ impl Tunnel {
             rx: None,
             packed: Vec::new(),
             position: 0,
+            rx_heartbeats: 0,
             compression: None,
             compressed_tx_bytes: (0, 0),
             share: share.to_vec(),
