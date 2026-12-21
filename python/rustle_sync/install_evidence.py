@@ -182,6 +182,22 @@ class PathCheckpoint:
         return RecoveryAction.BLOCK
 
 
+    def successor_base(self, observed):
+        """Select the recorded base for retiring a plan, under the share lock.
+
+        Call only after history proves a new sole successor covering all
+        heads. Unknown, blocked, modified or not-yet-verified paths retain
+        their conflict/evidence instead of becoming a new baseline.
+        The caller still must durably replace the plan in one transaction.
+        """
+        action = self.recover(observed)
+        if action == RecoveryAction.UNFINISHED:
+            return action, self.before
+        if action == RecoveryAction.COMPLETE:
+            return action, self.result
+        return action, None
+
+
 def _known_observation(observed):
     return observed == ABSENT or (
         isinstance(observed, Regular) and type(observed.digest) is bytes

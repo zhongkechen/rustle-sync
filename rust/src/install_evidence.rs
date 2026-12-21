@@ -243,6 +243,23 @@ impl PathCheckpoint {
             InstallPhase::Planned => RecoveryAction::Block,
         }
     }
+
+    /// Select the recorded base for retiring a plan under the share lock,
+    /// only once history proves a new sole successor covering all heads.
+    /// VerifyResult/Block retain the old evidence; neither is a new base.
+    /// The caller must still atomically persist the replacement plan.
+    pub fn successor_base(
+        &self,
+        observed: Option<&Observation>,
+    ) -> (RecoveryAction, Option<&Observation>) {
+        let action = self.recover(observed);
+        let base = match action {
+            RecoveryAction::Unfinished => Some(&self.before),
+            RecoveryAction::Complete => self.result.as_ref(),
+            RecoveryAction::VerifyResult | RecoveryAction::Block => None,
+        };
+        (action, base)
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +373,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(planned.recover(Some(&before)), RecoveryAction::Unfinished);
+        assert_eq!(
+            planned.successor_base(Some(&before)),
+            (RecoveryAction::Unfinished, Some(&before))
+        );
+        assert_eq!(planned.successor_base(None), (RecoveryAction::Block, None));
         assert_eq!(planned.recover(None), RecoveryAction::Block);
         assert_eq!(
             planned.recover(Some(&Observation::Absent)),
@@ -373,6 +395,10 @@ mod tests {
         fs::write(&path, b"next").unwrap();
         let result = observe().unwrap();
         assert_eq!(planned.recover(Some(&result)), RecoveryAction::VerifyResult);
+        assert_eq!(
+            planned.successor_base(Some(&result)),
+            (RecoveryAction::VerifyResult, None)
+        );
         let complete = PathCheckpoint::new(
             expected.clone(),
             before.clone(),
@@ -381,10 +407,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(complete.recover(Some(&result)), RecoveryAction::Complete);
+        assert_eq!(
+            complete.successor_base(Some(&result)),
+            (RecoveryAction::Complete, Some(&result))
+        );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
         let modified = observe().unwrap();
         assert!(expected.matches(&modified));
         assert_eq!(complete.recover(Some(&modified)), RecoveryAction::Block);
+        assert_eq!(
+            complete.successor_base(Some(&modified)),
+            (RecoveryAction::Block, None)
+        );
         let blocked = PathCheckpoint::new(
             expected.clone(),
             before.clone(),
@@ -393,6 +427,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blocked.recover(Some(&result)), RecoveryAction::Block);
+        assert_eq!(
+            blocked.successor_base(Some(&result)),
+            (RecoveryAction::Block, None)
+        );
+        let new = PathCheckpoint::new(
+            expected.clone(),
+            Observation::Absent,
+            InstallPhase::Planned,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            new.successor_base(Some(&Observation::Absent)),
+            (RecoveryAction::Unfinished, Some(&Observation::Absent))
+        );
 
         let delete = PathCheckpoint::new(
             ExpectedResult::Delete,
@@ -417,8 +466,16 @@ mod tests {
             deleted.recover(observe().as_ref()),
             RecoveryAction::Complete
         );
+        assert_eq!(
+            deleted.successor_base(observe().as_ref()),
+            (RecoveryAction::Complete, Some(&Observation::Absent))
+        );
         fs::write(&path, b"next").unwrap();
         assert_eq!(deleted.recover(observe().as_ref()), RecoveryAction::Block);
+        assert_eq!(
+            deleted.successor_base(observe().as_ref()),
+            (RecoveryAction::Block, None)
+        );
         assert_eq!(fs::read(&path).unwrap(), b"next");
 
         for (expected, phase, result) in [
