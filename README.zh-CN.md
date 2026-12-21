@@ -40,7 +40,7 @@ Rustle Sync 是一个开源的点对点（P2P）文件同步工具。它能在�
 
 ### 安装
 
-需要 Linux 或 macOS 上的 Python 3.13 或以上版本。从仓库根目录执行：
+需要 Linux 或 macOS 上的 Python 3.13 或以上版本。Python 守护进程还需要支持 PSK 的 OpenSSL 构建（`python3 -c 'import ssl; print(ssl.HAS_PSK)'` 必须输出 `True`）。从仓库根目录执行：
 
 ```sh
 python3 -m pip install ./python

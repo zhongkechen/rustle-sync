@@ -40,7 +40,7 @@ All three sync files between peers without requiring central cloud storage. They
 
 ### Installation
 
-Requires Python 3.13 or newer on Linux or macOS. From the repository root:
+Requires Python 3.13 or newer on Linux or macOS. The Python daemon also requires a PSK-enabled OpenSSL build (`python3 -c 'import ssl; print(ssl.HAS_PSK)'` must print `True`). From the repository root:
 
 ```sh
 python3 -m pip install ./python
