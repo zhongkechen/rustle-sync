@@ -467,6 +467,7 @@ struct Contact<'a> {
     peer: Option<PeerId>,
     utp_only: bool,
     tracker_seen: Option<Instant>,
+    standard_lan: bool,
 }
 
 impl Contact<'_> {
@@ -1173,6 +1174,7 @@ impl Node {
                     peer: None,
                     utp_only: false,
                     tracker_seen: None,
+                    standard_lan: false,
                 });
             }
         }
@@ -1233,7 +1235,15 @@ impl Node {
             !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
         }) {
             self.observe_lan_peer(&id, remote, address);
-            self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
+            self.start_contact_using(Contact {
+                id: &id,
+                host: address.into(),
+                folder: &state.folders[&id],
+                peer: Some(remote),
+                utp_only: false,
+                tracker_seen: None,
+                standard_lan: state.persisted.folders[&id].user_share(),
+            });
         }
     }
 
@@ -1251,6 +1261,7 @@ impl Node {
             peer: expected,
             utp_only: false,
             tracker_seen: None,
+            standard_lan: false,
         });
     }
 
@@ -1294,11 +1305,12 @@ impl Node {
             peer,
             utp_only,
             tracker_seen,
+            standard_lan,
             ..
         } = candidate;
         let node = Arc::clone(self);
         thread::spawn(move || {
-            let result = node.connect(host, folder, peer, utp_only, tracker_seen);
+            let result = node.connect(host, folder, peer, utp_only, tracker_seen, standard_lan);
             {
                 let mut contacts = node.contacts.lock().unwrap();
                 contacts.active.remove(&key);
@@ -1348,13 +1360,14 @@ impl Node {
         expected: Option<PeerId>,
         utp_only: bool,
         tracker_seen: Option<Instant>,
+        standard_lan: bool,
     ) -> Result<bool> {
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
                     if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
                     {
-                        match self.connect_tunnel(stream.into(), &folder, expected) {
+                        match self.connect_tunnel(stream.into(), &folder, expected, standard_lan) {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(|()| true)
                             }
@@ -1372,7 +1385,12 @@ impl Node {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
                     if let Ok(stream) = endpoint.connect(address) {
-                        match self.connect_tunnel(Stream::Utp(stream, address), &folder, expected) {
+                        match self.connect_tunnel(
+                            Stream::Utp(stream, address),
+                            &folder,
+                            expected,
+                            false,
+                        ) {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(|()| true)
                             }
@@ -1395,7 +1413,7 @@ impl Node {
             let clients = self.relay_clients.lock().unwrap().clone();
             for client in clients {
                 if let Ok(stream) = client.connect(remote) {
-                    let tunnel = self.connect_tunnel(stream, &folder, expected)?;
+                    let tunnel = self.connect_tunnel(stream, &folder, expected, false)?;
                     return self.sync_session(tunnel, folder, false).map(|()| true);
                 }
             }
@@ -1429,12 +1447,26 @@ impl Node {
         stream: Stream,
         folder: &Folder,
         expected: Option<PeerId>,
+        standard_lan: bool,
     ) -> Result<Tunnel> {
         let mut tunnel = if folder.key.advanced.is_some() {
             let Stream::Tcp(socket) = stream else {
                 bail!("advanced shares require direct TCP")
             };
             self.connect_advanced(socket, folder)?
+        } else if standard_lan
+            && matches!(folder.key.kind, b'A' | b'B')
+            && expected.is_some_and(|id| id[0] >> 4 >= 2)
+        {
+            let Stream::Tcp(socket) = stream else {
+                bail!("standard TLS-PSK requires direct TCP")
+            };
+            Tunnel::connect_standard_tls(
+                socket,
+                self.peer,
+                &folder.key.share,
+                &folder.key.password,
+            )?
         } else {
             Tunnel::connect(stream, self.peer, &folder.key.share, folder.credential())?
         };

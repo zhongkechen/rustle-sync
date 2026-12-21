@@ -122,6 +122,19 @@ uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
 
+For outbound ordinary A/B TCP connections initiated from
+a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
+2–15 selects TLS 1.2 DHE-PSK AES-GCM. The local ID does not select the
+opening. Verify the remote tunnel ID against the announcement before
+reconciliation; authentication failure does not retry TCP with SRP.
+Known hosts without a LAN ID, Tracker/DHT-only contacts, other share
+types, advanced certificate TLS, uTP and Relay retain their original
+dispatch. `test_outbound_lan_selects_handshake_from_remote_peer_id`
+uses a passive listening fixture sending only the LAN announcement;
+it checks the boundary, both PSK ciphers, preserved legacy local ID,
+wrong credentials and mismatched remote ID, with exact signed file
+contents on the daemon-originated connection.
+
 `test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` uses an
 explicit TLS-PSK protocol fixture, not the selected peer. It authenticates
 with an A/B share's binary password and canonical Base32 share ID, checks

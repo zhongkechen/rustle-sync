@@ -18,6 +18,7 @@ from http_helpers import wait_until
 from profiles import requires_version
 from sync_scenarios import progress, wait_for
 from standard_tls_peer import context, exchange
+from lan_handshake_peer import run_listener
 
 
 class DiscoveryTests(DaemonTestCase):
@@ -321,6 +322,56 @@ class DiscoveryTests(DaemonTestCase):
     @requires_version("v2", feature="discovery")
     def test_ipv4_multicast_lan_discovery_syncs_without_known_hosts(self):
         self.check_ipv4_lan_discovery(1)
+
+    @requires_version("v2", feature="discovery", peer_fixture="standard LAN listener")
+    def test_outbound_lan_selects_handshake_from_remote_peer_id(self):
+        import sqlite3
+        from contextlib import closing
+
+        ports = allocate_ports(10)
+        self.ports = iter(zip(ports[::2], ports[1::2]))
+        for i, (prefix, cipher, outcome, old_local) in enumerate((
+            (0x1f, None, "transfer", False),
+            (0x20, "DHE-PSK-AES128-GCM-SHA256", "transfer", True),
+            (0xf0, "DHE-PSK-AES256-GCM-SHA384", "transfer", False),
+            (0x20, "DHE-PSK-AES128-GCM-SHA256", "wrong_psk", False),
+            (0x20, "DHE-PSK-AES256-GCM-SHA384", "wrong_id", False),
+        )):
+            with self.subTest(prefix=prefix, outcome=outcome):
+                port = allocate_lan_port(self.command, host=LOOPBACK)
+                target = self.start_node(f"lan-handshake-{i}", listen_host=LOOPBACK,
+                                         lan_discovery=True, lan_port=port, lan_discovery_mode=2,
+                                         bind_interface=LOOPBACK, enable_dht=False,
+                                         tunnel_protocols=["tcp"], enable_utp=False)
+                try:
+                    if old_local:
+                        target.stop()
+                        local = "1f" + "a5" * 19
+                        with closing(sqlite3.connect(target.state / "rustle-sync.sqlite3")) as db, db:
+                            db.execute("UPDATE settings SET value=? WHERE name='peer_id'", (json.dumps(local),))
+                        target.start(10)
+                        self.assertEqual(target.http("GET", "client")["peerid"], local)
+                    local = target.http("GET", "client")["peerid"]
+                    key = exchange({"operation": "generate"})
+                    target.http("POST", "folders", {"path": str(target.share), "secret": key["read_key"],
+                                "searchlan": True, "searchdht": False, "usetracker": False, "relay": False})
+                    advertised = (bytes([prefix]) + bytes([i + 1]) * 19).hex()
+                    actual = "20" + "fe" * 19 if outcome == "wrong_id" else advertised
+                    name = f"lan-handshake-{i}.bin"
+                    payload = b"daemon originated signed transfer"
+                    result = run_listener({"write_key": key["write_key"], "lan_port": port,
+                                           "advertised": advertised, "actual": actual, "local": local,
+                                           "cipher": cipher, "outcome": outcome, "name": name,
+                                           "payload": payload.hex()})
+                    self.assertEqual(result, {"opening": "tls" if prefix >= 0x20 else "srp", "outcome": outcome})
+                    if outcome == "transfer":
+                        wait_for("signed file on outbound LAN connection", 10,
+                                 lambda: (target.share / name).is_file() and (target.share / name).read_bytes() == payload)
+                    else:
+                        self.assertFalse((target.share / name).exists())
+                finally:
+                    target.stop()
+        self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):
