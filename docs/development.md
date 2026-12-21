@@ -141,6 +141,15 @@ without `ssl.HAS_PSK` fails daemon startup before opening storage or advertising
 a peer ID, with an actionable diagnostic. The native Rust daemon does not
 require Python.
 
+`test_inbound_tunnel_heartbeat_does_not_delay_first_sync` uses a separate
+TLS-PSK fixture subprocess with a real signed source. The target must open
+the first state channel within four seconds with zero, one or three early
+heartbeats, without any fixture-initiated application channels or reconnect.
+The fixture then acknowledges and serves that channel, and the test verifies
+exact installed file bytes. Idle receipt yields after a complete heartbeat;
+active requests retain their deadlines, the consecutive heartbeat limit and
+partial compressed-frame buffering.
+
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
 Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.

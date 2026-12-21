@@ -314,6 +314,25 @@ class DiscoveryTests(DaemonTestCase):
                 self.assertFalse((sibling / name).exists())
         self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
 
+    @requires_version("v2", feature="discovery", peer_fixture="standard TLS-PSK client")
+    def test_inbound_tunnel_heartbeat_does_not_delay_first_sync(self):
+        for i, heartbeats in enumerate((0, 1, 3)):
+            with self.subTest(heartbeats=heartbeats):
+                target = self.start_node(f"heartbeat-receiver-{i}", listen_host=LOOPBACK)
+                key = exchange({"operation": "generate"})
+                target.http("POST", "folders", {"path": str(target.share), "secret": key["read_key"],
+                            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False})
+                name = f"heartbeat-{i}.bin"
+                payload = b"daemon initiated first reconciliation" * (i + 1)
+                self.assertIs(exchange({"operation": "reconcile_after_heartbeat",
+                                        "write_key": key["write_key"], "port": target.peer_port,
+                                        "cipher": "DHE-PSK-AES128-GCM-SHA256", "index": i,
+                                        "heartbeats": heartbeats, "name": name,
+                                        "payload": payload.hex()}), True)
+                wait_for("same-connection signed file contents", 15,
+                         lambda: (target.share / name).is_file() and (target.share / name).read_bytes() == payload)
+        self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
+
     @requires_version("v2", feature="discovery")
     def test_lan_discovery_syncs_without_known_hosts(self):
         self.check_ipv4_lan_discovery(1 if sys.platform == "darwin" else 2)
