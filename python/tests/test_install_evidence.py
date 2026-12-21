@@ -8,11 +8,76 @@ from unittest.mock import patch
 
 from rustle_sync.install_evidence import (ABSENT, PathCheckpoint, RecoveryAction,
                                          observe_regular_leaf, observe_regular_path,
-                                         reconcile_observed_path)
-from rustle_sync.snapshot_history import PathAction
+                                         reconcile_observed_path, successor_plan_bases)
+from rustle_sync.snapshot_history import Header, History, PathAction, origin
 
 
 class InstallEvidenceTests(unittest.TestCase):
+    def test_whole_successor_plan_preserves_every_old_path(self):
+        share = bytes(range(32))
+        history = History(share)
+        def header(root, parents):
+            value = Header(share, bytes([root]) * 32, tuple(sorted(parents)))
+            return history.add_verified_header(value)
+        a = header(1, (origin(share),))
+        b = header(2, (a,))
+        c = header(3, (b,))
+        d = header(4, (a,))
+        m = header(5, (c, d))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                def observe(name):
+                    return observe_regular_path(fd, name, byte_limit=32)
+                for name in ("x", "y", "z", "blocked"):
+                    (root / name).write_bytes(b"old")
+                old_x, old_y, old_z, old_blocked = [observe(n) for n in (b"x", b"y", b"z", b"blocked")]
+                (root / "x").unlink()
+                next_digest = sha256(b"next").digest()
+                (root / "z").write_bytes(b"next")
+                deleted = PathCheckpoint("delete", None, old_x, "complete", ABSENT)
+                untouched = PathCheckpoint("replace", next_digest, old_y, "planned")
+                unrecorded = PathCheckpoint("replace", next_digest, old_z, "planned")
+                blocked = PathCheckpoint("replace", next_digest, old_blocked, "blocked")
+                records = ((b"y", untouched), (b"x", deleted), (b"z", unrecorded), (b"blocked", blocked))
+                observations = {b"x": observe(b"x"), b"y": observe(b"y"), b"z": observe(b"z")}
+                self.assertIsNone(successor_plan_bases(history, b, (b,), tuple(sorted((b, d))),
+                                                       records, observations))
+                self.assertIsNone(successor_plan_bases(history, b, (b,), (b,), records, observations))
+                self.assertIsNone(successor_plan_bases(history, b, (b,), (d,), records, observations))
+                self.assertIsNone(successor_plan_bases(history, b, (b,), (c,), records, observations, budget=0))
+                first = successor_plan_bases(history, b, (b,), (c,), records, observations)
+                self.assertEqual([row.path for row in first], [b"blocked", b"x", b"y", b"z"])
+                self.assertEqual([(row.action, row.base) for row in first], [
+                    (RecoveryAction.BLOCK, None), (RecoveryAction.COMPLETE, ABSENT),
+                    (RecoveryAction.UNFINISHED, old_y), (RecoveryAction.VERIFY_RESULT, None),
+                ])
+                unknown = successor_plan_bases(history, b, (b,), (c,), records,
+                                               {k: v for k, v in observations.items() if k != b"y"})
+                self.assertEqual(unknown[2].action, RecoveryAction.BLOCK)
+                self.assertEqual(unknown[2].previous, untouched)
+                self.assertIsNone(unknown[2].base)
+                (root / "x").write_bytes(b"recreated")
+                observations[b"x"] = observe(b"x")
+                result = successor_plan_bases(history, b, tuple(sorted((c, d))), (m,), records, observations)
+                self.assertEqual(result[1].action, RecoveryAction.BLOCK)
+                self.assertIsNone(result[1].base)
+                self.assertEqual(result[1].previous, deleted)
+                self.assertEqual(result[0].previous, blocked)
+                self.assertEqual((root / "x").read_bytes(), b"recreated")
+                self.assertEqual((root / "y").read_bytes(), b"old")
+                for invalid_records, invalid_obs in (
+                    (records + ((b"x", deleted),), observations),
+                    (records + ((b"x/child", untouched), (b"x-else", untouched)), observations),
+                    (records + ((b"../outside", untouched),), observations),
+                    (records, {**observations, b"not-in-old-plan": ABSENT}),
+                ):
+                    with self.subTest(invalid_records=invalid_records), self.assertRaises(ValueError):
+                        successor_plan_bases(history, b, (b,), (c,), invalid_records, invalid_obs)
+            finally:
+                os.close(fd)
+
     def test_actual_leaf_evidence_preserves_recreated_deleted_path(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "leaf"

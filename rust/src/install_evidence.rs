@@ -2,9 +2,12 @@
 
 //! Read-only leaf evidence for interrupted snapshot installation on Linux.
 
-use crate::snapshot_history::{reconcile_install_path, InstallPhase, PathAction};
+use crate::snapshot_history::{
+    reconcile_install_path, History, Id, InstallPhase, PathAction, PlanAction,
+};
 use rustix::fs::{fstat, openat, statat, AtFlags, FileType, Mode, OFlags, Stat};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{ffi::OsStr, fs::File, io::Read, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +195,7 @@ pub enum RecoveryAction {
 /// Per-path evidence, scoped by the caller to a locked plan. Expected and
 /// observed effects are separate: only the latter is recorded after syncing
 /// the resulting file and parent directory. This does not persist a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathCheckpoint {
     expected: ExpectedResult,
     before: Observation,
@@ -262,10 +266,218 @@ impl PathCheckpoint {
     }
 }
 
+const MAX_PLAN_PATHS: usize = 100_000;
+const MAX_PLAN_PATH_BYTES: usize = 16 * 1024 * 1024;
+
+/// A previous plan record and its independently classified successor base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuccessorPath {
+    pub path: Vec<u8>,
+    pub previous: PathCheckpoint,
+    pub action: RecoveryAction,
+    pub base: Option<Observation>,
+}
+
+/// Prepare every old regular-file path for replacement, not a durable plan.
+/// Require a verified sole successor, preserve blocked or unobserved paths
+/// and old deletion evidence even when the new inventory omits those paths.
+/// The caller holds the share lock, supplies the complete durable old plan
+/// and fresh observations, and must still commit to protected storage atomically.
+pub fn successor_plan_bases(
+    history: &History,
+    pending: Id,
+    previous_heads: &[Id],
+    current_heads: &[Id],
+    records: &[(Vec<u8>, PathCheckpoint)],
+    observations: &BTreeMap<Vec<u8>, Option<Observation>>,
+    budget: usize,
+) -> Result<Option<Vec<SuccessorPath>>, &'static str> {
+    if history.plan_interrupted_install(pending, previous_heads, current_heads, budget)?
+        != PlanAction::Replace
+    {
+        return Ok(None);
+    }
+    if records.len() > MAX_PLAN_PATHS || observations.len() > records.len() {
+        return Err("invalid or oversized successor plan");
+    }
+    let mut old = BTreeMap::new();
+    let mut total = 0;
+    for (path, record) in records {
+        if path.is_empty() || path.len() >= 4096 || path.contains(&0) {
+            return Err("invalid successor path record");
+        }
+        let parts: Vec<_> = path.split(|&b| b == b'/').collect();
+        if parts.len() > 256
+            || parts
+                .iter()
+                .any(|&part| part.is_empty() || part == b"." || part == b"..")
+        {
+            return Err("invalid successor path");
+        }
+        total += path.len();
+        if total > MAX_PLAN_PATH_BYTES || old.insert(path.as_slice(), record).is_some() {
+            return Err("duplicate or oversized successor plan");
+        }
+    }
+    if observations
+        .keys()
+        .any(|path| !old.contains_key(path.as_slice()))
+    {
+        return Err("observation is outside the old plan");
+    }
+    let mut result = Vec::with_capacity(old.len());
+    for (path, previous) in &old {
+        // A regular-file leaf cannot also be an ancestor of another regular
+        // leaf in this component. Defer directory transformations.
+        if path
+            .iter()
+            .enumerate()
+            .any(|(index, &byte)| byte == b'/' && old.contains_key(&path[..index]))
+        {
+            return Err("overlapping regular-file paths");
+        }
+        let (action, base) =
+            previous.successor_base(observations.get(*path).and_then(Option::as_ref));
+        result.push(SuccessorPath {
+            path: path.to_vec(),
+            previous: (**previous).clone(),
+            action,
+            base: base.cloned(),
+        });
+    }
+    Ok(Some(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn whole_successor_plan_preserves_every_old_path() -> Result<(), &'static str> {
+        use crate::snapshot_history::{origin, Header};
+        let share = std::array::from_fn(|i| i as u8);
+        let mut history = History::new(share, 20);
+        let mut header = |root, mut parents: Vec<Id>| {
+            parents.sort();
+            history
+                .add_verified_header(Header::new(share, [root; 32], parents)?)
+                .map(|id| id.unwrap())
+        };
+        let a = header(1, vec![origin(&share)])?;
+        let b = header(2, vec![a])?;
+        let c = header(3, vec![b])?;
+        let d = header(4, vec![a])?;
+        let m = header(5, vec![c, d])?;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = File::open(tmp.path()).unwrap();
+        let observe = |path: &str| observe_regular_path(&root, OsStr::new(path), 32);
+        for name in ["x", "y", "z", "blocked"] {
+            fs::write(tmp.path().join(name), b"old").unwrap();
+        }
+        let old_x = observe("x").unwrap();
+        let old_y = observe("y").unwrap();
+        let old_z = observe("z").unwrap();
+        let old_blocked = observe("blocked").unwrap();
+        fs::remove_file(tmp.path().join("x")).unwrap();
+        let expected = ExpectedResult::Replace(Sha256::digest(b"next").into());
+        fs::write(tmp.path().join("z"), b"next").unwrap();
+        let deleted = PathCheckpoint::new(
+            ExpectedResult::Delete,
+            old_x,
+            InstallPhase::Complete,
+            Some(Observation::Absent),
+        )?;
+        let untouched =
+            PathCheckpoint::new(expected.clone(), old_y.clone(), InstallPhase::Planned, None)?;
+        let unrecorded = PathCheckpoint::new(expected.clone(), old_z, InstallPhase::Planned, None)?;
+        let blocked = PathCheckpoint::new(expected, old_blocked, InstallPhase::Blocked, None)?;
+        let records = vec![
+            (b"y".to_vec(), untouched.clone()),
+            (b"x".to_vec(), deleted.clone()),
+            (b"z".to_vec(), unrecorded),
+            (b"blocked".to_vec(), blocked.clone()),
+        ];
+        let mut observations = BTreeMap::from([
+            (b"x".to_vec(), observe("x")),
+            (b"y".to_vec(), observe("y")),
+            (b"z".to_vec(), observe("z")),
+        ]);
+        let mut fork = [b, d];
+        fork.sort();
+        assert!(
+            successor_plan_bases(&history, b, &[b], &fork, &records, &observations, 100)?.is_none()
+        );
+        for current in [b, d] {
+            assert!(successor_plan_bases(
+                &history,
+                b,
+                &[b],
+                &[current],
+                &records,
+                &observations,
+                100
+            )?
+            .is_none());
+        }
+        assert!(
+            successor_plan_bases(&history, b, &[b], &[c], &records, &observations, 0)?.is_none()
+        );
+        let first =
+            successor_plan_bases(&history, b, &[b], &[c], &records, &observations, 100)?.unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .map(|row| row.path.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"blocked".as_slice(), b"x", b"y", b"z"]
+        );
+        assert_eq!(
+            first
+                .iter()
+                .map(|row| (row.action, row.base.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (RecoveryAction::Block, None),
+                (RecoveryAction::Complete, Some(Observation::Absent)),
+                (RecoveryAction::Unfinished, Some(old_y)),
+                (RecoveryAction::VerifyResult, None),
+            ]
+        );
+        let missing = observations.remove(b"y".as_slice()).unwrap();
+        let unknown =
+            successor_plan_bases(&history, b, &[b], &[c], &records, &observations, 100)?.unwrap();
+        assert_eq!(unknown[2].action, RecoveryAction::Block);
+        assert_eq!(unknown[2].previous, untouched);
+        assert!(unknown[2].base.is_none());
+        observations.insert(b"y".to_vec(), missing);
+        fs::write(tmp.path().join("x"), b"recreated").unwrap();
+        observations.insert(b"x".to_vec(), observe("x"));
+        let mut previous = [c, d];
+        previous.sort();
+        let result =
+            successor_plan_bases(&history, b, &previous, &[m], &records, &observations, 100)?
+                .unwrap();
+        assert_eq!(result[1].action, RecoveryAction::Block);
+        assert!(result[1].base.is_none());
+        assert_eq!(result[1].previous, deleted);
+        assert_eq!(result[0].previous, blocked);
+        assert_eq!(fs::read(tmp.path().join("x")).unwrap(), b"recreated");
+        assert_eq!(fs::read(tmp.path().join("y")).unwrap(), b"old");
+        for extra in [b"x".as_slice(), b"x/child", b"../outside"] {
+            let mut invalid = records.clone();
+            invalid.push((extra.to_vec(), untouched.clone()));
+            assert!(
+                successor_plan_bases(&history, b, &[b], &[c], &invalid, &observations, 100)
+                    .is_err()
+            );
+        }
+        observations.insert(b"not-in-old-plan".to_vec(), Some(Observation::Absent));
+        assert!(
+            successor_plan_bases(&history, b, &[b], &[c], &records, &observations, 100).is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn actual_leaf_evidence_preserves_recreated_deleted_path() {

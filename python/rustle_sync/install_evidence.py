@@ -6,7 +6,7 @@ from hashlib import sha256
 import os
 import stat
 
-from .snapshot_history import reconcile_install_path
+from .snapshot_history import History, PlanAction, reconcile_install_path
 
 
 @dataclass(frozen=True)
@@ -206,3 +206,66 @@ def _known_observation(observed):
         and all(type(field) is int and -(1 << 127) <= field < (1 << 127)
                 for field in observed.fingerprint)
     )
+
+
+_MAX_PLAN_PATHS = 100_000
+_MAX_PLAN_PATH_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class SuccessorPath:
+    """A previous plan record and its independently classified successor base."""
+
+    path: bytes
+    previous: PathCheckpoint
+    action: RecoveryAction
+    base: Regular | str | None
+
+
+def successor_plan_bases(
+    history: History, pending: bytes, previous_heads: tuple[bytes, ...],
+    current_heads: tuple[bytes, ...], records: tuple[tuple[bytes, PathCheckpoint], ...],
+    observations: dict[bytes, Regular | str | None], *, budget: int = 100_000,
+) -> tuple[SuccessorPath, ...] | None:
+    """Prepare every old regular-file path for replacement, not a durable plan.
+
+    Only a fully verified sole successor can retire the old plan. In particular,
+    a caller cannot request bases for just the paths in the new inventory:
+    blocked paths, missing observations and old deletion evidence must survive
+    the transition whether or not the successor contains the old path.
+    The caller holds the share lock, supplies the complete durable old plan
+    and fresh observations, and still needs an atomic protected-store commit.
+    """
+    if history.plan_interrupted_install(pending, previous_heads, current_heads,
+                                        budget=budget) is not PlanAction.REPLACE:
+        return None
+    if (type(records) is not tuple or type(observations) is not dict
+            or len(records) > _MAX_PLAN_PATHS or len(observations) > len(records)):
+        raise ValueError("invalid or oversized successor plan")
+    old = {}
+    total = 0
+    for path, record in records:
+        if (type(path) is not bytes or not 0 < len(path) < 4096 or b"\0" in path
+                or not isinstance(record, PathCheckpoint)):
+            raise ValueError("invalid successor path record")
+        parts = path.split(b"/")
+        if len(parts) > 256 or any(part in (b"", b".", b"..") for part in parts):
+            raise ValueError("invalid successor path")
+        total += len(path)
+        if total > _MAX_PLAN_PATH_BYTES or path in old:
+            raise ValueError("duplicate or oversized successor plan")
+        old[path] = record
+    if not observations.keys() <= old.keys():
+        raise ValueError("observation is outside the old plan")
+    result = []
+    for path in sorted(old):
+        # This component only knows regular-file leaves, not directory
+        # transformations. Reject an overlapping plan instead of losing
+        # evidence while flattening a file/descendant collision.
+        parts = path.split(b"/")
+        if any(b"/".join(parts[:i]) in old for i in range(1, len(parts))):
+            raise ValueError("overlapping regular-file paths")
+        previous = old[path]
+        action, base = previous.successor_base(observations.get(path))
+        result.append(SuccessorPath(path, previous, action, base))
+    return tuple(result)
