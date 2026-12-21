@@ -9,7 +9,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 - **Create or join a share easily.** Choose a folder to create a share key. On another device, simply paste the key and choose a local folder to join, with no separate device pairing. The key grants read-only or read-write access.
 - **Send files once.** Create an expiring link without setting up a permanent share.
 - **Resume interrupted transfers.** Pick up where you left off, even from another peer that has the same file version.
-- **Choose what each device keeps.** Sync only the files you need, keep a ciphertext-only replica, or restore older versions when archiving is enabled.
+- **Selective sync.** Sync only the files you need. You can also keep a ciphertext-only replica or restore older versions when archiving is enabled.
 - **Connect across networks.** Discover peers on your local network or host your own discovery and relay service when direct connections aren't possible.
 - **Interoperate with some Resilio Sync standard shares.** Connect directly to a known peer to pull or publish files.
 
