@@ -221,7 +221,6 @@ os._exit(0)
         extended = self.list_cases("--profile", "v3")
         for case in (
             "test_utp_only_transfers_both_directions",
-            "test_dht_discovers_peer_after_shared_utp_port_fallback",
             "test_tls_same_origin_management_update_and_rest_session",
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_background_bidirectional_updates_large_file_and_delete",
@@ -249,7 +248,7 @@ os._exit(0)
             "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
-            "test_dht_only_discovery_transfers_without_known_hosts",
+            "test_http_api_dht_prefs_settings_and_zero_unsolicited_default",
             "link_join_contract",
             "test_advanced_reader_uses_second_known_host_after_restart",
             "test_advanced_member_pending_and_revoked_survive_restart",
@@ -260,6 +259,21 @@ os._exit(0)
         ):
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
+
+    def test_dht_peer_discovery_requires_the_rustle_profile(self):
+        cases = {
+            "test_daemon_discovers_peer_via_dht_sync_conf",
+            "test_dht_discovers_peer_on_shared_utp_socket",
+            "test_dht_discovers_peer_after_shared_utp_port_fallback",
+            "test_dht_only_discovery_transfers_without_known_hosts",
+        }
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                if profile in ("v2", "v3"):
+                    self.assertFalse(cases & self.list_cases("--profile", profile))
+                else:
+                    discovery = self.list_cases("--profile", profile, "--feature", "discovery")
+                    self.assertLessEqual(cases, discovery)
 
     def test_list_does_not_filter_by_implementation_name(self):
         for options in (
