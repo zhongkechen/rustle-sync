@@ -25,6 +25,7 @@ Rustle Sync 是一个开源的点对点（P2P）文件同步工具。它能在�
 | 如何加入共享 | 粘贴文件夹密钥或包含密钥的链接，无需单独配对设备。 | 标准文件夹使用密钥，也支持用链接或二维码分发共享。 | 先通过 [设备 ID](https://docs.syncthing.net/intro/getting-started.html) 添加对端，再选择这些设备可以同步的文件夹。 |
 | 权限模型 | 密钥决定只读或读写；普通密钥共享不支持逐成员审批或撤销。 | [高级文件夹](https://help.resilio.com/hc/en-us/articles/204754679-What-s-the-difference-between-Standard-and-Advanced-folders) 支持成员角色、审批和撤销。 | 设备访问与[本机文件夹模式](https://docs.syncthing.net/users/foldertypes.html)分开；「仅发送」和「仅接收」控制本机行为，不是授予远端成员的角色。 |
 | 发现与中继 | 使用已知地址或局域网发现，或用一个[自托管 Hub](docs/rustle-sync-hub.zh-CN.md)提供 Tracker、中继和分享落地页。 | 优先直连；无法直连时可使用[厂商提供的中继](https://help.resilio.com/hc/en-us/articles/204754779-What-is-a-Relay-Server)。 | 提供公共服务，也可分别自建[发现服务器](https://docs.syncthing.net/users/stdiscosrv.html)和[中继服务器](https://docs.syncthing.net/users/strelaysrv.html)。 |
+| DHT 对端发现 | **按文件夹启用。** Rust 和 Python 节点可使用自建引导节点，通过 [BEP 5 DHT](docs/adr/0007-dht-peer-discovery.zh-CN.md) 发现彼此。默认未配置公共引导节点。 | **尚未确认。** Linux 2.8.1 和 3.1.3 均拒绝了[隔离实验的引导配置](https://github.com/zhongkechen/rustle-sync/pull/293)。 | 官方文档中的[全局发现协议](https://docs.syncthing.net/specs/globaldisco-v3.html)通过 HTTPS 按设备 ID 查询地址。 |
 | 文件夹同步是否依赖厂商中央服务器 | **无需。** 可通过局域网发现或已知地址直连。Tracker 和中继默认关闭，可按需自托管。 | **标准文件夹同步可选。** 默认启用 Resilio 的 Tracker 和中继。关闭两者后，网络可达的对端可通过局域网发现或已知地址直连同步。[网络行为](https://help.resilio.com/hc/en-us/articles/204754759-What-ports-and-protocols-are-used-by-Sync) | **无需。** 默认启用公共全局发现和中继。关闭两者后，仍可使用局域网发现或静态地址。[配置说明](https://docs.syncthing.net/users/config.html#config-option-options.globalannounceenabled) |
 | 直连传输协议 | TCP 和 [uTP v1（BEP 29）](https://www.bittorrent.org/beps/bep_0029.html)；不支持 uTP2 或 uTP3。 | Sync 支持 TCP 和 uTP，包括[用于广域网优化的 uTP2](https://help.resilio.com/hc/en-us/articles/360001331930-Performance-overview)。[uTP3（ZGT）](https://docs.resilio.com/content/jobs/agent_connectivity_map_in_a_job/)见企业 Agent 文档；个人版尚未实测。 | [TCP 和 QUIC](https://docs.syncthing.net/users/firewall.html)，不使用 uTP。 |
 | 选择性下载 | 在 Web UI 选择文件。Linux 可开启占位符显示未下载文件，仍从 Web UI 启动下载。 | [Selective Sync](https://help.resilio.com/hc/en-us/articles/205458095-Selective-Sync) 在支持的桌面和移动客户端中集成占位符或按需下载。 | [忽略规则](https://docs.syncthing.net/users/ignoring.html)可排除不想同步的路径，不等于占位符式按需下载。 |
@@ -120,6 +121,7 @@ docker run -d --name rustle-sync \
 - [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md) 提议用签名快照的父节点和持久化检查点防止旧版本及删除记录被重放。
 - [ADR 0005](docs/adr/0005-post-quantum-advanced-sharing.zh-CN.md) 提议为高级共享引入后量子保护、独立的设备签名和可撤销授权，并提供从现有高级共享显式迁移的流程。
 - [ADR 0006](docs/adr/0006-web-ui-form-login.zh-CN.md) 提议为 Web UI 默认提供登录表单，保留可选的 HTTP Basic Auth 弹窗和现有管理 API 客户端的认证方式。
+- [ADR 0007](docs/adr/0007-dht-peer-discovery.zh-CN.md) 说明如何启用 DHT 发现、哪些信息会对外可见，以及如何排除其他发现途径来验证 DHT。
 - [贡献指南](CONTRIBUTING.zh-CN.md)介绍 Rust 与 Python 的一致性要求、数据保护和验证方法。
 
 ## 许可证
