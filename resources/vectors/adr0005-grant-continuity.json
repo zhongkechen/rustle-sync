@@ -17,5 +17,12 @@
   ["explicit empty cutoff excludes all", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, false, []]], 8, "reject"],
   ["cutoff may not be replaced", 4, [1, 11], [3, 13], [[1, 11, null, true, null], [2, 12, 11, false, [2]], [3, 13, 12, false, [4]]], 8, "reject"],
   ["bounded history", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, 11, true, null]], 1, "need-history"],
-  ["invalid cited future epoch", 2, [3, 13], [2, 12], [], 8, "reject"]
+  ["invalid cited future epoch", 2, [3, 13], [2, 12], [], 8, "reject"],
+  ["initial ACL cannot cite a predecessor", 2, [1, 11], [1, 11], [[1, 11, 10, true, null]], 8, "reject"],
+  ["noninitial cited ACL requires a predecessor", 2, [2, 12], [2, 12], [[2, 12, null, true, null]], 8, "reject"],
+  ["cited ACL cannot cite itself", 2, [2, 12], [2, 12], [[2, 12, 12, true, null]], 8, "reject"],
+  ["digest cannot identify distinct epochs", 2, [1, 11], [3, 11], [[1, 11, null, true, null], [2, 12, 11, true, null], [3, 11, 12, true, null]], 8, "reject"],
+  ["closing revision cannot cite itself", 2, [1, 11], [2, 11], [[1, 11, null, true, null], [2, 11, 11, false, [2]]], 8, "reject"],
+  ["later ACL cannot omit predecessor", 2, [1, 11], [2, 12], [[1, 11, null, true, null], [2, 12, null, true, null]], 8, "reject"],
+  ["later ACL cannot reuse predecessor of cited ACL", 2, [2, 12], [3, 11], [[2, 12, 11, true, null], [3, 11, 12, true, null]], 8, "reject"]
 ]

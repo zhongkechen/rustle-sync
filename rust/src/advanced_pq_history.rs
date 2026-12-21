@@ -167,11 +167,23 @@ pub fn classify_write_grant(
         return GrantResult::NeedHistory;
     }
     let mut previous_digest = None;
+    let mut seen_digests = HashSet::new();
     let mut closing_heads = None;
     for (index, revision) in revisions.iter().enumerate() {
-        if revision.epoch != cited_revision.0 + index as i64
-            || (index != 0 && revision.previous.as_ref() != previous_digest)
+        if revision.epoch != cited_revision.0 + index as i64 {
+            return GrantResult::NeedHistory;
+        }
+        if (revision.epoch == 1) != revision.previous.is_none()
+            || revision.previous == Some(revision.digest)
+            || !seen_digests.insert(revision.digest)
         {
+            return GrantResult::Reject;
+        }
+        if index == 0 {
+            if let Some(previous) = revision.previous {
+                seen_digests.insert(previous);
+            }
+        } else if revision.previous.as_ref() != previous_digest {
             return GrantResult::NeedHistory;
         }
         if index == 0 && (&revision.digest != cited_revision.1 || !revision.active) {

@@ -125,9 +125,17 @@ def classify_write_grant(
     if len(revisions) != count or count > max_revisions:
         return GrantResult.NEED_HISTORY
     previous_digest = None
+    seen_digests = set()
     closing_heads = None
     for index, (epoch, digest, previous, active, cutoff) in enumerate(revisions):
-        if epoch != cited_revision[0] + index or (index and previous != previous_digest):
+        if epoch != cited_revision[0] + index:
+            return GrantResult.NEED_HISTORY
+        if (epoch == 1) != (previous is None) or previous == digest or digest in seen_digests:
+            return GrantResult.REJECT
+        if not index and previous is not None:
+            seen_digests.add(previous)
+        seen_digests.add(digest)
+        if index and previous != previous_digest:
             return GrantResult.NEED_HISTORY
         if not isinstance(active, bool):
             return GrantResult.REJECT
