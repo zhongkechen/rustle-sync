@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from compat import allocate_ports
-from sync_scenarios import wait_for
+from sync_scenarios import wait_for, write
 
 
 from fixtures import DaemonTestCase
@@ -164,13 +164,20 @@ def receiving_restart(target_command, peer_command, initial):
             archive = f"folders/{share['id']}/archive"
             source = publisher.share / "receive.bin"
             target = receiver.share / source.name
-            for content in (b"version one" * 8192, b"version two" * 8192):
-                source.write_bytes(content)
+            first, second = b"version one" * 8192, b"version two" * 8192
+            for content in (first, second):
+                # Publish exactly one complete version per iteration. A scanner
+                # can otherwise observe the truncation before write_bytes writes.
+                write(publisher, source.name, content)
                 wait_for("receive before switching", 20,
                          lambda: target.is_file() and target.read_bytes() == content)
             versions = receiver.http("GET", archive)["versions"]
-            require(len(versions) == 1, f"{initial}: initial archive was not recorded")
+            require(len(versions) == 1,
+                    f"{initial}: expected one initial archive, got {len(versions)}"
+                    f" (sizes: {[v['size'] for v in versions]})")
             first_archive = versions[0]["id"]
+            require(Path(versions[0]["archive_path"]).read_bytes() == first,
+                    f"{initial}: initial archived file has wrong content")
             receiver.stop()
 
             receiver.start(10)
@@ -178,11 +185,18 @@ def receiving_restart(target_command, peer_command, initial):
             require([v["id"] for v in receiver.http("GET", archive)["versions"]] == [first_archive],
                     f"{initial}: initial archive not visible to the replacement")
             content = b"version three" * 8192
-            source.write_bytes(content)
+            write(publisher, source.name, content)
             wait_for("receive after switching", 20,
                      lambda: target.is_file() and target.read_bytes() == content)
-            ids = {v["id"] for v in receiver.http("GET", archive)["versions"]}
-            require(len(ids) == 2 and first_archive in ids, "replacement archive was not recorded")
+            versions = receiver.http("GET", archive)["versions"]
+            archived = {v["id"]: Path(v["archive_path"]).read_bytes() for v in versions}
+            ids = set(archived)
+            require(len(ids) == 2 and first_archive in ids,
+                    f"{initial}: expected two archives including the original, got {len(ids)}"
+                    f" (sizes: {[v['size'] for v in versions]})")
+            require(archived[first_archive] == first
+                    and archived[next(iter(ids - {first_archive}))] == second,
+                    f"{initial}: archived file content changed or is missing")
             receiver.stop()
 
             receiver.start(10)
