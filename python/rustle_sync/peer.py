@@ -2,6 +2,7 @@
 
 """Standard-share sessions for listening and scheduled peer reconciliation."""
 
+import base64
 from collections import deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
@@ -27,7 +28,7 @@ from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
-    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, Tunnel, decode_record_sized, open_state,
+    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, StandardKey, Tunnel, decode_record_sized, open_state,
 )
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
@@ -596,9 +597,26 @@ def sync_peer_connection(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None,
+    on_tunnel_stats=None, lan_peer_id=None,
 ):
     advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
+    standard_lan = (lan_peer_id is not None and isinstance(folder.key, StandardKey)
+                    and folder.key.kind in ("A", "B") and not folder.config.service)
+    use_psk = standard_lan and lan_peer_id[0] >> 4 >= 2
+    if use_psk:
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE  # PSK authentication; no certificate ciphers.
+            context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+            context.set_ciphers("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")
+            context.options |= ssl.OP_NO_TICKET | ssl.OP_NO_RENEGOTIATION
+            identity = base64.b32encode(folder.key.share).decode("ascii")
+            context.set_psk_client_callback(lambda _: (identity, folder.key.password))
+            connection = context.wrap_socket(connection, do_handshake_on_connect=False)
+        except (OSError, ValueError):
+            connection.close()
+            raise
     if advanced is not None:
         if advanced.revoked:
             connection.close()
@@ -610,13 +628,16 @@ def sync_peer_connection(
             raise
     with connection, (track(connection) if track else nullcontext(SocketWire(connection))) as wire:
         try:
+            if use_psk:
+                connection.settimeout(15)
+                connection.do_handshake()
             tunnel = Tunnel(
                 wire, endpoint, port, folder.key, folder.peer_id,
                 verbose=False, ifp=ifp,
                 compress_stream=compress_stream,
                 compress_delay_size=compress_delay_size,
                 compress_delay_time=compress_delay_time,
-                secure_share=advanced.share if advanced is not None else None,
+                secure_share=folder.key.share if use_psk or advanced is not None else None,
             )
         except (AdvancedAccessRevoked, ssl.SSLError) as error:
             # An alert before authenticating the owner does not establish revocation.
@@ -625,6 +646,8 @@ def sync_peer_connection(
                          or error.reason == "SSLV3_ALERT_CERTIFICATE_REVOKED")):
                 advanced.mark_revoked()
             raise
+        if standard_lan and tunnel.remote_peer != lan_peer_id:
+            raise ValueError("Peer ID differs from the LAN announcement")
         wire.authenticated = True
         if tunnel.remote_peer == folder.peer_id:
             raise ValueError("Cannot sync with the local peer ID")
@@ -648,7 +671,7 @@ def sync_peer(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None,
+    on_tunnel_stats=None, lan_peer_id=None,
 ):
     connection = socket.create_connection((address, port), timeout=5)
     endpoint = _canonical_ip(connection.getpeername()[0])
@@ -658,7 +681,7 @@ def sync_peer(
         compress_stream=compress_stream,
         compress_delay_size=compress_delay_size,
         compress_delay_time=compress_delay_time,
-        on_tunnel_stats=on_tunnel_stats,
+        on_tunnel_stats=on_tunnel_stats, lan_peer_id=lan_peer_id,
     )
 
 

@@ -539,6 +539,86 @@ impl Tunnel {
         Ok(tunnel)
     }
 
+    pub(crate) fn connect_standard_tls(
+        socket: TcpStream,
+        local: PeerId,
+        share: &[u8],
+        password: &[u8],
+    ) -> Result<Self> {
+        use data_encoding::BASE32_NOPAD;
+        use openssl::ssl::{
+            ErrorCode, Ssl, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
+            SslVerifyMode, SslVersion,
+        };
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        ensure!(
+            share.len() == 20 && password.len() == 20,
+            "invalid standard TLS-PSK credential"
+        );
+        let identity = BASE32_NOPAD.encode(share);
+        let password = password.to_vec();
+        let mut context = SslContextBuilder::new(SslMethod::tls_client())?;
+        context.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        context.set_max_proto_version(Some(SslVersion::TLS1_2))?;
+        context.set_cipher_list("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")?;
+        context.set_verify(SslVerifyMode::NONE); // PSK only; no certificate cipher.
+        context.set_options(SslOptions::NO_TICKET | SslOptions::NO_RENEGOTIATION);
+        context.set_session_cache_mode(SslSessionCacheMode::OFF);
+        context.set_psk_client_callback(move |_, _, name, psk| {
+            if name.len() <= identity.len() || psk.len() < password.len() {
+                return Ok(0);
+            }
+            name[..identity.len()].copy_from_slice(identity.as_bytes());
+            name[identity.len()] = 0;
+            psk[..password.len()].copy_from_slice(&password);
+            Ok(password.len())
+        });
+        socket.set_nonblocking(true)?;
+        let destination = socket.peer_addr()?;
+        let mut tls = SslStream::new(Ssl::new(&context.build())?, socket)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            ensure!(
+                Instant::now() < deadline,
+                "standard TLS-PSK handshake timed out"
+            );
+            let flags = match tls.connect() {
+                Ok(()) => break,
+                Err(error) if error.code() == ErrorCode::WANT_READ => PollFlags::IN,
+                Err(error) if error.code() == ErrorCode::WANT_WRITE => PollFlags::OUT,
+                Err(error) => bail!("standard TLS-PSK authentication failed: {error}"),
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = Timespec::try_from(remaining)?;
+            let mut fds = [PollFd::new(tls.get_ref(), flags)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        tls.get_ref().set_nonblocking(false)?;
+        let stream = Stream::Tls(Box::new(tls));
+        stream.prepare()?;
+        let mut tunnel = Self {
+            stream,
+            tx: None,
+            rx: None,
+            packed: Vec::new(),
+            position: 0,
+            compression: None,
+            compressed_tx_bytes: (0, 0),
+            share: share.to_vec(),
+            local,
+            remote: [0; 20],
+            remote_user: None,
+        };
+        let mut hello = tunnel.hello(b"tunnel_connect");
+        hello.put("a", bytes(socket_bytes(destination)));
+        tunnel.send(&frame(&hello)?)?;
+        tunnel.receive_hello(b"tunnel_accept")?;
+        Ok(tunnel)
+    }
+
     pub(crate) fn accept_standard_tls(
         stream: SslStream<TcpStream>,
         local: PeerId,
