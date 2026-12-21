@@ -2,6 +2,7 @@
 
 """Unit, multi-hop Kademlia, IPv6, Hub sync.conf, and daemon integration tests for BEP-5/BEP-32 DHT."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import secrets
@@ -249,6 +250,21 @@ class DhtProtocolTests(unittest.TestCase):
 
 
 class DhtDaemonIntegrationTests(unittest.TestCase):
+    def test_dht_refresh_and_port_defaults(self):
+        with TemporaryDirectory() as tmp, closing(Store(Path(tmp))) as store:
+            config = {"listening_address": "127.0.0.1", "enable_utp": True}
+            with closing(Node(store, config)) as node:
+                self.assertEqual(node.dht.refresh_interval, 180)
+                self.assertIs(node.dht.utp_endpoint, node.utp)
+                self.assertFalse(node.dht.implied_port)
+                self.assertEqual(node._dht_announce_port(), node.advertised_port)
+            for seconds in (0.1, 86400):
+                with self.subTest(seconds=seconds), closing(Node(store, {**config, "dht_refresh_interval": seconds})) as node:
+                    self.assertEqual(node.dht.refresh_interval, seconds)
+            for invalid in (0.09, 86401, float("nan"), float("inf"), True, "300"):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "dht_refresh_interval"):
+                    Node(store, {**config, "dht_refresh_interval": invalid})
+
     def test_hub_sync_conf_and_decentralized_gh_and_def_sync(self):
         """Two daemons with NO known_hosts, NO LAN, NO Tracker, NO Relay sync G/H and D/E purely via DHT."""
         key_g = StandardKey.generate(version=4)

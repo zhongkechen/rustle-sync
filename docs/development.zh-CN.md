@@ -119,7 +119,7 @@ python3 -m unittest discover -s e2e/tests -v
 | `v3` | Resilio Sync 3.1.3 Personal（个人版）授权下可用、但 `v2` 基线不可用的功能，例如个人版可用的高级共享、设备关联（M）和选择性同步。基础 G/G、G/H 同步归入 `v2`。一次性链接等流程按所需能力另行分档。组合用例按全部能力都可用的最早档位归类。外部适配器的覆盖情况需单独验证。选择 `v3` 也会同时运行全部 `v2` 用例。 |
 | `rustle` 或 `all`（默认） | Rustle Sync 扩展功能，包括通过 DHT 发现对端，以及验证通过新邀请子流送达的签名拒绝。选择 `rustle` 或 `all` 仍包含 `v2` 和 `v3` 的用例。 |
 
-四个 DHT 发现用例要求双方通过隔离的 BEP 5 引导节点发现彼此。实测 Resilio Sync 2.8.1 和 3.1.3 的 Linux 版本均拒绝 `folder_config.dht_nodes`。使用 `--profile rustle --feature discovery --case '*dht*'` 可运行这四个用例。本机 HTTP 设置用例保留在 `v3`，它只检查被测端的 DHT 设置，包括关联设备身份的偏好，无需连接对端。
+使用 `--profile rustle --feature discovery --case '*dht*'` 运行五个 [DHT 发现用例](adr/0007-dht-peer-discovery.zh-CN.md#验证)。这些用例使用隔离的 BEP 5 引导节点，关闭其他发现途径后验证文件送达。本机 HTTP 设置用例保留在 `v3`，它只检查被测端的 DHT 设置，包括关联设备身份的偏好，无需连接对端。
 
 先列出可选用例。以下示例使用[开发入口](#开发入口)中安装的 Rust 和 Python 程序。交换两端的适配器类及对应选项可切换被测端。同一程序可用于冒烟测试，不同构建可用于回归测试。
 

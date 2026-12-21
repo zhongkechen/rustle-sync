@@ -345,9 +345,12 @@ class Node:
             if type(raw_dht_port) is not int or not 0 <= raw_dht_port <= 65535:
                 raise ValueError("dht_port must be a UDP port from 0 to 65535")
         self._configured_dht_port = raw_dht_port
-        self.dht_refresh_interval = float(config.get("dht_refresh_interval", DHT_REFRESH_INTERVAL))
-        if self.dht_refresh_interval <= 0:
-            raise ValueError("dht_refresh_interval must be positive")
+        refresh = config.get("dht_refresh_interval")
+        if refresh is None:
+            refresh = DHT_REFRESH_INTERVAL
+        if type(refresh) not in (int, float) or not 0.1 <= refresh <= 86400:
+            raise ValueError("dht_refresh_interval must be between 0.1 and 86400 seconds")
+        self.dht_refresh_interval = float(refresh)
         self.dht_query_timeout = float(config.get("dht_query_timeout", 2.0))
         if self.dht_query_timeout <= 0:
             raise ValueError("dht_query_timeout must be positive")
@@ -550,18 +553,20 @@ class Node:
                 self.udp_port = self.utp.port
         if self.enable_dht:
             saved_dht_nodes = store.setting("dht_nodes", [])
+            shared_udp = self.utp is not None and self._configured_dht_port in (None, self.udp_port)
             dht_kwargs = dict(
                 node_id=self.dht_node_id,
                 bootstrap_nodes=self._dht_bootstrap_nodes,
                 shares_provider=self.dht_shares,
                 on_peers=self.dht_discovered,
                 announce_port_provider=self._dht_announce_port,
-                implied_port="tcp" not in self.tunnel_protocols,
+                # BEP 5 implied_port advertises the source of the DHT datagram.
+                implied_port=shared_udp and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols,
                 refresh_interval=self.dht_refresh_interval,
                 query_timeout=self.dht_query_timeout,
                 initial_nodes=saved_dht_nodes if isinstance(saved_dht_nodes, list) else (),
             )
-            if self.utp is not None and self._configured_dht_port is None:
+            if shared_udp:
                 self.dht = DhtNode(utp_endpoint=self.utp, **dht_kwargs)
             else:
                 dht_host = self.peer_server.server_address[0]
@@ -737,7 +742,7 @@ class Node:
     def _dht_announce_port(self):
         if "tcp" in self.tunnel_protocols:
             return self.advertised_port
-        return self.udp_port or self.advertised_port
+        return self.udp_port if "utp" in self.tunnel_protocols else 0
 
     def _is_self_endpoint(self, address):
         with suppress(ValueError):
