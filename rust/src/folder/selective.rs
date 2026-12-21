@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 
 use anyhow::{ensure, Context, Result};
 use rustix::fs as unix;
@@ -91,18 +93,29 @@ impl Preferences {
     }
 }
 
+fn marker_suffix(name: &[u8]) -> bool {
+    name.ends_with(SUFFIX) || name.ends_with(PREVIOUS_SUFFIX)
+}
+
 pub(super) fn read_marker(parent: &OpenDirectory, name: &[u8]) -> Option<([u8; 64], Stamp)> {
-    const LENGTH: usize = HEADER.len() + 65;
-    if !name.ends_with(SUFFIX) && !name.ends_with(PREVIOUS_SUFFIX) {
+    if !marker_suffix(name) {
         return None;
     }
-    let file = parent.open_file(name).ok()?;
+    read_marker_file(&parent.open_file(name).ok()?, name)
+}
+
+/// Recognize only a complete managed marker on the already-open source.
+pub(crate) fn read_marker_file(file: &File, name: &[u8]) -> Option<([u8; 64], Stamp)> {
+    const LENGTH: usize = HEADER.len() + 65;
+    if !marker_suffix(name) {
+        return None;
+    }
     let before = stamp(&file.metadata().ok()?);
     if before.size != LENGTH as u64 {
         return None;
     }
     let mut data = [0; LENGTH];
-    (&file).read_exact(&mut data).ok()?;
+    file.read_exact_at(&mut data, 0).ok()?;
     if !data.starts_with(HEADER)
         || data.last() != Some(&b'\n')
         || before != stamp(&file.metadata().ok()?)

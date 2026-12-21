@@ -37,7 +37,7 @@ mod selective;
 mod streams;
 
 pub(crate) use partial::{next_partial_data, stage_name, verified_range, Pieces};
-pub(crate) use selective::Preferences;
+pub(crate) use selective::{read_marker_file, Preferences};
 use streams::StreamRules;
 
 pub(crate) fn now() -> i64 {

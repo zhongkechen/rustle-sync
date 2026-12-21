@@ -22,7 +22,7 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 | `list [--all]` | 列举并校验共享清单。`--all` 包含非普通文件条目和删除记录。 |
 | `pull OUTPUT [--cache CACHE] [--delete]` | 拉取目录快照。分片缓存可供后续运行复用；只有显式使用 `--delete` 才按远端删除记录清理本地条目。 |
 | `resume PATH OUTPUT CACHE [--fallback-peer HOST:PORT]` | 续传单个共享内相对路径。可重复指定备用来源。 |
-| `publish SOURCE [--remote-path PATH] [--replace]` | 发布文件或目录树。只有明确允许覆盖时才使用 `--replace`。 |
+| `publish SOURCE [--remote-path PATH] [--replace]` | 发布文件或目录树。不允许直接发布受管理的选择性同步占位文件，发布目录时也会跳过它们。只有明确允许覆盖时才使用 `--replace`。 |
 | `delete PATH [--recursive]` | 向共享发布删除记录；删除非空目录需要 `--recursive`。 |
 
 如果对端在回复前关闭了 v2 文件子流，`pull` 会在同一隧道内另开子流，重试该文件请求一次。
