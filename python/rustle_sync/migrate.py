@@ -5,6 +5,7 @@
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
@@ -21,8 +22,9 @@ from .decrypt import _has_table, _index_fields, _index_main, _read_database
 from .encrypted import crypt_piece, decrypt_epieces, decrypt_manifest_main, encrypt_manifest_main, encrypted_meta_hash
 from .filesystem import destination, open_source, safe_path, safe_symlink_target
 from .index import disk_stamp
+from .jobs import MAX_SHARE_FILE_TTL
 from .peer import entry_path
-from .pieces import PieceCache, validate_metadata
+from .pieces import PieceCache, staged_path, validate_metadata
 from .protocol import MAX_RECORD, StandardKey
 from .store import FileRecord, FolderConfig, Store
 from .tree import is_sync_path
@@ -148,34 +150,78 @@ def _marked_pieces(bitmap, limit):
             flags &= flags - 1
 
 
+def _staged_piece_candidates(fd, length, stop):
+    """Walk candidate pieces, skipping ranges known to be wholly sparse."""
+    seek_data = getattr(os, "SEEK_DATA", None)
+    start = 0
+    while start < stop:
+        if seek_data is not None:
+            try:
+                offset = os.lseek(fd, start, seek_data)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    return
+                if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+                seek_data = None
+            else:
+                if offset >= stop:
+                    return
+                start = offset // length * length
+        yield start // length
+        start += length
+
+
 def _import_cache(store, config, root, row, entry, path, info, key, report, baseline):
-    cache = PieceCache(store.directory / "pieces" / config.id / entry[b"sig"].hex(), entry, info,
-                       encrypted=key.encrypted, hash_fn=key.hash_fn, digest_size=key.digest_size, baseline=baseline)
-    name = sha(b"".join(part + b"\0" for part in path)).hex().upper().encode() + b".!sync"
+    cache = PieceCache(root, entry, info, encrypted=key.encrypted, hash_fn=key.hash_fn,
+                       digest_size=key.digest_size, baseline=baseline, disk_path=path, enc_key=key.enc_key)
+    stage = staged_path(path)
     bitmap = row.get(0x0F)
     if bitmap is not None and not isinstance(bitmap, bytes):
         raise ValueError("Invalid source piece bitmap")
     if row.get(0x26, 0) & 0x100:
-        candidates = [path[:-1] + (path[-1] + b".rsls",), (b".sync", name)]
+        candidates = [stage, path[:-1] + (path[-1] + b".rsls",)]
     else:
-        candidates = [(b".sync", name)]
-    with _first_source(root, candidates) as src:
+        candidates = [stage]
+    with _first_source(root, candidates) as (source_path, src):
         if src is not None:
-            cap = os.fstat(src.fileno()).st_size
+            fd = src.fileno()
+            status = os.fstat(fd)
+            if status.st_nlink != 1:
+                raise ValueError("Refusing a linked staging file")
+            cap = status.st_size
             hashes = decrypt_epieces(info, key.enc_key) if key.enc_key is not None else None
+
+            def save_piece(i):
+                size = cache.piece_size(i)
+                blob = os.pread(fd, size, i * cache.length)
+                if hashes is not None and not cache.matches(i, blob):
+                    digest = hashes[i * 20:(i + 1) * 20]
+                    if len(blob) == size and sha(blob) == digest:
+                        blob = crypt_piece(blob, key.enc_key, digest, i * cache.length)
+                if not cache.matches(i, blob):
+                    return False
+                store.put_stage_progress(config.id, b"/".join(entry[b"main"][b"path"]), entry[b"sig"], i, size)
+                return True
+
             limit = min(cache.count, (cap + cache.length - 1) // cache.length)
             indices = range(limit) if bitmap is None else _marked_pieces(bitmap, limit)
             for i in indices:
-                src.seek(i * cache.length)
-                blob = src.read(cache.piece_size(i))
-                if not cache.matches(i, blob) and hashes is not None:
-                    digest = hashes[i * 20:(i + 1) * 20]
-                    if len(blob) == cache.piece_size(i) and sha(blob) == digest:
-                        blob = crypt_piece(blob, key.enc_key, digest, i * cache.length)
-                if cache.save(i, blob):
+                if save_piece(i):
                     report["verified_pieces"] += 1
                 else:
                     report["rejected_pieces"] += 1
+            if source_path == stage and bitmap is not None:
+                # Original Sync can stage data before persisting the corresponding bit.
+                # Speculative recovery only probes complete ranges in the signed file.
+                stop = cache.size if cap >= cache.size else cap // cache.length * cache.length
+                for i in _staged_piece_candidates(fd, cache.length, stop):
+                    byte, bit = divmod(i, 8)
+                    if byte < len(bitmap) and bitmap[byte] & (1 << bit):
+                        continue
+                    if save_piece(i):
+                        report["verified_pieces"] += 1
+                        report["recovered_unmarked_pieces"] += 1
     store.put_partial_file(config.id, entry, info, baseline=baseline)
     report["partial_files"] += 1
 
@@ -188,9 +234,9 @@ def _first_source(root, candidates):
                 handle = stack.enter_context(open_source(root, path))
             except FileNotFoundError:
                 continue
-            yield handle
+            yield path, handle
             return
-    yield None
+    yield None, None
 
 
 def _import_index(store, config, root, db_path, key, verifier, report):
@@ -365,6 +411,13 @@ def migrate_state(source, output, *, maps=(), configuration=None, dry_run=False)
                      if type(boot.get(option)) is int and 0 <= boot[option] < 2**31}
             if rates:
                 store.set_setting("transfer_rates", rates)
+            for name in ("folders_storage_path", "files_default_path"):
+                value = boot.get(name)
+                if isinstance(value, str) and value and "\0" not in value:
+                    store.set_setting(name, value)
+            share_ttl = boot.get("share_file_ttl")
+            if type(share_ttl) is int and 0 <= share_ttl <= MAX_SHARE_FILE_TTL:
+                store.set_setting("share_file_ttl", share_ttl)
             for config, root, db_path, key, public, verifier in plans:
                 store.put_folder(config)
                 report["folders"] += 1

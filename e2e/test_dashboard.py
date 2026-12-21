@@ -3,33 +3,83 @@
 """Public Web UI and Chromium workflows."""
 
 import base64
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import shutil
+import secrets
 import subprocess
-import sys
-import unittest
+from threading import Thread
 
+from browser_helpers import find_browser, requires_browser
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from http_helpers import raw_request, wait_until
 from profiles import requires_version
 
 
-def _find_chromium():
-    if sys.platform == "darwin":
-        for candidate in (
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ):
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return os.path.realpath(candidate)
-    for name in ("chromium", "google-chrome"):
-        found = shutil.which(name)
-        if found:
-            return os.path.realpath(found) if sys.platform == "darwin" else found
-    return None
+@contextmanager
+def _browser_peer_bridge(peer, *, peer_owns, join_peers=None, owner_port=None):
+    """Let the Node driver stage peer actions without exposing peer HTTP."""
+    endpoint = "/" + secrets.token_urlsafe(32)
+    join_peers = join_peers or {}
+    actions = ({"advanced_create", "advanced_invite", "advanced_pending", "advanced_set_member"}
+               if peer_owns else {"advanced_join"})
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(5)
+            super().setup()
+
+        def log_message(self, *_args):
+            # This control plane can carry test invitations.
+            pass
+
+        def do_POST(self):
+            if self.path != endpoint:
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 64 * 1024:
+                    raise ValueError
+                message = json.loads(self.rfile.read(length))
+                action, fields = message["action"], message["fields"]
+                if action not in actions or not isinstance(fields, dict):
+                    raise ValueError
+                if action == "advanced_join" and (
+                    fields.get("path") not in join_peers or fields.get("peer_host") != LOOPBACK
+                    or fields.get("remote_port") != owner_port
+                ):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                self.send_error(400)
+                return
+            endpoint_peer = join_peers[fields["path"]] if action == "advanced_join" else peer
+            try:
+                body = json.dumps(endpoint_peer.control(action, **fields)).encode()
+            except NotImplementedError:
+                self.send_error(501)
+                return
+            except Exception:
+                # Do not return private adapter errors or join credentials to Node output.
+                self.send_error(502)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer((LOOPBACK, 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://{LOOPBACK}:{server.server_port}{endpoint}"
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 class DashboardTests(DaemonTestCase):
@@ -160,7 +210,7 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(len(listing["folders"]), 1)
         self.assertEqual(len(listing["disconnectedfolders"]), 1)
 
-    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
+    @requires_browser
     @requires_version("v3", feature="web")
     def test_browser_files_tree_search_and_selective_download(self):
         receiver = self.start_node("receiver")
@@ -195,7 +245,7 @@ class DashboardTests(DaemonTestCase):
         profile.mkdir()
         run = subprocess.run(
             ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             _find_chromium(), str(profile), f"http://{LOOPBACK}:{receiver.http_port}/gui/"],
+             find_browser(), str(profile), f"http://{LOOPBACK}:{receiver.http_port}/gui/"],
             env={**os.environ, "RUSTLE_FILE_TREE_BROWSER_CASE": "1"},
             capture_output=True, text=True, timeout=85,
         )
@@ -205,31 +255,42 @@ class DashboardTests(DaemonTestCase):
         for name in files.keys() - {"beta/report.txt"}:
             self.assertFalse((receiver.share / name).exists(), name)
 
-    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
+    @requires_browser
     @requires_version("v3", feature="selective-sync")
     def test_browser_imports_and_reports_selective_sync(self):
+        self.check_browser_import_selective_sync({"version": 2}, "B")
+
+    @requires_browser
+    @requires_version("v3", feature="selective-sync")
+    def test_browser_imports_encrypted_read_only_with_selective_sync(self):
+        self.check_browser_import_selective_sync({"encrypted": True}, "E")
+
+    @requires_browser
+    @requires_version("v3", feature="selective-sync")
+    def test_browser_imports_sha256_read_only_with_selective_sync(self):
+        self.check_browser_import_selective_sync({"version": 4}, "H")
+
+    def check_browser_import_selective_sync(self, share_options, expected_key_prefix):
         receiver = self.start_node("receiver")
-        owner = self.start_node("owner", command=self.peer_command)
         profile = self.root / "browser-profile"
         profile.mkdir()
         payload = b"Browser import sync payload"
         cases = []
         for name, enabled in (("selective", True), ("full", False)):
-            source = owner.share / name
+            owner = self.start_node(f"owner-{name}", command=self.peer_command)
+            source = owner.share
             destination = receiver.share / name
-            source.mkdir(parents=True)
             destination.mkdir(parents=True)
+            share = owner.control("share_create", path=str(source), force=True, **share_options,
+                                  searchlan=False, searchdht=False, usetracker=False, relay=False)
             (source / "payload.txt").write_bytes(payload)
-            share = owner.http("POST", "folders", {
-                "path": str(source), "version": 2, "force": True,
-                "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
-            })
+            self.assertTrue(share["rosecret"].startswith(expected_key_prefix))
             cases.append({"name": name, "enabled": enabled, "path": str(destination),
                           "key": share["rosecret"], "host": f"{LOOPBACK}:{owner.peer_port}"})
 
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             _find_chromium(), str(profile), f"http://{LOOPBACK}:{receiver.http_port}/gui/"],
+             find_browser(), str(profile), f"http://{LOOPBACK}:{receiver.http_port}/gui/"],
             capture_output=True, text=True, timeout=85,
             env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
                  "XDG_CACHE_HOME": str(profile), "RUSTLE_SELECTIVE_BROWSER_CASE": json.dumps(cases)},
@@ -257,7 +318,7 @@ class DashboardTests(DaemonTestCase):
         receiver.http("PATCH", f"folders/{folders['selective']}/files/{indexed_file()['id']}", {"download": True})
         self.assertTrue(wait_until(lambda: selective_file.is_file() and selective_file.read_bytes() == payload, timeout=15))
 
-    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
+    @requires_browser
     @requires_version("v2", feature="web")
     def test_headless_chromium_renders_live_dashboard_without_csp_or_js_errors(self):
         node = self.start_node("browser", device_name="ChromiumSmokeNode")
@@ -272,40 +333,70 @@ class DashboardTests(DaemonTestCase):
         result = subprocess.run(
             [
                 "node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-                _find_chromium(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/",
+                find_browser(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/",
                 "ChromiumSmokeNode", "docs_gh", "vault_def", "G · SHA-256 读写", "D · 加密读写",
             ],
             capture_output=True, text=True, timeout=55, env=env,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
-    @unittest.skipUnless(_find_chromium() and shutil.which("node"), "Chromium and Node are required")
+    @requires_browser
     @requires_version("v3", feature="advanced")
     def test_headless_chromium_advanced_share_membership_lifecycle(self):
-        owner = self.start_node("advanced-owner", folder_rescan_interval=0.25)
-        member = self.start_node("advanced-member", command=self.peer_cli_command, folder_rescan_interval=0.25)
+        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=False)
+
+    @requires_browser
+    @requires_version("v3", feature="advanced")
+    def test_headless_chromium_advanced_share_member_lifecycle(self):
+        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True)
+
+    @requires_browser
+    @requires_version("v3", feature="advanced")
+    def test_headless_chromium_advanced_share_member_denial(self):
+        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True, deny_pending=True)
+
+    def check_headless_chromium_advanced_share_membership_lifecycle(self, *, peer_owns, deny_pending=False):
+        owner = self.start_node("advanced-owner", command=self.peer_cli_command if peer_owns else None,
+                                folder_rescan_interval=0.25)
+        member = self.start_node("advanced-member", command=None if peer_owns else self.peer_cli_command,
+                                 folder_rescan_interval=0.25)
         profile = self.root / "advanced_chrome_profile"
         profile.mkdir()
-        deny_path = self.root / "denied_join"
-        deny_path.mkdir()
         settings = {
             "ownerPath": str(owner.share),
-            "deniedPath": str(deny_path),
             "memberPath": str(member.share),
-            "memberUrl": f"http://{LOOPBACK}:{member.http_port}/gui/",
-            "ownerAddress": f"{LOOPBACK}:{owner.peer_port}",
+            "ownerPort": owner.peer_port,
+            "ownerHost": LOOPBACK,
+            "peerOwns": peer_owns,
+            "denyPending": deny_pending,
         }
-        env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
-               "XDG_CACHE_HOME": str(profile), "RUSTLE_ADVANCED_BROWSER_CASE": json.dumps(settings)}
-        result = subprocess.run(
-            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             _find_chromium(), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
-            capture_output=True, text=True, timeout=85, env=env,
-        )
+        join_peers = {}
+        if not peer_owns:
+            denied = self.start_node("advanced-denied", command=self.peer_command,
+                                     folder_rescan_interval=0.25)
+            settings["deniedPath"] = str(denied.share)
+            join_peers = {str(member.share): member, str(denied.share): denied}
+        target, peer = (member, owner) if peer_owns else (owner, member)
+        with _browser_peer_bridge(
+            peer, peer_owns=peer_owns, join_peers=join_peers, owner_port=owner.peer_port,
+        ) as bridge:
+            settings["peerControl"] = bridge
+            env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                   "XDG_CACHE_HOME": str(profile), "RUSTLE_ADVANCED_BROWSER_CASE": json.dumps(settings)}
+            result = subprocess.run(
+                ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+                 find_browser(), str(profile), f"http://{LOOPBACK}:{target.http_port}/gui/"],
+                capture_output=True, text=True, timeout=85, env=env,
+            )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
+        if peer_owns:
+            member_shares = member.http("GET", "advanced")["shares"]
+            self.assertEqual([item["role"] for item in member_shares],
+                             ["denied" if deny_pending else "revoked"])
+            if deny_pending:
+                self.assertFalse(list(member.share.iterdir()))
+            return
         [owner_share] = owner.http("GET", "advanced")["shares"]
         [enrolled] = owner.http("GET", f"advanced/{owner_share['id']}/members")["members"]
         self.assertEqual(enrolled["role"], "revoked")
-        member_shares = member.http("GET", "advanced")["shares"]
-        self.assertEqual({item["role"] for item in member_shares}, {"revoked", "denied"})
-        self.assertFalse(list(deny_path.iterdir()))
+        self.assertFalse(list(denied.share.iterdir()))

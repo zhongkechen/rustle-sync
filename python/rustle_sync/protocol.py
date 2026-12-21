@@ -21,6 +21,7 @@ from .advanced import reconcile_acl
 from .bandwidth import IO_CHUNK
 from .codec import decode, encode, frame, number, pack, sha, sha256, uint
 from .encrypted import keccak256
+from .identity import generate_peer_id
 from .pq_transcript import GREETING, SRP_DICTIONARY_LIMIT
 
 
@@ -271,6 +272,10 @@ def decode_record_sized(raw):
     return value, len(raw)
 
 
+class SubstreamClosed(EOFError):
+    """The peer explicitly closed a single channel of the active tunnel."""
+
+
 class Tunnel:
     compress_stream = False
     compress_delay_size = DEFAULT_COMPRESS_DELAY_SIZE
@@ -318,7 +323,7 @@ class Tunnel:
                 print("SRP proof verified", flush=True)
         else:
             self.share, self.tx, self.rx = secure_share, None, None
-        self.peer = secrets.token_bytes(20) if peer_id is None else peer_id
+        self.peer = generate_peer_id() if peer_id is None else peer_id
         self.last_tx = time.monotonic()
         wire_addr = getattr(address, "ipv4_mapped", None) or address
         self.send(frame({
@@ -491,7 +496,7 @@ class Tunnel:
                     return payload
                 if op == 4:
                     self.pending.pop(channel, None)
-                    raise EOFError("Peer closed the requested substream")
+                    raise SubstreamClosed("Peer closed the requested substream")
             if self.on_unmatched is not None:
                 self.on_unmatched(op, source, payload)
             elif op == 1:
@@ -558,22 +563,31 @@ class Tunnel:
     def message(self, channel, value):
         self.mux(3, channel, frame(value))
 
-    def raw_record(self, channel):
+    def raw_record(self, channel, *, deadline=None, strict=False):
         buf = self.substream_buffer(channel)
-        deadline = time.monotonic() + OPERATION_TIMEOUT
+        if deadline is None:
+            deadline = time.monotonic() + OPERATION_TIMEOUT
         while len(buf) < 4 or len(buf) < 4 + uint(buf[:4]):
-            self.append_substream(buf, self.receive(channel, 3, deadline=deadline))
+            if strict:
+                op, source, payload = self.read_frame(deadline=deadline)
+                if op != 3 or source != channel:
+                    raise ValueError("Unexpected invitation substream record")
+            else:
+                payload = self.receive(channel, 3, deadline=deadline)
+            self.append_substream(buf, payload)
             if len(buf) > MAX_RECORD + 4 or (len(buf) >= 4 and uint(buf[:4]) > MAX_RECORD):
                 raise ValueError("Invalid record length")
         end = 4 + uint(buf[:4])
+        if strict and len(buf) != end:
+            raise ValueError("Unexpected trailing invitation record")
         raw = bytes(buf[4:end])
         del buf[:end]
         if not buf:
             self.pending.pop(channel, None)
         return raw
 
-    def record(self, channel):
-        return decode_record(self.raw_record(channel))
+    def record(self, channel, **options):
+        return decode_record(self.raw_record(channel, **options))
 
     def expect(self, channel, name):
         for _ in range(32):
@@ -682,7 +696,7 @@ def load_or_create_peer_id(path):
             except (UnicodeDecodeError, ValueError) as error:
                 raise ValueError("Peer ID file must contain 20 raw bytes or 40 hex characters") from error
         raise ValueError("Peer ID file must contain 20 raw bytes or 40 hex characters")
-    peer_id = secrets.token_bytes(20)
+    peer_id = generate_peer_id()
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
         replacement = Path(temp.name)

@@ -2,15 +2,17 @@
 
 """v2 piece transfers with pipelined requests and a verified local resume cache."""
 
-from contextlib import suppress
+from contextlib import closing, nullcontext, suppress
+import os
 import time
 
 from .codec import decode, decode_prefix, encode, frame, pack, rolling_checksum, sha, uint
-from .encrypted import decrypt_file_data, encrypt_path
+from .encrypted import decrypt_file_data, decrypt_path, encrypt_path
 from .filesystem import safe_name, safe_path
 from .manifest import verify_entry
 from .pieces import PieceCache, validate_metadata
-from .protocol import MAX_RECORD, OPERATION_TIMEOUT, StandardKey, open_share
+from .protocol import MAX_RECORD, OPERATION_TIMEOUT, StandardKey, SubstreamClosed, open_share
+from .store import StandaloneStageProgress
 
 
 MAGIC = b"\x13BitTorrent proto v2"
@@ -24,18 +26,28 @@ class PieceRejected(OSError):
 
 
 class PieceStream:
-    def __init__(self, tunnel, login, count):
+    def __init__(self, tunnel, login, count, *, retry_closed=False):
         self.tunnel = tunnel
-        self.channel = tunnel.open()
-        self.buffer = tunnel.substream_buffer(self.channel)
         self.verbose = True
         self.request_size = 8192
         self.max_request = 32768
         self.remote_reqq = MAX_PIPELINE
         self.count = count
         self.available = None
-        tunnel.mux(3, self.channel, MAGIC + frame(login))
-        if self.read(len(MAGIC)) != MAGIC or decode(self.packet()) != login:
+        request = MAGIC + frame(login)
+        for attempt in range(2):
+            self.channel = tunnel.open()
+            self.buffer = tunnel.substream_buffer(self.channel)
+            tunnel.mux(3, self.channel, request)
+            try:
+                header = self.read(len(MAGIC))
+                break
+            except SubstreamClosed:
+                # Only retry an unanswered file login on the same tunnel.
+                if not retry_closed or attempt or self.buffer:
+                    raise
+                time.sleep(1)
+        if header != MAGIC or decode(self.packet()) != login:
             raise ValueError("Peer did not echo the v2 file login")
         self.send(20, b"\0" + encode({
             b"m": {b"ut_metadata": METADATA_EXTENSION},
@@ -217,7 +229,7 @@ _UNPATCHED_BLOCK = PieceStream.block
 
 def download_v2_bytes(
     tunnel, verifier, expected_hash, entry, *, request_size=None, verbose=False,
-    encrypted=None, enc_key=None, hash_fn=sha, digest_size=20, sign_raw=False,
+    encrypted=None, enc_key=None, hash_fn=sha, digest_size=20, sign_raw=False, retry_closed=False,
 ):
     """Download a verified v2 payload (such as a `type=5` extended attribute) into memory."""
     main = entry[b"main"]
@@ -229,7 +241,7 @@ def download_v2_bytes(
     root_hash = main[b"hash"]
     stream = PieceStream(tunnel, {
         b"f": b"/".join(path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
-    }, main[b"npieces"])
+    }, main[b"npieces"], retry_closed=retry_closed)
     stream.verbose = verbose
     stream.request_size = 32768 if request_size is None else request_size
     try:
@@ -270,7 +282,7 @@ def download_v2(
     tunnel, entry, output, cache, *, max_new=None, max_blocks=None,
     before_replace=None, verbose=False, compare=False, request_size=None,
     open_cache=None, preserve_metadata=False, install=True,
-    peer_id=None, fail_on_bad_piece=True,
+    peer_id=None, fail_on_bad_piece=True, retry_closed=False,
     enc_key=None, disk_path=None, logical_main=None,
     hash_fn=sha, digest_size=20,
 ):
@@ -285,7 +297,7 @@ def download_v2(
     root_hash = main[b"hash"]
     stream = PieceStream(tunnel, {
         b"f": b"/".join(path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
-    }, main[b"npieces"])
+    }, main[b"npieces"], retry_closed=retry_closed)
     stream.verbose = verbose
     if request_size is not None:
         stream.request_size = request_size
@@ -294,25 +306,36 @@ def download_v2(
     remote_peer = getattr(tunnel, "remote_peer", None) if peer_id is None else peer_id
     try:
         info = stream.metadata()
-        cached = open_cache(info) if open_cache is not None else PieceCache(
-            cache / root_hash.hex(), entry, info, hash_fn=hash_fn, digest_size=digest_size,
-        )
-        complete = save_pieces(
-            stream, entry, cached, max_new, max_blocks,
-            peer_id=remote_peer, fail_on_bad_piece=fail_on_bad_piece,
-        )
-        if not install:
-            return cached if complete else None
-        if not complete:
-            return None
-        out, size, digest, _ = cached.install(
-            output, before_replace=before_replace, compare=compare,
-            preserve_metadata=preserve_metadata,
-            enc_key=enc_key, disk_path=disk_path, logical_main=logical_main,
-        )
-        if verbose:
-            print(f"Verified {out.name!r} {size} bytes sha256={digest}", flush=True)
-        return out, cached.info
+        stage_context = nullcontext()
+        if open_cache is None:
+            output.mkdir(parents=True, exist_ok=True)
+            root = output.resolve()
+            identifier = sha(tunnel.share + os.fsencode(root)).hex()
+            stage_context = closing(StandaloneStageProgress(cache / f"cli-{identifier}.stage.sqlite3"))
+        with stage_context as progress:
+            cached = open_cache(info) if open_cache is not None else PieceCache(
+                root, entry, info, hash_fn=hash_fn, digest_size=digest_size,
+                store=progress, folder="cli", enc_key=enc_key,
+                disk_path=decrypt_path(path, enc_key) if disk_path is None and enc_key is not None else disk_path,
+            )
+            complete = save_pieces(
+                stream, entry, cached, max_new, max_blocks,
+                peer_id=remote_peer, fail_on_bad_piece=fail_on_bad_piece,
+            )
+            if not install:
+                return cached if complete else None
+            if not complete:
+                return None
+            out, size, digest, _ = cached.install(
+                output, before_replace=before_replace, compare=compare,
+                preserve_metadata=preserve_metadata,
+                enc_key=enc_key, disk_path=disk_path, logical_main=logical_main,
+            )
+            if progress is not None:
+                cached.discard()
+            if verbose:
+                print(f"Verified {out.name!r} {size} bytes sha256={digest}", flush=True)
+            return out, cached.info
     finally:
         with suppress(EOFError, OSError):
             tunnel.mux(4, stream.channel)

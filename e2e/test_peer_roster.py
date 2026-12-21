@@ -5,11 +5,12 @@
 import json
 import os
 from pathlib import Path
-import shutil
+import socket
 import subprocess
-import unittest
 
+from browser_helpers import find_browser, requires_browser
 from client_adapters import LOOPBACK
+from disk_contract import encode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for
@@ -27,14 +28,14 @@ class PeerRosterTests(DaemonTestCase):
     def standard_fixture(self):
         owner = self.start_node("roster-owner", max_parallel_peers=4)
         regular = owner.http("POST", "folders", {
-            "name": "Peer roster fixture", "path": str(owner.share), "force": True,
+            "name": "Peer roster fixture", "path": str(owner.share), "force": True, "version": 2,
             "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
         })
         self.assertEqual(self.roster(owner, regular["id"]), {})
         other_path = owner.root / "separate"
         other_path.mkdir()
         separate = owner.http("POST", "folders", {
-            "name": "Separate roster fixture", "path": str(other_path),
+            "name": "Separate roster fixture", "path": str(other_path), "version": 2,
             "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
         })
         others = []
@@ -47,7 +48,7 @@ class PeerRosterTests(DaemonTestCase):
             peer = self.start_node(role, command=self.peer_command, device_name=name)
             fid = peer.add("ab", share["rosecret"])["id"]
             peer.connect(fid, owner)
-            others.append((peer, peer.http("GET", "client")["peerid"], fid))
+            others.append((peer, peer.control("device_identity")["peerid"], fid))
         return owner, regular["id"], separate["id"], others
 
     @requires_version("v2", feature="management")
@@ -75,6 +76,44 @@ class PeerRosterTests(DaemonTestCase):
         laptop.start(10)
         wait_for("same Peer ID becomes online again", 25, named_roster)
 
+    @requires_version("v2", feature="management")
+    def test_share_peer_roster_includes_discovered_peer_without_a_session(self):
+        tracker_port, hub_port = next(self.ports)
+        with self.start_hub(hub_port, "--tracker", f"{LOOPBACK}:{tracker_port}") as origin:
+            owner = self.start_node("roster-target", sync_conf_url=origin + "/sync.conf",
+                                    tracker_refresh_interval=0.5, tracker_protocols=["tcp"])
+            # Public A/B protocol fixture: a read-only key with an all-zero body,
+            # and its corresponding on-wire Tracker share ID. No generated key is read.
+            fixture_read_key = "B" + "A" * 32
+            fixture_tracker_share = bytes.fromhex("6768033e216468247bd031a0a2d9876d79818f8f")
+            folder = owner.http("POST", "folders", {
+                "path": str(owner.share), "secret": fixture_read_key,
+                "searchlan": False, "searchdht": False, "usetracker": True, "relay": False,
+            })
+            fid = folder["id"]
+            identity = b"discovery-fixture-id"
+            self.assertEqual(len(identity), 20)
+            with socket.socket() as unreachable, socket.create_connection((LOOPBACK, tracker_port), timeout=3) as tracker:
+                # Hold the TCP port without listening, so the announcement cannot become a session.
+                unreachable.bind((LOOPBACK, 0))
+                port = unreachable.getsockname()[1]
+                request = encode({
+                    b"m": b"get_peers", b"peer": identity, b"share": fixture_tracker_share,
+                    b"lp": port,
+                })
+                tracker.sendall(len(request).to_bytes(4, "big") + request)
+                pid = identity.hex()
+                wait_for("tracker candidate in peer roster without a session", 10,
+                         lambda: self.roster(owner, fid).get(pid, {}).get("discovered") is True)
+                row = owner.http("GET", f"folders/{fid}/peers/{pid}")
+                self.assertIs(row["online"], False)
+                self.assertIs(row["discovered"], True)
+                self.assertIsNone(row["name"])
+                self.assertIsNone(row["transport"])
+                self.assertEqual(row["address"], f"{LOOPBACK}:{port}")
+                owner.http("PATCH", f"folders/{fid}/prefs", {"usetracker": False})
+                self.assertNotIn(pid, self.roster(owner, fid))
+
     @requires_version("v3", feature="advanced")
     def test_advanced_share_peer_roster_uses_authenticated_name(self):
         owner = self.start_node("advanced-roster", device_name="Owner")
@@ -82,16 +121,14 @@ class PeerRosterTests(DaemonTestCase):
         fid = owner.control("advanced_create")["id"]
         self.assertEqual(self.roster(owner, fid), {})
         invitation = owner.control("advanced_invite", id=fid)["invite"]
-        joined = member.control("advanced_join", invite=invitation,
-                                peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
+        member.control("advanced_join", invite=invitation,
+                       peer_host=LOOPBACK, remote_port=owner.peer_port)
         wait_for("advanced join request", 20,
                  lambda: owner.control("advanced_pending", id=fid)["requests"])
         [request] = owner.control("advanced_pending", id=fid)["requests"]
         owner.control("advanced_set_member", id=fid, member=request["id"],
                       action="approve", role="read")
-        wait_for("advanced reader approval", 20,
-                 lambda: member.control("advanced_state", id=joined)["role"] == "read")
-        pid = member.http("GET", "client")["peerid"]
+        pid = member.control("device_identity")["peerid"]
         wait_for("advanced member name", 20, lambda: (
             (row := self.roster(owner, fid).get(pid)) is not None
             and row["online"] and row["name"] == "Member"
@@ -101,7 +138,7 @@ class PeerRosterTests(DaemonTestCase):
                  lambda: not self.roster(owner, fid)[pid]["online"])
         self.assertEqual(self.roster(owner, fid)[pid]["name"], "Member")
 
-    @unittest.skipUnless(shutil.which("chromium") and shutil.which("node"), "Chromium and Node are required")
+    @requires_browser
     @requires_version("v2", feature="web")
     def test_headless_chromium_peer_roster_updates_without_reopening(self):
         owner, fid, _, others = self.standard_fixture()
@@ -122,7 +159,7 @@ class PeerRosterTests(DaemonTestCase):
                "XDG_CACHE_HOME": str(profile), "RUSTLE_PEER_BROWSER_CASE": json.dumps(options)}
         with subprocess.Popen(
             ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
-             shutil.which("chromium"), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
+             find_browser(), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         ) as browser:
             def stage(name):

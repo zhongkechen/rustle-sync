@@ -9,12 +9,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 
+use crate::management_http::Method;
 use anyhow::{bail, ensure, Context, Result};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tiny_http::Method;
 use url::form_urlencoded;
 
 use crate::crypto::{random, read_path, ShareKey};
@@ -436,6 +436,7 @@ impl Node {
             self.peer,
             false,
             job.prefs.clone(),
+            0,
         )?);
         Ok((id, entry, folder))
     }

@@ -32,14 +32,14 @@ class TransportTests(DaemonTestCase):
                             relay_port=relay_port):
             settings = {
                 "trackers": [f"{LOOPBACK}:{tracker_port}"], "relays": [f"{LOOPBACK}:{relay_port}"],
-                "tunnel_protocols": ["tcp", "relay"], "tracker_protocols": ["tcp"],
+                "tunnel_protocols": ["tcp", "relay"], "lan_discovery": False, "enable_dht": False,
                 "external_port": unreachable_port, "relay_fallback_delay": 0.3,
                 "direct_upgrade_interval": 0.5, "tracker_refresh_interval": 0.5,
             }
             sender = self.start_node("relay-source", command=self.peer_command, **settings)
-            receiver = self.start_node("relay-recipient", **settings)
+            receiver = self.start_node("relay-recipient", tracker_protocols=["tcp"], **settings)
             toggles = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": True}
-            owner = sender.http("POST", "folders", {"path": str(sender.share), "version": 2, **toggles})
+            owner = sender.control("share_create", path=str(sender.share), version=2, **toggles)
             follower = receiver.http("POST", "folders", {
                 "path": str(receiver.share), "secret": owner["rosecret"], **toggles,
             })
@@ -47,13 +47,11 @@ class TransportTests(DaemonTestCase):
             write(sender, "relayed.bin", b"relay path\n" * 16384)
             self.expect_file(receiver, "relayed.bin", b"relay path\n" * 16384)
             wait_for("an online relay peer before exposing a direct address", 20,
-                     lambda: "relay" in self.online_transports(receiver, fid)
-                     or "relay" in self.online_transports(sender, owner["id"]))
+                     lambda: "relay" in self.online_transports(receiver, fid))
 
             receiver.connect(fid, sender)
             wait_for("direct TCP to replace the relayed connection", 20,
-                     lambda: self.online_transports(receiver, fid) == {"tcp"}
-                     and "relay" not in self.online_transports(sender, owner["id"]))
+                     lambda: self.online_transports(receiver, fid) == {"tcp"})
 
         write(sender, "direct.bin", b"direct after hub stopped\n")
         self.expect_file(receiver, "direct.bin", b"direct after hub stopped\n")
@@ -80,11 +78,11 @@ class TransportTests(DaemonTestCase):
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",
                             "--public-host", LOOPBACK) as origin:
             settings = {"enable_dht": True, "sync_conf_url": origin + "/sync.conf",
-                        "dht_query_timeout": 1, "dht_refresh_interval": 0.5}
+                        "lan_discovery": False, "dht_query_timeout": 1, "dht_refresh_interval": 0.5}
             sender = self.start_node("dht-source", command=self.peer_command, **settings)
             receiver = self.start_node("dht-recipient", **settings)
             toggles = {"searchlan": False, "searchdht": True, "usetracker": False, "relay": False}
-            owner = sender.http("POST", "folders", {"path": str(sender.share), "version": 4, **toggles})
+            owner = sender.control("share_create", path=str(sender.share), version=4, **toggles)
             follower = receiver.http("POST", "folders", {
                 "path": str(receiver.share), "secret": owner["secret"], **toggles,
             })

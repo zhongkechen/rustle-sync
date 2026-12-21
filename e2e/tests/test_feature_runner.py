@@ -1,28 +1,182 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
+from functools import wraps
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 
 DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
-    from client_adapters import RustleAdapter
-    from disk_contract import decode, encode
+    from client_adapters import AdapterHTTPError, PeerAdapter, PeerSpec, TargetAdapter
+    from rustle_adapter import RustleAdapter
+    from disk_contract import data, decode, encode, stopped_data
     from fixtures import DaemonTestCase
+    import run as runner
     from run import main
     from sync_scenarios import wait_for
     from profiles import select_cases
+    import test_manifest_pages
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            path = node.state / "rustle-sync.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    PRAGMA journal_mode=DELETE;
+                    PRAGMA user_version=1;
+                    CREATE TABLE sample(value);
+                    INSERT INTO sample VALUES (42);
+                """)
+            # Spill dirty pages, then exit without SQLite cleaning up.
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("PRAGMA cache_size=3; PRAGMA cache_spill=ON; BEGIN IMMEDIATE; UPDATE sample SET value=0;")
+db.executemany("INSERT INTO sample VALUES (zeroblob(4096))", [()] * 64)
+os._exit(0)
+""", str(path)], check=True, timeout=10)
+            before = {f.name: f.read_bytes() for f in node.state.iterdir()}
+            self.assertIn(path.name + "-journal", before)
+            with self.assertRaises(sqlite3.OperationalError):
+                data(node, "SELECT value FROM sample")
+            self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
+            self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
+
+    def test_manifest_poll_does_not_fail_on_a_transient_database_lock(self):
+        with TemporaryDirectory() as tmp:
+            receiver = SimpleNamespace(state=Path(tmp))
+            with closing(sqlite3.connect(receiver.state / "rustle-sync.sqlite3")) as writer:
+                writer.executescript("""
+                    PRAGMA user_version=1;
+                    CREATE TABLE files (folder TEXT, path BLOB, entry BLOB);
+                """)
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("INSERT INTO files VALUES (?, ?, ?)", ("fixture", b"path", b"entry"))
+                self.assertFalse(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+                writer.commit()
+                self.assertTrue(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+
+                writer.execute("PRAGMA user_version=2")
+                with self.assertRaises(AssertionError):
+                    test_manifest_pages.manifest_index_ready(receiver, "fixture", 1)
+
+    def test_signed_history_poll_retries_a_busy_index_but_requires_exact_states(self):
+        matches = test_manifest_pages.signed_history_matches
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            with closing(sqlite3.connect(node.state / "rustle-sync.sqlite3")) as writer:
+                writer.executescript("""
+                    PRAGMA user_version=1;
+                    CREATE TABLE files (folder TEXT, path BLOB, entry BLOB);
+                """)
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("INSERT INTO files VALUES (?, ?, ?)",
+                               ("share", b"gone", encode({b"main": {b"state": 2}})))
+                self.assertFalse(matches(node, "share", {}))
+                writer.commit()
+                self.assertFalse(matches(node, "share", {"gone": 1}))
+                self.assertTrue(matches(node, "share", {"gone": 2}))
+                writer.execute("DROP TABLE files")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+                    matches(node, "share", {})
+
+    def test_optimized_runner_never_executes_or_writes_a_report(self):
+        env = os.environ.copy()
+        env.pop("PYTHONOPTIMIZE", None)
+        script = str(DIR / "run.py")
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "results.json"
+            report.write_text("existing report")
+            args = ["--profile", "v2", "--report-json", str(report)]
+            for flags, overrides in ((["-O"], {}), ([], {"PYTHONOPTIMIZE": "1"})):
+                with self.subTest(flags=flags, overrides=overrides):
+                    run = subprocess.run([sys.executable, *flags, script, *args],
+                                         env={**env, **overrides}, capture_output=True,
+                                         text=True, timeout=20, check=False)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("E2E execution requires Python assertions", run.stderr)
+                    self.assertEqual(report.read_text(), "existing report")
+            normal = subprocess.run([sys.executable, script, *args], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertIn("--target-adapter is required to run tests", normal.stderr)
+        listed = subprocess.run([sys.executable, "-O", script, "--profile", "v2", "--list"],
+                                env=env, capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("def-read-only-peer-creates", listed.stdout.splitlines())
+
+    def test_discovery_reports_import_errors_before_walking_suite(self):
+        with patch("run.unittest.TestLoader") as loader:
+            loader.return_value.errors = ["Failed to import test module: broken_browser"]
+            loader.return_value.discover.return_value = unittest.TestSuite([unittest.TestCase()])
+            with self.assertRaisesRegex(RuntimeError, "Failed to import test module: broken_browser"):
+                runner.select_workflows("all")
+
+    def test_peer_spec_hides_target_interfaces_even_for_bundled_adapter(self):
+        with TemporaryDirectory() as tmp:
+            spec = PeerSpec(RustleAdapter, {})
+            peer = spec.make("peer", Path(tmp) / "peer", 0, 0)
+            self.assertTrue(peer.share.is_dir())
+            for field in ("http", "http_port", "api_key", "http_password", "state", "cli_command",
+                          "launch_command", "serve_args", "process"):
+                with self.subTest(field=field):
+                    self.assertFalse(hasattr(peer, field))
+            self.assertFalse(hasattr(peer.spec, "cli"))
+            with self.assertRaisesRegex(ValueError, "Not an assisting peer action"):
+                peer.control("http", method="GET", path="client")
+            with patch("disk_contract.sqlite3.connect") as connect:
+                with self.assertRaisesRegex(AttributeError, "does not expose state"):
+                    data(peer, "SELECT 1")
+                connect.assert_not_called()
+
+    def test_runner_requires_target_adapter_but_accepts_peer_only_adapter(self):
+        arguments = ["--case", "management_contract"]
+        peer_only = "client_adapters:PeerAdapter"
+        rustle = "rustle_adapter:RustleAdapter"
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+            main([*arguments, "--target-adapter", peer_only, "--peer-adapter", rustle])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("target: class must implement TargetAdapter", output.getvalue())
+        # Stop at the runner boundary; this checks class validation, not daemon behavior.
+        with patch("run.unittest.TextTestRunner") as runner:
+            outcome = runner.return_value.run.return_value
+            outcome.wasSuccessful.return_value = True
+            outcome.skipped = []
+            outcome.testsRun = 1
+            self.assertEqual(main([*arguments, "--target-adapter", rustle, "--peer-adapter", peer_only]), 0)
+
+    def test_http_adapters_expose_the_same_error_status(self):
+        class EnvelopeAdapter(TargetAdapter):
+            def control(self, action, /, **fields):
+                return {"http_error": 404}
+
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            external = EnvelopeAdapter("peer", root / "external", 0, 0)
+            rustle = RustleAdapter("peer", root / "rustle", 0, 0)
+            error = HTTPError("http://localhost/", 404, "private reason", {}, None)
+            with patch("rustle_adapter.HTTP.open", side_effect=error):
+                for node in (external, rustle):
+                    with self.subTest(adapter=type(node).__name__), self.assertRaisesRegex(
+                        AdapterHTTPError, r"^peer: GET missing: HTTP 404$"
+                    ) as failure:
+                        node.http("GET", "missing")
+                    self.assertEqual(failure.exception.status, 404)
+
+
     def list_cases(self, *arguments):
         output = StringIO()
         with redirect_stdout(output):
@@ -36,12 +190,18 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertIn("test_read_only_archive_persists_across_restart", archive)
         self.assertFalse(sync & archive)
 
+    def test_ipv4_lan_multicast_and_existing_lan_cases_are_selected_independently(self):
+        names = {"test_lan_discovery_syncs_without_known_hosts",
+                 "test_ipv4_multicast_lan_discovery_syncs_without_known_hosts"}
+        arguments = ("--profile", "v2", "--feature", "discovery")
+        self.assertLessEqual(names, self.list_cases(*arguments))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(self.list_cases(*arguments, "--case", name), {name})
+
     def test_standard_workflow_profiles_follow_the_share_protocol(self):
         baseline = self.list_cases("--profile", "v2")
         extended = self.list_cases("--profile", "v3")
-        fixture = SimpleNamespace()
-        with patch.dict(sys.modules, {"catalog_fixture": fixture}):
-            external = self.list_cases("--profile", "v2", "--fixture-module", "catalog_fixture")
         for case in (
             "test_utp_only_transfers_both_directions",
             "test_dht_discovers_peer_after_shared_utp_port_fallback",
@@ -49,17 +209,35 @@ class FeatureRunnerTests(unittest.TestCase):
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_background_bidirectional_updates_large_file_and_delete",
             "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
+            "test_daemon_g_to_g_bidirectional_sync",
+            "test_daemon_h_receives_without_publishing_local_edits",
+            "test_unreadable_source_is_not_published_when_target_cannot_read_it",
         ):
             self.assertIn(case, baseline)
-            self.assertNotIn(case, external)
-        self.assertIn("test_daemon_g_to_g_and_h_bidirectional_sync", baseline)
         self.assertLess(baseline, extended)
-        self.assertEqual(extended, self.list_cases("--profile", "rustle"))
-        self.assertEqual(extended, self.list_cases("--profile", "all"))
+        rustle = self.list_cases("--profile", "rustle")
+        self.assertLess(extended, rustle)
+        self.assertEqual(rustle, self.list_cases("--profile", "all"))
+        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
+            "advanced-target-denies",
+            "advanced-peer-denies",
+            "test_advanced_peer_owner_denies_pending_enrollment",
+            "test_owner_redelivers_denial_on_new_substream",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_denial",
+            "test_legacy_unsigned_refusal_survives_offline_restart",
+            "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
             "test_dht_only_discovery_transfers_without_known_hosts",
+            "link_join_contract",
+            "test_advanced_reader_uses_second_known_host_after_restart",
+            "test_advanced_member_pending_and_revoked_survive_restart",
+            "test_headless_chromium_advanced_share_member_lifecycle",
+            "test_headless_chromium_advanced_share_membership_lifecycle",
+            "test_master_link_disconnected_target_does_not_create_local_directory",
+            "test_receive_job_management_and_file_retention_after_restart",
         ):
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
@@ -78,43 +256,34 @@ class FeatureRunnerTests(unittest.TestCase):
             ):
                 with self.subTest(options=options, target=target, peer=peer):
                     self.assertEqual(
-                        self.list_cases(*options, "--target", target, "--peer", peer),
+                        self.list_cases(*options, "--target-adapter", target, "--peer-adapter", peer),
                         expected,
                     )
 
-    def test_default_fixture_coverage_and_explicit_single_creator_filter(self):
-        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace()}):
-            args = ("--profile", "v3", "--fixture-module", "catalog_fixture")
-            cases = self.list_cases(*args)
-            peer_only = self.list_cases(*args, "--case", "*-peer-creates")
-        self.assertIn("advanced-target-owns", cases)
-        self.assertIn("advanced-peer-owns", cases)
-        self.assertIn("ab-resume-peer-as-primary", cases)
-        self.assertIn("ab-resume-peer-as-backup", cases)
-        self.assertIn("ab-file-mtime-peer-creates", cases)
-        self.assertIn("ab-file-mtime-target-creates", cases)
-        self.assertIn("ab-read-write-peer-creates", cases)
+    def test_external_adapters_keep_the_entire_case_catalog(self):
+        for profile in ("v2", "v3", "all"):
+            expected = self.list_cases("--profile", profile)
+            for endpoints in (("--target-adapter", "third-party"),
+                              ("--peer-adapter", "third-party"),
+                              ("--target-adapter", "one", "--peer-adapter", "two")):
+                self.assertEqual(self.list_cases("--profile", profile, *endpoints), expected)
+        cases = self.list_cases("--profile", "v3", "--case", "advanced-*-denies",
+                                "--peer-adapter", "third-party")
+        self.assertEqual(cases, {"advanced-target-denies", "advanced-peer-denies"})
+        self.assertEqual(self.list_cases("--profile", "rustle", "--case", "advanced-*-denies",
+                                         "--peer-adapter", "third-party"),
+                         {"advanced-target-denies", "advanced-peer-denies"})
+
+    def test_explicit_creator_selection_only_filters_by_name(self):
+        args = ("--profile", "v3", "--peer-adapter", "third-party")
+        cases = self.list_cases(*args)
+        peer_only = self.list_cases(*args, "--case", "*-peer-creates")
+        self.assertIn("ab-read-write-peer-creates", peer_only)
         self.assertIn("ab-read-write-target-creates", cases)
         self.assertEqual(peer_only, {case for case in cases if case.endswith("-peer-creates")})
 
-    def test_explicit_advanced_denial_capability(self):
-        denied = {"advanced-target-denies", "advanced-peer-denies"}
-        owns = {"advanced-target-owns", "advanced-peer-owns"}
-        self.assertTrue(denied <= self.list_cases("--profile", "v3", "--feature", "advanced"))
-        self.assertEqual(self.list_cases("--profile", "v3", "--feature", "advanced",
-                                         "--peer-adapter", "third-party"), owns)
-        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace()}):
-            args = ("--profile", "v3", "--fixture-module", "catalog_fixture")
-            self.assertEqual(self.list_cases(*args, "--feature", "advanced"), owns)
-            with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
-                main([*args, "--case", "*-denies", "--list"])
-            self.assertEqual(error.exception.code, 2)
-            self.assertIn("no cases match", output.getvalue())
-        with patch.dict(sys.modules, {"catalog_fixture": SimpleNamespace(SUPPORTS_ADVANCED_DENIAL=True)}):
-            self.assertEqual(self.list_cases(*args, "--feature", "advanced"), owns | denied)
-
     def test_obsolete_switches_are_rejected(self):
-        for flag in ("--require-all", "--version", "--creators"):
+        for flag in ("--require-all", "--version", "--creators", "--fixture-module", "--target", "--peer"):
             with self.subTest(flag=flag), redirect_stderr(StringIO()) as output, \
                     self.assertRaises(SystemExit) as error:
                 main([flag, "--list"])
@@ -122,7 +291,7 @@ class FeatureRunnerTests(unittest.TestCase):
             self.assertIn(f"unrecognized arguments: {flag}", output.getvalue())
 
     def test_workflow_daemons_use_the_selected_endpoint_commands(self):
-        target, peer = ["target-cli"], ["peer-cli"]
+        target, peer = ["/fixture/target cli"], ["/fixture/peer cli"]
         cases = {
             "test_linked_device_disk_contract_and_restart": {"restart": target, "owner": peer},
             "test_ciphertext_replica_disk_contract_and_restart": {"restart": target, "owner": peer},
@@ -138,18 +307,49 @@ class FeatureRunnerTests(unittest.TestCase):
                 launches = {}
 
                 def record_start(node, timeout):
-                    launches[node.role] = node.command
-                    # Stop at the launch boundary, before any client or API calls.
+                    launches[node.role] = node.options["command"]
+                    # Inspect routing before making any claims about daemon behavior.
                     if len(launches) == len(expected):
                         raise RuntimeError("captured daemon commands")
 
                 output = StringIO()
-                with patch.object(RustleAdapter, "start", record_start), redirect_stderr(output), \
+                with patch.object(TargetAdapter, "start", record_start), redirect_stderr(output), \
                         patch.object(DaemonTestCase, "start_hub", return_value=nullcontext("http://localhost")):
-                    result = main(["--target", target[0], "--peer", peer[0], "--case", name])
+                    result = main(["--target-adapter", "rustle_adapter:RustleAdapter", "--target-command", target[0],
+                                   "--peer-adapter", "rustle_adapter:RustleAdapter", "--peer-command", peer[0],
+                                   "--case", name])
                 self.assertEqual(result, 1)
                 self.assertIn("captured daemon commands", output.getvalue())
-                self.assertEqual(launches, expected)
+                self.assertEqual(launches, {role: command
+                                            for role, command in expected.items()})
+
+    def test_full_profile_is_independent_of_adapter_and_includes_denial(self):
+        for profile in ("v2", "v3", "all"):
+            with self.subTest(profile=profile):
+                expected = self.list_cases("--profile", profile)
+                self.assertEqual(self.list_cases("--profile", profile, "--peer-adapter",
+                                                 "nonexistent:Adapter"), expected)
+        names = self.list_cases("--profile", "v3", "--feature", "advanced")
+        self.assertTrue({"advanced-peer-owns", "advanced-target-owns", "advanced-target-denies"} <= names)
+        self.assertIn("advanced-peer-denies", names)
+        self.assertIn("advanced-peer-denies", self.list_cases("--profile", "all", "--feature", "advanced"))
+        name = "advanced-target-denies"
+        self.assertEqual(self.list_cases("--profile", "v3", "--case", name), {name})
+
+    def test_execution_requires_both_adapters(self):
+        for args, missing in (([], "target"), (["--target-adapter", "rustle_adapter:RustleAdapter"], "peer")):
+            with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+                main(args)
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(f"--{missing}-adapter is required", output.getvalue())
+
+    def test_removed_adapter_flags_are_not_accepted(self):
+        for flag in ("--adapter-timeout", "--target-options", "--peer-options"):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()) as output, \
+                    self.assertRaises(SystemExit) as error:
+                main([flag, "value", "--list"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("unrecognized arguments", output.getvalue())
 
     def test_explicit_empty_selection_fails(self):
         result = subprocess.run([sys.executable, str(DIR / "run.py"), "--profile", "v2",
@@ -157,34 +357,15 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("no cases for feature", result.stderr)
 
-    def test_external_fixture_uses_the_public_cases_and_has_no_extension_entrypoint(self):
-        def unused(*args):
-            self.fail("listing must not call fixture hooks")
-
-        fixture = SimpleNamespace(extra_cases=unused, environment=unused)
-        with patch.dict(sys.modules, {"fixture_for_tests": fixture}):
-            args = ("--profile", "v2", "--fixture-module", "fixture_for_tests")
-            self.assertEqual(self.list_cases(*args, "--feature", "metadata"),
-                             {"ab-file-mtime-peer-creates", "ab-file-mtime-target-creates"})
-            self.assertEqual(self.list_cases(*args, "--feature", "recovery"),
-                             {"ab-resume-peer-as-primary", "ab-resume-peer-as-backup"})
-        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
-            main(["--portable", "--list"])
-        self.assertEqual(error.exception.code, 2)
-        self.assertIn("unrecognized arguments: --portable", output.getvalue())
-
     def test_verbose_traces_waits_and_cancels_watchdog_even_on_failure(self):
-        @contextmanager
-        def open_pair(case):
+        def start(node, timeout):
             wait_for("sample readiness", 1, lambda: True)
             self.fail("intentional failure")
-            yield
 
-        fixture = SimpleNamespace(open_sync=open_pair)
-        args = ["--fixture-module", "trace_fixture", "--case", "ab-file-mtime-peer-creates"]
+        args = ["--target-adapter", "rustle_adapter:RustleAdapter", "--peer-adapter", "rustle_adapter:RustleAdapter", "--case", "ab-file-mtime-peer-creates"]
         for flags in ([], ["--verbose"]):
             output = StringIO()
-            with patch.dict(sys.modules, {"trace_fixture": fixture}), redirect_stderr(output), \
+            with patch.object(TargetAdapter, "start", start), redirect_stderr(output), \
                     patch("run.faulthandler") as watchdog:
                 self.assertEqual(main(args + flags), 1)
             log = output.getvalue()
@@ -198,49 +379,94 @@ class FeatureRunnerTests(unittest.TestCase):
                 watchdog.dump_traceback_later.assert_not_called()
 
     def test_report_records_pass_error_and_skip_without_copying_diagnostics(self):
-        names = ("ab-file-mtime-peer-creates", "ab-file-mtime-target-creates", "ab-read-only-peer-creates")
+        outcomes = {"ab-file-mtime-peer-creates": "passed",
+                    "advanced-target-denies": "error", "ab-read-only-peer-creates": "skipped"}
+        cases = {name.replace("-", "_"): result for name, result in outcomes.items()}
 
-        @contextmanager
-        def open_pair(case):
-            if case.name == names[1]:
+        def run_case(test):
+            outcome = cases[test._testMethodName.removeprefix("test_")]
+            if outcome == "error":
                 raise RuntimeError("synthetic confidential diagnostic")
-            if case.name == names[2]:
+            if outcome == "skipped":
                 raise unittest.SkipTest("synthetic confidential diagnostic")
-            yield SimpleNamespace(endpoints=lambda: (object(), object()), report_initial=None)
 
-        fixture = SimpleNamespace(open_sync=open_pair)
-        with patch.dict(sys.modules, {"report_fixture": fixture}), TemporaryDirectory() as root, \
-                redirect_stderr(StringIO()), patch("run.faulthandler"), patch("suites.run_file_mtime"):
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()), patch("run.faulthandler"):
             path = Path(root) / "report.json"
             for flags in ([], ["--verbose"]):
-                args = ["--fixture-module", "report_fixture", "--report-json", str(path)]
-                for name in names:
+                args = ["--target-adapter", "rustle_adapter:RustleAdapter", "--peer-adapter", "rustle_adapter:RustleAdapter", "--report-json", str(path)]
+                for name in outcomes:
                     args += ["--case", name]
-                self.assertEqual(main(args + flags), 1)
+                methods = {f"test_{name}": run_case for name in cases}
+                with patch.multiple(runner.CatalogTests, **methods):
+                    self.assertEqual(main(args + flags), 1)
                 report = path.read_text()
                 self.assertNotIn("confidential", report)
-                self.assertEqual({row["name"]: row["result"] for row in json.loads(report)["cases"]},
-                                 dict(zip(names, ("passed", "error", "skipped"))))
+                rows = json.loads(report)["cases"]
+                self.assertEqual({row["name"]: row["result"] for row in rows}, outcomes)
+                for row in rows:
+                    self.assertGreaterEqual(row["duration_seconds"], 0)
+                scope = {row["name"]: row.get("scope") for row in rows}
+                self.assertEqual(scope["ab-read-only-peer-creates"],
+                                 "Read-only target receives and does not publish local edits")
 
-    def test_report_marks_fixture_setup_failure_as_not_run(self):
-        @contextmanager
-        def fail_setup():
-            raise RuntimeError("fixture does not start")
-            yield
+    def test_fixture_only_manifest_does_not_enter_the_selected_peer_context(self):
+        from reporting import render_summary
 
-        fixture = SimpleNamespace(open_sync=lambda case: self.fail("fixture setup should stop this case"),
-                                  environment=fail_setup)
-        with patch.dict(sys.modules, {"report_fixture": fixture}), TemporaryDirectory() as root:
+        name = "test_large_signed_manifest_pages"
+        original = getattr(test_manifest_pages.ManifestPageTests, name)
+
+        @wraps(original)
+        def verify_scope(case):
+            self.assertIsNotNone(case.command)
+            self.assertIsNone(case.peer_command)
+
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()):
             path = Path(root) / "report.json"
-            with self.assertRaisesRegex(RuntimeError, "fixture does not start"):
-                main(["--fixture-module", "report_fixture", "--case", "ab-file-mtime-peer-creates",
-                      "--report-json", str(path)])
-            self.assertEqual(json.loads(path.read_text())["cases"][0]["result"], "not-run")
+            with (patch.object(test_manifest_pages.ManifestPageTests, name, verify_scope),
+                  patch.object(RustleAdapter, "suite_context", return_value=nullcontext()),
+                  patch.object(PeerAdapter, "suite_context",
+                               side_effect=AssertionError("Unused peer initialized")) as peer_context):
+                self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                                       "--peer-adapter", "client_adapters:PeerAdapter",
+                                       "--case", name, "--report-json", str(path)]), 0)
+                peer_context.assert_not_called()
+            report = json.loads(path.read_text())
+            [row] = report["cases"]
+            self.assertEqual(row["peer_fixture"], "signed-manifest page writer")
+            self.assertEqual(row["result"], "passed")
+            self.assertIn("Target against protocol fixture", render_summary(report))
 
-    def test_missing_fixture_handler_is_an_error_not_a_skip(self):
-        with patch.dict(sys.modules, {"fixture_without_sync": SimpleNamespace()}):
-            with self.assertRaisesRegex(ValueError, "No sync adapter"):
-                main(["--profile", "v2", "--fixture-module", "fixture_without_sync"])
+    def test_regular_large_manifest_still_requires_selected_peer(self):
+        with redirect_stderr(StringIO()) as output, self.assertRaises(SystemExit) as error:
+            main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                  "--case", "test_large_standard_share_index_from_peer"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--peer-adapter is required", output.getvalue())
+
+    def test_report_summary_keeps_unrun_rows_and_escapes_table_cells(self):
+        from reporting import render_summary
+
+        report = {"profile": "all", "cases": [
+            {"name": "first", "feature": "sync", "result": "passed", "duration_seconds": 0.125},
+            {"name": "second|<tag>\nline", "feature": "sync", "result": "not-run"},
+        ]}
+        summary = render_summary(report)
+        self.assertIn("2 selected", summary)
+        self.assertIn("| first | sync | 0.125 s | passed |", summary)
+        self.assertIn("| second&#124;&lt;tag&gt; line | sync | — | not-run |", summary)
+        self.assertIn("No case report was produced", render_summary(None))
+
+    def test_missing_adapter_is_reported_as_an_error_not_filtered(self):
+        with TemporaryDirectory() as root, redirect_stderr(StringIO()) as output:
+            path = Path(root) / "report.json"
+            self.assertEqual(main(["--target-adapter", "rustle_adapter:RustleAdapter",
+                                   "--target-command", str(Path(root) / "missing"),
+                                   "--peer-adapter", "rustle_adapter:RustleAdapter",
+                                   "--case", "advanced-target-denies",
+                                   "--report-json", str(path)]), 1)
+            self.assertIn("missing", output.getvalue())
+            [case] = json.loads(path.read_text())["cases"]
+            self.assertEqual((case["name"], case["result"]), ("advanced-target-denies", "error"))
 
 
 class FormatOracleTests(unittest.TestCase):

@@ -2,12 +2,15 @@
 
 import base64
 import json
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, RLock
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -16,17 +19,28 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
 from rustle_sync.advanced import (
-    AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, reconcile_acl, verify_denial,
+    AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, _check_acl_wire_size, reconcile_acl, verify_denial,
 )
 from rustle_sync.advanced_acl import (
     certificate_name_id, entry_digest, verify_direct_access_certificate,
     verify_direct_member_manifest, verify_document, verify_manifest_signature,
 )
+from rustle_sync.advanced_service import AdvancedShares
 from rustle_sync.codec import encode, sha
 from rustle_sync.encrypted import keccak256
 from rustle_sync.index import Folder
 from rustle_sync.protocol import decode_record
 from rustle_sync.store import FolderConfig, Store
+
+
+class AclWireSizeTests(unittest.TestCase):
+    def test_counts_complete_wire_envelope_including_entry_hash(self):
+        record = {b"main": b"example", b"signature": b"signature", b"hash": b"digest"}
+        exact = len(encode({b"m": b"acl_entries", b"list": [record]}))
+        entries = [record]
+        _check_acl_wire_size(entries, exact)
+        with self.assertRaisesRegex(ValueError, "wire record limit"):
+            _check_acl_wire_size(entries, exact - 1)
 
 
 OWNER = bytes(range(32))
@@ -78,6 +92,20 @@ class AdvancedACLTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 decode_record(bytes.fromhex(vectors[name]))
 
+    def test_legacy_unsigned_refusal_requires_exact_envelope(self):
+        from rustle_sync.advanced import legacy_enrollment_denial
+
+        path = Path(__file__).resolve().parents[2] / "resources/test-vectors/advanced-records.json"
+        vectors = json.loads(path.read_text(encoding="utf-8"))
+        reply = decode_record(bytes.fromhex(vectors["unsigned_rejected"]))
+        invite = Invitation(b"s" * 32, b"i" * 20)
+        self.assertTrue(legacy_enrollment_denial(reply, invite, None))
+        for field in (b"root_cert", b"signature", b"access_cert", b"acl", b"unexpected"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                legacy_enrollment_denial({**reply, field: b""}, invite, None)
+        with self.assertRaises(ValueError):
+            legacy_enrollment_denial({b"m": b"denied"}, invite, None)
+
     def test_signed_denial_binds_owner_invitation_and_applicant(self):
         owner = Identity.generate(b"owner")
         applicant = Identity.generate(b"applicant")
@@ -94,6 +122,48 @@ class AdvancedACLTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_denial(response, Invitation(b"x" * 32, invite.secret), applicant)
 
+
+    def test_enrollment_denial_envelope_decisions(self):
+        from rustle_sync.advanced import verified_enrollment_denial
+
+        owner = Identity.generate(b"owner")
+        applicant = Identity.generate(b"applicant")
+        _, enrollment = DirectAuthority.create(owner, b"o" * 20)
+        share = keccak256(enrollment.root)
+        invite = Invitation(share, b"a" * 20)
+        authority = DirectAuthority(enrollment.root, owner, b"o" * 20)
+        signed = authority.denial(share, sha(invite.secret), applicant.user)
+        cases = (
+            ("native", "denied", "-", "valid", "true"),
+            ("compat", "access", "rejected", "valid", "true"),
+            ("unsigned", "access", "rejected", "missing", "error"),
+            ("tampered", "access", "rejected", "invalid", "error"),
+            ("wrong-invite", "access", "rejected", "wrong-invite", "error"),
+            ("wrong-member", "access", "rejected", "wrong-member", "error"),
+            ("wrong-share", "access", "rejected", "wrong-share", "error"),
+            ("pending", "pending", "-", "missing", "false"),
+            ("approved", "access", "approved", "valid", "false"),
+            ("revoked", "access", "revoked", "valid", "false"),
+        )
+        for name, message, status, proof, expected in cases:
+            with self.subTest(case=name):
+                response = dict(signed) if proof != "missing" else {}
+                response[b"m"] = message.encode()
+                if status != "-":
+                    response[b"status"] = status.encode()
+                if proof == "invalid":
+                    response[b"signature"] = b"x" * len(signed[b"signature"])
+                current = Invitation(
+                    b"x" * 32 if proof == "wrong-share" else share,
+                    b"b" * 20 if proof == "wrong-invite" else invite.secret,
+                )
+                identity = owner if proof == "wrong-member" else applicant
+                if expected == "error":
+                    with self.assertRaises((ValueError, InvalidSignature)):
+                        verified_enrollment_denial(response, current, identity)
+                else:
+                    self.assertEqual(verified_enrollment_denial(response, current, identity),
+                                     expected == "true")
 
     @classmethod
     def setUpClass(cls):
@@ -203,6 +273,64 @@ class AdvancedMembershipTests(unittest.TestCase):
 
     def member_key(self):
         return AdvancedKey(Enrollment(self.enrollment.root, self.member_certificate, self.granted), self.member)
+
+    def test_wire_limit_blocks_grants_but_not_persisted_permission_reductions(self):
+        with TemporaryDirectory() as directory:
+            volume = Path(directory)
+            with closing(Store(volume / "state")) as store:
+                root = volume / "share"
+                root.mkdir()
+                node = SimpleNamespace(
+                    lock=RLock(), peer_id=b"o" * 20, store=store, folders={},
+                    ignore_symlinks=False, sync_extended_attributes=False, posix_fs_acl_mode=0, changed=Event(),
+                )
+                service = AdvancedShares(node)
+                config = FolderConfig("owner", "", root.name, str(root))
+                pending = {
+                    b"name": self.member.name, b"public_keys": self.member.public_keys(),
+                }
+                initial = {
+                    b"owner": 1, b"root": self.enrollment.root, b"access": self.enrollment.access,
+                    b"acl": self.enrollment.acl, b"identity": self.owner.private_data(),
+                    b"members": {self.member.user: pending},
+                }
+                store.put_advanced_share(config, initial)
+                folder = node.folders[config.id] = service.load(config)
+                before = deepcopy(store.advanced_share(config.id))
+
+                # Lower only the validator limit: exercise rejection with a normal,
+                # locally generated membership rather than constructing a large ACL.
+                limit = len(encode({b"m": b"acl_entries", b"list": before[b"acl"][b"entries"]}))
+                with patch("rustle_sync.protocol.MAX_RECORD", limit):
+                    with self.assertRaisesRegex(ValueError, "wire record limit"):
+                        service.set_member(config.id, self.member.user.hex(), "approve", "write")
+
+                self.assertEqual(store.advanced_share(config.id), before)
+                self.assertEqual(service.state[config.id], before)
+                self.assertEqual(folder.key.acl, before[b"acl"])
+                self.assertFalse(node.changed.is_set())
+
+                service.set_member(config.id, self.member.user.hex(), "approve", "write")
+                self.assertIn(b"access_cert", store.advanced_share(config.id)[b"members"][self.member.user])
+                self.assertTrue(node.changed.is_set())
+
+                def reduce_permissions(action, role=None):
+                    current = store.advanced_share(config.id)[b"acl"]
+                    limit = len(encode({b"m": b"acl_entries", b"list": current[b"entries"]}))
+                    with patch("rustle_sync.protocol.MAX_RECORD", limit):
+                        service.set_member(config.id, self.member.user.hex(), action, role)
+                    stored = store.advanced_share(config.id)[b"acl"]
+                    self.assertGreater(len(encode({b"m": b"acl_entries", b"list": stored[b"entries"]})), limit)
+                    self.assertEqual(folder.key.acl, stored)
+                    return service.load(config).key
+
+                demoted = reduce_permissions("role", "read")
+                self.assertTrue(demoted.active(self.member.user))
+                self.assertFalse(any(grant[b"state"] == 1 for grant in demoted.write_entries(self.member.user)))
+                service.set_member(config.id, self.member.user.hex(), "role", "write")
+                revoked = reduce_permissions("revoke")
+                self.assertFalse(revoked.active(self.member.user))
+                self.assertFalse(any(grant[b"state"] == 1 for grant in revoked.write_entries(self.member.user)))
 
     def test_demotion_keeps_only_accepted_member_versions_in_the_tree(self):
         key = self.member_key()

@@ -36,6 +36,9 @@ enum Command {
         link_url: Option<String>,
         #[arg(long)]
         interval: Option<f64>,
+        /// Maximum concurrent outgoing peers per share (1-16; default: 10).
+        #[arg(long)]
+        max_parallel_peers: Option<usize>,
         #[arg(long)]
         verbose: bool,
     },
@@ -78,7 +81,10 @@ fn main() -> Result<()> {
         Command::Cli(options) => cli::run(options),
         Command::Hub(options) => hub::serve(options),
         Command::Migrate(options) => {
-            println!("{}", serde_json::to_string(&migrate_state(options)?)?);
+            let dry_run = options.is_dry_run();
+            let mut report = serde_json::to_value(migrate_state(options)?)?;
+            report["dry_run"] = serde_json::Value::Bool(dry_run);
+            println!("{report}");
             Ok(())
         }
         Command::Serve {
@@ -88,6 +94,7 @@ fn main() -> Result<()> {
             http,
             link_url,
             interval,
+            max_parallel_peers,
             verbose,
         } => serve(Options {
             config,
@@ -96,6 +103,7 @@ fn main() -> Result<()> {
             http,
             link_url,
             interval,
+            max_parallel_peers,
             verbose,
         }),
         Command::Decrypt {

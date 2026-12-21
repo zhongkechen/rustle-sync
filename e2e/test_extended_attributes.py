@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 
 from disk_contract import data, decode
 
-from client_adapters import RustleAdapter
 from compat import allocate_ports
 from sync_scenarios import wait_for
 
@@ -26,7 +25,7 @@ def records(node, folder_id):
 
 def exercise(target_command, fmt):
     with TemporaryDirectory(prefix="rustle-xattr-restart-") as tmp:
-        node = RustleAdapter(target_command, "xattr", Path(tmp) / "node", *allocate_ports(2))
+        node = target_command.make("xattr", Path(tmp) / "node", *allocate_ports(2))
         name = "user.rustle-restart"
         value = b"portable extended attribute"
         try:
@@ -84,7 +83,7 @@ def exercise(target_command, fmt):
 
 def exercise_remount(command):
     with TemporaryDirectory(prefix="rustle-xattr-remount-") as tmp:
-        node = RustleAdapter(command, "xattr", Path(tmp) / "node", *allocate_ports(2))
+        node = command.make("xattr", Path(tmp) / "node", *allocate_ports(2))
         name = "user.rustle-restart"
         try:
             node.start(10)
@@ -128,8 +127,8 @@ def exercise_local_copy(target_command, peer_command, *, remount):
     """Preserve remote bytes and attributes when only local observations are lost."""
     with TemporaryDirectory(prefix="rustle-attribute-copy-") as tmp:
         peer_port, http_port, other_peer, other_http = allocate_ports(4)
-        writer = RustleAdapter(target_command, "writer", Path(tmp) / "writer", peer_port, http_port)
-        reader = RustleAdapter(peer_command, "reader", Path(tmp) / "reader", other_peer, other_http)
+        writer = target_command.make("writer", Path(tmp) / "writer", peer_port, http_port)
+        reader = peer_command.make("reader", Path(tmp) / "reader", other_peer, other_http)
         name = "user.fixture"
         value = b"keep this attribute"
         payload = b"file with metadata"
@@ -146,20 +145,27 @@ def exercise_local_copy(target_command, peer_command, *, remount):
             writer.start(10)
             reader.start(10)
             enable(writer.share)
-            enable(reader.share)
             owner = writer.add("ab")
             route = f"folders/{owner['id']}"
             if not remount:
                 writer.http("PATCH", route, {"synclevel": 1})
             joined = reader.add("ab", owner["read_key"])
+            enable(reader.share)
+            # Establish both routes before publishing the fixture. The
+            # recovery assertions start only after this initial seed arrives.
             reader.connect(joined["id"], writer)
+            writer.connect(owner["id"], reader)
             source = writer.share / "one"
             replica = reader.share / "one"
             if remount:
                 (writer.share / "empty").touch()
                 wait_for("empty file", 15, (reader.share / "empty").is_file)
-            source.write_bytes(payload)
-            setxattr(source, name, value)
+            # Publish the file and its xattr together; a watcher must not
+            # advertise an intermediate, content-only version.
+            staged = writer.root / "staged-attribute"
+            staged.write_bytes(payload)
+            setxattr(staged, name, value)
+            staged.rename(source)
             wait_for("initial signed attribute", 15, lambda: complete(replica))
             reader.stop()
             if remount:

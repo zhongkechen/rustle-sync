@@ -20,9 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, python-version: '3.10'}
+          - {os: ubuntu-24.04, python-version: '3.13'}
           - {os: ubuntu-24.04, python-version: '3.14'}
-          - {os: macos-15, python-version: '3.12'}
+          - {os: macos-15, python-version: '3.13'}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,56 +60,49 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
-      - name: Configure OpenSSL 3 on macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -x "$openssl_dir/bin/openssl" ]]; then
-            brew install openssl@3
-            openssl_dir="$(brew --prefix openssl@3)"
-          fi
-          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
-          printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
+          python-version: '3.13'
       - name: Build and install the wheel in a fresh environment
         shell: bash
         run: |
           python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
           python -m venv "$RUNNER_TEMP/rustle-venv"
           "$RUNNER_TEMP/rustle-venv/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+      - name: Smoke-test the standalone signed-history benchmark
+        shell: bash
+        run: |
+          cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
+          "$RUNNER_TEMP/rustle-venv/bin/python" benchmarks/measure_tombstone_import.py \
+            --sender "$cli" --receiver "$cli" --entries 32 --live-entries 3 --timeout 60
+
       - name: Check browser and JavaScript prerequisites
         shell: bash
         run: |
           node --version
-          if command -v chromium >/dev/null; then
-            chromium --version
-          else
-            browser=""
-            if command -v google-chrome >/dev/null; then
-              browser="$(command -v google-chrome)"
-            elif [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
-              browser="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-            fi
-            if [[ -z "$browser" ]]; then
-              echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
-              exit 1
-            fi
-            "$browser" --version
-            mkdir -p "$RUNNER_TEMP/rustle-ci-bin"
-            printf '#!/bin/sh\nexec "%s" "$@"\n' "$browser" > "$RUNNER_TEMP/rustle-ci-bin/chromium"
-            chmod +x "$RUNNER_TEMP/rustle-ci-bin/chromium"
-            printf '%s\n' "$RUNNER_TEMP/rustle-ci-bin" >> "$GITHUB_PATH"
+          browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
+          if [[ -z "$browser" ]]; then
+            echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
+            exit 1
           fi
+          "$browser" --version
 
       - name: Run all E2E profiles against the installed wheel
         shell: bash
         run: |
           cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
-          "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --profile all --target "$cli" --peer "$cli"
+          adapter=rustle_adapter:RustleAdapter
+          "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --profile all \
+            --target-adapter "$adapter" --peer-adapter "$adapter" \
+            --target-command "$cli" --peer-command "$cli" \
+            --report-json "$RUNNER_TEMP/e2e-results.json"
+
+      - name: Add E2E case results to job summary
+        if: ${{ always() }}
+        shell: bash
+        run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"

@@ -116,6 +116,13 @@ def acl_entry_id(entry):
     raise ValueError("Unsupported ACL entry type")
 
 
+def _check_acl_wire_size(entries, limit):
+    # A peer may legitimately ask for every record in the signed ACL.
+    # Include per-entry hashes because the Rust sender includes them.
+    if len(encode({b"m": b"acl_entries", b"list": entries})) > limit:
+        raise ValueError("Advanced ACL exceeds the wire record limit")
+
+
 def acl_document(entries):
     if not isinstance(entries, list) or len(entries) > 4096:
         raise ValueError("Invalid advanced ACL entry list")
@@ -229,7 +236,7 @@ def _certificate(user, public, issuer, private, *, ca=False):
 
 
 class InvitationDenied(Exception):
-    """The invited share's owner declined this enrollment request."""
+    """This invitation exchange returned an explicit refusal."""
 
 
 def denial_message(share, invite_id, user):
@@ -326,7 +333,15 @@ class DirectAuthority:
                 ident = grant[b"id"]
                 entries[ident] = self.entry(2, {b"id": ident, b"user": user, b"valid_signatures": signatures},
                                             previous=grant, state=2, start=int(time.time()))
-        return acl_document(list(entries.values()))
+        from .protocol import MAX_RECORD
+
+        document = acl_document(list(entries.values()))
+        # A transport ceiling must not prevent the owner from removing access.
+        # This allows a local, signed reduction only; wire limits still apply.
+        reduces_permissions = identity is None and (role == "revoked" or (role == "read" and active))
+        if not reduces_permissions:
+            _check_acl_wire_size(document[b"entries"], MAX_RECORD)
+        return document
 
 
 class AdvancedKey:
@@ -501,6 +516,29 @@ class AdvancedKey:
         return secure
 
 
+def verified_enrollment_denial(response, invitation, identity):
+    """Recognize both envelopes, but never trust an unsigned rejection."""
+    message = response.get(b"m")
+    if message != b"denied" and not (
+        message == b"access" and response.get(b"status") == b"rejected"
+    ):
+        return False
+    if b"root_cert" not in response or b"signature" not in response:
+        raise ValueError("The enrollment denial has no owner proof")
+    verify_denial(response, invitation, identity)
+    return True
+
+
+def legacy_enrollment_denial(response, invitation, identity):
+    """Classify a refusal only on the outstanding legacy invitation stream."""
+    # The invitation credential authenticates the exchange, not the owner.
+    # Only the exact legacy record can omit proof. Any extra field, including
+    # partial proof or a credential, must go through the signed path.
+    if response == {b"m": b"access", b"status": b"rejected"}:
+        return True
+    return verified_enrollment_denial(response, invitation, identity)
+
+
 @contextmanager
 def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
     """Keep an authenticated invitation request open until approval or cancellation."""
@@ -515,12 +553,11 @@ def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
                                  b"identity": {b"name": identity.name, b"public_keys": identity.public_keys()}})
 
         def reply():
-            response = tunnel.record(channel)
+            response = tunnel.record(channel, strict=True)
             if response.get(b"m") == b"pending":
                 return None
-            if response.get(b"m") == b"denied":
-                verify_denial(response, invitation, identity)
-                raise InvitationDenied("The owner declined the request")
+            if legacy_enrollment_denial(response, invitation, identity):
+                raise InvitationDenied("The enrollment request was refused")
             if response.get(b"m") != b"access" or response.get(b"status") not in (b"approved", b"revoked"):
                 raise ValueError("The invitation request was refused")
             return Enrollment.approved(response, invitation, identity)

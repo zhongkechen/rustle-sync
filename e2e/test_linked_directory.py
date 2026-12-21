@@ -12,7 +12,7 @@ class LinkedDirectoryTests(DaemonTestCase):
     def setup_link(self, follower, base):
         follower.http("PATCH", "client/settings", {"folders_storage_path": str(base)})
         owner = self.start_node("source", command=self.peer_command)
-        identity = owner.http("POST", "master", {"name": "Fixture devices", "searchlan": False})
+        identity = owner.control("master_create", name="Fixture devices", searchlan=False)
         follower.http("POST", "master", {
             "secret": identity["secret"],
             "defaultsynclevel": 2,
@@ -25,11 +25,9 @@ class LinkedDirectoryTests(DaemonTestCase):
 
     @staticmethod
     def publish_reports(owner):
+        owner.control("share_create", path=str(owner.share), name="Reports",
+                      version=2, force=True, searchlan=False)
         (owner.share / "new-report.txt").write_bytes(b"new shared report")
-        owner.http("POST", "folders", {
-            "path": str(owner.share), "name": "Reports", "version": 2,
-            "force": True, "searchlan": False,
-        })
 
     @requires_version("v3", feature="devices")
     def test_linked_folder_preserves_existing_local_directory(self):

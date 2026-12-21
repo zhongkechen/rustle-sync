@@ -2,6 +2,13 @@
 
 """Exercise the owner-facing lifecycle of ordinary advanced invitations."""
 
+from contextlib import contextmanager
+import json
+from pathlib import Path
+from select import select
+import subprocess
+import sys
+
 from client_adapters import LOOPBACK
 from disk_contract import data, decode
 from fixtures import DaemonTestCase
@@ -9,9 +16,35 @@ from profiles import requires_version
 from sync_scenarios import wait_for
 
 
+@contextmanager
+def invitation_peer(role):
+    # Keep the wire implementation in a separate process. Exchange fixture
+    # tokens only on private pipes, never on the command line or in reports.
+    script = Path(__file__).with_name("invitation_peer.py")
+    with subprocess.Popen([sys.executable, "-u", str(script), role],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+        def exchange(message):
+            print(json.dumps(message), file=peer.stdin, flush=True)
+            if not select([peer.stdout], [], [], 15)[0]:
+                raise TimeoutError("No reply from invitation fixture")
+            line = peer.stdout.readline()
+            if not line:
+                raise RuntimeError("Invitation fixture exited before its reply")
+            return json.loads(line)
+
+        try:
+            yield exchange
+            peer.stdin.close()
+            if peer.wait(timeout=15):
+                raise AssertionError("Invitation fixture failed")
+        finally:
+            if peer.poll() is None:
+                peer.kill()
+
+
 class InvitationLifecycleTests(DaemonTestCase):
     @requires_version("v3", feature="advanced")
-    def test_advanced_invitation_expiry_and_revocation_survive_handoff(self):
+    def test_advanced_invitation_expiry_and_revocation_survive_restart(self):
         owner = self.start_node("lifecycle-owner")
         fid = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
         route = f"advanced/{fid}/invites"
@@ -42,15 +75,12 @@ class InvitationLifecycleTests(DaemonTestCase):
         self.assertIn(wire_route, persisted[b"invites"])
         self.assertNotEqual(public_id, wire_route)
         self.assertNotEqual(public_id, persisted[b"invites"][wire_route])
-        owner.command = self.peer_cli_command or self.command
         owner.start(10)
         self.assertEqual(active(), {retained["id"]: retained["expires_at"]})
 
-        applicant = self.start_node("lifecycle-applicant")
-        joined = applicant.http("POST", "advanced", {
-            "path": str(applicant.share), "invite": retained["invite"],
-            "address": f"{LOOPBACK}:{owner.peer_port}",
-        })["id"]
+        applicant = self.start_node("lifecycle-applicant", command=self.peer_command)
+        applicant.control("advanced_join", invite=retained["invite"],
+                          peer_host=LOOPBACK, remote_port=owner.peer_port)
         requests_route = f"advanced/{fid}/requests"
         wait_for("ordinary request using the active invitation", 20,
                  lambda: owner.http("GET", requests_route)["requests"])
@@ -58,8 +88,59 @@ class InvitationLifecycleTests(DaemonTestCase):
         owner.http("POST", f"advanced/{fid}/members", {
             "member": request["id"], "action": "approve", "role": "read",
         })
-        wait_for("ordinary member approval", 20,
-                 lambda: applicant.http("GET", f"advanced/{joined}")["role"] == "read")
+
+        def publish(name, payload):
+            (owner.share / name).write_bytes(payload)
+            received = applicant.share / name
+            wait_for(f"owner serves approved member: {name}", 20,
+                     lambda: received.is_file() and received.read_bytes() == payload)
+
+        publish("before-revocation.dat", b"approved member before invitation revocation")
         owner.http("DELETE", f"{route}/{retained['id']}")
         self.assertEqual(active(), {})
-        self.assertEqual(applicant.http("GET", f"advanced/{joined}")["role"], "read")
+        publish("after-revocation.dat", b"approved member after invitation revocation")
+
+    @requires_version("v3", feature="advanced", peer_fixture="legacy invitation applicant")
+    def test_owner_redelivers_denial_on_new_substream(self):
+        self.check_denial_retry(verify_signature=False)
+
+    @requires_version("rustle", feature="advanced", peer_fixture="signed denial verifier")
+    def test_owner_redelivers_signed_denial_on_new_substream(self):
+        self.check_denial_retry(verify_signature=True)
+
+    def check_denial_retry(self, *, verify_signature):
+        owner = self.start_node("retry-owner")
+        folder = owner.control("advanced_create")["id"]
+
+        def invite():
+            return owner.control("advanced_invite", id=folder, role="read", require_approval=True)["invite"]
+
+        with invitation_peer("applicant") as exchange:
+            first, barrier = exchange([owner.peer_port, invite(), verify_signature])
+            owner.control("advanced_set_member", id=folder, member=first, action="deny")
+            self.assertEqual(exchange("retry"), "rejected")
+            self.assertEqual([r["id"] for r in owner.control("advanced_pending", id=folder)["requests"]],
+                             [barrier])
+            self.assertEqual(exchange(invite()), "closed")
+
+    @requires_version("v3", feature="advanced", peer_fixture="legacy invitation owner")
+    def test_legacy_unsigned_refusal_survives_offline_restart(self):
+        target = self.start_node("legacy-denial-applicant")
+        with invitation_peer("owner") as exchange:
+            invitation, address = exchange("listen")
+            fid = target.http("POST", "advanced", {
+                "path": str(target.share), "invite": invitation, "address": address,
+            })["id"]
+            self.assertEqual(exchange("confirm"), "rejected")
+            wait_for("legacy refusal consumed by the target", 20,
+                     lambda: target.http("GET", f"advanced/{fid}")["role"] == "denied")
+
+        target.stop()
+        [(raw,)] = data(target, "SELECT data FROM advanced_shares WHERE folder = ?", (fid,))
+        persisted = decode(raw)
+        self.assertEqual(persisted[b"denied"], 1)
+        self.assertEqual(persisted[b"invite"], b"")
+        self.assertNotIn(b"access", persisted)
+        target.start(10)
+        self.assertEqual(target.http("GET", f"advanced/{fid}")["role"], "denied")
+        self.assertFalse(list(target.share.iterdir()))

@@ -16,10 +16,21 @@ use crate::crypto::{path_value, random, read_path, RelativePath};
 use crate::daemon::sqlite_store::{ArchiveRow, SqliteStore};
 
 use super::{
-    display_path, missing_parent, now, stamp, visible_name, EntryMeta, Folder, OpenDirectory, Stamp,
+    display_path, missing_parent, now, stamp, visible_name, EntryMeta, Folder, IgnoreRules,
+    OpenDirectory, Stamp,
 };
 
 const INDEX: &[u8] = b".rustle-sync-versions";
+
+#[derive(Debug)]
+pub(crate) struct ArchiveDestinationExcluded;
+
+impl std::fmt::Display for ArchiveDestinationExcluded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The destination is excluded from synchronization")
+    }
+}
+impl std::error::Error for ArchiveDestinationExcluded {}
 
 struct Item {
     id: String,
@@ -505,6 +516,12 @@ impl Folder {
             stamp(&source.metadata()?) == item.stamp,
             "archived file changed"
         );
+        // Check the same current rules used by scanning and receiving, before
+        // creating destination parents or a temporary file.
+        let root = OpenDirectory::root(&self.root)?;
+        if IgnoreRules::read(&root)?.excludes(&item.path) {
+            return Err(ArchiveDestinationExcluded.into());
+        }
         let (parent, name) = self.parent(&item.path, true)?;
         let initial = parent.status(name)?;
         ensure!(

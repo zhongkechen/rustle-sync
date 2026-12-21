@@ -11,6 +11,8 @@ import tempfile
 import time
 from typing import Callable, Protocol
 
+from wait_policy import wait_limit
+
 
 class Endpoint(Protocol):
     role: str
@@ -29,6 +31,7 @@ def progress(message):
 
 
 def wait_for(description, timeout, check):
+    timeout = wait_limit(timeout)
     progress(f"WAIT {description} (timeout={timeout}s)")
     deadline = time.monotonic() + timeout
     while not check():
@@ -36,6 +39,18 @@ def wait_for(description, timeout, check):
             raise RuntimeError(f"Timed out waiting for {description}")
         time.sleep(0.1)
     progress(f"READY {description}")
+
+
+def observe_for(description, seconds, check):
+    """Check an invariant throughout a quiet window, rather than for readiness."""
+    progress(f"OBSERVE {description} (quiet-time={seconds}s)")
+    deadline = time.monotonic() + seconds
+    while True:
+        check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 0.1))
 
 
 def write(endpoint, name, payload, *, mtime=None):
@@ -113,13 +128,29 @@ def run_read_write(target: Endpoint, peer: Endpoint, *, creator: str, timeout: f
 def run_read_only(target: Endpoint, peer: Endpoint, *, reader: str, timeout: float, quiet_time: float = 5,
                   report_initial: Callable[[bool], None] | None = None,
                   rescan_reader: Callable[[], None] | None = None):
-    """Read-only receives owner updates but cannot publish local changes."""
+    """Check the selected target as either the owner or the read-only client."""
     if reader not in {"target", "peer"}:
         raise ValueError("Unknown reader role")
     receiver, owner = (target, peer) if reader == "target" else (peer, target)
     path = "nested/只读.bin"
     payload = bytes(range(256)) * 8193
     _first_delivery(owner, receiver, path, payload, timeout, report_initial)
+
+    if reader == "peer":
+        # With a compliant read-only peer no write is necessarily sent. Check
+        # the owner's outbound behavior, not server-side rejection of a write.
+        replacement = b"replacement from the target owner\n"
+        write(owner, path, replacement)
+        _expect_file(receiver, owner, path, replacement, timeout)
+        (owner.share / path).unlink()
+
+        def deleted_at_peer():
+            owner.alive()
+            receiver.alive()
+            return not (receiver.share / path).exists()
+
+        wait_for("owner deletion to reach the read-only peer", timeout, deleted_at_peer)
+        return
 
     deleted = "nested/read-only-delete.txt"
     control = "owner-control.txt"

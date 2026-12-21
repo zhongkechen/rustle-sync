@@ -15,13 +15,13 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::management_http::{ConnectionLimits, Header, Method, Request, Response, Server};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::crypto::{random, read_path, sha1, ShareKey};
-use crate::folder::{display_path, visible_name, Folder, Preferences};
+use crate::folder::{display_path, visible_name, ArchiveDestinationExcluded, Folder, Preferences};
 use crate::lan::Lan;
 use crate::peer::Session;
 use crate::rate::Rates;
@@ -82,6 +82,7 @@ pub struct Options {
     pub http: Option<String>,
     pub link_url: Option<String>,
     pub interval: Option<f64>,
+    pub max_parallel_peers: Option<usize>,
     pub verbose: bool,
 }
 
@@ -101,6 +102,8 @@ struct Config {
     enable_ipv6: Option<bool>,
     network_check_interval: Option<f64>,
     sync_extended_attributes: Option<bool>,
+    #[serde(default)]
+    posix_fs_acl_mode: u8,
     ignore_symlinks: Option<bool>,
     enable_file_system_notifications: Option<bool>,
     shared_folders: Option<Vec<StartupFolder>>,
@@ -323,6 +326,7 @@ fn open_registration(
     peer: PeerId,
     extended: bool,
     prefs: Preferences,
+    posix_fs_acl_mode: u8,
 ) -> Result<Folder> {
     let root = registration.path.clone();
     let id = registration
@@ -340,6 +344,13 @@ fn open_registration(
             id: id.clone(),
         },
     )
+    .map(|folder| {
+        folder.with_posix_acl_mode(if registration.user_share() {
+            posix_fs_acl_mode
+        } else {
+            0
+        })
+    })
 }
 
 struct Node {
@@ -367,6 +378,7 @@ struct Node {
     direct_upgrade_interval: Duration,
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
+    lan_discovered_peers: Mutex<Discovered>,
     peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
     sync_max_time_diff: u64,
@@ -387,6 +399,7 @@ struct Node {
     incoming: AtomicUsize,
     extended_attributes: bool,
     ignore_symlinks: bool,
+    posix_fs_acl_mode: u8,
     rates: Arc<Rates>,
     verbose: bool,
 }
@@ -413,7 +426,38 @@ type ContactKey = (String, String, bool);
 #[derive(Default)]
 struct Contacts {
     active: HashSet<ContactKey>,
-    started: HashMap<ContactKey, Instant>,
+    started: HashMap<ContactKey, ContactAttempt>,
+}
+
+struct ContactAttempt {
+    started: Instant,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl ContactAttempt {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            failures: 0,
+            retry_at: None,
+        }
+    }
+
+    fn finish(&mut self, now: Instant, succeeded: bool) {
+        if succeeded {
+            self.failures = 0;
+            self.retry_at = None;
+        } else {
+            self.failures = (self.failures + 1).min(6);
+            // Match the existing Python direct-contact retry range.
+            self.retry_at = Some(now + Duration::from_secs((1u64 << self.failures).min(60)));
+        }
+    }
+
+    fn waiting(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|retry_at| now < retry_at)
+    }
 }
 
 struct Contact<'a> {
@@ -446,6 +490,7 @@ impl Node {
         sync_interval: Duration,
         utp: Option<Arc<utp::Endpoint>>,
     ) -> Result<Self> {
+        let posix_fs_acl_mode = config.posix_fs_acl_mode;
         let compression = CompressionConfig {
             enabled: config.tunnel_compress_stream.unwrap_or_default(),
             threshold: config.tunnel_compress_delay_size.unwrap_or(102400),
@@ -477,6 +522,7 @@ impl Node {
                 persisted.peer,
                 extended_attributes && registration.user_share(),
                 prefs,
+                posix_fs_acl_mode,
             )?;
             folders.insert(id.clone(), Arc::new(folder));
         }
@@ -486,14 +532,15 @@ impl Node {
             "invalid transfer lifetime"
         );
         let rates = Rates::new(effective.download, effective.upload)?;
-        let advanced = advanced::Shares::load(&storage, persisted.peer, extended_attributes)?;
+        let advanced = advanced::Shares::load(
+            &storage,
+            persisted.peer,
+            extended_attributes,
+            posix_fs_acl_mode,
+        )?;
         let utp_tunnels = Protocols::allows(config.tunnel_protocols.as_ref(), "utp");
         let utp_tracker = Protocols::allows(config.tracker_protocols.as_ref(), "utp");
-        let max_parallel_peers = config.max_parallel_peers.unwrap_or(1);
-        ensure!(
-            (1..=16).contains(&max_parallel_peers),
-            "max_parallel_peers must be between 1 and 16"
-        );
+        let max_parallel_peers = outbound_peer_limit(config.max_parallel_peers)?;
         let relay_fallback = config.relay_fallback_delay.unwrap_or(5.0);
         let direct_upgrade = config.direct_upgrade_interval.unwrap_or(10.0);
         ensure!(
@@ -537,6 +584,7 @@ impl Node {
             direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
+            lan_discovered_peers: Mutex::new(Discovered::new()),
             peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
             relay_clients: Mutex::new(Vec::new()),
@@ -566,6 +614,7 @@ impl Node {
             incoming: AtomicUsize::new(0),
             extended_attributes,
             ignore_symlinks: config.ignore_symlinks.unwrap_or(false),
+            posix_fs_acl_mode,
             rates: Arc::new(rates),
             verbose: options.verbose || std::env::var_os("RUSTLE_SYNC_DEBUG").is_some(),
         })
@@ -647,6 +696,9 @@ impl Node {
             !self.advanced.lock().unwrap().overlaps(&root),
             "folder overlaps an advanced share"
         );
+        if !input.force && fs::read_dir(&root)?.next().transpose()?.is_some() {
+            return Err(NonemptyDirectory(if key.signer.is_some() { 105 } else { 106 }).into());
+        }
         let previous = state
             .persisted
             .folders
@@ -693,6 +745,7 @@ impl Node {
             self.peer,
             self.extended_attributes,
             prefs,
+            self.posix_fs_acl_mode,
         )?);
         let mut next = state.persisted.clone();
         next.folders.insert(id.clone(), entry);
@@ -728,6 +781,8 @@ impl Node {
                 encrypted: None,
                 name: None,
                 selective: share.selective_sync,
+                // Explicit startup configuration intentionally registers existing data.
+                force: true,
                 prefs: json!({
                     "searchlan": share.search_lan.unwrap_or(self.folder_defaults.searchlan),
                     "searchdht": share.use_dht.unwrap_or(self.folder_defaults.searchdht),
@@ -779,7 +834,11 @@ impl Node {
         });
     }
 
-    fn accept(&self, mut stream: Stream, expected: Option<PeerId>) -> Result<()> {
+    fn accept(self: &Arc<Self>, mut stream: Stream, expected: Option<PeerId>) -> Result<()> {
+        if stream.standard_tls_opening()? {
+            ensure!(expected.is_none(), "standard TLS-PSK requires direct TCP");
+            return self.accept_standard_tls(stream.into_tcp()?);
+        }
         let prefix = stream.prefix()?;
         if prefix != *b"RESS" {
             ensure!(expected.is_none(), "advanced shares require direct TCP");
@@ -819,6 +878,125 @@ impl Node {
         let Some(folder) = selected else {
             return self.serve_invitation(tunnel);
         };
+        self.configure_tunnel(&mut tunnel);
+        self.sync_session(tunnel, folder, true)
+    }
+
+    fn standard_psk_folder(&self, share: &[u8]) -> Option<Arc<Folder>> {
+        if self.paused.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.registered.lock().unwrap();
+        let id = hex::encode(share);
+        if !state
+            .persisted
+            .folders
+            .get(&id)
+            .is_some_and(Registration::user_share)
+        {
+            return None;
+        }
+        state
+            .folders
+            .get(&id)
+            .filter(|folder| folder.running() && matches!(folder.key.kind, b'A' | b'B'))
+            .cloned()
+    }
+
+    fn accept_standard_tls(self: &Arc<Self>, socket: TcpStream) -> Result<()> {
+        use data_encoding::BASE32_NOPAD;
+        use openssl::dh::Dh;
+        use openssl::ssl::{
+            ErrorCode, Ssl, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
+            SslStream, SslVersion,
+        };
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let mut context = SslContextBuilder::new(SslMethod::tls_server())?;
+        context.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        context.set_max_proto_version(Some(SslVersion::TLS1_2))?;
+        context.set_cipher_list("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")?;
+        let params = Dh::params_from_pem(include_bytes!("ffdhe2048.pem"))?;
+        context.set_tmp_dh(&params)?;
+        context.set_options(SslOptions::NO_TICKET | SslOptions::NO_RENEGOTIATION);
+        context.set_session_cache_mode(SslSessionCacheMode::OFF);
+        let selected = Arc::new(Mutex::new(None::<Arc<Folder>>));
+        let result = Arc::clone(&selected);
+        let node = Arc::clone(self);
+        context.set_psk_server_callback(move |_, identity, psk| {
+            let mut selected = result.lock().unwrap();
+            *selected = None;
+            let Some(identity) = identity.filter(|identity| identity.len() == 32) else {
+                return Ok(0);
+            };
+            let Ok(share) = BASE32_NOPAD.decode(identity) else {
+                return Ok(0);
+            };
+            if BASE32_NOPAD.encode(&share).as_bytes() != identity {
+                return Ok(0);
+            }
+            let Some(folder) = node.standard_psk_folder(&share) else {
+                return Ok(0);
+            };
+            let password = &folder.key.password;
+            if password.len() != 20 || psk.len() < password.len() {
+                return Ok(0);
+            }
+            psk[..password.len()].copy_from_slice(password);
+            *selected = Some(Arc::clone(&folder));
+            Ok(password.len())
+        });
+        // OpenSSL's blocking read timeout is per operation; enforce one
+        // monotonic deadline even if a ClientHello is split across TCP reads.
+        socket.set_nonblocking(true)?;
+        let mut tls = SslStream::new(Ssl::new(&context.build())?, socket)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            ensure!(
+                Instant::now() < deadline
+                    && !self.stopping.load(Ordering::Acquire)
+                    && !self.paused.load(Ordering::Acquire),
+                "standard TLS-PSK handshake interrupted"
+            );
+            let flags = match tls.accept() {
+                Ok(()) => break,
+                Err(error) if error.code() == ErrorCode::WANT_READ => PollFlags::IN,
+                Err(error) if error.code() == ErrorCode::WANT_WRITE => PollFlags::OUT,
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "standard TLS-PSK authentication failed: {error}"
+                    ))
+                }
+            };
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1));
+            let timeout = Timespec::try_from(remaining)?;
+            let mut fds = [PollFd::new(tls.get_ref(), flags)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        tls.get_ref().set_nonblocking(false)?;
+        let folder = selected
+            .lock()
+            .unwrap()
+            .take()
+            .context("standard TLS-PSK identity unavailable")?;
+        ensure!(
+            self.standard_psk_folder(&folder.key.share)
+                .is_some_and(|active| Arc::ptr_eq(&active, &folder)),
+            "standard TLS-PSK share unavailable"
+        );
+        let mut tunnel = Tunnel::accept_standard_tls(tls, self.peer, &folder.key.share)?;
+        ensure!(
+            self.standard_psk_folder(&folder.key.share)
+                .is_some_and(|active| Arc::ptr_eq(&active, &folder)),
+            "standard TLS-PSK share unavailable"
+        );
         self.configure_tunnel(&mut tunnel);
         self.sync_session(tunnel, folder, true)
     }
@@ -867,7 +1045,7 @@ impl Node {
         let mut cleanup = std::time::Instant::now();
         let mut next = cleanup;
         let mut roots = BTreeSet::new();
-        let mut changed = false;
+        let mut changed: Option<Option<BTreeSet<PathBuf>>> = None;
         let mut watcher = notifications.then(watch::Watch::new).flatten();
         while !self.stopping.load(Ordering::Acquire) {
             if !self.paused.load(Ordering::Acquire) {
@@ -890,9 +1068,21 @@ impl Node {
                 if let Some(watcher) = &mut watcher {
                     watcher.refresh(active.clone());
                 }
-                if changed || active != roots || std::time::Instant::now() >= next {
-                    let expire = std::time::Instant::now() >= cleanup;
+                let roots_changed = active != roots;
+                let full = roots_changed
+                    || std::time::Instant::now() >= next
+                    || matches!(changed, Some(None));
+                if full || changed.is_some() {
+                    let expire = full && std::time::Instant::now() >= cleanup;
                     for folder in folders {
+                        if !full
+                            && !changed
+                                .as_ref()
+                                .and_then(Option::as_ref)
+                                .is_some_and(|paths| paths.contains(&folder.root))
+                        {
+                            continue;
+                        }
                         let scan = folder.scan();
                         let suspect_root = scan
                             .as_ref()
@@ -914,11 +1104,13 @@ impl Node {
                             self.log(folder.expire_archive(retention));
                         }
                     }
-                    if changed || active != roots {
+                    if changed.is_some() || roots_changed {
                         self.wake_sync();
                     }
                     roots = active;
-                    next = std::time::Instant::now() + interval;
+                    if full {
+                        next = std::time::Instant::now() + interval;
+                    }
                     if expire {
                         cleanup = std::time::Instant::now() + Duration::from_secs(3600);
                     }
@@ -929,13 +1121,13 @@ impl Node {
                 .clamp(Duration::from_millis(50), Duration::from_millis(500));
             changed = if let Some(watcher) = &mut watcher {
                 let changed = watcher.wait(delay);
-                if changed {
+                if changed.is_some() {
                     thread::sleep(Duration::from_millis(50));
                 }
                 changed
             } else {
                 thread::sleep(delay);
-                false
+                None
             };
         }
     }
@@ -987,12 +1179,19 @@ impl Node {
         {
             let mut attempts = self.contacts.lock().unwrap();
             if attempts.started.len() >= 8192 {
-                attempts.started.retain(|key, started| {
+                let Contacts { active, started } = &mut *attempts;
+                started.retain(|key, attempt| {
                     state.folders.contains_key(&key.0)
-                        && started.elapsed() < Duration::from_secs(600)
+                        && attempt.started.elapsed() < Duration::from_secs(600)
+                        || active.contains(key)
                 });
             }
-            candidates.sort_by_cached_key(|contact| attempts.started.get(&contact.key()).copied());
+            candidates.sort_by_cached_key(|contact| {
+                attempts
+                    .started
+                    .get(&contact.key())
+                    .map(|attempt| attempt.started)
+            });
         }
         for candidate in candidates {
             self.start_contact_using(candidate);
@@ -1033,6 +1232,7 @@ impl Node {
         if state.persisted.folders.get(&id).is_some_and(|entry| {
             !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
         }) {
+            self.observe_lan_peer(&id, remote, address);
             self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
         }
     }
@@ -1058,13 +1258,18 @@ impl Node {
         let key = candidate.key();
         let (active, relaying, _) = self.contact_status(candidate.folder, candidate.peer);
         let mut contacts = self.contacts.lock().unwrap();
-        if active
-            && (!relaying
-                || contacts
-                    .started
-                    .get(&key)
-                    .is_some_and(|started| started.elapsed() < self.direct_upgrade_interval))
-        {
+        let now = Instant::now();
+        let attempt = contacts.started.get(&key);
+        let defer = if active {
+            // Keep direct upgrades on their configured cadence while a relay
+            // session is already serving the peer.
+            !relaying
+                || attempt
+                    .is_some_and(|a| now.duration_since(a.started) < self.direct_upgrade_interval)
+        } else {
+            attempt.is_some_and(|a| a.waiting(now))
+        };
+        if defer {
             return;
         }
         if contacts.active.len() >= MAX_CONNECTIONS
@@ -1078,7 +1283,11 @@ impl Node {
         {
             return;
         }
-        contacts.started.insert(key.clone(), Instant::now());
+        contacts
+            .started
+            .entry(key.clone())
+            .or_insert_with(|| ContactAttempt::new(now))
+            .started = now;
         let folder = Arc::clone(candidate.folder);
         let Contact {
             host,
@@ -1090,7 +1299,13 @@ impl Node {
         let node = Arc::clone(self);
         thread::spawn(move || {
             let result = node.connect(host, folder, peer, utp_only, tracker_seen);
-            node.contacts.lock().unwrap().active.remove(&key);
+            {
+                let mut contacts = node.contacts.lock().unwrap();
+                contacts.active.remove(&key);
+                if let Some(attempt) = contacts.started.get_mut(&key) {
+                    attempt.finish(Instant::now(), matches!(&result, Ok(true)));
+                }
+            }
             if let Err(error) = &result {
                 let local = node
                     .registered
@@ -1105,7 +1320,7 @@ impl Node {
                     node.diagnostics.observe_folder_error(id, Some(error));
                 }
             }
-            node.log(result);
+            node.log(result.map(|_| ()));
         });
     }
 
@@ -1133,14 +1348,16 @@ impl Node {
         expected: Option<PeerId>,
         utp_only: bool,
         tracker_seen: Option<Instant>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
                     if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
                     {
                         match self.connect_tunnel(stream.into(), &folder, expected) {
-                            Ok(tunnel) => return self.sync_session(tunnel, folder, false),
+                            Ok(tunnel) => {
+                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                            }
                             Err(error) => self.log(Err(error)),
                         }
                     }
@@ -1156,7 +1373,9 @@ impl Node {
                 for address in addresses {
                     if let Ok(stream) = endpoint.connect(address) {
                         match self.connect_tunnel(Stream::Utp(stream, address), &folder, expected) {
-                            Ok(tunnel) => return self.sync_session(tunnel, folder, false),
+                            Ok(tunnel) => {
+                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                            }
                             Err(error) => self.log(Err(error)),
                         }
                     }
@@ -1177,7 +1396,7 @@ impl Node {
             for client in clients {
                 if let Ok(stream) = client.connect(remote) {
                     let tunnel = self.connect_tunnel(stream, &folder, expected)?;
-                    return self.sync_session(tunnel, folder, false);
+                    return self.sync_session(tunnel, folder, false).map(|()| true);
                 }
             }
         }
@@ -1202,7 +1421,7 @@ impl Node {
                 self.diagnostics.observe_folder_error(id, Some(&error));
             }
         }
-        Ok(())
+        Ok(active)
     }
 
     fn connect_tunnel(
@@ -1354,8 +1573,21 @@ struct AddFolder {
     name: Option<String>,
     #[serde(rename = "selectivesync", alias = "selective_sync")]
     selective: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_force")]
+    force: bool,
     #[serde(flatten)]
     prefs: Value,
+}
+
+fn deserialize_force<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    match Value::deserialize(deserializer)? {
+        Value::Bool(value) => Ok(value),
+        Value::String(value) if matches!(value.as_str(), "true" | "1") => Ok(true),
+        Value::String(value) if matches!(value.as_str(), "false" | "0") => Ok(false),
+        Value::Number(value) if value.as_f64() == Some(1.0) => Ok(true),
+        Value::Number(value) if value.as_f64() == Some(0.0) => Ok(false),
+        _ => Err(serde::de::Error::custom("Expected a boolean")),
+    }
 }
 
 fn key_view(key: &ShareKey) -> Value {
@@ -1460,6 +1692,15 @@ struct NotFound;
 struct Forbidden;
 #[derive(Debug)]
 struct RequestError(u16, &'static str);
+
+#[derive(Debug)]
+struct NonemptyDirectory(u16);
+impl std::fmt::Display for NonemptyDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The shared directory is not empty")
+    }
+}
+impl std::error::Error for NonemptyDirectory {}
 impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.1)
@@ -1480,18 +1721,12 @@ impl std::fmt::Display for NotFound {
 impl std::error::Error for NotFound {}
 
 const MANAGEMENT_WORKERS: usize = 16;
-const MANAGEMENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn management_listener(address: SocketAddr) -> io::Result<TcpListener> {
-    use rustix::net::sockopt::{set_socket_timeout, Timeout};
-
-    let listener = TcpListener::bind(address)?;
-    // Linux inherits the write timeout on accepted sockets. Do not set a
-    // read timeout on the listener: it would also time out an idle accept(),
-    // which tiny_http treats as a terminal listener error.
-    set_socket_timeout(&listener, Timeout::Send, Some(MANAGEMENT_WRITE_TIMEOUT))?;
-    Ok(listener)
-}
+const MANAGEMENT_CONNECTION_LIMITS: ConnectionLimits = ConnectionLimits {
+    read: Duration::from_secs(5),
+    write: Duration::from_secs(5),
+    handshake: Duration::from_secs(5),
+    connections: 64,
+};
 
 fn claim_slot(counter: &AtomicUsize, limit: usize) -> bool {
     let mut count = counter.load(Ordering::Acquire);
@@ -1825,6 +2060,7 @@ fn transition_mount(
                 node.peer,
                 node.extended_attributes,
                 next.prefs.clone(),
+                node.posix_fs_acl_mode,
             )?;
             folder.reset_local_observations();
             Some(Arc::new(folder))
@@ -1952,10 +2188,11 @@ fn folder_peer_response(
     registration: &Registration,
     peer: &[&str],
 ) -> Result<Value> {
-    let statuses = node.peer_statuses(
-        &key.share,
-        registration.disconnected || registration.prefs.paused,
-    );
+    let unavailable = registration.disconnected || registration.prefs.paused;
+    let mut statuses = node.peer_statuses(&key.share, unavailable);
+    if !unavailable && !node.paused.load(Ordering::Acquire) {
+        node.extend_candidate_roster(&hex::encode(&key.share), &registration.prefs, &mut statuses);
+    }
     match peer {
         [] => Ok(json!({"peers": statuses})),
         [id] => statuses
@@ -2207,7 +2444,14 @@ fn folder_request(
                 .get("replace")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Ok(json!({"id": version, "path": folder.restore(version, replace)?}))
+            let path = folder.restore(version, replace).map_err(|error| {
+                if error.is::<ArchiveDestinationExcluded>() {
+                    RequestError(409, "The destination is excluded from synchronization").into()
+                } else {
+                    error
+                }
+            })?;
+            Ok(json!({"id": version, "path": path}))
         }
         _ => Err(NotFound.into()),
     }
@@ -2283,7 +2527,13 @@ fn decode_query(value: &str) -> Result<Vec<u8>> {
 fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(path) => {
-            Ok(serde_json::from_value(read_config(path)?).context("invalid daemon config")?)
+            let config: Config =
+                serde_json::from_value(read_config(path)?).context("invalid daemon config")?;
+            ensure!(
+                config.posix_fs_acl_mode <= 2,
+                "posix_fs_acl_mode must be an integer from 0 to 2"
+            );
+            Ok(config)
         }
         None => Ok(Config::default()),
     }
@@ -2331,8 +2581,18 @@ fn read_config(path: &Path) -> Result<Value> {
 }
 
 /// Run the daemon until the process is stopped.
+fn outbound_peer_limit(configured: Option<usize>) -> Result<usize> {
+    let limit = configured.unwrap_or(10);
+    ensure!(
+        (1..=16).contains(&limit),
+        "max_parallel_peers must be an integer from 1 to 16"
+    );
+    Ok(limit)
+}
+
 pub fn serve(options: Options) -> Result<()> {
-    let config = load_config(options.config.as_deref())?;
+    let mut config = load_config(options.config.as_deref())?;
+    config.max_parallel_peers = options.max_parallel_peers.or(config.max_parallel_peers);
     let storage = options
         .storage
         .clone()
@@ -2403,7 +2663,7 @@ pub fn serve(options: Options) -> Result<()> {
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
     );
-    let listener = management_listener(address).context("cannot bind management listener")?;
+    let listener = TcpListener::bind(address).context("cannot bind management listener")?;
     let tls = if auth.config.force_https {
         let certificate = fs::read(
             auth.config
@@ -2417,15 +2677,16 @@ pub fn serve(options: Options) -> Result<()> {
                 .as_ref()
                 .context("HTTPS requires ssl_private_key")?,
         )?;
-        Some(tiny_http::SslConfig {
+        Some(crate::management_http::SslConfig {
             certificate,
             private_key,
         })
     } else {
         None
     };
-    let server = Server::from_listener(listener, tls)
-        .map_err(|error| anyhow!("cannot start management listener: {error}"))?;
+    let server =
+        Server::from_listener_with_limits(listener, tls, Some(MANAGEMENT_CONNECTION_LIMITS))
+            .map_err(|error| anyhow!("cannot start management listener: {error}"))?;
     let peer_endpoint = peer.local_addr()?;
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
@@ -2688,7 +2949,7 @@ pub fn serve(options: Options) -> Result<()> {
             break Ok(());
         }
         // Apply backpressure before taking a request: dropping or replying to
-        // a tiny_http request can itself perform socket I/O.
+        // an HTTP request can itself perform socket I/O.
         let Some(slot) = ManagementSlot::claim(&in_flight) else {
             thread::sleep(Duration::from_millis(25));
             continue;
@@ -2767,7 +3028,29 @@ fn route_snapshot() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
-    use std::io::Write;
+
+    #[test]
+    fn posix_owner_mapping_requires_explicit_integer_mode() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("config.json");
+        assert_eq!(load_config(None)?.posix_fs_acl_mode, 0);
+        for value in [
+            json!(true),
+            json!(1.0),
+            json!("2"),
+            json!(null),
+            json!(-1),
+            json!(3),
+        ] {
+            fs::write(&path, json!({"posix_fs_acl_mode":value}).to_string())?;
+            assert!(load_config(Some(&path)).is_err());
+        }
+        for mode in 0..=2 {
+            fs::write(&path, json!({"posix_fs_acl_mode":mode}).to_string())?;
+            assert_eq!(load_config(Some(&path))?.posix_fs_acl_mode, mode);
+        }
+        Ok(())
+    }
 
     #[test]
     fn application_slots_are_bounded_and_reusable() {
@@ -2781,64 +3064,33 @@ mod management_io_tests {
     }
 
     #[test]
-    fn accepted_plaintext_and_tls_stream_timeout_policy() -> Result<()> {
-        use openssl::{
-            asn1::Asn1Time,
-            hash::MessageDigest,
-            pkey::PKey,
-            rsa::Rsa,
-            ssl::{SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
-            x509::{X509NameBuilder, X509},
-        };
-        let check = |socket: &TcpStream| -> io::Result<()> {
-            assert_eq!(socket.read_timeout()?, None);
-            // Darwin does not inherit SO_SNDTIMEO on accept. Keep covering
-            // its plaintext and TLS paths without asserting the Linux policy.
-            #[cfg(target_os = "linux")]
-            assert_eq!(socket.write_timeout()?, Some(MANAGEMENT_WRITE_TIMEOUT));
-            Ok(())
-        };
-        let plain = management_listener("127.0.0.1:0".parse()?)?;
-        let _client = TcpStream::connect(plain.local_addr()?)?;
-        check(&plain.accept()?.0)?;
+    fn failed_contacts_back_off_from_completion_and_success_resets() {
+        let mut now = Instant::now();
+        let mut attempt = ContactAttempt::new(now);
+        assert!(!attempt.waiting(now));
+        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+            // A connection may take longer than its retry delay; wait after
+            // completion rather than spending the interval in the handshake.
+            now += Duration::from_secs(70);
+            attempt.finish(now, false);
+            let due = now + Duration::from_secs(seconds);
+            assert!(attempt.waiting(due - Duration::from_millis(1)));
+            assert!(!attempt.waiting(due));
+            now = due;
+        }
+        attempt.finish(now, true);
+        assert!(!attempt.waiting(now));
+        attempt.finish(now, false);
+        assert_eq!(attempt.retry_at, Some(now + Duration::from_secs(2)));
+    }
 
-        let key = PKey::from_rsa(Rsa::generate(2048)?)?;
-        let mut name = X509NameBuilder::new()?;
-        name.append_entry_by_text("CN", "localhost")?;
-        let name = name.build();
-        let mut certificate = X509::builder()?;
-        certificate.set_version(2)?;
-        certificate.set_subject_name(&name)?;
-        certificate.set_issuer_name(&name)?;
-        certificate.set_pubkey(&key)?;
-        let start = Asn1Time::days_from_now(0)?;
-        let end = Asn1Time::days_from_now(1)?;
-        certificate.set_not_before(&start)?;
-        certificate.set_not_after(&end)?;
-        certificate.sign(&key, MessageDigest::sha256())?;
-        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())?;
-        acceptor.set_certificate(&certificate.build())?;
-        acceptor.set_private_key(&key)?;
-        let acceptor = acceptor.build();
-
-        let secure = management_listener("127.0.0.1:0".parse()?)?;
-        let local = secure.local_addr()?;
-        let server = thread::spawn(move || -> Result<()> {
-            let (socket, _) = secure.accept()?;
-            let mut tls = acceptor.accept(socket)?;
-            check(tls.get_ref())?;
-            tls.write_all(b"ok")?;
-            Ok(())
-        });
-        let mut connector = SslConnector::builder(SslMethod::tls())?;
-        connector.set_verify(SslVerifyMode::NONE); // isolated, ephemeral certificate fixture
-        let mut tls = connector
-            .build()
-            .connect("localhost", TcpStream::connect(local)?)?;
-        let mut response = [0; 2];
-        tls.read_exact(&mut response)?;
-        assert_eq!(&response, b"ok");
-        server.join().unwrap()?;
+    #[test]
+    fn outbound_peer_limit_defaults_to_ten_and_enforces_the_supported_range() -> Result<()> {
+        assert_eq!(outbound_peer_limit(None)?, 10);
+        assert_eq!(outbound_peer_limit(Some(1))?, 1);
+        assert_eq!(outbound_peer_limit(Some(16))?, 16);
+        assert!(outbound_peer_limit(Some(0)).is_err());
+        assert!(outbound_peer_limit(Some(17)).is_err());
         Ok(())
     }
 

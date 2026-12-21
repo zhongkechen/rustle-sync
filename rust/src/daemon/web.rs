@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::management_http::{Header, Method, Request, Response};
 use anyhow::{ensure, Context, Result};
 use data_encoding::BASE64;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tiny_http::{Header, Method, Request, Response};
 
 use crate::crypto::{random, ShareKey};
 
@@ -621,12 +621,18 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
         }
         "addsyncfolder" => {
             let mut body = preferences(fields);
-            for name in ["path", "secret", "link", "name", "known_hosts"] {
+            for name in ["path", "secret", "link", "name", "known_hosts", "force"] {
                 if let Some(value) = fields.get(name) {
                     body[name] = json!(value);
                 }
             }
-            route(&Method::Post, &["folders"], body)?
+            match route(&Method::Post, &["folders"], body) {
+                Ok(value) => value,
+                Err(error) => match error.downcast_ref::<super::NonemptyDirectory>() {
+                    Some(nonempty) => json!({"error": nonempty.0, "message": nonempty.to_string()}),
+                    None => return Err(error),
+                },
+            }
         }
         "filejobpath" => {
             let data = route(&Method::Get, &["jobs"], json!({}))?;

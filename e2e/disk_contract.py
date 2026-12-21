@@ -2,12 +2,15 @@
 
 """Read the documented v1 format without importing either implementation."""
 
+from base64 import b32decode
 from contextlib import closing
 from hashlib import sha1
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -84,11 +87,33 @@ def decode(payload):
     return value
 
 
-def data(node, query, parameters=()):
+def data(node, query, parameters=(), *, timeout=5):
     path = node.state / "rustle-sync.sqlite3"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (1,)
-        return db.execute(query, parameters).fetchall()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
+        return _checked_rows(db, query, parameters)
+
+
+def _checked_rows(db, query, parameters):
+    assert db.execute("PRAGMA user_version").fetchone() == (1,)
+    return db.execute(query, parameters).fetchall()
+
+
+def stopped_data(node, query, parameters=()):
+    """Inspect a stopped Rustle volume without recovering the original in place."""
+    path = node.state / "rustle-sync.sqlite3"
+    journal = path.with_name(path.name + "-journal")
+    if not journal.is_file():
+        return data(node, query, parameters)
+    # A daemon interrupted during a transaction can leave a hot rollback
+    # journal. Even PRAGMA user_version then requires a writable connection.
+    # The next daemon startup must still see the exact interrupted volume.
+    with TemporaryDirectory() as directory:
+        snapshot = Path(directory) / path.name
+        shutil.copyfile(path, snapshot)
+        shutil.copyfile(journal, snapshot.with_name(journal.name))
+        with closing(sqlite3.connect(snapshot)) as db:
+            db.execute("PRAGMA query_only=ON")
+            return _checked_rows(db, query, parameters)
 
 
 def verify_schema(actual):
@@ -136,3 +161,45 @@ def verify_signed_acl(document, root_der):
                      "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:20"], encode(main))
             digests.append(digest)
         assert document[b"hash"] == sha1(b"".join(digests)).digest()
+
+
+def verify_ab_history(node, folder, read_key, expected):
+    """Validate a stopped selective A/B volume against v1 and the scenario inputs."""
+    db_path = node.state / "rustle-sync.sqlite3"
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA application_id").fetchone() == (0x52534C53,)
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        verify_schema(db)
+        [(public_hex,)] = db.execute("SELECT value FROM settings WHERE name=?", (f"public:{folder}",))
+        rows = db.execute("SELECT path, entry, stamp, info FROM files WHERE folder=? ORDER BY path",
+                          (folder,)).fetchall()
+
+    # The B key binds the public key via the legacy A/B authorization digest.
+    # SHA-1 here verifies the documented compatibility signature, not a new protocol.
+    public = bytes.fromhex(json.loads(public_hex))
+    assert len(public) == 32 and read_key.startswith("B")
+    assert sha1(public).digest() == b32decode(read_key[1:])
+    assert {path for path, *_ in rows} == set(expected)
+
+    with TemporaryDirectory(prefix="disk-history-") as directory:
+        key, digest, signature = (Path(directory) / name for name in ("key.der", "digest", "signature"))
+        # RFC 8410 Ed25519 SubjectPublicKeyInfo header.
+        key.write_bytes(bytes.fromhex("302a300506032b6570032100") + public)
+        for path, raw, stamp, info in rows:
+            entry = decode(raw)
+            main = entry[b"main"]
+            state, size = expected[path]
+            assert main[b"path"] == path.split(b"/") and main[b"type"] == 1
+            assert main[b"state"] == state and main[b"size"] == size
+            assert type(main[b"time"]) is int and main[b"time"] > 0
+            assert type(main[b"otime"]) is int and main[b"otime"] > 0
+            assert isinstance(entry[b"sig"], bytes) and len(entry[b"sig"]) == 64
+            assert stamp is None, "selective entries have no local file fingerprint"
+            if info is not None:
+                assert isinstance(decode(info), dict), "piece metadata is not canonical"
+            digest.write_bytes(sha1(encode(main)).digest())
+            signature.write_bytes(entry[b"sig"])
+            openssl(["pkeyutl", "-verify", "-pubin", "-keyform", "DER",
+                     "-inkey", str(key), "-rawin", "-in", str(digest),
+                     "-sigfile", str(signature)], b"")
+    return [(path, raw) for path, raw, _, _ in rows]

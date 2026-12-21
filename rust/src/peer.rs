@@ -25,6 +25,7 @@ const MAX_PACKETS_PER_DISPATCH: usize = 128;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
 const OFFER_PAGE: usize = 128;
+const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OFFER_WINDOW: usize = OFFER_PAGE * 2;
 const MAX_PENDING_OFFERS: usize = FILE_PAGE * 8;
 const MAX_PENDING_OFFER_BYTES: usize = MAX_RECORD * 8;
@@ -258,6 +259,33 @@ impl Session {
 
     pub(crate) fn send(&mut self, id: ChannelId, payload: &[u8]) -> Result<()> {
         self.tunnel.mux(3, id, payload)
+    }
+
+    pub(crate) fn start_file_login(
+        &mut self,
+        channel: &mut ChannelId,
+        request: &[u8],
+    ) -> Result<()> {
+        self.send(*channel, request)?;
+        let mut header = self.read_channel(*channel, V2.len());
+        // A peer can retire a previous transfer by closing just this
+        // channel. Retry an unanswered one-shot login once, never a
+        // partial reply, a tunnel failure or an operation that writes data.
+        if self.strict
+            && header.is_err()
+            && self
+                .outbound
+                .get(channel)
+                .is_some_and(|c| c.closed && c.buffer.is_empty())
+        {
+            self.outbound.remove(channel);
+            std::thread::sleep(Duration::from_secs(1));
+            *channel = self.open()?;
+            self.send(*channel, request)?;
+            header = self.read_channel(*channel, V2.len());
+        }
+        ensure!(header? == V2, "v2 login did not verify");
+        Ok(())
     }
 
     pub(crate) fn read_channel(&mut self, id: ChannelId, size: usize) -> Result<Vec<u8>> {
@@ -742,11 +770,17 @@ impl Session {
         let split = sorted.partition_point(|(order, ..)| order.0 == 0);
         let rest = sorted.split_off(split);
         let mut directories = Vec::new();
-        for (_, _, entry, logical) in sorted {
+        for (_, path, entry, logical) in sorted {
             self.check_active()?;
             match folder.apply_without_data_deferred(&entry) {
-                Ok(()) if logical.get("mtime").is_some() => directories.push(entry),
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
+                        self.file_error(error)?;
+                    }
+                    if logical.get("mtime").is_some() {
+                        directories.push(entry);
+                    }
+                }
                 // A local type conflict or a concurrent edit can block one
                 // path without making the rest of this snapshot unusable.
                 Err(error) => self.file_error(error)?,
@@ -821,7 +855,11 @@ impl Session {
             let no_data = kind != 1 || size == 0;
             if deleted || no_data {
                 match folder.apply_without_data_deferred(&entry) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
+                            self.file_error(error)?;
+                        }
+                    }
                     // A local type conflict or a concurrent edit can block one
                     // path without making the rest of this snapshot unusable.
                     Err(error) => self.file_error(error)?,
@@ -838,8 +876,11 @@ impl Session {
                     continue;
                 };
                 match folder.finish(incoming, info, &cache) {
-                    Ok(()) => {
+                    Ok(true) => {
                         cache.clear()?;
+                        if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
+                            self.file_error(error)?;
+                        }
                         if let Some(diagnostic) = &self.diagnostic {
                             diagnostic(&format!(
                                 "File received: {}",
@@ -847,6 +888,7 @@ impl Session {
                             ));
                         }
                     }
+                    Ok(false) => {}
                     Err(error) => self.file_error(error)?,
                 }
             }
@@ -912,7 +954,7 @@ impl Session {
             }
             offers.push(entry.clone());
         }
-        self.send_offers(channel, &offers, pending)
+        self.send_offers(channel, local.root(), &offers, pending)
     }
 
     fn file_error(&self, error: anyhow::Error) -> Result<()> {
@@ -977,7 +1019,7 @@ impl Session {
             .map(|(path, _)| path.clone())
             .collect();
         let offers: Vec<_> = tree.entries.values().cloned().collect();
-        self.send_offers(channel, &offers, pending)?;
+        self.send_offers(channel, tree.root(), &offers, pending)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let remote = self.snapshot()?;
@@ -994,7 +1036,7 @@ impl Session {
                 Instant::now() < deadline,
                 "remote peer did not commit the signed changes"
             );
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(OFFER_POLL_INTERVAL);
         }
     }
 
@@ -1121,11 +1163,20 @@ impl Session {
 
     fn send_offers(
         &mut self,
-        channel: ChannelId,
+        mut channel: ChannelId,
+        local_root: &[u8],
         offers: &[Value],
         pending: HashSet<RelativePath>,
     ) -> Result<()> {
-        let mut windows = offers.chunks(OFFER_WINDOW).peekable();
+        // Some peers consume only the first files message on a state channel.
+        // A one-shot publisher cannot rely on a later reconciliation pass, so
+        // confirm each page and open a new channel for the next one.
+        let window_size = if self.strict {
+            OFFER_PAGE
+        } else {
+            OFFER_WINDOW
+        };
+        let mut windows = offers.chunks(window_size).peekable();
         while let Some(window) = windows.next() {
             self.check_active()?;
             let paths = window
@@ -1147,14 +1198,19 @@ impl Session {
             // signed snapshot as the fence for an intermediate offer window:
             // a control-channel reply alone doesn't prove the receiver has
             // finished processing offers (it can reply during a download).
-            if windows.peek().is_some() && !self.confirm_offer_window(window, &paths, &pending)? {
+            if windows.peek().is_none() {
+                break;
+            }
+            if self.strict {
                 self.close(channel)?;
                 ensure!(
-                    !self.strict,
+                    self.confirm_offer_window(window, &paths, &pending)?,
                     "remote peer did not commit the signed changes"
                 );
+                channel = self.open_state(local_root)?.0;
+            } else if !self.confirm_offer_window(window, &paths, &pending)? {
                 // Daemon sync can reconcile again on its next pass.
-                return Ok(());
+                break;
             }
         }
         self.close(channel)
@@ -1203,6 +1259,12 @@ impl Session {
         let wait = if self.strict { 20 } else { 2 };
         let idle = Duration::from_secs(wait);
         let mut deadline = Instant::now() + idle;
+        // A metadata-only page has no file request to pace the next query.
+        // Some peers close an immediate state probe while applying the page.
+        // Count the first poll interval against the existing idle budget.
+        if self.strict && paths.iter().all(|path| !pending.contains(path)) {
+            std::thread::sleep(OFFER_POLL_INTERVAL);
+        }
         let mut best = 0;
         loop {
             self.check_active()?;
@@ -1239,7 +1301,7 @@ impl Session {
             if !self.strict {
                 self.apply_offers()?;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(OFFER_POLL_INTERVAL);
         }
     }
 
@@ -1459,6 +1521,52 @@ mod tests {
             ("peer", bytes(session.tunnel.remote)),
             ("share", bytes(&session.tunnel.share)),
         ])
+    }
+
+    #[test]
+    fn one_shot_retries_only_an_unanswered_file_login() -> Result<()> {
+        for (one_shot, partial, second_close) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (mut session, mut peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+            if one_shot {
+                session.one_shot();
+            }
+            let retry = one_shot && !partial;
+            let responder = std::thread::spawn(move || -> Result<Tunnel> {
+                for attempt in 0..=usize::from(retry) {
+                    let open = peer.receive()?;
+                    assert_eq!(open.op, 1);
+                    peer.mux(2, open.channel, &[])?;
+                    let request = peer.receive()?;
+                    assert_eq!((request.op, request.channel), (3, open.channel));
+                    assert_eq!(request.payload, b"same login");
+                    if attempt == 1 && !second_close {
+                        peer.mux(3, open.channel, V2)?;
+                    } else {
+                        if partial {
+                            peer.mux(3, open.channel, &V2[..3])?;
+                        }
+                        peer.mux(4, open.channel, &[])?;
+                    }
+                }
+                // Keep the transport alive until the client has consumed the
+                // last frame. Only the substream should close in this test.
+                Ok(peer)
+            });
+            let mut channel = session.open()?;
+            let first = channel;
+            let result = session.start_file_login(&mut channel, b"same login");
+            let _peer = responder.join().expect("responder failed")?;
+            assert_eq!(result.is_ok(), retry && !second_close, "{result:?}");
+            assert_eq!(channel != first, retry);
+            assert_eq!(session.outbound.len(), 1);
+        }
+        Ok(())
     }
 
     #[test]

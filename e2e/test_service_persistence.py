@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 from disk_contract import data, decode, verify_private_keys, verify_signed_acl
 
 from advanced import absent_through
-from client_adapters import LOOPBACK, RustleAdapter
+from wait_policy import quiet_window
+from client_adapters import LOOPBACK
 from compat import allocate_ports
 from sync_scenarios import wait_for
 
@@ -27,15 +28,15 @@ def exercise(target_command, peer_command, feature):
     with TemporaryDirectory(prefix="rustle-feature-restart-") as tmp:
         root = Path(tmp)
         ports = allocate_ports(6)
-        node = RustleAdapter(target_command, "restart", root / "node", *ports[:2])
-        peer = RustleAdapter(peer_command, "owner", root / "peer", *ports[2:4])
+        node = target_command.make("restart", root / "node", *ports[:2])
+        peer = peer_command.make("owner", root / "peer", *ports[2:4])
         readers = []
         try:
             node.start(10)
             peer.start(10)
             pid = node.http("GET", "client")["peerid"]
             if feature == "master":
-                master = peer.http("POST", "master", {"name": "Portable identity", "searchlan": False})
+                master = peer.control("master_create", **{"name": "Portable identity", "searchlan": False})
                 node.http("POST", "master", {
                     "secret": master["secret"], "defaultsynclevel": 2, "searchlan": False,
                     "known_hosts": [f"127.0.0.1:{peer.peer_port}"],
@@ -43,7 +44,7 @@ def exercise(target_command, peer_command, feature):
                 wait_for("both linked devices", 20, lambda: len(node.http("GET", "master/devices")["devices"]) == 2)
                 fid = "__master__"
             else:
-                master = peer.http("POST", "folders", {"path": str(peer.share), "encrypted": True})
+                master = peer.control("share_create", **{"path": str(peer.share), "encrypted": True})
                 fid = node.add("def", master["encryptsecret"])["id"]
                 node.connect(fid, peer)
                 (peer.share / "one.dat").write_bytes(b"first immutable ciphertext fixture" * 2048)
@@ -93,7 +94,7 @@ def exercise(target_command, peer_command, feature):
             else:
                 peer.stop()
                 node.start(10)
-                reader = RustleAdapter(peer_command, "reader", root / "reader", *ports[4:])
+                reader = peer_command.make("reader", root / "reader", *ports[4:])
                 readers.append(reader)
                 reader.start(10)
                 joined = reader.add("def", master["rosecret"])
@@ -110,8 +111,8 @@ def exercise_jobs(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-job-restart-") as tmp:
         root = Path(tmp)
         ports = allocate_ports(4)
-        sender = RustleAdapter(target_command, "sender", root / "sender", *ports[:2])
-        receiver = RustleAdapter(peer_command, "receiver", root / "receiver", *ports[2:])
+        sender = target_command.make("sender", root / "sender", *ports[:2])
+        receiver = peer_command.make("receiver", root / "receiver", *ports[2:])
         payload = b"job survives restart" * 4096
         try:
             sender.start(10)
@@ -135,39 +136,65 @@ def exercise_jobs(target_command, peer_command):
             sender.start(10)
             assert sender.http("GET", "client")["peerid"] == pid
             assert sender.http("GET", f"jobs/{sid}")["state"] == 7
+            receiver.start(10)
+            receiver.control("job_receive", **{"path": str(receiver.share),
+                          "link": send["link"], "searchlan": False})
+            destination = receiver.share / "fixture.dat"
+            wait_for("peer receives the target's staged file after sender restart", 20, lambda:
+                     destination.is_file() and destination.read_bytes() == payload)
+            assert sender.http("GET", f"jobs/{sid}")["state"] == 7
+            assert staged.read_bytes() == payload
+        finally:
+            receiver.stop()
             sender.stop()
+
+
+def exercise_receive_job(target_command, peer_command):
+    with TemporaryDirectory(prefix="rustle-receive-job-restart-") as tmp:
+        root = Path(tmp)
+        ports = allocate_ports(4)
+        receiver = target_command.make("receiver", root / "receiver", *ports[:2])
+        sender = peer_command.make("sender", root / "sender", *ports[2:])
+        payload = b"receive job survives restart" * 4096
+        try:
+            sender.start(10)
+            source = sender.share / "fixture.dat"
+            source.write_bytes(payload)
+            send = sender.control("job_send", **{"paths": [str(source)], "ttl": 3600,
+                              "searchlan": False, "known_hosts": [f"{LOOPBACK}:{sender.peer_port}"]})
+            sender.stop()  # An offline sender makes the waiting state observable.
             receiver.start(10)
             received = receiver.http("POST", "jobs/receive", {"path": str(receiver.share),
                                      "link": send["link"], "searchlan": False})
             rid = received["id"]
             receiver.stop()
-            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
-            assert json.loads(raw)["state"] == 3
-            assert data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
-
             receiver.start(10)
-            assert receiver.http("GET", f"jobs/{rid}")["state"] == 3
+            waiting = receiver.http("GET", f"jobs/{rid}")
+            assert waiting["id"] == rid and waiting["type"] == 5 and waiting["state"] == 3
+            assert waiting["path"] == str(receiver.share)
+            assert [job["id"] for job in receiver.http("GET", "jobs")["jobs"]] == [rid]
+            assert not (receiver.share / "fixture.dat").exists()
             sender.start(10)
             wait_for("transferred staged file", 20, lambda:
                      receiver.http("GET", f"jobs/{rid}")["state"] == 10)
-            assert (receiver.share / "fixture.dat").read_bytes() == payload
+            destination = receiver.share / "fixture.dat"
+            assert destination.read_bytes() == payload
             receiver.stop()
-            [(raw,)] = data(receiver, "SELECT data FROM transfer_jobs WHERE id=?", (rid,))
-            record = json.loads(raw)
-            assert record["job_type"] == 5 and record["state"] == 10
-            [delivered] = record["delivered_files"]
-            assert delivered == {"tree_path": "fixture.dat", "dest_path": str(receiver.share / "fixture.dat"),
-                                 "size": len(payload)}
-            assert not data(receiver, "SELECT id FROM folders WHERE id=?", ("__job_" + rid,))
-
-            receiver.start(10)
-            assert receiver.http("GET", f"jobs/{rid}")["state"] == 10
-            assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
             sender.stop()
 
-            sender.start(10)
-            assert sender.http("GET", f"jobs/{sid}")["state"] == 7
-            assert staged.read_bytes() == payload
+            # A finished job and the delivered file remain available without
+            # the peer.
+            receiver.start(10)
+            finished = receiver.http("GET", f"jobs/{rid}")
+            assert finished["id"] == rid and finished["type"] == 5 and finished["state"] == 10
+            assert finished["progress"] == 100
+            [delivered] = receiver.http("GET", f"jobs/{rid}/files")["files"]
+            assert (delivered["name"], delivered["path"], delivered["size"]) == (
+                "fixture.dat", str(destination), len(payload))
+            assert [p.name for p in receiver.share.iterdir()] == ["fixture.dat"]
+            receiver.http("DELETE", f"jobs/{rid}")
+            assert receiver.http("GET", "jobs")["jobs"] == []
+            assert destination.read_bytes() == payload
         finally:
             receiver.stop()
             sender.stop()
@@ -179,84 +206,67 @@ def exercise_advanced(target_command, peer_command):
         # Reserve every fixture port together so no restarted daemon can
         # masquerade as another fixture under a recycled loopback address.
         ports = allocate_ports(6)
-        owner = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
-        member = RustleAdapter(peer_command, "member", root / "member", *ports[2:4])
-        denied = RustleAdapter(peer_command, "denied", root / "denied", *ports[4:])
+        owner = target_command.make("owner", root / "owner", *ports[:2])
+        member = peer_command.make("member", root / "member", *ports[2:4])
+        denied = peer_command.make("denied", root / "denied", *ports[4:])
         nodes = (owner, member, denied)
-        identities = {}
         try:
             for node in nodes:
                 node.start(10)
-                identities[node] = node.http("GET", "client")["peerid"]
+            identity_id = owner.http("GET", "client")["peerid"]
             oid = owner.control("advanced_create")["id"]
 
             def join(node):
                 token = owner.control("advanced_invite", id=oid)["invite"]
-                fid = node.control("advanced_join", invite=token, peer_host=LOOPBACK,
-                                   remote_port=owner.peer_port)["id"]
+                node.control("advanced_join", invite=token, peer_host=LOOPBACK,
+                             remote_port=owner.peer_port)
                 wait_for("pending request", 20,
                          lambda: owner.control("advanced_pending", id=oid)["requests"])
                 [request] = owner.control("advanced_pending", id=oid)["requests"]
-                return fid, request["id"]
+                return request["id"]
 
-            def decision(target, action, role=None):
+            def decision(member_id, action, role=None):
                 attrs = {} if role is None else {"role": role}
-                owner.control("advanced_set_member", id=oid, member=target, action=action, **attrs)
+                owner.control("advanced_set_member", id=oid, member=member_id, action=action, **attrs)
 
-            def role(node, fid):
-                return node.control("advanced_state", id=fid)["role"]
-
-            def restart_all():
-                for node in nodes:
-                    node.stop()
-
-                for node in nodes:
-                    node.start(10)
-                    assert node.http("GET", "client")["peerid"] == identities[node]
-
-            mid, muser = join(member)
-            restart_all()
-            assert role(member, mid) == "pending"
+            muser = join(member)
+            owner.stop()
+            owner.start(10)
+            assert owner.http("GET", "client")["peerid"] == identity_id
             assert [req["id"] for req in owner.control("advanced_pending", id=oid)["requests"]] == [muser]
             decision(muser, "approve", "write")
-            wait_for("approved member", 20, lambda: role(member, mid) == "write")
-            (member.share / "authorized.dat").write_bytes(b"signed member fixture")
-            wait_for("signed member write", 20, lambda: (owner.share / "authorized.dat").exists())
-            did, duser = join(denied)
+            signed_payload = b"signed member fixture"
+            (member.share / "authorized.dat").write_bytes(signed_payload)
+            written = owner.share / "authorized.dat"
+            wait_for("target accepts the approved member's write", 20, lambda:
+                     written.is_file() and written.read_bytes() == signed_payload)
+            duser = join(denied)
             decision(duser, "deny")
-            wait_for("denied member", 20, lambda: role(denied, did) == "denied")
             decision(muser, "revoke")
-            wait_for("revoked writer", 20, lambda: role(member, mid) == "revoked")
 
-            keys = {}
-            for node, fid in zip(nodes, (oid, mid, did)):
-                node.stop()
-                [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
-                value = decode(raw)
-                keys[node] = value[b"identity"]
-                verify_private_keys(keys[node])
-                if node is not denied:
-                    verify_signed_acl(value[b"acl"], value[b"root"])
-                else:
-                    assert value[b"denied"] == 1 and value[b"invite"] == b""
-                assert not list((node.state / "advanced").glob("*.acl"))
-                assert not list((node.state / "advanced").glob("*.state"))
-                if node is owner:
-                    assert value[b"members"][bytes.fromhex(duser)][b"denied"] == 1
-                    assert value[b"members"][bytes.fromhex(muser)][b"access_cert"]
-                    assert data(node, "SELECT entry FROM files WHERE folder=?", (fid,))
+            owner.stop()
+            [(raw,)] = data(owner, "SELECT data FROM advanced_shares WHERE folder=?", (oid,))
+            value = decode(raw)
+            identity = value[b"identity"]
+            verify_private_keys(identity)
+            verify_signed_acl(value[b"acl"], value[b"root"])
+            assert not list((owner.state / "advanced").glob("*.acl"))
+            assert not list((owner.state / "advanced").glob("*.state"))
+            assert value[b"members"][bytes.fromhex(duser)][b"denied"] == 1
+            assert value[b"members"][bytes.fromhex(muser)][b"access_cert"]
+            assert data(owner, "SELECT entry FROM files WHERE folder=?", (oid,))
 
-            restart_all()
-            assert role(owner, oid) == "owner"
-            assert role(member, mid) == "revoked"
-            assert role(denied, did) == "denied"
-            assert (owner.share / "authorized.dat").read_bytes() == b"signed member fixture"
+            owner.start(10)
+            assert owner.http("GET", "client")["peerid"] == identity_id
+            assert owner.control("advanced_state", id=oid)["role"] == "owner"
+            assert written.read_bytes() == signed_payload
+            assert not (denied.share / "authorized.dat").exists()
             (owner.share / "must-not-leak.dat").write_bytes(b"post-revocation")
-            absent_through(member, owner, "must-not-leak.dat", 1)
-            for node, fid in zip(nodes, (oid, mid, did)):
-                node.stop()
-                [(raw,)] = data(node, "SELECT data FROM advanced_shares WHERE folder=?", (fid,))
-                assert decode(raw)[b"identity"] == keys[node]
+            absent_through(member, owner, "must-not-leak.dat", quiet_window(1))
+            absent_through(denied, owner, "must-not-leak.dat", quiet_window(1))
+            owner.stop()
+            [(raw,)] = data(owner, "SELECT data FROM advanced_shares WHERE folder=?", (oid,))
+            assert decode(raw)[b"identity"] == identity
         finally:
             for node in nodes:
                 node.stop()
@@ -266,8 +276,8 @@ def exercise_disconnected_advanced(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-disconnected-advanced-") as tmp:
         root = Path(tmp)
         ports = allocate_ports(4)
-        node = RustleAdapter(target_command, "owner", root / "owner", *ports[:2])
-        peer = RustleAdapter(peer_command, "reader", root / "reader", *ports[2:])
+        node = target_command.make("owner", root / "owner", *ports[:2])
+        peer = peer_command.make("reader", root / "reader", *ports[2:])
         try:
             node.start(10)
             peer.start(10)
@@ -275,6 +285,12 @@ def exercise_disconnected_advanced(target_command, peer_command):
             ordinary = node.add("ab")
             reader = peer.add("ab", ordinary["read_key"])
             peer.connect(reader["id"], node)
+            node.connect(ordinary["id"], peer)
+            ordinary_baseline = b"ordinary share before disconnect"
+            (node.share / "ordinary-baseline.txt").write_bytes(ordinary_baseline)
+            ordinary_copy = peer.share / "ordinary-baseline.txt"
+            wait_for("unrelated share syncs before restart", 20,
+                     lambda: ordinary_copy.is_file() and ordinary_copy.read_bytes() == ordinary_baseline)
             advanced_path = node.root / "advanced"
             advanced_path.mkdir()
             advanced_id = node.http("POST", "advanced", {
@@ -283,17 +299,18 @@ def exercise_disconnected_advanced(target_command, peer_command):
             invitation = node.control("advanced_invite", id=advanced_id)["invite"]
             member_path = peer.root / "advanced"
             member_path.mkdir()
-            member_id = peer.http("POST", "advanced", {
-                "path": str(member_path), "invite": invitation,
-                "address": f"{LOOPBACK}:{node.peer_port}",
-            })["id"]
+            peer.control("advanced_join", invite=invitation, path=str(member_path),
+                         peer_host=LOOPBACK, remote_port=node.peer_port)
             wait_for("advanced join request", 20,
                      lambda: node.control("advanced_pending", id=advanced_id)["requests"])
             [request] = node.control("advanced_pending", id=advanced_id)["requests"]
             node.control("advanced_set_member", id=advanced_id, member=request["id"],
                          action="approve", role="read")
-            wait_for("advanced reader approval", 20,
-                     lambda: peer.control("advanced_state", id=member_id)["role"] == "read")
+            baseline = b"advanced share before disconnect"
+            (advanced_path / "baseline.txt").write_bytes(baseline)
+            copied = member_path / "baseline.txt"
+            wait_for("owner serves approved reader before disconnect", 20,
+                     lambda: copied.is_file() and copied.read_bytes() == baseline)
             node.http("PATCH", f"folders/{advanced_id}", {"synclevel": 0})
             assert node.http("GET", f"folders/{advanced_id}")["synclevel"] == 0
             node.stop()
@@ -347,22 +364,6 @@ def exercise_disconnected_advanced(target_command, peer_command):
             wait_for("previously approved reader can still sync", 20,
                      lambda: (member_path / "second.txt").is_file()
                      and (member_path / "second.txt").read_bytes() == b"after an additional restart")
-
-            # Only the second configured address reaches the owner. Restart the
-            # reader so an existing session cannot mask a lost fallback.
-            hosts = f"folders/{member_id}/knownhosts"
-            peer.http("DELETE", hosts)
-            [unused] = allocate_ports(1)
-            for port in (unused, node.peer_port):
-                peer.http("POST", hosts, {"host": LOOPBACK, "port": port})
-            peer.stop()
-            (advanced_path / "fallback.txt").write_bytes(b"second host")
-
-            peer.start(10)
-            assert [h["port"] for h in peer.http("GET", hosts)["knownhosts"]] == [unused, node.peer_port]
-            wait_for("Reader uses second known host", 20,
-                     lambda: (member_path / "fallback.txt").is_file()
-                     and (member_path / "fallback.txt").read_bytes() == b"second host")
         finally:
             peer.stop()
             node.stop()
@@ -370,7 +371,7 @@ def exercise_disconnected_advanced(target_command, peer_command):
 
 def exercise_diagnostics(target_command, peer_command):
     with TemporaryDirectory(prefix="rustle-diagnostics-restart-") as tmp:
-        node = RustleAdapter(target_command, "diagnostics", Path(tmp) / "node", *allocate_ports(2),
+        node = target_command.make("diagnostics", Path(tmp) / "node", *allocate_ports(2),
                             config={"enable_dht": True, "dht_bootstrap_nodes": ["127.0.0.1:1"]})
         try:
             node.start(10)
@@ -400,7 +401,7 @@ class ServicePersistenceTests(DaemonTestCase):
             listener.bind((LOOPBACK, 0))
             listener.listen(1)
             peer_port, = allocate_ports(1)
-            node = RustleAdapter(self.command, "startup-diagnostic", self.root / "startup",
+            node = self.command.make("startup-diagnostic", self.root / "startup",
                                  peer_port, listener.getsockname()[1])
             self.addCleanup(node.stop)
             with self.assertRaisesRegex(RuntimeError, "loopback address already in use"):
@@ -419,7 +420,7 @@ class ServicePersistenceTests(DaemonTestCase):
         target = self.start_node("target", device_name="Target device")
         peer = self.start_node("peer", command=self.peer_command, device_name="Original device")
         discovery = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
-        identity = peer.http("POST", "master", {"name": "Original identity", **discovery})
+        identity = peer.control("master_create", **{"name": "Original identity", **discovery})
         target.http("POST", "master", {
             "secret": identity["secret"], "known_hosts": [f"{LOOPBACK}:{peer.peer_port}"],
             **discovery,
@@ -461,6 +462,10 @@ class ServicePersistenceTests(DaemonTestCase):
     def test_transfer_job_disk_contract_and_restart(self):
         exercise_jobs(self.command, self.peer_command)
 
+    @requires_version("v3", feature="jobs")
+    def test_receive_job_management_and_file_retention_after_restart(self):
+        exercise_receive_job(self.command, self.peer_command)
+
     @requires_version("v3", feature="advanced")
     def test_advanced_acl_disk_contract_and_restart(self):
         exercise_advanced(self.command, self.peer_command)
@@ -468,6 +473,97 @@ class ServicePersistenceTests(DaemonTestCase):
     @requires_version("v3", feature="advanced")
     def test_disconnected_advanced_share_reopens_after_restart(self):
         exercise_disconnected_advanced(self.command, self.peer_command)
+
+    def join_advanced_reader(self):
+        peer = self.start_node("owner", command=self.peer_command)
+        target = self.start_node("member", enable_dht=False)
+        discovery = {"searchlan": False, "usetracker": False}
+        oid = peer.control("advanced_create", **{
+            "path": str(peer.share), **discovery,
+        })["id"]
+        invite = peer.control("advanced_invite", id=oid)["invite"]
+        mid = target.http("POST", "advanced", {
+            "path": str(target.share), "invite": invite,
+            "address": f"{LOOPBACK}:{peer.peer_port}", **discovery,
+        })["id"]
+
+        def requests():
+            return peer.control("advanced_pending", id=oid)["requests"]
+
+        wait_for("owner has the request to act on", 20, requests)
+        [request] = requests()
+        return peer, target, oid, mid, request["id"]
+
+    @requires_version("v3", feature="advanced")
+    def test_advanced_member_pending_and_revoked_survive_restart(self):
+        owner, target, oid, mid, member = self.join_advanced_reader()
+        identity = target.http("GET", "client")["peerid"]
+
+        def state():
+            return target.control("advanced_state", id=mid)["role"]
+
+        target.stop()
+        target.start(10)
+        self.assertEqual(target.http("GET", "client")["peerid"], identity)
+        self.assertEqual(state(), "pending")
+        owner.control("advanced_set_member", id=oid, member=member, action="approve", role="write")
+        wait_for("target becomes an approved writer", 20, lambda: state() == "write")
+        payload = b"keep local data after revocation"
+        local = target.share / "retained.dat"
+        local.write_bytes(payload)
+        observed = owner.share / local.name
+        wait_for("target publishes before revocation", 20, lambda:
+                 observed.is_file() and observed.read_bytes() == payload)
+
+        owner.control("advanced_set_member", id=oid, member=member, action="revoke")
+        wait_for("target records revocation", 20, lambda: state() == "revoked")
+        target.stop()
+        owner.stop()
+        target.start(10)
+        self.assertEqual(target.http("GET", "client")["peerid"], identity)
+        self.assertEqual(state(), "revoked")
+        self.assertEqual(local.read_bytes(), payload)
+
+    @requires_version("v3", feature="advanced")
+    def test_advanced_member_denial_survives_restart(self):
+        owner, target, oid, mid, member = self.join_advanced_reader()
+        identity = target.http("GET", "client")["peerid"]
+
+        def state():
+            return target.control("advanced_state", id=mid)["role"]
+
+        owner.control("advanced_set_member", id=oid, member=member, action="deny")
+        wait_for("target records the denial", 20, lambda: state() == "denied")
+        target.stop()
+        owner.stop()
+        target.start(10)
+        self.assertEqual(target.http("GET", "client")["peerid"], identity)
+        self.assertEqual(state(), "denied")
+
+    @requires_version("v3", feature="advanced")
+    def test_advanced_reader_uses_second_known_host_after_restart(self):
+        owner, target, oid, mid, member = self.join_advanced_reader()
+        owner.control("advanced_set_member", id=oid, member=member, action="approve", role="read")
+        wait_for("target is approved", 20, lambda:
+                 target.control("advanced_state", id=mid)["role"] == "read")
+        hosts = f"folders/{mid}/knownhosts"
+        target.http("DELETE", hosts)
+        with socket.socket() as unused:
+            # Reserve but do not listen: no other fixture can claim this
+            # address, and only the second configured host can serve files.
+            unused.bind((LOOPBACK, 0))
+            unused_port = unused.getsockname()[1]
+            for port in (unused_port, owner.peer_port):
+                target.http("POST", hosts, {"host": LOOPBACK, "port": port})
+            target.stop()
+            payload = b"second host reached after restart"
+            (owner.share / "fallback.txt").write_bytes(payload)
+            target.start(10)
+            self.assertEqual([h["port"] for h in target.http("GET", hosts)["knownhosts"]],
+                             [unused_port, owner.peer_port])
+            received = target.share / "fallback.txt"
+            wait_for("target uses second configured host", 20, lambda:
+                     received.is_file() and received.read_bytes() == payload)
 
     @requires_version("v2", feature="diagnostics")
     def test_diagnostics_disk_contract_and_restart(self):

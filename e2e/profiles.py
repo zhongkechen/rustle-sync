@@ -16,6 +16,7 @@ CONTRACTS = {
     "lan_discovery_contract": ("v2", "discovery"),
     "placeholder_contract": ("v3", "selective-sync"),
     "link_hub_contract": ("v3", "links"),
+    "link_join_contract": ("v3", "links"),
 }
 
 
@@ -60,8 +61,9 @@ CATALOG = (
     Case("direct-tcp-known-peer", "v2", "transport", "peer", "ab", "read-write"),
     *(Case(f"advanced-{role}-owns", "v3", "membership", role)
       for role in ("target", "peer")),
-    *(Case(f"advanced-{role}-denies", "v3", "membership", role, mode="deny")
-      for role in ("target", "peer")),
+    Case("advanced-target-denies", "v3", "membership", "target", mode="deny"),
+    # The member persists only a denial authenticated by the owner.
+    Case("advanced-peer-denies", "v3", "membership", "peer", mode="deny"),
     *(Case(name, tier, "contract") for name, (tier, _) in CONTRACTS.items()),
 )
 
@@ -74,7 +76,7 @@ def select_cases(profile):
     tiers = PROFILES[:PROFILES.index(profile) + 1]
     return tuple(case for case in CATALOG if case.tier in tiers)
 
-def requires_version(tier, *, feature=None):
+def requires_version(tier, *, feature=None, peer_fixture=None):
     if tier not in PROFILES:
         raise ValueError(f"Unknown E2E tier: {tier}")
 
@@ -84,6 +86,7 @@ def requires_version(tier, *, feature=None):
     def tag(case):
         case.minimum_version = tier
         case.feature = feature
+        case.peer_fixture = peer_fixture
         return case
 
     return tag

@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 from rustle_sync.codec import sha
 from rustle_sync.daemon import Node
@@ -16,7 +17,7 @@ from rustle_sync.hub import HubServer
 from rustle_sync.protocol import StandardKey
 from rustle_sync.relay import (
     OP_ACCEPT, OP_CLOSE, OP_CONNECT, OP_DATA, OP_REGISTER,
-    RELAY_HEADER_SIZE, RelayPool, RelayServer, pack_relay_frame, unpack_relay_frame,
+    RELAY_HEADER_SIZE, RelayPool, RelayServer, _RelayClientSession, pack_relay_frame, unpack_relay_frame,
 )
 from rustle_sync.store import Store
 from rustle_sync.tracker import (
@@ -36,6 +37,22 @@ def eventually(predicate, *, timeout=20.0, interval=0.1):
 
 
 class TrackerRelayUnitTests(unittest.TestCase):
+    def test_tracker_datagram_budget_has_a_ceiling_but_no_floor(self):
+        from rustle_sync.tracker import _datagram_response_limit
+
+        self.assertEqual(_datagram_response_limit(0), 0)
+        self.assertEqual(_datagram_response_limit(100), 400)
+        self.assertEqual(_datagram_response_limit(2048), 4096)
+
+    def test_tracker_address_change_policy_distinguishes_streams(self):
+        from rustle_sync.tracker import _permits_registration
+
+        first, second = "192.0.2.1", "192.0.2.2"
+        self.assertTrue(_permits_registration(None, first, datagram=True))
+        self.assertTrue(_permits_registration(first, first, datagram=True))
+        self.assertFalse(_permits_registration(first, second, datagram=True))
+        self.assertTrue(_permits_registration(first, second, datagram=False))
+
     def test_compact_addresses_and_endpoint_selection(self):
         self.assertEqual(decode_compact_addr(encode_compact_addr("192.0.2.10")), ("192.0.2.10", 0))
         self.assertEqual(decode_compact_addr(encode_compact_addr("192.0.2.10", 3838)), ("192.0.2.10", 3838))
@@ -487,6 +504,22 @@ class DaemonTrackerRelayIntegrationTests(unittest.TestCase):
                 assert node.tracker is not None
                 node.tracker.listen_port = dead_port
                 node.tracker.local_addr_provider = lambda p=dead_port: ("127.0.0.1", p)
+            # Observe frames accepted for forwarding, not every OP_DATA
+            # that arrives at the server. A closing parent can still deliver
+            # an old frame that the Relay correctly discards.
+            peers = {node_a.peer_id, node_b.peer_id}
+            forwarded = []
+            original_send = _RelayClientSession.send_frame
+
+            def observe_send(session, opcode, peer_id, conn_id, payload=b""):
+                sent = original_send(session, opcode, peer_id, conn_id, payload)
+                if sent and opcode == OP_DATA and {session.peer_id, peer_id} == peers:
+                    forwarded.append(conn_id)
+                return sent
+
+            observer = patch.object(_RelayClientSession, "send_frame", observe_send)
+            observer.start()
+            self.addCleanup(observer.stop)
             try:
                 node_a.start()
                 node_b.start()
@@ -498,7 +531,7 @@ class DaemonTrackerRelayIntegrationTests(unittest.TestCase):
                     and (dir_b / "phase1_relay.bin").read_bytes() == phase1_data,
                     timeout=20,
                 )
-                self.assertIn(OP_DATA, {entry[0] for entry in hub.relay.observed_frames})
+                self.assertTrue(forwarded, "initial transfer did not traverse Relay")
 
                 # Phase 2: direct TCP becomes reachable; Tracker pushes node_a's real port.
                 node_a.tracker.listen_port = node_a.peer_port
@@ -524,12 +557,18 @@ class DaemonTrackerRelayIntegrationTests(unittest.TestCase):
                             for entries in node_a._active_incoming.values()
                             for kind, _ in entries
                         )
-                    return direct_ok and relay_b_off and relay_a_off and not a_relayed_in
+                    with hub.relay._lock:
+                        relay_retired = not hub.relay._routes.entries
+                    return (direct_ok and relay_b_off and relay_a_off
+                            and not a_relayed_in and relay_retired)
 
                 eventually(upgraded_to_direct, timeout=15)
 
-                # Phase 3: subsequent sync must traverse direct TCP without new Relay OP_DATA frames.
-                relay_data_before = sum(1 for entry in hub.relay.observed_frames if entry[0] == OP_DATA)
+                # Phase 3: the route is retired at the server, not just
+                # marked offline in the daemon. No subsequent sync data
+                # may be forwarded through Relay.
+                with hub.relay._lock:
+                    relay_data_before = len(forwarded)
                 phase3_data = hashlib.shake_256(b"phase3-direct-only").digest(128 * 1024)
                 (dir_a / "phase3_direct_only.bin").write_bytes(phase3_data)
                 eventually(
@@ -537,8 +576,9 @@ class DaemonTrackerRelayIntegrationTests(unittest.TestCase):
                     and (dir_b / "phase3_direct_only.bin").read_bytes() == phase3_data,
                     timeout=15,
                 )
-                relay_data_after = sum(1 for entry in hub.relay.observed_frames if entry[0] == OP_DATA)
-                self.assertEqual(relay_data_before, relay_data_after)
+                with hub.relay._lock:
+                    self.assertEqual(relay_data_before, len(forwarded))
+                    self.assertFalse(hub.relay._routes.entries)
             finally:
                 node_a.close()
                 node_b.close()
