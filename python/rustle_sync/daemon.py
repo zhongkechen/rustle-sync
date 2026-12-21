@@ -85,6 +85,20 @@ class ManagementError(ValueError):
         self.code = code
 
 
+def validate_default_sync_level(level):
+    level = int(level)
+    if level not in (0, 1, 2):
+        raise ValueError("defaultsynclevel must be 0 (disconnected), 1 (selective), or 2 (synced)")
+    return level
+
+
+def validate_share_file_ttl(ttl):
+    ttl = int(ttl)
+    if ttl < 0 or ttl > MAX_SHARE_FILE_TTL:
+        raise ValueError(f"share_file_ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+    return ttl
+
+
 def endpoint(value, *, allow_zero=False):
     text = value.strip()
     if text.startswith("["):
@@ -1788,9 +1802,7 @@ class Node:
             return folder
 
     def set_default_sync_level(self, level):
-        level = int(level)
-        if level not in (0, 1, 2):
-            raise ValueError("defaultsynclevel must be 0 (disconnected), 1 (selective), or 2 (synced)")
+        level = validate_default_sync_level(level)
         with self.lock:
             self.default_sync_level = level
             self.store.set_setting("default_sync_level", level)
@@ -2462,9 +2474,7 @@ class Node:
             self.files_default_show_always = show_always
 
     def set_share_file_ttl(self, ttl):
-        ttl = int(ttl)
-        if ttl < 0 or ttl > MAX_SHARE_FILE_TTL:
-            raise ValueError(f"share_file_ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+        ttl = validate_share_file_ttl(ttl)
         with self.lock:
             self.share_file_ttl = ttl
             self.store.set_setting("share_file_ttl", ttl)
