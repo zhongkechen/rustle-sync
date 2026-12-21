@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -86,11 +87,33 @@ def decode(payload):
     return value
 
 
-def data(node, query, parameters=()):
+def data(node, query, parameters=(), *, timeout=5):
     path = node.state / "rustle-sync.sqlite3"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (1,)
-        return db.execute(query, parameters).fetchall()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
+        return _checked_rows(db, query, parameters)
+
+
+def _checked_rows(db, query, parameters):
+    assert db.execute("PRAGMA user_version").fetchone() == (1,)
+    return db.execute(query, parameters).fetchall()
+
+
+def stopped_data(node, query, parameters=()):
+    """Inspect a stopped Rustle volume without recovering the original in place."""
+    path = node.state / "rustle-sync.sqlite3"
+    journal = path.with_name(path.name + "-journal")
+    if not journal.is_file():
+        return data(node, query, parameters)
+    # A daemon interrupted during a transaction can leave a hot rollback
+    # journal. Even PRAGMA user_version then requires a writable connection.
+    # The next daemon startup must still see the exact interrupted volume.
+    with TemporaryDirectory() as directory:
+        snapshot = Path(directory) / path.name
+        shutil.copyfile(path, snapshot)
+        shutil.copyfile(journal, snapshot.with_name(journal.name))
+        with closing(sqlite3.connect(snapshot)) as db:
+            db.execute("PRAGMA query_only=ON")
+            return _checked_rows(db, query, parameters)
 
 
 def verify_schema(actual):

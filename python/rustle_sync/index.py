@@ -8,7 +8,6 @@ import logging
 import os
 from pathlib import Path
 import secrets
-import shutil
 import stat
 from threading import Lock, RLock
 import time
@@ -22,12 +21,13 @@ from .encrypted import (
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
-    apply_metadata, destination, install_chunks, open_directory, open_source, safe_share_symlink, safe_symlink_target,
-    validate_metadata, write_symlink,
+    apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, open_directory, open_source,
+    safe_share_symlink, safe_symlink_target, validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
+from .posix_acl import publication_acl, resolve_acl
 from .protocol import StandardKey
 from .store import FileRecord
 from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
@@ -121,7 +121,7 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
 class Folder:
     def __init__(
         self, config, store, peer_id, *,
-        ignore_symlinks=False, sync_extended_attributes=True, key=None,
+        ignore_symlinks=False, sync_extended_attributes=True, key=None, posix_fs_acl_mode=0,
     ):
         self.config = config
         self.store = store
@@ -130,6 +130,7 @@ class Folder:
         self.ignore_symlinks = bool(ignore_symlinks)
         self.sync_extended_attributes = bool(sync_extended_attributes)
         self.key = StandardKey(config.key) if key is None else key
+        self.posix_fs_acl_mode = 0 if config.service or self.key.is_ciphertext_only else posix_fs_acl_mode
         # Older Rust builds used the protocol share ID instead of the local ID.
         legacy_tag = hashlib.sha256(peer_id + b":" + self.key.share.hex().encode()).hexdigest().encode()
         self.marker_tags = (self.marker_tag, legacy_tag)
@@ -137,16 +138,12 @@ class Folder:
         self.public = self.key.public or (bytes.fromhex(stored) if stored else None)
         self.records = store.files(config.id)
         self.archive = Archive(store, config.id, hash_fn=self.key.hash_fn)
-        self.cache_dir = store.directory / "pieces" / config.id
         self.partials = {}
-        for entry, info, baseline in store.partial_files(config.id):
+        for entry, info, baseline in (store.partial_files(config.id) if config.path else ()):
             path = tuple(entry[b"main"][b"path"])
             try:
-                self.partials[path] = PieceCache(
-                    self.cache_dir / entry[b"sig"].hex(), entry, info,
-                    encrypted=self.key.encrypted,
-                    hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
-                )
+                cache = self._piece_cache(config, entry, info, baseline=baseline)
+                self.partials[path] = cache
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
         self.present = None
@@ -309,7 +306,23 @@ class Folder:
                 b"time": version, b"otime": counter, b"owner": self.peer_id, b"write_times": 1}
         if not directory:
             main[b"size"] = status.st_size
+        if (acl := publication_acl(status, self.posix_fs_acl_mode)) is not None:
+            main[b"acl"] = [acl]
         return main
+
+    def _directory_owner_changed(self, previous, status):
+        # Directory timestamps also change on child writes. Only our own
+        # signed IDs are known to refer to local accounts.
+        if not self.posix_fs_acl_mode:
+            return False
+        logical = self.logical_main(previous.entry[b"main"])
+        if logical.get(b"owner") != self.peer_id:
+            return False
+        try:
+            prior = resolve_acl(logical, 1)
+        except ValueError:
+            return False
+        return prior is not None and prior != (status.st_uid, status.st_gid)
 
     def scan(self, watch=None):
         with self.lock:
@@ -371,7 +384,8 @@ class Folder:
                 wire_p = self.wire_path(disk_p)
                 previous = records.get(wire_p)
                 if previous and previous.stamp == stamp and self.entry_is_authorized(previous.entry):
-                    continue
+                    if kind != "dir" or not self._directory_owner_changed(previous, status):
+                        continue
                 cached = partials.get(wire_p)
                 # An imported, verified predecessor is not a new local edit.
                 if cached is not None and cached.baseline == stamp:
@@ -573,6 +587,17 @@ class Folder:
                     partials[wire_p] = pieces
         return Tree(entries, partials, hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
 
+    def _piece_cache(self, config, entry, info, *, baseline=None, on_verified=None):
+        if not config.path:
+            raise OSError("Disconnected share has no piece cache")
+        return PieceCache(
+            Path(config.path), entry, info,
+            encrypted=self.key.encrypted, hash_fn=self.key.hash_fn,
+            digest_size=self.key.digest_size, baseline=baseline, on_verified=on_verified,
+            store=self.store, folder=config.id, disk_path=self.disk_path(tuple(entry[b"main"][b"path"])),
+            enc_key=self.key.enc_key, legacy_placeholder=config.legacy_placeholders,
+        )
+
     def open_piece_cache(self, config, entry, info):
         wire_p = tuple(entry[b"main"][b"path"])
         disk_p = self.disk_path(wire_p)
@@ -601,21 +626,14 @@ class Folder:
                         self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
                         cache.on_verified = None
 
-            cached = PieceCache(
-                self.cache_dir / entry[b"sig"].hex(), entry, info,
-                encrypted=self.key.encrypted,
-                hash_fn=self.key.hash_fn, digest_size=self.key.digest_size, baseline=baseline,
-                on_verified=persist_verified,
-            )
-            # Earlier daemon caches used the content hash as the directory name.
-            legacy = self.cache_dir / entry[b"main"][b"hash"].hex()
-            cached.import_verified(legacy)
+            if previous is not None and not same_version:
+                # Both generations have the same raw filename: retire the old
+                # owner before opening or publishing the new cache.
+                previous.discard()
+            cached = self._piece_cache(config, entry, info, baseline=baseline, on_verified=persist_verified)
             self.partials = {**self.partials, wire_p: cached}
             if cached.available():
                 persist_verified(cached)
-            shutil.rmtree(legacy, ignore_errors=True)
-            if previous is not None and not same_version:
-                previous.discard()
             return cached
 
     def finish_cached(self):
@@ -631,6 +649,7 @@ class Folder:
                 c.install(
                     root, before_replace=check_install, preserve_metadata=True,
                     enc_key=self.key.enc_key, disk_path=dp, logical_main=lm,
+                    owner=resolve_acl(lm, self.posix_fs_acl_mode),
                 )
                 return c.info
 
@@ -758,7 +777,7 @@ class Folder:
             if config.path is None or record is None or record.stamp is None:
                 return
             logical = self.logical_main(record.entry[b"main"])
-            mtime = logical.get(b"mtime")
+            mtime = directory_mtime(logical)
             if logical[b"type"] != 2 or logical[b"state"] != 1 or mtime is None or mtime < 0:
                 return
             with open_directory(Path(config.path), parent) as fd:
@@ -967,13 +986,29 @@ class Folder:
                 else:
                     target.unlink(missing_ok=True)
         elif entry_type == 2:
+            owner = resolve_acl(logical, self.posix_fs_acl_mode)
             with check_install(target):
-                destination(root, disk_p, create=True).mkdir(exist_ok=True)
+                directory = destination(root, disk_p, create=True)
+                try:
+                    directory.mkdir(mode=0o700 if owner is not None else 0o777)
+                    created = True
+                except FileExistsError:
+                    if expected is None or disk_stamp(directory) != expected:
+                        raise OSError("Destination directory changed") from None
+                    created = False
+                try:
+                    apply_metadata(directory, perm=manifest_mode(logical), mtime=directory_mtime(logical),
+                                   is_dir=True, owner=owner, expected_identity=None if created else expected[:2])
+                except BaseException:
+                    if created:
+                        directory.rmdir()
+                    raise
         elif entry_type == 3:
             write_symlink(root, disk_p, logical[b"link"], before_replace=check_install)
         elif logical[b"size"] == 0:
             install_chunks(root, disk_p, (), before_replace=check_install,
-                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
+                           perm=manifest_mode(logical, 0o644), mtime=logical.get(b"mtime"),
+                           owner=resolve_acl(logical, self.posix_fs_acl_mode))
         elif entry.get(b"have", 0) > 0:
             info = fetch(root, check_install)
             if info is None:
@@ -986,8 +1021,6 @@ class Folder:
                 return False
             stamp = None
             if logical[b"state"] == 1:
-                if entry_type == 2:
-                    apply_metadata(target, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"), is_dir=True)
                 stamp = disk_stamp(target)
             self.commit({wire_p: FileRecord(entry, stamp, info)})
             if self.present is None:

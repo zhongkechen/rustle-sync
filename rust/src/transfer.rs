@@ -3,14 +3,12 @@
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 
 use anyhow::{bail, ensure, Context, Result};
-use sha2::{Digest, Sha256};
 
 use crate::bencode::{bytes, decode, decode_prefix, dict, encode, frame, int, Value, MAX_RECORD};
 use crate::crypto::{crypt_piece, decrypt_piece_hashes, encrypt_piece_hashes, sha1, ShareKey};
-use crate::folder::{stamp, Pieces, Stamp};
+use crate::folder::{stamp, verified_range, Pieces, Stamp};
 use crate::peer::Session;
 use crate::wire::{ChannelId, PeerId};
 
@@ -158,10 +156,10 @@ pub(crate) struct Upload {
 enum Source {
     File(File, Stamp),
     Pieces {
-        directory: PathBuf,
+        stage: Option<File>,
+        marker: Option<File>,
         have: Vec<bool>,
         width: usize,
-        decimal: bool,
     },
 }
 
@@ -193,9 +191,9 @@ impl Upload {
     }
 
     pub(crate) fn partial(
-        directory: PathBuf,
+        stage: Option<File>,
+        marker: Option<File>,
         have: Vec<bool>,
-        decimal: bool,
         info: Value,
         entry: &Value,
         key: &ShareKey,
@@ -205,19 +203,25 @@ impl Upload {
             have.len() == size.div_ceil(length),
             "invalid upload availability count"
         );
+        let plain_digests = key
+            .encryption
+            .as_ref()
+            .map(|key| decrypt_piece_hashes(&info, key))
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             source: Source::Pieces {
-                directory,
+                stage,
+                marker,
                 have,
                 width: key.digest_size(),
-                decimal,
             },
             metadata: encode(&info),
             info,
             size,
             length,
-            encryption: None,
-            plain_digests: Vec::new(),
+            encryption: key.encryption,
+            plain_digests,
             extension: None,
         })
     }
@@ -238,28 +242,28 @@ impl Upload {
         let (file, expected) = match &self.source {
             Source::File(file, expected) => (file, expected),
             Source::Pieces {
-                directory,
+                stage,
+                marker,
                 have,
                 width,
-                decimal,
             } => {
                 ensure!(have[index], "piece is not in the local cache");
                 let size = self.length.min(self.size - start);
-                let mut piece = vec![0; size];
-                let file = File::open(directory.join(if *decimal {
-                    index.to_string()
-                } else {
-                    format!("{index:08x}")
-                }))?;
-                file.read_exact_at(&mut piece, 0)?;
                 let expected = &self.info.data("pieces")?[index * *width..(index + 1) * *width];
-                let matches = if *width == 32 {
-                    Sha256::digest(&piece).as_slice() == expected
-                } else {
-                    sha1(&[&piece]) == expected
-                };
-                ensure!(matches, "cached piece failed upload verification");
-                return Ok(piece[offset..offset + amount].to_vec());
+                let plain = self.encryption.map(|_| self.plain_digests.as_slice());
+                for file in stage.iter().chain(marker.iter()) {
+                    if let Some(piece) = verified_range(
+                        file,
+                        start as u64,
+                        size,
+                        index,
+                        expected,
+                        (self.encryption.as_ref(), plain),
+                    )? {
+                        return Ok(piece[offset..offset + amount].to_vec());
+                    }
+                }
+                bail!("cached piece failed upload verification");
             }
         };
         let mut data = vec![0; amount];
@@ -539,12 +543,11 @@ fn download_from(
 ) -> Result<Option<Value>> {
     // Python's v2 downloader sends only the fields tied to the signed manifest.
     let login = login(entry, key, None)?;
-    let channel = session.open()?;
+    let mut channel = session.open()?;
     let result = (|| {
-        session.send(channel, &[V2, &frame(&login)?].concat())?;
+        session.start_file_login(&mut channel, &[V2, &frame(&login)?].concat())?;
         ensure!(
-            session.read_channel(channel, V2.len())? == V2
-                && decode(&session.packet(channel)?)? == login,
+            decode(&session.packet(channel)?)? == login,
             "v2 login did not verify"
         );
         let hello = encode(&dict([
@@ -569,16 +572,9 @@ fn download_from(
         let (info, max) = fetch_info(session, channel, &mut available)?;
         let max = session.download_chunk_size(max);
         let checked = VerifiedPieces::new(&info, entry, key)?;
-        let mut metadata_saved = false;
-        let mut save_verified_metadata = || -> Result<()> {
-            if !metadata_saved {
-                if let Some(cache) = cache {
-                    cache.metadata(entry, &info)?;
-                    metadata_saved = true;
-                }
-            }
-            Ok(())
-        };
+        if let Some(cache) = cache {
+            cache.metadata(entry, &info, key)?;
+        }
         if available.pieces.is_none() && entry.number_or("have", 0)? < count as i64 {
             for _ in 0..64 {
                 available.observe(&session.packet(channel)?)?;
@@ -597,7 +593,6 @@ fn download_from(
             let digest = checked.digest(index);
             if let Some(cache) = cache {
                 if cache.get(index, amount, digest, key)?.is_some() {
-                    save_verified_metadata()?;
                     continue;
                 }
             }
@@ -615,7 +610,6 @@ fn download_from(
                     continue;
                 };
                 if cache.get(index, amount, digest, key)?.is_some() {
-                    save_verified_metadata()?;
                     continue;
                 }
                 Some(claim)
@@ -661,10 +655,6 @@ fn download_from(
             }
             if let Some(cache) = cache {
                 cache.put(index, &piece)?;
-                if resumed {
-                    cache.clear_prefix(index)?;
-                }
-                save_verified_metadata()?;
             } else {
                 checked.decrypt(&mut piece, index, start)?;
                 output.write_all(&piece)?;
@@ -682,7 +672,6 @@ fn download_from(
                         incomplete = true;
                         break;
                     }
-                    save_verified_metadata()?;
                 }
             }
         }
@@ -740,6 +729,17 @@ fn receive_blocks(
     result
 }
 
+#[derive(Debug)]
+pub(crate) struct CachedPieceLost;
+
+impl std::fmt::Display for CachedPieceLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("verified piece was lost before file assembly")
+    }
+}
+
+impl std::error::Error for CachedPieceLost {}
+
 pub(crate) fn assemble(
     cache: &Pieces,
     entry: &Value,
@@ -750,9 +750,21 @@ pub(crate) fn assemble(
     let checked = VerifiedPieces::new(info, entry, key)?;
     for (index, start) in (0..checked.size).step_by(checked.length).enumerate() {
         let size = checked.length.min(checked.size - start);
-        let mut piece = cache
-            .get(index, size, checked.digest(index), key)?
-            .context("verified piece was lost before file assembly")?;
+        let mut piece = if let Some(piece) = cache.get(index, size, checked.digest(index), key)? {
+            piece
+        } else if let Some(_claim) = cache.claim(index)? {
+            // A same-version writer could finish after the first read. Recheck
+            // with a claim before clearing stale advertised progress.
+            match cache.get(index, size, checked.digest(index), key)? {
+                Some(piece) => piece,
+                None => {
+                    cache.clear_prefix(index)?;
+                    return Err(CachedPieceLost.into());
+                }
+            }
+        } else {
+            return Err(CachedPieceLost.into());
+        };
         checked.decrypt(&mut piece, index, start)?;
         output.write_all(&piece)?;
     }

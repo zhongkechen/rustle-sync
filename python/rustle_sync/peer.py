@@ -19,9 +19,10 @@ from .advanced import AdvancedKey
 from .codec import decode, encode, sha, uint
 from .download import download_file
 from .filesystem import (
-    apply_metadata, destination, install_chunks, safe_name, safe_symlink_target, validate_metadata,
+    apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, safe_name, validate_metadata,
 )
 from .index import disk_stamp
+from .posix_acl import resolve_acl
 from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
@@ -56,10 +57,12 @@ def entry_path(entry, *, digest_size=20):
     if (main[b"state"] not in (1, 2) or entry_type not in (1, 2, 3, 5)
             or len(main[b"owner"]) != 20 or len(entry[b"sig"]) != 64):
         raise ValueError("Invalid signed entry")
-    if entry_type == 3:
-        link = main.get(b"link")
-        if not isinstance(link, bytes) or (main[b"state"] == 1 and not safe_symlink_target(link)):
-            raise ValueError("Invalid symbolic link manifest")
+    # Signed snapshots can include a reserved root_acl_entry with an empty
+    # target or a link we cannot safely install (e.g. an absolute path).
+    # Keep them in the verified tree; Folder.apply enforces the local policy
+    # without preventing safe siblings from syncing.
+    if entry_type == 3 and not isinstance(main.get(b"link"), bytes):
+        raise ValueError("Invalid symbolic link manifest")
     if entry_type == 5 and len(path) < 2:
         raise ValueError("Invalid extended attribute path")
     if not all(isinstance(number, int) and 0 <= number < 2**63 for number in (
@@ -98,6 +101,7 @@ def request_size(rate, maximum):
 class Channel:
     kind: str = ""
     buffer: bytearray = field(default_factory=bytearray)
+    tree: Tree | None = None
     files: list = field(default_factory=list)
     offset: int = 0
     upload: V2Upload | None = None
@@ -298,7 +302,12 @@ class PeerSession:
                     })
                     raise ValueError(f"Peer clock skew ({skew}s) exceeds sync_max_time_diff ({self.max_time_diff}s)")
             self.refresh_tree()
-            root = {b"m": b"root", b"hash": self.tree.root, b"time": now,
+            # An incoming offer or another channel can refresh the session tree
+            # between get_root and the queries for this particular snapshot.
+            channel.tree = self.tree
+            channel.files = []
+            channel.offset = 0
+            root = {b"m": b"root", b"hash": channel.tree.root, b"time": now,
                     b"your_time": message.get(b"time", 0), b"extra": {}}
             if self.advanced is not None:
                 root[b"acl_hash"] = self.advanced.acl[b"hash"]
@@ -316,23 +325,24 @@ class PeerSession:
             self.advanced.accept_entries(message[b"list"])
             send(channel_id, {b"m": b"acl_entries_accepted"})
         elif kind == b"get_nodes":
+            tree = channel.tree or self.tree
             nodes = {}
             for query in message[b"paths"]:
                 key, offset = (query[b"path"], query.get(b"from", 0)) if isinstance(query, dict) else (query, 0)
                 path = tuple(segment for segment in key.split(b"/") if segment)
                 if not isinstance(offset, int) or offset < 0:
                     raise ValueError("Invalid directory offset")
-                nodes[key] = self.tree.node(path, offset, max(1, 1000 // max(1, len(message[b"paths"]))))
+                nodes[key] = tree.node(path, offset, max(1, 1000 // max(1, len(message[b"paths"]))))
             send(channel_id, {b"m": b"nodes", b"nodes": nodes})
         elif kind in (b"get_files", b"get_files_next"):
             if kind == b"get_files":
-                channel.files = self.tree.query(message[b"paths"])
+                channel.files = (channel.tree or self.tree).query(message[b"paths"])
                 channel.offset = 0
             page = channel.files[channel.offset:channel.offset + 256]
             channel.offset += len(page)
             send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
         elif kind == b"get_have_pieces":
-            availability, bits = self.tree.availability()
+            availability, bits = (channel.tree or self.tree).availability()
             response = {
                 b"m": b"have_pieces", b"hash": availability,
                 b"prev_hash": message.get(b"prev_hash", bytes(self.folder.key.digest_size)),
@@ -406,7 +416,7 @@ def apply_entries(folder, tunnel, verifier, entries):
             if eligible is not None:
                 config, root = eligible
                 cached = download_v2(
-                    tunnel, entry, root, folder.cache_dir,
+                    tunnel, entry, root, None,
                     request_size=request_size(limit, 32768),
                     open_cache=lambda info: folder.open_piece_cache(config, entry, info),
                     install=False, peer_id=tunnel.remote_peer, fail_on_bad_piece=False,
@@ -420,6 +430,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                             cached.install(
                                 target_root, before_replace=check_install, preserve_metadata=True,
                                 enc_key=folder.key.enc_key, disk_path=disk_path, logical_main=logical,
+                                owner=resolve_acl(logical, folder.posix_fs_acl_mode),
                             )
                             return cached.info
 
@@ -465,7 +476,8 @@ def apply_entries(folder, tunnel, verifier, entries):
                 return None
             data, info = prefetched
             install_chunks(root, disk_path, (data,), before_replace=check_install,
-                           perm=logical.get(b"perm", 0o644), mtime=logical.get(b"mtime"))
+                           perm=manifest_mode(logical, 0o644), mtime=logical.get(b"mtime"),
+                           owner=resolve_acl(logical, folder.posix_fs_acl_mode))
             return info
 
         with folder.receive_lock:
@@ -476,8 +488,10 @@ def apply_entries(folder, tunnel, verifier, entries):
             if folder.apply(entry, install_prefetched):
                 if not xattr:
                     folder.restore_indexed_parent_mtime(disk_path)
-                if logical[b"state"] == 1 and logical[b"type"] == 2 and b"mtime" in logical and config.path:
-                    dir_mtimes.append((disk_path, destination(Path(config.path), disk_path), logical[b"mtime"]))
+                if logical[b"state"] == 1 and logical[b"type"] == 2 and config.path:
+                    mtime = directory_mtime(logical)
+                    if mtime is not None:
+                        dir_mtimes.append((disk_path, destination(Path(config.path), disk_path), mtime))
                 with folder.lock:
                     folder.last_sync = int(time.time())
 

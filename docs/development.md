@@ -71,7 +71,11 @@ The [signature primitive vectors](../resources/vectors/adr0005-signature-primiti
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
-Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
+An open state channel answers file, node and availability queries from the tree advertised by its latest `get_root`. An interleaved channel can advertise a newer snapshot. The daemon regression opens both channels on one tunnel, changes the share between requests and verifies each signed tree against its own advertised root.
+
+The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
+
+Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.13 or later. The full E2E suite requires a Python OpenSSL build with `ssl.HAS_PSK` enabled.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
 Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B history disk contracts use OpenSSL 3 (`brew install openssl@3` on macOS).
@@ -119,6 +123,29 @@ restart cases, the restarted node uses `--target-adapter`. The owner and any
 additional reader use `--peer-adapter`. The LAN and TCP tracker discovery workflows
 use `--peer-adapter` for the sender and `--target-adapter` for the receiver. The REST and
 legacy API transfer workflow tests the sender against a `--peer-adapter` receiver.
+
+On Linux, `test_lan_discovery_syncs_without_known_hosts` uses IPv4 broadcast
+(mode 2), while `test_ipv4_multicast_lan_discovery_syncs_without_known_hosts`
+uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
+Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
+LAN port, and no known hosts, DHT, Tracker or Relay.
+
+`test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` uses an
+explicit TLS-PSK protocol fixture, not the selected peer. It authenticates
+with an A/B share's binary password and canonical Base32 share ID, checks
+both DHE-PSK AES-GCM suites, fragmented ClientHello, unknown/wrong credentials,
+paused shares and wrong-share credentials, then publishes signed file data
+and verifies the read-only target's disk contents and isolation from another share.
+The signing and key generation run in fixture subprocesses over private pipes;
+the black-box runner never imports the implementation.
+New daemon and direct-client peer IDs are 20 bytes: byte zero is `0x20`,
+and the remaining 19 bytes are OS-generated randomness. Persisted, imported
+and explicitly supplied 20-byte IDs are preserved even with other prefixes;
+this is a generation rule, not an admission check. DHT node IDs and share
+credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
+certificate TLS use their original dispatch paths. The Python daemon needs
+Python 3.13+ with PSK support for direct standard TLS-PSK; a Python build
+without PSK support rejects this opening explicitly.
 
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
@@ -171,16 +198,26 @@ Only run trusted clients and adapters.
 
 ### Advanced-share denial interoperability
 
-An explicit denial is authenticated separately from invitation transport. An
-invitation SRP session only proves possession of the invitation secret; it
-does not identify the owner. Rustle Sync verifies the pinned owner certificate
-and a signature bound to the share, invitation, and applicant before saving
-a definitive denial. This also applies to the compatibility response format.
+The legacy `advanced` applicant accepts the exact two-field `access/rejected`
+response on the authenticated stream for its outstanding invitation. It
+records `denied` and clears the invitation, preserving the result offline.
+Invitation SRP proves possession of the invitation secret, not owner identity:
+an unsigned refusal stops enrollment without independent proof of an owner
+decision. It never grants access or changes an enrolled membership.
 
-A Rustle owner can return its signed decision in the format understood by a
-Resilio Sync 3.1.3 applicant. A stock Resilio Sync 3.1.3 owner sends an
-unsigned rejection. A Rustle applicant does not save that as definitive
-denial. A timeout, disconnect, expiry, or missing request is not a denial.
+Rustle owners continue to send signed denials, including in the compatible
+envelope. Signed replies must verify the pinned certificate and bind the
+share, invitation and applicant. Incomplete or invalid proof cannot fall
+back to unsigned handling. Timeouts, disconnects, expiry, missing requests
+and revocation are not refusals. The exception does not apply to
+`advanced-pq`, which requires both owner signatures under
+[ADR 0005](adr/0005-post-quantum-advanced-sharing.md).
+
+`v3` covers both owner directions, offline persistence and browser state.
+The unsigned-owner and replacement-stream cases use explicitly reported
+Python protocol fixtures, not the selected peer. Install `./python` even
+for a Rust target. Signature-specific retry checks remain in `rustle`;
+they do not establish post-quantum coverage.
 
 ### What a profile verifies
 
@@ -308,8 +345,7 @@ runner owns endpoint creation for each role, including both recovery sources.
 Use `--case "*-peer-creates"` to request peer-created shares only. Owner-side
 rejection remains in `v3`: it checks the owner clears the request and does not
 grant access. The member-side lifecycle in `v3` covers approval, role changes,
-and revocation; a definitive, signed `denied` state on the applicant is tested
-separately in `rustle`, including restart and browser cases. Keep private
+revocation and legacy refusal. Signature-specific checks remain in `rustle`. Keep private
 clients, adapter implementations, invocations and logs outside the public repository.
 
 ## Benchmark large signed-history imports
@@ -362,7 +398,9 @@ own output is valid.
 
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
-The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
+The daemon writes staged data at its final offsets in the receiving share's `.sync/<uppercase path SHA-1>.!sync` file. Hash each raw relative path component followed by a NUL, including the last component. The sparse file has no header; Rustle SQLite holds the signed metadata and durable prefix lengths. The older development-only `storage/pieces/` and `.sync/Parts/` layouts are not read. Downloads with bytes only in those old caches must fetch those bytes again; already installed files are unaffected. Final installation assembles and verifies a temporary file in the destination's own parent directory, then replaces the destination atomically.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
 to combine network and applicable format checks. Restart the same target
@@ -370,6 +408,8 @@ where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
 
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
+
+Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
 
 ### Handoff checklist
 

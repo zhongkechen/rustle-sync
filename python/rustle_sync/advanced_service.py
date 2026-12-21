@@ -91,6 +91,7 @@ class AdvancedShares:
             authority = DirectAuthority(enrollment.root, self.identity[fid], self.node.peer_id)
             self._refresh_revocations(key, authority, value[b"members"])
         return Folder(self.configs[fid], self.node.store, self.node.peer_id, key=key,
+                      posix_fs_acl_mode=self.node.posix_fs_acl_mode,
                       ignore_symlinks=self.node.ignore_symlinks,
                       sync_extended_attributes=self.node.sync_extended_attributes)
 

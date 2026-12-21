@@ -21,11 +21,11 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
-from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, validate_metadata
-from rustle_sync.protocol import open_state
+from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
+from rustle_sync.protocol import StandardKey, SubstreamClosed, open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
-from rustle_sync.resume import METADATA_BLOCK_SIZE, download_v2, resume
+from rustle_sync.resume import MAGIC, METADATA_BLOCK_SIZE, PieceStream, download_v2, resume
 from rustle_sync.store import FolderConfig, Store
 from rustle_sync.streams import StreamRules, _getxattr, _setxattr
 from rustle_sync.tree import Tree
@@ -211,6 +211,32 @@ class ClientTests(unittest.TestCase):
             self.assertEqual((self.folder / "demo.bin").read_bytes(), b"updated")
         self.assertEqual(self.transport.call_count, 2)
 
+    def test_pull_installs_precise_signed_posix_acl_mode(self):
+        data = b"content with precise permissions"
+        directory, _ = signed_dir([b"dir"], perm=0o755)
+        file, _ = signed_file(data, path=[b"dir", NAME], perm=0o644)
+        for entry, perm in ((directory, 0o750), (file, 0o640)):
+            entry[b"main"][b"acl"] = [
+                {b"type": 0, b"perm": perm, b"uid": 42, b"gid": 43, b"un": b"owner", b"gn": b"group"}
+            ]
+            entry[b"sig"] = SIGNING.sign(codec.sha(codec.encode(entry[b"main"])))
+        tree = Tree({(b"dir",): directory, (b"dir", NAME): file})
+        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel.open.return_value = b"data"
+        tunnel.expect.side_effect = [
+            {b"nodes": {b"/": {b"offset": 0, b"children": tree.children[()]}}},
+            {b"files": [directory, file]},
+            {b"nodes": {b"/dir/": {b"offset": 0, b"children": tree.children[(b"dir",)],
+                                  b"file": tree.leaves[(b"dir",)]}}},
+        ]
+        tunnel.record.return_value = {b"data": data, b"meta": codec.encode({b"info": metadata(data)})}
+        with patch("rustle_sync.download.open_share", return_value=(tunnel, b"stat", PUBLIC, tree.root)):
+            self.assertEqual(self.client.pull(self.folder), 1)
+        target = self.folder / "dir" / os.fsdecode(NAME)
+        self.assertEqual(target.read_bytes(), data)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(target.parent.stat().st_mode & 0o777, 0o750)
+
     def test_pull_creates_dirs_preserves_metadata_and_applies_deletes(self):
         stale_dir = self.folder / "removed_dir"
         stale_dir.mkdir()
@@ -265,7 +291,32 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(stale_dir.exists())
         self.assertTrue(keep_local.exists())
 
-    def test_pull_auto_selects_v2_and_persists_cache_for_file_over_v3_threshold(self):
+    def test_unanswered_file_login_reopens_once_on_the_same_tunnel(self):
+        login = {b"f": b"fixture", b"sig": b"signed entry"}
+        request = MAGIC + codec.frame(login)
+        cases = [
+            ([SubstreamClosed(), request], True, 2, None),
+            ([SubstreamClosed(), SubstreamClosed()], True, 2, SubstreamClosed),
+            ([SubstreamClosed()], False, 1, SubstreamClosed),
+            ([EOFError()], True, 1, EOFError),
+            ([MAGIC[:3], SubstreamClosed()], True, 1, SubstreamClosed),
+            ([MAGIC + codec.frame({b"f": b"different"})], True, 1, ValueError),
+        ]
+        for frames, retry, count, failure in cases:
+            with self.subTest(count=count, failure=failure), patch("rustle_sync.resume.time.sleep"):
+                tunnel = Mock()
+                tunnel.open.side_effect = [b"orig", b"next"]
+                tunnel.substream_buffer.side_effect = lambda _: bytearray()
+                tunnel.append_substream.side_effect = bytearray.extend
+                tunnel.receive.side_effect = frames
+                with self.assertRaises(failure) if failure else nullcontext():
+                    stream = PieceStream(tunnel, login, 1, retry_closed=retry)
+                    self.assertEqual(stream.channel, b"next")
+                self.assertEqual(tunnel.open.call_count, count)
+                self.assertEqual([c.args for c in tunnel.mux.call_args_list[:count]],
+                                 [(3, ch, request) for ch in [b"orig", b"next"][:count]])
+
+    def test_pull_auto_selects_v2_and_cleans_stage_for_file_over_v3_threshold(self):
         size = 1200 * 1024 + 5
         data = ((bytes(range(256)) * 4096) * 2)[:size]
         entry, digest = signed_file(data, name=b"big.bin", perm=0o600, mtime=1700004000)
@@ -299,7 +350,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(out_file.read_bytes(), data)
         self.assertEqual(out_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(int(out_file.stat().st_mtime), 1700004000)
-        self.assertTrue((cache / entry[b"main"][b"hash"].hex() / "0").is_file())
+        self.assertEqual(len(list(cache.glob("cli-*.stage.sqlite3"))), 1)
+        self.assertFalse(out_file.parent.joinpath(*map(os.fsdecode, staged_path((b"big.bin",)))).exists())
 
     def test_accepts_signed_empty_file_without_opening_data_stream(self):
         opening = snapshot(b"")
@@ -372,11 +424,27 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.transport.call_count, 2)
         self.assertEqual(resume_call.call_args_list[0], resume_call.call_args_list[1])
 
+    def test_publish_rejects_tunnel_authenticated_for_another_share(self):
+        source = self.folder / "wrong-share.txt"
+        source.write_bytes(b"must not publish")
+        writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
+        tunnel = Mock(peer=PEER, share=bytes(20))
+        self.assertNotEqual(tunnel.share, StandardKey(WRITE_KEY).share)
+        with (
+            patch("rustle_sync.publish.Tunnel", return_value=tunnel),
+            patch("rustle_sync.publish.open_state") as opening,
+        ):
+            with self.assertRaisesRegex(ValueError, "authenticated writable share"):
+                writer.publish(source)
+        opening.assert_not_called()
+        tunnel.message.assert_not_called()
+
     def test_publish_same_path_requires_opt_in_and_increments_version(self):
         source = self.folder / "demo.bin"
         source.write_bytes(b"new content")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         tunnel, state, _, tree = snapshot(b"original")
+        tunnel.share = StandardKey(WRITE_KEY).share
         with (
             patch("rustle_sync.publish.Tunnel", return_value=tunnel),
             patch("rustle_sync.publish.open_state", return_value=(state, PUBLIC, tree)),
@@ -400,7 +468,7 @@ class ClientTests(unittest.TestCase):
         source.write_bytes(b"recreated")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         old_del, old_digest = signed_file(b"original", state=2, time_val=200, otime=7)
-        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel = Mock(peer=PEER, share=StandardKey(WRITE_KEY).share)
         tunnel.expect.side_effect = [
             {b"nodes": {b"/": {b"offset": 0, b"children": {NAME: old_digest}}}},
             {b"files": [old_del]},
@@ -421,7 +489,7 @@ class ClientTests(unittest.TestCase):
         source = self.folder / "empty.txt"
         source.write_bytes(b"")
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
-        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel = Mock(peer=PEER, share=StandardKey(WRITE_KEY).share)
         tunnel.expect.side_effect = [{b"nodes": {b"/": {b"offset": 0, b"children": {}}}}]
         with (
             patch("rustle_sync.publish.Tunnel", return_value=tunnel),
@@ -704,11 +772,20 @@ class PeerIdAndCliTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.folder = Path(stack.enter_context(TemporaryDirectory()))
 
+    def test_peer_id_generation_replaces_entire_first_byte(self):
+        from rustle_sync.identity import generate_peer_id
+        raw = bytes([0xff]) + bytes(range(19))
+        with patch("rustle_sync.identity.token_bytes", return_value=raw) as rng:
+            self.assertEqual(generate_peer_id(), bytes([0x20]) + raw[1:])
+        rng.assert_called_once_with(20)
+
     def test_peer_id_persistence_hex_and_raw(self):
         id_file = self.folder / "state" / "peer.id"
         first = load_or_create_peer_id(id_file)
         self.assertEqual(len(first), 20)
+        self.assertEqual(first[0], 0x20)
         self.assertEqual(load_or_create_peer_id(id_file), first)
+        self.assertEqual(Client(ADDRESS, PORT, READ_KEY).peer_id[0], 0x20)
 
         c1 = Client(ADDRESS, PORT, READ_KEY, peer_id_file=id_file)
         c2 = Client(ADDRESS, PORT, READ_KEY, peer_id_file=id_file)
@@ -845,7 +922,7 @@ class PieceCacheTests(unittest.TestCase):
                     folder.open_piece_cache(config, entry, info)
             self.assertEqual(replacement.available(), {0})
 
-    def test_old_verified_cache_is_imported_but_distinct_signatures_stay_separate(self):
+    def test_legacy_piece_files_are_ignored_and_staged_generations_stay_separate(self):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
             share = root / "share"
@@ -858,24 +935,69 @@ class PieceCacheTests(unittest.TestCase):
             data = b"x" * PIECE_SIZE + b"end"
             entry, _ = signed_file(data)
             info = metadata(data)
-            legacy = folder.cache_dir / entry[b"main"][b"hash"].hex()
+            legacy = store.directory / "pieces" / config.id / entry[b"main"][b"hash"].hex()
             legacy.mkdir(parents=True)
             (legacy / "0").write_bytes(data[:PIECE_SIZE])
             (legacy / "1").write_bytes(b"bad")
             (legacy / "1.partial").write_bytes(b"e")
             cached = folder.open_piece_cache(config, entry, info)
-            self.assertEqual(cached.available(), {0})
+            self.assertEqual(cached.available(), set())
+            expected = codec.sha(NAME + b"\0").hex().upper() + ".!sync"
+            self.assertEqual(cached.directory, share / ".sync" / expected)
+            self.assertEqual((legacy / "0").read_bytes(), data[:PIECE_SIZE])
             self.assertEqual(cached.prefix(1), b"")
             self.assertTrue(cached.save(1, b"end"))
+            self.assertEqual(cached.directory.read_bytes(), b"\0" * PIECE_SIZE + b"end")
 
             # This has a distinct signed version even though its content hash is identical.
             main = {**entry[b"main"], b"time": 101, b"otime": 5}
             next_entry = {b"main": main, b"sig": SIGNING.sign(codec.sha(codec.encode(main)))}
             next_cache = folder.open_piece_cache(config, next_entry, info)
-            self.assertNotEqual(cached.directory, next_cache.directory)
+            self.assertEqual(cached.directory, next_cache.directory)
+            self.assertFalse(next_cache.directory.exists())
+            self.assertFalse(cached.save(0, data[:PIECE_SIZE]))
             self.assertEqual(next_cache.available(), set())
             self.assertFalse(folder.remote_wins(entry))
             self.assertEqual(folder.tree().entries[(NAME,)][b"sig"], next_entry[b"sig"])
+
+    def test_share_cache_restarts_prefix_and_rejects_linked_staging(self):
+        with TemporaryDirectory() as directory, ExitStack() as stack:
+            work = Path(directory)
+            share = work / "share"
+            share.mkdir()
+            store = Store(work / "state")
+            stack.callback(store.close)
+            config = FolderConfig("1", READ_KEY.decode(), "fixture", str(share))
+            store.put_folder(config)
+            data = b"x" * PIECE_SIZE + b"end"
+            entry, _ = signed_file(data)
+            info = metadata(data)
+            folder = Folder(config, store, PEER)
+            cached = folder.open_piece_cache(config, entry, info)
+            cached.save_prefix(1, b"e")
+            self.assertEqual(list(store.partial_files(config.id)), [])
+            self.assertTrue(cached.save(0, data[:PIECE_SIZE]))
+
+            folder = Folder(config, store, PEER)
+            cached = folder.partials[(NAME,)]
+            self.assertEqual(cached.available(), {0})
+            self.assertEqual(cached.verified(0), data[:PIECE_SIZE])
+            self.assertEqual(cached.prefix(1), b"e")
+
+            path = cached.directory
+            outside = work / "unrelated"
+            outside.write_bytes(b"unrelated")
+            path.unlink()
+            os.link(outside, path)
+            with self.assertRaises(OSError):
+                cached.save_prefix(1, b"en")
+            path.unlink()
+            path.symlink_to(outside)
+            with self.assertRaises(OSError):
+                cached.save_prefix(1, b"en")
+            cached.discard()
+            self.assertEqual(outside.read_bytes(), b"unrelated")
+
 
 
 class LanAndMultiSourceTests(unittest.TestCase):
@@ -965,7 +1087,9 @@ class LanAndMultiSourceTests(unittest.TestCase):
         t_a = threading.Thread(target=run_faulty_server, daemon=True)
         t_a.start()
 
-        cache = PieceCache(self.folder / "shared_cache", entry, info)
+        share_root = self.folder / "shared_cache"
+        share_root.mkdir()
+        cache = PieceCache(share_root, entry, info)
         out_dir = self.folder / "out"
         # First peer corrupts piece 1, but still supplies pieces 0, 2, 3, 4 on the same substream!
         result_a = download_v2(

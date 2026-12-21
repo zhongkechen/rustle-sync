@@ -351,11 +351,11 @@ class DashboardTests(DaemonTestCase):
         self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True)
 
     @requires_browser
-    @requires_version("rustle", feature="advanced")
-    def test_headless_chromium_advanced_share_member_signed_denial(self):
-        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True, signed_denial=True)
+    @requires_version("v3", feature="advanced")
+    def test_headless_chromium_advanced_share_member_denial(self):
+        self.check_headless_chromium_advanced_share_membership_lifecycle(peer_owns=True, deny_pending=True)
 
-    def check_headless_chromium_advanced_share_membership_lifecycle(self, *, peer_owns, signed_denial=False):
+    def check_headless_chromium_advanced_share_membership_lifecycle(self, *, peer_owns, deny_pending=False):
         owner = self.start_node("advanced-owner", command=self.peer_cli_command if peer_owns else None,
                                 folder_rescan_interval=0.25)
         member = self.start_node("advanced-member", command=None if peer_owns else self.peer_cli_command,
@@ -368,7 +368,7 @@ class DashboardTests(DaemonTestCase):
             "ownerPort": owner.peer_port,
             "ownerHost": LOOPBACK,
             "peerOwns": peer_owns,
-            "signedDenial": signed_denial,
+            "denyPending": deny_pending,
         }
         join_peers = {}
         if not peer_owns:
@@ -392,8 +392,8 @@ class DashboardTests(DaemonTestCase):
         if peer_owns:
             member_shares = member.http("GET", "advanced")["shares"]
             self.assertEqual([item["role"] for item in member_shares],
-                             ["denied" if signed_denial else "revoked"])
-            if signed_denial:
+                             ["denied" if deny_pending else "revoked"])
+            if deny_pending:
                 self.assertFalse(list(member.share.iterdir()))
             return
         [owner_share] = owner.http("GET", "advanced")["shares"]

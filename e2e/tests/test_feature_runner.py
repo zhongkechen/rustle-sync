@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MPL-2.0
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 from functools import wraps
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -18,7 +20,7 @@ DIR = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(DIR), *sys.path]):
     from client_adapters import AdapterHTTPError, PeerAdapter, PeerSpec, TargetAdapter
     from rustle_adapter import RustleAdapter
-    from disk_contract import data, decode, encode
+    from disk_contract import data, decode, encode, stopped_data
     from fixtures import DaemonTestCase
     import run as runner
     from run import main
@@ -28,6 +30,87 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_standard_tls_fixture_child_failure_is_not_reported_as_success(self):
+        # CI may run the implementation suite first in this interpreter.
+        # Verify the fixture's isolation in a genuinely fresh runner process,
+        # rather than deleting any modules or assuming the host is clean.
+        subprocess.run([sys.executable, "-c", r"""
+import sys
+import unittest
+sys.path.insert(0, sys.argv[1])
+check = unittest.TestCase()
+check.assertFalse("rustle_sync" in sys.modules, "fixture runner started contaminated")
+from standard_tls_peer import exchange
+check.assertTrue(exchange({"operation": "generate"})["read_key"].startswith("B"))
+with check.assertRaisesRegex(AssertionError, r"Standard TLS peer failed \(exit [1-9]\d*\)"):
+    exchange({"operation": "invalid fixture operation"})
+check.assertFalse("rustle_sync" in sys.modules, "fixture runner imported implementation")
+""", str(DIR)], check=True, timeout=65)
+
+    def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            path = node.state / "rustle-sync.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    PRAGMA journal_mode=DELETE;
+                    PRAGMA user_version=1;
+                    CREATE TABLE sample(value);
+                    INSERT INTO sample VALUES (42);
+                """)
+            # Spill dirty pages, then exit without SQLite cleaning up.
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("PRAGMA cache_size=3; PRAGMA cache_spill=ON; BEGIN IMMEDIATE; UPDATE sample SET value=0;")
+db.executemany("INSERT INTO sample VALUES (zeroblob(4096))", [()] * 64)
+os._exit(0)
+""", str(path)], check=True, timeout=10)
+            before = {f.name: f.read_bytes() for f in node.state.iterdir()}
+            self.assertIn(path.name + "-journal", before)
+            with self.assertRaises(sqlite3.OperationalError):
+                data(node, "SELECT value FROM sample")
+            self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
+            self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
+
+    def test_manifest_poll_does_not_fail_on_a_transient_database_lock(self):
+        with TemporaryDirectory() as tmp:
+            receiver = SimpleNamespace(state=Path(tmp))
+            with closing(sqlite3.connect(receiver.state / "rustle-sync.sqlite3")) as writer:
+                writer.executescript("""
+                    PRAGMA user_version=1;
+                    CREATE TABLE files (folder TEXT, path BLOB, entry BLOB);
+                """)
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("INSERT INTO files VALUES (?, ?, ?)", ("fixture", b"path", b"entry"))
+                self.assertFalse(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+                writer.commit()
+                self.assertTrue(test_manifest_pages.manifest_index_ready(receiver, "fixture", 1))
+
+                writer.execute("PRAGMA user_version=2")
+                with self.assertRaises(AssertionError):
+                    test_manifest_pages.manifest_index_ready(receiver, "fixture", 1)
+
+    def test_signed_history_poll_retries_a_busy_index_but_requires_exact_states(self):
+        matches = test_manifest_pages.signed_history_matches
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            with closing(sqlite3.connect(node.state / "rustle-sync.sqlite3")) as writer:
+                writer.executescript("""
+                    PRAGMA user_version=1;
+                    CREATE TABLE files (folder TEXT, path BLOB, entry BLOB);
+                """)
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("INSERT INTO files VALUES (?, ?, ?)",
+                               ("share", b"gone", encode({b"main": {b"state": 2}})))
+                self.assertFalse(matches(node, "share", {}))
+                writer.commit()
+                self.assertFalse(matches(node, "share", {"gone": 1}))
+                self.assertTrue(matches(node, "share", {"gone": 2}))
+                writer.execute("DROP TABLE files")
+                with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+                    matches(node, "share", {})
+
     def test_optimized_runner_never_executes_or_writes_a_report(self):
         env = os.environ.copy()
         env.pop("PYTHONOPTIMIZE", None)
@@ -124,6 +207,15 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertIn("test_read_only_archive_persists_across_restart", archive)
         self.assertFalse(sync & archive)
 
+    def test_ipv4_lan_multicast_and_existing_lan_cases_are_selected_independently(self):
+        names = {"test_lan_discovery_syncs_without_known_hosts",
+                 "test_ipv4_multicast_lan_discovery_syncs_without_known_hosts"}
+        arguments = ("--profile", "v2", "--feature", "discovery")
+        self.assertLessEqual(names, self.list_cases(*arguments))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(self.list_cases(*arguments, "--case", name), {name})
+
     def test_standard_workflow_profiles_follow_the_share_protocol(self):
         baseline = self.list_cases("--profile", "v2")
         extended = self.list_cases("--profile", "v3")
@@ -143,15 +235,15 @@ class FeatureRunnerTests(unittest.TestCase):
         rustle = self.list_cases("--profile", "rustle")
         self.assertLess(extended, rustle)
         self.assertEqual(rustle, self.list_cases("--profile", "all"))
-        self.assertTrue({
-            "advanced-peer-denies",
-            "test_advanced_peer_owner_denies_pending_enrollment",
-            "test_owner_redelivers_signed_denial_on_new_substream",
-            "test_advanced_member_denial_survives_restart",
-            "test_headless_chromium_advanced_share_member_signed_denial",
-        } <= rustle - extended)
+        self.assertIn("test_owner_redelivers_signed_denial_on_new_substream", rustle - extended)
         for case in (
             "advanced-target-denies",
+            "advanced-peer-denies",
+            "test_advanced_peer_owner_denies_pending_enrollment",
+            "test_owner_redelivers_denial_on_new_substream",
+            "test_advanced_member_denial_survives_restart",
+            "test_headless_chromium_advanced_share_member_denial",
+            "test_legacy_unsigned_refusal_survives_offline_restart",
             "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
@@ -194,7 +286,7 @@ class FeatureRunnerTests(unittest.TestCase):
                 self.assertEqual(self.list_cases("--profile", profile, *endpoints), expected)
         cases = self.list_cases("--profile", "v3", "--case", "advanced-*-denies",
                                 "--peer-adapter", "third-party")
-        self.assertEqual(cases, {"advanced-target-denies"})
+        self.assertEqual(cases, {"advanced-target-denies", "advanced-peer-denies"})
         self.assertEqual(self.list_cases("--profile", "rustle", "--case", "advanced-*-denies",
                                          "--peer-adapter", "third-party"),
                          {"advanced-target-denies", "advanced-peer-denies"})
@@ -256,7 +348,7 @@ class FeatureRunnerTests(unittest.TestCase):
                                                  "nonexistent:Adapter"), expected)
         names = self.list_cases("--profile", "v3", "--feature", "advanced")
         self.assertTrue({"advanced-peer-owns", "advanced-target-owns", "advanced-target-denies"} <= names)
-        self.assertNotIn("advanced-peer-denies", names)
+        self.assertIn("advanced-peer-denies", names)
         self.assertIn("advanced-peer-denies", self.list_cases("--profile", "all", "--feature", "advanced"))
         name = "advanced-target-denies"
         self.assertEqual(self.list_cases("--profile", "v3", "--case", name), {name})

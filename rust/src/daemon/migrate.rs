@@ -15,14 +15,15 @@ use serde_json::Value as Json;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value, MAX_RECORD};
 use crate::crypto::{
-    crypt_piece, decrypt_piece_hashes, encrypt_main, random, read_path, safe_component, safe_link,
-    sha1, RelativePath, ShareKey,
+    crypt_piece, decrypt_piece_hashes, encrypt_main, generate_peer_id, read_path, safe_component,
+    safe_link, sha1, RelativePath, ShareKey,
 };
 use crate::decrypt::database::{
     ensure_stopped, fields, has_table, index_main, number, open, value_bytes, Field,
 };
 use crate::folder::{
-    entry_path, open_share_file, stamp, visible_name, Folder, ImportedRecord, Preferences, Stamp,
+    entry_path, next_partial_data, open_share_file, stage_name, stamp, visible_name, Folder,
+    ImportedRecord, Preferences, Stamp,
 };
 use crate::transfer::{content_hash, validate_info};
 
@@ -81,7 +82,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
         .data("peer_id")
         .ok()
         .and_then(|value| value.try_into().ok())
-        .unwrap_or_else(random);
+        .unwrap_or_else(generate_peer_id);
     let mut destination_settings = Settings::startup(&defaults)?;
     if let Some(name) = original
         .data("device")
@@ -238,6 +239,7 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                 peer,
                 false,
                 registration.prefs.clone(),
+                0,
             )?;
             import_index(&folder, &database, public, &mut report)?;
         } else {
@@ -627,15 +629,7 @@ fn import_pieces(
     predecessor: Option<Stamp>,
     report: &mut Report,
 ) -> Result<()> {
-    let cache = folder
-        .piece_store(entry, predecessor)?
-        .context("import cache in use")?;
-    cache.metadata(entry, info)?;
-    let parts = path
-        .iter()
-        .flat_map(|part| part.iter().copied().chain(std::iter::once(0)))
-        .collect::<Vec<_>>();
-    let legacy = format!("{}.!sync", hex::encode_upper(sha1(&[&parts])));
+    let legacy = stage_name(path);
     let mut candidates = Vec::new();
     if number(row, 0x26, Some(0))? & 0x100 != 0 {
         let mut marker = path.clone();
@@ -643,21 +637,21 @@ fn import_pieces(
             .last_mut()
             .context("missing partial filename")?
             .extend(b".rsls");
-        candidates.push(marker);
+        candidates.push((marker, false));
     }
-    candidates.push(vec![b".sync".to_vec(), legacy.into_bytes()]);
+    candidates.push((vec![b".sync".to_vec(), legacy.into_bytes()], true));
     let mut partial = None;
-    for candidate in candidates {
+    for (candidate, recover_unmarked) in candidates {
         match open_share_file(&folder.root, &candidate) {
             Ok(file) => {
-                partial = Some(file);
+                partial = Some((file, recover_unmarked));
                 break;
             }
             Err(error) if missing(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    let Some(mut partial) = partial else {
+    let Some((mut partial, recover_unmarked)) = partial else {
         return Ok(());
     };
     let bitmap = row
@@ -674,36 +668,57 @@ fn import_pieces(
     let cap = usize::try_from(partial.metadata()?.len())?.min(size);
     let width = key.digest_size();
     let mut piece = vec![0; length.min(size)];
+    let mut ranges = Vec::new();
+    let mut next_data = Some(0);
     for index in 0..cap.div_ceil(length) {
-        if bitmap.is_some_and(|bitmap| {
+        let unmarked = bitmap.is_some_and(|bitmap| {
             bitmap
                 .get(index / 8)
                 .is_none_or(|byte| byte & (1 << (index % 8)) == 0)
-        }) {
-            continue;
-        }
+        });
         let offset = index * length;
         let part = &mut piece[..length.min(size - offset)];
+        let end = offset + part.len();
+        if unmarked {
+            if !recover_unmarked || end > cap {
+                continue;
+            }
+            // Resilio can leave the bit clear after writing the complete piece.
+            // Skip ranges known to be entirely sparse, then verify the digest.
+            if next_data.is_some_and(|data| data <= offset as u64) {
+                next_data = next_partial_data(&partial, offset as u64)?;
+            }
+            if next_data.is_some_and(|data| data >= end as u64) {
+                continue;
+            }
+        }
         let expected = &encrypted[index * width..(index + 1) * width];
         partial.seek(SeekFrom::Start(offset as u64))?;
-        if partial.read_exact(part).is_err() {
-            count(report, "rejected_pieces");
+        if end > cap || partial.read_exact(part).is_err() {
+            if !unmarked {
+                count(report, "rejected_pieces");
+            }
             continue;
         }
-        if key.hash(part) != expected {
+        let mut actual = key.hash(part);
+        if actual != expected {
             if let (Some(encryption), Some(hashes)) = (&key.encryption, &plain) {
                 let digest = &hashes[index * width..(index + 1) * width];
-                if key.hash(part) == digest {
+                if actual == digest {
                     crypt_piece(part, encryption, digest, offset as u64, 0);
+                    actual = key.hash(part);
                 }
             }
         }
-        if key.hash(part) == expected {
-            cache.put(index, part)?;
+        if actual == expected {
+            ranges.push((index, part.len()));
             count(report, "verified_pieces");
-        } else {
+            if unmarked {
+                count(report, "recovered_unmarked_pieces");
+            }
+        } else if !unmarked {
             count(report, "rejected_pieces");
         }
     }
-    Ok(())
+    folder.import_piece_progress(entry, info, predecessor, &ranges)
 }

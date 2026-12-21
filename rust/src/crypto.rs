@@ -7,9 +7,9 @@ use aes::Aes128;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use sha1::{Digest, Sha1};
-use sha2::Sha256;
+use sha2::{Digest as DigestV10, Sha256};
 use sha3::Keccak256;
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value};
@@ -18,8 +18,17 @@ pub(crate) type RelativePath = Vec<Vec<u8>>;
 
 pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut random = [0; N];
-    OsRng.fill_bytes(&mut random);
+    SysRng
+        .try_fill_bytes(&mut random)
+        .expect("OS randomness is unavailable");
     random
+}
+
+/// Generate a new daemon or direct-client peer ID, not a share key or DHT ID.
+pub(crate) fn generate_peer_id() -> [u8; 20] {
+    let mut id = random::<20>();
+    id[0] = 0x20;
+    id
 }
 
 pub(crate) fn sha1(parts: &[&[u8]]) -> [u8; 20] {
@@ -379,8 +388,8 @@ pub(crate) fn encrypt_main(logical: Value, key: &Key) -> Result<Value> {
     let mut inner = dict([("type", Value::Int(kind))]);
     copy_fields(&logical, &mut inner, &["write_times"]);
     match kind {
-        1 => copy_fields(&logical, &mut inner, &["mtime", "perm"]),
-        2 => copy_fields(&logical, &mut inner, &["perm"]),
+        1 => copy_fields(&logical, &mut inner, &["mtime", "perm", "acl"]),
+        2 => copy_fields(&logical, &mut inner, &["perm", "acl"]),
         3 => copy_fields(&logical, &mut inner, &["link"]),
         5 => {}
         _ => bail!("unsupported manifest type"),
@@ -426,6 +435,9 @@ fn decrypt_main(wire: &Value, key: &Key) -> Result<Value> {
         &mut logical,
         &["write_times", "perm", "mtime", "link"],
     );
+    if matches!(kind, 1 | 2) {
+        copy_fields(&inner, &mut logical, &["acl"]);
+    }
     Ok(logical)
 }
 
@@ -488,6 +500,22 @@ pub(crate) fn decrypt_piece_hashes(info: &Value, key: &Key) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_families_match_reference_vectors() {
+        assert_eq!(
+            hex::encode(sha1(&[b"a", b"bc"])),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex::encode(keccak20(b"abc")),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e3"
+        );
+    }
 
     #[test]
     fn aes_cbc_matches_pkcs7_reference_vector() {

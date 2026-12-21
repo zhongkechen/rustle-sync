@@ -9,6 +9,8 @@ from pathlib import Path
 import secrets
 import stat
 
+from .posix_acl import apply_owner
+
 
 MAX_PATH_DEPTH = 32
 
@@ -38,6 +40,33 @@ def safe_symlink_target(target):
         isinstance(target, bytes) and 0 < len(target) <= 4096
         and not target.startswith(b"/") and b"\0" not in target and b"\\" not in target
     )
+
+
+def _posix_mode(logical):
+    records = logical.get(b"acl")
+    if isinstance(records, list):
+        posix = [
+            record for record in records
+            if isinstance(record, dict) and type(record.get(b"type")) is int and record[b"type"] == 0
+        ]
+        if len(posix) == 1:
+            mode = posix[0].get(b"perm")
+            if type(mode) is int and 0 <= mode <= 0o777:
+                return mode
+    return None
+
+
+def manifest_mode(logical, default=None):
+    """Prefer unambiguous POSIX mode bits in a verified manifest's ACL."""
+    mode = _posix_mode(logical)
+    return logical.get(b"perm", default) if mode is None else mode
+
+
+def directory_mtime(logical):
+    # A POSIX directory manifest can carry only the version timestamp.
+    if b"mtime" not in logical and _posix_mode(logical) is not None:
+        return logical.get(b"time")
+    return logical.get(b"mtime")
 
 
 def validate_metadata(perm, mtime):
@@ -101,10 +130,10 @@ def safe_share_symlink(root, path, target):
     return False
 
 
-def apply_metadata(target, *, perm=None, mtime=None, is_dir=False):
+def apply_metadata(target, *, perm=None, mtime=None, is_dir=False, owner=None, expected_identity=None):
     """Apply sanitized permissions and timestamps via a no-follow file descriptor."""
     validate_metadata(perm, mtime)
-    if perm is None and (mtime is None or mtime < 0):
+    if owner is None and perm is None and (mtime is None or mtime < 0):
         return
     target = Path(target).absolute()
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -113,8 +142,13 @@ def apply_metadata(target, *, perm=None, mtime=None, is_dir=False):
     with open_directory(target.anchor, target.parts[1:-1]) as directory:
         fd = os.open(target.name, flags, dir_fd=directory)
         try:
-            if not is_dir and not stat.S_ISREG(os.fstat(fd).st_mode):
+            status = os.fstat(fd)
+            if expected_identity is not None and (status.st_dev, status.st_ino) != expected_identity:
+                raise OSError("Destination changed during metadata update")
+            if not is_dir and not stat.S_ISREG(status.st_mode):
                 raise ValueError("Destination must be a regular file")
+            if owner is not None:
+                apply_owner(fd, owner)
             if perm is not None:
                 mode = perm & 0o777
                 os.fchmod(fd, mode | 0o700 if is_dir else mode | 0o400)
@@ -225,14 +259,14 @@ def destination(output, path, *, create=False):
 
 
 @contextmanager
-def open_directory(root, parents, *, create=False):
+def open_directory(root, parents, *, create=False, mode=0o777):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
     directory = os.open(root, flags)
     try:
         for part in parents:
             if create:
                 try:
-                    os.mkdir(part, dir_fd=directory)
+                    os.mkdir(part, mode, dir_fd=directory)
                 except FileExistsError:
                     pass
             next_directory = os.open(part, flags, dir_fd=directory)
@@ -262,7 +296,8 @@ def file_chunks(file):
         yield chunk
 
 
-def install_chunks(output, path, chunks, *, before_replace=None, compare=False, mode=None, perm=None, mtime=None):
+def install_chunks(output, path, chunks, *, before_replace=None, compare=False, mode=None,
+                   perm=None, mtime=None, create_parents=True, owner=None):
     """Install verified chunks atomically and return the path, size and SHA-256."""
     out = destination(output, path)
     name = path[-1]
@@ -274,7 +309,7 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
     if file_mode is None and perm is not None:
         # Allow the daemon to read, archive and rescan its installed file.
         file_mode = (perm & 0o777) | 0o400
-    with open_directory(output, path[:-1], create=True) as directory:
+    with open_directory(output, path[:-1], create=create_parents) as directory:
         fd = os.open(replacement, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, "wb") as temp:
@@ -283,6 +318,8 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
                     digest.update(chunk)
                     size += len(chunk)
                 temp.flush()
+                if owner is not None:
+                    apply_owner(temp.fileno(), owner)
                 if file_mode is not None:
                     os.fchmod(temp.fileno(), file_mode)
                 if mtime is not None:
@@ -295,7 +332,7 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
                     status = None
                 if status is not None and not stat.S_ISREG(status.st_mode):
                     raise ValueError("Destination must be a regular file")
-                if compare and status is not None and status.st_size == size:
+                if compare and owner is None and status is not None and status.st_size == size:
                     existing = hashlib.sha256()
                     current = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
                     with os.fdopen(current, "rb") as file:
@@ -316,6 +353,7 @@ def install_chunks(output, path, chunks, *, before_replace=None, compare=False, 
     return out, size, digest.hexdigest(), True
 
 
-def write_file(output, path, data, *, perm=None, mtime=None):
-    out, _, _, changed = install_chunks(output, path, (data,), compare=True, perm=perm, mtime=mtime)
+def write_file(output, path, data, *, perm=None, mtime=None, create_parents=True):
+    out, _, _, changed = install_chunks(output, path, (data,), compare=True, perm=perm, mtime=mtime,
+                                        create_parents=create_parents)
     return out, changed

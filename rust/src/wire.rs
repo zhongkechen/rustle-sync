@@ -267,6 +267,24 @@ impl Stream {
         }
     }
 
+    /// Inspect a direct TCP record without consuming any TLS bytes.
+    pub(crate) fn standard_tls_opening(&self) -> Result<bool> {
+        let Self::Tcp(socket) = self else {
+            return Ok(false);
+        };
+        socket.set_read_timeout(Some(IO_TIMEOUT))?;
+        let mut first = [0];
+        ensure!(socket.peek(&mut first)? == 1, "peer closed before opening");
+        Ok(first[0] == 0x16)
+    }
+
+    pub(crate) fn into_tcp(self) -> Result<TcpStream> {
+        match self {
+            Self::Tcp(socket) => Ok(socket),
+            _ => bail!("standard TLS-PSK requires direct TCP"),
+        }
+    }
+
     pub(crate) fn prefix(&mut self) -> Result<[u8; 4]> {
         self.prepare()?;
         let mut prefix = [0; 4];
@@ -402,8 +420,9 @@ impl Tunnel {
         if credential.encrypted {
             hello.put("type", int(4));
         }
-        stream.write_all(GREETING)?;
-        stream.write_all(&frame(&hello)?)?;
+        // Match the Python client. With TCP_NODELAY separate writes
+        // can deliver the six-byte greeting before the opening record.
+        stream.write_all(&[GREETING, &frame(&hello)?].concat())?;
         let offer = receive_plain(&mut stream)?;
         let salt = offer.data("salt")?;
         let remote_public = offer.data("pub")?;
@@ -506,6 +525,31 @@ impl Tunnel {
             stream,
             tx: Some(StreamCipher::new(&session[20..], &nonce)?),
             rx: Some(StreamCipher::new(&session[..20], remote_nonce)?),
+            packed: Vec::new(),
+            position: 0,
+            compression: None,
+            compressed_tx_bytes: (0, 0),
+            share: share.to_vec(),
+            local,
+            remote: [0; 20],
+            remote_user: None,
+        };
+        tunnel.receive_hello(b"tunnel_connect")?;
+        tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
+        Ok(tunnel)
+    }
+
+    pub(crate) fn accept_standard_tls(
+        stream: SslStream<TcpStream>,
+        local: PeerId,
+        share: &[u8],
+    ) -> Result<Self> {
+        let stream = Stream::Tls(Box::new(stream));
+        stream.prepare()?;
+        let mut tunnel = Self {
+            stream,
+            tx: None,
+            rx: None,
             packed: Vec::new(),
             position: 0,
             compression: None,
@@ -715,6 +759,13 @@ impl Tunnel {
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
+                // No unread bytes remain and the transport was idle. Release
+                // the large receive allocation without churning it during
+                // active transfers or dropping a partially buffered frame.
+                if self.packed.capacity() > READ_CHUNK {
+                    self.packed = Vec::new();
+                    self.position = 0;
+                }
                 Ok(false)
             }
             Err(error) => Err(error.into()),
@@ -931,5 +982,32 @@ fn invitation_records_accept_plain_and_fragmented_zlib_only() -> Result<()> {
     );
     assert!(receive("truncated_zlib").is_err());
     assert!(receive("trailing_byte").is_err());
+    Ok(())
+}
+
+#[test]
+fn idle_tunnel_releases_consumed_large_receive_buffer() -> Result<()> {
+    let (mut sender, mut receiver) = test_tunnels(&[1; 20])?;
+    let channel = [3; 4];
+    // Normal frames crossing the tunnel, without using the record-size limit.
+    let payload = vec![7; 128 * 1024];
+    let send = std::thread::spawn(move || -> Result<Tunnel> {
+        sender.mux(3, channel, &payload)?;
+        sender.mux(3, channel, b"queued")?;
+        Ok(sender)
+    });
+    assert_eq!(receiver.receive()?.payload, vec![7; 128 * 1024]);
+    let mut sender = send.join().expect("sender thread must finish")?;
+    let before_idle = receiver.packed.capacity();
+    assert!(before_idle > READ_CHUNK);
+    assert!(receiver.ready(Duration::from_millis(10))?);
+    assert_eq!(receiver.packed.capacity(), before_idle);
+    assert_eq!(receiver.receive()?.payload, b"queued");
+    assert!(!receiver.ready(Duration::from_millis(10))?);
+    assert!(receiver.packed.capacity() <= READ_CHUNK);
+
+    sender.mux(3, channel, b"after idle")?;
+    assert!(receiver.ready(Duration::from_millis(10))?);
+    assert_eq!(receiver.receive()?.payload, b"after idle");
     Ok(())
 }

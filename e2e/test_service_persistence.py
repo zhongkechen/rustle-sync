@@ -285,6 +285,12 @@ def exercise_disconnected_advanced(target_command, peer_command):
             ordinary = node.add("ab")
             reader = peer.add("ab", ordinary["read_key"])
             peer.connect(reader["id"], node)
+            node.connect(ordinary["id"], peer)
+            ordinary_baseline = b"ordinary share before disconnect"
+            (node.share / "ordinary-baseline.txt").write_bytes(ordinary_baseline)
+            ordinary_copy = peer.share / "ordinary-baseline.txt"
+            wait_for("unrelated share syncs before restart", 20,
+                     lambda: ordinary_copy.is_file() and ordinary_copy.read_bytes() == ordinary_baseline)
             advanced_path = node.root / "advanced"
             advanced_path.mkdir()
             advanced_id = node.http("POST", "advanced", {
@@ -518,7 +524,7 @@ class ServicePersistenceTests(DaemonTestCase):
         self.assertEqual(state(), "revoked")
         self.assertEqual(local.read_bytes(), payload)
 
-    @requires_version("rustle", feature="advanced")
+    @requires_version("v3", feature="advanced")
     def test_advanced_member_denial_survives_restart(self):
         owner, target, oid, mid, member = self.join_advanced_reader()
         identity = target.http("GET", "client")["peerid"]

@@ -33,6 +33,26 @@ Authentication is required to bind the management interface to a non-loopback ad
 
 Management requests are handled with bounded application concurrency. On Linux, accepted Rust management connections inherit the listener’s write timeout. macOS does not inherit it; the application concurrency limit still applies. Socket reads and TLS handshakes are handled separately from application requests. Use a trusted network or a rate-limited reverse proxy if remote management is required.
 
+### Concurrent outgoing peers per share
+
+By default, the daemon schedules up to **10** outgoing peers concurrently per share. Set `"max_parallel_peers": 4` at the top level of the startup JSON or add `--max-parallel-peers 4` to the serve command. The supported range is **1–16**, the command line takes precedence, and changes take effect on restart. This option does not limit the peer roster or change inbound or daemon-wide connection limits.
+
+## POSIX ownership and permissions
+
+Set `posix_fs_acl_mode` at the top level of the startup JSON. Only the integers below are accepted. Restart to apply the setting to the daemon's user shares. Changing it does not rewrite signed history.
+
+| Mode | Newly signed regular files and subdirectories | Receiving a verified POSIX record |
+| --- | --- | --- |
+| `0` (default) | Add no owner or group record | Use permission bits only and leave ownership decisions local |
+| `1` | Send UID, GID, permissions and account names, leaving unresolved names empty | Use numeric UID and GID directly. IDs must mean the same thing on both hosts |
+| `2` | Send the record only when both names are available | Resolve both names locally. Never substitute remote IDs if lookup fails |
+
+**Enable mode 1 or 2 only if you trust every writer.** A writer can designate local accounts, including privileged accounts. Peers of an unencrypted share can see account names and IDs. Encrypted shares keep the record inside encrypted metadata. The process needs permission to assign the requested owner and group and must retain access to the paths it manages. Avoid granting extra privileges to sync untrusted shares.
+
+Without a POSIX record, normal permission handling applies. With mapping enabled, an invalid record, failed name lookup or denied ownership change prevents installation of that version. Regular files receive ownership and permissions before replacement. Rustle uses only the low nine permission bits and keeps owner read access on files and owner read, write and search access on directories. Deletion records retain the previous metadata. Deleting a path never requires an ownership change.
+
+Mapping excludes share roots, symlinks, internal service shares and ciphertext-only replicas. Rustle does not install named-user, named-group or default ACLs.
+
 ## Choose how peers connect
 
 - **Same network:** Create a share on one node and join on the other with its key. Leave LAN discovery enabled, or add the reachable IP address and peer port under **Known hosts**. Do not enter the Web UI port as a peer port.

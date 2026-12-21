@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from .codec import decode, frame, rolling_checksum, sha
 from .encrypted import decrypt_file_data, decrypt_manifest_main
 from .filesystem import (
-    apply_metadata, destination, ensure_directory, remove_entry, safe_name,
+    apply_metadata, destination, ensure_directory, manifest_mode, remove_entry, safe_name,
     safe_share_symlink, write_file, write_symlink,
 )
 from .manifest import node_children, snapshot_entries, verify_entry
@@ -110,7 +110,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
             continue
 
         if entry_type == 2:
-            created = ensure_directory(output, path, perm=logical.get(b"perm"))
+            created = ensure_directory(output, path, perm=manifest_mode(logical))
             dir_mtimes.append((path, created, logical.get(b"mtime")))
             continue
 
@@ -149,7 +149,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
             with cache_ctx as cache_dir:
                 if download_v2(
                     tunnel, entry, output, Path(cache_dir),
-                    verbose=True, compare=True, preserve_metadata=True,
+                    verbose=True, compare=True, preserve_metadata=True, retry_closed=True,
                     enc_key=material.enc_key, disk_path=path, logical_main=logical,
                     hash_fn=material.hash_fn, digest_size=material.digest_size,
                 ) is None:
@@ -163,7 +163,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
                 hash_fn=material.hash_fn, digest_size=material.digest_size, sign_raw=material.sign_raw,
             )
         out, changed = write_file(
-            output, path, data, perm=logical.get(b"perm"), mtime=logical.get(b"mtime"),
+            output, path, data, perm=manifest_mode(logical), mtime=logical.get(b"mtime"),
         )
         print(
             f"{'wrote' if changed else 'unchanged'} {str(out.relative_to(output))!r} "
@@ -183,7 +183,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
             skipped += 1
             continue
         data, _ = download_v2_bytes(
-            tunnel, verifier, digest, entry,
+            tunnel, verifier, digest, entry, retry_closed=True,
             encrypted=material.encrypted, enc_key=material.enc_key,
             hash_fn=material.hash_fn, digest_size=material.digest_size, sign_raw=material.sign_raw,
         )

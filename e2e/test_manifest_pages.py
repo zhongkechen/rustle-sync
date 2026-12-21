@@ -57,8 +57,36 @@ def start_selective(receiver, owner, read_key):
     return fid
 
 
-def saved_index(receiver, fid):
-    return data(receiver, "SELECT path, entry FROM files WHERE folder=? ORDER BY path", (fid,))
+def saved_index(receiver, fid, *, timeout=5):
+    return data(receiver, "SELECT path, entry FROM files WHERE folder=? ORDER BY path", (fid,),
+                timeout=timeout)
+
+
+def poll_index(receiver, fid):
+    # A running target may be committing the index. Let wait_for retry
+    # within its deadline. A busy index is distinct from an empty index.
+    try:
+        return saved_index(receiver, fid, timeout=0)
+    except sqlite3.OperationalError as error:
+        code = getattr(error, "sqlite_errorcode", None)
+        if code is not None:
+            if code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+        elif str(error) not in ("database is locked", "database table is locked"):
+            raise
+        return None
+
+
+def manifest_index_ready(receiver, fid, expected_count):
+    rows = poll_index(receiver, fid)
+    return rows is not None and len(rows) == expected_count
+
+
+def signed_history_matches(node, fid, expected):
+    rows = poll_index(node, fid)
+    if rows is None:
+        return False
+    return {path.decode(): decode(entry)[b"main"][b"state"] for path, entry in rows} == expected
 
 
 class ManifestPageTests(DaemonTestCase):
@@ -71,8 +99,12 @@ class ManifestPageTests(DaemonTestCase):
         receiver = self.make_node("receiver")
         fid = start_selective(receiver, owner, read_key)
         want = {*paths, "bulk"}
-        wait_for("paged index from the selected peer", 25,
-                 lambda: {raw.decode() for raw, _ in saved_index(receiver, fid)} == want)
+
+        def indexed():
+            rows = poll_index(receiver, fid)
+            return rows is not None and {raw.decode() for raw, _ in rows} == want
+
+        wait_for("paged index from the selected peer", 25, indexed)
         self.assertFalse(any((receiver.share / path).is_file() for path in paths))
 
     @requires_version("v3", feature="selective-sync", peer_fixture="signed-manifest page writer")
@@ -101,13 +133,11 @@ class ManifestPageTests(DaemonTestCase):
             first = f"get_files {limit} {remaining}"
             last = f"get_files_next {remaining % limit or limit} 0"
 
-            def indexed():
-                return len(saved_index(receiver, fid)) == expected_count
-
             wait_for(
                 f"{limit}-entry signed page, continuation and complete index",
                 25,
-                lambda: {first, last} <= set(sent.read_text().splitlines()) and indexed(),
+                lambda: ({first, last} <= set(sent.read_text().splitlines())
+                         and manifest_index_ready(receiver, fid, expected_count)),
             )
             self.assertTrue(set(paths) <= {row["path"] for row in receiver.http("GET", route + "/files")["files"]})
             self.assertFalse(any((receiver.share / path).is_file() for path in paths))
@@ -152,20 +182,18 @@ class ManifestPageTests(DaemonTestCase):
         for path, content in live.items():
             (owner.share / path).write_bytes(content)
 
-        def states(node, fid):
-            return {path.decode(): decode(entry)[b"main"][b"state"]
-                    for path, entry in saved_index(node, fid)}
-
         # Observe the live-to-deleted transition using a disposable target.
         # The cooperating publisher is never required to expose signed state.
         witness = self.make_node("history-witness")
         observed_share = start_selective(witness, owner, share["read_key"])
         want = dict.fromkeys(history | set(live), 1)
-        wait_for("signed live history", 20, lambda: states(witness, observed_share) == want)
+        wait_for("signed live history", 20,
+                 lambda: signed_history_matches(witness, observed_share, want))
         for path in sorted(history):
             (owner.share / path).unlink()
             want[path] = 2
-        wait_for("signed deletion history", 20, lambda: states(witness, observed_share) == want)
+        wait_for("signed deletion history", 20,
+                 lambda: signed_history_matches(witness, observed_share, want))
         witness.stop()
 
         receiver = self.make_node("history-receiver")
@@ -177,20 +205,11 @@ class ManifestPageTests(DaemonTestCase):
         route = f"folders/{fid}"
         receiver.http("PATCH", route + "/prefs", {"placeholders": True})
         receiver.connect(fid, owner)
+
         def indexed_with_responsive_management():
             self.assertTrue(receiver.http("GET", "client")["peerid"])
             self.assertIn("files", receiver.http("GET", route + "/files"))
-            try:
-                current = states(receiver, fid)
-            except sqlite3.OperationalError as error:
-                # The independent reader can race a real write transaction.
-                # Retry only SQLite contention, not HTTP or other errors.
-                if getattr(error, "sqlite_errorcode", None) not in (
-                    getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6),
-                ) and str(error) not in ("database is locked", "database table is locked"):
-                    raise
-                return False
-            return (current == want
+            return (signed_history_matches(receiver, fid, want)
                     and {path.name for path in receiver.share.glob("*.rsls")}
                     == {f"{name}.rsls" for name in live})
 

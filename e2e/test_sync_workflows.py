@@ -11,6 +11,7 @@ from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+from test_file_permissions import installed_mode_details
 from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 
@@ -131,24 +132,28 @@ class SyncWorkflowTests(DaemonTestCase):
 
     @requires_version("v2", feature="metadata")
     def test_symlinks_xattrs_and_directory_metadata_sync_between_nodes(self):
-        sender, receiver = self.start_node("sender", command=self.peer_command), self.start_node("receiver")
+        sender = self.start_node("sender", command=self.peer_command, posix_fs_acl_mode=2)
+        receiver = self.start_node("receiver", posix_fs_acl_mode=2)
         left, right = sender.share, receiver.share
         share = sender.add("ab")
         for root in (left, right):
             (root / ".sync").mkdir(parents=True, exist_ok=True)
             (root / ".sync" / "StreamsList").write_bytes(b"user.rsl_fixture\n")
 
-        sub = left / "nested"
-        sub.mkdir()
+        # Publish the whole directory at once. A scan between mkdir and
+        # utime can otherwise capture a different initial directory time.
+        staged = sender.root / "staged-directory"
+        staged.mkdir()
+        (staged / "data.txt").write_bytes(b"hello xattr")
+        setxattr(staged / "data.txt", b"user.rsl_fixture", b"v1-attr", follow_symlinks=False)
+        os.symlink(b"../dangling.dat", staged / "dangling_link")
+        os.chmod(staged, 0o750)
+        os.utime(staged, (1700005000, 1700005000))
+        sub = staged.rename(left / "nested")
         data_file = sub / "data.txt"
-        data_file.write_bytes(b"hello xattr")
-        setxattr(data_file, b"user.rsl_fixture", b"v1-attr", follow_symlinks=False)
-        os.chmod(sub, 0o750)
         os.symlink(b"nested/data.txt", left / "rel_link")
         os.symlink(b"rel_link", left / "chain")
-        os.symlink(b"../dangling.dat", left / "nested" / "dangling_link")
         os.symlink(data_file, left / "abs_link")
-        os.utime(sub, (1700005000, 1700005000))
 
         joined = receiver.add("ab", share["read_key"])
         receiver.connect(joined["id"], sender)
@@ -170,7 +175,10 @@ class SyncWorkflowTests(DaemonTestCase):
             getxattr(right / "nested" / "data.txt", b"user.rsl_fixture", follow_symlinks=False),
             b"v1-attr",
         )
-        self.assertEqual((right / "nested").stat().st_mode & 0o777, 0o750)
+        directory_mode = (right / "nested").stat().st_mode & 0o777
+        if directory_mode != 0o750:
+            self.assertEqual(directory_mode, 0o750, installed_mode_details(
+                receiver, joined["id"], share["read_key"], sub, directory_mode))
         wait_until(lambda: int((right / "nested").stat().st_mtime) == 1700005000)
 
         # Update symlink target, remove xattr, and delete dangling symlink
