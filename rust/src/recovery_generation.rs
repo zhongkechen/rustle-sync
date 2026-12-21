@@ -167,7 +167,7 @@ pub fn stage_ciphertext_block(
     let recovery = recovery_directory(share_root)?;
     let blocks = directory(&recovery, "blocks")?;
     let target = hex::encode(block.digest);
-    stage_immutable_file(&blocks, &target, ".block-", source, block)
+    stage_immutable_file(&blocks, &target, ".block-", source, block, || Ok(()))
 }
 
 fn stage_immutable_file(
@@ -176,6 +176,7 @@ fn stage_immutable_file(
     prefix: &str,
     source: &mut impl Read,
     block: &RecoveryReference,
+    before_publish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut nonce = [0u8; 16];
     openssl::rand::rand_bytes(&mut nonce)?;
@@ -190,6 +191,7 @@ fn stage_immutable_file(
         let mut sink = File::from(fd);
         verify_and_copy(source, block.length, &block.digest, &mut sink)?;
         sink.sync_all()?;
+        before_publish()?;
         match linkat(parent, temporary.as_str(), parent, target, AtFlags::empty()) {
             Ok(()) => {}
             Err(rustix::io::Errno::EXIST) => {
@@ -241,7 +243,9 @@ pub fn stage_recovery_index(
         Err(e) => return Err(e.into()),
     }
     let staged = directory(&recovery, &name)?;
-    stage_immutable_file(&staged, "index", ".index-", source, index)?;
+    stage_immutable_file(&staged, "index", ".index-", source, index, || {
+        require_current(&recovery, expected_current)
+    })?;
     fsync(&recovery)?;
     fsync(&metadata)?;
     fsync(&root)?;
@@ -536,6 +540,48 @@ mod tests {
         assert!(stage(payload, Some(&old), &new).is_err());
         assert_eq!(fs::read(&old_path)?, b"old");
         assert_eq!(fs::read_dir(target.parent().unwrap())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_index_rechecks_selector_after_streaming() -> Result<()> {
+        struct ChangedSelector<'a> {
+            bytes: &'a [u8],
+            selector: std::path::PathBuf,
+            competing: String,
+        }
+        impl Read for ChangedSelector<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                fs::write(&self.selector, &self.competing)?;
+                self.bytes.read(buffer)
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let recovery = root.path().join(".sync/Recovery");
+        let old = [0; 32];
+        let new = [1; 32];
+        let old_path = recovery.join(hex::encode(old)).join("index");
+        fs::create_dir_all(old_path.parent().unwrap())?;
+        fs::write(&old_path, b"old")?;
+        let current = recovery.join("CURRENT");
+        fs::write(&current, format!("{}\n", hex::encode(old)))?;
+        let payload = b"synthetic authenticated index";
+        let competing = format!("{}\n", hex::encode(new));
+        let mut source = ChangedSelector {
+            bytes: payload,
+            selector: current.clone(),
+            competing: competing.clone(),
+        };
+        let reference = RecoveryReference {
+            length: payload.len() as u64,
+            digest: Sha256::digest(payload).into(),
+        };
+        let error = stage_recovery_index(root.path(), &new, Some(&old), &mut source, &reference)
+            .unwrap_err();
+        assert!(error.to_string().contains("selector changed"));
+        assert_eq!(fs::read(&current)?, competing.as_bytes());
+        assert_eq!(fs::read_dir(recovery.join(hex::encode(new)))?.count(), 0);
+        assert_eq!(fs::read(&old_path)?, b"old");
         Ok(())
     }
 

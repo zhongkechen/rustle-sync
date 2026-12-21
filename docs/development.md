@@ -401,7 +401,7 @@ Use disposable data only.
 
 The portable recovery component tests exercise the selected index and the exact length and SHA-256 digest of an immutable ciphertext block. The caller still has to authenticate the reference and reverify bytes used for restore. These checks do not verify an inventory or publish a generation.
 
-The ADR 0003 recovery generation component test exercises immutable index staging and the real selector commit. It streams and verifies the new index before creating its final name without overwriting an existing index; staging cannot change or repair a selected generation. It then verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
+The ADR 0003 recovery generation component test exercises immutable index staging and the real selector commit. It streams and verifies the new index, rechecks the expected selector immediately before publishing the final name, and does not overwrite an existing index; staging cannot change or repair a selected generation. It then verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
 
 The read-only recovery preflight binds the selected generation to the exact
 index bytes authenticated by the caller and verifies the caller's complete,

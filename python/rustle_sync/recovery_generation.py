@@ -139,7 +139,7 @@ def stage_ciphertext_block(share_root: Path, source, length: int, digest: bytes)
         _stage_immutable_file(blocks, digest.hex(), ".block-", source, length, digest)
 
 
-def _stage_immutable_file(parent, name, prefix, source, length, digest):
+def _stage_immutable_file(parent, name, prefix, source, length, digest, before_publish=None):
     temporary = prefix + token_hex(16)
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
     try:
@@ -147,6 +147,8 @@ def _stage_immutable_file(parent, name, prefix, source, length, digest):
             _verify_ciphertext_stream(source, length, digest, sink)
             sink.flush()
             os.fsync(sink.fileno())
+        if before_publish is not None:
+            before_publish()
         try:
             os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
         except FileExistsError:
@@ -180,7 +182,8 @@ def stage_recovery_index(share_root: Path, generation: bytes, expected_current: 
         except FileExistsError:
             pass
         staged = directory(name, recovery)
-        _stage_immutable_file(staged, "index", ".index-", source, length, digest)
+        _stage_immutable_file(staged, "index", ".index-", source, length, digest,
+                              before_publish=lambda: _require_current(recovery, expected_current))
         os.fsync(recovery)
         os.fsync(metadata)
         os.fsync(root)

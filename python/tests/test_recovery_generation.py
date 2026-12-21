@@ -153,6 +153,31 @@ class RecoveryGenerationTests(unittest.TestCase):
             self.assertEqual(old_path.read_bytes(), b"old")
             self.assertEqual(list(index.parent.iterdir()), [index])
 
+    def test_stage_index_rechecks_selector_after_streaming(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recovery = root / ".sync" / "Recovery"
+            old, new = bytes(32), bytes([1]) * 32
+            old_path = recovery / old.hex() / "index"
+            old_path.parent.mkdir(parents=True)
+            old_path.write_bytes(b"old")
+            current = recovery / "CURRENT"
+            current.write_bytes(old.hex().encode("ascii") + b"\n")
+            payload = b"synthetic authenticated index"
+            competing = new.hex().encode("ascii") + b"\n"
+
+            class ChangedSelector(BytesIO):
+                def read(self, count=-1):
+                    current.write_bytes(competing)
+                    return super().read(count)
+
+            with self.assertRaisesRegex(ValueError, "selector changed"):
+                stage_recovery_index(root, new, old, ChangedSelector(payload),
+                                     len(payload), sha256(payload).digest())
+            self.assertEqual(current.read_bytes(), competing)
+            self.assertEqual(list((recovery / new.hex()).iterdir()), [])
+            self.assertEqual(old_path.read_bytes(), b"old")
+
     def test_stage_ciphertext_without_overwriting_existing_block(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
