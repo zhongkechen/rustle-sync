@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm AS build
+FROM python:3.13-slim-bookworm AS build
 WORKDIR /src/python
 COPY python/pyproject.toml python/README.md python/LICENSE ./
 COPY python/rustle_sync/ ./rustle_sync/
@@ -6,7 +6,7 @@ COPY resources/assets/ ./rustle_sync/assets/
 COPY resources/sql/storage-v1.sql ./rustle_sync/state_schema.sql
 RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels .
 
-FROM python:3.12-slim-bookworm
+FROM python:3.13-slim-bookworm
 ENV PYTHONUNBUFFERED=1
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
     python -m pip install --no-cache-dir --no-index --find-links=/wheels rustle-sync

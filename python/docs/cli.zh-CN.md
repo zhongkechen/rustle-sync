@@ -2,7 +2,7 @@
 
 [English](cli.md) | 简体中文
 
-在 Linux 上使用 Python 3.10 或以上版本，从本仓库根目录安装：
+在 Linux 上使用 Python 3.13 或以上版本，从本仓库根目录安装：
 
 ```sh
 python3 -m pip install ./python

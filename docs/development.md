@@ -67,7 +67,7 @@ An open state channel answers file, node and availability queries from the tree 
 
 The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
 
-Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.10 or later.
+Run commands from the repository root on Linux or macOS (Apple Silicon) with Python 3.13 or later.
 The [profile runner](../e2e/run.py) uses the Python standard library. Install
 the CLIs under test first. The dashboard and link workflows also need
 Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B history disk contracts use OpenSSL 3 (`brew install openssl@3` on macOS).
