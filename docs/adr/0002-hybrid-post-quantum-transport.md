@@ -107,8 +107,16 @@ select `rs_pq` on a live connection or change the default legacy parser.
 The [optional provider probe](../../e2e/tools/probe_pq_tls.c) uses OpenSSL 3.5 or
 later to check the required external PSK, TLS version, group and cipher over a
 fragmented in-memory byte stream. It rejects missing and mismatched PSKs and an
-X25519-only server. This demonstrates provider behavior with synthetic PSKs,
-not SRP integration or protection of daemon traffic. The Python standard
+X25519-only server. With disposable mutually trusted certificates, the same
+probe negotiates the hybrid group when both sides prefer or require it, and
+negotiates X25519 within one handshake when one side is classical-only and
+the hybrid-capable side also allows classical negotiation. A hybrid-only endpoint rejects a
+classical-only endpoint in either role. Untrusted client or server certificates
+and a missing client certificate fail mutual TLS. The probe checks the provider's
+actual group, peer certificates, verification result, absence of session reuse
+and early data before exchanging application bytes. These checks demonstrate
+provider behavior with synthetic PSKs and certificates, not SRP integration,
+advanced membership authorization or protection of daemon traffic. The Python standard
 `ssl` interface does not expose the required TLS 1.3 session callbacks and
 negotiated-group check; the Rust OpenSSL binding in use does not expose the
 required external-PSK session callbacks. An audited provider adapter and shipped

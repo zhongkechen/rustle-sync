@@ -204,7 +204,7 @@ static void exporter(SSL *ssl, unsigned char out[32])
 
 /* A disposable TLS certificate supplies handshake mechanics only. No
  * application authorization or certificate identity is inferred from it. */
-static void install_probe_certificate(SSL_CTX *ctx)
+static X509 *install_probe_certificate(SSL_CTX *ctx, const char *common_name)
 {
     EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
     X509 *cert = X509_new();
@@ -217,20 +217,20 @@ static void install_probe_certificate(SSL_CTX *ctx)
     X509_NAME *name = X509_get_subject_name(cert);
     REQUIRE(name != NULL);
     REQUIRE(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                                       (const unsigned char *)"provider-probe",
+                                       (const unsigned char *)common_name,
                                        -1, -1, 0));
     REQUIRE(X509_set_issuer_name(cert, name));
     REQUIRE(X509_sign(cert, key, NULL) > 0);
     REQUIRE(SSL_CTX_use_certificate(ctx, cert));
     REQUIRE(SSL_CTX_use_PrivateKey(ctx, key));
-    X509_free(cert);
     EVP_PKEY_free(key);
+    return cert;
 }
 
 static void probe_exporter(const char *server_group, unsigned char out[32])
 {
     SSL_CTX *cc = context(hybrid_group), *sc = context(server_group);
-    install_probe_certificate(sc);
+    X509_free(install_probe_certificate(sc, "provider-probe"));
     SSL *client = SSL_new(cc), *server = SSL_new(sc);
     REQUIRE(client != NULL && server != NULL);
     SSL_set_connect_state(client);
@@ -266,6 +266,77 @@ static void probe_exporter(const char *server_group, unsigned char out[32])
     ERR_clear_error();
 }
 
+/* Enrolled advanced members use TLS certificates, not the SRP PSK. Exercise
+ * the provider's real mutual certificate verification and group agreement;
+ * disposable certificates do not establish Rustle member identity or ACLs. */
+enum CertificateTest { MUTUAL_TRUST, UNTRUSTED_CLIENT, UNTRUSTED_SERVER, NO_CLIENT_CERT };
+
+static void probe_mtls(const char *client_groups, const char *server_groups,
+                       const char *expected_group, enum CertificateTest certificates)
+{
+    SSL_CTX *cc = context(client_groups), *sc = context(server_groups);
+    X509 *client_cert = certificates == NO_CLIENT_CERT ? NULL :
+        install_probe_certificate(cc, "probe-client");
+    X509 *server_cert = install_probe_certificate(sc, "probe-server");
+    if (certificates != UNTRUSTED_SERVER)
+        REQUIRE(X509_STORE_add_cert(SSL_CTX_get_cert_store(cc), server_cert));
+    if (client_cert != NULL && certificates != UNTRUSTED_CLIENT)
+        REQUIRE(X509_STORE_add_cert(SSL_CTX_get_cert_store(sc), client_cert));
+    SSL_CTX_set_verify(cc, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_verify(sc, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+
+    SSL *client = SSL_new(cc), *server = SSL_new(sc);
+    REQUIRE(client != NULL && server != NULL);
+    SSL_set_connect_state(client);
+    SSL_set_accept_state(server);
+    BIO *cw = NULL, *sw = NULL;
+    REQUIRE(BIO_new_bio_pair(&cw, 256, &sw, 256));
+    SSL_set_bio(client, cw, cw);
+    SSL_set_bio(server, sw, sw);
+    int c = 0, s = 0;
+    for (int i = 0; i < 1000 && (c != 1 || s != 1); i++) {
+        c = step(client);
+        if (c < 0)
+            break;
+        s = step(server);
+        if (s < 0)
+            break;
+    }
+    if (expected_group != NULL) {
+        REQUIRE(c == 1 && s == 1);
+        SSL *peers[] = {client, server};
+        X509 *expected_certs[] = {server_cert, client_cert};
+        for (size_t i = 0; i < 2; i++) {
+            SSL *ssl = peers[i];
+            const char *group = SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl));
+            REQUIRE(group != NULL && strcmp(group, expected_group) == 0);
+            REQUIRE(SSL_version(ssl) == TLS1_3_VERSION);
+            REQUIRE(!SSL_session_reused(ssl));
+            REQUIRE(SSL_get_early_data_status(ssl) == SSL_EARLY_DATA_NOT_SENT);
+            REQUIRE(SSL_get_verify_result(ssl) == X509_V_OK);
+            X509 *peer_cert = SSL_get1_peer_certificate(ssl);
+            REQUIRE(peer_cert != NULL && X509_cmp(peer_cert, expected_certs[i]) == 0);
+            X509_free(peer_cert);
+        }
+        test_application_record(client, server, INTACT);
+        test_application_record(server, client, INTACT);
+    } else {
+        REQUIRE(c < 0 || s < 0);
+        REQUIRE(!SSL_is_init_finished(server));
+        if (certificates == UNTRUSTED_CLIENT)
+            REQUIRE(SSL_get_verify_result(server) != X509_V_OK);
+        if (certificates == UNTRUSTED_SERVER)
+            REQUIRE(SSL_get_verify_result(client) != X509_V_OK);
+    }
+    SSL_free(client);
+    SSL_free(server);
+    X509_free(client_cert);
+    X509_free(server_cert);
+    SSL_CTX_free(cc);
+    SSL_CTX_free(sc);
+    ERR_clear_error();
+}
+
 int main(void)
 {
     probe(0, hybrid_group, 0, 1, INTACT);
@@ -284,5 +355,18 @@ int main(void)
     OPENSSL_cleanse(second, sizeof(second));
     probe_exporter("X25519", NULL);
     puts("Hybrid TLS channel binding agrees across peers, differs across sessions and rejects a classical-only group.");
+    const char *preferred_groups = "X25519MLKEM768:X25519";
+    probe_mtls(preferred_groups, preferred_groups, hybrid_group, MUTUAL_TRUST);
+    probe_mtls(hybrid_group, hybrid_group, hybrid_group, MUTUAL_TRUST);
+    probe_mtls(preferred_groups, hybrid_group, hybrid_group, MUTUAL_TRUST);
+    probe_mtls(hybrid_group, preferred_groups, hybrid_group, MUTUAL_TRUST);
+    probe_mtls(preferred_groups, "X25519", "x25519", MUTUAL_TRUST);
+    probe_mtls("X25519", preferred_groups, "x25519", MUTUAL_TRUST);
+    probe_mtls(hybrid_group, "X25519", NULL, MUTUAL_TRUST);
+    probe_mtls("X25519", hybrid_group, NULL, MUTUAL_TRUST);
+    probe_mtls(hybrid_group, hybrid_group, NULL, UNTRUSTED_CLIENT);
+    probe_mtls(hybrid_group, hybrid_group, NULL, UNTRUSTED_SERVER);
+    probe_mtls(hybrid_group, hybrid_group, NULL, NO_CLIENT_CERT);
+    puts("Mutual TLS chooses the hybrid group, permits classical negotiation only when offered, and rejects untrusted or missing peer certificates.");
     return 0;
 }
