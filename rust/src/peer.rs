@@ -331,16 +331,27 @@ impl Session {
     }
 
     fn dispatch(&mut self) -> Result<()> {
-        self.dispatch_before(Instant::now() + OPERATION_TIMEOUT)
+        self.check_active()?;
+        // Return to the idle reconciliation loop after a complete heartbeat.
+        let frame = self.tunnel.receive_idle()?;
+        self.dispatch_frame(frame)
     }
 
     fn dispatch_before(&mut self, deadline: Instant) -> Result<()> {
         self.check_active()?;
+        let frame = self.tunnel.receive_before(deadline)?;
+        self.dispatch_frame(frame)
+    }
+
+    fn dispatch_frame(&mut self, frame: MuxFrame) -> Result<()> {
         let MuxFrame {
             op,
             channel: id,
             payload,
-        } = self.tunnel.receive_before(deadline)?;
+        } = frame;
+        if op == 5 {
+            return Ok(());
+        }
         let allocated = self
             .outbound
             .values()

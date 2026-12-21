@@ -122,6 +122,19 @@ uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
 
+For outbound ordinary A/B TCP connections initiated from
+a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
+2–15 selects TLS 1.2 DHE-PSK AES-GCM. The local ID does not select the
+opening. Verify the remote tunnel ID against the announcement before
+reconciliation; authentication failure does not retry TCP with SRP.
+Known hosts without a LAN ID, Tracker/DHT-only contacts, other share
+types, advanced certificate TLS, uTP and Relay retain their original
+dispatch. `test_outbound_lan_selects_handshake_from_remote_peer_id`
+uses a passive listening fixture sending only the LAN announcement;
+it checks the boundary, both PSK ciphers, preserved legacy local ID,
+wrong credentials and mismatched remote ID, with exact signed file
+contents on the daemon-originated connection.
+
 `test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` uses an
 explicit TLS-PSK protocol fixture, not the selected peer. It authenticates
 with an A/B share's binary password and canonical Base32 share ID, checks
@@ -136,8 +149,19 @@ and explicitly supplied 20-byte IDs are preserved even with other prefixes;
 this is a generation rule, not an admission check. DHT node IDs and share
 credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
 certificate TLS use their original dispatch paths. The Python daemon needs
-Python 3.13+ with PSK support for direct standard TLS-PSK; a Python build
-without PSK support rejects this opening explicitly.
+Python 3.13+ with PSK-enabled OpenSSL for direct standard TLS-PSK. A build
+without `ssl.HAS_PSK` fails daemon startup before opening storage or advertising
+a peer ID, with an actionable diagnostic. The native Rust daemon does not
+require Python.
+
+`test_inbound_tunnel_heartbeat_does_not_delay_first_sync` uses a separate
+TLS-PSK fixture subprocess with a real signed source. The target must open
+the first state channel within four seconds with zero, one or three early
+heartbeats, without any fixture-initiated application channels or reconnect.
+The fixture then acknowledges and serves that channel, and the test verifies
+exact installed file bytes. Idle receipt yields after a complete heartbeat;
+active requests retain their deadlines, the consecutive heartbeat limit and
+partial compressed-frame buffering.
 
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
