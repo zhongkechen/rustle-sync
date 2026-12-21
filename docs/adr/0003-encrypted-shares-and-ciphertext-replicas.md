@@ -112,3 +112,8 @@ Remaining work includes the portable role keys, pinned descriptor and dual
 signatures, signed inventory and history admission, network transfers,
 on-disk recovery layout, and CLI/API/UI integration. Keep this format
 experimental until the full acceptance checks pass in both implementations.
+
+The recovery layout bootstrap creates and syncs only the existing share root's
+`.sync/Recovery/blocks` directories, without following symbolic links. With the
+share lock held, retrying after interruption is safe and does not replace an
+existing selector or payload. This is not a completed or authenticated generation.

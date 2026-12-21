@@ -78,6 +78,27 @@ pub fn selected_index(share_root: &Path, max_index_bytes: u64) -> Result<(String
     Ok((id.to_owned(), index))
 }
 
+/// Create and sync empty recovery directories under an existing share root.
+/// Caller holds the share lock and has identified a replica. Never follow
+/// symlinks, select a generation or modify existing files. Retry safely after
+/// interruption; partial directories grant no recovery authority.
+pub fn prepare_recovery_layout(share_root: &Path) -> Result<()> {
+    let root = open(share_root, directory_flags(), Mode::empty())?;
+    let mut parents = vec![root];
+    for name in [".sync", "Recovery", "blocks"] {
+        let parent = parents.last().expect("share root is present");
+        match mkdirat(parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        parents.push(directory(parent, name)?);
+    }
+    for parent in parents.iter().rev() {
+        fsync(parent)?;
+    }
+    Ok(())
+}
+
 fn recovery_directory(share_root: &Path) -> Result<OwnedFd> {
     let root = open(share_root, directory_flags(), Mode::empty())?;
     directory(&directory(&root, ".sync")?, "Recovery")
@@ -377,6 +398,36 @@ pub fn publish_recovery_generation(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn prepare_empty_layout_preserves_existing_selection_and_refuses_links() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("share");
+        fs::create_dir(&root)?;
+        prepare_recovery_layout(&root)?;
+        let recovery = root.join(".sync/Recovery");
+        let blocks = recovery.join("blocks");
+        ensure!(blocks.is_dir());
+        ensure!(!recovery.join("CURRENT").exists());
+        let selector = format!("{}\n", "0".repeat(64));
+        fs::write(recovery.join("CURRENT"), &selector)?;
+        fs::write(blocks.join("sentinel"), b"x")?;
+        prepare_recovery_layout(&root)?;
+        assert_eq!(fs::read(recovery.join("CURRENT"))?, selector.as_bytes());
+        assert_eq!(fs::read(blocks.join("sentinel"))?, b"x");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+        for path in [blocks, recovery, root.join(".sync"), root.clone()] {
+            let saved = path.with_extension("saved");
+            fs::rename(&path, &saved)?;
+            symlink(&outside, &path)?;
+            assert!(prepare_recovery_layout(&root).is_err());
+            assert_eq!(fs::read_dir(&outside)?.count(), 0);
+            fs::remove_file(&path)?;
+            fs::rename(saved, path)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn selected_piece_authenticates_actual_bytes() -> Result<()> {

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from rustle_sync import recovery_generation
 from rustle_sync.recovery_generation import (
     open_selected_piece,
+    prepare_recovery_layout,
     publish_recovery_generation,
     selected_index,
     stage_ciphertext_block,
@@ -22,6 +23,32 @@ from rustle_sync.recovery_generation import (
 
 
 class RecoveryGenerationTests(unittest.TestCase):
+    def test_prepare_empty_layout_preserves_existing_selection_and_refuses_links(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "share"
+            root.mkdir()
+            prepare_recovery_layout(root)
+            recovery = root / ".sync/Recovery"
+            blocks = recovery / "blocks"
+            self.assertTrue(blocks.is_dir())
+            self.assertFalse((recovery / "CURRENT").exists())
+            (recovery / "CURRENT").write_bytes(b"0" * 64 + b"\n")
+            (blocks / "sentinel").write_bytes(b"x")
+            prepare_recovery_layout(root)
+            self.assertEqual((recovery / "CURRENT").read_bytes(), b"0" * 64 + b"\n")
+            self.assertEqual((blocks / "sentinel").read_bytes(), b"x")
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            for path in (blocks, recovery, root / ".sync", root):
+                saved = path.with_name(path.name + "-saved")
+                path.rename(saved)
+                path.symlink_to(outside, target_is_directory=True)
+                with self.assertRaises(OSError):
+                    prepare_recovery_layout(root)
+                self.assertEqual(list(outside.iterdir()), [])
+                path.unlink()
+                saved.rename(path)
+
     def test_selected_piece_authenticates_actual_bytes(self):
         from rustle_sync.encrypted_objects import ObjectKind, ObjectSealer, MAX_PIECE, replica_membership
         with TemporaryDirectory() as tmp:

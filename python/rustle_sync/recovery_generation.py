@@ -34,6 +34,32 @@ def selected_index(share_root: Path, max_index_bytes: int) -> tuple[str, bytes]:
             return generation, _read_bounded(index, max_index_bytes)
 
 
+def prepare_recovery_layout(share_root: Path) -> None:
+    """Create and sync the empty recovery directories under an existing root.
+
+    Caller holds the share lock and has identified a replica. Do not follow
+    symlinks, select a generation or modify existing files. Retrying after an
+    interruption is safe; a partial directory tree has no recovery authority.
+    """
+    with ExitStack() as stack:
+        def open_directory(name, parent=None):
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        root = open_directory(share_root)
+        parents = [root]
+        for name in (".sync", "Recovery", "blocks"):
+            parent = parents[-1]
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            parents.append(open_directory(name, parent))
+        for fd in reversed(parents):
+            os.fsync(fd)
+
+
 @contextmanager
 def _recovery_directory(share_root: Path):
     with ExitStack() as stack:
