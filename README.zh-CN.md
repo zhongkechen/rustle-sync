@@ -26,8 +26,8 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 | 直连传输协议 | TCP 和 [uTP v1（BEP 29）](https://www.bittorrent.org/beps/bep_0029.html)；不支持 uTP2 或 uTP3。 | Sync 支持 TCP 和 uTP，包括[用于广域网优化的 uTP2](https://help.resilio.com/hc/en-us/articles/360001331930-Performance-overview)。[uTP3（ZGT）](https://docs.resilio.com/content/jobs/agent_connectivity_map_in_a_job/)见企业 Agent 文档；个人版尚未实测。 | [TCP 和 QUIC](https://docs.syncthing.net/users/firewall.html)，不使用 uTP。 |
 | 选择性下载与忽略规则 | 支持忽略规则和 Web UI 选择性下载。Linux 可开启占位符显示未下载文件。 | 支持[忽略规则](https://help.resilio.com/hc/en-us/articles/205458165-Ignoring-files-in-Sync-Ignore-List)和[选择性同步](https://help.resilio.com/hc/en-us/articles/205458095-Selective-Sync)，在支持的桌面和移动客户端提供占位符或按需下载。 | 支持[忽略规则](https://docs.syncthing.net/users/ignoring.html)，但不支持基于占位符的按需下载。 |
 | 密文副本 | 用 F 密钥让对端存储和提供密文，但不能解密。 | [加密节点](https://help.resilio.com/hc/en-us/articles/207370466-Encrypted-folders)同样可用 F 密钥存储密文。 | 用 [Receive Encrypted](https://docs.syncthing.net/users/untrusted.html) 在不受信任设备上保存密文，在可信端设置文件夹密码。 |
-| 一次性传输 | 用有有效期的链接发文件，不必创建长期共享。 | 支持用链接[一次性发送文件](https://help.resilio.com/hc/en-us/articles/115000401010-Sharing-single-file)，与持续同步文件夹分开。 | 核心流程是持续同步文件夹，不提供用链接一次性发送文件。 |
-| 后量子加密 | **计划中。** [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.zh-CN.md) 提议为同步连接引入混合[后量子密钥交换](https://www.nist.gov/pqc)，保留与旧节点的互操作能力。[ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md) 提议为新加密共享格式引入混合签名和独立的密文副本密钥。两项设计都需随 AI 辅助密码分析的发展持续评估。 | [Sync 公开安全文档](https://help.resilio.com/hc/en-us/sections/201054299-Security-Architecture)未列出迁移路线图。 | [新设备证书使用 Ed25519](https://docs.syncthing.net/dev/device-ids.html)；此处未评估后量子密钥交换。 |
+| 一次性传输 | 用有有效期的链接发文件，不必创建长期共享。 | 支持用链接[一次性发送文件](https://help.resilio.com/hc/en-us/articles/115000401010-Sharing-single-file)，与持续同步文件夹分开。 | 不支持。 |
+| 完整后量子保护 | **计划中。** [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.zh-CN.md) 混合后量子密钥交换；[ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.zh-CN.md) 新加密共享格式与混合签名。 | 不支持。 | 不支持。 |
 
 > **免责声明**
 >
