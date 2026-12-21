@@ -111,6 +111,14 @@ def host_list(hosts):
     return tuple(dict.fromkeys(format_host_port(address, port) for address, port in map(endpoint, hosts)))
 
 
+def require_standard_tls_psk():
+    if not getattr(ssl, "HAS_PSK", False):
+        raise ValueError(
+            "Rustle Sync daemon requires Python 3.13+ built with PSK-enabled OpenSSL "
+            "(ssl.HAS_PSK must be True); install a PSK-capable Python build"
+        )
+
+
 class PeerHandler(socketserver.BaseRequestHandler):
     def handle(self):
         node = self.server.node
@@ -149,8 +157,7 @@ class PeerHandler(socketserver.BaseRequestHandler):
 
     def accept_standard_tls(self, node, options):
         # TLS-PSK is an independent A/B transport, never an advanced invitation.
-        if not getattr(ssl, "HAS_PSK", False):
-            raise ValueError("Standard TLS-PSK requires Python 3.13+ with PSK support")
+        require_standard_tls_psk()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
         context.set_ciphers("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")
@@ -237,6 +244,7 @@ def _parse_protocols(value, default):
 
 class Node:
     def __init__(self, store, config, *, network_snapshot_provider=None, utp_socket=None):
+        require_standard_tls_psk()
         self.store = store
         self.config = config
         mode = config.get("posix_fs_acl_mode", 0)
@@ -3048,6 +3056,7 @@ def serve_main(args):
         config["link_url"] = args.link_url
     elif args.link_domain is not None:
         config["link_url"] = args.link_domain
+    require_standard_tls_psk()
     store = Store(args.storage or config.get("storage_path", ".rustle-sync"))
     node = None
     try:

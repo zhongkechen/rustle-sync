@@ -136,8 +136,10 @@ and explicitly supplied 20-byte IDs are preserved even with other prefixes;
 this is a generation rule, not an admission check. DHT node IDs and share
 credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
 certificate TLS use their original dispatch paths. The Python daemon needs
-Python 3.13+ with PSK support for direct standard TLS-PSK; a Python build
-without PSK support rejects this opening explicitly.
+Python 3.13+ with PSK-enabled OpenSSL for direct standard TLS-PSK. A build
+without `ssl.HAS_PSK` fails daemon startup before opening storage or advertising
+a peer ID, with an actionable diagnostic. The native Rust daemon does not
+require Python.
 
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
