@@ -1409,11 +1409,12 @@ impl Folder {
         Ok(self.plan(entry, &index)?.map(Incoming))
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish<G>(
         &self,
         Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
+        commit: impl FnOnce() -> Result<G>,
     ) -> Result<bool> {
         let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
         let mut temporary = opened_parent.create_temp(".rustle-sync-")?;
@@ -1431,6 +1432,9 @@ impl Folder {
         let owner = posix_acl::resolve(&plan.logical, self.posix_fs_acl_mode)?;
         metadata(temporary.as_file(), &plan.logical, false, owner.as_ref())?;
         temporary.as_file().sync_all()?;
+        // Assembly and its fsync can be long. Serialize only the actual
+        // destination/index commit with the daemon's pause policy.
+        let _commit = commit()?;
         let mut index = self.index.lock().unwrap();
         if !self.current(&plan, &index)? {
             return Ok(false);
@@ -2593,7 +2597,7 @@ mod version_order_tests {
                 .context("expected replacement stage")?;
             cached.metadata(&entry, &info, &folder.key)?;
             cached.put(0, payload)?;
-            assert!(folder.finish(incoming, info, &cached)?);
+            assert!(folder.finish(incoming, info, &cached, || Ok(()))?);
             cached.clear()?;
             let target = root.join("empty.txt");
             assert_eq!(fs::read(&target)?, payload);
@@ -2602,6 +2606,67 @@ mod version_order_tests {
                 perm as u32
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn paused_download_commit_keeps_previous_file_and_verified_stage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir_all(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro = ShareKey::parse(&rw.read_key())?;
+        let folder = Folder::new(
+            root.clone(),
+            ro,
+            dir.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        let target = root.join("replacement.txt");
+        let old = signed_file(&rw, &[b"replacement.txt"], 0, 0)?;
+        folder.key.verify_entry(Some(&public), &old)?;
+        folder.apply_without_data(&old)?;
+        let payload = b"verified but not yet installed";
+        let source = NamedTempFile::new_in(dir.path())?;
+        fs::write(source.path(), payload)?;
+        let info = make_info(source.as_file(), stamp(&source.as_file().metadata()?), &rw)?;
+        let entry = signed_file(&rw, &[b"replacement.txt"], payload.len(), 1)?;
+        let mut main = entry.field("main")?.clone();
+        main.put("hash", bytes(content_hash(&info, &rw)?));
+        main.put("otime", int(2));
+        let entry = rw.sign(main)?;
+        folder.key.verify_entry(Some(&public), &entry)?;
+        let incoming = folder.begin(&entry)?.context("expected replacement")?;
+        let cached = folder
+            .piece_store(&entry, incoming.baseline())?
+            .context("expected stage")?;
+        cached.metadata(&entry, &info, &folder.key)?;
+        cached.put(0, payload)?;
+
+        let rates = crate::rate::Rates::new(0, 0)?;
+        let paused = AtomicBool::new(false);
+        rates.apply_policy(&paused, true, -1, -1);
+        let result = folder.finish(incoming, info.clone(), &cached, || {
+            rates.download_commit(&paused)
+        });
+        assert!(result.is_err());
+        assert!(fs::read(&target)?.is_empty());
+        assert!(
+            folder.begin(&entry)?.is_some(),
+            "pending version was committed"
+        );
+
+        rates.apply_policy(&paused, false, -1, -1);
+        let retry = folder
+            .begin(&entry)?
+            .context("expected uncommitted replacement")?;
+        // No new cache put or transfer: the already verified piece survives pause.
+        assert!(folder.finish(retry, info, &cached, || rates.download_commit(&paused))?);
+        cached.clear()?;
+        assert_eq!(fs::read(&target)?, payload);
         Ok(())
     }
 

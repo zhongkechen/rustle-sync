@@ -633,6 +633,7 @@ fn download_from(
             )?;
             if key.hash(&piece) != digest && resumed {
                 if let Some(cache) = cache {
+                    let _commit = session.download_commit()?;
                     cache.clear_prefix(index)?;
                 }
                 piece.clear();
@@ -649,11 +650,13 @@ fn download_from(
             }
             if key.hash(&piece) != digest {
                 if let Some(cache) = cache {
+                    let _commit = session.download_commit()?;
                     cache.clear_prefix(index)?;
                 }
                 bail!("piece hash mismatch");
             }
             if let Some(cache) = cache {
+                let _commit = session.download_commit()?;
                 cache.put(index, &piece)?;
             } else {
                 checked.decrypt(&mut piece, index, start)?;
@@ -723,7 +726,11 @@ fn receive_blocks(
     })();
     if result.is_err() && piece.len() > initial && piece.len() < amount {
         if let Some(cache) = cache {
-            let _ = cache.append(index, initial, &piece[initial..]);
+            // A network error may preserve a received prefix, but never
+            // publish new progress after a successful pause acknowledgement.
+            if let Ok(_commit) = session.download_commit() {
+                let _ = cache.append(index, initial, &piece[initial..]);
+            }
         }
     }
     result
