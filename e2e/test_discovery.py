@@ -200,8 +200,9 @@ class DiscoveryTests(DaemonTestCase):
             settings = sender.http("GET", "client/settings")
             self.assertGreater(settings["dht_port"], 0)
             self.assertNotEqual(settings["dht_port"], settings["udp_port"])
-            created = sender.control("share_create", path=str(sender.share), version=2, **prefs)
-            info_hash = hashlib.sha1(base64.b32decode(created["rosecret"][1:])).digest()
+            key = exchange({"operation": "generate"})
+            sender.control("share_join", path=str(sender.share), secret=key["write_key"], **prefs)
+            info_hash = bytes.fromhex(key["share"])
             query = encode({b"t": b"check", b"y": b"q", b"q": b"get_peers",
                             b"a": {b"id": b"x" * 20, b"info_hash": info_hash}})
             expected = socket.inet_aton(LOOPBACK) + settings["udp_port"].to_bytes(2, "big")
@@ -229,7 +230,7 @@ class DiscoveryTests(DaemonTestCase):
             receiver.start(10)
             content = b"uTP transfer with explicit DHT ports"
             (sender.share / "ports.txt").write_bytes(content)
-            receiver.control("share_join", path=str(receiver.share), secret=created["rosecret"], **prefs)
+            receiver.control("share_join", path=str(receiver.share), secret=key["read_key"], **prefs)
             received = receiver.share / "ports.txt"
             wait_for("DHT discovery with explicit UDP ports", 25,
                      lambda: received.is_file() and received.read_bytes() == content)
