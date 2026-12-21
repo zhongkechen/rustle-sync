@@ -34,20 +34,23 @@ rustle-sync hub --no-tracker --no-relay --no-link \
 
 1. 节点通过 UDP 发送 `get_peers`，取共享标识的前 20 字节作为 `info_hash`。A/B、D/E/F 和 M 的标识本身就是 20 字节。G/H 的标识为 32 字节，仅在 DHT 查找中使用前缀。持久化的 [DHT 节点 ID](0001-local-storage-format.zh-CN.md) 与共享标识、同步对端 ID 相互独立。
 2. 应答可以包含对端地址和距离查找键更近的 DHT 节点。客户端继续向这些节点查询，并使用应答节点发放的令牌发送 `announce_peer`。令牌只允许登记地址，不能授予文件夹访问权限。
-3. 启用 TCP 时，节点公告 TCP 端口。只用 uTP 同步时，省略 `dht_port` 即可复用 uTP 套接字。此时 `implied_port=1` 让接收方采用实际观察到的 UDP 源端口，本机因端口冲突改用其他端口后也适用。可通过 `GET /api/v2/client/settings` 核对 `dht_port` 和 `udp_port`。
 
 DHT 参与者可以将查找键与网络地址关联起来。查询和公告中不包含文件夹密钥、文件名或内容。单靠自建引导节点无法限制谁能加入网络。如需私有发现，应将网络访问限制在可信对端或 VPN 内。关闭文件夹的 DHT 选项也无法撤回其他节点已缓存的公告。
 
-## 实现差异
+## 刷新间隔与 UDP 端口选择
 
-[Rust 守护进程](../../rust/src/daemon.rs)默认每 180 秒刷新，[Python 守护进程](../../python/rustle_sync/daemon.py)默认为 300 秒。要统一周期，可显式设置 `dht_refresh_interval`。两端共用配置时应写明引导地址，仅 [Python](../../python/rustle_sync/dht.py) 会展开 `public` 预设。
+[Rust](../../rust/src/daemon.rs) 和 [Python](../../python/rustle_sync/daemon.py) 的 DHT 默认刷新间隔均为 **180 秒**。可将 `dht_refresh_interval` 设为 0.1 至 86400 秒之间的数值，含两个端点。节点有活动共享和可用的引导路径后即可发起首次查找。
 
-**只用 uTP 同步时，建议复用 UDP 套接字。** 在 Linux 回环实验中，uTP 使用端口 29601，DHT 使用 29602。引导节点为 [Rust](../../rust/src/daemon/discovery.rs) 登记了 29601，为 [Python](../../python/rustle_sync/dht.py) 登记了 29602。Python 在使用独立套接字时仍设置 `implied_port=1`，可能使对端误连 DHT 监听端口。省略 `dht_port` 可避开这一差异。
+| 启用 uTP 时的配置 | DHT 使用的套接字 | 仅用 uTP 同步时公告的端口 |
+| --- | --- | --- |
+| 省略 `dht_port` | 复用 uTP 实际绑定的套接字。即使端口冲突导致 uTP 改用其他 UDP 端口，仍保持复用。 | 设置 `implied_port=1`，由接收方采用观察到的 UDP 源端口。 |
+| 将 `dht_port` 设为 uTP 实际绑定的端口 | 复用同一套接字，无需重复绑定。 | 同上。 |
+| 将 `dht_port` 设为其他端口或 `0` | 单独绑定 UDP 套接字。设为零时由系统分配临时端口。 | 显式公告 uTP 端口。此时 DHT 源端口无法接收 uTP 流量。 |
 
-## 验证与互操作范围
+启用 TCP 时，无论是否复用套接字，节点都公告 TCP 端口。可通过 `GET /api/v2/client/settings` 对比 `dht_port` 和 `udp_port`，核对实际绑定的端口。
 
-在 Linux 上验证 [`3f53293`](https://github.com/zhongkechen/rustle-sync/tree/3f53293e368514d01ec78031bddf2c46aeb810ff) 时，Python 与 Rust 的四种配对各通过了三个[发现用例](../../e2e/test_discovery.py)和一个[双向传输用例](../../e2e/test_transports.py)，共 16 次。三个 A/B 用例覆盖 Hub 配置、复用 UDP 套接字和端口冲突后的回退。G/G 用例双向核对文件内容。[Python 测试](../../python/tests/test_dht.py)还覆盖 G/H、D/E、多跳查找和 IPv6。
+## 验证
 
-DHT 对端发现属于 Rustle Sync 扩展档位。验证时使用全新的节点状态，关闭 LAN 发现、Tracker 和中继，清空已知地址列表。为[端到端测试](../development.zh-CN.md#端到端测试)指定 `--profile rustle --feature discovery --case '*dht*'`。`v3` 的[管理接口用例](../../e2e/test_management.py)只检查本机文件夹与关联设备的偏好设置。
+[发现用例](../../e2e/test_discovery.py)覆盖 A/B 共享通过 Hub 引导、复用 UDP 套接字、端口冲突后回退以及显式指定端口时的传输。使用独立套接字的用例会在第二个对端加入前查询 Hub，避免反向连接掩盖端口公告错误。[G/G 用例](../../e2e/test_transports.py)双向核对文件内容。[Python 测试](../../python/tests/test_dht.py)还覆盖 G/H、D/E、多跳查找和 IPv6。
 
-[Resilio Sync 同版本互测](https://github.com/zhongkechen/rustle-sync/pull/293)中，Linux 2.8.1 和 3.1.3 均接受 `use_dht=true`，但拒绝 `folder_config.dht_nodes`。A/B 共享在添加已知地址后才传输成功。与这些版本的 DHT 互操作仍未确认。实验未接入公网 DHT。
+为[端到端测试](../development.zh-CN.md#端到端测试)指定 `--profile rustle --feature discovery --case '*dht*'`，在 Python 和 Rust 的四种配对上各运行五个发现用例。使用全新的节点状态，关闭 LAN 发现、Tracker 和中继，清空已知地址列表。`v3` 的[管理接口用例](../../e2e/test_management.py)只检查本机文件夹与关联设备的偏好设置。
