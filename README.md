@@ -121,6 +121,7 @@ Either image also accepts `hub`, `cli`, or other Rustle Sync subcommands.
 - [ADR 0005](docs/adr/0005-post-quantum-advanced-sharing.md) proposes post-quantum advanced sharing with per-device signatures, revocable grants and explicit migration from existing advanced shares.
 - [ADR 0006](docs/adr/0006-web-ui-form-login.md) proposes a default Web UI login form, an optional HTTP Basic Auth prompt and continued support for existing management API clients.
 - [ADR 0007](docs/adr/0007-dht-peer-discovery.md) explains how to enable DHT discovery, what it reveals and how to verify it without fallback.
+- [ADR 0008](docs/adr/0008-quic-direct-transport.md) proposes optional QUIC direct peer transport.
 - [Contributing](CONTRIBUTING.md) covers Rust and Python parity, data safety and verification.
 
 ## License
