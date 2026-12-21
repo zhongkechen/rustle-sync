@@ -59,7 +59,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-ADR 0001 component tests compare the exact bencoded bytes of protected object references in Python and Rust. They cover the complete `object_refs.data` dictionary, ordered extents, the empty-file representation, and rejection of unknown or duplicate fields. The [protected SQL schema](../resources/sql/storage-v1-protected.sql) creates the table only in protected databases. SQLCipher component tests read reference rows written by the other implementation and verify that a failed reference update rolls back the owning archive change. The cross-language object test also rejects otherwise valid ciphertext when its referenced extent differs, before writing any plaintext. The fixture also reconstructs ordered multi-object records in a private destination-side temporary file and exposes no file when a referenced extent cannot be opened and authenticated. A separate component verifies every referenced extent by discarding authenticated plaintext in memory, without staging it on disk. Real cross-language fixtures reject a corrupt, missing or symlinked final extent, wrong purpose and insufficient byte budget, without modifying ciphertext. This is byte verification alone, not an authorization or object-collection decision. The protected preflight also resolves every `partial_stage_progress` column; both readers refuse a missing table or column before reopening the original for writes. This is a schema check, not support for protected download staging. The daemons do not yet use this mapping or open protected volumes.
+ADR 0001 component tests compare the exact bencoded bytes of protected object references in Python and Rust. They cover the complete `object_refs.data` dictionary, ordered extents, the empty-file representation, and rejection of unknown or duplicate fields. The [protected SQL schema](../resources/sql/storage-v1-protected.sql) creates the table only in protected databases. SQLCipher component tests read reference rows written by the other implementation and verify that a failed reference update rolls back the owning archive change. The cross-language object test also rejects otherwise valid ciphertext when its referenced extent differs, before writing any plaintext. The fixture also reconstructs ordered multi-object records in a private destination-side temporary file and exposes no file when a referenced extent cannot be opened and authenticated. A separate component verifies every referenced extent by discarding authenticated plaintext in memory, without staging it on disk. Real cross-language fixtures reject a corrupt, missing or symlinked final extent, wrong purpose and insufficient byte budget, without modifying ciphertext. This is byte verification alone, not an authorization or object-collection decision. Durable object publication opens the store root without following a symlink and uses that directory descriptor for temporary creation, immutable linking, cleanup and sync. Both implementations reject symlinked store roots and object directories without writing through them. The protected preflight also resolves every `partial_stage_progress` column; both readers refuse a missing table or column before reopening the original for writes. This is a schema check, not support for protected download staging. The daemons do not yet use this mapping or open protected volumes.
 
 ## End-to-end tests
 
@@ -130,14 +130,16 @@ with an A/B share's binary password and canonical Base32 share ID, checks
 both DHE-PSK AES-GCM suites, fragmented ClientHello, unknown/wrong credentials,
 paused shares and wrong-share credentials, then publishes signed file data
 and verifies the read-only target's disk contents and isolation from another share.
+The signing and key generation run in fixture subprocesses over private pipes;
+the black-box runner never imports the implementation.
 New daemon and direct-client peer IDs are 20 bytes: byte zero is `0x20`,
 and the remaining 19 bytes are OS-generated randomness. Persisted, imported
 and explicitly supplied 20-byte IDs are preserved even with other prefixes;
 this is a generation rule, not an admission check. DHT node IDs and share
 credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
 certificate TLS use their original dispatch paths. The Python daemon needs
-Python 3.13+ with PSK support for direct standard TLS-PSK; earlier Python
-versions retain SRP and certificate TLS but reject this opening explicitly.
+Python 3.13+ with PSK support for direct standard TLS-PSK; a Python build
+without PSK support rejects this opening explicitly.
 
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 

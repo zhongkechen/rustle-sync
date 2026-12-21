@@ -118,36 +118,39 @@ def seal_durable(source, directory, key, purpose, object_id, length):
     An error after publication can leave unreferenced ciphertext. It must not
     remove an old generation or make it eligible for pruning.
     """
-    from pathlib import Path
-    import tempfile
+    from secrets import token_hex
 
-    directory = Path(directory)
-    fd, path = tempfile.mkstemp(prefix=".sealed-", dir=directory)
+    # Pin the trusted store directory before creating any temporary file.
+    # All subsequent path operations are relative to the opened descriptor.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root = os.open(directory, flags)
     try:
-        with os.fdopen(fd, "wb") as stage:
-            generation = seal(source, stage, key, purpose, object_id, length)
-            stage.flush()
-            os.fsync(stage.fileno())
-        target = directory / object_id.hex()
+        name = ".sealed-" + token_hex(16)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=root)
         try:
-            target.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.link(path, generation.hex(), dst_dir_fd=fd, follow_symlinks=False)
-            os.fsync(fd)
+            with os.fdopen(fd, "wb") as stage:
+                generation = seal(source, stage, key, purpose, object_id, length)
+                stage.flush()
+                os.fsync(stage.fileno())
+            target = object_id.hex()
+            try:
+                os.mkdir(target, mode=0o700, dir_fd=root)
+            except FileExistsError:
+                pass
+            parent = os.open(target, flags, dir_fd=root)
+            try:
+                os.link(name, generation.hex(), src_dir_fd=root, dst_dir_fd=parent,
+                        follow_symlinks=False)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
         finally:
-            os.close(fd)
-        Path(path).unlink()
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            os.unlink(name, dir_fd=root)
+        os.fsync(root)
         return generation
     finally:
-        Path(path).unlink(missing_ok=True)
+        os.close(root)
 
 
 def encode_parts(parts, max_parts: int) -> bytes:

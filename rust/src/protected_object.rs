@@ -180,36 +180,47 @@ pub fn seal_durable(
     object_id: &[u8; 32],
     length: u64,
 ) -> Result<[u8; 32]> {
-    use rustix::fs::{linkat, AtFlags, CWD};
-    use std::{
-        fs::{DirBuilder, File, OpenOptions},
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    };
-    let mut stage = tempfile::Builder::new()
-        .prefix(".sealed-")
-        .tempfile_in(directory)?;
-    let generation = seal(source, stage.as_file_mut(), key, purpose, object_id, length)?;
-    stage.as_file().sync_all()?;
-    let target = directory.join(hex::encode(object_id));
-    match DirBuilder::new().mode(0o700).create(&target) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let parent = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(target)?;
-    linkat(
-        CWD,
-        stage.path(),
-        &parent,
-        hex::encode(generation).as_str(),
-        AtFlags::empty(),
-    )?;
-    parent.sync_all()?;
-    stage.close()?;
-    File::open(directory)?.sync_all()?;
+    use rustix::fs::{linkat, mkdirat, open, openat, unlinkat, AtFlags, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::fs::File;
+
+    // Pin the trusted store before creating anything. The temporary name,
+    // directory, immutable link and cleanup all use that descriptor.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = File::from(open(directory, flags, Mode::empty())?);
+    let mut suffix = [0u8; 16];
+    rand_bytes(&mut suffix)?;
+    let name = format!(".sealed-{}", hex::encode(suffix));
+    let mut stage = File::from(openat(
+        &root,
+        name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )?);
+    let result = (|| -> Result<[u8; 32]> {
+        let generation = seal(source, &mut stage, key, purpose, object_id, length)?;
+        stage.sync_all()?;
+        let target = hex::encode(object_id);
+        match mkdirat(&root, target.as_str(), Mode::from_bits_truncate(0o700)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let parent = File::from(openat(&root, target.as_str(), flags, Mode::empty())?);
+        linkat(
+            &root,
+            name.as_str(),
+            &parent,
+            hex::encode(generation).as_str(),
+            AtFlags::empty(),
+        )?;
+        parent.sync_all()?;
+        Ok(generation)
+    })();
+    drop(stage);
+    let cleanup = unlinkat(&root, name.as_str(), AtFlags::empty());
+    let generation = result?;
+    cleanup?;
+    root.sync_all()?;
     Ok(generation)
 }
 

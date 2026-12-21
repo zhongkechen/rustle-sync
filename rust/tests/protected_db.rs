@@ -747,3 +747,17 @@ fn both_readers_reject_incompatible_state_without_writes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn durable_publish_rejects_symlink_for_store_root() -> Result<()> {
+    use rustle_sync::protected_object::{seal_durable, Purpose};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("objects");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside)?;
+    std::os::unix::fs::symlink(&outside, &root)?;
+    let key = VolumeKey::generate()?;
+    assert!(seal_durable(&b"first"[..], &root, &key, Purpose::Partial, &[3; 32], 5).is_err());
+    assert_eq!(fs::read_dir(outside)?.count(), 0);
+    Ok(())
+}

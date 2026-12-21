@@ -73,3 +73,19 @@ class ProtectedObjectTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 seal_durable(BytesIO(b"first"), root, VolumeKey.generate(), Purpose.PARTIAL, obj, 5)
             self.assertEqual(list(other.iterdir()), [])
+
+    def test_durable_publish_rejects_symlink_for_store_root(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from rustle_sync.protected_object import seal_durable
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            root = base / "objects"
+            root.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(OSError):
+                seal_durable(BytesIO(b"first"), root, VolumeKey.generate(),
+                             Purpose.PARTIAL, b"i" * 32, 5)
+            self.assertEqual(list(outside.iterdir()), [])

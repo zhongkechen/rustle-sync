@@ -30,6 +30,23 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_standard_tls_fixture_child_failure_is_not_reported_as_success(self):
+        # CI may run the implementation suite first in this interpreter.
+        # Verify the fixture's isolation in a genuinely fresh runner process,
+        # rather than deleting any modules or assuming the host is clean.
+        subprocess.run([sys.executable, "-c", r"""
+import sys
+import unittest
+sys.path.insert(0, sys.argv[1])
+check = unittest.TestCase()
+check.assertFalse("rustle_sync" in sys.modules, "fixture runner started contaminated")
+from standard_tls_peer import exchange
+check.assertTrue(exchange({"operation": "generate"})["read_key"].startswith("B"))
+with check.assertRaisesRegex(AssertionError, r"Standard TLS peer failed \(exit [1-9]\d*\)"):
+    exchange({"operation": "invalid fixture operation"})
+check.assertFalse("rustle_sync" in sys.modules, "fixture runner imported implementation")
+""", str(DIR)], check=True, timeout=65)
+
     def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
         with TemporaryDirectory() as tmp:
             node = SimpleNamespace(state=Path(tmp))
