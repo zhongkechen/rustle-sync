@@ -70,7 +70,14 @@ class SelectiveEvictionTests(DaemonTestCase):
         target.start(10)
         self.assertTrue(target.http("GET", route)["selectivesync"])
         check_only_first_selected()
-        target.http("PATCH", f"{route}/files/{files[first]['id']}", {"download": False})
+        file_route = f"{route}/files/{files[first]['id']}"
+        wait_for("selected file reported as complete", 20,
+                 lambda: target.http("GET", file_route)["progress"] == 100)
+        # The mutation response reports the state after the eviction.
+        evicted = target.http("PATCH", file_route, {"download": False})
+        self.assertFalse(evicted["selectedfordownload"])
+        self.assertEqual(evicted["progress"], 0)
+        self.assertEqual(evicted, target.http("GET", file_route))
         assert_local_only_eviction("single-file-clear")
 
         target.stop()

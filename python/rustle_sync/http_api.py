@@ -1043,7 +1043,9 @@ class ManagementHandler(BaseHTTPRequestHandler):
                     raise ManagementError("Unknown file", status=404)
                 if method != "GET":
                     node.select_file(folder.config.id, file["path"], flag(params["download"]))
-                    file["selectedfordownload"] = flag(params["download"])
+                    file = next((entry for entry in file_views(folder) if entry["id"] == path[3]), None)
+                    if file is None:
+                        raise ManagementError("Unknown file", status=404)
                 return file
         if endpoint_name == "activity" and len(path) == 3 and method == "GET":
             return folder_view(folder)
