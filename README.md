@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 ## Project Overview
 
-Rustle Sync is an open-source, peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface for setting up and managing sync.
+Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface for setting up and managing sync.
 
 - **Join with a single share key.** Paste the key and choose a local folder. The key grants read-only or read-write access; there's no separate device-pairing step.
 - **Send files once.** Create an expiring link without setting up a permanent share.
