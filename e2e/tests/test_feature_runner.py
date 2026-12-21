@@ -289,6 +289,7 @@ os._exit(0)
             "test_daemon_discovers_peer_via_dht_sync_conf",
             "test_dht_discovers_peer_on_shared_utp_socket",
             "test_dht_discovers_peer_after_shared_utp_port_fallback",
+            "test_dht_announces_utp_port_with_explicit_udp_ports",
             "test_dht_only_discovery_transfers_without_known_hosts",
         }
         for profile in ("v2", "v3", "rustle", "all"):

@@ -69,6 +69,15 @@ fn sync_interval(rescan: Duration) -> Duration {
     rescan.min(MAX_SYNC_INTERVAL)
 }
 
+fn dht_refresh_interval(configured: Option<f64>) -> Result<Duration> {
+    let seconds = configured.unwrap_or(180.0);
+    ensure!(
+        (0.1..=86400.0).contains(&seconds),
+        "invalid DHT refresh interval"
+    );
+    Ok(Duration::from_secs_f64(seconds))
+}
+
 extern "C" fn stop_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
 }
@@ -2724,6 +2733,7 @@ pub fn serve(options: Options) -> Result<()> {
     let peer_endpoint = peer.local_addr()?;
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
+    let dht_interval = dht_refresh_interval(config.dht_refresh_interval)?;
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
@@ -2745,15 +2755,15 @@ pub fn serve(options: Options) -> Result<()> {
             .flat_map(tracker::Endpoint::addresses)
             .map(str::to_owned),
     );
-    let shared_udp = config.dht_port.is_none() && utp.is_some();
+    // Compare with the actual uTP binding, which can differ from the TCP port.
+    let shared_udp = match (&utp, config.dht_port) {
+        (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
     sqlite_store::SqliteStore::initialize(&storage, None)?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
-        let seconds = config.dht_refresh_interval.unwrap_or(180.0);
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
-        ensure!(
-            (0.1..=86400.0).contains(&seconds),
-            "invalid DHT refresh interval"
-        );
         ensure!(
             timeout.is_finite() && timeout > 0.0 && timeout <= 86400.0,
             "invalid DHT query timeout"
@@ -2770,7 +2780,7 @@ pub fn serve(options: Options) -> Result<()> {
                 socket,
                 random(),
                 &dht_bootstrap,
-                Duration::from_secs_f64(seconds),
+                dht_interval,
                 Duration::from_secs(600),
                 Duration::from_secs_f64(timeout),
             )?
@@ -3125,6 +3135,20 @@ mod management_io_tests {
         assert_eq!(outbound_peer_limit(Some(16))?, 16);
         assert!(outbound_peer_limit(Some(0)).is_err());
         assert!(outbound_peer_limit(Some(17)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dht_refresh_defaults_to_three_minutes_and_accepts_fractional_seconds() -> Result<()> {
+        assert_eq!(dht_refresh_interval(None)?, Duration::from_secs(180));
+        assert_eq!(dht_refresh_interval(Some(0.1))?, Duration::from_millis(100));
+        assert_eq!(
+            dht_refresh_interval(Some(86400.0))?,
+            Duration::from_secs(86400)
+        );
+        for invalid in [0.09, 86401.0, f64::NAN, f64::INFINITY] {
+            assert!(dht_refresh_interval(Some(invalid)).is_err());
+        }
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""LAN and Tracker discovery workflows."""
+"""LAN, Tracker and DHT discovery workflows."""
 
 import hashlib
 import base64
@@ -183,6 +183,57 @@ class DiscoveryTests(DaemonTestCase):
     @requires_version("rustle", feature="discovery")
     def test_dht_discovers_peer_after_shared_utp_port_fallback(self):
         self.check_dht_on_shared_utp_socket(listen_host=LOOPBACK, force_fallback=True)
+
+    @requires_version("rustle", feature="discovery")
+    def test_dht_announces_utp_port_with_explicit_udp_ports(self):
+        _, hub_port = next(self.ports)
+        with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",
+                            "--public-host", LOOPBACK) as origin:
+            with HTTP.open(origin + "/sync.conf", timeout=5) as response:
+                seed = json.load(response)["dht_nodes"][0]["addr"]
+            config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"],
+                      "lan_discovery": False, "dht_bootstrap_nodes": [seed], "dht_refresh_interval": 1}
+            prefs = {"searchlan": False, "searchdht": True, "usetracker": False, "relay": False}
+            # Zero requests a separate ephemeral DHT socket. Check the Hub's record
+            # before the other peer joins so a reverse connection cannot mask a bad port.
+            sender = self.start_node("separate", dht_port=0, **config)
+            settings = sender.http("GET", "client/settings")
+            self.assertGreater(settings["dht_port"], 0)
+            self.assertNotEqual(settings["dht_port"], settings["udp_port"])
+            key = exchange({"operation": "generate"})
+            sender.control("share_join", path=str(sender.share), secret=key["write_key"], **prefs)
+            info_hash = bytes.fromhex(key["share"])
+            query = encode({b"t": b"check", b"y": b"q", b"q": b"get_peers",
+                            b"a": {b"id": b"x" * 20, b"info_hash": info_hash}})
+            expected = socket.inet_aton(LOOPBACK) + settings["udp_port"].to_bytes(2, "big")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect((LOOPBACK, int(seed.rsplit(":", 1)[1])))
+                probe.settimeout(1)
+
+                def announced():
+                    probe.send(query)
+                    # The Hub may challenge a new contact with a ping before replying.
+                    for _ in range(2):
+                        reply = decode(probe.recv(4096))
+                        if reply.get(b"t") == b"check":
+                            values = reply[b"r"].get(b"values", [])
+                            if values:
+                                self.assertEqual(values, [expected])
+                                return True
+                            break
+                    return False
+
+                wait_for("Hub to publish the sender's uTP endpoint", 10, announced)
+
+            receiver = self.make_node("shared", command=self.peer_command, **config)
+            receiver.config["dht_port"] = receiver.peer_port
+            receiver.start(10)
+            content = b"uTP transfer with explicit DHT ports"
+            (sender.share / "ports.txt").write_bytes(content)
+            receiver.control("share_join", path=str(receiver.share), secret=key["read_key"], **prefs)
+            received = receiver.share / "ports.txt"
+            wait_for("DHT discovery with explicit UDP ports", 25,
+                     lambda: received.is_file() and received.read_bytes() == content)
 
     def check_dht_on_shared_utp_socket(self, *, listen_host, force_fallback=False):
         _, hub_port = next(self.ports)
