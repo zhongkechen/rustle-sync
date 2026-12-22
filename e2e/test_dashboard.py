@@ -139,6 +139,28 @@ class DashboardTests(DaemonTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/gui/app.js", body)
 
+    @requires_browser
+    @requires_version("v2", feature="web")
+    def test_browser_api_key_is_not_retained_in_web_storage(self):
+        key = secrets.token_urlsafe(32)
+        node = self.start_node(
+            "ui-api-key", device_name="ApiKeyBrowserFixture", api_key=key,
+            webui={"api_key": key},
+        )
+        status, _, _ = raw_request(node.http_port, "GET", "/api/v2/client")
+        self.assertEqual(status, 401)
+        self.assertEqual(node.http("GET", "client/settings")["devicename"], "ApiKeyBrowserFixture")
+        profile = self.root / "api-key-browser-profile"
+        profile.mkdir()
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             find_browser(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/"],
+            capture_output=True, text=True, timeout=55,
+            env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                 "XDG_CACHE_HOME": str(profile), "RUSTLE_API_KEY_BROWSER_CASE": key},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr.replace(key, "<fixture key>"))
+
     @requires_version("v2", feature="web")
     def test_webui_rest_workflow_create_prefs_rescan_hosts_and_settings(self):
         node = self.start_node("ui-flow", api_key="ui-secret")

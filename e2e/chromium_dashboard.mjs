@@ -20,6 +20,8 @@ const roster = process.env.RUSTLE_PEER_BROWSER_CASE
 const selective = process.env.RUSTLE_SELECTIVE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_SELECTIVE_BROWSER_CASE) : null;
 const fileTree = process.env.RUSTLE_FILE_TREE_BROWSER_CASE === "1";
+const apiKeyCase = process.env.RUSTLE_API_KEY_BROWSER_CASE || "";
+const authStatuses = [];
 const deadline = Date.now() + (advanced || roster || selective || fileTree ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
@@ -63,7 +65,10 @@ browser.stdio[4].setEncoding("utf8").on("data", chunk => {
             outstanding.get(message.id)?.(message.error ? new Error(message.error.message) : null, message.result);
         } else if (message.sessionId === sessionId) {
             const p = message.params;
-            if (advanced && message.method === "Page.javascriptDialogOpening") {
+            if (apiKeyCase && message.method === "Network.responseReceived" &&
+                ["/api/v2/client", "/api/v2/client/settings", "/api/v2/folders"].includes(new URL(p.response.url).pathname)) {
+                authStatuses.push(p.response.status);
+            } else if (advanced && message.method === "Page.javascriptDialogOpening") {
                 if (p.type !== "confirm") pageErrors.push("Unexpected dialog: " + p.type);
                 acceptedDialogs++;
                 call("Page.handleJavaScriptDialog", {accept: true}, sessionId)
@@ -365,6 +370,58 @@ async function fileTreeWorkflow() {
     await until("expansion is separate across shares", `${has("alpha")} && !(${has("alpha/nested")})`);
 }
 
+async function apiKeyWorkflow() {
+    const visible = '!document.querySelector("#modal-auth")?.classList.contains("hidden")';
+    const loaded = 'document.querySelector("#device-name")?.textContent === "ApiKeyBrowserFixture"';
+    const noStoredKey = 'sessionStorage.getItem("rustle_sync_api_key") === null && localStorage.getItem("rustle_sync_api_key") === null';
+    const noCredentialsSaved = async () => {
+        if (!(await evaluate(noStoredKey))) throw new Error("API key must not be in browser storage");
+    };
+    const navigate = async destination => {
+        const navigation = await call("Page.navigate", {url: destination}, sessionId);
+        if (navigation.errorText) throw new Error(navigation.errorText);
+        await until("dashboard loaded", `location.href === ${JSON.stringify(destination)} && document.readyState === "complete" && !!document.querySelector("#modal-auth")`);
+    };
+    const submit = async (key, expectedStatus) => {
+        const previous = authStatuses.length;
+        await evaluate(`(() => {
+            document.querySelector("#auth-apikey").value = ${JSON.stringify(key)};
+            document.querySelector("#form-auth").requestSubmit();
+        })()`);
+        // Real responses for the three parallel dashboard reads, not mocks.
+        while (authStatuses.slice(previous).filter(status => status === expectedStatus).length < 3) {
+            if (Date.now() >= deadline) throw new Error("Timed out checking API-key authentication response");
+            await sleep(100);
+        }
+        await until("credential input cleared", 'document.querySelector("#auth-apikey").value === ""');
+        await noCredentialsSaved();
+    };
+    await call("Page.enable", {}, sessionId);
+    await call("Network.enable", {}, sessionId);
+    // Simulate upgrading from the old dashboard in an existing tab.
+    const {identifier} = await call("Page.addScriptToEvaluateOnNewDocument", {
+        source: `sessionStorage.setItem("rustle_sync_api_key", ${JSON.stringify(apiKeyCase)})`,
+    }, sessionId);
+    await navigate(url);
+    await call("Page.removeScriptToEvaluateOnNewDocument", {identifier}, sessionId);
+    await until("initial auth decision", `(${visible}) || (${loaded})`);
+    await noCredentialsSaved();
+    await until("legacy stored key ignored", visible);
+    while (authStatuses.filter(status => status === 401).length < 3) {
+        if (Date.now() >= deadline) throw new Error("Unauthenticated dashboard did not reject requests");
+        await sleep(100);
+    }
+    await submit("invalid-fixture-key", 401);
+    await until("wrong credential rejected", visible);
+    await submit(apiKeyCase, 200);
+    await until("valid credential used without storage", `(${loaded}) && !(${visible})`);
+    await navigate(url + "?reload-api-key=1");
+    await until("reload requires new authentication", visible);
+    await noCredentialsSaved();
+    await submit(apiKeyCase, 200);
+    await until("dashboard reauthenticated", `(${loaded}) && !(${visible})`);
+}
+
 let lastText = "";
 try {
     const {targetId} = await call("Target.createTarget", {url: "about:blank"});
@@ -376,6 +433,10 @@ try {
         await advancedWorkflow();
         if (pageErrors.length) throw new Error(pageErrors.join("\n"));
         console.log("Advanced sharing browser lifecycle passed.");
+    } else if (apiKeyCase) {
+        await apiKeyWorkflow();
+        if (pageErrors.length) throw new Error(pageErrors.join("\n"));
+        console.log("API-key memory-only browser lifecycle passed.");
     } else {
         const navigation = await call("Page.navigate", {url}, sessionId);
         if (navigation.errorText) throw new Error(navigation.errorText);
