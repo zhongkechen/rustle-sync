@@ -31,17 +31,17 @@ class E2EProfileTests(unittest.TestCase):
             {case.name for case in profiles.select_cases(name)}
             for name in ("v2", "v3", "rustle")
         ]
-        self.assertEqual((len(baseline), len(extended), len(full)), (22, 29, 29))
+        self.assertEqual((len(baseline), len(extended), len(full)), (22, 29, 30))
         self.assertEqual(len(profiles.CATALOG), len(full))
         self.assertLess(baseline, extended)
-        self.assertEqual(extended, full)
+        self.assertLess(extended, full)
         self.assertEqual(profiles.select_cases("rustle"), profiles.select_cases("all"))
         self.assertEqual({case.tier for case in profiles.select_cases("v2")}, {"v2"})
         self.assertEqual({case.tier for case in profiles.select_cases("v3")}, {"v2", "v3"})
 
     def test_default_catalog_covers_both_creators_and_owners(self):
         cases = profiles.select_cases("all")
-        self.assertEqual(len(cases), 29)
+        self.assertEqual(len(cases), 30)
         self.assertEqual({case.role for case in cases if case.kind == "sync"}, {"target", "peer"})
         self.assertEqual({case.role for case in cases if case.kind == "membership"}, {"target", "peer"})
         with self.assertRaisesRegex(ValueError, "No membership adapter"):
