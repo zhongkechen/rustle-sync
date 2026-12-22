@@ -668,6 +668,64 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(served_items[0][0], b"pkg/nested/hello.txt")
         self.assertEqual(served_items[0][2], b"hello world")
 
+    def test_bulk_publish_uses_one_offer_per_state_and_fences_intermediate_pages(self):
+        pkg = self.folder / "bulk"
+        pkg.mkdir()
+        for index in range(300):
+            (pkg / f"note-{index:04}.txt").write_bytes(b"payload" if index % 64 == 0 else b"")
+        writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
+        tunnel = Mock(peer=PEER, share=bytes(20))
+        tunnel.expect.return_value = {b"nodes": {b"/": {b"offset": 0, b"children": {}}}}
+        events = []
+        def sent(channel, value):
+            if value.get(b"m") == b"files":
+                events.append(("offer", channel, len(value[b"files"])))
+        tunnel.message.side_effect = sent
+        with (
+            patch("rustle_sync.publish.Tunnel", return_value=tunnel) as factory,
+            patch("rustle_sync.publish.open_state", side_effect=[
+                (b"pre", PUBLIC, bytes(20)), (b"one", PUBLIC, bytes(20)),
+                (b"two", PUBLIC, bytes(20)), (b"three", PUBLIC, bytes(20)),
+            ]),
+            patch("rustle_sync.publish.serve_files",
+                  side_effect=lambda tunnel, items, **kw: events.append(("serve", len(items)))),
+            patch("rustle_sync.publish._confirm_publish_window",
+                  side_effect=lambda tunnel, material, root, window: events.append(("confirm", len(window)))),
+        ):
+            self.assertEqual(writer.publish(pkg), 301)
+        self.assertEqual(factory.call_count, 4)
+        self.assertTrue(all(call.kwargs["peer_id"] == PEER for call in factory.call_args_list))
+        self.assertEqual(events, [
+            ("offer", b"one", 128), ("serve", 2), ("confirm", 128),
+            ("offer", b"two", 128), ("serve", 2), ("confirm", 128),
+            ("offer", b"three", 45), ("serve", 1), ("confirm", 301),
+        ])
+
+    def test_bulk_publish_confirmation_requires_exact_signed_version(self):
+        from rustle_sync.publish import _confirm_publish_window
+        material = StandardKey(WRITE_KEY)
+        desired, leaf = signed_file(b"wanted")
+        other, _ = signed_file(b"older")
+        tunnel = Mock()
+        with (
+            patch("rustle_sync.publish.open_state", return_value=(b"state", PUBLIC, bytes(20))),
+            patch("rustle_sync.publish.node_children", return_value={NAME: leaf}),
+            patch("rustle_sync.publish._inspect_remote_branch", side_effect=[
+                {(NAME,): other}, {(NAME,): desired},
+            ]) as snapshot,
+            patch("rustle_sync.publish.time.sleep"),
+        ):
+            _confirm_publish_window(tunnel, material, bytes(20), [desired])
+        self.assertEqual(snapshot.call_count, 2)
+        with (
+            patch("rustle_sync.publish.open_state", return_value=(b"state", PUBLIC, bytes(20))),
+            patch("rustle_sync.publish.node_children", return_value={NAME: leaf}),
+            patch("rustle_sync.publish._inspect_remote_branch", return_value={(NAME,): other}),
+            patch("rustle_sync.publish.time.monotonic", side_effect=[0, 21]),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "commit the signed publish window"):
+                _confirm_publish_window(tunnel, material, bytes(20), [desired])
+
     def test_delete_file_and_recursive_directory(self):
         writer = Client(ADDRESS, PORT, WRITE_KEY, peer_id=PEER)
         dir_entry, dir_leaf = signed_dir([b"folder"], time_val=100, otime=2)
