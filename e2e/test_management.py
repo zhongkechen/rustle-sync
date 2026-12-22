@@ -20,27 +20,36 @@ from profiles import requires_version
 class ManagementTests(DaemonTestCase):
     @requires_version("v2", feature="management")
     def test_file_listing_preserves_distinct_byte_paths(self):
-        if sys.platform != "linux":
-            self.skipTest("Linux raw-byte filenames required")
         node = self.start_node("raw-file-list")
         folder = node.root / "raw-files"
         folder.mkdir()
-        names = (b"a-\xfe", b"a-\xff", "a-\ufffd".encode())
-        # Fixed protocol IDs are the SHA-1 hashes of the three raw basenames.
-        expected = {
-            "5aaec1bcb5e1b2d0db804f17d50b7b90cf305680": 1,
-            "6556dfd3f33332a352452cd072e86612c69f6137": 2,
-            "cc2514a55e60443395f4e0c3869fdc2dbca96027": 3,
-        }
-        for index, name in enumerate(names, start=1):
-            with open(os.fsencode(folder) + b"/" + name, "wb") as stream:
-                stream.write(bytes([index]) * index)
+        # Fixed protocol IDs hash the original basename bytes, not the JSON
+        # display string. Exercise valid UTF-8 on every platform. On Linux
+        # additionally create both invalid UTF-8 basenames alongside U+FFFD
+        # to catch lossy decoding and identity collisions. macOS filesystems
+        # cannot be assumed to represent arbitrary invalid UTF-8 names.
+        files = [
+            ("a-\ufffd".encode(), "cc2514a55e60443395f4e0c3869fdc2dbca96027", "a-\ufffd", 3),
+            ("a-一".encode(), "82bf1ed480b0f31b52622d3e2e73671fcba284d0", "a-一", 4),
+            ("a-二".encode(), "9a802b7ceba6f12c544d26e593a2d185d8299b00", "a-二", 5),
+        ]
+        if sys.platform == "linux":
+            files.extend([
+                (b"a-\xfe", "5aaec1bcb5e1b2d0db804f17d50b7b90cf305680", r"a-\xfe", 1),
+                (b"a-\xff", "6556dfd3f33332a352452cd072e86612c69f6137", r"a-\xff", 2),
+            ])
+        expected = {file_id: size for _, file_id, _, size in files}
+        displayed = {file_id: display for _, file_id, display, _ in files}
+        for name, _, _, size in files:
+            # Exclusive creation prevents an aliased host path from hiding
+            # a collision in the fixture itself.
+            with open(os.fsencode(folder) + b"/" + name, "xb") as stream:
+                stream.write(bytes([size]) * size)
         added = node.http("POST", "folders", {
             "path": str(folder), "version": 2, "force": True,
             "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
         })
         endpoint = f"folders/{added['id']}/files"
-        displayed = dict(zip(expected, (r"a-\xfe", r"a-\xff", "a-\ufffd")))
 
         def check():
             self.assertTrue(wait_until(lambda: len(node.http("GET", endpoint)["files"])
