@@ -121,7 +121,8 @@ class PeerAdapter:
                  options=None, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK,
                  share_basename="share"):
         if (not isinstance(share_basename, str)
-                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", share_basename)
+                or not re.fullmatch(r"[^\W\d_][\w &-]{0,63}", share_basename)
+                or share_basename.endswith(" ")
                 or share_basename.lower() in {"state", "baseline", "share-data"}
                 or share_basename.lower().startswith("reference")):
             raise ValueError("Expected an isolated fixture share basename")
