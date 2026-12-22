@@ -2,14 +2,19 @@
 
 """Sync, archive and recovery across a normal daemon restart."""
 
-from hashlib import shake_256
+from hashlib import sha1, sha256, shake_256
 from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+from threading import Thread
 
 from compat import allocate_ports
-from sync_scenarios import wait_for, write
+from client_adapters import LOOPBACK
+from disk_contract import decode, stopped_data
+from sync_scenarios import progress as evidence, wait_for, write
+from test_archive_and_pieces import limited_sender
+from test_recovery import count_downstream_from
 
 
 from fixtures import DaemonTestCase
@@ -207,46 +212,167 @@ def receiving_restart(target_command, peer_command, initial):
             publisher.stop()
 
 
-def resume_restart(target_command, peer_command, initial):
+def _resume_stage(receiver, fid, name, payload):
+    path = name.encode("ascii")
+    [(raw_entry, raw_info)] = stopped_data(
+        receiver, "SELECT entry,info FROM partial_files WHERE folder=? AND path=?", (fid, path))
+    entry, info = decode(raw_entry), decode(raw_info)
+    length = info[b"piece length"]
+    pieces = [payload[i:i + length] for i in range(0, len(payload), length)]
+    hashes = b"".join(sha1(piece).digest() for piece in pieces)
+    require(info[b"length"] == len(payload) and info[b"pieces"] == hashes,
+            "persisted metadata differs from the signed version's bytes")
+    require(entry[b"main"][b"path"] == [path] and entry[b"main"][b"hash"] == sha1(hashes).digest(),
+            "persisted signed manifest differs from the intended path/digest")
+    signature = entry[b"sig"]
+    stage = receiver.share / ".sync" / (sha1(path + b"\0").hexdigest().upper() + ".!sync")
+    require(stage.is_file() and not stage.is_symlink(), "missing regular staged file")
+    rows = stopped_data(
+        receiver, "SELECT signature,piece,length FROM partial_stage_progress WHERE folder=? AND path=?",
+        (fid, path))
+    complete = {}
+    saved_bytes = 0
+    with stage.open("rb") as file:
+        for saved_signature, index, saved in rows:
+            require(saved_signature == signature and 0 <= index < len(pieces),
+                    "persisted progress refers to the wrong signed piece")
+            expected = pieces[index]
+            require(0 < saved <= len(expected), "invalid persisted piece prefix")
+            file.seek(index * length)
+            require(file.read(saved) == expected[:saved], "durable piece/prefix bytes differ")
+            saved_bytes += saved
+            if saved == len(expected):
+                complete[index] = expected
+    require(2 <= len(complete) < len(pieces), "fixture must retain multiple incomplete-version pieces")
+    return stage, signature, length, len(pieces), complete, saved_bytes
+
+
+def resume_restart(target_command, peer_command, initial, *, damage=False):
     with tempfile.TemporaryDirectory(prefix="rustle-resume-restart-") as folder:
         root = Path(folder)
         a_peer, a_http, b_peer, b_http = allocate_ports(4)
         sender = peer_command.make("sender", root / "sender", a_peer, a_http)
         receiver = target_command.make(initial, root / "restart", b_peer, b_http)
         try:
+            name = "resume.bin"
+            # Keep the original 4 MiB clean control. For the damaged
+            # variant, 3 MiB also contains many pieces and avoids one
+            # full piece being hidden by whole-percent progress rounding.
+            payload = shake_256(b"shared-volume resume").digest((3 if damage else 4) * 1024 * 1024)
+            expected = sha256(payload).digest()
             sender.start(10)
             receiver.start(10)
             receiver.http("PATCH", "client/settings", {"dlrate": 512})
             owned = sender.add("ab")
             followed = receiver.add("ab", owned["read_key"])
-            name = "resume.bin"
-            payload = shake_256(b"shared-volume resume").digest(4 * 1024 * 1024)
-            (sender.share / name).write_bytes(payload)
-            receiver.connect(followed["id"], sender)
-            route = f"folders/{followed['id']}/files"
+            fid = followed["id"]
+            write(sender, name, payload)
+            route = f"folders/{fid}"
 
             def progress():
-                files = receiver.http("GET", route)["files"]
+                files = receiver.http("GET", route + "/files")["files"]
                 return next((entry["progress"] for entry in files if entry["path"] == name), 0)
 
-            wait_for("partially downloaded file", 20, lambda: progress() >= 25)
-            before = progress()
-            require(before < 100, "fixture completed before stopping the receiver")
-            sender.stop()
-            receiver.stop()
+            # Use only an isolated proxy address, not the source's direct
+            # address. The cap is shared across retries and cannot deliver the
+            # complete random file even on very fast runners.
+            with limited_sender(sender.peer_port, len(payload) // 2) as port:
+                receiver.http("POST", route + "/knownhosts", {"host": LOOPBACK, "port": port})
+                wait_for("partially downloaded file", 20, lambda: progress() >= 30)
+                before = progress()
+                require(before < 100, "fixture completed before stopping the receiver")
+                sender.stop()
+                receiver.stop()
+
+            stage, signature, length, count, complete, saved_bytes = _resume_stage(receiver, fid, name, payload)
+            target = receiver.share / name
+            require(not target.exists(), "incomplete file was installed")
+            damaged_bytes = 0
+            if damage:
+                # Change only one full-length, already verified piece in a
+                # stopped disposable target. The signature, metadata and every
+                # other saved range remain untouched.
+                damaged = next((index for index, piece in complete.items() if len(piece) == length), None)
+                require(damaged is not None, "fixture lacks a full-size cached piece")
+                piece = complete.pop(damaged)
+                damaged_bytes = len(piece)
+                with stage.open("r+b", buffering=0) as file:
+                    file.seek(damaged * length)
+                    file.write(bytes([piece[0] ^ 1]))
+                    file.seek(damaged * length)
+                    require(file.read(length) == bytes([piece[0] ^ 1]) + piece[1:],
+                            "fixture must damage exactly one byte of the verified piece")
 
             receiver.start(10)
             after = progress()
-            require(before <= after < 100, f"{initial}: lost verified pieces ({before}% to {after}%)")
-            target = receiver.share / name
-            require(not target.exists(), "incomplete file was installed")
+            expected_progress = len(complete) * 100 // count
+            require(after == expected_progress < 100,
+                    f"{initial}: restart must count exactly the good durable pieces "
+                    f"({expected_progress}%, got {after}%)")
+            require(not target.exists(), "invalid partial file was installed while source was offline")
+            if not damage:
+                require(before <= after, f"{initial}: lost verified pieces ({before}% to {after}%)")
+            receiver.stop()
+            with stage.open("rb") as staged:
+                for index, piece in complete.items():
+                    staged.seek(index * length)
+                    require(staged.read(len(piece)) == piece, "restart changed a good cached piece")
+            receiver.start(10)
+            require(progress() == after and not target.exists(), "offline restart changed verified progress")
             receiver.http("PATCH", "client/settings", {"dlrate": 0})
-            sender.start(10)
-            wait_for("complete file from the original publisher", 25,
-                     lambda: target.is_file() and target.read_bytes() == payload)
+
+            # Only this counted route can reach the newly started original
+            # sender. The previous proxy is stopped. Count all downstream
+            # bytes across attempts, including protocol overhead.
+            proxy, chunks = count_downstream_from(sender.peer_port)
+            with proxy:
+                thread = Thread(target=proxy.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    sender.start(10)
+                    receiver.http("POST", route + "/knownhosts",
+                                  {"host": LOOPBACK, "port": proxy.server_address[1]})
+
+                    def finished():
+                        if not target.exists():
+                            return False
+                        require(target.is_file() and sha256(target.read_bytes()).digest() == expected,
+                                "receiver installed corrupt or incomplete content")
+                        return progress() == 100
+
+                    wait_for("complete file from the original publisher", 25, finished)
+                finally:
+                    sender.stop()
+                    receiver.stop()
+                    proxy.shutdown()
+                    thread.join()
+
+            transferred = sum(chunks)
+            # Prefixes may be reused, discarded or verified later. Full good
+            # pieces must be reused; their bytes exceed the framing allowance.
+            good_bytes = sum(map(len, complete.values()))
+            minimum = len(payload) - saved_bytes + damaged_bytes
+            maximum = len(payload) - good_bytes + 512 * 1024
+            evidence(f"Same-source restart: damaged={damaged_bytes} bytes, good retained={good_bytes} bytes, "
+                     f"downstream={transferred} bytes, allowed=[{minimum},{maximum}]")
+            require(maximum < len(payload), "fixture cannot distinguish full re-download")
+            require(minimum <= transferred <= maximum, "resume did not repair only missing/damaged payload bytes")
+            require(not stage.exists(), "completed stage was not removed")
+            require(not stopped_data(receiver, "SELECT path FROM partial_files WHERE folder=?", (fid,)),
+                    "completed partial metadata remains")
+            require(not stopped_data(receiver, "SELECT piece FROM partial_stage_progress WHERE folder=?", (fid,)),
+                    "completed progress rows remain")
+            [(raw_entry,)] = stopped_data(receiver, "SELECT entry FROM files WHERE folder=? AND path=?",
+                                         (fid, name.encode("ascii")))
+            committed = decode(raw_entry)
+            require(committed[b"sig"] == signature and committed[b"have"] == count,
+                    "committed file is not the original complete signed version")
+            receiver.start(10)
+            require(finished(), "restarted receiver lost the exact completed file")
         finally:
             receiver.stop()
             sender.stop()
+
 
 class VolumeRestartTests(DaemonTestCase):
     @requires_version("v2", feature="sync")
@@ -272,3 +398,7 @@ class VolumeRestartTests(DaemonTestCase):
     @requires_version("v2", feature="recovery")
     def test_partial_download_resumes_after_restart(self):
         resume_restart(self.command, self.peer_command, "target")
+
+    @requires_version("v2", feature="recovery")
+    def test_corrupted_cached_piece_is_repaired_after_restart(self):
+        resume_restart(self.command, self.peer_command, "target", damage=True)

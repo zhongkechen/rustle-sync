@@ -534,6 +534,7 @@ impl Node {
                 prefs,
                 posix_fs_acl_mode,
             )?;
+            folder.revalidate_staged_pieces()?;
             folders.insert(id.clone(), Arc::new(folder));
         }
         let effective = persisted.settings.get_or_insert(settings);
