@@ -12,6 +12,12 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 对于可写共享，守护进程会记录配置路径实际对应的目录。若磁盘卸载，或同一路径下出现了另一个目录，守护进程会停止扫描该共享，不会传播删除。恢复原挂载后可继续同步。如果是有意将数据迁移到新目录或文件系统，请先确认文件完整，再断开共享并重新连接到新目录。
 
+## Linux 独立二进制与 systemd
+
+从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 x86_64 或 aarch64 的 `.tar.gz` 与对应的 `.sha256`。在下载目录中运行 `sha256sum -c <压缩包>.sha256` 校验，再用 `tar -xzf <压缩包>` 解压（替换为实际文件名）。支持基线为 glibc 2.35+、Linux 5.15+（Ubuntu 22.04+、Debian 12+；不支持 musl 和 RHEL/Rocky 9 的 glibc 2.34）。OpenSSL、SQLite 和管理界面资源已内置。
+
+长期运行时可参考随包附带的 [systemd 单元](../packaging/linux/rustle-sync.service)。把已校验的可执行文件安装至 `/usr/local/bin/rustle-sync`，创建专用非 root 用户及组 `rustle-sync`，并创建该账户及管理员可读的 `/etc/rustle-sync/config.json`（例如权限 0640）。将 `directory_root` 设为用户主目录之外的可写专用目录，例如 `/srv/rustle-sync`，仅授予必要访问权限。单元使用 `StateDirectory=rustle-sync` 并将管理端口保持在回环地址；如需跨主机同步可单独配置同步监听地址。审阅并安装示例至 `/etc/systemd/system/rustle-sync.service` 后，以管理员身份运行 `systemctl daemon-reload` 和 `systemctl enable --now rustle-sync.service`。通过 `journalctl -u rustle-sync.service` 查看日志。详见[安装包说明](../packaging/linux/README.md)。
+
 ## 启动配置
 
 使用 `rustle-sync serve --config /path/to/config.json` 加载 JSON。以下路径为占位符，请换成你有权访问的目录：
