@@ -67,6 +67,73 @@ pub fn closed_grant_cutoff(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedHeadReview {
+    NoConflict,
+    PreserveConflict,
+    Defer,
+}
+
+/// Check every retained local head for the exact newly closed grant.
+///
+/// Revocation must already be enforced; this never authorizes a write,
+/// installation or file serving. Supply authenticated same-share summaries
+/// under the share lock, including every retained local head for this grant.
+/// Preserve all local edits/checkpoints and pause automatic publication and
+/// disputed installation on either conflict or defer. Missing headers do
+/// not prove a branch is excluded.
+pub fn review_closed_grant_heads(
+    local_heads: &[SnapshotId],
+    signed_heads: &[SnapshotId],
+    verified_parents: &HashMap<SnapshotId, Vec<SnapshotId>>,
+    max_nodes: usize,
+    mut max_edges: usize,
+) -> ClosedHeadReview {
+    if local_heads.len() > max_nodes || signed_heads.len() > max_nodes {
+        return ClosedHeadReview::Defer;
+    }
+    let mut remaining: HashSet<_> = local_heads.iter().copied().collect();
+    if remaining.is_empty() {
+        return ClosedHeadReview::NoConflict;
+    }
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    for &head in signed_heads {
+        if seen.insert(head) {
+            pending.push(head);
+        }
+    }
+    let mut incomplete = false;
+    while let Some(node) = pending.pop() {
+        let Some(parents) = verified_parents.get(&node) else {
+            incomplete = true;
+            continue;
+        };
+        remaining.remove(&node);
+        if remaining.is_empty() {
+            return ClosedHeadReview::NoConflict;
+        }
+        let Some(budget) = max_edges.checked_sub(parents.len()) else {
+            return ClosedHeadReview::Defer;
+        };
+        max_edges = budget;
+        for &parent in parents {
+            if !seen.contains(&parent) {
+                if seen.len() == max_nodes {
+                    return ClosedHeadReview::Defer;
+                }
+                seen.insert(parent);
+                pending.push(parent);
+            }
+        }
+    }
+    if incomplete {
+        ClosedHeadReview::Defer
+    } else {
+        ClosedHeadReview::PreserveConflict
+    }
+}
+
 type AclDigest = [u8; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

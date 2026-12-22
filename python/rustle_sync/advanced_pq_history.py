@@ -51,6 +51,60 @@ def closed_grant_cutoff(
     return Cutoff.INCOMPLETE if incomplete else Cutoff.OUTSIDE
 
 
+class ClosedHeadReview(Enum):
+    NO_CONFLICT = "no-conflict"
+    PRESERVE_CONFLICT = "preserve-conflict"
+    DEFER = "defer"
+
+
+def review_closed_grant_heads(
+    local_heads: Sequence[bytes],
+    signed_heads: Sequence[bytes],
+    verified_parents: Mapping[bytes, Sequence[bytes]],
+    max_nodes: int,
+    max_edges: int,
+) -> ClosedHeadReview:
+    """Check every retained local head for the exact newly closed grant.
+
+    Revocation must already be enforced; this never authorizes a write,
+    installation or file serving. Inputs must be authenticated same-share
+    summaries under the share lock, including all retained local heads for
+    this grant. Preserve all local edits/checkpoints and pause automatic
+    publication and disputed installation on either conflict or defer.
+    A missing header is not proof of an excluded branch.
+    """
+    if max_nodes < 0 or max_edges < 0:
+        return ClosedHeadReview.DEFER
+    if len(local_heads) > max_nodes or len(signed_heads) > max_nodes:
+        return ClosedHeadReview.DEFER
+    remaining = set(local_heads)
+    if not remaining:
+        return ClosedHeadReview.NO_CONFLICT
+
+    pending = list(dict.fromkeys(signed_heads))
+    seen = set(pending)
+    incomplete = False
+    while pending:
+        node = pending.pop()
+        parents = verified_parents.get(node)
+        if parents is None:
+            incomplete = True
+            continue
+        remaining.discard(node)
+        if not remaining:
+            return ClosedHeadReview.NO_CONFLICT
+        if len(parents) > max_edges:
+            return ClosedHeadReview.DEFER
+        max_edges -= len(parents)
+        for parent in parents:
+            if parent not in seen:
+                if len(seen) == max_nodes:
+                    return ClosedHeadReview.DEFER
+                seen.add(parent)
+                pending.append(parent)
+    return ClosedHeadReview.DEFER if incomplete else ClosedHeadReview.PRESERVE_CONFLICT
+
+
 class AclResult(Enum):
     ADVANCE = "advance"
     REPLAY = "replay"

@@ -230,3 +230,19 @@ class WriteGrantContinuityTests(unittest.TestCase):
                     parents, limit, 8, 16,
                 )
                 self.assertEqual(result.value, expected)
+
+
+class ClosedHeadReviewTests(unittest.TestCase):
+    def test_shared_vectors(self):
+        from rustle_sync.advanced_pq_history import review_closed_grant_heads
+
+        path = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-closed-heads.json"
+        for name, local, heads, parents, max_nodes, max_edges, expected in json.loads(path.read_text()):
+            with self.subTest(case=name):
+                graph = {snapshot(int(node)): [snapshot(p) for p in links]
+                         for node, links in parents.items()}
+                result = review_closed_grant_heads(
+                    [snapshot(h) for h in local], [snapshot(h) for h in heads],
+                    graph, max_nodes, max_edges,
+                )
+                self.assertEqual(result.value, expected)

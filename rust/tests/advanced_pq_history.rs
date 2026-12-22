@@ -430,3 +430,36 @@ fn shared_write_grant_continuity_vectors() {
         assert_eq!(result, expected, "{name}");
     }
 }
+
+#[test]
+fn shared_closed_head_review_vectors() {
+    use rustle_sync::advanced_pq_history::{review_closed_grant_heads, ClosedHeadReview};
+    type Case = (
+        String,
+        Vec<u8>,
+        Vec<u8>,
+        HashMap<u8, Vec<u8>>,
+        usize,
+        usize,
+        String,
+    );
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../resources/vectors/adr0005-closed-heads.json"
+    ))
+    .unwrap();
+    for (name, local, heads, parents, max_nodes, max_edges, expected) in cases {
+        let graph = parents
+            .into_iter()
+            .map(|(node, links)| (snapshot(node), links.into_iter().map(snapshot).collect()))
+            .collect();
+        let local: Vec<_> = local.into_iter().map(snapshot).collect();
+        let heads: Vec<_> = heads.into_iter().map(snapshot).collect();
+        let result = review_closed_grant_heads(&local, &heads, &graph, max_nodes, max_edges);
+        let actual = match result {
+            ClosedHeadReview::NoConflict => "no-conflict",
+            ClosedHeadReview::PreserveConflict => "preserve-conflict",
+            ClosedHeadReview::Defer => "defer",
+        };
+        assert_eq!(actual, expected, "{name}");
+    }
+}
