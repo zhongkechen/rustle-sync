@@ -296,6 +296,19 @@ os._exit(0)
                 else:
                     self.assertNotIn(compressed, diagnostics)
 
+    def test_ordinary_rsls_remote_names_require_the_rustle_profile(self):
+        managed = "test_cli_publish_never_transfers_managed_placeholders"
+        extension = {"ordinary_suffix_placeholder_contract",
+                     "test_cli_publish_preserves_ordinary_rsls_remote_name"}
+        v2 = self.list_cases("--profile", "v2")
+        v3 = self.list_cases("--profile", "v3")
+        self.assertIn(managed, v2)
+        self.assertNotIn("placeholder_contract", v2)
+        self.assertIn("placeholder_contract", v3)
+        self.assertFalse(extension & v3)
+        for profile in ("rustle", "all"):
+            self.assertLessEqual(extension, self.list_cases("--profile", profile))
+
     def test_dht_peer_discovery_requires_the_rustle_profile(self):
         cases = {
             "test_daemon_discovers_peer_via_dht_sync_conf",

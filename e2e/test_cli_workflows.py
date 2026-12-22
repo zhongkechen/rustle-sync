@@ -190,6 +190,13 @@ class CLIWorkflowTests(DaemonTestCase):
 
     @requires_version("v2", feature="sync")
     def test_cli_publish_never_transfers_managed_placeholders(self):
+        self._exercise_cli_placeholder_publish(remote_suffix=False)
+
+    @requires_version("rustle", feature="sync")
+    def test_cli_publish_preserves_ordinary_rsls_remote_name(self):
+        self._exercise_cli_placeholder_publish(remote_suffix=True)
+
+    def _exercise_cli_placeholder_publish(self, *, remote_suffix):
         daemon = self.start_node("cli-placeholder-peer", command=self.peer_command)
         owner = daemon.add("ab")
         key_file = self.root / "placeholder.key"
@@ -204,7 +211,9 @@ class CLIWorkflowTests(DaemonTestCase):
         managed.write_bytes(marker)
         legacy = source / "old.rustlelink"
         legacy.write_bytes(marker)
-        ordinary = source / "ordinary.rsls"
+        # Keep the ordinary source for an explicit renamed publication in
+        # both tiers. Only the extension also offers its original name.
+        ordinary = (source if remote_suffix else self.root) / "ordinary.rsls"
         ordinary.write_bytes(b"ordinary user file, not a managed placeholder")
         (source / "note.txt").write_bytes(b"keep this file")
 
@@ -222,10 +231,11 @@ class CLIWorkflowTests(DaemonTestCase):
         remote = daemon.share / "published"
         wait_for("ordinary publication", 15,
                  lambda: (remote / "note.txt").is_file()
-                 and (remote / "ordinary.rsls").is_file()
+                 and (not remote_suffix or (remote / ordinary.name).is_file())
                  and (daemon.share / "ordinary-copy").is_file())
         self.assertEqual((remote / "note.txt").read_bytes(), b"keep this file")
-        self.assertEqual((remote / ordinary.name).read_bytes(), ordinary.read_bytes())
+        if remote_suffix:
+            self.assertEqual((remote / ordinary.name).read_bytes(), ordinary.read_bytes())
         self.assertEqual((daemon.share / "ordinary-copy").read_bytes(), ordinary.read_bytes())
         listing = self.run_cli(*peer, "list", "--all")
         for name in (managed.name, legacy.name, *aliases):

@@ -280,7 +280,11 @@ installed wheel.
   version and checks that it syncs back to the helper peer.
 - **Selective sync** checks opt-in `.rsls` placeholders, recreation after
   restart, downloads, eviction without peer deletion, remote deletion,
-  name collisions and cleanup.
+  local name collisions and cleanup. Transferring ordinary files with a
+  remote `.rsls` name (including collisions with managed markers) belongs to
+  the `rustle` profile because some peers reserve that suffix. The `v2`
+  CLI case still rejects managed markers and publishes an ordinary local
+  `.rsls` file under a non-reserved remote name.
 - **Link hosting** starts a separate Hub, verifies its nested path,
   assets, landing page and fragment privacy, and checks complete URLs
   from JSON and the CLI. It joins a hosted read-only share and receives
