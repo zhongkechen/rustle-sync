@@ -6,6 +6,10 @@
 //! share. A group ID is opaque; it is not a share digest or a local ID allocation
 //! rule. Decoding a removal record never authorizes a registration or disk change.
 
+use std::collections::BTreeMap;
+use std::io::Read;
+
+use crate::folder::OpenDirectory;
 use anyhow::{ensure, Context, Result};
 use data_encoding::BASE32_NOPAD;
 
@@ -166,6 +170,72 @@ impl NativeDeviceFolderRecord {
     }
 }
 
+const MAX_NATIVE_FOLDER_INVENTORY: usize = 1024;
+
+type Inventory = BTreeMap<i64, (NativeFolderRecord, Option<NativeDeviceFolderRecord>)>;
+
+fn missing(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
+}
+
+fn read_at(directory: &OpenDirectory, name: &[u8]) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    directory
+        .open_file(name)?
+        .take((MAX_NATIVE_FOLDER_RECORD + 1) as u64)
+        .read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Read the authenticated master inventory without mutating it. Group IDs
+/// remain distinct even for identical share keys. Missing per-device records
+/// are not removals and confer no authority to install a share.
+pub(super) fn read_native_inventory(root: &OpenDirectory, peer: &str) -> Result<Inventory> {
+    ensure!(
+        peer.len() == 32
+            && peer
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)),
+        "invalid linked device ID"
+    );
+    let mut result = BTreeMap::new();
+    let folders = match root.child(b"folders", false) {
+        Ok(folders) => folders,
+        Err(error) if missing(&error) => return Ok(result),
+        Err(error) => return Err(error),
+    };
+    let names = folders.read_dir_bounded(MAX_NATIVE_FOLDER_INVENTORY)?;
+    for name in names {
+        let Ok(component) = std::str::from_utf8(&name) else {
+            continue;
+        };
+        let Ok(ident) = native_folder_id(component) else {
+            continue;
+        };
+        let directory = folders.child(&name, false)?;
+        let record = NativeFolderRecord::parse(component, &read_at(&directory, b"info.dat")?)?;
+        result.insert(ident, (record, None));
+    }
+    let modes = match root
+        .child(b"devices", false)
+        .and_then(|d| d.child(peer.as_bytes(), false))
+        .and_then(|d| d.child(b"folders", false))
+    {
+        Ok(modes) => modes,
+        Err(error) if missing(&error) => return Ok(result),
+        Err(error) => return Err(error),
+    };
+    for (ident, (_, mode)) in &mut result {
+        let component = ident.to_string();
+        match read_at(&modes, component.as_bytes()) {
+            Ok(data) => *mode = Some(NativeDeviceFolderRecord::parse(&component, &data)?),
+            Err(error) if missing(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +320,57 @@ mod tests {
         let overlong = vec![b'0'; MAX_NATIVE_FOLDER_RECORD + 1];
         assert!(NativeFolderRecord::parse("1", &overlong).is_err());
         assert!(NativeDeviceFolderRecord::parse("1", &overlong).is_err());
+    }
+    #[test]
+    fn inventory_preserves_distinct_ids_and_local_removal() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        let peer = "A".repeat(32);
+        let modes = root.join("devices").join(&peer).join("folders");
+        std::fs::create_dir_all(&modes)?;
+        for ident in [-3, 4] {
+            let directory = root.join("folders").join(ident.to_string());
+            std::fs::create_dir_all(&directory)?;
+            let record = NativeFolderRecord {
+                ident,
+                create_time: 1700000000,
+                name: b"Shared".to_vec(),
+                secret: vec![b'A'; 33],
+                removed: false,
+            };
+            std::fs::write(directory.join("info.dat"), record.to_bytes()?)?;
+        }
+        std::fs::write(
+            modes.join("-3"),
+            NativeDeviceFolderRecord {
+                ident: -3,
+                added: false,
+                mode: 2,
+            }
+            .to_bytes()?,
+        )?;
+        let directory = OpenDirectory::root(root)?;
+        let records = read_native_inventory(&directory, &peer)?;
+        assert_eq!(records.keys().copied().collect::<Vec<_>>(), vec![-3, 4]);
+        assert!(!records[&-3].0.removed);
+        assert!(!records[&-3].1.as_ref().unwrap().added);
+        assert!(records[&4].1.is_none());
+        let missing = root.join("folders/4/info.dat");
+        std::fs::remove_file(&missing)?;
+        assert!(read_native_inventory(&directory, &peer).is_err());
+        std::os::unix::fs::symlink(root.join("folders/-3/info.dat"), missing)?;
+        assert!(read_native_inventory(&directory, &peer).is_err());
+        Ok(())
+    }
+    #[test]
+    fn inventory_entry_limit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let folders = tmp.path().join("folders");
+        std::fs::create_dir(&folders)?;
+        for index in 0..=MAX_NATIVE_FOLDER_INVENTORY {
+            std::fs::File::create(folders.join(format!("unknown-{index}")))?;
+        }
+        assert!(read_native_inventory(&OpenDirectory::root(tmp.path())?, &"A".repeat(32)).is_err());
+        Ok(())
     }
 }

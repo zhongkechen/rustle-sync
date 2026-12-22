@@ -9,6 +9,9 @@ local registration. The signed decimal group ID is opaque, not a share hash.
 """
 
 import base64
+from contextlib import contextmanager, ExitStack
+import os
+import stat
 from dataclasses import dataclass
 
 from .codec import decode, encode
@@ -133,3 +136,65 @@ class NativeDeviceFolderRecord:
                        b"mode": _integer(self.mode)})
         self.parse(str(self.ident), data)
         return data
+
+
+# A master inventory is bounded independently of the number of remote files.
+MAX_NATIVE_FOLDER_INVENTORY = 1024
+
+
+@contextmanager
+def _directory(parent, component):
+    fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_at(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Expected a regular linked folder record")
+        return stream.read(MAX_NATIVE_FOLDER_RECORD + 1)
+
+
+def read_native_inventory(root, peer):
+    """Read global records and this device's optional records, without mutation.
+
+    Call only on an authenticated master directory. Each global ID remains
+    distinct even if multiple IDs advertise the same share key. The absence
+    of a device record is not a removal or permission to install a folder.
+    A malformed or incomplete inventory must not drive reconciliation.
+    """
+    if not isinstance(peer, str) or len(peer) != 32 or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in peer):
+        raise ValueError("Invalid linked device ID")
+    result = {}
+    with _directory(None, root) as root_fd:
+        with ExitStack() as stack:
+            try:
+                folders = stack.enter_context(_directory(root_fd, "folders"))
+            except FileNotFoundError:
+                return result
+            with os.scandir(folders) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if count > MAX_NATIVE_FOLDER_INVENTORY:
+                        raise ValueError("Linked folder inventory exceeds limit")
+                    try:
+                        ident = native_folder_id(entry.name)
+                    except ValueError:
+                        continue
+                    with _directory(folders, entry.name) as child:
+                        record = NativeFolderRecord.parse(entry.name, _read_at(child, "info.dat"))
+                    result[ident] = (record, None)
+        try:
+            with _directory(root_fd, "devices") as devices, _directory(devices, peer) as own, _directory(own, "folders") as modes:
+                for ident, (record, _) in result.items():
+                    try:
+                        raw = _read_at(modes, str(ident))
+                    except FileNotFoundError:
+                        continue
+                    result[ident] = (record, NativeDeviceFolderRecord.parse(str(ident), raw))
+        except FileNotFoundError:
+            pass
+    return result

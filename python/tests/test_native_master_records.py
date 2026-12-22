@@ -5,9 +5,10 @@
 import json
 from pathlib import Path
 import unittest
+import tempfile
 
 from rustle_sync.native_master_records import (
-    MAX_NATIVE_FOLDER_RECORD, NativeDeviceFolderRecord, NativeFolderRecord,
+    MAX_NATIVE_FOLDER_RECORD, NativeDeviceFolderRecord, NativeFolderRecord, read_native_inventory,
 )
 
 
@@ -47,3 +48,38 @@ class NativeMasterRecordTests(unittest.TestCase):
         self.assertFalse(device.added)
         with self.assertRaises(ValueError):
             NativeFolderRecord.parse("1", device.to_bytes())
+
+    def test_native_inventory_keeps_global_and_device_ids_distinct(self):
+        peer = "A" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            modes = root / "devices" / peer / "folders"
+            modes.mkdir(parents=True)
+            for ident in (-3, 4):
+                folder = root / "folders" / str(ident)
+                folder.mkdir(parents=True)
+                (folder / "info.dat").write_bytes(NativeFolderRecord(ident, 1700000000, b"Shared", b"A" * 33, False).to_bytes())
+            (modes / "-3").write_bytes(NativeDeviceFolderRecord(-3, False, 2).to_bytes())
+            records = read_native_inventory(root, peer)
+            self.assertEqual(set(records), {-3, 4})
+            self.assertFalse(records[-3][0].removed)
+            self.assertFalse(records[-3][1].added)
+            self.assertIsNone(records[4][1])
+            # Incomplete and unsafe records cannot produce a partial inventory.
+            (root / "folders" / "4" / "info.dat").unlink()
+            with self.assertRaises(FileNotFoundError):
+                read_native_inventory(root, peer)
+            (root / "folders" / "4" / "info.dat").symlink_to(root / "folders" / "-3" / "info.dat")
+            with self.assertRaises(OSError):
+                read_native_inventory(root, peer)
+
+    def test_inventory_entry_limit(self):
+        from rustle_sync.native_master_records import MAX_NATIVE_FOLDER_INVENTORY
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folders = root / "folders"
+            folders.mkdir()
+            for ident in range(MAX_NATIVE_FOLDER_INVENTORY + 1):
+                (folders / f"unknown-{ident}").touch()
+            with self.assertRaises(ValueError):
+                read_native_inventory(root, "A" * 32)
