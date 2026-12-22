@@ -21,7 +21,7 @@ from .filesystem import safe_name, safe_path, safe_symlink_target
 from .manifest import manifest_entries, node_children, node_summary_and_children, verify_entry
 from .pieces import PieceCache, piece_bitmap
 from .placeholders import read_marker
-from .protocol import MAX_RECORD, StandardKey, Tunnel, open_state
+from .protocol import MAX_RECORD, StandardKey, SubstreamClosed, Tunnel, open_state
 from .resume import MAGIC as V2, METADATA_BLOCK_SIZE, METADATA_EXTENSION
 from .streams import StreamRules, list_xattrs
 from .tree import Tree
@@ -29,6 +29,9 @@ from .tree import Tree
 
 V3 = b"\x13BitTorrent proto v3"
 MANIFEST_BATCH_SIZE = 500
+PUBLISH_OFFER_PAGE = 128
+PUBLISH_OFFER_IDLE = 20
+PUBLISH_OFFER_POLL = .1
 
 
 def metadata(data, *, piece_size_override=None, enc_key=None, hash_fn=sha):
@@ -656,8 +659,83 @@ def publish_symlink(wire, address, port, key, name, target, *, replace=False, pe
     return True
 
 
+def _confirm_publish_window(tunnel, material, local_root, manifests):
+    """Fence a one-shot offer with the receiver's verified signed snapshot."""
+    expected = {tuple(entry[b"main"][b"path"]): entry[b"sig"] for entry in manifests}
+    tops = {path[0] for path in expected}
+    deadline = time.monotonic() + PUBLISH_OFFER_IDLE
+    best = 0
+    while True:
+        channel = None
+        try:
+            channel, verifier, remote_root = open_state(
+                tunnel, material.public, material.password, local_root,
+                verify_public=material.verify_public,
+            )
+            children = node_children(
+                tunnel, channel, (), remote_root,
+                hash_fn=material.hash_fn, digest_size=material.digest_size,
+            )
+            observed = {}
+            for top in tops:
+                observed.update(_inspect_remote_branch(
+                    tunnel, channel, verifier, children, top,
+                    hash_fn=material.hash_fn, digest_size=material.digest_size,
+                    sign_raw=material.sign_raw,
+                ))
+        except SubstreamClosed:
+            # A native peer may close a state probe while applying the previous
+            # metadata-only page. Retry within the same idle budget.
+            observed = {}
+        finally:
+            if channel is not None:
+                tunnel.mux(4, channel)
+        confirmed = sum(observed.get(path, {}).get(b"sig") == sig for path, sig in expected.items())
+        if confirmed == len(expected):
+            return
+        if confirmed > best:
+            best = confirmed
+            deadline = time.monotonic() + PUBLISH_OFFER_IDLE
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Remote peer did not commit the signed publish window")
+        time.sleep(PUBLISH_OFFER_POLL)
+
+
+def _publish_directory_windows(wire_factory, address, port, peer_id, material, local_root, manifests, to_serve):
+    # Like the Rust one-shot publisher, send exactly one bounded offer per
+    # state channel: some peers consume only the first files message.
+    # Use independent authenticated transports for directory offer windows:
+    # unlike the daemon's multiplexed state responder, this one-shot client
+    # does not serve a reciprocal reconciliation while fencing a window.
+    # Keep the signing peer ID stable across transports.
+    by_path = {tuple(item[1][b"main"][b"path"]): item for item in to_serve}
+    for start in range(0, len(manifests), PUBLISH_OFFER_PAGE):
+        window = manifests[start:start + PUBLISH_OFFER_PAGE]
+        with wire_factory() as wire:
+            tunnel = Tunnel(wire, address, port, material, peer_id=peer_id)
+            channel, _, _ = open_state(
+                tunnel, material.public, material.password, local_root,
+                verify_public=material.verify_public,
+            )
+            items = [by_path[path] for entry in window
+                     if (path := tuple(entry[b"main"][b"path"])) in by_path]
+            try:
+                _send_manifests(tunnel, channel, window)
+                if items:
+                    serve_files(tunnel, items, hash_fn=material.hash_fn, digest_size=material.digest_size)
+            finally:
+                tunnel.mux(4, channel)
+            if len(manifests) > PUBLISH_OFFER_PAGE:
+                if not items:
+                    time.sleep(PUBLISH_OFFER_POLL)
+                # Fence each page before advancing; the final snapshot confirms
+                # all signed changes, not merely the last page.
+                _confirm_publish_window(tunnel, material, local_root,
+                                        manifests if start + len(window) == len(manifests) else window)
+
+
 def publish_directory(
-    wire, address, port, key, source_dir, *,
+    wire_factory, address, port, key, source_dir, *,
     remote_path=None, replace=False, peer_id=None,
     ignore_symlinks=False, sync_extended_attributes=True,
 ):
@@ -718,17 +796,19 @@ def publish_directory(
     signing, public, password, enc_key = material.signer, material.public, material.password, material.enc_key
     hash_fn, digest_size, sign_raw = material.hash_fn, material.digest_size, material.sign_raw
     wire_base = _wire_parts(base_parts, enc_key)
-    tunnel = Tunnel(wire, address, port, material, peer_id=peer_id)
+    with wire_factory() as wire:
+        tunnel = Tunnel(wire, address, port, material, peer_id=peer_id)
 
-    preflight, verifier, remote_root = open_state(
-        tunnel, public, password, bytes(digest_size), verify_public=material.verify_public,
-    )
-    children = node_children(tunnel, preflight, (), remote_root, hash_fn=hash_fn, digest_size=digest_size)
-    existing = _inspect_remote_branch(
-        tunnel, preflight, verifier, children, wire_base[0],
-        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
-    )
-    tunnel.mux(4, preflight)
+        preflight, verifier, remote_root = open_state(
+            tunnel, public, password, bytes(digest_size), verify_public=material.verify_public,
+        )
+        children = node_children(tunnel, preflight, (), remote_root, hash_fn=hash_fn, digest_size=digest_size)
+        existing = _inspect_remote_branch(
+            tunnel, preflight, verifier, children, wire_base[0],
+            hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+        )
+        tunnel.mux(4, preflight)
+        publication_peer = tunnel.peer
 
     now = int(time.time())
     manifests = []
@@ -737,7 +817,7 @@ def publish_directory(
         parent = base_parts[:depth]
         w_parent = wire_base[:depth]
         dir_manifest = _build_dir_manifest(
-            signing, tunnel.peer, parent, existing.get(w_parent),
+            signing, publication_peer, parent, existing.get(w_parent),
             now=now, enc_key=enc_key, hash_fn=hash_fn, sign_raw=sign_raw,
         )
         if dir_manifest is not None:
@@ -748,7 +828,7 @@ def publish_directory(
         st = dpath.stat()
         w_parts = _wire_parts(parts, enc_key)
         dir_manifest = _build_dir_manifest(
-            signing, tunnel.peer, parts, existing.get(w_parts),
+            signing, publication_peer, parts, existing.get(w_parts),
             now=now, perm=st.st_mode & 0o777, mtime=int(st.st_mtime),
             enc_key=enc_key, hash_fn=hash_fn, sign_raw=sign_raw,
         )
@@ -759,7 +839,7 @@ def publish_directory(
     for parts, target in symlink_entries:
         w_parts = _wire_parts(parts, enc_key)
         link_manifest = _build_symlink_manifest(
-            signing, tunnel.peer, parts, target, existing.get(w_parts),
+            signing, publication_peer, parts, target, existing.get(w_parts),
             now=now, replace=replace, enc_key=enc_key, hash_fn=hash_fn, sign_raw=sign_raw,
         )
         if link_manifest is not None:
@@ -785,7 +865,7 @@ def publish_directory(
                     info = metadata(payload, enc_key=enc_key, hash_fn=hash_fn) if enc_key is not None else payload.metadata(hash_fn=hash_fn)
             w_parts = _wire_parts(parts, enc_key)
             file_manifest = _build_file_manifest(
-                signing, tunnel.peer, parts, length, info, existing.get(w_parts),
+                signing, publication_peer, parts, length, info, existing.get(w_parts),
                 now=now, perm=perm, mtime=mtime, replace=replace, enc_key=enc_key,
                 hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
             )
@@ -799,7 +879,7 @@ def publish_directory(
             info = metadata(attr_val, enc_key=enc_key, hash_fn=hash_fn)
             w_parts = _wire_parts(parts, enc_key)
             xattr_manifest = _build_xattr_manifest(
-                signing, tunnel.peer, parts, attr_val, info, existing.get(w_parts),
+                signing, publication_peer, parts, attr_val, info, existing.get(w_parts),
                 now=now, enc_key=enc_key, hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
             )
             if xattr_manifest is not None:
@@ -810,14 +890,8 @@ def publish_directory(
         if not manifests:
             return 0
         local_root = Tree(tree_entries, hash_fn=hash_fn, digest_size=digest_size).root
-        state, _, _ = open_state(
-            tunnel, public, password, local_root, verify_public=material.verify_public,
-        )
-        _send_manifests(tunnel, state, manifests)
+        _publish_directory_windows(wire_factory, address, port, publication_peer, material, local_root, manifests, to_serve)
         print(f"Sent {len(manifests)} signed manifest(s) on the merge substream", flush=True)
-        if to_serve:
-            serve_files(tunnel, to_serve, hash_fn=hash_fn, digest_size=digest_size)
-        tunnel.mux(4, state)
         return len(manifests)
 
 

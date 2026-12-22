@@ -208,11 +208,11 @@ class Client:
                     replace=replace, peer_id=self.peer_id,
                 )
         if source.is_dir():
-            with transport(self.address, self.port, self.docker_network) as wire:
-                return publish_directory(
-                    wire, self.address, self.port, self._key, source,
-                    remote_path=remote_path, replace=replace, peer_id=self.peer_id,
-                )
+            return publish_directory(
+                lambda: transport(self.address, self.port, self.docker_network),
+                self.address, self.port, self._key, source,
+                remote_path=remote_path, replace=replace, peer_id=self.peer_id,
+            )
         if not source.is_file():
             raise ValueError("Expected a regular source file or directory")
         if read_marker(source.parent.resolve(), (os.fsencode(source.name),)) is not None:
