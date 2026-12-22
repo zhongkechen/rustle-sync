@@ -318,28 +318,21 @@ pub fn run(args: Direct) -> Result<()> {
                 peer,
                 replace,
             };
-            if source.is_dir() && !source.is_symlink() && remote_path.is_none() {
-                for child in fs::read_dir(&source)? {
-                    let child = child?;
-                    let name = child.file_name().as_bytes().to_vec();
-                    if visible_name(&name) {
-                        plan.visit(&child.path(), &mut vec![name], false)?;
-                    }
-                }
-            } else {
-                let mut path = match remote_path {
-                    Some(value) => relative(&value)?,
-                    None => vec![source
-                        .file_name()
-                        .context("source needs a filename")?
-                        .as_bytes()
-                        .to_vec()],
-                };
-                for depth in 1..path.len() {
-                    plan.directory(path[..depth].to_vec(), 0o755, now())?;
-                }
-                plan.visit(&source, &mut path, true)?;
+            // Directories and regular files both default to their source
+            // basename. Visiting the directory itself also publishes empty
+            // directories and applies the same destination conflict checks.
+            let mut path = match remote_path {
+                Some(value) => relative(&value)?,
+                None => vec![source
+                    .file_name()
+                    .context("source needs a filename")?
+                    .as_bytes()
+                    .to_vec()],
+            };
+            for depth in 1..path.len() {
+                plan.directory(path[..depth].to_vec(), 0o755, now())?;
             }
+            plan.visit(&source, &mut path, true)?;
             link.publish(plan.entries)?;
         }
         Operation::Delete { path, recursive } => {
