@@ -93,3 +93,100 @@ class SelectiveEvictionTests(DaemonTestCase):
         target.http("PATCH", f"{route}/files/{files['nested']['id']}", {"download": True})
         target.http("PATCH", f"{route}/files/{files[second]['id']}", {"download": False})
         check_only_first_selected()
+
+    @requires_version("v3", feature="selective-sync")
+    def test_explicit_selective_file_removal_publishes_tombstones(self):
+        from contextlib import closing
+        import sqlite3
+        from disk_contract import decode
+
+        target = self.start_node("remove-target")
+        peer = self.start_node("remove-peer", command=self.peer_command)
+        owner = peer.add("ab")
+        replica = target.add("ab", owner["key"])
+        target.connect(replica["id"], peer)
+        route = f"folders/{replica['id']}"
+        from client_adapters import AdapterHTTPError
+        payloads = {"rest.txt": b"rest payload", "legacy.txt": b"legacy payload"}
+        write(peer, "directory/keep.txt", b"keep me")
+        for name, payload in payloads.items():
+            write(peer, name, payload)
+        wait_for("both files available", 20, lambda: all(
+            (target.share / name).is_file() and (target.share / name).read_bytes() == payload
+            for name, payload in payloads.items()))
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setselectivesync", folderid=replica["id"],
+                           selectivesync="true", clearfoldercontents="false")
+        self.assertEqual(status, 200)
+        files = {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+        wait_for("directory visible", 20, lambda: (target.share / "directory/keep.txt").is_file())
+        files = {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+        for row in files.values():
+            target.http("PATCH", f"{route}/files/{row['id']}", {"download": True})
+        for name, body in (("directory", {"download": False, "remove": True}),
+                           ("rest.txt", {"download": True, "remove": True}),
+                           ("rest.txt", {"download": False, "remove": "true"})):
+            with self.assertRaises(AdapterHTTPError) as error:
+                target.http("PATCH", f"{route}/files/{files[name]['id']}", body)
+            self.assertEqual(error.exception.status, 400)
+        self.assertEqual((target.share / "directory/keep.txt").read_bytes(), b"keep me")
+        self.assertEqual((target.share / "rest.txt").read_bytes(), payloads["rest.txt"])
+        # An evicted file must not be treated as an observed local deletion.
+        child_route = f"{route}/files/{files['directory/keep.txt']['id']}"
+        evicted = target.http("PATCH", child_route, {"download": False})
+        self.assertEqual(evicted["progress"], 0)
+        with self.assertRaises(AdapterHTTPError) as error:
+            target.http("PATCH", child_route, {"download": False, "remove": True})
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual((peer.share / "directory/keep.txt").read_bytes(), b"keep me")
+        result = target.http("PATCH", f"{route}/files/{files['rest.txt']['id']}",
+                             {"download": False, "remove": True})
+        self.assertEqual(result, {"id": files["rest.txt"]["id"], "removed": True})
+        status, _ = legacy("setfilemode", folderid=replica["id"], path="legacy.txt",
+                           selected="false", removefromall="true")
+        self.assertEqual(status, 200)
+        with closing(sqlite3.connect((target.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            for name in payloads:
+                [(entry, stamp)] = db.execute("SELECT entry, stamp FROM files WHERE folder=? AND path=?",
+                                              (replica["id"], name.encode())).fetchall()
+                self.assertEqual(decode(entry)[b"main"][b"state"], 2)
+                self.assertIsNone(stamp)
+        archive = target.http("GET", f"{route}/archive")["versions"]
+        self.assertTrue(all(any(item["path"] == name and item["reason"] == "delete" for item in archive)
+                            for name in payloads))
+        wait_for("peer receives both explicit deletions", 20,
+                 lambda: all(not (peer.share / name).exists() for name in payloads))
+        target.stop()
+        target.start(10)
+        self.assertFalse(any(row["path"] in payloads for row in target.http("GET", f"{route}/files")["files"]))
+        for name in payloads:
+            self.assertFalse((target.share / name).exists())
+
+    @requires_version("v3", feature="selective-sync")
+    def test_read_only_selective_removal_is_rejected(self):
+        from client_adapters import AdapterHTTPError
+        target = self.start_node("reader-remove-target")
+        peer = self.start_node("reader-remove-peer", command=self.peer_command)
+        owner = peer.add("ab")
+        replica = target.add("ab", owner["read_key"])
+        target.connect(replica["id"], peer)
+        route = f"folders/{replica['id']}"
+        write(peer, "keep.txt", b"keep")
+        wait_for("read-only file available", 20, lambda: (target.share / "keep.txt").is_file()
+                 and (target.share / "keep.txt").read_bytes() == b"keep")
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setselectivesync", folderid=replica["id"],
+                           selectivesync="true", clearfoldercontents="false")
+        self.assertEqual(status, 200)
+        row = next(row for row in target.http("GET", f"{route}/files")["files"] if row["path"] == "keep.txt")
+        file_route = f"{route}/files/{row['id']}"
+        target.http("PATCH", file_route, {"download": True})
+        with self.assertRaises(AdapterHTTPError) as error:
+            target.http("PATCH", file_route, {"download": False, "remove": True})
+        self.assertEqual(error.exception.status, 403)
+        status, _ = legacy("setfilemode", folderid=replica["id"], path="keep.txt",
+                           selected="false", removefromall="true")
+        self.assertNotEqual(status, 200)
+        self.assertTrue(target.http("GET", file_route)["selectedfordownload"])
+        self.assertEqual((target.share / "keep.txt").read_bytes(), b"keep")
+        self.assertEqual((peer.share / "keep.txt").read_bytes(), b"keep")

@@ -269,8 +269,12 @@ class Store(StageProgress):
             )
         return files
 
-    def put_files(self, folder, changes, *, finished=()):
+    def put_files(self, folder, changes, *, finished=(), config=None):
         with self.transaction() as db:
+            if config is not None:
+                if config.id != folder:
+                    raise ValueError("Folder update does not match file records")
+                self._put_folder(db, config)
             db.executemany("""
                 INSERT INTO files VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(folder, path) DO UPDATE SET entry = excluded.entry,

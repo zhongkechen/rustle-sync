@@ -1044,7 +1044,12 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 if file is None:
                     raise ManagementError("Unknown file", status=404)
                 if method != "GET":
-                    node.select_file(folder.config.id, file["path"], flag(params["download"]))
+                    remove = params.get("remove", False)
+                    if not isinstance(remove, bool):
+                        raise ValueError("remove must be a boolean")
+                    node.select_file(folder.config.id, file["path"], flag(params["download"]), remove=remove)
+                    if remove:
+                        return {"id": file["id"], "removed": True}
                     file = next((entry for entry in file_views(folder) if entry["id"] == path[3]), None)
                     if file is None:
                         raise ManagementError("Unknown file", status=404)
