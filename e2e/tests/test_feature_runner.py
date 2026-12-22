@@ -284,6 +284,18 @@ os._exit(0)
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
 
+    def test_tunnel_compression_requires_the_rustle_profile(self):
+        compressed = "test_session_reports_and_resets_compressed_bytes"
+        uncompressed = "test_session_reports_and_resets_uncompressed_transfer"
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                diagnostics = self.list_cases("--profile", profile, "--feature", "diagnostics")
+                self.assertIn(uncompressed, diagnostics)
+                if profile in ("rustle", "all"):
+                    self.assertIn(compressed, diagnostics)
+                else:
+                    self.assertNotIn(compressed, diagnostics)
+
     def test_ordinary_rsls_remote_names_require_the_rustle_profile(self):
         managed = "test_cli_publish_never_transfers_managed_placeholders"
         extension = {"ordinary_suffix_placeholder_contract",

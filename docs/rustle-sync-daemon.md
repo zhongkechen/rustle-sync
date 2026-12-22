@@ -59,6 +59,10 @@ Mapping excludes share roots, symlinks, internal service shares and ciphertext-o
 - **Across networks:** If one peer is reachable, add its address directly. Otherwise, a [self-hosted Hub](rustle-sync-hub.md) can provide discovery and relay. Tracker and relay are opt-in; a Hub is not required for ordinary sync.
 - **Remote management:** Keep the Web UI on loopback. From your workstation, `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com` forwards the remote Web UI to your own `http://127.0.0.1:8888/gui/`.
 
+### Tunnel compression
+
+`tunnel_compress_stream` is a top-level JSON option, disabled by default. It enables sending compressed tunnel frames locally; peers do not negotiate support or automatically fall back to uncompressed frames. Leave it disabled when any peer cannot receive those frames, or when its capability is unknown. A peer without receive support can disconnect as soon as it receives a compressed frame. If that happens, set `"tunnel_compress_stream": false` on the Rustle Sync sender and restart it.
+
 ### Load a share at startup
 
 Use the Web UI for interactive setup. For an unattended node, add a `shared_folders` array to the JSON above. This example joins a test share through a known TCP peer; replace the sample address and key. Create the directories first and keep the config file readable only by the service account.

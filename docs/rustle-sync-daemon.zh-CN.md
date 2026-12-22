@@ -59,6 +59,10 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 - **跨网络：** 只要一端可达，就可以添加已知地址直连。否则可用[自托管 Hub](rustle-sync-hub.zh-CN.md)提供发现和中继。Tracker 和中继需要主动启用，普通同步不依赖 Hub。
 - **远程管理：** 让 Web UI 保持回环监听。从工作站运行 `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`，再访问本机的 `http://127.0.0.1:8888/gui/`。
 
+### 隧道压缩
+
+`tunnel_compress_stream` 是启动 JSON 的顶层选项，默认关闭。开启后本端可发送压缩隧道帧；双方不会协商是否支持，也不会自动回退到未压缩帧。如果任一对端不支持接收压缩帧，或无法确认其能力，请保持关闭。不支持的对端收到压缩帧时可能立即断开。遇到这种情况，可在 Rustle Sync 发送端设置 `"tunnel_compress_stream": false` 并重启。
+
 ### 在启动时加入共享
 
 手动部署可用 Web UI。无人值守节点可给前面的 JSON 加上 `shared_folders` 数组。下例通过一个已知 TCP 地址加入测试共享；请替换示例地址和密钥。先创建目录，只让服务账户读取配置文件。
