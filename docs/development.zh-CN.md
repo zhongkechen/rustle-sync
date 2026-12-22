@@ -310,6 +310,13 @@ ADR 0002 的 SRP 到 TLS 组件仅对双方选择升级的原始带长度帧交�
 调用方必须先验证双方 SRP 证明；此组件并非在线 TLS 或守护进程传输设置，
 错误不构成旧协议重试的授权。
 
+尚未接入启动流程的提供程序预检还要求明确的本地能力证据：能够配置及检查混合组、
+选择一次性 TLS 1.3 外部 PSK 并强制 DHE 和指定密码套件、禁用恢复及早期数据、
+双向 TLS，以及分段字节流。以上能力必须在双方角色及所有适用传输路径上验证。
+`prefer` 和 `required` 均拒绝缺失或不完整的证据，提供程序版本号或独立探测结果
+本身不足以通过预检。19 个共用测试用例分别覆盖能力缺失及不支持的情形。
+预检尚未接入启动流程，未将任何提供程序标记为已支持，也未启用运行时模式。
+
 ## 发布到 PyPI
 
 首次上传前，为 `rustle-sync` 添加 [PyPI Pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。填写所有者 `zhongkechen`、仓库 `rustle-sync`、工作流 `pypi.yml`、环境 `pypi`。如果项目已存在且由你管理，请在该 PyPI 项目设置中添加发布者。无需在 GitHub 保存 PyPI Token。建议先建立 GitHub 的 `pypi` 环境，若仓库套餐支持，可设置审批人。

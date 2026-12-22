@@ -28,6 +28,44 @@ class EnabledMode(Enum):
     REQUIRED = "required"
 
 
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Locally verified capabilities, never claims received from a peer.
+
+    Each flag must describe both client and server roles and every route to
+    which the startup policy applies. Missing evidence is unsupported.
+    """
+
+    configure_hybrid_group: bool = False
+    inspect_negotiated_group: bool = False
+    external_tls13_psk: bool = False
+    enforce_psk_dhe_and_suite: bool = False
+    inspect_external_psk_selection: bool = False
+    enforce_fresh_handshake: bool = False
+    mutual_tls: bool = False
+    fragmented_byte_streams: bool = False
+
+
+def supports_enabled_mode(mode: EnabledMode, provider: ProviderCapabilities | None) -> bool:
+    """Preflight prefer/required before opening connections.
+
+    Both modes need the same provider facilities: prefer can continue legacy
+    before mutual selection, not after a provider failure. A successful
+    preflight is not evidence that a connection has negotiated hybrid TLS.
+    The future adapter must establish these capabilities itself.
+    """
+    return (
+        isinstance(mode, EnabledMode)
+        and isinstance(provider, ProviderCapabilities)
+        and all(flag is True for flag in (
+            provider.configure_hybrid_group, provider.inspect_negotiated_group,
+            provider.external_tls13_psk, provider.enforce_psk_dhe_and_suite,
+            provider.inspect_external_psk_selection, provider.enforce_fresh_handshake,
+            provider.mutual_tls, provider.fragmented_byte_streams,
+        ))
+    )
+
+
 class SrpSelection(Enum):
     LEGACY = "legacy"
     HYBRID = "hybrid"

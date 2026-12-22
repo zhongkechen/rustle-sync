@@ -38,6 +38,42 @@ pub(super) enum EnabledMode {
     Required,
 }
 
+/// Locally verified capabilities, never peer claims. Each flag covers both
+/// roles and every route where the startup policy applies.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(super) struct ProviderCapabilities {
+    pub(super) configure_hybrid_group: bool,
+    pub(super) inspect_negotiated_group: bool,
+    pub(super) external_tls13_psk: bool,
+    pub(super) enforce_psk_dhe_and_suite: bool,
+    pub(super) inspect_external_psk_selection: bool,
+    pub(super) enforce_fresh_handshake: bool,
+    pub(super) mutual_tls: bool,
+    pub(super) fragmented_byte_streams: bool,
+}
+
+/// Preflight either enabled mode before opening connections. Prefer can
+/// continue legacy before mutual selection, not after provider failure.
+/// Only an adapter can establish these capabilities; preflight says nothing
+/// about an individual connection's security.
+#[allow(dead_code)]
+pub(super) fn supports_enabled_mode(
+    _mode: EnabledMode,
+    provider: Option<&ProviderCapabilities>,
+) -> bool {
+    provider.is_some_and(|provider| {
+        provider.configure_hybrid_group
+            && provider.inspect_negotiated_group
+            && provider.external_tls13_psk
+            && provider.enforce_psk_dhe_and_suite
+            && provider.inspect_external_psk_selection
+            && provider.enforce_fresh_handshake
+            && provider.mutual_tls
+            && provider.fragmented_byte_streams
+    })
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SrpSelection {
@@ -325,6 +361,45 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn enabled_startup_requires_complete_provider_capabilities() {
+        for case in vectors()["provider_preflight"].as_array().unwrap() {
+            let value = &case["provider"];
+            let provider = (!value.is_null()).then(|| ProviderCapabilities {
+                configure_hybrid_group: value["configure_hybrid_group"].as_bool().unwrap_or(false),
+                inspect_negotiated_group: value["inspect_negotiated_group"]
+                    .as_bool()
+                    .unwrap_or(false),
+                external_tls13_psk: value["external_tls13_psk"].as_bool().unwrap_or(false),
+                enforce_psk_dhe_and_suite: value["enforce_psk_dhe_and_suite"]
+                    .as_bool()
+                    .unwrap_or(false),
+                inspect_external_psk_selection: value["inspect_external_psk_selection"]
+                    .as_bool()
+                    .unwrap_or(false),
+                enforce_fresh_handshake: value["enforce_fresh_handshake"]
+                    .as_bool()
+                    .unwrap_or(false),
+                mutual_tls: value["mutual_tls"].as_bool().unwrap_or(false),
+                fragmented_byte_streams: value["fragmented_byte_streams"]
+                    .as_bool()
+                    .unwrap_or(false),
+            });
+            for mode in [EnabledMode::Prefer, EnabledMode::Required] {
+                assert_eq!(
+                    supports_enabled_mode(mode, provider.as_ref()),
+                    case["accept"].as_bool().unwrap(),
+                    "{}",
+                    case["name"]
+                );
+            }
+        }
+        assert!(!supports_enabled_mode(
+            EnabledMode::Required,
+            Some(&ProviderCapabilities::default())
+        ));
     }
 
     #[test]

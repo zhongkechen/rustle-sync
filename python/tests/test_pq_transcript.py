@@ -8,7 +8,7 @@ from rustle_sync.codec import decode, frame, pack
 from rustle_sync.pq_transcript import GREETING, SRP_DICTIONARY_LIMIT, Purpose, derive_psk, derive_selected_psk, transcript_digest
 from rustle_sync.pq_transcript import (
     EnabledMode, SrpSelection, classify_srp_selection, NegotiatedTransport, NewShareProtocol, PskSelection, VerifiedRoute,
-    meets_new_share_transport_floor, verifies_srp_upgrade,
+    meets_new_share_transport_floor, verifies_srp_upgrade, ProviderCapabilities, supports_enabled_mode,
 )
 from rustle_sync.protocol import authenticate, authenticate_responder
 
@@ -89,6 +89,19 @@ class PqTranscriptTest(unittest.TestCase):
                 self.assertEqual(verifies_srp_upgrade(
                     version, group, suite, PskSelection(selected) if selected else None, early_data,
                 ), accept)
+
+    def test_enabled_startup_requires_complete_provider_capabilities(self):
+        for case in VECTORS["provider_preflight"]:
+            with self.subTest(case=case["name"]):
+                provider = (None if case["provider"] is None
+                            else ProviderCapabilities(**case["provider"]))
+                for mode in EnabledMode:
+                    self.assertEqual(supports_enabled_mode(mode, provider), case["accept"])
+
+        # An arbitrary truthy provider claim is not positive evidence.
+        self.assertFalse(supports_enabled_mode(EnabledMode.PREFER, {}))
+        self.assertFalse(supports_enabled_mode(EnabledMode.REQUIRED, ProviderCapabilities()))
+        self.assertFalse(supports_enabled_mode("prefer", ProviderCapabilities()))
 
     def test_mandatory_per_share_transport_floor(self):
         for case in VECTORS["new_share_floor"]:

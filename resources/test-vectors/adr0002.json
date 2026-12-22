@@ -100,5 +100,247 @@
     {"name": "advanced-pq resumed", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": true, "exporter": true}, "accept": false},
     {"name": "advanced-pq early data", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": true, "resumed": false, "exporter": true}, "accept": false},
     {"name": "advanced-pq exporter unavailable", "pinned": "advanced-pq", "opening": "advanced-pq", "route": "direct-tcp", "tls": {"version": 772, "group": 4588, "early_data": false, "resumed": false, "exporter": false}, "accept": false}
+  ],
+  "provider_preflight": [
+    {
+      "name": "complete",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": true
+    },
+    {
+      "name": "no provider",
+      "provider": null,
+      "accept": false
+    },
+    {
+      "name": "no evidence",
+      "provider": {},
+      "accept": false
+    },
+    {
+      "name": "configure_hybrid_group unsupported",
+      "provider": {
+        "configure_hybrid_group": false,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "configure_hybrid_group not verified",
+      "provider": {
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "inspect_negotiated_group unsupported",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": false,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "inspect_negotiated_group not verified",
+      "provider": {
+        "configure_hybrid_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "external_tls13_psk unsupported",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": false,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "external_tls13_psk not verified",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "enforce_psk_dhe_and_suite unsupported",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": false,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "enforce_psk_dhe_and_suite not verified",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "inspect_external_psk_selection unsupported",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": false,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "inspect_external_psk_selection not verified",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "enforce_fresh_handshake unsupported",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": false,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "enforce_fresh_handshake not verified",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "mutual_tls unsupported",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": false,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "mutual_tls not verified",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "fragmented_byte_streams": true
+      },
+      "accept": false
+    },
+    {
+      "name": "fragmented_byte_streams unsupported",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true,
+        "fragmented_byte_streams": false
+      },
+      "accept": false
+    },
+    {
+      "name": "fragmented_byte_streams not verified",
+      "provider": {
+        "configure_hybrid_group": true,
+        "inspect_negotiated_group": true,
+        "external_tls13_psk": true,
+        "enforce_psk_dhe_and_suite": true,
+        "inspect_external_psk_selection": true,
+        "enforce_fresh_handshake": true,
+        "mutual_tls": true
+      },
+      "accept": false
+    }
   ]
 }
