@@ -2338,7 +2338,19 @@ fn folder_request(
             serde_json::to_value(&folder.prefs)?
         };
         let old = registered.folders.get(id);
-        let current = transition_mount(node, old, &next.folders[id], key, || node.persist(&next))?;
+        let replacement = &next.folders[id];
+        // Persist selection before publishing the selective preference: existing
+        // regular files keep their selected status across a daemon restart.
+        if let Some(old) = old.filter(|old| {
+            !details.prefs.selective
+                && replacement.prefs.selective
+                && !replacement.disconnected
+                && old.root == replacement.path
+                && body["clear"] == false
+        }) {
+            old.seed_selection_from_observations(&replacement.prefs)?;
+        }
+        let current = transition_mount(node, old, replacement, key, || node.persist(&next))?;
         let displaced = old
             .filter(|old| current.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new)))
             .cloned();

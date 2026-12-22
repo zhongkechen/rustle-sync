@@ -340,6 +340,40 @@ impl Folder {
         self.wanted(&self.index.lock().unwrap(), path)
     }
 
+    /// Enter selective mode without evicting the files already synchronized.
+    /// Replace any previous selection rather than selecting directories, since a
+    /// directory selection would also download future, never-observed children.
+    pub(crate) fn seed_selection_from_observations(&self, preferences: &Preferences) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        let root = OpenDirectory::root(&self.root)?;
+        let rules = IgnoreRules::read(&root)?;
+        let mut selected = std::collections::BTreeSet::new();
+        for record in index.entries.values() {
+            if record.stamp.is_none() {
+                continue;
+            }
+            let logical = self.key.logical(record.entry.field("main")?)?;
+            if logical.num("type")? != 1 || logical.num("state")? != 1 {
+                continue;
+            }
+            let path = read_path(logical.field("path")?)?;
+            if path.iter().all(|part| {
+                super::visible_name(part)
+                    && !(preferences.legacy_placeholders && part.ends_with(SUFFIX))
+            }) && !rules.excludes(&path)
+            {
+                selected.insert(path);
+            }
+        }
+        if index.selected != selected || !index.excluded.is_empty() {
+            let mut next = index.clone();
+            next.selected = selected;
+            next.excluded.clear();
+            self.update(&mut index, next)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn select(&self, id: &str, download: bool, propagate: bool) -> Result<bool> {
         ensure!(
             self.preferences().selective,
