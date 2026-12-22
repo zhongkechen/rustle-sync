@@ -149,6 +149,35 @@ def make_tunnel_pair():
 
 
 class SelectiveReconcileTests(unittest.TestCase):
+    def test_selective_idle_checks_selected_ranges_and_reuses_snapshot_availability(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            key = StandardKey(StandardKey.generate(version=2).read_key)
+            root = work / "share"
+            root.mkdir()
+            store = Store(work / "state")
+            stack.callback(store.close)
+            config = FolderConfig("1", key.key.decode(), "share", str(root), selective=True)
+            store.put_folder(config)
+            folder = Folder(config, store, PEER, key=key)
+            # Tombstone-heavy tree, like a long-lived read-only share.
+            entries = {(f"old-{n:05}".encode(),): {b"main": {b"state": 2}}
+                       for n in range(20_000)}
+            path = (b"selected", b"missing")
+            entries[path] = {b"main": {b"state": 1, b"type": 1, b"npieces": 1}}
+            tree = Tree(entries)
+            availability = tree.availability()
+            self.assertEqual(availability, (codec.sha(tree.root + b"\x02" * 20_001), b"\x02" * 20_001))
+            self.assertIs(availability, tree.availability())
+            self.assertEqual(list(tree.entries_under((b"selected",))), [(path, entries[path])])
+            self.assertTrue(folder.selective_idle(tree))
+            folder.configure(replace(config, selected=("selected",)))
+            self.assertFalse(folder.selective_idle(tree))
+            folder.configure(replace(config, selected=("selected",), excluded=("selected",)))
+            self.assertTrue(folder.selective_idle(tree))
+            folder.configure(replace(config, selected=("selected", "selected/missing"), excluded=("selected",)))
+            self.assertFalse(folder.selective_idle(tree))
+
     def test_idle_same_root_reuses_remote_availability_across_connections(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)
