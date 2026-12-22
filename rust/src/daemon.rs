@@ -33,6 +33,9 @@ mod diagnostics;
 mod discovery;
 mod jobs;
 mod master;
+// Experimental format codec; do not change live M-key registration yet.
+#[allow(dead_code)]
+mod native_master_records;
 mod migrate;
 mod nat;
 mod settings;
