@@ -5,7 +5,9 @@
 import base64
 from contextlib import closing
 import json
+import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -16,6 +18,51 @@ from profiles import requires_version
 
 
 class ManagementTests(DaemonTestCase):
+    @requires_version("v2", feature="management")
+    def test_file_listing_preserves_distinct_byte_paths(self):
+        if sys.platform != "linux":
+            self.skipTest("Linux raw-byte filenames required")
+        node = self.start_node("raw-file-list")
+        folder = node.root / "raw-files"
+        folder.mkdir()
+        names = (b"a-\xfe", b"a-\xff", "a-\ufffd".encode())
+        # Fixed protocol IDs are the SHA-1 hashes of the three raw basenames.
+        expected = {
+            "5aaec1bcb5e1b2d0db804f17d50b7b90cf305680": 1,
+            "6556dfd3f33332a352452cd072e86612c69f6137": 2,
+            "cc2514a55e60443395f4e0c3869fdc2dbca96027": 3,
+        }
+        for index, name in enumerate(names, start=1):
+            with open(os.fsencode(folder) + b"/" + name, "wb") as stream:
+                stream.write(bytes([index]) * index)
+        added = node.http("POST", "folders", {
+            "path": str(folder), "version": 2, "force": True,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })
+        endpoint = f"folders/{added['id']}/files"
+        displayed = dict(zip(expected, (r"a-\xfe", r"a-\xff", "a-\ufffd")))
+
+        def check():
+            self.assertTrue(wait_until(lambda: len(node.http("GET", endpoint)["files"])
+                                       == len(expected), timeout=10))
+            rows = node.http("GET", endpoint)["files"]
+            self.assertEqual({row["id"]: row["size"] for row in rows}, expected)
+            self.assertEqual(len({row["path"] for row in rows}), len(expected))
+            self.assertEqual(len({row["name"] for row in rows}), len(expected))
+            self.assertEqual({row["id"]: row["path"] for row in rows}, displayed)
+            self.assertEqual({row["id"]: row["name"] for row in rows}, displayed)
+            _, legacy = legacy_session(node)
+            code, result = legacy("getfileslist", folderid=added["id"], path="")
+            self.assertEqual(code, 200)
+            self.assertEqual({row["id"]: row["path"] for row in result["value"]["files"]}, displayed)
+            for row in rows:
+                self.assertEqual(node.http("GET", endpoint + "/" + row["id"]), row)
+                self.assertEqual(row["progress"], 100)
+        check()
+        node.stop()
+        node.start(10)
+        check()
+
     @requires_version("v2", feature="management")
     def test_new_peer_ids_use_standard_prefix_and_existing_identity_is_preserved(self):
         identities = set()
