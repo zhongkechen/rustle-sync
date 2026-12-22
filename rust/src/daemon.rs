@@ -2445,8 +2445,18 @@ fn folder_request(
                     .get("download")
                     .and_then(Value::as_bool)
                     .context("download must be a boolean")?;
-                if !folder.select(id, download, body["remove"] == true)? {
+                let remove = body.get("remove").map_or(Ok(false), |flag| {
+                    flag.as_bool().context("remove must be a boolean")
+                })?;
+                ensure!(!remove || !download, "removal requires download=false");
+                if remove && !folder.key.can_write() {
+                    return Err(Forbidden.into());
+                }
+                if !folder.select(id, download, remove)? {
                     return Err(NotFound.into());
+                }
+                if remove {
+                    return Ok(json!({"id": id, "removed": true}));
                 }
             }
             let files = file_views(&folder)?;

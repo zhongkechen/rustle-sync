@@ -2980,6 +2980,10 @@ class Node:
             config = folder.config
             if config.path is None or not config.selective:
                 raise ManagementError("File selection requires a connected selective folder")
+            if remove and selected:
+                raise ManagementError("Removal requires download=false")
+            if remove and folder.key.signer is None:
+                raise ManagementError("Deleting for all peers requires the read/write key", status=403)
             include = set(config.selected)
             exclude = set(config.excluded)
             if selected:
@@ -2988,23 +2992,25 @@ class Node:
             else:
                 include = {item for item in include if item != name and not item.startswith(name + "/")}
                 exclude.add(name)
-                if remove and folder.key.signer is None:
-                    raise ManagementError("Deleting for all peers requires the read/write key", status=403)
-                self.evict(folder, relative, propagate=remove)
-            folder.configure(replace(config, selected=tuple(sorted(include)), excluded=tuple(sorted(exclude))))
+                if not remove:
+                    self.evict(folder, relative)
+            updated = replace(config, selected=tuple(sorted(include)), excluded=tuple(sorted(exclude)))
+            if remove:
+                folder.remove_selected_file(relative, updated)
+            else:
+                folder.configure(updated)
         self.rescan(fid)
 
-    def evict(self, folder, prefix=(), *, propagate=False):
+    def evict(self, folder, prefix=()):
         config = folder.config
         root = Path(config.path)
         # The callers hold receive_lock before lock, so no scheduled scan or
         # incoming file can interleave with the local eviction.
         records = folder.records
         attributes = {}
-        if not propagate:
-            for attr_path, record in records.items():
-                if record.entry[b"main"][b"type"] == 5 and record.stamp is not None:
-                    attributes.setdefault(attr_path[:-1], {})[attr_path] = FileRecord(record.entry)
+        for attr_path, record in records.items():
+            if record.entry[b"main"][b"type"] == 5 and record.stamp is not None:
+                attributes.setdefault(attr_path[:-1], {})[attr_path] = FileRecord(record.entry)
         for wire_p, record in records.items():
             logical = folder.logical_main(record.entry[b"main"])
             disk_p = tuple(logical[b"path"])
@@ -3015,17 +3021,16 @@ class Node:
             if disk_stamp(target) != record.stamp:
                 continue
             if config.deletetotrash:
-                folder.archive_file(root, disk_p, record.stamp, "delete" if propagate else "evict")
+                folder.archive_file(root, disk_p, record.stamp, "evict")
                 if disk_stamp(target) != record.stamp:
                     raise OSError("File changed while archiving its current version")
-            if not propagate:
-                # Persist the absence of a local observation before unlinking.
-                # An I/O failure or a crash after unlink must never leave a
-                # fingerprint that a later scan could mistake for a deletion.
-                # Attributes must lose their observations in the same commit.
-                folder.commit({wire_p: FileRecord(record.entry), **attributes.get(wire_p, {})})
-                if disk_stamp(target) != record.stamp:
-                    raise OSError("File changed before local eviction")
+            # Persist the absence of a local observation before unlinking.
+            # An I/O failure or a crash after unlink must never leave a
+            # fingerprint that a later scan could mistake for a deletion.
+            # Attributes must lose their observations in the same commit.
+            folder.commit({wire_p: FileRecord(record.entry), **attributes.get(wire_p, {})})
+            if disk_stamp(target) != record.stamp:
+                raise OSError("File changed before local eviction")
             target.unlink()
 
     def set_selective(self, fid, enabled, *, clear=False):

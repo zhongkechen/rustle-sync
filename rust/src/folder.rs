@@ -3071,6 +3071,55 @@ mod index_batch_tests {
     }
 
     #[test]
+    fn explicit_removal_commit_failure_keeps_observed_file_and_selection() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new_stored(
+            share.path().into(),
+            ShareKey::parse(&key.text)?,
+            [7; 20],
+            false,
+            Preferences {
+                selective: true,
+                deletetotrash: false,
+                ..Preferences::default()
+            },
+            stored,
+        )?;
+        let target = share.path().join("keep.txt");
+        fs::write(&target, b"last local copy")?;
+        folder.scan()?;
+        let path = vec![b"keep.txt".to_vec()];
+        let id = hex::encode(crate::crypto::sha1(&[b"keep.txt"]));
+        assert!(folder.select(&id, true, false)?);
+        let original = folder.index.lock().unwrap().entries[&path].entry.clone();
+        db.execute_batch(
+            "CREATE TRIGGER fail_remove BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'keep.txt'
+             BEGIN SELECT RAISE(ABORT, 'test removal commit failure'); END;",
+        )?;
+        assert!(folder.select(&id, false, true).is_err());
+        assert_eq!(fs::read(&target)?, b"last local copy");
+        assert!(folder.selected(&path));
+        assert_eq!(folder.index.lock().unwrap().entries[&path].entry, original);
+        let rows = SqliteStore::open(state.path())?.files("test")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(decode(&rows[0].entry)?, original);
+        assert!(!fs::read_dir(share.path())?
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".evicted")));
+        Ok(())
+    }
+
+    #[test]
     fn absent_tombstones_commit_a_bounded_prefix_and_retry_after_failed_batch() -> Result<()> {
         let state = tempfile::tempdir()?;
         let share = tempfile::tempdir()?;
