@@ -20,7 +20,8 @@ use crate::crypto::{
     generate_peer_id, path_value, read_path, safe_link, sha1, RelativePath, ShareKey,
 };
 use crate::folder::{
-    display_path, now, read_marker_file, save, stamp, visible_name, Folder, Preferences, Tree,
+    display_path, now, read_marker_file, save, stamp, visible_name, Folder, OpenDirectory,
+    Preferences, Stamp, StreamRules, Tree,
 };
 use crate::peer::{Published, Session};
 use crate::rate::Rates;
@@ -311,10 +312,18 @@ pub fn run(args: Direct) -> Result<()> {
                 args.docker_network.as_deref(),
             )?;
             let tree = link.snapshot()?;
+            // Only a directory publication uses the source root's StreamsList.
+            // A standalone regular file or symlink does not opt into streams.
+            let streams = if source.is_dir() && !source.is_symlink() {
+                StreamRules::read(&OpenDirectory::root(&source)?)?
+            } else {
+                StreamRules::default()
+            };
             let mut plan = Publication {
                 key: &folder.key,
                 tree: &tree,
                 entries: BTreeMap::new(),
+                streams,
                 peer,
                 replace,
             };
@@ -419,6 +428,7 @@ struct Publication<'a> {
     key: &'a ShareKey,
     tree: &'a Tree,
     entries: BTreeMap<RelativePath, Published>,
+    streams: StreamRules,
     peer: PeerId,
     replace: bool,
 }
@@ -503,6 +513,7 @@ impl Publication<'_> {
                 ("mtime", Value::Int(status.mtime().max(0))),
                 ("size", int(usize::try_from(snapshot.size)?)),
             ]);
+            self.attributes(&file, snapshot, path)?;
             let source = if snapshot.size > 0 {
                 let info = make_info(&file, snapshot, self.key)?;
                 main.put("hash", bytes(content_hash(&info, self.key)?));
@@ -518,6 +529,39 @@ impl Publication<'_> {
         } else {
             bail!("source entry is neither a file, directory nor relative symbolic link");
         }
+        Ok(())
+    }
+
+    fn attributes(&mut self, file: &fs::File, snapshot: Stamp, path: &RelativePath) -> Result<()> {
+        // A stream is represented as one additional path component beneath
+        // its regular-file parent. Respect the same depth limit as scanning.
+        if path.len() >= 32 {
+            return Ok(());
+        }
+        for name in self.streams.selected_names(file)? {
+            let Some((source, observed)) = self.streams.publication_source(file, &name)? else {
+                continue;
+            };
+            let mut attribute_path = path.clone();
+            attribute_path.push(name);
+            let info = make_info(&source, observed, self.key)?;
+            let main = dict([
+                ("path", path_value(&attribute_path)),
+                ("type", int(5)),
+                ("state", int(1)),
+                ("size", int(usize::try_from(observed.size)?)),
+                ("hash", bytes(content_hash(&info, self.key)?)),
+                (
+                    "npieces",
+                    int(info.data("pieces")?.len() / self.key.digest_size()),
+                ),
+            ]);
+            self.add(attribute_path, main, Some((source, observed, info)))?;
+        }
+        ensure!(
+            stamp(&file.metadata()?) == snapshot,
+            "source changed during publication"
+        );
         Ok(())
     }
 
