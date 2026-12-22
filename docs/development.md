@@ -429,7 +429,7 @@ The ADR 0003 recovery generation component test exercises immutable index stagin
 
 The read-only recovery preflight binds the selected generation to the exact
 index bytes authenticated by the caller and verifies the caller's complete,
-bounded ciphertext reference list. It checks the selector before and after
+ciphertext reference list. Caller-selected count and declared-byte limits (index plus every reference, including repeats) are checked before any filesystem access. It checks the selector before and after
 verification, rejects substitutions, invalid blocks and a changed selection,
 and neither writes output nor searches older generations. The caller must
 still authenticate the index and its inventory and verify the block bytes

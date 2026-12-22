@@ -204,12 +204,15 @@ def verify_selected_generation(
     share_root: Path,
     generation: bytes,
     authenticated_index: bytes,
-    blocks: Sequence[tuple[int, bytes]],
+    blocks: tuple[tuple[int, bytes], ...],
+    *, max_references: int, max_declared_bytes: int,
 ) -> None:
     """Check that the authenticated index is still selected and its blocks exist.
 
     The caller has verified the exact index bytes, share, history, signatures
-    and inventory, and extracted the complete bounded list of references.
+    and inventory, and extracted the complete immutable tuple of references.
+    Caller-selected budgets bound the number of references and declared bytes
+    (index plus each reference, including repetitions) before any disk access.
     Keep the replica stopped. This is read-only preflight, not installation,
     freshness or authorization; verify block bytes again when consuming them.
     """
@@ -217,6 +220,22 @@ def verify_selected_generation(
         raise ValueError("Invalid recovery generation ID")
     if not isinstance(authenticated_index, bytes):
         raise ValueError("Invalid authenticated recovery index")
+    if (type(max_references) is not int or type(max_declared_bytes) is not int or
+            not 0 <= max_references < 1 << 63 or not 0 <= max_declared_bytes < 1 << 63):
+        raise ValueError("Invalid recovery verification budget")
+    if type(blocks) is not tuple or len(blocks) > max_references:
+        raise ValueError("Invalid or excessive recovery references")
+    remaining = max_declared_bytes - len(authenticated_index)
+    if remaining < 0:
+        raise ValueError("Recovery verification byte budget exhausted")
+    for block in blocks:
+        if type(block) is not tuple or len(block) != 2:
+            raise ValueError("Invalid recovery reference")
+        length, digest = block
+        _validate_reference(length, digest)
+        if length > remaining:
+            raise ValueError("Recovery verification byte budget exhausted")
+        remaining -= length
     index = (len(authenticated_index), sha256(authenticated_index).digest())
     _validate_reference(*index)
     with _recovery_directory(share_root) as (recovery, directory, _, _):

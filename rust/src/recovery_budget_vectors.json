@@ -1,0 +1,64 @@
+[
+  {
+    "count": 1,
+    "references": 1,
+    "bytes": 21,
+    "valid": true
+  },
+  {
+    "count": 2,
+    "references": 2,
+    "bytes": 24,
+    "valid": true
+  },
+  {
+    "count": 2,
+    "references": 1,
+    "bytes": 24,
+    "valid": false
+  },
+  {
+    "count": 2,
+    "references": 2,
+    "bytes": 23,
+    "valid": false
+  },
+  {
+    "count": 0,
+    "references": 0,
+    "bytes": 18,
+    "valid": true
+  },
+  {
+    "count": 0,
+    "references": 0,
+    "bytes": 17,
+    "valid": false
+  },
+  {
+    "count": 1,
+    "references": 9223372036854775808,
+    "bytes": 21,
+    "valid": false
+  },
+  {
+    "count": 1,
+    "references": 1,
+    "bytes": 9223372036854775808,
+    "valid": false
+  },
+  {
+    "count": 2,
+    "references": 2,
+    "bytes": 9223372036854775807,
+    "length": 9223372036854775807,
+    "valid": false
+  },
+  {
+    "count": 1,
+    "references": 1,
+    "bytes": 9223372036854775807,
+    "length": 9223372036854775808,
+    "valid": false
+  }
+]

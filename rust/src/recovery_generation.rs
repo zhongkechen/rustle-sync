@@ -268,7 +268,9 @@ fn require_current(recovery: &OwnedFd, expected_current: Option<&[u8; 32]>) -> R
 /// Check that the authenticated index is still selected and its blocks exist.
 ///
 /// The caller has verified the exact index bytes, share, history, signatures
-/// and inventory, and extracted the complete bounded list of references.
+/// and inventory, and extracted the complete reference list.
+/// Caller-selected budgets bound the count and declared bytes (index plus
+/// each reference, including repetitions) before any disk access.
 /// Keep the replica stopped. This is read-only preflight, not installation,
 /// freshness or authorization; verify block bytes again when consuming them.
 pub fn verify_selected_generation(
@@ -276,7 +278,29 @@ pub fn verify_selected_generation(
     id: &[u8; 32],
     authenticated_index: &[u8],
     blocks: &[RecoveryReference],
+    max_references: u64,
+    max_declared_bytes: u64,
 ) -> Result<()> {
+    ensure!(
+        max_references <= i64::MAX as u64 && max_declared_bytes <= i64::MAX as u64,
+        "Invalid recovery verification budget"
+    );
+    ensure!(
+        u64::try_from(blocks.len())? <= max_references,
+        "Invalid or excessive recovery references"
+    );
+    let mut remaining = max_declared_bytes
+        .checked_sub(authenticated_index.len().try_into()?)
+        .ok_or_else(|| anyhow::anyhow!("Recovery verification byte budget exhausted"))?;
+    for block in blocks {
+        ensure!(
+            block.length <= i64::MAX as u64,
+            "Invalid recovery object length"
+        );
+        remaining = remaining
+            .checked_sub(block.length)
+            .ok_or_else(|| anyhow::anyhow!("Recovery verification byte budget exhausted"))?;
+    }
     let recovery = recovery_directory(share_root)?;
     require_current(&recovery, Some(id))?;
     let selected = directory(&recovery, &hex::encode(id))?;
@@ -1013,9 +1037,53 @@ mod tests {
                 length: item.block.len() as u64,
                 digest: hex::decode(&item.digest).unwrap().try_into().unwrap(),
             };
-            verify_selected_generation(root.path(), &id, known_index, &[block])
+            verify_selected_generation(root.path(), &id, known_index, &[block], 1, 64)
         };
         check_selected(old, old.index.as_bytes())?;
+        #[derive(serde::Deserialize)]
+        struct Budget {
+            count: usize,
+            references: u64,
+            bytes: u64,
+            length: Option<u64>,
+            valid: bool,
+        }
+        let budgets: Vec<Budget> =
+            serde_json::from_str(include_str!("recovery_budget_vectors.json"))?;
+        for budget in budgets {
+            let refs: Vec<_> = (0..budget.count)
+                .map(|_| RecoveryReference {
+                    length: budget.length.unwrap_or(old.block.len() as u64),
+                    digest: hex::decode(&old.digest).unwrap().try_into().unwrap(),
+                })
+                .collect();
+            let id = hex::decode(&old.id)?.try_into().unwrap();
+            let missing = root.path().join("missing");
+            let path = if budget.valid {
+                root.path()
+            } else {
+                missing.as_path()
+            };
+            let result = verify_selected_generation(
+                path,
+                &id,
+                old.index.as_bytes(),
+                &refs,
+                budget.references,
+                budget.bytes,
+            );
+            if budget.valid {
+                result?;
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("budget")
+                        || error.contains("excessive")
+                        || error.contains("length"),
+                    "{error}"
+                );
+            }
+        }
         assert!(check_selected(new, new.index.as_bytes())
             .unwrap_err()
             .to_string()

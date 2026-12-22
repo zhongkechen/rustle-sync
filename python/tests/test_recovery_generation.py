@@ -402,10 +402,26 @@ class RecoveryGenerationTests(unittest.TestCase):
                 raw = item["index"].encode("ascii") if authenticated_index is None else authenticated_index
                 verify_selected_generation(
                     root, bytes.fromhex(item["id"]), raw,
-                    [(len(item["block"]), bytes.fromhex(item["digest"]))],
+                    ((len(item["block"]), bytes.fromhex(item["digest"])),),
+                    max_references=1, max_declared_bytes=64,
                 )
 
             check_selected(old)
+            budgets = json.loads(vectors.with_name("recovery_budget_vectors.json").read_text())
+            for budget in budgets:
+                with self.subTest(budget=budget):
+                    refs = ((budget.get("length", len(old["block"])), bytes.fromhex(old["digest"])),) * budget["count"]
+                    def verify(path):
+                        verify_selected_generation(path, bytes.fromhex(old["id"]),
+                                                   old["index"].encode("ascii"), refs,
+                                                   max_references=budget["references"],
+                                                   max_declared_bytes=budget["bytes"])
+                    if budget["valid"]:
+                        verify(root)
+                    else:
+                        # Rejection must occur before touching even a missing root.
+                        with self.assertRaisesRegex(ValueError, "budget|excessive|length"):
+                            verify(root / "missing")
             with self.assertRaisesRegex(ValueError, "selector changed"):
                 check_selected(new)
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
