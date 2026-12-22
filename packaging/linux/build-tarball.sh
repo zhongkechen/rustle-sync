@@ -24,7 +24,15 @@ version="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$root/rust/Cargo.toml")"
 triple="$arch-unknown-linux-gnu"
 target_dir="${CARGO_TARGET_DIR:-$root/rust/target}"
 target_dir="$(realpath -m "$target_dir")"
+# libssl-dev uses a multiarch library directory on Ubuntu. Supply both paths
+# explicitly: openssl-sys otherwise returns early via pkg-config, which can
+# select shared libraries before OPENSSL_STATIC is considered.
+export OPENSSL_LIB_DIR="/usr/lib/$arch-linux-gnu" OPENSSL_INCLUDE_DIR=/usr/include
 export OPENSSL_STATIC=1 OPENSSL_NO_VENDOR=1
+if [[ ! -f "$OPENSSL_LIB_DIR/libssl.a" || ! -f "$OPENSSL_LIB_DIR/libcrypto.a" || ! -f "$OPENSSL_INCLUDE_DIR/openssl/ssl.h" ]]; then
+    echo "The native libssl-dev static archives and headers are required." >&2
+    exit 1
+fi
 cargo build --release --locked --target "$triple" --target-dir "$target_dir" \
     --manifest-path "$root/rust/Cargo.toml" --bin rustle-sync
 bin="$target_dir/$triple/release/rustle-sync"
