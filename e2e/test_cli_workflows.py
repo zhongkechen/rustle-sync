@@ -292,6 +292,67 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual(preview, imported)
 
     @requires_version("v2", feature="migration")
+    def test_migration_preserves_explicit_discovery_preferences(self):
+        cases = (
+            ("startup", {}, {"use_tracker": True, "use_relay_server": True}, (True, True)),
+            ("stopped", {b"folder_defaults.use_tracker": 1, b"folder_defaults.use_relay": 1},
+             {}, (True, True)),
+            ("omitted", {}, {}, (False, False)),
+            ("override", {b"folder_defaults.use_tracker": 1, b"folder_defaults.use_relay": 0},
+             {"use_tracker": False, "use_relay_server": True}, (False, True)),
+        )
+        for name, saved, startup, expected in cases:
+            with self.subTest(name=name):
+                node = self.make_node(name)
+                original = node.root / "old"
+                stopped_share_fixture(original, node.share)
+                state = {b"device": b"Migration source", b"folders": [{
+                    b"fc": {b"db_name": b"share.db"}, b"folder_id": 11,
+                    b"key": {b"secret": MIGRATION_KEY}, b"path": b"/old-share",
+                    b"ui_name": b"Imported share", b"sett": saved,
+                }]}
+                raw = encode(state)
+                (original / "sync.dat").write_bytes(
+                    b"d10:.fileguard40:" + sha1(raw).hexdigest().encode() + raw[1:])
+                config = node.root / "original.json"
+                config.write_text(json.dumps({"shared_folders": [{"dir": "/old-share", **startup}]}))
+                args = ("migrate", original, node.state, "--map",
+                        f"/old-share={node.share}", "--config", config)
+                source = original / "sync.dat"
+                original_bytes = source.read_bytes()
+                if name == "stopped":
+                    state[b"folders"][0][b"sett"] = {b"folder_defaults.use_tracker": b"invalid"}
+                    malformed = encode(state)
+                    source.write_bytes(b"d10:.fileguard40:" + sha1(malformed).hexdigest().encode()
+                                       + malformed[1:])
+                    for extra in (("--dry-run",), ()):
+                        failed = subprocess.run(
+                            cli_invocation(self.command, *map(str, (*args, *extra))),
+                            cwd=self.root, capture_output=True, text=True, timeout=40)
+                        self.assertNotEqual(failed.returncode, 0)
+                        self.assertIn("Folder 11: invalid discovery preference folder_defaults.use_tracker",
+                                      failed.stderr)
+                        self.assertFalse((node.state / "rustle-sync.sqlite3").exists())
+                    source.write_bytes(original_bytes)
+                preview = json.loads(self.run_cli(*args, "--dry-run"))
+                self.assertFalse((node.state / "rustle-sync.sqlite3").exists())
+                imported = json.loads(self.run_cli(*args))
+                self.assertTrue(preview.pop("dry_run"))
+                self.assertFalse(imported.pop("dry_run"))
+                self.assertEqual(preview, imported)
+                self.assertEqual(source.read_bytes(), original_bytes)
+                for _ in range(2):
+                    node.start(10)
+                    try:
+                        self.assertTrue(node.http("GET", "client")["paused"])
+                        folder, = node.http("GET", "folders")["folders"]
+                        prefs = node.http("GET", f"folders/{folder['id']}/prefs")
+                        self.assertIs(prefs["usetracker"], expected[0])
+                        self.assertIs(prefs["relay"], expected[1])
+                    finally:
+                        node.stop()
+
+    @requires_version("v2", feature="migration")
     def test_migrate_resilio_stage_finishes_offline_with_stale_piece_bitmap(self):
         for share_local_index in (False, True):
             with self.subTest(share_local_index=share_local_index):

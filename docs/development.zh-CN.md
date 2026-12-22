@@ -272,6 +272,8 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 停机迁移将 Resilio 的共享索引转换为 Rustle SQLite。对支持的共享，`migrate` 按最终偏移读取 `.!sync` 的完整分片，仅复用与签名版本摘要吻合的数据。位图滞后不会阻止校验后的复用；报告中的 `recovered_unmarked_pieces` 已包含在 `verified_pieces` 内。未收完或无法校验的分片仍需下载。迁移命令不改写原版索引和已有暂存文件。恢复运行后，Rustle 接管共享的暂存文件；下载并安装成功后清理暂存文件。
 
+导入共享时，启动配置中显式的 `shared_folders[].use_tracker` 和 `use_relay_server` 优先于停机状态的相应逐共享偏好（`sett.folder_defaults.use_tracker` 和 `sett.folder_defaults.use_relay`）。缺失值保持关闭；迁移不会推断厂商默认值或导入外部服务地址。目标启动时仍保持暂停。无效的显式持久化值会导致迁移失败，而不是被静默丢弃。
+
 ### 双向切换验收清单
 
 这是对实际待部署构建执行的手动验收，不是独立的自动化测试集。
