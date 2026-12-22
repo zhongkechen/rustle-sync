@@ -2,6 +2,9 @@
 
 import base64
 import json
+import socket
+import ssl
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -26,7 +29,7 @@ from rustle_sync.advanced_acl import (
     verify_direct_member_manifest, verify_document, verify_manifest_signature,
 )
 from rustle_sync.advanced_service import AdvancedShares
-from rustle_sync.codec import encode, sha
+from rustle_sync.codec import encode, frame, sha
 from rustle_sync.encrypted import keccak256
 from rustle_sync.index import Folder
 from rustle_sync.protocol import decode_record
@@ -273,6 +276,42 @@ class AdvancedMembershipTests(unittest.TestCase):
 
     def member_key(self):
         return AdvancedKey(Enrollment(self.enrollment.root, self.member_certificate, self.granted), self.member)
+
+    def test_advanced_mtls_enforces_tls_1_2_minimum_in_both_roles(self):
+        member = self.member_key()
+        owner = AdvancedKey(Enrollment(self.enrollment.root, self.enrollment.access, self.granted), self.owner)
+        preface = frame({b"share": member.share})
+
+        def accept(sock):
+            # The daemon consumes the share-selection preface before wrapping
+            # the server socket. Preserve that protocol boundary here.
+            received = bytearray()
+            while len(received) < len(preface):
+                chunk = sock.recv(len(preface) - len(received))
+                if not chunk:
+                    raise EOFError("incomplete share selection")
+                received.extend(chunk)
+            self.assertEqual(received, preface)
+            with owner.wrap_tls(sock, server_side=True) as secure:
+                self.assertEqual(secure.advanced_user, member.user)
+                self.assertIn(secure.version(), ("TLSv1.2", "TLSv1.3"))
+                self.assertEqual(secure.recv(1), b"x")
+                secure.sendall(b"y")
+                self.assertEqual(secure.context.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            client, server = socket.socketpair()
+            with client, server:
+                client.settimeout(5)
+                server.settimeout(5)
+                accepted = executor.submit(accept, server)
+                with member.wrap_tls(client, server_side=False) as secure:
+                    self.assertEqual(secure.advanced_user, owner.user)
+                    self.assertIn(secure.version(), ("TLSv1.2", "TLSv1.3"))
+                    secure.sendall(b"x")
+                    self.assertEqual(secure.recv(1), b"y")
+                    self.assertEqual(secure.context.minimum_version, ssl.TLSVersion.TLSv1_2)
+                accepted.result(timeout=5)
 
     def test_wire_limit_blocks_grants_but_not_persisted_permission_reductions(self):
         with TemporaryDirectory() as directory:

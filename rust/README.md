@@ -15,6 +15,10 @@ offline F replica with the `decrypt` command. Use `migrate` to import supported
 shares and verified data from a stopped client's state into a new Rust state
 directory. The imported daemon starts paused.
 
+## Standalone Linux binary
+
+Download the matching `rustle-sync-<version>-linux-x86_64.tar.gz` or `rustle-sync-<version>-linux-aarch64.tar.gz` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases). Verify with `sha256sum -c <archive>.sha256`, then extract with `tar -xzf <archive>` and run the executable with `--help`. The supported baseline is glibc 2.35 and Linux kernel 5.15 or newer (Ubuntu 22.04+, Debian 12+); musl and RHEL/Rocky 9's glibc 2.34 are not supported by these binaries. OpenSSL, SQLite and the Web UI are bundled. See [daemon deployment](../docs/rustle-sync-daemon.md#standalone-linux-binary-and-systemd) for the supplied non-root systemd service example.
+
 ## Start a peer
 
 Use a current stable Rust toolchain and the system OpenSSL development libraries.

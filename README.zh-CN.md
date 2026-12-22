@@ -43,6 +43,10 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 python3 -m pip install ./python
 ```
 
+### Linux 独立二进制
+
+从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载匹配架构的 `rustle-sync-<版本>-linux-x86_64.tar.gz` 或 `rustle-sync-<版本>-linux-aarch64.tar.gz` 及其 `.sha256` 文件。使用 `sha256sum -c <压缩包>.sha256` 校验，再用 `tar -xzf <压缩包>` 解压，并执行二进制的 `--help`。支持基线为 glibc 2.35、Linux 内核 5.15 或更新版本（Ubuntu 22.04+、Debian 12+）；不支持 musl 或 RHEL/Rocky 9 的 glibc 2.34。OpenSSL、SQLite 和 Web UI 均内置。随包附带非 root systemd 服务示例，参见[守护进程部署](docs/rustle-sync-daemon.zh-CN.md#linux-独立二进制与-systemd)。
+
 ### macOS 应用（仅支持 M 系列处理器）
 
 Rustle Sync 支持 Apple Silicon（M1/M2/M3/M4，`arm64`）架构的 macOS，并通过原生 FSEvents 提供文件变更通知。在 M 系列 Mac 上可构建独立的 `.dmg` 安装包（包含菜单栏应用 `Rustle Sync.app` 与原生 `rustle-sync` 命令行程序）：
