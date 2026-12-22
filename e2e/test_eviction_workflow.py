@@ -10,6 +10,53 @@ from sync_scenarios import wait_for, write
 
 class SelectiveEvictionTests(DaemonTestCase):
     @requires_version("v3", feature="selective-sync")
+    def test_enabling_selective_sync_preserves_existing_files_after_restart(self):
+        target = self.start_node("selective-target")
+        peer = self.start_node("selective-peer", command=self.peer_command)
+        owner = peer.add("ab")
+        replica = target.add("ab", owner["read_key"])
+        target.connect(replica["id"], peer)
+        route = f"folders/{replica['id']}"
+
+        def payload(name, expected):
+            path = target.share / name
+            return path.is_file() and path.read_bytes() == expected
+
+        def files():
+            return {item["path"]: item for item in target.http("GET", f"{route}/files")["files"]}
+
+        def assert_selected():
+            first = files()["nested/first"]
+            self.assertTrue(first["selectedfordownload"])
+            self.assertEqual(first["progress"], 100)
+
+        write(peer, "nested/first", b"first")
+        wait_for("existing file downloaded in full sync mode", 20,
+                 lambda: payload("nested/first", b"first"))
+        assert_selected()
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setselectivesync", folderid=replica["id"],
+                           selectivesync="true", clearfoldercontents="false")
+        self.assertEqual(status, 200)
+        self.assertTrue(target.http("GET", route)["selectivesync"])
+        self.assertTrue(payload("nested/first", b"first"))
+        assert_selected()
+
+        target.stop()
+        target.start(10)
+        self.assertTrue(target.http("GET", route)["selectivesync"])
+        assert_selected()
+        write(peer, "nested/second", b"second")
+        write(peer, "nested/first", b"updated")
+        wait_for("new file indexed and existing file updated", 20,
+                 lambda: "nested/second" in files() and payload("nested/first", b"updated"))
+        assert_selected()
+        second = files()["nested/second"]
+        self.assertFalse(second["selectedfordownload"])
+        self.assertEqual(second["progress"], 0)
+        self.assertFalse((target.share / "nested/second").exists())
+
+    @requires_version("v3", feature="selective-sync")
     def test_writable_local_eviction_keeps_peer_files_after_restart(self):
         target = self.start_node("eviction-target")
         peer = self.start_node("eviction-peer", command=self.peer_command)
