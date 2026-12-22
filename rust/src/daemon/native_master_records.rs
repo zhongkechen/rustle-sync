@@ -33,7 +33,9 @@ fn exact_fields(value: &Value, fields: &[&str]) -> Result<()> {
     let map = value.map()?;
     ensure!(
         map.len() == fields.len()
-            && fields.iter().all(|field| map.contains_key(field.as_bytes())),
+            && fields
+                .iter()
+                .all(|field| map.contains_key(field.as_bytes())),
         "unknown linked folder record shape"
     );
     Ok(())
