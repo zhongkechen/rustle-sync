@@ -303,6 +303,13 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 - [ ] 交接后重放 [ADR 0004 的历史样例](adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md#共用判断向量)。旧删除不得影响重建的文件。保留两个并发分支头，直到签名合并快照覆盖两者。执行含本地文件重建的安装中断样例，核对已应用 ID、逐路径进度和发布清单。
 - [ ] 恢复旧卷并提供更新的独立检查点，协调历史前不得应用变更。分别中断检查点更新和文件安装，换用另一实现接手恢复。导出历史快照不得改动当前检查点和文件。
 
+## ADR 0002 传输组件检查
+
+ADR 0002 的 SRP 到 TLS 组件仅对双方选择升级的原始带长度帧交换派生 PSK。
+测试覆盖两种启用模式、畸形与未选择的交换、字节顺序变化及用途隔离。
+调用方必须先验证双方 SRP 证明；此组件并非在线 TLS 或守护进程传输设置，
+错误不构成旧协议重试的授权。
+
 ## 发布到 PyPI
 
 首次上传前，为 `rustle-sync` 添加 [PyPI Pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。填写所有者 `zhongkechen`、仓库 `rustle-sync`、工作流 `pypi.yml`、环境 `pypi`。如果项目已存在且由你管理，请在该 PyPI 项目设置中添加发布者。无需在 GitHub 保存 PyPI Token。建议先建立 GitHub 的 `pypi` 环境，若仓库套餐支持，可设置审批人。

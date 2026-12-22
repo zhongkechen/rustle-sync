@@ -123,6 +123,23 @@ pub(super) fn derive_psk(
     Ok(output)
 }
 
+/// Derive a TLS PSK only for an already authenticated, selected exchange.
+/// The caller must verify both SRP proofs and use the local credential purpose.
+/// Missing selection or any error is not a legacy retry authorization.
+#[allow(dead_code)]
+pub(super) fn derive_selected_psk(
+    mode: EnabledMode,
+    session: &[u8; 40],
+    purpose: Purpose,
+    frames: [&[u8]; 4],
+) -> Result<[u8; OUTPUT_LEN]> {
+    ensure!(
+        classify_srp_selection(mode, frames)? == SrpSelection::Hybrid,
+        "SRP upgrade was not selected"
+    );
+    derive_psk(session, &digest(frames)?, purpose)
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PskSelection {
@@ -233,6 +250,61 @@ mod tests {
                 _ => panic!("unknown expectation"),
             }
         }
+    }
+
+    #[test]
+    fn selected_psk_binds_exact_valid_exchange() {
+        let vectors = vectors();
+        let session = bytes(&vectors["session"]).try_into().unwrap();
+        let transcript = &vectors["transcript"];
+        for case in vectors["srp_selection"].as_array().unwrap() {
+            let mut frames: [Vec<u8>; 4] = std::array::from_fn(|i| bytes(&transcript["frames"][i]));
+            for (index, replacement) in case["replacements"].as_object().unwrap() {
+                frames[index.parse::<usize>().unwrap()] = bytes(replacement);
+            }
+            let mode = match case["mode"].as_str().unwrap() {
+                "prefer" => EnabledMode::Prefer,
+                "required" => EnabledMode::Required,
+                _ => panic!("unknown mode"),
+            };
+            for (purpose, label) in [(Purpose::Share, "share"), (Purpose::Invite, "invite")] {
+                let result = derive_selected_psk(
+                    mode,
+                    &session,
+                    purpose,
+                    std::array::from_fn(|i| frames[i].as_slice()),
+                );
+                if case["expect"] == "hybrid" {
+                    assert_eq!(
+                        result.unwrap().as_slice(),
+                        bytes(&transcript[label]),
+                        "{case}"
+                    );
+                } else {
+                    assert!(result.is_err(), "{case}");
+                }
+            }
+        }
+        let frames: [Vec<u8>; 4] = std::array::from_fn(|i| bytes(&transcript["frames"][i]));
+        let refs = std::array::from_fn(|i| frames[i].as_slice());
+        let original =
+            derive_selected_psk(EnabledMode::Required, &session, Purpose::Share, refs).unwrap();
+        let normalized =
+            crate::bencode::frame(&crate::bencode::decode(&frames[1][4..]).unwrap()).unwrap();
+        assert_ne!(
+            derive_selected_psk(
+                EnabledMode::Required,
+                &session,
+                Purpose::Share,
+                [refs[0], &normalized, refs[2], refs[3]]
+            )
+            .unwrap(),
+            original
+        );
+        assert_ne!(
+            derive_selected_psk(EnabledMode::Required, &session, Purpose::Invite, refs).unwrap(),
+            original
+        );
     }
 
     #[test]

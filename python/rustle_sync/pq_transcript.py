@@ -153,3 +153,21 @@ def derive_psk(session, digest, purpose):
         salt=bytes(_OUTPUT_LEN),
         info=_LABEL + purpose.value + digest,
     ).derive(session)
+
+
+def derive_selected_psk(mode: EnabledMode, session, purpose: Purpose,
+                        opening, offer, initiator_proof, responder_proof):
+    """Derive the TLS PSK only for an already authenticated, selected exchange.
+
+    The caller must first verify the SRP proofs and choose the local credential
+    purpose. This function is not a negotiation or proof verifier. In either
+    enabled mode a missing selection, malformed exchange or derivation failure
+    is an error; never interpret it as permission to fall back after selection.
+    """
+    frames = (opening, offer, initiator_proof, responder_proof)
+    # Keep the same immutable wire bytes through validation and hashing.
+    if any(type(frame) is not bytes for frame in frames):
+        raise ValueError("expected immutable SRP frame bytes")
+    if classify_srp_selection(mode, *frames) is not SrpSelection.HYBRID:
+        raise ValueError("SRP upgrade was not selected")
+    return derive_psk(session, transcript_digest(*frames), purpose)

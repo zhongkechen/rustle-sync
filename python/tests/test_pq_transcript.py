@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 from rustle_sync.codec import decode, frame, pack
-from rustle_sync.pq_transcript import GREETING, SRP_DICTIONARY_LIMIT, Purpose, derive_psk, transcript_digest
+from rustle_sync.pq_transcript import GREETING, SRP_DICTIONARY_LIMIT, Purpose, derive_psk, derive_selected_psk, transcript_digest
 from rustle_sync.pq_transcript import (
     EnabledMode, SrpSelection, classify_srp_selection, NegotiatedTransport, NewShareProtocol, PskSelection, VerifiedRoute,
     meets_new_share_transport_floor, verifies_srp_upgrade,
@@ -46,6 +46,42 @@ class PqTranscriptTest(unittest.TestCase):
                         classify_srp_selection(mode, *frames)
                 else:
                     self.assertIs(classify_srp_selection(mode, *frames), SrpSelection(case["expect"]))
+
+    def test_selected_psk_binds_exact_valid_exchange(self):
+        session = bytes.fromhex(VECTORS["session"])
+        transcript = VECTORS["transcript"]
+        for case in VECTORS["srp_selection"]:
+            with self.subTest(case=case["name"], mode=case["mode"]):
+                frames = [bytes.fromhex(value) for value in transcript["frames"]]
+                for index, replacement in case["replacements"].items():
+                    frames[int(index)] = bytes.fromhex(replacement)
+                for purpose in Purpose:
+                    if case["expect"] != "hybrid":
+                        with self.assertRaises(ValueError):
+                            derive_selected_psk(EnabledMode(case["mode"]), session, purpose, *frames)
+                    else:
+                        self.assertEqual(
+                            derive_selected_psk(EnabledMode(case["mode"]), session, purpose, *frames).hex(),
+                            transcript[purpose.value.decode()],
+                        )
+        frames = [bytes.fromhex(value) for value in transcript["frames"]]
+        original = derive_selected_psk(EnabledMode.REQUIRED, session, Purpose.SHARE, *frames)
+        changed = [frames[0], frame(decode(frames[1][4:])), *frames[2:]]
+        self.assertNotEqual(
+            derive_selected_psk(EnabledMode.REQUIRED, session, Purpose.SHARE, *changed),
+            original,
+        )
+        self.assertNotEqual(
+            derive_selected_psk(EnabledMode.REQUIRED, session, Purpose.INVITE, *frames),
+            original,
+        )
+
+    def test_selected_psk_refuses_mutable_frames(self):
+        session = bytes.fromhex(VECTORS["session"])
+        frames = [bytes.fromhex(value) for value in VECTORS["transcript"]["frames"]]
+        frames[1] = bytearray(frames[1])
+        with self.assertRaisesRegex(ValueError, "immutable SRP frame bytes"):
+            derive_selected_psk(EnabledMode.REQUIRED, session, Purpose.SHARE, *frames)
 
     def test_requires_the_actual_srp_external_psk_and_negotiated_parameters(self):
         for name, version, group, suite, selected, early_data, accept in VECTORS["srp_upgrade"]:
