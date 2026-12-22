@@ -73,7 +73,8 @@ class PosixAclTests(unittest.TestCase):
 
     def test_time_only_signed_directory_mtime_survives_child_install(self):
         with TemporaryDirectory() as tmp:
-            state = Path(tmp)
+            # macOS may return a temporary path under the /var symlink.
+            state = Path(tmp).resolve(strict=True)
             root = state / "share"
             root.mkdir()
             sender = StandardKey.generate(version=2)

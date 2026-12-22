@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext, redirect_stdout
+from dataclasses import replace
 import hashlib
 from io import StringIO
 from ipaddress import IPv4Address
@@ -21,8 +23,9 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
+from rustle_sync.peer import PeerSession, reconcile
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
-from rustle_sync.protocol import StandardKey, SubstreamClosed, open_state
+from rustle_sync.protocol import SocketWire, StandardKey, SubstreamClosed, open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
 from rustle_sync.publish import PIECE_SIZE, V3, metadata, serve_file, serve_files
 from rustle_sync.resume import MAGIC, METADATA_BLOCK_SIZE, PieceStream, download_v2, resume
@@ -143,6 +146,98 @@ def make_tunnel_pair():
                 pass
 
     return t1, t2, close
+
+
+class SelectiveReconcileTests(unittest.TestCase):
+    def test_idle_same_root_reuses_remote_availability_across_connections(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            owner_key = StandardKey.generate(version=2)
+            read_key = StandardKey(owner_key.read_key)
+
+            def make(name, key, peer_id, selective=False):
+                root = work / name
+                root.mkdir()
+                store = Store(work / (name + "-state"))
+                stack.callback(store.close)
+                config = FolderConfig("1", key.key.decode(), name, str(root), selective=selective)
+                store.put_folder(config)
+                return root, Folder(config, store, peer_id, key=key)
+
+            source, owner = make("source", owner_key, PEER)
+            destination, receiver = make("destination", read_key, REMOTE_PEER, selective=True)
+            old = source / "old.txt"
+            old.write_bytes(b"previous contents")
+            owner.scan()
+            old.unlink()
+            data = b"read-only selective transfer after a new local selection"
+            (source / "live.txt").write_bytes(data)
+            owner.scan()
+            full = owner.tree()
+            self.assertTrue(any(entry[b"main"][b"state"] == 2 for entry in full.entries.values()))
+            remote_hash, _ = full.availability()
+
+            def round_trip(owner_id=PEER, *, uploader=None):
+                requests = []
+
+                class ObservedSession(PeerSession):
+                    def state(self, channel_id, channel, message, record_size):
+                        kind = message.get(b"m")
+                        if kind in (b"get_files", b"get_have_pieces"):
+                            requests.append((kind, message.get(b"prev_hash")))
+                        return super().state(channel_id, channel, message, record_size)
+
+                client, server = socket.socketpair()
+
+                def respond():
+                    with server:
+                        tunnel = Tunnel.accept(SocketWire(server, timeout=3, upload=uploader),
+                                               lambda _: owner_key, owner_id)
+                        with ObservedSession(tunnel, owner, b"source", incoming=True) as session:
+                            try:
+                                while True:
+                                    session.receive()
+                            except EOFError:
+                                pass
+
+                receiver.scan()
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    done = executor.submit(respond)
+                    with client:
+                        tunnel = Tunnel(SocketWire(client, timeout=3), IPv4Address("127.0.0.1"),
+                                        38380, read_key, peer_id=REMOTE_PEER, verbose=False)
+                        with PeerSession(tunnel, receiver, b"destination", incoming=False) as session:
+                            reconcile(session)
+                    done.result(timeout=5)
+                return requests
+
+            self.assertEqual(round_trip(), [(b"get_files", None)])
+            self.assertEqual(receiver.tree().root, full.root)
+            self.assertFalse((destination / "live.txt").exists())
+            first = round_trip()
+            self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash)])
+            self.assertEqual(first, [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+
+            # A second peer cannot borrow the original peer's checkpoint.
+            self.assertEqual(round_trip(b"Q" * 20), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+
+            # Changing peer availability without changing the root invalidates
+            # the settled checkpoint. The next request carries the new hash.
+            paused_hash, _ = owner.tree(allow_upload=False).availability()
+            self.assertNotEqual(remote_hash, paused_hash)
+            self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", remote_hash)])
+            self.assertEqual(round_trip(), [(b"get_have_pieces", paused_hash), (b"get_files", None)])
+
+            # Selection changes demand, even though neither the root nor the
+            # peer's availability hash changes. The transfer must still run.
+            receiver.configure(replace(receiver.config, selected=("live.txt",)))
+            self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash), (b"get_files", None)])
+            self.assertEqual((destination / "live.txt").read_bytes(), data)
+
+            (source / "new.txt").write_bytes(b"new signed manifest")
+            owner.scan()
+            self.assertEqual(round_trip(), [(b"get_files", None)])
+            self.assertEqual(receiver.tree().root, owner.tree().root)
 
 
 class ClientTests(unittest.TestCase):
