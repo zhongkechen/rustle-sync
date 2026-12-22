@@ -1833,9 +1833,9 @@ fn metadata(
 }
 
 fn modification_time(file: &File, logical: &Value) -> Result<()> {
-    // A POSIX directory manifest can carry only the version timestamp.
+    // Directory manifests can carry the modification time as the version timestamp.
     let mtime = logical.get("mtime").or_else(|| {
-        if logical.get("type") == Some(&int(2)) && posix_acl_mode(logical).is_some() {
+        if logical.get("type") == Some(&int(2)) {
             logical.get("time")
         } else {
             None
@@ -2422,6 +2422,62 @@ mod version_order_tests {
         let mut entry = key.sign(main)?;
         entry.put("have", int(have));
         Ok(entry)
+    }
+
+    #[test]
+    fn time_only_signed_directory_mtime_survives_child_install() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.read_key())?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_posix_acl_mode(0);
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        let expected = 1_700_005_000;
+        let directory = root.join("nested");
+        let installed_time = || fs::metadata(&directory)?.modified();
+        for (name, mtime) in [
+            (b"nested".as_slice(), None),
+            (b"explicit".as_slice(), Some(0)),
+        ] {
+            let entry = signed_file(&rw, &[name], 0, 0)?;
+            let mut main = entry.field("main")?.clone();
+            main.put("type", int(2));
+            main.put("time", int(expected));
+            main.put("perm", int(0o755));
+            if let Some(mtime) = mtime {
+                main.put("mtime", int(mtime));
+            }
+            let entry = rw.sign(main)?;
+            folder.key.verify_entry(Some(&public), &entry)?;
+            folder.apply_without_data(&entry)?;
+            assert_eq!(
+                fs::metadata(root.join(OsStr::from_bytes(name)))?.modified()?,
+                UNIX_EPOCH + Duration::from_secs(mtime.unwrap_or(expected) as u64),
+            );
+        }
+        let child = signed_file(&rw, &[b"nested", b"child.txt"], 0, 0)?;
+        folder.key.verify_entry(Some(&public), &child)?;
+        folder.apply_without_data(&child)?;
+        let signed_time = UNIX_EPOCH + Duration::from_secs(expected as u64);
+        assert!(root.join("nested/child.txt").is_file());
+        assert_ne!(installed_time()?, signed_time);
+        folder.restore_indexed_parent_mtime(&[b"nested".to_vec(), b"child.txt".to_vec()])?;
+        assert_eq!(installed_time()?, signed_time);
+
+        // A regular file with only a version timestamp still has no mtime override.
+        let file = File::open(root.join("nested/child.txt"))?;
+        let before = file.metadata()?.modified()?;
+        modification_time(&file, &dict([("type", int(1)), ("time", int(expected))]))?;
+        assert_eq!(file.metadata()?.modified()?, before);
+        Ok(())
     }
 
     #[test]
