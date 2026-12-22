@@ -8,7 +8,7 @@ import unittest
 import tempfile
 
 from rustle_sync.native_master_records import (
-    MAX_NATIVE_FOLDER_RECORD, NativeDeviceFolderRecord, NativeFolderRecord, read_native_inventory,
+    MAX_NATIVE_FOLDER_RECORD, NativeDeviceFolderRecord, NativeFolderRecord, read_native_inventory, publish_native_record, remove_native_record,
 )
 
 
@@ -83,3 +83,26 @@ class NativeMasterRecordTests(unittest.TestCase):
                 (folders / f"unknown-{ident}").touch()
             with self.assertRaises(ValueError):
                 read_native_inventory(root, "A" * 32)
+
+    def test_publication_preserves_global_and_local_removal(self):
+        peer = "A" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = NativeFolderRecord(-3, 1700000000, b"Shared", b"A" * 33, False)
+            device = NativeDeviceFolderRecord(-3, True, 2)
+            self.assertTrue(publish_native_record(root, peer, record, device, create=True))
+            self.assertFalse(publish_native_record(root, peer, record, device))
+            self.assertTrue(publish_native_record(root, peer, record, NativeDeviceFolderRecord(-3, False, 2)))
+            global_record, local_record = read_native_inventory(root, peer)[-3]
+            self.assertFalse(global_record.removed)
+            self.assertFalse(local_record.added)
+            with self.assertRaises(ValueError):
+                publish_native_record(root, peer, NativeFolderRecord(-3, 1700000000, b"Other", b"B" * 33, False), device)
+            self.assertEqual(read_native_inventory(root, peer)[-3][0], record)
+            self.assertTrue(remove_native_record(root, record))
+            self.assertFalse(remove_native_record(root, record))
+            removed, local = read_native_inventory(root, peer)[-3]
+            self.assertTrue(removed.removed)
+            self.assertFalse(local.added)
+            with self.assertRaises(ValueError):
+                publish_native_record(root, peer, record, device)

@@ -233,6 +233,8 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                     .and_then(|value| key.verify_public(value))
             });
         let registration = Registration {
+            native_pending: false,
+            native_link: None,
             local_id: Some(source_id.to_string()),
             path: root.clone(),
             secret: secret.to_owned(),

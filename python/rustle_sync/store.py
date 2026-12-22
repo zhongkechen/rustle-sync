@@ -44,6 +44,20 @@ class FolderConfig:
     service: bool = False
     legacy_placeholders: bool = False
     placeholders: bool = False
+    native_group: str | None = None
+    native_id: int | None = None
+    native_pending: bool = False
+
+    def __post_init__(self):
+        if (self.native_group is None) != (self.native_id is None):
+            raise ValueError("Incomplete linked group mapping")
+        if self.native_group is not None and (
+                not isinstance(self.native_group, str) or len(self.native_group) != 40
+                or any(c not in "0123456789abcdef" for c in self.native_group)
+                or type(self.native_id) is not int or not -(1 << 63) <= self.native_id < (1 << 63)):
+            raise ValueError("Invalid linked group mapping")
+        if type(self.native_pending) is not bool or (self.native_pending and self.native_id is None):
+            raise ValueError("Invalid linked publication state")
 
 
 @dataclass(frozen=True)

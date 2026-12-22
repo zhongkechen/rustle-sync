@@ -415,6 +415,8 @@ impl Node {
         let path = self.job_stage(job);
         fs::create_dir_all(&path)?;
         let entry = Registration {
+            native_pending: false,
+            native_link: None,
             local_id: Some(format!("__job_{}", job.id)),
             path,
             secret: job.key.clone(),

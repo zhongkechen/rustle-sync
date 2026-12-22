@@ -8,7 +8,7 @@ FOLDER_FIELDS = (
     "id", "key", "name", "path", "hosts", "usehosts", "deletetotrash", "override",
     "paused", "searchlan", "searchdht", "usetracker", "relay", "selective",
     "selected", "excluded", "transferpriority", "service", "legacy_placeholders",
-    "placeholders",
+    "placeholders", "native_group", "native_id", "native_pending",
 )
 FOLDER_REQUIRED = frozenset(("id", "key", "name", "path"))
 JOB_FIELDS = (

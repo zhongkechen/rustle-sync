@@ -294,6 +294,10 @@ struct Registration {
     secret: String,
     #[serde(default)]
     local_id: Option<String>,
+    #[serde(default)]
+    native_link: Option<(String, i64)>,
+    #[serde(default)]
+    native_pending: bool,
     hosts: Vec<KnownHost>,
     #[serde(default)]
     name: String,
@@ -728,6 +732,8 @@ impl Node {
             "unsupported standard share key"
         );
         let entry = Registration {
+            native_pending: false,
+            native_link: None,
             local_id: Some(
                 previous
                     .and_then(|old| old.local_id.clone())
@@ -1019,9 +1025,9 @@ impl Node {
             let generation = *self.changes.0.lock().unwrap();
             self.apply_policy(&self.registered.lock().unwrap().persisted);
             if !self.paused.load(Ordering::Acquire) {
+                self.log(self.refresh_master());
                 self.tick();
                 self.schedule_advanced();
-                self.log(self.refresh_master());
             }
             let guard = self.changes.0.lock().unwrap();
             let _wait = self
@@ -2832,6 +2838,8 @@ pub fn serve(options: Options) -> Result<()> {
         utp,
     )?);
     node.configure_shares(&config)?;
+    // Apply any already-visible linked-folder tombstones before serving peers.
+    node.log(node.refresh_master());
     // The handlers only set a lock-free flag. The main loop owns shutdown.
     unsafe {
         libc::signal(libc::SIGINT, stop_signal as *const () as libc::sighandler_t);

@@ -2,7 +2,7 @@
 
 """Byte codec for standard My Devices folder records.
 
-This codec is deliberately not connected to the master-folder runtime yet.
+Records are used within the authenticated master-folder runtime.
 It describes records inside an already authenticated identity service share.
 It neither allocates group folder IDs nor authorizes, installs or removes a
 local registration. The signed decimal group ID is opaque, not a share hash.
@@ -12,7 +12,8 @@ import base64
 from contextlib import contextmanager, ExitStack
 import os
 import stat
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, replace
 
 from .codec import decode, encode
 from .protocol import key_body
@@ -198,3 +199,82 @@ def read_native_inventory(root, peer):
         except FileNotFoundError:
             pass
     return result
+
+@contextmanager
+def _ensure_directory(parent, component):
+    try:
+        os.mkdir(component, mode=0o700, dir_fd=parent)
+    except FileExistsError:
+        pass
+    with _directory(parent, component) as fd:
+        yield fd
+
+
+def _write_at(directory, name, data, *, create_only=False):
+    """Publish complete records atomically, never follow remote symlinks."""
+    try:
+        previous = _read_at(directory, name)
+    except FileNotFoundError:
+        previous = None
+    if previous == data:
+        return False
+    if create_only and previous is not None:
+        raise ValueError("Conflicting linked global record")
+    temp = ".rustle-sync-" + secrets.token_hex(12)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if create_only:
+            os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        else:
+            os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        return True
+    finally:
+        try:
+            os.unlink(temp, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+def publish_native_record(root, peer, record, device, *, create=False):
+    """Create an owned global record or update this device's matching mode only."""
+    if (len(peer) != 32 or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in peer)
+            or record.ident != device.ident or record.removed):
+        raise ValueError("Invalid linked folder publication")
+    name = str(record.ident)
+    with _directory(None, root) as base:
+        with _ensure_directory(base, "folders") as folders, _ensure_directory(folders, name) as entry:
+            try:
+                current = NativeFolderRecord.parse(name, _read_at(entry, "info.dat"))
+            except FileNotFoundError:
+                if not create:
+                    return False
+                changed = _write_at(entry, "info.dat", record.to_bytes(), create_only=True)
+            else:
+                if current.removed or current.secret != record.secret:
+                    raise ValueError("Conflicting linked global record")
+                changed = False
+        with (_ensure_directory(base, "devices") as devices,
+              _ensure_directory(devices, peer) as own,
+              _ensure_directory(own, "folders") as modes):
+            try:
+                NativeDeviceFolderRecord.parse(name, _read_at(modes, name))
+            except FileNotFoundError:
+                pass
+            changed |= _write_at(modes, name, device.to_bytes())
+    return changed
+
+
+def remove_native_record(root, record):
+    """Publish an exact global tombstone without deleting user content."""
+    name = str(record.ident)
+    with (_directory(None, root) as base, _directory(base, "folders") as folders,
+          _directory(folders, name) as entry):
+        current = NativeFolderRecord.parse(name, _read_at(entry, "info.dat"))
+        if current.secret != record.secret:
+            raise ValueError("Conflicting linked global record")
+        return _write_at(entry, "info.dat", replace(current, removed=True).to_bytes())

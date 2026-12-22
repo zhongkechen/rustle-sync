@@ -356,6 +356,15 @@ before matching components. Reject malformed encodings and invalid paths.
 This encoding applies only to the stored lists. `legacy_placeholders`
 identifies placeholder handling for Resilio imports.
 
+My Devices standard registrations may also contain `native_group` (the
+40-character lowercase hex M-share ID), `native_id` (a signed 64-bit JSON
+integer, opaque group-wide folder ID), and `native_pending` (boolean,
+default false). Both ID fields are absent/null or present together; they
+are distinct from the local registration's `id`. A pending initial
+publication is persisted before writing the group record, and cleared
+after successful publication. Never re-create a missing group record
+merely because an already-published mapping remains on disk.
+
 ### Node settings
 
 Persist the effective choice when changed. Absent optional preferences

@@ -219,6 +219,8 @@ impl Shares {
             let registration = Registration {
                 path: path.clone().unwrap_or_default(),
                 disconnected: path.is_none(),
+                native_pending: false,
+                native_link: None,
                 local_id: Some(id.clone()),
                 name,
                 hosts: hosts
@@ -900,6 +902,8 @@ impl Node {
                 .into_owned(),
             path: path.clone(),
             disconnected: false,
+            native_pending: false,
+            native_link: None,
             local_id: Some(id.clone()),
             hosts: address.into_iter().collect(),
             secret: String::new(),

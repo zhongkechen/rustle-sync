@@ -31,6 +31,24 @@ class DiskContractTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_native_group_binding_persists_separate_signed_id(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            config = FolderConfig("42", "fixture", "linked", None,
+                                  native_group="ab" * 20, native_id=-(1 << 63), native_pending=True)
+            store.put_folder(config)
+            store.close()
+            store = Store(tmp)
+            try:
+                [saved] = store.folders()
+                self.assertEqual(saved, config)
+                with self.assertRaises(ValueError):
+                    FolderConfig("42", "fixture", "linked", None, native_id=4)
+                with self.assertRaises(ValueError):
+                    FolderConfig("42", "fixture", "linked", None, native_pending=True)
+            finally:
+                store.close()
+
     def test_unknown_format_is_not_rewritten(self):
         for app, version in ((0, 0), (0x52534C53, 99)):
             with self.subTest(app=app, version=version), TemporaryDirectory() as tmp:

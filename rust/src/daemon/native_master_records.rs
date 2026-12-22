@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Standard My Devices metadata byte codec. Not wired into the daemon yet.
+//! Standard My Devices metadata in the authenticated master directory.
 //!
 //! These records are meaningful only within the authenticated identity service
 //! share. A group ID is opaque; it is not a share digest or a local ID allocation
 //! rule. Decoding a removal record never authorizes a registration or disk change.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 
 use crate::folder::OpenDirectory;
 use anyhow::{ensure, Context, Result};
@@ -87,11 +87,11 @@ fn standard_secret(secret: &[u8]) -> Result<()> {
 /// Keep the validated key on a tombstone to bind it to the advertised share.
 /// No Debug implementation: keys must not appear in diagnostics.
 pub(super) struct NativeFolderRecord {
-    ident: i64,
-    create_time: i64,
-    name: Vec<u8>,
-    secret: Vec<u8>,
-    removed: bool,
+    pub(super) ident: i64,
+    pub(super) create_time: i64,
+    pub(super) name: Vec<u8>,
+    pub(super) secret: Vec<u8>,
+    pub(super) removed: bool,
 }
 
 impl NativeFolderRecord {
@@ -138,9 +138,9 @@ impl NativeFolderRecord {
 /// devices/<peer>/folders/<id>. Observed mode values are 1 (selective) and
 /// 2 (full), with added=0 indicating local removal, not a global tombstone.
 pub(super) struct NativeDeviceFolderRecord {
-    ident: i64,
-    added: bool,
-    mode: i64,
+    pub(super) ident: i64,
+    pub(super) added: bool,
+    pub(super) mode: i64,
 }
 
 impl NativeDeviceFolderRecord {
@@ -172,7 +172,7 @@ impl NativeDeviceFolderRecord {
 
 const MAX_NATIVE_FOLDER_INVENTORY: usize = 1024;
 
-type Inventory = BTreeMap<i64, (NativeFolderRecord, Option<NativeDeviceFolderRecord>)>;
+pub(super) type Inventory = BTreeMap<i64, (NativeFolderRecord, Option<NativeDeviceFolderRecord>)>;
 
 fn missing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
@@ -234,6 +234,88 @@ pub(super) fn read_native_inventory(root: &OpenDirectory, peer: &str) -> Result<
         }
     }
     Ok(result)
+}
+
+/// Publish a new global record without replacement, or update only this
+/// device's mode on an existing matching global record.
+pub(super) fn publish_native_record(
+    root: &OpenDirectory,
+    peer: &str,
+    record: &NativeFolderRecord,
+    device: &NativeDeviceFolderRecord,
+    create: bool,
+) -> Result<()> {
+    ensure!(
+        record.ident == device.ident && !record.removed,
+        "invalid native publication"
+    );
+    ensure!(
+        peer.len() == 32
+            && peer
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)),
+        "invalid native device ID"
+    );
+    let name = record.ident.to_string();
+    let directory = root.child(b"folders", true)?.child(name.as_bytes(), true)?;
+    match read_at(&directory, b"info.dat") {
+        Ok(raw) => {
+            let existing = NativeFolderRecord::parse(&name, &raw)?;
+            ensure!(
+                !existing.removed && existing.secret == record.secret,
+                "conflicting linked global record"
+            );
+        }
+        Err(error) if missing(&error) => {
+            if !create {
+                return Ok(());
+            }
+            let mut temporary = directory.create_temp(".rustle-sync-")?;
+            temporary.write_all(&record.to_bytes()?)?;
+            temporary.as_file().sync_all()?;
+            temporary.persist_noclobber(&directory, b"info.dat")?;
+        }
+        Err(error) => return Err(error),
+    }
+    let modes = root
+        .child(b"devices", true)?
+        .child(peer.as_bytes(), true)?
+        .child(b"folders", true)?;
+    let wanted = device.to_bytes()?;
+    match read_at(&modes, name.as_bytes()) {
+        Ok(raw) => {
+            NativeDeviceFolderRecord::parse(&name, &raw)?;
+            if raw == wanted {
+                return Ok(());
+            }
+        }
+        Err(error) if missing(&error) => {}
+        Err(error) => return Err(error),
+    }
+    modes.save(name.as_bytes(), &wanted)?;
+    Ok(())
+}
+
+/// Replace only a matching, canonical global record with its tombstone.
+pub(super) fn remove_native_record(
+    root: &OpenDirectory,
+    record: &NativeFolderRecord,
+) -> Result<()> {
+    let name = record.ident.to_string();
+    let directory = root
+        .child(b"folders", false)?
+        .child(name.as_bytes(), false)?;
+    let raw = read_at(&directory, b"info.dat")?;
+    let mut current = NativeFolderRecord::parse(&name, &raw)?;
+    ensure!(
+        current.secret == record.secret,
+        "conflicting linked global record"
+    );
+    if !current.removed {
+        current.removed = true;
+        directory.save(b"info.dat", &current.to_bytes()?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -362,6 +444,49 @@ mod tests {
         assert!(read_native_inventory(&directory, &peer).is_err());
         Ok(())
     }
+    #[test]
+    fn publication_preserves_global_and_local_removal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = OpenDirectory::root(root.path())?;
+        let peer = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let record = NativeFolderRecord {
+            ident: -3,
+            create_time: 1700000000,
+            name: b"Shared".to_vec(),
+            secret: b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_vec(),
+            removed: false,
+        };
+        let mut device = NativeDeviceFolderRecord {
+            ident: -3,
+            added: true,
+            mode: 2,
+        };
+        publish_native_record(&root, peer, &record, &device, true)?;
+        publish_native_record(&root, peer, &record, &device, false)?;
+        device.added = false;
+        publish_native_record(&root, peer, &record, &device, false)?;
+        let rows = read_native_inventory(&root, peer)?;
+        let (global, local) = &rows[&-3];
+        assert!(!global.removed && !local.as_ref().unwrap().added);
+        let conflict = NativeFolderRecord {
+            ident: -3,
+            create_time: 1700000000,
+            name: b"Other".to_vec(),
+            secret: b"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_vec(),
+            removed: false,
+        };
+        assert!(publish_native_record(&root, peer, &conflict, &device, false).is_err());
+        assert_eq!(
+            read_native_inventory(&root, peer)?[&-3].0.to_bytes()?,
+            record.to_bytes()?
+        );
+        remove_native_record(&root, &record)?;
+        remove_native_record(&root, &record)?;
+        assert!(read_native_inventory(&root, peer)?[&-3].0.removed);
+        assert!(publish_native_record(&root, peer, &record, &device, false).is_err());
+        Ok(())
+    }
+
     #[test]
     fn inventory_entry_limit() -> Result<()> {
         let tmp = tempfile::tempdir()?;
