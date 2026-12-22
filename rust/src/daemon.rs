@@ -20,8 +20,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::crypto::{random, read_path, sha1, ShareKey};
-use crate::folder::{display_path, visible_name, ArchiveDestinationExcluded, Folder, Preferences};
+use crate::crypto::{random, read_path, sha1, RelativePath, ShareKey};
+use crate::folder::{visible_name, ArchiveDestinationExcluded, Folder, Preferences};
 use crate::lan::Lan;
 use crate::peer::Session;
 use crate::rate::Rates;
@@ -2545,21 +2545,48 @@ fn file_views(folder: &Folder) -> Result<Vec<Value>> {
         let (path, row) = file_view(folder, &logical, progress)?;
         files.insert(path, row);
     }
-    Ok(files.into_values().collect())
+    let mut rows: Vec<_> = files.into_values().collect();
+    rows.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    Ok(rows)
+}
+
+// A visible path cannot contain a literal backslash. Escape each invalid
+// UTF-8 byte, preserving every valid Unicode character (including U+FFFD).
+// The display form is unambiguous, but the raw byte path remains the key.
+fn management_file_name(mut raw: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut display = String::new();
+    loop {
+        match std::str::from_utf8(raw) {
+            Ok(text) => {
+                display.push_str(text);
+                return display;
+            }
+            Err(error) => {
+                let (valid, invalid) = raw.split_at(error.valid_up_to());
+                display.push_str(std::str::from_utf8(valid).expect("valid UTF-8 prefix"));
+                let count = error.error_len().unwrap_or(invalid.len());
+                for byte in &invalid[..count] {
+                    write!(&mut display, "\\x{byte:02x}").expect("write to String");
+                }
+                raw = &invalid[count..];
+            }
+        }
+    }
 }
 
 fn file_view(
     folder: &Folder,
     logical: &crate::bencode::Value,
     progress: usize,
-) -> Result<(String, Value)> {
+) -> Result<(RelativePath, Value)> {
     let path = read_path(logical.field("path")?)?;
     let id = hex::encode(sha1(&[&path.join(&b'/')]));
-    let name = String::from_utf8_lossy(path.last().context("file has no name")?).into_owned();
+    let name = management_file_name(path.last().context("file has no name")?);
     let selected = folder.selected(&path);
-    let path = display_path(path);
+    let display = management_file_name(&path.join(&b'/'));
     let mut row = json!({
-        "id": id, "path": path, "name": name, "size": logical.number_or("size", 0)?,
+        "id": id, "path": display, "name": name, "size": logical.number_or("size", 0)?,
         "type": logical.num("type")?, "progress": progress, "selectedfordownload": selected,
     });
     if let Some(link) = logical.get("link") {
