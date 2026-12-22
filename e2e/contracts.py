@@ -422,6 +422,9 @@ def link_hub_contract(target, peer, timeout):
                     hub.wait()
 
 
+LINK_JOIN_SHARE_NAME = "例行资料 & sync"
+
+
 def link_join_contract(target, peer, timeout):
     # No landing page is running at this origin. The sender supplies links
     # as inputs; the recipient's own API and filesystem are under test.
@@ -434,13 +437,13 @@ def link_join_contract(target, peer, timeout):
 
     discovery_off = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
     owner = peer.control("share_create", **{
-        "path": str(peer.share), "name": "例行资料 & sync", "version": 4, **discovery_off,
+        "path": str(peer.share), "name": LINK_JOIN_SHARE_NAME, "version": 4, **discovery_off,
     })
     addresses = [f"{LOOPBACK}:{peer.peer_port}"]
     link = peer.control("share_link", id=owner["id"], hosts=addresses)["link"]
     joined = target.http("POST", "folders", {"path": str(target.share), "link": link, **discovery_off})
     route = f"folders/{quote(str(joined['id']), safe='')}"
-    require(joined.get("iswritable") is False and joined.get("name") == "例行资料 & sync",
+    require(joined.get("iswritable") is False and joined.get("name") == LINK_JOIN_SHARE_NAME,
             "Folder link did not preserve the read-only permission and Unicode name")
     bad_request(target, f"{route}/link", 403, {"X-Api-Key": target.api_key},
                 method="POST", payload={"readonly": False})
