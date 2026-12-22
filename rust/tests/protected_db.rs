@@ -117,6 +117,161 @@ fn invalid_reference_rolls_back_with_archive_owner() -> Result<()> {
 }
 
 #[test]
+fn publish_authenticated_archive_atomically_across_backends() -> Result<()> {
+    use rustle_sync::protected_db::ArchiveRecord;
+    use rustle_sync::protected_object::{seal_durable, Purpose};
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("database");
+    let objects = tmp.path().join("archive-objects");
+    fs::create_dir(&objects)?;
+    let stores = BTreeMap::from([(b"/archive".to_vec(), objects.clone())]);
+    let key = VolumeKey::generate()?;
+    let credential = std::array::from_fn(|i| i as u8);
+    let keyfile = tmp.path().join("key");
+    fs::write(&keyfile, key.wrap(&credential, None)?)?;
+    let object_id = [19; 32];
+    let generation = seal_durable(
+        &b"rust"[..],
+        &objects,
+        &key,
+        Purpose::Archive,
+        &object_id,
+        4,
+    )?;
+    let generation_path = objects
+        .join(hex::encode(object_id))
+        .join(hex::encode(generation));
+    let ciphertext = fs::read(&generation_path)?;
+    let reference = encode_reference_record(
+        &[ObjectPart {
+            object_id,
+            generation,
+            length: 4,
+        }],
+        1,
+    )?;
+    let owner = ArchiveRecord {
+        id: "rust",
+        path: b"source",
+        stored: b"rust-stored",
+        hash: &[1; 20],
+        archived_at: 1,
+        mode: 0o644,
+        reason: "fixture",
+        stamp: b"li1ei2ei4ei0ei0ee",
+    };
+    let db = protected_db::create(&database, &key)?;
+    db.execute("INSERT INTO folders VALUES ('rust-folder', ?1)",
+        [r#"{"id":"rust-folder","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","name":"test","path":null,"format":"B"}"#])?;
+    drop(db);
+    let commit = |owner: &ArchiveRecord<'_>, limit: u64| {
+        protected_db::commit_archive(
+            &database,
+            &key,
+            &stores,
+            "rust-folder",
+            b"/archive",
+            owner,
+            &reference,
+            1,
+            limit,
+        )
+    };
+    let counts = |db: &Connection| -> rusqlite::Result<(i64, i64)> {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM archives), (SELECT count(*) FROM object_refs)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    };
+    assert!(commit(&owner, 3).is_err());
+    let wrong_size = ArchiveRecord {
+        stamp: b"li1ei2ei3ei0ei0ee",
+        ..owner
+    };
+    assert!(commit(&wrong_size, 4).is_err());
+    let mut damaged = ciphertext.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&generation_path, &damaged)?;
+    assert!(commit(&owner, 4).is_err());
+    // A valid generation under a different volume key must not become
+    // associated with the wrong encrypted database.
+    let other_key = VolumeKey::generate()?;
+    let other_id = [21; 32];
+    let other_generation = seal_durable(
+        &b"rust"[..],
+        &objects,
+        &other_key,
+        Purpose::Archive,
+        &other_id,
+        4,
+    )?;
+    let other_reference = encode_reference_record(
+        &[ObjectPart {
+            object_id: other_id,
+            generation: other_generation,
+            length: 4,
+        }],
+        1,
+    )?;
+    assert!(protected_db::commit_archive(
+        &database,
+        &other_key,
+        &stores,
+        "rust-folder",
+        b"/archive",
+        &owner,
+        &other_reference,
+        1,
+        4
+    )
+    .is_err());
+    let db = protected_db::open(&database, &key)?;
+    assert_eq!(counts(&db)?, (0, 0));
+    fs::write(&generation_path, &ciphertext)?;
+    // Force the second statement to fail, after owner insertion. A real
+    // encrypted SQL transaction must not leak an owner row.
+    db.execute_batch("CREATE TRIGGER reject_ref BEFORE INSERT ON object_refs BEGIN SELECT RAISE(ABORT,'fixture rollback'); END;")?;
+    drop(db);
+    assert!(commit(&owner, 4).is_err());
+    let db = protected_db::open(&database, &key)?;
+    assert_eq!(counts(&db)?, (0, 0));
+    db.execute_batch("DROP TRIGGER reject_ref")?;
+    drop(db);
+    commit(&owner, 4)?;
+    assert!(commit(&owner, 4).is_err());
+    let db = protected_db::open(&database, &key)?;
+    assert_eq!(counts(&db)?, (1, 1));
+    assert_eq!(fs::read(&generation_path)?, ciphertext);
+    drop(db);
+
+    let python = std::env::var_os("RUSTLE_SQLCIPHER_PYTHON")
+        .context("Set RUSTLE_SQLCIPHER_PYTHON to a Python with the protected-db extra installed")?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/protected_db_handoff.py");
+    ensure!(Command::new(python)
+        .arg(script)
+        .arg("archive-publication")
+        .arg(&database)
+        .arg(&keyfile)
+        .status()?
+        .success());
+    let reopened = protected_db::open(&database, &key)?;
+    assert_eq!(counts(&reopened)?, (2, 2));
+    let stored: Vec<u8> = reopened.query_row(
+        "SELECT data FROM object_refs WHERE path=?1",
+        [&b"rust-stored"[..]],
+        |row| row.get(0),
+    )?;
+    assert_eq!(stored, reference);
+    assert_eq!(fs::read(&generation_path)?, ciphertext);
+    drop(reopened);
+    protected_db::verify_volume_references(&database, &key, &objects, &stores, 2, 2, 9)?;
+    Ok(())
+}
+
+#[test]
 fn authenticate_complete_volume_inventory_without_original_writes() -> Result<()> {
     use rustle_sync::protected_object::{seal_durable, Purpose};
     use std::collections::BTreeMap;

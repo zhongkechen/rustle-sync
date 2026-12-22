@@ -78,6 +78,88 @@ def transfer(mode, dbfile, keyfile):
                 raise AssertionError("accepted corrupted protected inventory")
         assert path.read_bytes() == before
         return
+    if mode == "archive-publication":
+        from dataclasses import replace
+        from io import BytesIO
+        from rustle_sync.codec import encode
+        from rustle_sync.protected_object import Purpose, seal_durable
+        from sqlcipher3 import dbapi2
+
+        path = Path(dbfile)
+        objects = path.parent / "archive-objects"
+        stores = {b"/archive": objects}
+        protected_db.verify_volume_references(path, key, objects, stores,
+                                             max_mappings=1, max_parts=1, max_bytes=4)
+        object_id = bytes([20]) * 32
+        generation = seal_durable(BytesIO(b"py123"), objects, key, Purpose.ARCHIVE, object_id, 5)
+        generation_path = objects / object_id.hex() / generation.hex()
+        ciphertext = generation_path.read_bytes()
+        reference = encode_reference_record([(object_id, generation, 5)], 1)
+        owner = protected_db.ArchiveRecord(
+            "python", b"source", b"python-stored", bytes([2]) * 20,
+            1, 0o600, "fixture", encode([1, 2, 5, 0, 0]))
+        def commit(record=owner, limit=5):
+            protected_db.commit_archive(path, key, stores, "rust-folder", b"/archive", record,
+                                        reference, max_parts=1, max_bytes=limit)
+
+        def counts():
+            with closing(protected_db.open_existing(path, key)) as db:
+                return db.execute("SELECT (SELECT count(*) FROM archives), "
+                                  "(SELECT count(*) FROM object_refs)").fetchone()
+
+        for record, limit in ((owner, 4), (replace(owner, stamp=encode([1, 2, 4, 0, 0])), 5)):
+            try:
+                commit(record, limit)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("published invalid archive extent")
+        damaged = ciphertext[:-1] + bytes([ciphertext[-1] ^ 1])
+        generation_path.write_bytes(damaged)
+        try:
+            commit()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("published unauthenticated archive")
+        other_key = VolumeKey.generate()
+        other_id = bytes([22]) * 32
+        other_generation = seal_durable(BytesIO(b"py123"), objects, other_key,
+                                        Purpose.ARCHIVE, other_id, 5)
+        other_reference = encode_reference_record([(other_id, other_generation, 5)], 1)
+        try:
+            protected_db.commit_archive(path, other_key, stores, "rust-folder", b"/archive",
+                                        owner, other_reference, max_parts=1, max_bytes=5)
+        except dbapi2.DatabaseError:
+            pass
+        else:
+            raise AssertionError("published a generation under an unrelated database key")
+        assert counts() == (1, 1)
+        generation_path.write_bytes(ciphertext)
+        with closing(protected_db.open_existing(path, key)) as db:
+            db.execute("CREATE TRIGGER reject_ref BEFORE INSERT ON object_refs "
+                       "BEGIN SELECT RAISE(ABORT,'fixture rollback'); END;")
+            db.commit()
+        try:
+            commit()
+        except dbapi2.IntegrityError:
+            pass
+        else:
+            raise AssertionError("failed reference insertion did not abort")
+        assert counts() == (1, 1)
+        with closing(protected_db.open_existing(path, key)) as db:
+            db.execute("DROP TRIGGER reject_ref")
+            db.commit()
+        commit()
+        try:
+            commit()
+        except dbapi2.IntegrityError:
+            pass
+        else:
+            raise AssertionError("replaced existing archive owner")
+        assert counts() == (2, 2)
+        assert generation_path.read_bytes() == ciphertext
+        return
     if mode == "preflight":
         from rustle_sync.advanced import DirectAuthority, Identity
         from rustle_sync.codec import encode

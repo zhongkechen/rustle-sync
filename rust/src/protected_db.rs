@@ -3,7 +3,7 @@
 
 use anyhow::{ensure, Context, Result};
 use openssl::rand::rand_bytes;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::{
     collections::BTreeMap,
     fs,
@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    daemon::sqlite_store::{validate_advanced_rows, SqliteStore},
+    daemon::sqlite_store::{validate_advanced_rows, SqliteStore, StoredFingerprint},
     protected_object::{decode_reference_record, verify_referenced, Purpose, MAX_REFERENCE_PARTS},
     volume_key::VolumeKey,
 };
@@ -181,6 +181,108 @@ pub fn verify_volume_references(
         }
         Ok(())
     })
+}
+
+/// Metadata from a previously observed and hashed archive file. The archive
+/// mapping resolves the raw, relative `stored` path, never a physical name.
+pub struct ArchiveRecord<'a> {
+    pub id: &'a str,
+    pub path: &'a [u8],
+    pub stored: &'a [u8],
+    pub hash: &'a [u8],
+    pub archived_at: i64,
+    pub mode: u32,
+    pub reason: &'a str,
+    pub stamp: &'a [u8],
+}
+
+/// Publish a new archive owner with its authenticated object mapping. Hold
+/// the exclusive volume lock; supply trusted stores and durable generations.
+/// The same volume key authenticates the objects and opens the database.
+/// This authenticates reference bytes, not the caller's archive digest.
+/// A failed transaction does not remove an owner or any immutable generation.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_archive(
+    database: &Path,
+    key: &VolumeKey,
+    archive_objects: &BTreeMap<Vec<u8>, PathBuf>,
+    folder: &str,
+    root: &[u8],
+    owner: &ArchiveRecord<'_>,
+    reference: &[u8],
+    max_parts: usize,
+    max_bytes: u64,
+) -> Result<()> {
+    use crate::{crypto::safe_component, folder::visible_name};
+    let store = archive_objects
+        .get(root)
+        .context("Missing trusted archive object store")?;
+    let path = owner.path.split(|&byte| byte == b'/').collect::<Vec<_>>();
+    let stored = owner.stored.split(|&byte| byte == b'/').collect::<Vec<_>>();
+    ensure!(
+        root.starts_with(b"/")
+            && !root.contains(&0)
+            && (1..=128).contains(&folder.len())
+            && folder
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && !owner.id.is_empty()
+            && (1..=32).contains(&path.len())
+            && path.iter().all(|part| visible_name(part))
+            && (1..=32).contains(&stored.len())
+            && stored.iter().all(|part| safe_component(part))
+            && !owner.hash.is_empty()
+            && owner.archived_at >= 0
+            && owner.mode <= 0o777,
+        "Invalid protected archive owner"
+    );
+    let stamp = StoredFingerprint::decode(owner.stamp)?;
+    ensure!(
+        stamp.encode()? == owner.stamp,
+        "Invalid protected archive stamp"
+    );
+    let parts = decode_reference_record(reference, max_parts)?;
+    ensure!(
+        parts.iter().map(|part| part.length).sum::<u64>() == stamp.size,
+        "Protected archive extent differs from its owner stamp"
+    );
+    verify_referenced(
+        store,
+        key,
+        Purpose::Archive,
+        reference,
+        max_parts,
+        max_bytes,
+    )?;
+    let mut db = open(database, key)?;
+    let foreign_keys: i64 = db.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    let synchronous: i64 = db.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    ensure!(
+        db.is_autocommit() && foreign_keys == 1 && synchronous >= 2,
+        "Protected archive publication requires a durable transaction"
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO archives VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            folder,
+            root,
+            owner.id,
+            owner.path,
+            owner.stored,
+            owner.hash,
+            owner.archived_at,
+            owner.mode,
+            owner.reason,
+            owner.stamp
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO object_refs VALUES (?1, 2, ?2, ?3, ?4)",
+        params![folder, root, owner.stored, reference],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn preflight(db: &Connection, storage: &Path) -> Result<()> {

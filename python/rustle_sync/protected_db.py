@@ -7,11 +7,12 @@ import shutil
 import stat
 import tempfile
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from string import hexdigits
 from pathlib import Path
 from importlib.resources import files
 
-from .codec import decode
+from .codec import decode, encode
 from .filesystem import safe_name
 from .identity import generate_peer_id
 from .jobs import TransferJobRecord, is_job_folder_id, validate_job_registrations
@@ -19,6 +20,7 @@ from .protected_object import MAX_REFERENCE_PARTS, Purpose, decode_reference_rec
 from .protocol import StandardKey
 from .state_contract import valid_folder_id
 from .store import APPLICATION_ID, SCHEMA_VERSION, FolderConfig, validate_advanced_rows
+from .tree import is_sync_path
 from .volume_key import VolumeKey
 
 
@@ -139,6 +141,66 @@ def verify_volume_references(path, key, volume_objects, archive_objects, *,
                     objects = volume_objects
                 verify_referenced(objects, key, Purpose(purpose), data,
                                   max_parts=len(parts), max_bytes=size)
+
+
+@dataclass(frozen=True)
+class ArchiveRecord:
+    id: str
+    path: bytes
+    stored: bytes
+    hash: bytes
+    archived_at: int
+    mode: int
+    reason: str
+    stamp: bytes
+
+
+def commit_archive(path, key, archive_objects, folder, root, owner, reference, *,
+                   max_parts, max_bytes):
+    """Publish a new archive owner with its authenticated object mapping.
+
+    Hold the exclusive volume lock and supply trusted archive roots and
+    generations created by seal_durable. Open the protected database under
+    the same volume key as the objects; there is no caller-supplied connection.
+    Metadata (including the archive digest) is supplied by the caller after
+    observing and hashing the archived file. The component
+    authenticates reference bytes, not the caller's archive digest/signature.
+    A failed transaction retains all prior owners and immutable generations.
+    """
+    if (not isinstance(root, bytes) or not root.startswith(b"/") or b"\0" in root
+            or root not in archive_objects or not valid_folder_id(folder)
+            or not isinstance(owner, ArchiveRecord) or not isinstance(owner.id, str) or not owner.id
+            or not isinstance(owner.path, bytes) or not is_sync_path(owner.path.split(b"/"))
+            or not isinstance(owner.stored, bytes)
+            or not 1 <= len(owner.stored.split(b"/")) <= 32
+            or not all(map(safe_name, owner.stored.split(b"/")))
+            or not isinstance(owner.hash, bytes) or not owner.hash
+            or type(owner.archived_at) is not int or not 0 <= owner.archived_at < (1 << 63)
+            or type(owner.mode) is not int or not 0 <= owner.mode <= 0o777
+            or not isinstance(owner.reason, str) or not isinstance(owner.stamp, bytes)):
+        raise ValueError("Invalid protected archive owner")
+    stamp = decode(owner.stamp)
+    if (not isinstance(stamp, list) or len(stamp) != 5 or encode(stamp) != owner.stamp
+            or any(type(value) is not int or not -(1 << 63) <= value < (1 << 63)
+                   for value in stamp) or any(value < 0 for value in stamp[:3])):
+        raise ValueError("Invalid protected archive stamp")
+    if any(type(value) is not int or value < 0 for value in (max_parts, max_bytes)):
+        raise ValueError("Invalid protected archive verification budget")
+    if sum(length for _, _, length in decode_reference_record(reference, max_parts)) != stamp[2]:
+        raise ValueError("Protected archive extent differs from its owner stamp")
+    verify_referenced(archive_objects[root], key, Purpose.ARCHIVE, reference,
+                      max_parts=max_parts, max_bytes=max_bytes)
+    with closing(open_existing(path, key)) as db:
+        if (db.in_transaction or db.execute("PRAGMA foreign_keys").fetchone() != (1,)
+                or db.execute("PRAGMA synchronous").fetchone()[0] < 2):
+            raise ValueError("Protected archive publication requires a durable transaction")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO archives VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (folder, root, owner.id, owner.path, owner.stored, owner.hash,
+                        owner.archived_at, owner.mode, owner.reason, owner.stamp))
+            db.execute("INSERT INTO object_refs VALUES (?, 2, ?, ?, ?)",
+                       (folder, root, owner.stored, reference))
 
 
 def _provider():
