@@ -265,6 +265,39 @@ fn require_current(recovery: &OwnedFd, expected_current: Option<&[u8; 32]>) -> R
     Ok(())
 }
 
+fn validate_budget(
+    index_length: u64,
+    blocks: &[RecoveryReference],
+    max_references: u64,
+    max_declared_bytes: u64,
+) -> Result<()> {
+    ensure!(
+        max_references <= i64::MAX as u64 && max_declared_bytes <= i64::MAX as u64,
+        "Invalid recovery verification budget"
+    );
+    ensure!(
+        u64::try_from(blocks.len())? <= max_references,
+        "Invalid or excessive recovery references"
+    );
+    ensure!(
+        index_length <= i64::MAX as u64,
+        "Invalid recovery object length"
+    );
+    let mut remaining = max_declared_bytes
+        .checked_sub(index_length)
+        .ok_or_else(|| anyhow::anyhow!("Recovery verification byte budget exhausted"))?;
+    for block in blocks {
+        ensure!(
+            block.length <= i64::MAX as u64,
+            "Invalid recovery object length"
+        );
+        remaining = remaining
+            .checked_sub(block.length)
+            .ok_or_else(|| anyhow::anyhow!("Recovery verification byte budget exhausted"))?;
+    }
+    Ok(())
+}
+
 /// Check that the authenticated index is still selected and its blocks exist.
 ///
 /// The caller has verified the exact index bytes, share, history, signatures
@@ -281,26 +314,12 @@ pub fn verify_selected_generation(
     max_references: u64,
     max_declared_bytes: u64,
 ) -> Result<()> {
-    ensure!(
-        max_references <= i64::MAX as u64 && max_declared_bytes <= i64::MAX as u64,
-        "Invalid recovery verification budget"
-    );
-    ensure!(
-        u64::try_from(blocks.len())? <= max_references,
-        "Invalid or excessive recovery references"
-    );
-    let mut remaining = max_declared_bytes
-        .checked_sub(authenticated_index.len().try_into()?)
-        .ok_or_else(|| anyhow::anyhow!("Recovery verification byte budget exhausted"))?;
-    for block in blocks {
-        ensure!(
-            block.length <= i64::MAX as u64,
-            "Invalid recovery object length"
-        );
-        remaining = remaining
-            .checked_sub(block.length)
-            .ok_or_else(|| anyhow::anyhow!("Recovery verification byte budget exhausted"))?;
-    }
+    validate_budget(
+        authenticated_index.len().try_into()?,
+        blocks,
+        max_references,
+        max_declared_bytes,
+    )?;
     let recovery = recovery_directory(share_root)?;
     require_current(&recovery, Some(id))?;
     let selected = directory(&recovery, &hex::encode(id))?;
@@ -458,7 +477,9 @@ fn replace_selector(
 /// Select a staged generation after verifying and syncing its files.
 ///
 /// The caller holds the exclusive share lock, checked freshness, and
-/// authenticated the index and its complete, bounded reference list. This
+/// authenticated the index and its complete reference list. Validate the same
+/// caller-selected count and declared byte budgets as selected verification
+/// before opening any path. This
 /// function does not authorize a snapshot or modify or prune its objects.
 /// If the final sync fails, the rename may already be visible; re-read CURRENT.
 pub fn publish_recovery_generation(
@@ -467,7 +488,10 @@ pub fn publish_recovery_generation(
     expected_current: Option<&[u8; 32]>,
     index: &RecoveryReference,
     blocks: &[RecoveryReference],
+    max_references: u64,
+    max_declared_bytes: u64,
 ) -> Result<()> {
+    validate_budget(index.length, blocks, max_references, max_declared_bytes)?;
     let root = open(share_root, directory_flags(), Mode::empty())?;
     let metadata = directory(&root, ".sync")?;
     let recovery = directory(&metadata, "Recovery")?;
@@ -1027,7 +1051,15 @@ mod tests {
                 length: item.block.len() as u64,
                 digest: hex::decode(&item.digest).unwrap().try_into().unwrap(),
             };
-            publish_recovery_generation(root.path(), &id, expected_id.as_ref(), &index, &[block])
+            publish_recovery_generation(
+                root.path(),
+                &id,
+                expected_id.as_ref(),
+                &index,
+                &[block],
+                1,
+                64,
+            )
         };
         fs::write(blocks.join(&old.digest), &old.block)?;
         publish(old, None, old.index.as_bytes())?;
@@ -1072,10 +1104,50 @@ mod tests {
                 budget.references,
                 budget.bytes,
             );
+            let reference = RecoveryReference {
+                length: old.index.len() as u64,
+                digest: Sha256::digest(old.index.as_bytes()).into(),
+            };
+            let publication = publish_recovery_generation(
+                path,
+                &id,
+                Some(&id),
+                &reference,
+                &refs,
+                budget.references,
+                budget.bytes,
+            );
             if budget.valid {
                 result?;
+                publication?;
             } else {
                 let error = result.unwrap_err().to_string();
+                let publish_error = publication.unwrap_err().to_string();
+                assert!(
+                    publish_error.contains("budget")
+                        || publish_error.contains("excessive")
+                        || publish_error.contains("length"),
+                    "{publish_error}"
+                );
+                let candidate = hex::decode(&new.id)?.try_into().unwrap();
+                let error = publish_recovery_generation(
+                    root.path(),
+                    &candidate,
+                    Some(&id),
+                    &reference,
+                    &refs,
+                    budget.references,
+                    budget.bytes,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("budget")
+                        || error.contains("excessive")
+                        || error.contains("length"),
+                    "{error}"
+                );
+                assert_eq!(fs::read(&current)?, format!("{}\n", old.id).as_bytes());
                 assert!(
                     error.contains("budget")
                         || error.contains("excessive")

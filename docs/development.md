@@ -427,6 +427,8 @@ The portable recovery component tests exercise the selected index and the exact 
 
 The ADR 0003 recovery generation component test exercises immutable index staging and the real selector commit. It streams and verifies the new index, rechecks the expected selector immediately before publishing the final name, and does not overwrite an existing index; staging cannot change or repair a selected generation. It then verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
 
+Publication and selected-generation verification now share the same caller-supplied reference count and declared byte budgets (including the index and every repeated ciphertext reference). Both reject exhausted or malformed budgets before opening any recovery path; publication leaves the prior selector intact. The existing shared recovery budget vectors exercise both paths. These are component limits, not a protocol limit or an authentication of the inventory.
+
 The read-only recovery preflight binds the selected generation to the exact
 index bytes authenticated by the caller and verifies the caller's complete,
 ciphertext reference list. Caller-selected count and declared-byte limits (index plus every reference, including repeats) are checked before any filesystem access. It checks the selector before and after

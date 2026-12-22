@@ -200,6 +200,28 @@ def _require_current(recovery, expected):
         raise ValueError("Recovery selector changed")
 
 
+def _validate_budget(index_length, blocks, max_references, max_declared_bytes):
+    """Reject excessive references before opening any recovery path."""
+    if (type(max_references) is not int or type(max_declared_bytes) is not int or
+            not 0 <= max_references < 1 << 63 or not 0 <= max_declared_bytes < 1 << 63):
+        raise ValueError("Invalid recovery verification budget")
+    if type(blocks) is not tuple or len(blocks) > max_references:
+        raise ValueError("Invalid or excessive recovery references")
+    if type(index_length) is not int or not 0 <= index_length < 1 << 63:
+        raise ValueError("Invalid recovery object length")
+    remaining = max_declared_bytes - index_length
+    if remaining < 0:
+        raise ValueError("Recovery verification byte budget exhausted")
+    for block in blocks:
+        if type(block) is not tuple or len(block) != 2:
+            raise ValueError("Invalid recovery reference")
+        length, digest = block
+        _validate_reference(length, digest)
+        if length > remaining:
+            raise ValueError("Recovery verification byte budget exhausted")
+        remaining -= length
+
+
 def verify_selected_generation(
     share_root: Path,
     generation: bytes,
@@ -220,22 +242,7 @@ def verify_selected_generation(
         raise ValueError("Invalid recovery generation ID")
     if not isinstance(authenticated_index, bytes):
         raise ValueError("Invalid authenticated recovery index")
-    if (type(max_references) is not int or type(max_declared_bytes) is not int or
-            not 0 <= max_references < 1 << 63 or not 0 <= max_declared_bytes < 1 << 63):
-        raise ValueError("Invalid recovery verification budget")
-    if type(blocks) is not tuple or len(blocks) > max_references:
-        raise ValueError("Invalid or excessive recovery references")
-    remaining = max_declared_bytes - len(authenticated_index)
-    if remaining < 0:
-        raise ValueError("Recovery verification byte budget exhausted")
-    for block in blocks:
-        if type(block) is not tuple or len(block) != 2:
-            raise ValueError("Invalid recovery reference")
-        length, digest = block
-        _validate_reference(length, digest)
-        if length > remaining:
-            raise ValueError("Recovery verification byte budget exhausted")
-        remaining -= length
+    _validate_budget(len(authenticated_index), blocks, max_references, max_declared_bytes)
     index = (len(authenticated_index), sha256(authenticated_index).digest())
     _validate_reference(*index)
     with _recovery_directory(share_root) as (recovery, directory, _, _):
@@ -359,12 +366,15 @@ def publish_recovery_generation(
     generation: bytes,
     expected_current: bytes | None,
     index: tuple[int, bytes],
-    blocks: Sequence[tuple[int, bytes]],
+    blocks: tuple[tuple[int, bytes], ...],
+    *, max_references: int, max_declared_bytes: int,
 ) -> None:
     """Select a staged generation after verifying and syncing its files.
 
     The caller holds the exclusive share lock, checked freshness, and
-    authenticated the index and its complete, bounded reference list. This
+    authenticated the index and its complete reference tuple. Validate the same
+    caller-selected count and declared byte budgets as selected verification
+    before opening any path. This
     function does not authorize a snapshot or modify or prune its objects.
     If the final sync fails, the rename may already be visible; re-read CURRENT.
     """
@@ -373,7 +383,10 @@ def publish_recovery_generation(
         and (not isinstance(expected_current, bytes) or len(expected_current) != 32)
     ):
         raise ValueError("Invalid recovery generation ID")
+    if type(index) is not tuple or len(index) != 2:
+        raise ValueError("Invalid recovery reference")
     _validate_reference(*index)
+    _validate_budget(index[0], blocks, max_references, max_declared_bytes)
     with _recovery_directory(share_root) as (recovery, directory, metadata, root):
         _require_current(recovery, expected_current)
         staged = directory(generation.hex(), recovery)

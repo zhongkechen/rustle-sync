@@ -392,7 +392,8 @@ class RecoveryGenerationTests(unittest.TestCase):
                 publish_recovery_generation(
                     root, bytes.fromhex(item["id"]), bytes.fromhex(expected) if expected else None,
                     (len(raw), sha256(raw).digest()),
-                    [(len(item["block"]), bytes.fromhex(item["digest"]))],
+                    ((len(item["block"]), bytes.fromhex(item["digest"])),),
+                    max_references=1, max_declared_bytes=64,
                 )
 
             (blocks / old["digest"]).write_bytes(old["block"].encode("ascii"))
@@ -416,12 +417,23 @@ class RecoveryGenerationTests(unittest.TestCase):
                                                    old["index"].encode("ascii"), refs,
                                                    max_references=budget["references"],
                                                    max_declared_bytes=budget["bytes"])
+                    def publish_with_budget(path, candidate=old["id"]):
+                        raw = old["index"].encode("ascii")
+                        ident = bytes.fromhex(old["id"])
+                        publish_recovery_generation(path, bytes.fromhex(candidate), ident, (len(raw), sha256(raw).digest()), refs,
+                            max_references=budget["references"], max_declared_bytes=budget["bytes"])
                     if budget["valid"]:
                         verify(root)
+                        publish_with_budget(root)
                     else:
                         # Rejection must occur before touching even a missing root.
                         with self.assertRaisesRegex(ValueError, "budget|excessive|length"):
                             verify(root / "missing")
+                        with self.assertRaisesRegex(ValueError, "budget|excessive|length"):
+                            publish_with_budget(root / "missing")
+                        with self.assertRaisesRegex(ValueError, "budget|excessive|length"):
+                            publish_with_budget(root, new["id"])
+                        self.assertEqual(current.read_bytes(), (old["id"] + "\n").encode("ascii"))
             with self.assertRaisesRegex(ValueError, "selector changed"):
                 check_selected(new)
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
