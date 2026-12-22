@@ -192,7 +192,23 @@ class Folder:
             config = self.config
             if not config.selective:
                 return False
-            for path, entry in tree.entries.items():
+            if not config.selected:
+                return True
+
+            def candidates():
+                if self.key.enc_key is not None:
+                    # Preserve logical matching for encrypted remote paths.
+                    yield from tree.entries.items()
+                    return
+                prefixes = sorted(tuple(os.fsencode(name).split(b"/")) for name in config.selected)
+                covered = None
+                for prefix in prefixes:
+                    if covered is not None and prefix[:len(covered)] == covered:
+                        continue
+                    covered = prefix
+                    yield from tree.entries_under(prefix)
+
+            for path, entry in candidates():
                 main = entry[b"main"]
                 if main[b"state"] != 1 or not self.wanted(config, self.disk_path(path)):
                     continue

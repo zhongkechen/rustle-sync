@@ -2,7 +2,9 @@
 
 """Signed folder tree, path queries and version selection."""
 
+from bisect import bisect_left
 from collections import defaultdict
+from functools import cached_property
 from struct import pack
 
 from .codec import encode, sha
@@ -63,9 +65,27 @@ class Tree:
             payload = encode(entry[b"main"]) if sign_raw else self.leaves[path]
             verifier.verify(entry[b"sig"], payload)
 
+    @cached_property
+    def _ordered_paths(self):
+        return tuple(sorted(self.entries))
+
+    def entries_under(self, prefix):
+        """Iterate a component-aligned prefix in the immutable tree snapshot."""
+        paths = self._ordered_paths
+        for i in range(bisect_left(paths, prefix), len(paths)):
+            path = paths[i]
+            if path[:len(prefix)] != prefix:
+                break
+            yield path, self.entries[path]
+
     def availability(self):
+        return self._availability
+
+    @cached_property
+    def _availability(self):
         bits = bytearray()
-        for path, entry in sorted(self.entries.items()):
+        for path in self._ordered_paths:
+            entry = self.entries[path]
             main = entry[b"main"]
             available = main[b"state"] == 1 and entry.get(b"have", 0) == main.get(b"npieces", 0)
             partial = self.partials.get(path)
