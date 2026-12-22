@@ -195,8 +195,14 @@ class CLIWorkflowTests(DaemonTestCase):
         owner = daemon.add("ab")
         # The receiver accepts all user attributes, so absence of an unlisted
         # source attribute proves the publisher applied its own StreamsList.
+        # Register the empty directory first (also required by original peers),
+        # then prove the receiver has indexed the policy before publishing.
         (daemon.share / ".sync").mkdir(exist_ok=True)
-        (daemon.share / ".sync" / "StreamsList").write_text("user.*\n")
+        rules = daemon.share / ".sync" / "StreamsList"
+        rules.write_text("user.*\n")
+        policy_probe = daemon.share / "receiver-policy-probe.txt"
+        policy_probe.write_bytes(b"receiver policy readiness")
+        setxattr(policy_probe, "user.policy-probe", b"receiver policy active")
         source = self.root / "docs"
         (source / ".sync").mkdir(parents=True)
         (source / ".sync" / "StreamsList").write_text(
@@ -218,6 +224,10 @@ class CLIWorkflowTests(DaemonTestCase):
         key_file.write_text(owner["key"])
         key_file.chmod(0o600)
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+        daemon.control("share_rescan", id=owner["id"])
+        wait_for("receiver StreamsList policy to be indexed", 15,
+                 lambda: "receiver-policy-probe.txt/user.policy-probe" in self.run_cli(*peer, "list", "--all"))
+        self.assertEqual(rules.read_text(), "user.*\n")
         self.run_cli(*peer, "publish", source, "--remote-path", "attrs")
         received = daemon.share / "attrs" / "nested" / "note.txt"
         wait_for("published file bytes", 15,
@@ -256,6 +266,8 @@ class CLIWorkflowTests(DaemonTestCase):
         wait_for("single-file publication", 15,
                  lambda: plain.is_file() and plain.read_bytes() == note.read_bytes())
         self.assertNotIn("user.selected", listxattr(plain))
+        self.assertEqual(policy_probe.read_bytes(), b"receiver policy readiness")
+        self.assertEqual(getxattr(policy_probe, "user.policy-probe"), b"receiver policy active")
 
     @requires_version("v2", feature="sync")
     def test_cli_publish_never_transfers_managed_placeholders(self):
