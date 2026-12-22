@@ -169,6 +169,40 @@ class Folder:
         self.peers = {}
         self.peer_names = {}
         self.retired_peers = {}
+        self._peer_availability = {}
+
+    def availability_checkpoint(self, peer, root):
+        with self.lock:
+            checkpoint = self._peer_availability.get(peer)
+            if checkpoint is not None and checkpoint[0] == root:
+                return checkpoint[1:]
+            self._peer_availability.pop(peer, None)
+            return None, None
+
+    def remember_availability(self, peer, root, remote, settled):
+        with self.lock:
+            self._peer_availability.pop(peer, None)
+            if len(self._peer_availability) == 64:
+                del self._peer_availability[next(iter(self._peer_availability))]
+            self._peer_availability[peer] = (root, remote, settled)
+
+    def selective_idle(self, tree):
+        """A same-root checkpoint cannot hide a newly selected or missing file."""
+        with self.lock:
+            config = self.config
+            if not config.selective:
+                return False
+            for path, entry in tree.entries.items():
+                main = entry[b"main"]
+                if main[b"state"] != 1 or not self.wanted(config, self.disk_path(path)):
+                    continue
+                if main[b"type"] in (1, 5) and entry.get(b"have", 0) < main.get(b"npieces", 0):
+                    return False
+                record = self.records.get(path)
+                if (record is None or record.stamp is None or self.present is None
+                        or self.present.get(path) != record.stamp):
+                    return False
+            return True
 
     def remember_peer_name(self, peer_id, raw):
         if not isinstance(raw, bytes) or len(raw) > 256 or peer_id == self.peer_id.hex():

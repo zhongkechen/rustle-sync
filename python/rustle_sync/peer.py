@@ -530,13 +530,28 @@ def reconcile(session):
     if session.advanced is None:
         folder.remember_public(verifier.public_bytes_raw())
     session.channels[channel] = Channel(kind="state")
+    checkpoint_enabled = (folder.config.selective and isinstance(folder.key, StandardKey)
+                          and folder.key.kind in ("B", "E", "H"))
+    observed = None
+    peer = tunnel.remote_peer
     if root == session.tree.root:
         availability, _ = session.tree.availability()
-        tunnel.message(channel, {b"m": b"get_have_pieces", b"prev_hash": availability})
-        if tunnel.expect(channel, b"have_pieces")[b"hash"] == availability:
+        previous, settled = (folder.availability_checkpoint(peer, root) if checkpoint_enabled
+                             else (availability, None))
+        tunnel.message(channel, {b"m": b"get_have_pieces",
+                                 b"prev_hash": previous or bytes(folder.key.digest_size)})
+        remote_hash = tunnel.expect(channel, b"have_pieces")[b"hash"]
+        if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
+            observed = remote_hash
+        same_settled_state = observed is not None and observed == previous and settled == availability
+        if remote_hash == availability or (same_settled_state and folder.selective_idle(session.tree)):
             tunnel.mux(4, channel)
             session.channels.pop(channel, None)
+            if observed is not None:
+                folder.remember_availability(peer, root, observed, availability)
             return
+    elif checkpoint_enabled:
+        folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
     remote = remote_tree(
         tunnel, channel, verifier, root,
         hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
@@ -589,6 +604,9 @@ def reconcile(session):
     tunnel.mux(4, channel)
     tunnel.flush_compressed()
     session.channels.pop(channel, None)
+    if observed is not None and root == session.tree.root:
+        settled = session.tree.availability()[0] if not offers else None
+        folder.remember_availability(peer, root, observed, settled)
 
 
 def sync_peer_connection(

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, Permissions};
 use std::io::{self, Read, Write};
@@ -604,6 +604,13 @@ pub(super) struct PlaceholderState {
 // Bound peer metadata work per index critical section and SQLite transaction.
 const INDEX_IMPORT_BATCH: usize = 128;
 
+#[derive(Clone)]
+pub(crate) struct AvailabilityCheckpoint {
+    root: Vec<u8>,
+    pub(crate) remote: Vec<u8>,
+    pub(crate) settled: Option<Vec<u8>>,
+}
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -617,6 +624,7 @@ pub(crate) struct Folder {
     index: Mutex<Index>,
     stored: Option<StoredIndex>,
     tree_cache: Mutex<Option<CachedTree>>,
+    peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
     placeholder_state: Mutex<Option<PlaceholderState>>,
 }
 
@@ -666,6 +674,7 @@ impl Folder {
             index,
             stored: None,
             tree_cache: Mutex::new(None),
+            peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
         })
     }
@@ -693,6 +702,7 @@ impl Folder {
             index,
             stored: Some(stored),
             tree_cache: Mutex::new(None),
+            peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
         })
     }
@@ -1011,6 +1021,87 @@ impl Folder {
         } else {
             Ok(StreamRules::default())
         }
+    }
+
+    pub(crate) fn availability_checkpoint(
+        &self,
+        peer: PeerId,
+        root: &[u8],
+    ) -> Option<AvailabilityCheckpoint> {
+        let mut cache = self.peer_availability.lock().unwrap();
+        let i = cache.iter().position(|(id, _)| *id == peer)?;
+        if cache[i].1.root == root {
+            Some(cache[i].1.clone())
+        } else {
+            cache.remove(i);
+            None
+        }
+    }
+
+    pub(crate) fn remember_availability(
+        &self,
+        peer: PeerId,
+        root: Vec<u8>,
+        remote: Vec<u8>,
+        settled: Option<Vec<u8>>,
+    ) {
+        let mut cache = self.peer_availability.lock().unwrap();
+        cache.retain(|(id, _)| *id != peer);
+        if cache.len() == 64 {
+            cache.pop_front();
+        }
+        cache.push_back((
+            peer,
+            AvailabilityCheckpoint {
+                root,
+                remote,
+                settled,
+            },
+        ));
+    }
+
+    /// A same-root checkpoint cannot hide a newly selected or missing file.
+    pub(crate) fn selective_idle(&self, tree: &Tree) -> Result<bool> {
+        let index = self.index.lock().unwrap();
+        if !self.preferences().selective {
+            return Ok(false);
+        }
+        for (path, entry) in &tree.entries {
+            let main = entry.field("main")?;
+            if main.num("state")? != 1 {
+                continue;
+            }
+            let logical = self.key.logical(main)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            if !self.wanted(&index, &disk_path) {
+                continue;
+            }
+            let kind = logical.num("type")?;
+            if matches!(kind, 1 | 5)
+                && entry.number_or("have", 0)? < main.number_or("npieces", 0)?
+            {
+                return Ok(false);
+            }
+            if kind == 5 {
+                // Tree construction already checks local attribute availability.
+                continue;
+            }
+            let Some(record) = index.entries.get(path).filter(|item| item.stamp.is_some()) else {
+                return Ok(false);
+            };
+            let (parent, name) = match self.parent(&disk_path, false) {
+                Ok(value) => value,
+                Err(error) if missing_parent(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let Some(status) = parent.status(name)? else {
+                return Ok(false);
+            };
+            if !self.matches_observation(record, &parent, name, &status)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn tree(&self) -> Result<Arc<Tree>> {
