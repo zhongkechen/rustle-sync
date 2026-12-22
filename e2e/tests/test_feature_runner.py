@@ -284,6 +284,18 @@ os._exit(0)
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
 
+    def test_tunnel_compression_requires_the_rustle_profile(self):
+        compressed = "test_session_reports_and_resets_compressed_bytes"
+        uncompressed = "test_session_reports_and_resets_uncompressed_transfer"
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                diagnostics = self.list_cases("--profile", profile, "--feature", "diagnostics")
+                self.assertIn(uncompressed, diagnostics)
+                if profile in ("rustle", "all"):
+                    self.assertIn(compressed, diagnostics)
+                else:
+                    self.assertNotIn(compressed, diagnostics)
+
     def test_dht_peer_discovery_requires_the_rustle_profile(self):
         cases = {
             "test_daemon_discovers_peer_via_dht_sync_conf",

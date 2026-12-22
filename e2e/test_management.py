@@ -246,6 +246,29 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(node.http("GET", f"folders/{fid}/prefs")["searchlan"])
 
     @requires_version("v2", feature="diagnostics")
+    def test_session_reports_and_resets_uncompressed_transfer(self):
+        sender = self.start_node("uncompressed-stats-source")
+        self.assertFalse(sender.http("GET", "client/settings")["tunnel_compress_stream"])
+        receiver = self.start_node("uncompressed-stats-target", command=self.peer_cli_command)
+        owned = sender.add("ab")
+        followed = receiver.add("ab", owned["read_key"])
+        content = b"repeatable uncompressed counter fixture\n" * 12000
+        (sender.share / "compressible.bin").write_bytes(content)
+        receiver.connect(followed["id"], sender)
+        path = receiver.share / "compressible.bin"
+        wait_until(lambda: path.is_file() and path.read_bytes() == content, timeout=20)
+        receiver.stop()
+        wait_until(lambda: sender.http("GET", "client/session")["completed_tunnels"] > 0, timeout=15)
+        counters = sender.http("GET", "client/session")
+        self.assertEqual(counters["compressed_tx_raw_bytes"], 0)
+        self.assertEqual(counters["compressed_tx_wire_bytes"], 0)
+        reset = sender.http("POST", "client/session/reset", {})
+        self.assertEqual(reset["completed_tunnels"], 0)
+        self.assertEqual(sender.http("GET", "client/session")["completed_tunnels"], 0)
+
+    # The assisting peer must accept compressed tunnel frames. The baseline
+    # still exercises the same diagnostics API with an uncompressed tunnel.
+    @requires_version("rustle", feature="diagnostics")
     def test_session_reports_and_resets_compressed_bytes(self):
         sender = self.start_node("compression-stats-source", tunnel_compress_stream=True,
                                  tunnel_compress_delay_size=2048, tunnel_compress_delay_time=15000)
