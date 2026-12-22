@@ -433,6 +433,8 @@ The selective A/B history case checks an independently decoded, authorized signa
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
 
+For each imported share, explicit startup `shared_folders[].use_tracker` and `use_relay_server` values override the corresponding stopped-state per-share preferences (`sett.folder_defaults.use_tracker` and `sett.folder_defaults.use_relay`). Missing values remain disabled; the import does not infer vendor defaults or import external endpoints. The destination starts paused. Invalid explicit persisted values are rejected rather than silently dropped.
+
 ### Handoff checklist
 
 This is a manual deployment check for the exact builds you will deploy,
