@@ -239,6 +239,10 @@ def successor_plan_bases(
     if history.plan_interrupted_install(pending, previous_heads, current_heads,
                                         budget=budget) is not PlanAction.REPLACE:
         return None
+    return _classify_plan_bases(records, observations)
+
+
+def _classify_plan_bases(records, observations):
     if (type(records) is not tuple or type(observations) is not dict
             or len(records) > _MAX_PLAN_PATHS or len(observations) > len(records)):
         raise ValueError("invalid or oversized successor plan")
@@ -269,3 +273,81 @@ def successor_plan_bases(
         action, base = previous.successor_base(observations.get(path))
         result.append(SuccessorPath(path, previous, action, base))
     return tuple(result)
+
+
+@dataclass(frozen=True)
+class ReplacementPath:
+    path: bytes
+    previous: SuccessorPath | None
+    proposed: PathCheckpoint | None
+    ready: bool
+
+
+@dataclass(frozen=True)
+class ReplacementPlan:
+    pending: bytes
+    previous_heads: tuple[bytes, ...]
+    target: bytes
+    paths: tuple[ReplacementPath, ...]
+
+
+def prepare_successor_plan(
+    history: History, pending: bytes, previous_heads: tuple[bytes, ...],
+    current_heads: tuple[bytes, ...], records: tuple[tuple[bytes, PathCheckpoint], ...],
+    proposed: tuple[tuple[bytes, PathCheckpoint], ...],
+    observations: dict[bytes, Regular | str | None], *, budget: int = 100_000,
+) -> ReplacementPlan | None:
+    """Prepare a complete replacement candidate for a future atomic commit.
+
+    Proposed records must be planned operations built from the verified new
+    inventory and a trusted baseline, not from arbitrary current filesystem
+    contents. Retain omitted and blocked old records. Exposing a ready row
+    here never authorizes filesystem writes or committing a new applied ID.
+    """
+    if history.plan_interrupted_install(pending, previous_heads, current_heads,
+                                        budget=budget) is not PlanAction.REPLACE:
+        return None
+    if type(records) is not tuple or type(proposed) is not tuple or type(observations) is not dict:
+        raise ValueError("invalid replacement plan")
+    if len(records) > _MAX_PLAN_PATHS or len(proposed) > _MAX_PLAN_PATHS:
+        raise ValueError("oversized replacement plan")
+    if len(observations) > _MAX_PLAN_PATHS:
+        raise ValueError("oversized replacement observations")
+    # Use the same leaf constraints for both sets and their union.
+    for sequence in (records, proposed):
+        if any(type(row) is not tuple or len(row) != 2 or type(row[0]) is not bytes
+               for row in sequence):
+            raise ValueError("invalid replacement path record")
+    old = dict(records)
+    new = dict(proposed)
+    if len(old) != len(records) or len(new) != len(proposed):
+        raise ValueError("duplicate replacement path")
+    paths = old.keys() | new.keys()
+    if len(paths) > _MAX_PLAN_PATHS or not observations.keys() <= paths:
+        raise ValueError("invalid replacement paths or observations")
+    if any(type(path) is not bytes or not 0 < len(path) < 4096 or b"\0" in path
+           or len(path.split(b"/")) > 256
+           or any(piece in (b"", b".", b"..") for piece in path.split(b"/"))
+           for path in paths):
+        raise ValueError("invalid replacement path")
+    if sum(map(len, paths)) > _MAX_PLAN_PATH_BYTES:
+        raise ValueError("oversized replacement path bytes")
+    for path in paths:
+        parts = path.split(b"/")
+        if any(b"/".join(parts[:i]) in paths for i in range(1, len(parts))):
+            raise ValueError("overlapping replacement paths")
+    if any(not isinstance(row, PathCheckpoint) or row.phase != "planned"
+           for row in new.values()):
+        raise ValueError("replacement operation must be planned")
+    classified = _classify_plan_bases(records, {k: v for k, v in observations.items() if k in old})
+    previous = {row.path: row for row in classified}
+    result = []
+    for path in sorted(paths):
+        prior = previous.get(path)
+        requested = new.get(path)
+        # Old paths must use their recorded base, not the proposal's choice
+        # or a fresh observation of a recreated file.
+        base = prior.base if prior is not None else observations.get(path)
+        ready = requested is not None and _known_observation(base) and base == requested.before
+        result.append(ReplacementPath(path, prior, requested, ready))
+    return ReplacementPlan(pending, previous_heads, current_heads[0], tuple(result))

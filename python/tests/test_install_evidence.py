@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 from rustle_sync.install_evidence import (ABSENT, PathCheckpoint, RecoveryAction,
                                          observe_regular_leaf, observe_regular_path,
-                                         reconcile_observed_path, successor_plan_bases)
+                                         reconcile_observed_path, successor_plan_bases,
+                                         prepare_successor_plan)
 from rustle_sync.snapshot_history import Header, History, PathAction, origin
 
 
@@ -58,6 +59,11 @@ class InstallEvidenceTests(unittest.TestCase):
                 self.assertEqual(unknown[2].action, RecoveryAction.BLOCK)
                 self.assertEqual(unknown[2].previous, untouched)
                 self.assertIsNone(unknown[2].base)
+                restore = ((b"x", PathCheckpoint("replace", next_digest, ABSENT, "planned")),)
+                restored = prepare_successor_plan(history, b, (b,), (c,), records, restore, observations)
+                self.assertTrue(restored.paths[1].ready)
+                self.assertEqual(restored.paths[1].previous.previous, deleted)
+                self.assertFalse(restored.paths[2].ready)  # omitted unfinished operation
                 (root / "x").write_bytes(b"recreated")
                 observations[b"x"] = observe(b"x")
                 result = successor_plan_bases(history, b, tuple(sorted((c, d))), (m,), records, observations)
@@ -65,6 +71,42 @@ class InstallEvidenceTests(unittest.TestCase):
                 self.assertIsNone(result[1].base)
                 self.assertEqual(result[1].previous, deleted)
                 self.assertEqual(result[0].previous, blocked)
+                # A matching proposed before value cannot turn a recreated
+                # deletion or an unrecorded matching result into a ready path.
+                new_file = PathCheckpoint("replace", next_digest, ABSENT, "planned")
+                proposed = (
+                    (b"x", PathCheckpoint("delete", None, observations[b"x"], "planned")),
+                    (b"y", untouched),
+                    (b"z", PathCheckpoint("delete", None, observations[b"z"], "planned")),
+                    (b"new", new_file),
+                )
+                all_observations = {**observations, b"new": observe(b"new")}
+                replacement = prepare_successor_plan(history, b, (b,), (c,), records,
+                                                      proposed, all_observations)
+                self.assertEqual((replacement.pending, replacement.previous_heads, replacement.target),
+                                 (b, (b,), c))
+                replacement = replacement.paths
+                self.assertEqual([(row.path, row.ready) for row in replacement],
+                                 [(b"blocked", False), (b"new", True), (b"x", False),
+                                  (b"y", True), (b"z", False)])
+                self.assertEqual(replacement[0].previous.previous, blocked)
+                self.assertIsNone(replacement[0].proposed)
+                self.assertEqual(replacement[2].previous.previous, deleted)
+                self.assertEqual(replacement[3].proposed, untouched)
+                self.assertIsNone(prepare_successor_plan(history, b, (b,), (d,), records,
+                                                         proposed, all_observations))
+                for invalid in (proposed + ((b"blocked/child", new_file),),
+                                proposed + ((b"y", untouched),),
+                                proposed + ((b"other", deleted),)):
+                    with self.assertRaises(ValueError):
+                        prepare_successor_plan(history, b, (b,), (c,), records, invalid,
+                                               all_observations)
+                (root / "new").write_bytes(b"local")
+                all_observations[b"new"] = observe(b"new")
+                result = prepare_successor_plan(history, b, (b,), (c,), records,
+                                                proposed, all_observations)
+                self.assertFalse(result.paths[1].ready)
+                self.assertEqual((root / "new").read_bytes(), b"local")
                 self.assertEqual((root / "x").read_bytes(), b"recreated")
                 self.assertEqual((root / "y").read_bytes(), b"old")
                 for invalid_records, invalid_obs in (
