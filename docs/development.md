@@ -124,6 +124,16 @@ uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
 
+The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
+requires an authenticated online IPv6 TCP peer and exact file bytes, and
+excludes known hosts, DHT, Tracker and Relay. Both backends attempt group
+multicast and, on explicitly selected loopback only, unicast to `::1` even
+when a multicast send succeeds. A successful send does not prove group
+delivery, and reused unicast sockets may deliver to only one listener;
+either peer can initiate the authenticated bidirectional session. Verbose
+logging distinguishes an unavailable path from a send accepted by the OS,
+without claiming delivery or symmetric discovery.
+
 For outbound ordinary A/B TCP connections initiated from
 a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
 2–15 selects TLS 1.2 DHE-PSK AES-GCM. The local ID does not select the

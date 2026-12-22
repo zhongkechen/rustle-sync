@@ -180,6 +180,7 @@ impl Lan {
         port: Option<u16>,
         group: Option<Ipv6Addr>,
         interface: Option<&str>,
+        verbose: bool,
     ) -> Result<Option<Self>> {
         let port = port.unwrap_or(PORT);
         let group = group.unwrap_or("ff08::f:5f:1c:6f".parse().expect("IPv6 LAN group"));
@@ -202,11 +203,15 @@ impl Lan {
         sockopt::set_ipv6_multicast_hops(&rx, 3)?;
         let mut targets = Vec::new();
         for (index, loopback) in interfaces {
-            if rx.join_multicast_v6(&group, index).is_ok() {
-                targets.push((
+            match rx.join_multicast_v6(&group, index) {
+                Ok(()) => targets.push((
                     SocketAddr::V6(SocketAddrV6::new(group, port, 0, index)),
                     Some(index),
-                ));
+                )),
+                Err(error) if verbose => {
+                    eprintln!("IPv6 LAN multicast join unavailable on if={index}: {error}")
+                }
+                Err(_) => {}
             }
             if loopback {
                 targets.push((SocketAddr::from((Ipv6Addr::LOCALHOST, port)), None));
@@ -229,9 +234,11 @@ impl Lan {
         shares: impl Fn() -> Vec<Vec<u8>>,
         discovered: impl Fn(&[u8], SocketAddr, PeerId),
         running: impl Fn() -> bool,
+        verbose: bool,
     ) -> Result<()> {
         let mut next_announce = Instant::now();
         let mut recent = HashMap::new();
+        let mut reported = BTreeSet::new();
         let mut packet = [0; 2048];
         while running() {
             if Instant::now() >= next_announce {
@@ -244,10 +251,28 @@ impl Lan {
                     ]);
                     let datagram = [PREFIX, &encode(&announcement)].concat();
                     for &(target, multicast_if) in &self.targets {
-                        if let Some(index) = multicast_if {
-                            let _ = sockopt::set_ipv6_multicast_if(&self.tx, index);
+                        let result = (|| -> io::Result<usize> {
+                            if let Some(index) = multicast_if {
+                                sockopt::set_ipv6_multicast_if(&self.tx, index)?;
+                            }
+                            self.tx.send_to(&datagram, target)
+                        })();
+                        if verbose && target.is_ipv6() && reported.insert((target, result.is_ok()))
+                        {
+                            let kind = if target.ip().is_multicast() {
+                                "multicast"
+                            } else {
+                                "loopback unicast fallback"
+                            };
+                            match result {
+                                Ok(_) => eprintln!(
+                                    "IPv6 LAN {kind} send accepted (delivery unconfirmed)"
+                                ),
+                                Err(error) => {
+                                    eprintln!("IPv6 LAN {kind} send unavailable: {error}")
+                                }
+                            }
                         }
-                        let _ = self.tx.send_to(&datagram, target);
                     }
                 }
                 next_announce = Instant::now() + ANNOUNCE;

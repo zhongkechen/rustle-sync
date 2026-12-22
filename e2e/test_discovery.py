@@ -3,6 +3,7 @@
 """LAN, Tracker and DHT discovery workflows."""
 
 import hashlib
+from ipaddress import IPv6Address
 import base64
 import ssl
 import time
@@ -22,6 +23,8 @@ from lan_handshake_peer import run_listener
 
 
 class DiscoveryTests(DaemonTestCase):
+    port_pairs = 4
+
     def check_advanced_discovery(self, owner, member, *, tracker):
         prefs = {"searchlan": not tracker, "usetracker": tracker}
         owner_id = owner.control("advanced_create", path=str(owner.share), **prefs)["id"]
@@ -111,16 +114,67 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_peer_on_ipv6_loopback(self):
-        lan_port = allocate_lan_port(self.command, self.peer_cli_command, host="::1")
-        config = {"lan_discovery": True, "lan_discovery_mode": 1, "bind_interface": "lo", "lan_port": lan_port}
-        sender = self.start_node("ip6-python", command=self.peer_cli_command, listen_host="::1", **config)
-        receiver = self.start_node("ip6-target", listen_host="::1", **config)
-        content = b"learned via IPv6 only"
-        folder = sender.control("share_create", path=str(sender.share), version=2, searchlan=True)
-        (sender.share / "ip6.txt").write_bytes(content)
-        receiver.http("POST", "folders", {"path": str(receiver.share), "force": True, "secret": folder["rosecret"], "searchlan": True})
-        received = receiver.share / "ip6.txt"
-        wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
+        prefs = {"searchlan": True, "searchdht": False, "usetracker": False, "relay": False}
+        for reverse in (False, True):
+            with self.subTest(receiver_first=reverse):
+                lan_port = allocate_lan_port(self.command, self.peer_cli_command, host="::1")
+                config = {"lan_discovery": True, "lan_discovery_mode": 1,
+                          "bind_interface": "lo", "lan_port": lan_port,
+                          "enable_dht": False, "enable_utp": False,
+                          "tunnel_protocols": ["tcp"]}
+                sender = self.make_node(f"ip6-source-{int(reverse)}", command=self.peer_cli_command,
+                                        listen_host="::1", **config)
+                receiver = self.make_node(f"ip6-target-{int(reverse)}", listen_host="::1", **config)
+                try:
+                    for node in ((receiver, sender) if reverse else (sender, receiver)):
+                        node.start(10)
+                    content = b"learned via IPv6 only"
+                    folder = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+                    (sender.share / "ip6.txt").write_bytes(content)
+                    joined = receiver.http("POST", "folders", {
+                        "path": str(receiver.share), "force": True, "secret": folder["rosecret"], **prefs,
+                    })
+                    route = f"folders/{joined['id']}"
+                    self.assertEqual(receiver.http("GET", route + "/knownhosts")["knownhosts"], [])
+                    received = receiver.share / "ip6.txt"
+
+                    def ipv6_session():
+                        for peer in receiver.http("GET", route + "/peers")["peers"]:
+                            if not peer.get("online") or peer.get("transport") != "tcp" or peer.get("discovered"):
+                                continue
+                            address = peer.get("address") or ""
+                            host, port = address, None
+                            if address.startswith("["):
+                                host, sep, port = address[1:].partition("]:")
+                                if not sep or not port.isdecimal():
+                                    continue
+                            try:
+                                parsed = IPv6Address(host)
+                            except ValueError:
+                                continue
+                            if parsed.ipv4_mapped is None:
+                                direction = ("target initiated" if port == str(sender.peer_port)
+                                             else "peer initiated" if port else "not reported")
+                                return direction
+                        return None
+
+                    direction = None
+
+                    def complete():
+                        nonlocal direction
+                        if not received.is_file() or received.read_bytes() != content:
+                            return False
+                        direction = ipv6_session()
+                        return direction is not None
+
+                    wait_for("exact file and authenticated IPv6 LAN-discovered TCP peer", 20, complete)
+                    self.assertEqual(receiver.http("GET", route + "/knownhosts")["knownhosts"], [])
+                    progress(f"IPv6 LAN-only evidence: receiver_first={reverse}; TCP IPv6; "
+                             f"connection direction={direction}; exact bytes; "
+                             "multicast vs loopback fallback is not inferred from TCP")
+                finally:
+                    receiver.stop()
+                    sender.stop()
 
     @requires_version("v2", feature="transport")
     def test_daemon_syncs_peer_over_utp_only(self):

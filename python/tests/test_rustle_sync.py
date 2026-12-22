@@ -1150,6 +1150,48 @@ class LanAndMultiSourceTests(unittest.TestCase):
         self.assertEqual(lan.resolve_bind_interface("127.0.0.1"), socket.inet_aton("127.0.0.1"))
         self.assertEqual(lan.resolve_bind_interface("lo"), socket.inet_aton("127.0.0.1"))
 
+    def test_ipv6_loopback_unicast_fallback_independent_of_multicast_send_result(self):
+        import errno
+
+        group, port, index = lan.GROUP6, 3838, 1
+        multicast = (group, port, 0, index)
+        unicast = ("::1", port)
+        payload = b"fixture"
+        for failure in (None, OSError(errno.ENETUNREACH, "multicast unavailable")):
+            with self.subTest(multicast_error=failure is not None):
+                sock = Mock()
+                sock.sendto.side_effect = (failure or len(payload), len(payload))
+                reported = set()
+                lan._announce_ipv6(sock, group, port, [(index, True, True)], payload, reported)
+                self.assertEqual([call.args[1] for call in sock.sendto.call_args_list],
+                                 [multicast, unicast])
+                self.assertEqual(reported, {(multicast, failure is None), (unicast, True)})
+
+        # Only explicit loopback gets the unicast path. A non-loopback
+        # multicast failure must not redirect an announcement to localhost.
+        sock = Mock()
+        sock.sendto.side_effect = OSError(errno.ENETUNREACH, "multicast unavailable")
+        lan._announce_ipv6(sock, group, port, [(index, False, True)], payload, set())
+        sock.sendto.assert_called_once_with(payload, multicast)
+
+    def test_ipv6_loopback_fallback_remains_available_if_join_fails(self):
+        import errno
+
+        def setsockopt(level, option, value):
+            if option == socket.IPV6_JOIN_GROUP:
+                raise OSError(errno.ENETUNREACH, "join unavailable")
+
+        sock = Mock()
+        sock.setsockopt.side_effect = setsockopt
+        with patch.object(lan, "interfaces6", return_value=[("::1", 1)]), \
+                patch.object(socket, "socket", return_value=sock), patch.object(socket, "has_ipv6", True):
+            opened, interfaces = lan._open_ipv6_lan_socket(3838, lan.GROUP6, "lo", True)
+        self.assertIs(opened, sock)
+        self.assertEqual(interfaces, [(1, True, False)])
+        lan._announce_ipv6(sock, lan.GROUP6, 3838, interfaces, b"fixture", set())
+        sock.sendto.assert_called_once_with(b"fixture", ("::1", 3838))
+        sock.close.assert_not_called()
+
     def test_piece_cache_claim_release_and_bad_peer_exclusion(self):
         data = b"A" * PIECE_SIZE + b"B" * PIECE_SIZE + b"tail"
         entry, _ = signed_file(data)
