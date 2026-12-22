@@ -728,7 +728,7 @@ impl Session {
                     self.availability_requests.push(previous.bytes()?.to_vec());
                     let mut result = dict([
                         ("m", bytes(b"have_pieces")),
-                        ("hash", bytes(&hash)),
+                        ("hash", bytes(hash)),
                         ("prev_hash", previous.clone()),
                     ]);
                     if !bits.is_empty() && previous.bytes()? != hash {
@@ -944,7 +944,7 @@ impl Session {
 
     fn reconcile_inner(&mut self) -> Result<()> {
         self.check_active()?;
-        self.folder.scan()?;
+        self.folder.scan_for_reconcile()?;
         let tree = self.state_tree()?;
         let (channel, public, root) = self.open_state(tree.root())?;
         let checkpoint_enabled = self.folder.preferences().selective
@@ -964,7 +964,7 @@ impl Session {
                     |state| state.remote.clone(),
                 )
             } else {
-                hash.clone()
+                hash.to_vec()
             };
             self.tunnel.message(
                 channel,
@@ -980,14 +980,14 @@ impl Session {
             }
             let same_settled_state = observed.is_some()
                 && checkpoint.as_ref().is_some_and(|state| {
-                    state.remote == remote_hash && state.settled.as_deref() == Some(hash.as_slice())
+                    state.remote == remote_hash && state.settled.as_deref() == Some(hash)
                 });
             if remote_hash == hash || (same_settled_state && self.folder.selective_idle(&tree)?) {
                 self.close(channel)?;
                 self.apply_offers()?;
                 if let Some(observed) = observed {
                     self.folder
-                        .remember_availability(peer, root, observed, Some(hash));
+                        .remember_availability(peer, root, observed, Some(hash.to_vec()));
                 }
                 return Ok(());
             }
@@ -1020,7 +1020,7 @@ impl Session {
         self.send_offers(channel, local.root(), &offers, pending)?;
         if let Some(observed) = observed.filter(|_| root == local.root()) {
             let settled = if offers.is_empty() {
-                Some(local.availability(&self.folder.key)?.0)
+                Some(local.availability(&self.folder.key)?.0.to_vec())
             } else {
                 None
             };
@@ -1678,7 +1678,7 @@ mod tests {
         assert!(full.entries.values().any(|entry| {
             entry.field("main").and_then(|main| main.num("state")).ok() == Some(2)
         }));
-        let remote_hash = full.availability(&owner.key)?.0;
+        let remote_hash = full.availability(&owner.key)?.0.to_vec();
         let receiver = Arc::new(Folder::new(
             dest.clone(),
             read,
@@ -1723,7 +1723,7 @@ mod tests {
         assert!(!dest.join("live.txt").exists());
         assert_eq!(round([3; 20], true)?, (1, vec![vec![0; 20]]));
 
-        let idle_hash = receiver.tree()?.availability(&receiver.key)?.0;
+        let idle_hash = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
         assert_ne!(remote_hash, idle_hash);
         assert_eq!(round([2; 20], false)?, (0, vec![remote_hash.clone()]));
         assert_eq!(round([2; 20], true)?, (1, vec![idle_hash]));

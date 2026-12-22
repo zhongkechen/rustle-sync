@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -489,6 +489,7 @@ pub(crate) struct Tree {
     root: Node,
     digest_size: usize,
     partials: BTreeMap<RelativePath, Vec<bool>>,
+    availability: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Tree {
@@ -507,6 +508,7 @@ impl Tree {
             root,
             digest_size: key.digest_size(),
             partials: BTreeMap::new(),
+            availability: OnceLock::new(),
         })
     }
 
@@ -538,7 +540,26 @@ impl Tree {
         ])
     }
 
-    pub(crate) fn availability(&self, key: &ShareKey) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn entries_under<'a>(
+        &'a self,
+        prefix: &'a RelativePath,
+    ) -> impl Iterator<Item = (&'a RelativePath, &'a Value)> {
+        self.entries
+            .range(prefix.clone()..)
+            .take_while(move |(path, _)| path.starts_with(prefix))
+    }
+
+    pub(crate) fn availability(&self, key: &ShareKey) -> Result<(&[u8], &[u8])> {
+        ensure!(
+            key.digest_size() == self.digest_size,
+            "tree hash algorithm mismatch"
+        );
+        // A Tree is a snapshot: its entries and partial bitmaps are finalized
+        // before publication. Folder::tree invalidates the snapshot when its
+        // index or observations change, including evictions and read-only edits.
+        if let Some((digest, bits)) = self.availability.get() {
+            return Ok((digest, bits));
+        }
         let mut bits = Vec::with_capacity(self.entries.len());
         for (path, entry) in &self.entries {
             let main = entry.field("main")?;
@@ -563,6 +584,7 @@ impl Tree {
         } else {
             key.hash(&[self.root(), &bits].concat())
         };
+        let (digest, bits) = self.availability.get_or_init(|| (digest, bits));
         Ok((digest, bits))
     }
 }
@@ -881,6 +903,19 @@ impl Folder {
         self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
     }
 
+    /// A read-only peer poll only needs index-driven marker updates. The
+    /// ordinary scan (background, watcher or explicit rescan) still performs
+    /// a full repair regardless of generation for removed/colliding markers.
+    pub(crate) fn scan_for_reconcile(&self) -> Result<()> {
+        if self.key.can_write() {
+            self.scan()
+        } else if self.running() {
+            self.refresh_markers_if_needed()
+        } else {
+            Ok(())
+        }
+    }
+
     fn scan_with_attribute_query(
         &self,
         query: impl Fn(&File, &OsStr) -> rustix::io::Result<usize>,
@@ -1066,7 +1101,35 @@ impl Folder {
         if !self.preferences().selective {
             return Ok(false);
         }
-        for (path, entry) in &tree.entries {
+        if index.selected.is_empty() {
+            return Ok(true);
+        }
+        // Plain wire paths are the logical byte paths. Every wanted path
+        // must descend from a selected prefix; limit the search to their
+        // ordered map ranges. Keep the existing logical scan for encrypted
+        // paths, rather than depending on canonical re-encryption of remote
+        // path names.
+        let candidates: Box<dyn Iterator<Item = (&RelativePath, &Value)>> =
+            if self.key.encryption.is_none() {
+                let mut covered: Option<&RelativePath> = None;
+                Box::new(
+                    index
+                        .selected
+                        .iter()
+                        .filter(move |prefix| {
+                            let prefix = *prefix;
+                            if covered.is_some_and(|prior| prefix.starts_with(prior)) {
+                                return false;
+                            }
+                            covered = Some(prefix);
+                            true
+                        })
+                        .flat_map(|prefix| tree.entries_under(prefix)),
+                )
+            } else {
+                Box::new(tree.entries.iter())
+            };
+        for (path, entry) in candidates {
             let main = entry.field("main")?;
             if main.num("state")? != 1 {
                 continue;
@@ -2928,6 +2991,70 @@ mod version_order_tests {
     }
 
     #[test]
+    fn selective_idle_uses_cached_availability_and_selected_ranges() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let owner = ShareKey::generate(Some(2), None)?;
+        let reader = ShareKey::parse(&owner.read_key())?;
+        let folder = Folder::new(
+            root,
+            reader,
+            temp.path().join("index"),
+            [3; 20],
+            false,
+            Preferences {
+                selective: true,
+                ..Default::default()
+            },
+        )?;
+        // Model the reported idle workload: many tombstones outside the
+        // selected subtree. Tree availability hashes exactly the same bytes.
+        let mut entries = BTreeMap::new();
+        for n in 0..20_000 {
+            let path = vec![format!("old-{n:05}").into_bytes()];
+            let entry = dict([("main", dict([("state", int(2))]))]);
+            entries.insert(path, entry);
+        }
+        let live = vec![b"selected".to_vec(), b"missing".to_vec()];
+        entries.insert(
+            live.clone(),
+            dict([(
+                "main",
+                dict([
+                    ("state", int(1)),
+                    ("type", int(1)),
+                    ("path", path_value(&live)),
+                    ("npieces", int(1)),
+                ]),
+            )]),
+        );
+        let tree = Tree::new(entries, &owner)?;
+        let (hash, bits) = tree.availability(&owner)?;
+        assert_eq!(bits, vec![2; 20_001]);
+        assert_eq!(hash, owner.hash(&[tree.root(), bits].concat()));
+        let (repeat_hash, repeat_bits) = tree.availability(&owner)?;
+        assert!(std::ptr::eq(hash, repeat_hash));
+        assert!(std::ptr::eq(bits, repeat_bits));
+        let selected = vec![b"selected".to_vec()];
+        assert_eq!(tree.entries_under(&selected).count(), 1);
+        assert!(folder.selective_idle(&tree)?);
+        {
+            let mut index = folder.index.lock().unwrap();
+            index.selected.insert(selected.clone());
+        }
+        assert!(!folder.selective_idle(&tree)?);
+        {
+            let mut index = folder.index.lock().unwrap();
+            index.excluded.insert(selected);
+        }
+        assert!(folder.selective_idle(&tree)?);
+        folder.index.lock().unwrap().selected.insert(live);
+        assert!(!folder.selective_idle(&tree)?);
+        Ok(())
+    }
+
+    #[test]
     fn index_unselected_batch_reconciles_markers_on_unchanged_scans() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("share");
@@ -2964,7 +3091,7 @@ mod version_order_tests {
         fs::remove_file(&marker)?;
         // An event/peer refresh may skip the unchanged index; a normal scan
         // must still check the local filesystem.
-        folder.refresh_markers_if_needed()?;
+        folder.scan_for_reconcile()?;
         assert!(!marker.exists());
         folder.scan()?;
         assert_eq!(fs::read(&marker)?, contents);
