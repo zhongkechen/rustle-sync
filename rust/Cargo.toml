@@ -4,7 +4,8 @@ version = "0.5.0-alpha.1"
 edition = "2021"
 license = "MPL-2.0"
 description = "Native Rustle Sync peer-to-peer synchronization daemon"
-homepage = "https://pypi.org/project/rustle-sync/"
+homepage = "https://github.com/zhongkechen/rustle-sync"
+repository = "https://github.com/zhongkechen/rustle-sync"
 readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets/**"]
 

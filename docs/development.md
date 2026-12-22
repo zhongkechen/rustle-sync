@@ -528,10 +528,31 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
       installation separately, then resume with the other daemon. A historical
       export must leave the live checkpoint and files untouched.
 
-## Publish to PyPI
+## Release versions and publishing
 
 Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `pypi.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
 
-Use **Actions → PyPI → Run workflow** to build and check packages without uploading. To publish, create a stable GitHub Release at the intended commit, with a tag matching the package version in `python/pyproject.toml` (for example, `v0.1.0`). The workflow publishes only after the full test suite and distribution checks pass. A prerelease, an ordinary push, or a manual workflow run won't upload to PyPI.
+Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.1` maps to `0.5.0-alpha.1` and `0.5.0a1`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
+
+The shared release gate checks all three source versions, the tag/ref and the GitHub prerelease flag and runs both existing Python and Rust CI workflows on the exact release commit, including Rust formatting and mixed-implementation E2E tests. A failed check blocks every release publishing job; a release is not rolled back if another distribution job fails after a successful publication.
+
+| Channel | Stable release | Prerelease |
+| --- | --- | --- |
+| PyPI | Publishes to PyPI | Publishes to PyPI (opt in with `pip install --pre rustle-sync` or an exact version) |
+| crates.io | Publishes crate | Publishes prerelease crate (opt in to the prerelease version) |
+| GHCR | Publishes SemVer-tagged Python and Rust images | Publishes SemVer-tagged Python and Rust images |
+| GitHub Release | Attaches verified macOS Apple Silicon DMG and checksum | Attaches verified macOS Apple Silicon DMG and checksum |
+
+Rust on Linux remains the alpha deployment focus; prerelease packages do not imply stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
+
+Before a release, verify the proposed event locally without creating a tag or uploading:
+
+```bash
+python3 packaging/check_release_version.py
+python3 packaging/check_release_version.py --tag v0.5.0-alpha.1 --ref refs/tags/v0.5.0-alpha.1 --prerelease true
+python3 -m unittest discover -s e2e/tests -p test_release_version.py
+```
+
+For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (full CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (full CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
 
 [Back to the documentation index](../README.md#more-documentation)
