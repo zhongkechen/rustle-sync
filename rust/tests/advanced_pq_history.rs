@@ -463,3 +463,67 @@ fn shared_closed_head_review_vectors() {
         assert_eq!(actual, expected, "{name}");
     }
 }
+
+#[test]
+fn shared_draft_enrollment_binding_vectors() {
+    use rustle_sync::advanced_pq_invitation::{enrollment_decision_statement, EnrollmentBinding};
+    use std::collections::HashSet;
+    type Case = (
+        String,
+        bool,
+        String,
+        u8,
+        u8,
+        u8,
+        u8,
+        Option<u8>,
+        Option<u8>,
+        usize,
+        String,
+    );
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../resources/vectors/adr0005-enrollment-binding-draft.json"
+    ))
+    .unwrap();
+    let mut statements = HashSet::new();
+    for (name, approve, suite, share, invite, ed, pq, file_ed, file_pq, length, digest) in cases {
+        let file_ed = file_ed.map(|n| [n; 32]);
+        let file_pq = file_pq.map(|n| [n; 1952]);
+        let mut binding = EnrollmentBinding {
+            suite: suite.as_bytes(),
+            share_id: &[share; 32],
+            invitation_id: &[invite; 32],
+            access_ed25519: &[ed; 32],
+            access_ml_dsa_65: &[pq; 1952],
+            file_keys: file_ed
+                .as_ref()
+                .zip(file_pq.as_ref())
+                .map(|(ed, pq)| (&ed[..], &pq[..])),
+        };
+        let statement = enrollment_decision_statement(&binding, approve).unwrap();
+        assert_eq!(statement.len(), length, "{name}");
+        assert_eq!(
+            hex::encode(openssl::sha::sha256(&statement)),
+            digest,
+            "{name}"
+        );
+        assert!(statements.insert(statement), "{name}");
+        binding.file_keys = Some((&[0; 32], &[0; 1951]));
+        assert!(enrollment_decision_statement(&binding, approve).is_err());
+        binding.file_keys = None;
+        binding.access_ml_dsa_65 = &[0; 1951];
+        assert!(enrollment_decision_statement(&binding, approve).is_err());
+        binding.access_ml_dsa_65 = &[0; 1952];
+        binding.access_ed25519 = &[0; 33];
+        assert!(enrollment_decision_statement(&binding, approve).is_err());
+        binding.access_ed25519 = &[0; 32];
+        binding.invitation_id = &[0; 65];
+        assert!(enrollment_decision_statement(&binding, approve).is_err());
+        binding.invitation_id = &[0; 32];
+        binding.share_id = &[0; 31];
+        assert!(enrollment_decision_statement(&binding, approve).is_err());
+        binding.share_id = &[0; 32];
+        binding.suite = b"";
+        assert!(enrollment_decision_statement(&binding, approve).is_err());
+    }
+}

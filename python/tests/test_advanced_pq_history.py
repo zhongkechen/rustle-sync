@@ -246,3 +246,28 @@ class ClosedHeadReviewTests(unittest.TestCase):
                     graph, max_nodes, max_edges,
                 )
                 self.assertEqual(result.value, expected)
+
+
+class EnrollmentBindingTests(unittest.TestCase):
+    def test_shared_draft_binding_vectors(self):
+        from hashlib import sha256
+        from rustle_sync.advanced_pq_invitation import enrollment_decision_statement
+
+        vectors = Path(__file__).resolve().parents[2] / "resources/vectors/adr0005-enrollment-binding-draft.json"
+        statements = set()
+        for name, approve, suite, share, invite, ed, pq, file_ed, file_pq, length, digest in json.loads(vectors.read_text()):
+            with self.subTest(name=name):
+                args = dict(approve=approve, suite=suite.encode(), share_id=bytes([share]) * 32,
+                            invitation_id=bytes([invite]) * 32, access_ed25519=bytes([ed]) * 32,
+                            access_ml_dsa_65=bytes([pq]) * 1952,
+                            file_ed25519=None if file_ed is None else bytes([file_ed]) * 32,
+                            file_ml_dsa_65=None if file_pq is None else bytes([file_pq]) * 1952)
+                statement = enrollment_decision_statement(**args)
+                self.assertEqual((len(statement), sha256(statement).hexdigest()), (length, digest))
+                self.assertNotIn(statement, statements)
+                statements.add(statement)
+                for bad in (dict(suite=b""), dict(share_id=bytes(31)), dict(invitation_id=bytes(65)),
+                            dict(access_ed25519=bytes(33)), dict(access_ml_dsa_65=bytes(1951)),
+                            dict(file_ed25519=bytes(32), file_ml_dsa_65=None)):
+                    with self.assertRaises(ValueError):
+                        enrollment_decision_statement(**(args | bad))

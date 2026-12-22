@@ -149,3 +149,59 @@ pub fn stage_verified_record(
         rusqlite::params![replacement, folder, expected],
     )? == 1)
 }
+
+/// Binding fields taken from the locally pinned request, never from an
+/// untrusted decision. This draft encoding is not a wire contract.
+pub struct EnrollmentBinding<'a> {
+    pub suite: &'a [u8],
+    pub share_id: &'a [u8],
+    pub invitation_id: &'a [u8],
+    pub access_ed25519: &'a [u8],
+    pub access_ml_dsa_65: &'a [u8],
+    pub file_keys: Option<(&'a [u8], &'a [u8])>,
+}
+
+/// The caller must validate the suite, invitation, public keys and pending
+/// request, then require exact statement equality and both signatures.
+/// Matching bytes alone does not authenticate or grant access.
+pub fn enrollment_decision_statement(
+    binding: &EnrollmentBinding<'_>,
+    approve: bool,
+) -> anyhow::Result<Vec<u8>> {
+    use crate::bencode::{bytes, dict, encode, int};
+    anyhow::ensure!(
+        (1..=64).contains(&binding.suite.len())
+            && binding.share_id.len() == 32
+            && (1..=64).contains(&binding.invitation_id.len())
+            && binding.access_ed25519.len() == 32
+            && binding.access_ml_dsa_65.len() == 1952
+            && binding
+                .file_keys
+                .is_none_or(|(ed, pq)| ed.len() == 32 && pq.len() == 1952),
+        "invalid enrollment decision binding"
+    );
+    let (file_ed, file_pq) = binding.file_keys.unwrap_or((&[], &[]));
+    Ok(encode(&dict([
+        (
+            "domain",
+            bytes(b"rustle-sync/advanced-pq/draft/enrollment-decision"),
+        ),
+        ("protocol", bytes(b"advanced-pq")),
+        ("version", int(1)),
+        ("suite", bytes(binding.suite)),
+        ("share", bytes(binding.share_id)),
+        ("invitation", bytes(binding.invitation_id)),
+        (
+            "decision",
+            bytes(if approve {
+                &b"approve"[..]
+            } else {
+                &b"deny"[..]
+            }),
+        ),
+        ("access-ed25519", bytes(binding.access_ed25519)),
+        ("access-ml-dsa-65", bytes(binding.access_ml_dsa_65)),
+        ("file-ed25519", bytes(file_ed)),
+        ("file-ml-dsa-65", bytes(file_pq)),
+    ])))
+}
