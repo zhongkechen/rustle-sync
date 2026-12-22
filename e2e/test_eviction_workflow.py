@@ -158,16 +158,28 @@ class SelectiveEvictionTests(DaemonTestCase):
         write(peer, "directory/keep.txt", b"keep me")
         for name, payload in payloads.items():
             write(peer, name, payload)
-        wait_for("both files available", 20, lambda: all(
-            (target.share / name).is_file() and (target.share / name).read_bytes() == payload
-            for name, payload in payloads.items()))
+        # The keep-files transition selects files actually downloaded in full
+        # sync, not files that arrive later. Stage the entire fixture before
+        # switching modes so an independently delayed child stays opt-in only
+        # in the separate selection-transition regression.
+        full_payloads = {**payloads, "directory/keep.txt": b"keep me"}
+        def full_fixture_ready():
+            files = {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+            return all(name in files and files[name]["progress"] == 100
+                       and (target.share / name).is_file()
+                       and (target.share / name).read_bytes() == payload
+                       for name, payload in full_payloads.items())
+
+        wait_for("full deletion fixture downloaded", 20, full_fixture_ready)
         _, legacy = legacy_session(target)
         status, _ = legacy("setselectivesync", folderid=replica["id"],
                            selectivesync="true", clearfoldercontents="false")
         self.assertEqual(status, 200)
         files = {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
-        wait_for("directory visible", 20, lambda: (target.share / "directory/keep.txt").is_file())
-        files = {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+        for name, payload in full_payloads.items():
+            self.assertEqual((target.share / name).read_bytes(), payload)
+            self.assertTrue(files[name]["selectedfordownload"])
+            self.assertEqual(files[name]["progress"], 100)
         for row in files.values():
             target.http("PATCH", f"{route}/files/{row['id']}", {"download": True})
         for name, body in (("directory", {"download": False, "remove": True}),
