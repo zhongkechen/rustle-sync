@@ -60,7 +60,7 @@ def _generate_rsa_pair() -> tuple[bytes, bytes]:
     )
     pub_der = priv.public_key().public_bytes(
         encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        format=serialization.PublicFormat.PKCS1,
     )
     return pub_der, priv_der
 
