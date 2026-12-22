@@ -53,6 +53,57 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(node.http("GET", "client")["peerid"], old)
         self.assertEqual(persisted(), old)
 
+    @requires_version("v2", feature="management")
+    def test_rejected_client_settings_update_leaves_all_values_unchanged(self):
+        node = self.start_node("settings-validation")
+        initial = {"devicename": "Before", "defaultsynclevel": 2,
+                   "share_file_ttl": 3600, "dlrate": 256}
+        node.http("PATCH", "client/settings", initial)
+
+        def assert_settings(expected):
+            current = node.http("GET", "client/settings")
+            self.assertEqual({key: current[key] for key in expected}, expected)
+            _, legacy = legacy_session(node)
+            status, value = legacy("settings")
+            self.assertEqual(status, 200)
+            self.assertEqual({key: value["value"][key] for key in expected}, expected)
+
+        def patch_settings(legacy_api, values):
+            if legacy_api:
+                _, legacy = legacy_session(node)
+                status, result = legacy("setsettings", **values)
+                return status, result["value"] if status == 200 else None
+            try:
+                return 200, node.http("PATCH", "client/settings", values)
+            except AdapterHTTPError as exc:
+                return exc.status, None
+
+        for legacy_api in (False, True):
+            for invalid in ({"defaultsynclevel": 9}, {"share_file_ttl": 365 * 86400 + 1},
+                            {"share_file_ttl": -1}):
+                with self.subTest(legacy=legacy_api, invalid=invalid):
+                    # A valid multi-field prefix must not be applied when a
+                    # later field makes the complete request invalid.
+                    node.http("PATCH", "client/settings", initial)
+                    update = {"devicename": "Rejected", "defaultsynclevel": 1,
+                              "share_file_ttl": 7200, "dlrate": 512, **invalid}
+                    status, _ = patch_settings(legacy_api, update)
+                    self.assertEqual(status, 400)
+                    assert_settings(initial)
+                    node.stop()
+                    node.start(10)
+                    assert_settings(initial)
+
+            updated = {"devicename": "Accepted", "defaultsynclevel": 1,
+                       "share_file_ttl": 7200, "dlrate": 512}
+            status, result = patch_settings(legacy_api, updated)
+            self.assertEqual(status, 200)
+            self.assertEqual({key: result[key] for key in updated}, updated)
+            assert_settings(updated)
+            node.stop()
+            node.start(10)
+            assert_settings(updated)
+
     @requires_version("rustle", feature="management")
     def test_receive_directory_prompt_setting_is_shared_and_persistent(self):
         node = self.start_node("receive-directory-prefs")
@@ -195,6 +246,29 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(node.http("GET", f"folders/{fid}/prefs")["searchlan"])
 
     @requires_version("v2", feature="diagnostics")
+    def test_session_reports_and_resets_uncompressed_transfer(self):
+        sender = self.start_node("uncompressed-stats-source")
+        self.assertFalse(sender.http("GET", "client/settings")["tunnel_compress_stream"])
+        receiver = self.start_node("uncompressed-stats-target", command=self.peer_cli_command)
+        owned = sender.add("ab")
+        followed = receiver.add("ab", owned["read_key"])
+        content = b"repeatable uncompressed counter fixture\n" * 12000
+        (sender.share / "compressible.bin").write_bytes(content)
+        receiver.connect(followed["id"], sender)
+        path = receiver.share / "compressible.bin"
+        wait_until(lambda: path.is_file() and path.read_bytes() == content, timeout=20)
+        receiver.stop()
+        wait_until(lambda: sender.http("GET", "client/session")["completed_tunnels"] > 0, timeout=15)
+        counters = sender.http("GET", "client/session")
+        self.assertEqual(counters["compressed_tx_raw_bytes"], 0)
+        self.assertEqual(counters["compressed_tx_wire_bytes"], 0)
+        reset = sender.http("POST", "client/session/reset", {})
+        self.assertEqual(reset["completed_tunnels"], 0)
+        self.assertEqual(sender.http("GET", "client/session")["completed_tunnels"], 0)
+
+    # The assisting peer must accept compressed tunnel frames. The baseline
+    # still exercises the same diagnostics API with an uncompressed tunnel.
+    @requires_version("rustle", feature="diagnostics")
     def test_session_reports_and_resets_compressed_bytes(self):
         sender = self.start_node("compression-stats-source", tunnel_compress_stream=True,
                                  tunnel_compress_delay_size=2048, tunnel_compress_delay_time=15000)
@@ -331,7 +405,7 @@ class ManagementTests(DaemonTestCase):
     def test_m_key_discovers_linked_peer_and_folder(self):
         destination = self.root / "linked-folders"
         destination.mkdir()
-        owner = self.start_node("identity", command=self.peer_cli_command)
+        owner = self.start_node("identity", command=self.peer_cli_command, share_basename="Advertised")
         linked = self.start_node("linked", folders_storage_path=str(destination))
         master = owner.control("master_create", name="Linked identity", searchlan=False)
         linked.http("POST", "master", {"secret": master["secret"], "defaultsynclevel": 2,
@@ -545,7 +619,7 @@ class ManagementTests(DaemonTestCase):
 
     def check_remove_folder_from_my_devices(self, *, peer_owns):
         owner = self.start_node("m-owner", command=self.peer_cli_command if peer_owns else None,
-                                folder_rescan_interval=0.25)
+                                share_basename="Shared", folder_rescan_interval=0.25)
         member_storage = self.root / "member-folders"
         member_storage.mkdir()
         member = self.start_node("m-member", command=None if peer_owns else self.peer_cli_command,

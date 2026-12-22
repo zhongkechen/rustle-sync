@@ -122,6 +122,19 @@ uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
 
+For outbound ordinary A/B TCP connections initiated from
+a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
+2–15 selects TLS 1.2 DHE-PSK AES-GCM. The local ID does not select the
+opening. Verify the remote tunnel ID against the announcement before
+reconciliation; authentication failure does not retry TCP with SRP.
+Known hosts without a LAN ID, Tracker/DHT-only contacts, other share
+types, advanced certificate TLS, uTP and Relay retain their original
+dispatch. `test_outbound_lan_selects_handshake_from_remote_peer_id`
+uses a passive listening fixture sending only the LAN announcement;
+it checks the boundary, both PSK ciphers, preserved legacy local ID,
+wrong credentials and mismatched remote ID, with exact signed file
+contents on the daemon-originated connection.
+
 `test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` uses an
 explicit TLS-PSK protocol fixture, not the selected peer. It authenticates
 with an A/B share's binary password and canonical Base32 share ID, checks
@@ -136,20 +149,33 @@ and explicitly supplied 20-byte IDs are preserved even with other prefixes;
 this is a generation rule, not an admission check. DHT node IDs and share
 credentials are separate values and unchanged. The real reference-client LAN test remains separate. Existing SRP and advanced
 certificate TLS use their original dispatch paths. The Python daemon needs
-Python 3.13+ with PSK support for direct standard TLS-PSK; a Python build
-without PSK support rejects this opening explicitly.
+Python 3.13+ with PSK-enabled OpenSSL for direct standard TLS-PSK. A build
+without `ssl.HAS_PSK` fails daemon startup before opening storage or advertising
+a peer ID, with an actionable diagnostic. The native Rust daemon does not
+require Python.
+
+`test_inbound_tunnel_heartbeat_does_not_delay_first_sync` uses a separate
+TLS-PSK fixture subprocess with a real signed source. The target must open
+the first state channel within four seconds with zero, one or three early
+heartbeats, without any fixture-initiated application channels or reconnect.
+The fixture then acknowledges and serves that channel, and the test verifies
+exact installed file bytes. Idle receipt yields after a complete heartbeat;
+active requests retain their deadlines, the consecutive heartbeat limit and
+partial compressed-frame buffering.
 
 Assertions verify only `--target-adapter` (the implementation under test); `--peer-adapter` assists the scenario and should not be tested for correctness. Checking files written to or preserved in the peer's share directory is valid when observing the target's outbound protocol effects, but do not assert the peer's management API responses or error codes, restart the peer to test its persistence, inject local faults on the peer, or verify the peer's Web UI. When both sides of a protocol role need verification (for example, owner and member, or sender and receiver), cover each role with a case where `--target-adapter` plays that role.
 
 Select cases only by the requested profile, features and case patterns. Endpoint commands never remove cases. Do not add a `supported_peers` list or use implementation names to hide failing pairs. A target-only case need not start the peer. If a selected case needs an operation its adapter does not provide, it fails and remains in the report.
 
-Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. The local contract cases require the endpoint under test to expose the specified Rustle Sync storage or management interface, regardless of profile. Endpoint selection is independent of profile. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`; this does not establish the same baseline for distinct workflows such as SHA-256 DHT discovery and one-time links. Tier assignment alone does not establish external adapter coverage.
+Assign each case to the earliest baseline whose **Personal entitlement** permits all the exercised share and protocol capabilities. An operation available only with a 2.x Pro license or trial does not qualify for `v2`; this is an entitlement distinction, not a claim that the 2.x protocol lacked the operation. Local storage, management HTTP APIs, CLI commands, and Web UI assertions do not raise the tier on their own. The local contract cases require the endpoint under test to expose the specified Rustle Sync storage or management interface, regardless of profile. Endpoint selection is independent of profile. For example, A/B transport and filesystem-metadata workflows are `v2` even when they use the target’s management API. Basic G/G and G/H sharing belongs in `v2`. Workflows such as one-time links have their own capability requirements. Tier assignment alone does not establish external adapter coverage.
 
 | Profile | Capabilities added at this tier |
 | --- | --- |
-| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
+| `v2` | Features available with the Resilio Sync 2.8.1 Personal/Free entitlement (e.g., standard A/B and G/H shares and encrypted D/E/F shares, transports, LAN and Tracker discovery, metadata, archive, recovery, migration, and local management/storage checks for those features). |
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
-| `rustle` or `all` (default) | Features requiring Rustle Sync extension protocols. This includes verifying a signed denial delivered over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+| `rustle` or `all` (default) | Rustle Sync extensions, including DHT peer discovery and signed denial delivery over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
+
+Run the five [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use an isolated BEP 5 bootstrap node and check file delivery with other discovery paths disabled. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -254,7 +280,11 @@ installed wheel.
   version and checks that it syncs back to the helper peer.
 - **Selective sync** checks opt-in `.rsls` placeholders, recreation after
   restart, downloads, eviction without peer deletion, remote deletion,
-  name collisions and cleanup.
+  local name collisions and cleanup. Transferring ordinary files with a
+  remote `.rsls` name (including collisions with managed markers) belongs to
+  the `rustle` profile because some peers reserve that suffix. The `v2`
+  CLI case still rejects managed markers and publishes an ordinary local
+  `.rsls` file under a non-reserved remote name.
 - **Link hosting** starts a separate Hub, verifies its nested path,
   assets, landing page and fragment privacy, and checks complete URLs
   from JSON and the CLI. It joins a hosted read-only share and receives
@@ -402,6 +432,8 @@ Use disposable data only.
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
+
+For each imported share, explicit startup `shared_folders[].use_tracker` and `use_relay_server` values override the corresponding stopped-state per-share preferences (`sett.folder_defaults.use_tracker` and `sett.folder_defaults.use_relay`). Missing values remain disabled; the import does not infer vendor defaults or import external endpoints. The destination starts paused. Invalid explicit persisted values are rejected rather than silently dropped.
 
 The ADR 0004 installation evidence test reads real files. It checks that a completed deletion is recognized, a locally recreated file is preserved, and unreadable or ambiguous paths are not treated as absent. For nested paths it also checks that a missing or symlinked parent, or a parent replaced during reading, cannot prove absence or the contents of the current path. It does not exercise daemon restart or commit a snapshot. The component distinguishes an expected replacement digest or deletion from the recorded post-operation fingerprint. A matching digest found after interruption requires verification and durable recording before completion; an unchanged before fingerprint remains unfinished. A completed result whose fingerprint changed is blocked, including a recreated deletion. For retirement in favor of a verified sole successor, the component selects the recorded before state of an unfinished path or the recorded result of a complete path; blocked or not-yet-verified paths provide no replacement base. The whole-plan classifier first requires a verified sole successor, then returns every old regular-file path in byte order, retaining the previous record even when no new base is proven. Missing observations block the corresponding path; duplicate, overlapping or out-of-plan paths are rejected. The replacement-candidate component also combines every old record with the requested successor operations. A requested old path is ready only when its proposed before state matches the verified recorded base; a new path must match a separately trusted before state. A recreated deletion, unknown observation, unrecorded result or conflicting ancestor keeps evidence without a ready operation. Omitted old paths remain in the candidate, which binds the old pending ID, previous heads and sole successor ID for a future compare-and-commit transaction. Both components prepare evidence only, not a durable SQLite transaction or authorization to modify files. The history vectors also reject a checkpoint containing both a head and its ancestor: admission, external checkpoint reconciliation, and pending-plan recovery defer rather than normalize corrupt state or authorize installation. The same ancestry budget bounds checkpoint validation and subsequent decisions.
 

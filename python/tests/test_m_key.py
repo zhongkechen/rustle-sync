@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 import time
 import unittest
 
+from cryptography.hazmat.primitives import serialization
+
 from rustle_sync import Client
 from rustle_sync.daemon import Node
 from rustle_sync.master import (
@@ -64,6 +66,33 @@ class MKeyCryptoAndSchemaTests(unittest.TestCase):
             StandardKey("M" + "A" * 20)
         with self.assertRaises(ValueError):
             StandardKey.generate(master=True, version=4)
+
+    def test_identity_rsa_public_keys_use_pkcs1(self):
+        identity = generate_identity("DER fixture")
+        for field in (b"access", b"authority"):
+            with self.subTest(field=field):
+                private = serialization.load_der_private_key(identity[b"private_keys"][field], None)
+                public = private.public_key()
+                observed = identity[b"public_keys"][field]
+                self.assertEqual(observed, public.public_bytes(
+                    serialization.Encoding.DER, serialization.PublicFormat.PKCS1))
+                self.assertNotEqual(observed, public.public_bytes(
+                    serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+
+    def test_legacy_identity_is_read_without_rewriting(self):
+        identity = generate_identity("Legacy DER fixture")
+        for field in (b"access", b"authority"):
+            private = serialization.load_der_private_key(identity[b"private_keys"][field], None)
+            identity[b"public_keys"][field] = private.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "identity.dat"
+            write_bencode_atomic(path, identity)
+            before = path.read_bytes()
+            decoded, _, _ = read_master_directory(root)
+            self.assertEqual(decoded, identity)
+            self.assertEqual(path.read_bytes(), before)
 
     def test_identity_and_device_info_schema(self):
         pid = bytes(range(20))

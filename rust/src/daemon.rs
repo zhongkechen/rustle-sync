@@ -69,6 +69,15 @@ fn sync_interval(rescan: Duration) -> Duration {
     rescan.min(MAX_SYNC_INTERVAL)
 }
 
+fn dht_refresh_interval(configured: Option<f64>) -> Result<Duration> {
+    let seconds = configured.unwrap_or(180.0);
+    ensure!(
+        (0.1..=86400.0).contains(&seconds),
+        "invalid DHT refresh interval"
+    );
+    Ok(Duration::from_secs_f64(seconds))
+}
+
 extern "C" fn stop_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
 }
@@ -467,6 +476,7 @@ struct Contact<'a> {
     peer: Option<PeerId>,
     utp_only: bool,
     tracker_seen: Option<Instant>,
+    standard_lan: bool,
 }
 
 impl Contact<'_> {
@@ -1099,7 +1109,9 @@ impl Node {
                                 self.diagnostics.clear_folder(id);
                             }
                         }
-                        self.log(scan.and_then(|_| folder.finish_cached()));
+                        self.log(scan.and_then(|_| {
+                            folder.finish_cached(|| self.rates.download_commit(&self.paused))
+                        }));
                         if expire && !suspect_root {
                             self.log(folder.expire_archive(retention));
                         }
@@ -1173,6 +1185,7 @@ impl Node {
                     peer: None,
                     utp_only: false,
                     tracker_seen: None,
+                    standard_lan: false,
                 });
             }
         }
@@ -1233,7 +1246,15 @@ impl Node {
             !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
         }) {
             self.observe_lan_peer(&id, remote, address);
-            self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
+            self.start_contact_using(Contact {
+                id: &id,
+                host: address.into(),
+                folder: &state.folders[&id],
+                peer: Some(remote),
+                utp_only: false,
+                tracker_seen: None,
+                standard_lan: state.persisted.folders[&id].user_share(),
+            });
         }
     }
 
@@ -1251,6 +1272,7 @@ impl Node {
             peer: expected,
             utp_only: false,
             tracker_seen: None,
+            standard_lan: false,
         });
     }
 
@@ -1294,11 +1316,12 @@ impl Node {
             peer,
             utp_only,
             tracker_seen,
+            standard_lan,
             ..
         } = candidate;
         let node = Arc::clone(self);
         thread::spawn(move || {
-            let result = node.connect(host, folder, peer, utp_only, tracker_seen);
+            let result = node.connect(host, folder, peer, utp_only, tracker_seen, standard_lan);
             {
                 let mut contacts = node.contacts.lock().unwrap();
                 contacts.active.remove(&key);
@@ -1348,13 +1371,14 @@ impl Node {
         expected: Option<PeerId>,
         utp_only: bool,
         tracker_seen: Option<Instant>,
+        standard_lan: bool,
     ) -> Result<bool> {
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
                     if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
                     {
-                        match self.connect_tunnel(stream.into(), &folder, expected) {
+                        match self.connect_tunnel(stream.into(), &folder, expected, standard_lan) {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(|()| true)
                             }
@@ -1372,7 +1396,12 @@ impl Node {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
                     if let Ok(stream) = endpoint.connect(address) {
-                        match self.connect_tunnel(Stream::Utp(stream, address), &folder, expected) {
+                        match self.connect_tunnel(
+                            Stream::Utp(stream, address),
+                            &folder,
+                            expected,
+                            false,
+                        ) {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(|()| true)
                             }
@@ -1395,7 +1424,7 @@ impl Node {
             let clients = self.relay_clients.lock().unwrap().clone();
             for client in clients {
                 if let Ok(stream) = client.connect(remote) {
-                    let tunnel = self.connect_tunnel(stream, &folder, expected)?;
+                    let tunnel = self.connect_tunnel(stream, &folder, expected, false)?;
                     return self.sync_session(tunnel, folder, false).map(|()| true);
                 }
             }
@@ -1429,12 +1458,26 @@ impl Node {
         stream: Stream,
         folder: &Folder,
         expected: Option<PeerId>,
+        standard_lan: bool,
     ) -> Result<Tunnel> {
         let mut tunnel = if folder.key.advanced.is_some() {
             let Stream::Tcp(socket) = stream else {
                 bail!("advanced shares require direct TCP")
             };
             self.connect_advanced(socket, folder)?
+        } else if standard_lan
+            && matches!(folder.key.kind, b'A' | b'B')
+            && expected.is_some_and(|id| id[0] >> 4 >= 2)
+        {
+            let Stream::Tcp(socket) = stream else {
+                bail!("standard TLS-PSK requires direct TCP")
+            };
+            Tunnel::connect_standard_tls(
+                socket,
+                self.peer,
+                &folder.key.share,
+                &folder.key.password,
+            )?
         } else {
             Tunnel::connect(stream, self.peer, &folder.key.share, folder.credential())?
         };
@@ -2295,7 +2338,19 @@ fn folder_request(
             serde_json::to_value(&folder.prefs)?
         };
         let old = registered.folders.get(id);
-        let current = transition_mount(node, old, &next.folders[id], key, || node.persist(&next))?;
+        let replacement = &next.folders[id];
+        // Persist selection before publishing the selective preference: existing
+        // regular files keep their selected status across a daemon restart.
+        if let Some(old) = old.filter(|old| {
+            !details.prefs.selective
+                && replacement.prefs.selective
+                && !replacement.disconnected
+                && old.root == replacement.path
+                && body["clear"] == false
+        }) {
+            old.seed_selection_from_observations(&replacement.prefs)?;
+        }
+        let current = transition_mount(node, old, replacement, key, || node.persist(&next))?;
         let displaced = old
             .filter(|old| current.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new)))
             .cloned();
@@ -2402,8 +2457,18 @@ fn folder_request(
                     .get("download")
                     .and_then(Value::as_bool)
                     .context("download must be a boolean")?;
-                if !folder.select(id, download, body["remove"] == true)? {
+                let remove = body.get("remove").map_or(Ok(false), |flag| {
+                    flag.as_bool().context("remove must be a boolean")
+                })?;
+                ensure!(!remove || !download, "removal requires download=false");
+                if remove && !folder.key.can_write() {
+                    return Err(Forbidden.into());
+                }
+                if !folder.select(id, download, remove)? {
                     return Err(NotFound.into());
+                }
+                if remove {
+                    return Ok(json!({"id": id, "removed": true}));
                 }
             }
             let files = file_views(&folder)?;
@@ -2690,6 +2755,7 @@ pub fn serve(options: Options) -> Result<()> {
     let peer_endpoint = peer.local_addr()?;
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
+    let dht_interval = dht_refresh_interval(config.dht_refresh_interval)?;
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
@@ -2711,15 +2777,15 @@ pub fn serve(options: Options) -> Result<()> {
             .flat_map(tracker::Endpoint::addresses)
             .map(str::to_owned),
     );
-    let shared_udp = config.dht_port.is_none() && utp.is_some();
+    // Compare with the actual uTP binding, which can differ from the TCP port.
+    let shared_udp = match (&utp, config.dht_port) {
+        (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
     sqlite_store::SqliteStore::initialize(&storage, None)?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
-        let seconds = config.dht_refresh_interval.unwrap_or(180.0);
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
-        ensure!(
-            (0.1..=86400.0).contains(&seconds),
-            "invalid DHT refresh interval"
-        );
         ensure!(
             timeout.is_finite() && timeout > 0.0 && timeout <= 86400.0,
             "invalid DHT query timeout"
@@ -2736,7 +2802,7 @@ pub fn serve(options: Options) -> Result<()> {
                 socket,
                 random(),
                 &dht_bootstrap,
-                Duration::from_secs_f64(seconds),
+                dht_interval,
                 Duration::from_secs(600),
                 Duration::from_secs_f64(timeout),
             )?
@@ -3091,6 +3157,20 @@ mod management_io_tests {
         assert_eq!(outbound_peer_limit(Some(16))?, 16);
         assert!(outbound_peer_limit(Some(0)).is_err());
         assert!(outbound_peer_limit(Some(17)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dht_refresh_defaults_to_three_minutes_and_accepts_fractional_seconds() -> Result<()> {
+        assert_eq!(dht_refresh_interval(None)?, Duration::from_secs(180));
+        assert_eq!(dht_refresh_interval(Some(0.1))?, Duration::from_millis(100));
+        assert_eq!(
+            dht_refresh_interval(Some(86400.0))?,
+            Duration::from_secs(86400)
+        );
+        for invalid in [0.09, 86401.0, f64::NAN, f64::INFINITY] {
+            assert!(dht_refresh_interval(Some(invalid)).is_err());
+        }
         Ok(())
     }
 

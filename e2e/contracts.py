@@ -228,6 +228,14 @@ def filesystem_contract(target, peer, timeout):
 
 
 def placeholder_contract(target, peer, timeout):
+    _placeholder_contract(target, peer, timeout, sync_ordinary_suffix=False)
+
+
+def ordinary_suffix_placeholder_contract(target, peer, timeout):
+    _placeholder_contract(target, peer, timeout, sync_ordinary_suffix=True)
+
+
+def _placeholder_contract(target, peer, timeout, *, sync_ordinary_suffix):
     target.start(timeout)
     peer.start(timeout)
     owner = peer.add("ab")
@@ -285,8 +293,9 @@ def placeholder_contract(target, peer, timeout):
     require(indexed(f"{name}.rsls") is None, "Marker entered the target index")
     require(not (peer.share / f"{name}.rsls").exists(), "Marker escaped to peer")
     require(indexed(f"{name}.rustlelink") is None, "Old marker entered the target index")
-    wait_for("ordinary suffix file to synchronize", timeout,
-             lambda: _contains(peer.share / "collision.txt.rsls", real_collision))
+    if sync_ordinary_suffix:
+        wait_for("ordinary suffix file to synchronize", timeout,
+                 lambda: _contains(peer.share / "collision.txt.rsls", real_collision))
 
     file = indexed(name)
     file_route = f"{route}/files/{quote(str(file['id']), safe='')}"
@@ -299,26 +308,28 @@ def placeholder_contract(target, peer, timeout):
     (peer.share / "nested/delete.txt").unlink()
     wait_for("remote deletion to remove the obsolete marker", timeout, lambda: not orphan.exists())
 
-    # If the peer later creates a real .rsls file, its exact name wins.
-    remote_name = "nested/suffix-source"
-    write(peer, remote_name, b"underlying file")
-    remote_marker = target.share / f"{remote_name}.rsls"
-    wait_for("marker before a remote name collision", timeout, remote_marker.is_file)
-    real_name = f"{remote_name}.rsls"
-    write(peer, real_name, b"real file from the peer")
-    wait_for("real remote suffix file to enter the index", timeout,
-                    lambda: indexed(real_name))
-    item = indexed(real_name)
-    real_route = f"{route}/files/{quote(str(item['id']), safe='')}"
-    target.http("PATCH", real_route, {"download": True})
-    wait_for("real suffix file to take precedence over the marker", timeout,
-             lambda: _contains(remote_marker, b"real file from the peer"))
+    if sync_ordinary_suffix:
+        # If the peer later creates a real .rsls file, its exact name wins.
+        remote_name = "nested/suffix-source"
+        write(peer, remote_name, b"underlying file")
+        remote_marker = target.share / f"{remote_name}.rsls"
+        wait_for("marker before a remote name collision", timeout, remote_marker.is_file)
+        real_name = f"{remote_name}.rsls"
+        write(peer, real_name, b"real file from the peer")
+        wait_for("real remote suffix file to enter the index", timeout,
+                        lambda: indexed(real_name))
+        item = indexed(real_name)
+        real_route = f"{route}/files/{quote(str(item['id']), safe='')}"
+        target.http("PATCH", real_route, {"download": True})
+        wait_for("real suffix file to take precedence over the marker", timeout,
+                 lambda: _contains(remote_marker, b"real file from the peer"))
 
     target.http("PATCH", f"{route}/prefs", {"placeholders": False})
     wait_for("disabling markers removes owned placeholders", timeout,
              lambda: not marker.exists() and not empty.exists())
     require(_contains(collision, real_collision), "Disabling markers deleted an ordinary file")
-    require(_contains(remote_marker, b"real file from the peer"), "Disabling markers deleted a downloaded file")
+    if sync_ordinary_suffix:
+        require(_contains(remote_marker, b"real file from the peer"), "Disabling markers deleted a downloaded file")
     target.http("PATCH", f"{route}/prefs", {"placeholders": True})
     wait_for("placeholder before unlinking the share", timeout, marker.is_file)
     target.http("DELETE", route)

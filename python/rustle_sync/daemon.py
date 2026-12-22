@@ -85,6 +85,20 @@ class ManagementError(ValueError):
         self.code = code
 
 
+def validate_default_sync_level(level):
+    level = int(level)
+    if level not in (0, 1, 2):
+        raise ValueError("defaultsynclevel must be 0 (disconnected), 1 (selective), or 2 (synced)")
+    return level
+
+
+def validate_share_file_ttl(ttl):
+    ttl = int(ttl)
+    if ttl < 0 or ttl > MAX_SHARE_FILE_TTL:
+        raise ValueError(f"share_file_ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+    return ttl
+
+
 def endpoint(value, *, allow_zero=False):
     text = value.strip()
     if text.startswith("["):
@@ -109,6 +123,14 @@ def host_list(hosts):
     if isinstance(hosts, str):
         hosts = hosts.split(",") if hosts else []
     return tuple(dict.fromkeys(format_host_port(address, port) for address, port in map(endpoint, hosts)))
+
+
+def require_standard_tls_psk():
+    if not getattr(ssl, "HAS_PSK", False):
+        raise ValueError(
+            "Rustle Sync daemon requires Python 3.13+ built with PSK-enabled OpenSSL "
+            "(ssl.HAS_PSK must be True); install a PSK-capable Python build"
+        )
 
 
 class PeerHandler(socketserver.BaseRequestHandler):
@@ -149,8 +171,7 @@ class PeerHandler(socketserver.BaseRequestHandler):
 
     def accept_standard_tls(self, node, options):
         # TLS-PSK is an independent A/B transport, never an advanced invitation.
-        if not getattr(ssl, "HAS_PSK", False):
-            raise ValueError("Standard TLS-PSK requires Python 3.13+ with PSK support")
+        require_standard_tls_psk()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
         context.set_ciphers("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")
@@ -237,6 +258,7 @@ def _parse_protocols(value, default):
 
 class Node:
     def __init__(self, store, config, *, network_snapshot_provider=None, utp_socket=None):
+        require_standard_tls_psk()
         self.store = store
         self.config = config
         mode = config.get("posix_fs_acl_mode", 0)
@@ -323,9 +345,12 @@ class Node:
             if type(raw_dht_port) is not int or not 0 <= raw_dht_port <= 65535:
                 raise ValueError("dht_port must be a UDP port from 0 to 65535")
         self._configured_dht_port = raw_dht_port
-        self.dht_refresh_interval = float(config.get("dht_refresh_interval", DHT_REFRESH_INTERVAL))
-        if self.dht_refresh_interval <= 0:
-            raise ValueError("dht_refresh_interval must be positive")
+        refresh = config.get("dht_refresh_interval")
+        if refresh is None:
+            refresh = DHT_REFRESH_INTERVAL
+        if type(refresh) not in (int, float) or not 0.1 <= refresh <= 86400:
+            raise ValueError("dht_refresh_interval must be between 0.1 and 86400 seconds")
+        self.dht_refresh_interval = float(refresh)
         self.dht_query_timeout = float(config.get("dht_query_timeout", 2.0))
         if self.dht_query_timeout <= 0:
             raise ValueError("dht_query_timeout must be positive")
@@ -528,18 +553,20 @@ class Node:
                 self.udp_port = self.utp.port
         if self.enable_dht:
             saved_dht_nodes = store.setting("dht_nodes", [])
+            shared_udp = self.utp is not None and self._configured_dht_port in (None, self.udp_port)
             dht_kwargs = dict(
                 node_id=self.dht_node_id,
                 bootstrap_nodes=self._dht_bootstrap_nodes,
                 shares_provider=self.dht_shares,
                 on_peers=self.dht_discovered,
                 announce_port_provider=self._dht_announce_port,
-                implied_port="tcp" not in self.tunnel_protocols,
+                # BEP 5 implied_port advertises the source of the DHT datagram.
+                implied_port=shared_udp and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols,
                 refresh_interval=self.dht_refresh_interval,
                 query_timeout=self.dht_query_timeout,
                 initial_nodes=saved_dht_nodes if isinstance(saved_dht_nodes, list) else (),
             )
-            if self.utp is not None and self._configured_dht_port is None:
+            if shared_udp:
                 self.dht = DhtNode(utp_endpoint=self.utp, **dht_kwargs)
             else:
                 dht_host = self.peer_server.server_address[0]
@@ -715,7 +742,7 @@ class Node:
     def _dht_announce_port(self):
         if "tcp" in self.tunnel_protocols:
             return self.advertised_port
-        return self.udp_port or self.advertised_port
+        return self.udp_port if "utp" in self.tunnel_protocols else 0
 
     def _is_self_endpoint(self, address):
         with suppress(ValueError):
@@ -1304,9 +1331,13 @@ class Node:
         with self.lock:
             addresses = dict.fromkeys(config.hosts if config.usehosts else ())
             now = time.monotonic()
+            lan_peer_ids = {}
             if config.searchlan:
-                addresses.update(dict.fromkeys(host for host, seen in self.discoveries.get(config.id, {}).items()
-                                               if now - seen < 30))
+                discovered = dict.fromkeys(host for host, seen in self.discoveries.get(config.id, {}).items()
+                                           if now - seen < 30)
+                addresses.update(discovered)
+                lan_peer_ids = {host: pid for host, pid in self.discovery_peer_ids.get(config.id, {}).items()
+                                if host in discovered}
             if config.searchdht:
                 addresses.update(dict.fromkeys(host for host, seen in self.dht_peers.get(config.id, {}).items()
                                                if now - seen < 1800))
@@ -1352,6 +1383,7 @@ class Node:
                 peer = sync_peer(
                     folder, address, port, self.name.encode(),
                     track=self.track_socket, max_time_diff=self.sync_max_time_diff,
+                    lan_peer_id=lan_peer_ids.get(host),
                     **self._tunnel_compression_kwargs(),
                 )
             except TransferInterrupted:
@@ -1775,9 +1807,7 @@ class Node:
             return folder
 
     def set_default_sync_level(self, level):
-        level = int(level)
-        if level not in (0, 1, 2):
-            raise ValueError("defaultsynclevel must be 0 (disconnected), 1 (selective), or 2 (synced)")
+        level = validate_default_sync_level(level)
         with self.lock:
             self.default_sync_level = level
             self.store.set_setting("default_sync_level", level)
@@ -2449,9 +2479,7 @@ class Node:
             self.files_default_show_always = show_always
 
     def set_share_file_ttl(self, ttl):
-        ttl = int(ttl)
-        if ttl < 0 or ttl > MAX_SHARE_FILE_TTL:
-            raise ValueError(f"share_file_ttl must be between 0 and {MAX_SHARE_FILE_TTL} seconds")
+        ttl = validate_share_file_ttl(ttl)
         with self.lock:
             self.share_file_ttl = ttl
             self.store.set_setting("share_file_ttl", ttl)
@@ -2952,6 +2980,10 @@ class Node:
             config = folder.config
             if config.path is None or not config.selective:
                 raise ManagementError("File selection requires a connected selective folder")
+            if remove and selected:
+                raise ManagementError("Removal requires download=false")
+            if remove and folder.key.signer is None:
+                raise ManagementError("Deleting for all peers requires the read/write key", status=403)
             include = set(config.selected)
             exclude = set(config.excluded)
             if selected:
@@ -2960,23 +2992,25 @@ class Node:
             else:
                 include = {item for item in include if item != name and not item.startswith(name + "/")}
                 exclude.add(name)
-                if remove and folder.key.signer is None:
-                    raise ManagementError("Deleting for all peers requires the read/write key", status=403)
-                self.evict(folder, relative, propagate=remove)
-            folder.configure(replace(config, selected=tuple(sorted(include)), excluded=tuple(sorted(exclude))))
+                if not remove:
+                    self.evict(folder, relative)
+            updated = replace(config, selected=tuple(sorted(include)), excluded=tuple(sorted(exclude)))
+            if remove:
+                folder.remove_selected_file(relative, updated)
+            else:
+                folder.configure(updated)
         self.rescan(fid)
 
-    def evict(self, folder, prefix=(), *, propagate=False):
+    def evict(self, folder, prefix=()):
         config = folder.config
         root = Path(config.path)
         # The callers hold receive_lock before lock, so no scheduled scan or
         # incoming file can interleave with the local eviction.
         records = folder.records
         attributes = {}
-        if not propagate:
-            for attr_path, record in records.items():
-                if record.entry[b"main"][b"type"] == 5 and record.stamp is not None:
-                    attributes.setdefault(attr_path[:-1], {})[attr_path] = FileRecord(record.entry)
+        for attr_path, record in records.items():
+            if record.entry[b"main"][b"type"] == 5 and record.stamp is not None:
+                attributes.setdefault(attr_path[:-1], {})[attr_path] = FileRecord(record.entry)
         for wire_p, record in records.items():
             logical = folder.logical_main(record.entry[b"main"])
             disk_p = tuple(logical[b"path"])
@@ -2987,17 +3021,16 @@ class Node:
             if disk_stamp(target) != record.stamp:
                 continue
             if config.deletetotrash:
-                folder.archive_file(root, disk_p, record.stamp, "delete" if propagate else "evict")
+                folder.archive_file(root, disk_p, record.stamp, "evict")
                 if disk_stamp(target) != record.stamp:
                     raise OSError("File changed while archiving its current version")
-            if not propagate:
-                # Persist the absence of a local observation before unlinking.
-                # An I/O failure or a crash after unlink must never leave a
-                # fingerprint that a later scan could mistake for a deletion.
-                # Attributes must lose their observations in the same commit.
-                folder.commit({wire_p: FileRecord(record.entry), **attributes.get(wire_p, {})})
-                if disk_stamp(target) != record.stamp:
-                    raise OSError("File changed before local eviction")
+            # Persist the absence of a local observation before unlinking.
+            # An I/O failure or a crash after unlink must never leave a
+            # fingerprint that a later scan could mistake for a deletion.
+            # Attributes must lose their observations in the same commit.
+            folder.commit({wire_p: FileRecord(record.entry), **attributes.get(wire_p, {})})
+            if disk_stamp(target) != record.stamp:
+                raise OSError("File changed before local eviction")
             target.unlink()
 
     def set_selective(self, fid, enabled, *, clear=False):
@@ -3048,6 +3081,7 @@ def serve_main(args):
         config["link_url"] = args.link_url
     elif args.link_domain is not None:
         config["link_url"] = args.link_domain
+    require_standard_tls_psk()
     store = Store(args.storage or config.get("storage_path", ".rustle-sync"))
     node = None
     try:

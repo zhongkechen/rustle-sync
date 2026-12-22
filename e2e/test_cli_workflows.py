@@ -188,6 +188,62 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual((pulled / name).read_bytes(), fixture)
 
 
+    @requires_version("v2", feature="sync")
+    def test_cli_publish_never_transfers_managed_placeholders(self):
+        self._exercise_cli_placeholder_publish(remote_suffix=False)
+
+    @requires_version("rustle", feature="sync")
+    def test_cli_publish_preserves_ordinary_rsls_remote_name(self):
+        self._exercise_cli_placeholder_publish(remote_suffix=True)
+
+    def _exercise_cli_placeholder_publish(self, *, remote_suffix):
+        daemon = self.start_node("cli-placeholder-peer", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "placeholder.key"
+        key_file.write_text(owner["key"])
+        key_file.chmod(0o600)
+        peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+        source = self.root / "docs"
+        source.mkdir()
+        marker = (b"Rustle Sync placeholder v1\nThe file is not on this device. "
+                  b"Use Download in the Rustle Sync Web UI.\n" + b"a" * 64 + b"\n")
+        managed = source / "missing.rsls"
+        managed.write_bytes(marker)
+        legacy = source / "old.rustlelink"
+        legacy.write_bytes(marker)
+        # Keep the ordinary source for an explicit renamed publication in
+        # both tiers. Only the extension also offers its original name.
+        ordinary = (source if remote_suffix else self.root) / "ordinary.rsls"
+        ordinary.write_bytes(b"ordinary user file, not a managed placeholder")
+        (source / "note.txt").write_bytes(b"keep this file")
+
+        aliases = ("marker-copy-new", "marker-copy-old")
+        for path, alias in zip((managed, legacy), aliases):
+            with self.subTest(name=path.name):
+                result = subprocess.run(cli_invocation(self.command, *map(str, (
+                    *peer, "publish", path, "--remote-path", alias))), cwd=self.root,
+                    capture_output=True, text=True, timeout=40)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Download the file before publishing its placeholder", result.stderr)
+                self.assertFalse((daemon.share / alias).exists())
+        self.run_cli(*peer, "publish", source, "--remote-path", "published")
+        self.run_cli(*peer, "publish", ordinary, "--remote-path", "ordinary-copy")
+        remote = daemon.share / "published"
+        wait_for("ordinary publication", 15,
+                 lambda: (remote / "note.txt").is_file()
+                 and (not remote_suffix or (remote / ordinary.name).is_file())
+                 and (daemon.share / "ordinary-copy").is_file())
+        self.assertEqual((remote / "note.txt").read_bytes(), b"keep this file")
+        if remote_suffix:
+            self.assertEqual((remote / ordinary.name).read_bytes(), ordinary.read_bytes())
+        self.assertEqual((daemon.share / "ordinary-copy").read_bytes(), ordinary.read_bytes())
+        listing = self.run_cli(*peer, "list", "--all")
+        for name in (managed.name, legacy.name, *aliases):
+            self.assertNotIn(name, listing)
+        self.assertFalse((remote / managed.name).exists())
+        self.assertFalse((remote / legacy.name).exists())
+
+
     @requires_version("v2", feature="migration")
     def test_old_daemon_formats_are_rejected_without_rewriting(self):
         for old_format in ("rust-json", "unversioned-sqlite", "future-sqlite"):
@@ -234,6 +290,67 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertIs(imported.pop("dry_run", None), False)
         self.assertEqual(preview["folders"], 1)
         self.assertEqual(preview, imported)
+
+    @requires_version("v2", feature="migration")
+    def test_migration_preserves_explicit_discovery_preferences(self):
+        cases = (
+            ("startup", {}, {"use_tracker": True, "use_relay_server": True}, (True, True)),
+            ("stopped", {b"folder_defaults.use_tracker": 1, b"folder_defaults.use_relay": 1},
+             {}, (True, True)),
+            ("omitted", {}, {}, (False, False)),
+            ("override", {b"folder_defaults.use_tracker": 1, b"folder_defaults.use_relay": 0},
+             {"use_tracker": False, "use_relay_server": True}, (False, True)),
+        )
+        for name, saved, startup, expected in cases:
+            with self.subTest(name=name):
+                node = self.make_node(name)
+                original = node.root / "old"
+                stopped_share_fixture(original, node.share)
+                state = {b"device": b"Migration source", b"folders": [{
+                    b"fc": {b"db_name": b"share.db"}, b"folder_id": 11,
+                    b"key": {b"secret": MIGRATION_KEY}, b"path": b"/old-share",
+                    b"ui_name": b"Imported share", b"sett": saved,
+                }]}
+                raw = encode(state)
+                (original / "sync.dat").write_bytes(
+                    b"d10:.fileguard40:" + sha1(raw).hexdigest().encode() + raw[1:])
+                config = node.root / "original.json"
+                config.write_text(json.dumps({"shared_folders": [{"dir": "/old-share", **startup}]}))
+                args = ("migrate", original, node.state, "--map",
+                        f"/old-share={node.share}", "--config", config)
+                source = original / "sync.dat"
+                original_bytes = source.read_bytes()
+                if name == "stopped":
+                    state[b"folders"][0][b"sett"] = {b"folder_defaults.use_tracker": b"invalid"}
+                    malformed = encode(state)
+                    source.write_bytes(b"d10:.fileguard40:" + sha1(malformed).hexdigest().encode()
+                                       + malformed[1:])
+                    for extra in (("--dry-run",), ()):
+                        failed = subprocess.run(
+                            cli_invocation(self.command, *map(str, (*args, *extra))),
+                            cwd=self.root, capture_output=True, text=True, timeout=40)
+                        self.assertNotEqual(failed.returncode, 0)
+                        self.assertIn("Folder 11: invalid discovery preference folder_defaults.use_tracker",
+                                      failed.stderr)
+                        self.assertFalse((node.state / "rustle-sync.sqlite3").exists())
+                    source.write_bytes(original_bytes)
+                preview = json.loads(self.run_cli(*args, "--dry-run"))
+                self.assertFalse((node.state / "rustle-sync.sqlite3").exists())
+                imported = json.loads(self.run_cli(*args))
+                self.assertTrue(preview.pop("dry_run"))
+                self.assertFalse(imported.pop("dry_run"))
+                self.assertEqual(preview, imported)
+                self.assertEqual(source.read_bytes(), original_bytes)
+                for _ in range(2):
+                    node.start(10)
+                    try:
+                        self.assertTrue(node.http("GET", "client")["paused"])
+                        folder, = node.http("GET", "folders")["folders"]
+                        prefs = node.http("GET", f"folders/{folder['id']}/prefs")
+                        self.assertIs(prefs["usetracker"], expected[0])
+                        self.assertIs(prefs["relay"], expected[1])
+                    finally:
+                        node.stop()
 
     @requires_version("v2", feature="migration")
     def test_migrate_resilio_stage_finishes_offline_with_stale_piece_bitmap(self):

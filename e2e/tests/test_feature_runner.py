@@ -30,6 +30,32 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_manifest_download_timeout_summary_is_target_only(self):
+        with TemporaryDirectory() as tmp:
+            share = Path(tmp)
+            (share / "exact").write_bytes(b"same")
+            (share / "different").write_bytes(b"wrong")
+            paths = {"exact": b"same", "different": b"expected", "missing": b"later"}
+            def http(method, route):
+                self.assertEqual(method, "GET")
+                if route == "folders/id/files":
+                    return {"files": [{"path": "exact", "progress": 100},
+                                      {"path": "different", "progress": 50},
+                                      {"path": "missing", "progress": 0}]}
+                self.assertEqual(route, "folders/id")
+                return {"synclevel": 2}
+            node = SimpleNamespace(share=share, http=http)
+            self.assertEqual(test_manifest_pages.manifest_download_summary(node, "id", paths), {
+                "exact": 1, "missing": 1, "different": 1, "unreadable": 0,
+                "indexed": 3, "partial": 1, "reported_complete": 1, "synclevel": 2,
+            })
+            def unavailable(*args):
+                raise TimeoutError("management timeout")
+            node.http = unavailable
+            summary = test_manifest_pages.manifest_download_summary(node, "id", paths)
+            self.assertEqual(summary["target_api"], "TimeoutError")
+            self.assertEqual(summary["exact"], 1)
+
     def test_standard_tls_fixture_child_failure_is_not_reported_as_success(self):
         # CI may run the implementation suite first in this interpreter.
         # Verify the fixture's isolation in a genuinely fresh runner process,
@@ -221,7 +247,6 @@ os._exit(0)
         extended = self.list_cases("--profile", "v3")
         for case in (
             "test_utp_only_transfers_both_directions",
-            "test_dht_discovers_peer_after_shared_utp_port_fallback",
             "test_tls_same_origin_management_update_and_rest_session",
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_background_bidirectional_updates_large_file_and_delete",
@@ -247,7 +272,7 @@ os._exit(0)
             "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
-            "test_dht_only_discovery_transfers_without_known_hosts",
+            "test_http_api_dht_prefs_settings_and_zero_unsolicited_default",
             "link_join_contract",
             "test_advanced_reader_uses_second_known_host_after_restart",
             "test_advanced_member_pending_and_revoked_survive_restart",
@@ -258,6 +283,47 @@ os._exit(0)
         ):
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
+
+    def test_tunnel_compression_requires_the_rustle_profile(self):
+        compressed = "test_session_reports_and_resets_compressed_bytes"
+        uncompressed = "test_session_reports_and_resets_uncompressed_transfer"
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                diagnostics = self.list_cases("--profile", profile, "--feature", "diagnostics")
+                self.assertIn(uncompressed, diagnostics)
+                if profile in ("rustle", "all"):
+                    self.assertIn(compressed, diagnostics)
+                else:
+                    self.assertNotIn(compressed, diagnostics)
+
+    def test_ordinary_rsls_remote_names_require_the_rustle_profile(self):
+        managed = "test_cli_publish_never_transfers_managed_placeholders"
+        extension = {"ordinary_suffix_placeholder_contract",
+                     "test_cli_publish_preserves_ordinary_rsls_remote_name"}
+        v2 = self.list_cases("--profile", "v2")
+        v3 = self.list_cases("--profile", "v3")
+        self.assertIn(managed, v2)
+        self.assertNotIn("placeholder_contract", v2)
+        self.assertIn("placeholder_contract", v3)
+        self.assertFalse(extension & v3)
+        for profile in ("rustle", "all"):
+            self.assertLessEqual(extension, self.list_cases("--profile", profile))
+
+    def test_dht_peer_discovery_requires_the_rustle_profile(self):
+        cases = {
+            "test_daemon_discovers_peer_via_dht_sync_conf",
+            "test_dht_discovers_peer_on_shared_utp_socket",
+            "test_dht_discovers_peer_after_shared_utp_port_fallback",
+            "test_dht_announces_utp_port_with_explicit_udp_ports",
+            "test_dht_only_discovery_transfers_without_known_hosts",
+        }
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                if profile in ("v2", "v3"):
+                    self.assertFalse(cases & self.list_cases("--profile", profile))
+                else:
+                    discovery = self.list_cases("--profile", profile, "--feature", "discovery")
+                    self.assertLessEqual(cases, discovery)
 
     def test_list_does_not_filter_by_implementation_name(self):
         for options in (

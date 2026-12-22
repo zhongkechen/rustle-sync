@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__ as VERSION
 from .archive import ARCHIVE, retention_days
 from .codec import sha
-from .daemon import ManagementError, endpoint, host_list
+from .daemon import ManagementError, endpoint, host_list, validate_default_sync_level, validate_share_file_ttl
 from .diagnostics import PREFERENCES, preferences
 from .protocol import StandardKey
 from .schedule import rate
@@ -564,8 +564,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
             show_always = params["files_default_show_always"]
             if not isinstance(show_always, bool):
                 raise ValueError("show_always must be a boolean")
-        share_ttl = int(params["share_file_ttl"]) if "share_file_ttl" in params else None
-        default_sync = int(params["defaultsynclevel"]) if "defaultsynclevel" in params else None
+        # The setters validate these ranges too, but a multi-field request
+        # must be rejected before any earlier setting is saved or published.
+        share_ttl = validate_share_file_ttl(params["share_file_ttl"]) if "share_file_ttl" in params else None
+        default_sync = validate_default_sync_level(params["defaultsynclevel"]) if "defaultsynclevel" in params else None
         node = self.node
         with node.lock:
             if name is not None:
@@ -1042,8 +1044,15 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 if file is None:
                     raise ManagementError("Unknown file", status=404)
                 if method != "GET":
-                    node.select_file(folder.config.id, file["path"], flag(params["download"]))
-                    file["selectedfordownload"] = flag(params["download"])
+                    remove = params.get("remove", False)
+                    if not isinstance(remove, bool):
+                        raise ValueError("remove must be a boolean")
+                    node.select_file(folder.config.id, file["path"], flag(params["download"]), remove=remove)
+                    if remove:
+                        return {"id": file["id"], "removed": True}
+                    file = next((entry for entry in file_views(folder) if entry["id"] == path[3]), None)
+                    if file is None:
+                        raise ManagementError("Unknown file", status=404)
                 return file
         if endpoint_name == "activity" and len(path) == 3 and method == "GET":
             return folder_view(folder)

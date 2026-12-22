@@ -138,6 +138,42 @@ class TunnelCompressionTests(unittest.TestCase):
             s_c.close()
             s_s.close()
 
+    def test_idle_heartbeat_yields_without_consuming_next_frame_or_resetting_limit(self):
+        s_c, s_s, sender, receiver = self._make_tunnel_pair()
+        try:
+            channel = b"test"
+            sender.ping()
+            sender.mux(3, channel, b"next")
+            sender.flush_compressed()
+            self.assertEqual(receiver.read_frame(yield_heartbeat=True), (5, bytes(4), b""))
+            self.assertEqual(receiver.read_frame(), (3, channel, b"next"))
+            sender.ping()
+            sender.mux(3, channel, b"active")
+            sender.flush_compressed()
+            self.assertEqual(receiver.read_frame(), (3, channel, b"active"))
+
+            # A heartbeat between two compressed fragments is not part of
+            # the inner frame and must not corrupt its bytes.
+            payload = b"fragmented" * 80
+            inner = b"\x02" + pack(10 + len(payload)) + b"\x03" + channel + payload
+            def compressed(part):
+                data = zlib.compress(part)
+                sender.send(b"\x02" + pack(10 + len(data)) + b"\x06" + bytes(4) + data)
+            compressed(inner[:7])
+            sender.ping()
+            compressed(inner[7:])
+            self.assertEqual(receiver.read_frame(yield_heartbeat=True), (3, channel, payload))
+
+            for _ in range(63):
+                sender.ping()
+                self.assertEqual(receiver.read_frame(yield_heartbeat=True)[0], 5)
+            sender.ping()
+            with self.assertRaisesRegex(ValueError, "Too many consecutive tunnel heartbeats"):
+                receiver.read_frame(yield_heartbeat=True)
+        finally:
+            s_c.close()
+            s_s.close()
+
     def test_0x06_rejected_when_allow_compressed_rx_is_false(self):
         s_c, s_s, c_tun, s_tun = self._make_tunnel_pair(client_compress=True, server_allow_rx=False, delay_size=512)
         try:

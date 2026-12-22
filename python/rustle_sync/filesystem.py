@@ -63,8 +63,8 @@ def manifest_mode(logical, default=None):
 
 
 def directory_mtime(logical):
-    # A POSIX directory manifest can carry only the version timestamp.
-    if b"mtime" not in logical and _posix_mode(logical) is not None:
+    # Directory manifests can carry the modification time as the version timestamp.
+    if b"mtime" not in logical and logical.get(b"type") == 2:
         return logical.get(b"time")
     return logical.get(b"mtime")
 

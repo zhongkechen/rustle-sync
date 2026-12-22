@@ -2,6 +2,7 @@
 
 """Standard-share sessions for listening and scheduled peer reconciliation."""
 
+import base64
 from collections import deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
@@ -27,7 +28,7 @@ from .manifest import ManifestBudget, manifest_entries, node_children
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
-    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, Tunnel, decode_record_sized, open_state,
+    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, StandardKey, Tunnel, decode_record_sized, open_state,
 )
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
@@ -183,10 +184,10 @@ class PeerSession:
     def refresh_tree(self):
         self.tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
 
-    def receive(self, *, deadline=None):
+    def receive(self, *, deadline=None, yield_heartbeat=False):
         if self.folder.config != self.config:
             raise EOFError("Folder settings changed")
-        self.frame(*self.tunnel.read_frame(deadline=deadline))
+        self.frame(*self.tunnel.read_frame(deadline=deadline, yield_heartbeat=yield_heartbeat))
 
     def apply_offers(self):
         while self.offers:
@@ -529,13 +530,28 @@ def reconcile(session):
     if session.advanced is None:
         folder.remember_public(verifier.public_bytes_raw())
     session.channels[channel] = Channel(kind="state")
+    checkpoint_enabled = (folder.config.selective and isinstance(folder.key, StandardKey)
+                          and folder.key.kind in ("B", "E", "H"))
+    observed = None
+    peer = tunnel.remote_peer
     if root == session.tree.root:
         availability, _ = session.tree.availability()
-        tunnel.message(channel, {b"m": b"get_have_pieces", b"prev_hash": availability})
-        if tunnel.expect(channel, b"have_pieces")[b"hash"] == availability:
+        previous, settled = (folder.availability_checkpoint(peer, root) if checkpoint_enabled
+                             else (availability, None))
+        tunnel.message(channel, {b"m": b"get_have_pieces",
+                                 b"prev_hash": previous or bytes(folder.key.digest_size)})
+        remote_hash = tunnel.expect(channel, b"have_pieces")[b"hash"]
+        if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
+            observed = remote_hash
+        same_settled_state = observed is not None and observed == previous and settled == availability
+        if remote_hash == availability or (same_settled_state and folder.selective_idle(session.tree)):
             tunnel.mux(4, channel)
             session.channels.pop(channel, None)
+            if observed is not None:
+                folder.remember_availability(peer, root, observed, availability)
             return
+    elif checkpoint_enabled:
+        folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
     remote = remote_tree(
         tunnel, channel, verifier, root,
         hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
@@ -588,6 +604,9 @@ def reconcile(session):
     tunnel.mux(4, channel)
     tunnel.flush_compressed()
     session.channels.pop(channel, None)
+    if observed is not None and root == session.tree.root:
+        settled = session.tree.availability()[0] if not offers else None
+        folder.remember_availability(peer, root, observed, settled)
 
 
 def sync_peer_connection(
@@ -596,9 +615,26 @@ def sync_peer_connection(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None,
+    on_tunnel_stats=None, lan_peer_id=None,
 ):
     advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
+    standard_lan = (lan_peer_id is not None and isinstance(folder.key, StandardKey)
+                    and folder.key.kind in ("A", "B") and not folder.config.service)
+    use_psk = standard_lan and lan_peer_id[0] >> 4 >= 2
+    if use_psk:
+        try:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE  # PSK authentication; no certificate ciphers.
+            context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+            context.set_ciphers("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")
+            context.options |= ssl.OP_NO_TICKET | ssl.OP_NO_RENEGOTIATION
+            identity = base64.b32encode(folder.key.share).decode("ascii")
+            context.set_psk_client_callback(lambda _: (identity, folder.key.password))
+            connection = context.wrap_socket(connection, do_handshake_on_connect=False)
+        except (OSError, ValueError):
+            connection.close()
+            raise
     if advanced is not None:
         if advanced.revoked:
             connection.close()
@@ -610,13 +646,16 @@ def sync_peer_connection(
             raise
     with connection, (track(connection) if track else nullcontext(SocketWire(connection))) as wire:
         try:
+            if use_psk:
+                connection.settimeout(15)
+                connection.do_handshake()
             tunnel = Tunnel(
                 wire, endpoint, port, folder.key, folder.peer_id,
                 verbose=False, ifp=ifp,
                 compress_stream=compress_stream,
                 compress_delay_size=compress_delay_size,
                 compress_delay_time=compress_delay_time,
-                secure_share=advanced.share if advanced is not None else None,
+                secure_share=folder.key.share if use_psk or advanced is not None else None,
             )
         except (AdvancedAccessRevoked, ssl.SSLError) as error:
             # An alert before authenticating the owner does not establish revocation.
@@ -625,6 +664,8 @@ def sync_peer_connection(
                          or error.reason == "SSLV3_ALERT_CERTIFICATE_REVOKED")):
                 advanced.mark_revoked()
             raise
+        if standard_lan and tunnel.remote_peer != lan_peer_id:
+            raise ValueError("Peer ID differs from the LAN announcement")
         wire.authenticated = True
         if tunnel.remote_peer == folder.peer_id:
             raise ValueError("Cannot sync with the local peer ID")
@@ -648,7 +689,7 @@ def sync_peer(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None,
+    on_tunnel_stats=None, lan_peer_id=None,
 ):
     connection = socket.create_connection((address, port), timeout=5)
     endpoint = _canonical_ip(connection.getpeername()[0])
@@ -658,7 +699,7 @@ def sync_peer(
         compress_stream=compress_stream,
         compress_delay_size=compress_delay_size,
         compress_delay_time=compress_delay_time,
-        on_tunnel_stats=on_tunnel_stats,
+        on_tunnel_stats=on_tunnel_stats, lan_peer_id=lan_peer_id,
     )
 
 
@@ -717,7 +758,9 @@ def accept_peer(
                 delay = max(0, next_poll - time.monotonic())
                 session.tunnel.flush_compressed()
                 if session.tunnel.has_buffered_rx() or (delay > 0 and select.select([connection], [], [], delay)[0]):
-                    session.receive()
+                    # A complete heartbeat is an idle event, not a reason
+                    # to wait for another frame past the reconciliation poll.
+                    session.receive(yield_heartbeat=True)
                 else:
                     reconcile(session)
                     with folder.lock:

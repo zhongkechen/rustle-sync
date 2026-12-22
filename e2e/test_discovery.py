@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""LAN and Tracker discovery workflows."""
+"""LAN, Tracker and DHT discovery workflows."""
 
 import hashlib
 import base64
@@ -18,6 +18,7 @@ from http_helpers import wait_until
 from profiles import requires_version
 from sync_scenarios import progress, wait_for
 from standard_tls_peer import context, exchange
+from lan_handshake_peer import run_listener
 
 
 class DiscoveryTests(DaemonTestCase):
@@ -62,9 +63,10 @@ class DiscoveryTests(DaemonTestCase):
     @requires_version("v3", feature="advanced")
     def test_advanced_enrollment_discovers_owner_via_lan(self):
         lan_port = allocate_lan_port(self.command, self.peer_command)
-        lan_mode = 1 if sys.platform == "darwin" else 2
+        # Only the owner advertises a pending invitation. Loopback does not
+        # advertise broadcast capability on Linux, so use IPv4 multicast.
         config = {"lan_discovery": True, "lan_port": lan_port,
-                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
+                  "lan_discovery_mode": 1, "bind_interface": LOOPBACK}
         owner = self.start_node("advanced-lan-owner", command=self.peer_command, **config)
         member = self.start_node("advanced-lan-member", **config)
         self.check_advanced_discovery(owner, member, tracker=False)
@@ -154,7 +156,7 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "relayed.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=40)
 
-    @requires_version("v2", feature="discovery")
+    @requires_version("rustle", feature="discovery")
     def test_daemon_discovers_peer_via_dht_sync_conf(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind((LOOPBACK, 0))
@@ -175,13 +177,64 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "dht.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
 
-    @requires_version("v2", feature="discovery")
+    @requires_version("rustle", feature="discovery")
     def test_dht_discovers_peer_on_shared_utp_socket(self):
         self.check_dht_on_shared_utp_socket(listen_host="::")
 
-    @requires_version("v2", feature="discovery")
+    @requires_version("rustle", feature="discovery")
     def test_dht_discovers_peer_after_shared_utp_port_fallback(self):
         self.check_dht_on_shared_utp_socket(listen_host=LOOPBACK, force_fallback=True)
+
+    @requires_version("rustle", feature="discovery")
+    def test_dht_announces_utp_port_with_explicit_udp_ports(self):
+        _, hub_port = next(self.ports)
+        with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:0",
+                            "--public-host", LOOPBACK) as origin:
+            with HTTP.open(origin + "/sync.conf", timeout=5) as response:
+                seed = json.load(response)["dht_nodes"][0]["addr"]
+            config = {"enable_dht": True, "enable_utp": True, "tunnel_protocols": ["utp"],
+                      "lan_discovery": False, "dht_bootstrap_nodes": [seed], "dht_refresh_interval": 1}
+            prefs = {"searchlan": False, "searchdht": True, "usetracker": False, "relay": False}
+            # Zero requests a separate ephemeral DHT socket. Check the Hub's record
+            # before the other peer joins so a reverse connection cannot mask a bad port.
+            sender = self.start_node("separate", dht_port=0, **config)
+            settings = sender.http("GET", "client/settings")
+            self.assertGreater(settings["dht_port"], 0)
+            self.assertNotEqual(settings["dht_port"], settings["udp_port"])
+            key = exchange({"operation": "generate"})
+            sender.control("share_join", path=str(sender.share), secret=key["write_key"], **prefs)
+            info_hash = bytes.fromhex(key["share"])
+            query = encode({b"t": b"check", b"y": b"q", b"q": b"get_peers",
+                            b"a": {b"id": b"x" * 20, b"info_hash": info_hash}})
+            expected = socket.inet_aton(LOOPBACK) + settings["udp_port"].to_bytes(2, "big")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect((LOOPBACK, int(seed.rsplit(":", 1)[1])))
+                probe.settimeout(1)
+
+                def announced():
+                    probe.send(query)
+                    # The Hub may challenge a new contact with a ping before replying.
+                    for _ in range(2):
+                        reply = decode(probe.recv(4096))
+                        if reply.get(b"t") == b"check":
+                            values = reply[b"r"].get(b"values", [])
+                            if values:
+                                self.assertEqual(values, [expected])
+                                return True
+                            break
+                    return False
+
+                wait_for("Hub to publish the sender's uTP endpoint", 10, announced)
+
+            receiver = self.make_node("shared", command=self.peer_command, **config)
+            receiver.config["dht_port"] = receiver.peer_port
+            receiver.start(10)
+            content = b"uTP transfer with explicit DHT ports"
+            (sender.share / "ports.txt").write_bytes(content)
+            receiver.control("share_join", path=str(receiver.share), secret=key["read_key"], **prefs)
+            received = receiver.share / "ports.txt"
+            wait_for("DHT discovery with explicit UDP ports", 25,
+                     lambda: received.is_file() and received.read_bytes() == content)
 
     def check_dht_on_shared_utp_socket(self, *, listen_host, force_fallback=False):
         _, hub_port = next(self.ports)
@@ -314,6 +367,25 @@ class DiscoveryTests(DaemonTestCase):
                 self.assertFalse((sibling / name).exists())
         self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
 
+    @requires_version("v2", feature="discovery", peer_fixture="standard TLS-PSK client")
+    def test_inbound_tunnel_heartbeat_does_not_delay_first_sync(self):
+        for i, heartbeats in enumerate((0, 1, 3)):
+            with self.subTest(heartbeats=heartbeats):
+                target = self.start_node(f"heartbeat-receiver-{i}", listen_host=LOOPBACK)
+                key = exchange({"operation": "generate"})
+                target.http("POST", "folders", {"path": str(target.share), "secret": key["read_key"],
+                            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False})
+                name = f"heartbeat-{i}.bin"
+                payload = b"daemon initiated first reconciliation" * (i + 1)
+                self.assertIs(exchange({"operation": "reconcile_after_heartbeat",
+                                        "write_key": key["write_key"], "port": target.peer_port,
+                                        "cipher": "DHE-PSK-AES128-GCM-SHA256", "index": i,
+                                        "heartbeats": heartbeats, "name": name,
+                                        "payload": payload.hex()}), True)
+                wait_for("same-connection signed file contents", 15,
+                         lambda: (target.share / name).is_file() and (target.share / name).read_bytes() == payload)
+        self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
+
     @requires_version("v2", feature="discovery")
     def test_lan_discovery_syncs_without_known_hosts(self):
         self.check_ipv4_lan_discovery(1 if sys.platform == "darwin" else 2)
@@ -321,6 +393,56 @@ class DiscoveryTests(DaemonTestCase):
     @requires_version("v2", feature="discovery")
     def test_ipv4_multicast_lan_discovery_syncs_without_known_hosts(self):
         self.check_ipv4_lan_discovery(1)
+
+    @requires_version("v2", feature="discovery", peer_fixture="standard LAN listener")
+    def test_outbound_lan_selects_handshake_from_remote_peer_id(self):
+        import sqlite3
+        from contextlib import closing
+
+        ports = allocate_ports(10)
+        self.ports = iter(zip(ports[::2], ports[1::2]))
+        for i, (prefix, cipher, outcome, old_local) in enumerate((
+            (0x1f, None, "transfer", False),
+            (0x20, "DHE-PSK-AES128-GCM-SHA256", "transfer", True),
+            (0xf0, "DHE-PSK-AES256-GCM-SHA384", "transfer", False),
+            (0x20, "DHE-PSK-AES128-GCM-SHA256", "wrong_psk", False),
+            (0x20, "DHE-PSK-AES256-GCM-SHA384", "wrong_id", False),
+        )):
+            with self.subTest(prefix=prefix, outcome=outcome):
+                port = allocate_lan_port(self.command, host=LOOPBACK)
+                target = self.start_node(f"lan-handshake-{i}", listen_host=LOOPBACK,
+                                         lan_discovery=True, lan_port=port, lan_discovery_mode=2,
+                                         bind_interface=LOOPBACK, enable_dht=False,
+                                         tunnel_protocols=["tcp"], enable_utp=False)
+                try:
+                    if old_local:
+                        target.stop()
+                        local = "1f" + "a5" * 19
+                        with closing(sqlite3.connect(target.state / "rustle-sync.sqlite3")) as db, db:
+                            db.execute("UPDATE settings SET value=? WHERE name='peer_id'", (json.dumps(local),))
+                        target.start(10)
+                        self.assertEqual(target.http("GET", "client")["peerid"], local)
+                    local = target.http("GET", "client")["peerid"]
+                    key = exchange({"operation": "generate"})
+                    target.http("POST", "folders", {"path": str(target.share), "secret": key["read_key"],
+                                "searchlan": True, "searchdht": False, "usetracker": False, "relay": False})
+                    advertised = (bytes([prefix]) + bytes([i + 1]) * 19).hex()
+                    actual = "20" + "fe" * 19 if outcome == "wrong_id" else advertised
+                    name = f"lan-handshake-{i}.bin"
+                    payload = b"daemon originated signed transfer"
+                    result = run_listener({"write_key": key["write_key"], "lan_port": port,
+                                           "advertised": advertised, "actual": actual, "local": local,
+                                           "cipher": cipher, "outcome": outcome, "name": name,
+                                           "payload": payload.hex()})
+                    self.assertEqual(result, {"opening": "tls" if prefix >= 0x20 else "srp", "outcome": outcome})
+                    if outcome == "transfer":
+                        wait_for("signed file on outbound LAN connection", 10,
+                                 lambda: (target.share / name).is_file() and (target.share / name).read_bytes() == payload)
+                    else:
+                        self.assertFalse((target.share / name).exists())
+                finally:
+                    target.stop()
+        self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):
