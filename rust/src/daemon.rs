@@ -1802,7 +1802,7 @@ fn handle(request: Request, node: &Node, auth: &Management) {
         return;
     };
     if !auth.authorized(&request) {
-        web::unauthorized(request);
+        web::unauthorized(request, auth.has_basic());
         return;
     }
     let mut body = Vec::new();

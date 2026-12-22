@@ -123,7 +123,7 @@ This example lists local shares with `curl`. Include credentials if you enabled 
 curl -fsS http://127.0.0.1:8888/api/v2/folders
 ```
 
-Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
+Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. If Basic is not configured, unauthorized REST requests return a Bearer challenge instead of triggering a browser Basic login prompt. The dashboard's API-key prompt keeps the entered key only in page memory, clears any previously stored session key and requires re-entry after a page reload. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
 
 | REST path | Purpose |
 | --- | --- |

@@ -326,9 +326,13 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def api_authorized(self, _params=None):
         return self.primary_authorized() or self.server.valid_session(None, self.bearer())
 
-    def unauthorized(self):
+    def unauthorized(self, *, basic=True):
+        # API-key-only clients can authenticate with Bearer, not Basic.
+        # A Basic challenge would open a browser login prompt before fetch
+        # can deliver the 401 to the dashboard's API-key form.
+        scheme = "Basic" if basic else "Bearer"
         self.respond(401, {"status": 401, "error": "Authentication required"},
-                     WWW_Authenticate='Basic realm="Rustle Sync"')
+                     WWW_Authenticate=f'{scheme} realm="Rustle Sync"')
 
     def issued(self, legacy):
         cookie, token = self.server.issue(legacy=legacy)
@@ -403,7 +407,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 # not an existing session token.
                 mint = path == ("token",) and self.command in ("GET", "POST")
                 if not (self.primary_authorized() if mint else self.api_authorized()):
-                    self.unauthorized()
+                    self.unauthorized(basic=self.basic_required())
                     return
                 if mint:
                     self.issued(legacy=False)
