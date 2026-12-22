@@ -63,9 +63,10 @@ class DiscoveryTests(DaemonTestCase):
     @requires_version("v3", feature="advanced")
     def test_advanced_enrollment_discovers_owner_via_lan(self):
         lan_port = allocate_lan_port(self.command, self.peer_command)
-        lan_mode = 1 if sys.platform == "darwin" else 2
+        # Only the owner advertises a pending invitation. Loopback does not
+        # advertise broadcast capability on Linux, so use IPv4 multicast.
         config = {"lan_discovery": True, "lan_port": lan_port,
-                  "lan_discovery_mode": lan_mode, "bind_interface": LOOPBACK}
+                  "lan_discovery_mode": 1, "bind_interface": LOOPBACK}
         owner = self.start_node("advanced-lan-owner", command=self.peer_command, **config)
         member = self.start_node("advanced-lan-member", **config)
         self.check_advanced_discovery(owner, member, tracker=False)
