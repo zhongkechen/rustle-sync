@@ -56,7 +56,17 @@ fn wrong_key_and_corrupt_page_rejected_and_wal_is_encrypted() -> Result<()> {
 
 fn put_rust_archive(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
-    tx.execute("INSERT INTO folders VALUES ('rust-folder', ?1)", [r#"{"id":"rust-folder","key":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","name":"test","path":null,"format":"B"}"#])?;
+    use rustle_sync::protected_selection::encode_selection_path;
+    let config = serde_json::json!({
+        "id": "rust-folder", "key": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "name": "test", "path": null, "format": "B",
+        "selected": [encode_selection_path(b"a/b")?, encode_selection_path(b"a/\xff")?],
+        "excluded": [encode_selection_path(b"a/\xef\xbf\xbd")?],
+    });
+    tx.execute(
+        "INSERT INTO folders VALUES ('rust-folder', ?1)",
+        [config.to_string()],
+    )?;
     tx.execute(
         "INSERT INTO archives VALUES ('rust-folder', ?1, 'r', ?2, ?3, ?4, 0, 0, 'fixture', ?5)",
         params![
@@ -508,6 +518,29 @@ fn real_python_rust_sqlcipher_handoff_in_both_directions() -> Result<()> {
         assert_ciphertext(&path)?;
         let mut db = protected_db::open(&path, &key)?;
         assert_eq!(value(&db, "python")?, MARKER);
+        let folder = if first == "rust" {
+            "rust-folder"
+        } else {
+            "python-folder"
+        };
+        let raw: String =
+            db.query_row("SELECT config FROM folders WHERE id=?1", [folder], |row| {
+                row.get(0)
+            })?;
+        let config: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(
+            rustle_sync::protected_selection::read_selection(&config, "selected")?,
+            vec![b"a/b".to_vec(), b"a/\xff".to_vec()]
+        );
+        assert_eq!(
+            rustle_sync::protected_selection::read_selection(&config, "excluded")?,
+            if first == "rust" {
+                vec![b"a/\xef\xbf\xbd".to_vec(), b"a/\xfe".to_vec()]
+            } else {
+                vec![b"a/\xef\xbf\xbd".to_vec()]
+            }
+        );
+
         if first == "python" {
             let blob: Vec<u8> = db.query_row(
                 "SELECT object_refs.data FROM archives JOIN object_refs
@@ -1050,6 +1083,10 @@ fn both_readers_reject_incompatible_state_without_writes() -> Result<()> {
         "UPDATE advanced_shares SET data=CAST('d10:descriptor1:x' || substr(data,2) AS BLOB)",
         "INSERT INTO object_refs VALUES ('owner',1,x'',x'61',CAST('d7:versioni2ee' AS BLOB))",
         "UPDATE folders SET config=json_set(config,'$.format','advanced-pq')",
+        "UPDATE folders SET config=json_set(config,'$.selected',json('[\"FF\"]'))",
+        "UPDATE folders SET config=json_set(config,'$.excluded',json('[\"612f2e2e\"]'))",
+        "UPDATE folders SET config=json_set(config,'$.selected',null)",
+        "UPDATE folders SET config=json_set(config,'$.excluded',json('[1]'))",
         "UPDATE transfer_jobs SET data=json_set(data,'$.state',7)",
         "UPDATE transfer_jobs SET data=json_set(data,'$.expiration','123')",
         "UPDATE transfer_jobs SET data=json_set(data,'$.ttl',-1)",
@@ -1083,5 +1120,29 @@ fn durable_publish_rejects_symlink_for_store_root() -> Result<()> {
     let key = VolumeKey::generate()?;
     assert!(seal_durable(&b"first"[..], &root, &key, Purpose::Partial, &[3; 32], 5).is_err());
     assert_eq!(fs::read_dir(outside)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn shared_protected_selection_path_vectors() -> Result<()> {
+    use rustle_sync::protected_selection::{
+        decode_selection_path, encode_selection_path, read_selection,
+    };
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../resources/vectors/protected-selection-paths.json"
+    ))?;
+    for vector in vectors["valid"].as_array().unwrap() {
+        let raw: Vec<u8> = serde_json::from_value(vector["bytes"].clone())?;
+        let text = vector["stored"].as_str().unwrap();
+        assert_eq!(encode_selection_path(&raw)?, text);
+        assert_eq!(decode_selection_path(text)?, raw);
+    }
+    for value in vectors["invalid"].as_array().unwrap() {
+        assert!(decode_selection_path(value.as_str().unwrap()).is_err());
+    }
+    for value in vectors["invalid_arrays"].as_array().unwrap() {
+        assert!(read_selection(&serde_json::json!({"selected": value}), "selected").is_err());
+    }
+    assert!(read_selection(&serde_json::json!({}), "excluded")?.is_empty());
     Ok(())
 }

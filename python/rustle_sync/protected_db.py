@@ -17,6 +17,7 @@ from .filesystem import safe_name
 from .identity import generate_peer_id
 from .jobs import TransferJobRecord, is_job_folder_id, validate_job_registrations
 from .protected_object import MAX_REFERENCE_PARTS, Purpose, decode_reference_record, verify_referenced
+from .protected_selection import read_selection
 from .protocol import StandardKey
 from .state_contract import valid_folder_id
 from .store import APPLICATION_ID, SCHEMA_VERSION, FolderConfig, validate_advanced_rows
@@ -289,6 +290,8 @@ def _preflight(db, storage):
                 or (config["path"] is not None and (not isinstance(config["path"], str)
                                                     or not Path(config["path"]).is_absolute()))):
             raise ValueError("Invalid protected folder registration")
+        for field in ("selected", "excluded"):
+            read_selection(config, field)
         key = config.get("key")
         if not isinstance(key, str) or (not key) != bool(advanced):
             raise ValueError("Invalid advanced registration")

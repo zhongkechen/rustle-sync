@@ -293,6 +293,14 @@ fn preflight(db: &Connection, storage: &Path) -> Result<()> {
     );
     validate_advanced_rows(db, storage)?;
     SqliteStore::validate_registrations(db, storage)?;
+    let mut query = db.prepare("SELECT config FROM folders")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let config: serde_json::Value = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+        for field in ["selected", "excluded"] {
+            crate::protected_selection::read_selection(&config, field)?;
+        }
+    }
     validate_references(db)
 }
 

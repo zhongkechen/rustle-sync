@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from rustle_sync import protected_db
 from rustle_sync.protected_object import decode_reference_record, encode_reference_record
+from rustle_sync.protected_selection import encode_selection_path, read_selection
 from rustle_sync.volume_key import VolumeKey
 
 MARKER = "adr1-secret-synthetic-database-fixture"
@@ -270,9 +271,20 @@ def transfer(mode, dbfile, keyfile):
                     "AND purpose=2 AND root=? AND path=?", (b"/archive", b"rust-stored"),
                 ).fetchone()
                 assert decode_reference_record(record, 2) == [(b"r" * 32, b"R" * 32, 4)]
+                config, = db.execute("SELECT config FROM folders WHERE id='rust-folder'").fetchone()
+                config = json.loads(config)
+                assert read_selection(config, "selected") == [b"a/b", b"a/\xff"]
+                assert read_selection(config, "excluded") == [b"a/\xef\xbf\xbd"]
+                config["excluded"].append(encode_selection_path(b"a/\xfe"))
+                db.execute("UPDATE folders SET config=? WHERE id='rust-folder'", (json.dumps(config),))
             elif mode == "create":
-                db.execute("INSERT INTO folders VALUES ('python-folder', ?)",
-                           ('{"id":"python-folder","key":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","name":"test","path":null,"format":"B"}',))
+                config = {
+                    "id": "python-folder", "key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                    "name": "test", "path": None, "format": "B",
+                    "selected": [encode_selection_path(path) for path in (b"a/b", b"a/\xff")],
+                    "excluded": [encode_selection_path(b"a/\xef\xbf\xbd")],
+                }
+                db.execute("INSERT INTO folders VALUES ('python-folder', ?)", (json.dumps(config),))
                 db.execute(
                     "INSERT INTO archives VALUES ('python-folder', ?, 'p', ?, ?, ?, 0, 0, 'fixture', ?)",
                     (b"/archive", b"old", b"python-stored", b"h", b"le"),
