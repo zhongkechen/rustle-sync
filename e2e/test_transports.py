@@ -53,9 +53,16 @@ class TransportTests(DaemonTestCase):
             wait_for("direct TCP to replace the relayed connection", 20,
                      lambda: self.online_transports(receiver, fid) == {"tcp"})
 
-        write(sender, "direct.bin", b"direct after hub stopped\n")
-        self.expect_file(receiver, "direct.bin", b"direct after hub stopped\n")
-        self.assertIn("tcp", self.online_transports(receiver, fid))
+        payload = b"direct after hub stopped\n"
+        write(sender, "direct.bin", payload)
+        destination = receiver.share / "direct.bin"
+        # The destination becomes visible before an outbound reconciliation
+        # finishes and publishes its successful transport status. Require both
+        # observations within the original file-delivery deadline.
+        wait_for("exact direct file and online TCP after the hub stops", 25, lambda: (
+            destination.is_file() and destination.read_bytes() == payload
+            and "tcp" in self.online_transports(receiver, fid)
+        ))
 
     @requires_version("v2", feature="transport")
     def test_utp_only_transfers_both_directions(self):
