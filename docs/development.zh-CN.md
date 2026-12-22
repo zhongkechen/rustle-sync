@@ -105,6 +105,8 @@ python3 -m unittest discover -s e2e/tests -v
 
 在 Linux 上，`test_lan_discovery_syncs_without_known_hosts` 使用 IPv4 广播（模式 2），`test_ipv4_multicast_lan_discovery_syncs_without_known_hosts` 使用 IPv4 组播（模式 1）。macOS 上原有 LAN 用例仍使用组播。两个用例均使用全新只读共享、IPv4 回环绑定和双方协商的 LAN 端口，不使用已知对端、DHT、Tracker 或 Relay。
 
+IPv6 回环 LAN 用例以两种启动顺序使用全新对端，要求观察到经过认证且在线的 IPv6 TCP 对端及完全一致的文件内容，不使用已知对端地址、DHT、Tracker 或 Relay。两种实现均尝试组播；仅当显式选择回环接口时，无论组播发送成功与否，也尝试向 `::1` 单播。发送成功不代表组播已送达，复用端口的单播套接字也可能只有一个监听者收到报文；任一对端均可发起经过认证的双向会话。详细日志区分路径不可用与操作系统已接受发送，不据此宣称报文已送达或实现双向发现。
+
 对于由新鲜 LAN 公告触发的普通 A/B 共享出站 TCP 连接，远端 Peer ID 首字节的高四位为 0–1 时选择 SRP，为 2–15 时选择 TLS 1.2 DHE-PSK AES-GCM。选择与本地 ID 无关；同步前核对隧道远端 ID 与公告一致，认证失败不改用 SRP 重试 TCP。没有 LAN ID 的已知地址、仅 Tracker/DHT 发现的对端、其他共享类型、高级共享证书 TLS、uTP 与 Relay 保留原分流。`test_outbound_lan_selects_handshake_from_remote_peer_id` 使用只发送 LAN 公告的被动监听夹具，覆盖边界、两种 PSK 套件、保留的旧本地 ID、错误凭据和远端 ID 不一致，验证守护进程主动建立的连接上签名文件的完整内容。
 
 `test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` 使用独立的 TLS-PSK 协议夹具，而非指定的对端。使用 A/B 共享的二进制凭据和规范 Base32 共享标识认证，验证两个 DHE-PSK AES-GCM 套件、分段 ClientHello、未知或错误凭据、暂停共享及其他共享凭据，随后发送签名文件并验证只读被测端落盘及共享隔离。签名及密钥生成在夹具子进程中执行，通过私有管道传递参数，黑盒运行器不导入实现。新建守护进程和直连客户端的 Peer ID 为 20 字节，首字节固定 `0x20`，其余 19 字节来自操作系统随机源。已有、迁移导入及显式指定的 20 字节身份不改写，即使首字节不同；此规则仅用于生成，不用于拒绝来访节点。DHT 节点 ID 和共享凭据不变。原版 LAN 互操作测试独立运行。SRP 与高级共享证书 TLS 保留原有分流。Python 守护进程直接 TLS-PSK 需要 Python 3.13+ 及启用 PSK 的 OpenSSL 构建。不支持 `ssl.HAS_PSK` 时，守护进程在打开存储或广播 Peer ID 前即停止启动，并给出明确的修复提示。原生 Rust 守护进程不依赖 Python。

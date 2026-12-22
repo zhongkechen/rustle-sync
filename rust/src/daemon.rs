@@ -2895,7 +2895,7 @@ pub fn serve(options: Options) -> Result<()> {
         if config.enable_ipv6.unwrap_or(true) && peer_endpoint.is_ipv6() && lan_mode & 1 != 0 {
             lan.push((
                 true,
-                Lan::open_v6(config.lan_port, config.lan_group6, interface)?,
+                Lan::open_v6(config.lan_port, config.lan_group6, interface, node.verbose)?,
             ));
         }
     }
@@ -2954,7 +2954,7 @@ pub fn serve(options: Options) -> Result<()> {
                 let service = if let Some(open) = initial.take() {
                     Ok(open)
                 } else if ipv6 {
-                    Lan::open_v6(port, group6, lan_bind.as_deref())
+                    Lan::open_v6(port, group6, lan_bind.as_deref(), discovery.verbose)
                 } else {
                     Lan::open(lan_mode, port, group, lan_bind.as_deref()).map(Some)
                 };
@@ -2968,6 +2968,7 @@ pub fn serve(options: Options) -> Result<()> {
                             !discovery.stopping.load(Ordering::Acquire)
                                 && discovery.network_reloads.load(Ordering::Acquire) == generation
                         },
+                        discovery.verbose,
                     )),
                     Ok(None) => {}
                     Err(error) => discovery.log(Err(error)),
