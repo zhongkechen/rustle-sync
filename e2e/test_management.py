@@ -405,7 +405,7 @@ class ManagementTests(DaemonTestCase):
     def test_m_key_discovers_linked_peer_and_folder(self):
         destination = self.root / "linked-folders"
         destination.mkdir()
-        owner = self.start_node("identity", command=self.peer_cli_command)
+        owner = self.start_node("identity", command=self.peer_cli_command, share_basename="Advertised")
         linked = self.start_node("linked", folders_storage_path=str(destination))
         master = owner.control("master_create", name="Linked identity", searchlan=False)
         linked.http("POST", "master", {"secret": master["secret"], "defaultsynclevel": 2,
@@ -619,7 +619,7 @@ class ManagementTests(DaemonTestCase):
 
     def check_remove_folder_from_my_devices(self, *, peer_owns):
         owner = self.start_node("m-owner", command=self.peer_cli_command if peer_owns else None,
-                                folder_rescan_interval=0.25)
+                                share_basename="Shared", folder_rescan_interval=0.25)
         member_storage = self.root / "member-folders"
         member_storage.mkdir()
         member = self.start_node("m-member", command=None if peer_owns else self.peer_cli_command,
