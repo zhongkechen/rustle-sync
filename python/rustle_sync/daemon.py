@@ -354,7 +354,7 @@ class Node:
         self.dht_query_timeout = float(config.get("dht_query_timeout", 2.0))
         if self.dht_query_timeout <= 0:
             raise ValueError("dht_query_timeout must be positive")
-        self.tracker_mode = config.get("tracker_mode", "lb")
+        self.tracker_mode = config.get("tracker_mode", "ha")
         if self.tracker_mode not in ("lb", "ha"):
             raise ValueError("tracker_mode must be 'lb' or 'ha'")
         self.tunnel_protocols = _parse_protocols(config.get("tunnel_protocols"), ("tcp", "utp", "relay"))

@@ -30,6 +30,32 @@ const MAX_HASHES: usize = 4096;
 const MAX_PENDING: usize = 512;
 const TOKEN_EPOCH: Duration = Duration::from_secs(300);
 const RECEIVE_TIMEOUT: Duration = Duration::from_millis(200);
+const PUBLIC_BOOTSTRAP_NODES: [&str; 3] = [
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+];
+
+pub(crate) fn expand_bootstrap_nodes(items: Vec<String>) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for item in items {
+        let text = item.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let seeds: &[&str] = if text.eq_ignore_ascii_case("public") {
+            &PUBLIC_BOOTSTRAP_NODES
+        } else {
+            std::slice::from_ref(&text)
+        };
+        for seed in seeds {
+            if !result.iter().any(|existing| existing.as_str() == *seed) {
+                result.push((*seed).to_owned());
+            }
+        }
+    }
+    result
+}
 
 pub(crate) struct Dht {
     socket: UdpSocket,
@@ -618,6 +644,25 @@ fn bucket_index(own: PeerId, other: PeerId) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_bootstrap_is_explicit_and_deduplicated() {
+        assert!(expand_bootstrap_nodes(vec![]).is_empty());
+        let seeds = expand_bootstrap_nodes(vec![
+            "127.0.0.1:6881".into(),
+            " PUBLIC ".into(),
+            "router.bittorrent.com:6881".into(),
+        ]);
+        assert_eq!(
+            seeds,
+            [
+                "127.0.0.1:6881",
+                "router.bittorrent.com:6881",
+                "dht.transmissionbt.com:6881",
+                "router.utorrent.com:6881",
+            ]
+        );
+    }
 
     #[test]
     fn xor_buckets_partition_routing_ids_by_leading_differing_bit() {

@@ -304,6 +304,18 @@ fn candidates(response: &Value, peer: PeerId) -> Result<Vec<Candidate>> {
         if id == peer {
             continue;
         }
+        // The compact external endpoint is an untrusted direct candidate;
+        // it does not replace the advertised TCP/uTP lists or authenticate a peer.
+        if let Some(address) = item
+            .data("a")
+            .ok()
+            .filter(|raw| matches!(raw.len(), 6 | 18))
+            .and_then(|raw| expand(raw, None))
+            .map(canonical_address)
+            .filter(|address| !address.ip().is_unspecified() && !address.ip().is_multicast())
+        {
+            endpoints.insert((id, address, false));
+        }
         if let Some(address) = item.data("la").ok().and_then(|value| expand(value, None)) {
             endpoints.insert((id, address, false));
         }
@@ -745,6 +757,34 @@ mod tests {
         let selected = decoded.field("peers").unwrap().list().unwrap();
         assert_eq!(selected.len(), 2);
         assert_eq!(selected[0].data("p").unwrap(), [1; 20]);
+    }
+
+    #[test]
+    fn compact_external_candidates_are_validated_and_deduplicated() {
+        let id = [3; 20];
+        let ipv4 = compact("192.0.2.10:4321".parse().unwrap());
+        let ipv6 = compact("[2001:db8::1]:4322".parse().unwrap());
+        let reply = dict([(
+            "peers",
+            Value::List(vec![
+                dict([("p", bytes(id)), ("a", bytes(&ipv4)), ("la", bytes(&ipv4))]),
+                dict([("p", bytes(id)), ("a", bytes(&ipv6))]),
+                dict([("p", bytes(id)), ("a", bytes([192, 0, 2, 1]))]),
+                dict([("p", bytes(id)), ("a", bytes([192, 0, 2, 1, 0, 0]))]),
+                dict([("p", bytes(id)), ("a", bytes([224, 0, 0, 1, 1, 1]))]),
+                dict([("p", bytes(id)), ("a", bytes([0, 0, 0, 0, 1, 1]))]),
+                dict([("p", bytes([1; 20])), ("a", bytes(&ipv4))]),
+            ]),
+        )]);
+        let actual = candidates(&reply, [1; 20]).unwrap();
+        assert_eq!(actual.len(), 2);
+        assert!(actual.iter().all(|peer| peer.peer == id && !peer.utp));
+        assert!(actual
+            .iter()
+            .any(|peer| peer.address == "192.0.2.10:4321".parse().unwrap()));
+        assert!(actual
+            .iter()
+            .any(|peer| peer.address == "[2001:db8::1]:4322".parse().unwrap()));
     }
 
     #[test]

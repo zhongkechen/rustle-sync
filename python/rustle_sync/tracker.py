@@ -324,6 +324,18 @@ def parse_peers_response(message: dict, self_peer_id: bytes) -> tuple[tuple[str,
             up = 0
 
         tcp_addrs = []
+        # Some Trackers supply a compact external endpoint separately from
+        # tcp_list/lp. Treat it only as a candidate, never as authenticated identity.
+        raw_a = item.get(b"a")
+        if isinstance(raw_a, bytes) and len(raw_a) in (6, 18):
+            with suppress(ValueError):
+                ip_str, port = decode_compact_addr(raw_a)
+                addr = ip_address(ip_str)
+                addr = getattr(addr, "ipv4_mapped", None) or addr
+                if not addr.is_multicast:
+                    formatted = _format_host(str(addr), port)
+                    if formatted:
+                        tcp_addrs.append(formatted)
         raw_tcp = item.get(b"tcp_list")
         if lp > 0 and isinstance(raw_tcp, list):
             for entry in raw_tcp:
@@ -433,7 +445,7 @@ class TrackerClient:
     def __init__(
         self, peer_id: bytes, listen_port: int, *,
         shares_provider, on_peers,
-        trackers=(), mode: str = "lb",
+        trackers=(), mode: str = "ha",
         sync_conf_url: str | None = None,
         config_refresh_interval: float = DEFAULT_CONFIG_REFRESH,
         on_config_update=None,
@@ -453,7 +465,7 @@ class TrackerClient:
         self.protocols = tuple(p for p in protocols if p in ("utp", "tcp")) or ("tcp",)
         self.shares_provider = shares_provider
         self.on_peers = on_peers
-        self.mode = mode if mode in ("lb", "ha") else "lb"
+        self.mode = mode if mode in ("lb", "ha") else "ha"
         self.sync_conf_url = sync_conf_url
         self.config_refresh_interval = float(config_refresh_interval)
         self.on_config_update = on_config_update
@@ -522,7 +534,7 @@ class TrackerClient:
             return {}
         assigned: dict[str, tuple[ServiceEndpoint, list[bytes]]] = {}
         for share in shares:
-            targets = endpoints if self.mode == "ha" else (select_endpoint(share, endpoints),)
+            targets = endpoints[:16] if self.mode == "ha" else (select_endpoint(share, endpoints),)
             for ep in targets:
                 if ep is None or not ep.key:
                     continue
