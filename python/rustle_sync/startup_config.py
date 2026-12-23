@@ -106,7 +106,7 @@ def _shares(value, path):
 def _web(value, path):
     _object(value, path, _fields(
         string="listen api_key login password password_hash password_hash_unified "
-               "password_hash_salt_unified ssl_certificate ssl_private_key",
+               "password_hash_salt_unified ssl_certificate ssl_private_key context",
         boolean="force_https",
     ), aliases=(("password_hash", "password_hash_unified"),))
     # Both spellings were already accepted by Rust; use one internal name.

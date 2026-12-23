@@ -374,7 +374,7 @@ impl Management {
             {
                 return self.legacy_events(node, token, &values);
             }
-            legacy_action(node, request.method(), &values)
+            legacy_action(node, &self.config, request.method(), &values)
         })();
         match result {
             Ok(data) => respond(
@@ -477,7 +477,12 @@ pub(super) fn parameters(query: &str) -> Result<BTreeMap<String, String>> {
     Ok(values)
 }
 
-fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>) -> Result<Value> {
+fn legacy_action(
+    node: &Node,
+    web: &WebUi,
+    method: &Method,
+    fields: &BTreeMap<String, String>,
+) -> Result<Value> {
     let route = |method, path: &[&str], body| route_request(node, method, path, body, "");
     let flag = |name: &str| {
         fields
@@ -597,6 +602,21 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
             }
         }
         "version" => json!(env!("CARGO_PKG_VERSION")),
+        "getwebuicontext" => {
+            return Ok(json!({"status": 200, "context": web.context.as_deref().unwrap_or("{}")}));
+        }
+        "getappinfo" => json!({
+            "branding": "Rustle Sync",
+            "install": "standalone",
+            "placeholders_enabled": true,
+        }),
+        "getsysteminfo" => {
+            use nix::unistd::{geteuid, gethostname, User};
+            let hostname = gethostname().ok().and_then(|name| name.into_string().ok()).unwrap_or_default();
+            let username = User::from_uid(geteuid()).ok().flatten().map(|user| user.name).unwrap_or_default();
+            json!({"os": std::env::consts::OS, "hostname": hostname,
+                   "language": "zh-CN", "username": username})
+        }
         "licenseagreed" => {
             json!({"usertermsagreed": true, "licenseagreed": true, "iswebuicredentialsset": true})
         }
