@@ -439,11 +439,15 @@ class UtpEndpoint:
             self._teardown_conn(conn, send_reset=True)
             with suppress(OSError):
                 app_sock.close()
-            raise TimeoutError(f"Timed out connecting via uTP to {peer_addr[0]}:{peer_addr[1]}")
+            error = TimeoutError(f"Timed out connecting via uTP to {peer_addr[0]}:{peer_addr[1]}")
+            error.peer_transient_io = True
+            raise error
         if conn.failed or conn.closed:
             with suppress(OSError):
                 app_sock.close()
-            raise ConnectionRefusedError(f"uTP connection rejected by {peer_addr[0]}:{peer_addr[1]}")
+            error = ConnectionRefusedError(f"uTP connection rejected by {peer_addr[0]}:{peer_addr[1]}")
+            error.peer_transient_io = True
+            raise error
         return app_sock
 
     def _teardown_conn(self, conn: _UtpConn, *, send_reset: bool = False) -> None:

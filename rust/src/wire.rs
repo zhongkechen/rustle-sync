@@ -24,7 +24,7 @@ const MODULUS: &str = concat!(
     "ea04187fd27c1bd9c7958cd40ce7067a9c024f9b7c5a0b4f5003686161f0605b"
 );
 const GREETING: &[u8] = b"RESSN\0";
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const READ_CHUNK: usize = 64 * 1024;
 pub(crate) const VERSION: &[u8] = b"3.1.3";
@@ -219,7 +219,7 @@ fn read_message(mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Value> 
 }
 
 fn receive_plain(stream: &mut Stream) -> Result<Value> {
-    read_message(|data| Ok(read_exact(stream, data)?))
+    read_message(|data| read_exact(stream, data).map_err(peer_io))
 }
 
 pub(crate) enum Stream {
@@ -437,7 +437,7 @@ impl Tunnel {
         credential: Credential,
     ) -> Result<Self> {
         let mut stream = stream.into();
-        stream.prepare()?;
+        stream.prepare().map_err(peer_io)?;
         let relayed = matches!(&stream, Stream::Relayed(..));
         let nonce = random::<16>();
         let mut hello = dict([("nonce", bytes(nonce)), ("share", bytes(share))]);
@@ -446,7 +446,9 @@ impl Tunnel {
         }
         // Match the Python client. With TCP_NODELAY separate writes
         // can deliver the six-byte greeting before the opening record.
-        stream.write_all(&[GREETING, &frame(&hello)?].concat())?;
+        stream
+            .write_all(&[GREETING, &frame(&hello)?].concat())
+            .map_err(peer_io)?;
         let offer = receive_plain(&mut stream)?;
         let salt = offer.data("salt")?;
         let remote_public = offer.data("pub")?;
@@ -463,10 +465,12 @@ impl Tunnel {
         let session =
             session_secret(base.modpow(&(srp.private.clone() + scramble * secret), &srp.modulus));
         let proof = srp.proof(share, salt, &public, remote_public, &session);
-        stream.write_all(&frame(&dict([
-            ("pub", bytes(&public)),
-            ("resp", bytes(proof)),
-        ]))?)?;
+        stream
+            .write_all(&frame(&dict([
+                ("pub", bytes(&public)),
+                ("resp", bytes(proof)),
+            ]))?)
+            .map_err(peer_io)?;
         let answer = receive_plain(&mut stream)?;
         ensure!(
             bool::from(
@@ -476,7 +480,7 @@ impl Tunnel {
             ),
             "SRP responder proof did not verify"
         );
-        let destination = stream.peer_addr()?;
+        let destination = stream.peer_addr().map_err(peer_io)?;
         let mut tunnel = Self {
             stream,
             tx: Some(StreamCipher::new(&session[..20], &nonce)?),

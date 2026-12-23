@@ -339,14 +339,32 @@ class SelectiveReconcileTests(unittest.TestCase):
             error = raised.exception
             error.reconcile_peer_id = REMOTE_PEER
             self.assertFalse(folder.redundant_peer_error(error))
-            folder.peer_reconciled(REMOTE_PEER)
-            self.assertFalse(folder.redundant_peer_error(error))
             with patch("rustle_sync.index.time.monotonic", return_value=0):
-                folder.peer_reconciled(b"Q" * 20)
-            with patch("rustle_sync.index.time.monotonic", return_value=31):
+                folder.peer_reconciled(REMOTE_PEER)
                 self.assertFalse(folder.redundant_peer_error(error))
                 folder.peer_reconciled(b"Q" * 20)
+            with patch("rustle_sync.index.time.monotonic", return_value=31):
                 self.assertTrue(folder.redundant_peer_error(error))
+            other = b"Q" * 20
+            from rustle_sync.index import MAX_IDLE_SECONDS
+            from rustle_sync.protocol import IO_TIMEOUT, OPERATION_TIMEOUT
+            with patch("rustle_sync.index.time.monotonic", return_value=3 * MAX_IDLE_SECONDS + IO_TIMEOUT):
+                self.assertFalse(folder.redundant_peer_error(error))
+                folder.peer_session_started(other)
+                self.assertTrue(folder.redundant_peer_error(error))
+                folder.peer_session_finished(other)
+                self.assertFalse(folder.redundant_peer_error(error))
+                folder.peer_session_started(other)
+            with patch("rustle_sync.index.time.monotonic", return_value=3 * MAX_IDLE_SECONDS + OPERATION_TIMEOUT):
+                self.assertFalse(folder.redundant_peer_error(error))
+                folder.peer_session_finished(other)
+                folder.peer_reconciled(other)
+                self.assertTrue(folder.redundant_peer_error(error))
+                # The pre-authentication route can report a typed socket
+                # failure, but the failed peer itself is not alternate health.
+                del error.reconcile_peer_id
+                self.assertTrue(folder.redundant_peer_error(error, REMOTE_PEER))
+                self.assertFalse(folder.redundant_peer_error(error, other))
                 local = BlockingIOError("local file unavailable")
                 local.reconcile_peer_id = REMOTE_PEER
                 self.assertFalse(folder.redundant_peer_error(local))
