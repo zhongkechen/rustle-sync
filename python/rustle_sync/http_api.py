@@ -27,7 +27,7 @@ from . import __version__ as VERSION
 from .archive import ARCHIVE, retention_days
 from .codec import sha
 from .daemon import ManagementError, endpoint, host_list, validate_default_sync_level, validate_share_file_ttl
-from .diagnostics import PREFERENCES, preferences
+from .diagnostics import PREFERENCES, integer, preferences
 from .protocol import StandardKey
 from .schedule import rate
 from .share_links import parse_folder_link
@@ -665,6 +665,47 @@ class ManagementHandler(BaseHTTPRequestHandler):
             return value({"read": True})
         if action == "getlog":
             return {"status": 200, "lines": [item["message"] for item in node.diagnostics.journal(params)["history"]]}
+        if action in ("getsessionstats", "resetsessionstats", "getpeersstat", "getchartdata",
+                      "getdisksinfo", "getperformancewarnings", "getwarnings", "getlockedfiles"):
+            if self.command not in ("GET", "POST"):
+                raise ValueError("Unsupported method")
+            d = node.diagnostics
+            if action == "resetsessionstats":
+                result = d.traffic_statistics(reset=True)
+                d.record("management", "Transfer counters reset")
+                return value(result)
+            if action == "getsessionstats":
+                return value(d.traffic_statistics())
+            if action == "getchartdata":
+                return value(d.chart(params))
+            if action == "getdisksinfo":
+                return value(d.disks())
+            if action == "getperformancewarnings":
+                return value(d.performance_warnings())
+            if action == "getpeersstat":
+                with node.lock:
+                    folders = sorted((f for f in node.folders.values() if not f.config.service),
+                                     key=lambda f: f.config.id)
+                return value([{"transfer_id": folder.config.id,
+                               **{k: peer.get(k) for k in ("id", "name", "online", "lastseen", "transport", "address")}}
+                              for folder in folders for peer in folder.peer_statuses(paused=node.paused)])
+            fid = params.get("id") or params.get("folderid")
+            if not fid or not flag(params.get("isfolder", "1")):
+                raise ValueError("A folder id is required")
+            folder = node.folder(fid)
+            if folder.config.service:
+                raise ManagementError("Unknown folder", status=404)
+            if action == "getwarnings":
+                for option in ("all", "full"):
+                    if option in params:
+                        flag(params[option])
+                return value([warning for warning in d.alerts() if warning["folder"] == fid])
+            limit = integer(params, "limit", 100, 1, 1000)
+            with folder.lock:
+                rows = [{"path": management_file_name(b"/".join(path)),
+                         "error": code, "type": "busy"}
+                        for path, code in sorted(folder.locked_files.items())[:limit]]
+            return value(rows)
         if action == "version":
             return value(VERSION)
         if action == "getwebuicontext":

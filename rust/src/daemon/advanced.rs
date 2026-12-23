@@ -458,6 +458,10 @@ impl Shares {
         }
     }
 
+    pub(super) fn mounted_folder(&self, id: &str) -> Option<Arc<Folder>> {
+        self.shares.get(id)?.folder.clone()
+    }
+
     pub(super) fn mounted(&self) -> impl Iterator<Item = Arc<Folder>> + '_ {
         self.shares
             .values()

@@ -3,6 +3,7 @@
 """Observe a folder, sign local changes and safely apply remote versions."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import logging
 import os
@@ -174,6 +175,7 @@ class Folder:
         self.lock = RLock()
         self.receive_lock = Lock()
         self.error = ""
+        self.locked_files = {}
         self.last_sync = 0
         self.peers = {}
         self.peer_names = {}
@@ -334,6 +336,8 @@ class Folder:
                 root = Path(previous.path)
                 for path in self.records:
                     self._remove_placeholder(root, path)
+            if previous.path != config.path:
+                self.locked_files.clear()
             if reset:
                 for cached in self.partials.values():
                     cached.discard()
@@ -1092,7 +1096,33 @@ class Folder:
                 self.present[wire_p] = stamp
         return True
 
+    def observe_lock(self, path, *, error=None, completed=False):
+        # Only explicit OS busy errors are lock observations; ordinary
+        # permission failures and advisory locks are not inferred to be busy.
+        with self.lock:
+            if error is not None and error.errno in (errno.EBUSY, errno.ETXTBSY):
+                if len(self.locked_files) >= 1000 and path not in self.locked_files:
+                    self.locked_files.pop(min(self.locked_files))
+                self.locked_files[path] = error.errno
+            elif completed:
+                self.locked_files.pop(path, None)
+
     def apply(self, entry, fetch):
+        try:
+            applied = self._apply(entry, fetch)
+        except OSError as error:
+            if error.errno in (errno.EBUSY, errno.ETXTBSY):
+                disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                self.observe_lock(disk, error=error)
+            raise
+        if applied:
+            with self.lock:
+                if self.locked_files:
+                    disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                    self.observe_lock(disk, completed=True)
+        return applied
+
+    def _apply(self, entry, fetch):
         """Apply one verified remote entry, guarding against edits during transfer."""
         main = entry[b"main"]
         wire_p = tuple(main[b"path"])

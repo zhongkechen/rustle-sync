@@ -117,6 +117,16 @@ The legacy `/gui/` session also supports `history`, `events`, `getnotifications`
 
 The legacy actions `getwebuicontext`, `getappinfo` and `getsysteminfo` require the same authenticated session. `getwebuicontext` returns the top-level `context` string, defaulting to `"{}"`. Configure `webui.context` as JSON text (a string, not a JSON object); the server returns it unchanged on each startup. Do not include secrets in this client-visible context. `getappinfo` reports Rustle Sync branding, standalone application type and placeholder support. `getsysteminfo` returns the platform, hostname, effective OS username and the bundled UI language. Neither information response contains authentication settings or storage/share paths.
 
+Legacy diagnostics also include:
+
+- `getsessionstats`: `value.max_speed`, `value.transferred`, and `value.total_transferred` contain integer `up` and `down` counts (bytes per second for speed, payload bytes otherwise). The cumulative counts start at daemon startup, not a persistent lifetime total. `resetsessionstats` resets session transfer baselines and peaks, preserving cumulative counts, live speed, tunnel statistics and journal history. The modern session endpoint exposes the same counts; its reset also resets tunnel counters.
+- `getchartdata`: `type=0` for process CPU percentage, `1` for download and `2` for upload payload bytes/s, with inclusive Unix-second `from` and `to` bounds. Returns measured `{time,value}` points from the last 180 five-second samples. Transfer rates are measured over the sampling interval; missing measurements are omitted.
+- `getpeersstat`: the observed peer roster, with peer `id`, local folder `transfer_id`, name, online state, last seen timestamp, address and transport. It does not attribute global payload totals to individual peers.
+- `getdisksinfo`: the capacities of accessible filesystems containing daemon storage or mounted shares, deduplicated by filesystem device. `getperformancewarnings` reports filesystems with no available space.
+- `getwarnings` and `getlockedfiles`: query a folder using `id` and `isfolder=1`. Warnings expose the actual active folder alerts, including acknowledged alerts until recovery. Locked-file reports contain the last observed busy-file errors (OS EBUSY/ETXTBSY) from applying remote data; successful application clears a report. They are bounded to 1,000 paths, with `limit` from 1 to 1,000 (default 100). They do not enumerate advisory locks or claim to be a complete OS-wide lock scan. Non-folder queries are unsupported.
+
+These are Rustle management responses; exact original-client success payloads and persistence behavior remain unverified.
+
 ## Use the management API
 
 Creating a folder or generating a new key without choosing a format defaults to D/E/F. Use `version: 2` for A/B or `version: 4` for G/H. Joining with an existing key or link keeps its format. One-time file transfers still default to v4.

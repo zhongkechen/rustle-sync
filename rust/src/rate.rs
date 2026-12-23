@@ -16,6 +16,10 @@ const SPEED_BUCKET_MS: u128 = 250;
 struct TransferSpeed {
     start: Instant,
     buckets: VecDeque<(u128, u64)>,
+    session_buckets: VecDeque<(u128, u64)>,
+    total: u64,
+    baseline: u64,
+    peak: u64,
 }
 
 impl TransferSpeed {
@@ -23,6 +27,10 @@ impl TransferSpeed {
         Self {
             start: Instant::now(),
             buckets: VecDeque::new(),
+            session_buckets: VecDeque::new(),
+            total: 0,
+            baseline: 0,
+            peak: 0,
         }
     }
 
@@ -41,14 +49,27 @@ impl TransferSpeed {
     }
 
     fn record(&mut self, bucket: u128, bytes: usize) {
-        self.prune(bucket);
-        if let Some((last, total)) = self.buckets.back_mut() {
-            if *last == bucket {
-                *total = total.saturating_add(bytes as u64);
-                return;
+        self.total = self.total.saturating_add(bytes as u64);
+        for samples in [&mut self.buckets, &mut self.session_buckets] {
+            while samples
+                .front()
+                .is_some_and(|(old, _)| bucket - old >= SPEED_BUCKETS)
+            {
+                samples.pop_front();
             }
+            if let Some((last, total)) = samples.back_mut() {
+                if *last == bucket {
+                    *total = total.saturating_add(bytes as u64);
+                    continue;
+                }
+            }
+            samples.push_back((bucket, bytes as u64));
         }
-        self.buckets.push_back((bucket, bytes as u64));
+        self.peak = self.peak.max(
+            self.session_buckets
+                .iter()
+                .fold(0u64, |sum, (_, n)| sum.saturating_add(*n)),
+        );
     }
 
     fn speed(&mut self, bucket: u128) -> u64 {
@@ -92,6 +113,16 @@ impl Rate {
         let mut speed = self.speed.lock().unwrap();
         let bucket = speed.bucket();
         speed.speed(bucket)
+    }
+
+    pub(crate) fn statistics(&self, reset: bool) -> (u64, u64, u64) {
+        let mut speed = self.speed.lock().unwrap();
+        if reset {
+            speed.baseline = speed.total;
+            speed.peak = 0;
+            speed.session_buckets.clear();
+        }
+        (speed.peak, speed.total - speed.baseline, speed.total)
     }
 
     pub(crate) fn update(&self, limit: i64) {
@@ -210,6 +241,27 @@ mod tests {
         }
         assert_eq!(speed.speed(105), 40);
         assert!(speed.buckets.len() <= 4);
+    }
+
+    #[test]
+    fn session_reset_preserves_total_and_live_speed() {
+        let rate = Rate::new(0).unwrap();
+        // Fix sample buckets directly so the test is independent of wall time.
+        {
+            let mut speed = rate.speed.lock().unwrap();
+            speed.record(0, 100);
+            speed.record(1, 200);
+        }
+        assert_eq!(rate.statistics(false), (300, 300, 300));
+        assert_eq!(rate.statistics(true), (0, 0, 300));
+        {
+            let mut speed = rate.speed.lock().unwrap();
+            assert_eq!(speed.speed(1), 300);
+            speed.record(1, 50);
+            assert_eq!(speed.speed(1), 350);
+            assert_eq!(speed.speed(5), 0);
+        }
+        assert_eq!(rate.statistics(false), (50, 50, 350));
     }
 
     #[test]
