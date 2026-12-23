@@ -253,6 +253,90 @@ class ManifestPageTests(DaemonTestCase):
         self.assertEqual({entry.path for entry in listing}, expected)
         self.assertEqual(len(listing), len(expected))
 
+    @requires_version("v2", feature="sync", peer_fixture="read-only directory wire client")
+    def test_interleaved_state_channels_keep_independent_manifest_snapshots(self):
+        from rustle_sync.manifest import node_children
+        from rustle_sync.protocol import StandardKey, open_share, open_state, transport
+        from rustle_sync.tree import Tree
+
+        owner = self.start_node("channel-snapshots")
+        expected_a = {f"f{i:03d}".encode(): 1 for i in range(257)}
+        for name in expected_a:
+            (owner.share / name.decode()).write_bytes(b"a")
+        share = owner.add("ab")
+        route = f"folders/{share['id']}"
+        wait_for("initial signed manifest", 35,
+                 lambda: manifest_index_ready(owner, share["id"], len(expected_a)))
+        key = StandardKey(share["read_key"])
+        address = ip_address(LOOPBACK)
+        with transport(address, owner.peer_port) as wire:
+            tunnel, a, verifier_a, root_a = open_share(
+                wire, address, owner.peer_port, share["read_key"].encode())
+
+            def available(channel):
+                tunnel.message(channel, {b"m": b"get_have_pieces", b"prev_hash": bytes(20)})
+                response = tunnel.expect(channel, b"have_pieces")
+                return response[b"hash"], response[b"bitlist"]
+
+            def start_page(channel, expected):
+                tunnel.message(channel, {b"m": b"get_files", b"paths": [b"/"]})
+                page = tunnel.expect(channel, b"files")
+                self.assertEqual(len(page[b"files"]), 256)
+                self.assertEqual(page[b"more"], len(expected) - 256)
+                return page[b"files"]
+
+            def finish_page(channel, entries, expected, verifier, root, availability, children):
+                tunnel.message(channel, {b"m": b"get_files_next"})
+                page = tunnel.expect(channel, b"files")
+                self.assertEqual(len(page[b"files"]), len(expected) - 256)
+                self.assertEqual(page[b"more"], 0)
+                combined = entries + page[b"files"]
+                tree = Tree({tuple(e[b"main"][b"path"]): e for e in combined})
+                self.assertEqual(len(combined), len(tree.entries))
+                self.assertEqual({path[0]: entry[b"main"][b"size"]
+                                  for path, entry in tree.entries.items()}, expected)
+                tree.verify(verifier, root)
+                self.assertEqual(tree.availability(), availability)
+                self.assertEqual(tree.children[()], children)
+
+            children_a = node_children(tunnel, a, (), root_a)
+            have_a = available(a)
+            self.assertEqual(set(children_a), set(expected_a))
+            page_a = start_page(a, expected_a)
+
+            # Update the last (not yet returned) entry, add a distinct entry
+            # to change the availability bitlist, and wait for publication.
+            (owner.share / "f256").write_bytes(b"changed")
+            (owner.share / "f257").write_bytes(b"new")
+            owner.control("share_rescan", id=share["id"])
+            expected_b = {**expected_a, b"f256": 7, b"f257": 3}
+
+            def updated():
+                rows = owner.http("GET", route + "/files")["files"]
+                return {row["path"].encode(): row["size"] for row in rows} == expected_b
+
+            wait_for("new signed snapshot indexed", 35, updated)
+            b, verifier_b, root_b = open_state(
+                tunnel, verifier_a.public_bytes_raw(), key.password,
+                verify_public=key.verify_public)
+            self.assertNotEqual(root_a, root_b)
+            children_b = node_children(tunnel, b, (), root_b)
+            have_b = available(b)
+            self.assertEqual(set(children_b), set(expected_b))
+            self.assertNotEqual(have_a, have_b)
+            page_b = start_page(b, expected_b)
+
+            # Revisit A after B has opened and has its own active cursor.
+            # All three views must still match A's original signed root.
+            self.assertEqual(node_children(tunnel, a, (), root_a), children_a)
+            self.assertEqual(available(a), have_a)
+            finish_page(a, page_a, expected_a, verifier_a, root_a, have_a, children_a)
+            self.assertEqual(node_children(tunnel, b, (), root_b), children_b)
+            self.assertEqual(available(b), have_b)
+            finish_page(b, page_b, expected_b, verifier_b, root_b, have_b, children_b)
+            tunnel.mux(4, a)
+            tunnel.mux(4, b)
+
     @requires_version("v3", feature="selective-sync")
     def test_large_standard_share_index_from_peer(self):
         owner = self.make_node("owner", command=self.peer_command)
