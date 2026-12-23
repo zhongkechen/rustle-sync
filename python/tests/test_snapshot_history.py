@@ -44,6 +44,18 @@ class SnapshotHistoryTests(unittest.TestCase):
         self.assertIsNone(exhausted.installable)
 
         ids["?"] = b"?" * 32
+        def lookup(names):
+            return tuple(ids[h] for h in names)
+
+        for row in VECTORS["external_checkpoint_updates"]:
+            title, previous, proposed, local, external, budget, expected = row
+            with self.subTest(title=title):
+                result = graph.plan_external_checkpoint_update(
+                    lookup(previous), lookup(proposed), lookup(local),
+                    None if external is None else lookup(external), budget=budget,
+                )
+                self.assertEqual(result.value, expected)
+
         for pending, previous, current, budget, expected in VECTORS["install_plans"]:
             with self.subTest(pending=pending, previous=previous, current=current, budget=budget):
                 result = graph.plan_interrupted_install(

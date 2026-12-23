@@ -90,6 +90,13 @@ class PlanAction(Enum):
     DEFER = "defer"
 
 
+class ExternalCheckpointAction(Enum):
+    COMPARE_AND_SWAP = "compare-and-swap"
+    RECORD_CONFIRMED = "record-confirmed"
+    RECONCILE = "reconcile"
+    DEFER = "defer"
+
+
 class PathAction(Enum):
     UNFINISHED = "unfinished"
     COMPLETE = "complete"
@@ -134,6 +141,26 @@ class History:
     ) -> tuple[bytes, ...] | None:
         """Join already authenticated v5 checkpoints, without install authority."""
         return self._graph.reconcile_trusted_heads(local, external, budget=budget)
+
+    def plan_external_checkpoint_update(
+        self, previous: tuple[bytes, ...], proposed: tuple[bytes, ...],
+        local: tuple[bytes, ...], external: tuple[bytes, ...] | None,
+        *, budget: int = 100_000,
+    ) -> ExternalCheckpointAction:
+        """Classify recovery of a durable, not-yet-visible checkpoint intent.
+
+        The caller holds the share lock, validates the persisted intent bound
+        to this share and its previous heads, and supplies the latest local
+        heads and a freshly authenticated independent record for this share.
+        None represents unavailable or unverified external evidence. A
+        comparison or confirmation is only the next step, not permission to
+        publish or install. The caller must either complete the conditional
+        external update (never unconditional) or verify the record already
+        has the proposed value, then durably record confirmation locally.
+        """
+        return self._graph.plan_external_checkpoint_update(
+            previous, proposed, local, external, budget=budget,
+        )
 
     def decide(self, heads: tuple[bytes, ...], candidate: bytes, *, budget: int = 100_000) -> Decision:
         return self._graph.decide(heads, candidate, budget=budget)
@@ -262,6 +289,26 @@ class _ParentGraph:
                 return None
             maximal.difference_update(older)
         return tuple(sorted(maximal)) if len(maximal) <= _MAX_HEADS else None
+
+    def plan_external_checkpoint_update(self, previous, proposed, local, external, *, budget):
+        self._validate_heads(previous)
+        self._validate_heads(proposed)
+        self._validate_heads(local)
+        if external is not None:
+            self._validate_heads(external)
+        if external is None or local != proposed or proposed == previous:
+            return ExternalCheckpointAction.DEFER
+        # Prove the pending value does not discard any previously accepted
+        # branch. This also validates both antichains and all referenced heads.
+        if self.reconcile_trusted_heads(previous, proposed, budget=budget) != proposed:
+            return ExternalCheckpointAction.DEFER
+        if external == previous:
+            return ExternalCheckpointAction.COMPARE_AND_SWAP
+        if external == proposed:
+            return ExternalCheckpointAction.RECORD_CONFIRMED
+        # A mismatch is not a CAS failure to retry blindly. Reconcile
+        # authenticated history first, preserving both sets of heads.
+        return ExternalCheckpointAction.RECONCILE
 
     def decide(self, heads: tuple[bytes, ...], candidate: bytes, *, budget: int = 100_000) -> Decision:
         self._validate_heads(heads)

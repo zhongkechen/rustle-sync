@@ -109,6 +109,14 @@ pub enum PlanAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalCheckpointAction {
+    CompareAndSwap,
+    RecordConfirmed,
+    Reconcile,
+    Defer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallPhase {
     Planned,
     Complete,
@@ -170,6 +178,27 @@ impl History {
         budget: usize,
     ) -> Result<Option<Vec<Id>>, &'static str> {
         self.graph.reconcile_trusted_heads(local, external, budget)
+    }
+
+    /// Classify recovery of a durable, not-yet-visible checkpoint intent.
+    ///
+    /// The caller holds the share lock, validates the persisted intent bound
+    /// to this share and its previous heads, and supplies the latest local
+    /// heads and a freshly authenticated independent record for this share.
+    /// None represents unavailable or unverified external evidence. A result
+    /// is only the next step. Complete the conditional external update or
+    /// verify the record already has the proposed value, then durably record
+    /// confirmation locally before any live changes.
+    pub fn plan_external_checkpoint_update(
+        &self,
+        previous: &[Id],
+        proposed: &[Id],
+        local: &[Id],
+        external: Option<&[Id]>,
+        budget: usize,
+    ) -> Result<ExternalCheckpointAction, &'static str> {
+        self.graph
+            .plan_external_checkpoint_update(previous, proposed, local, external, budget)
     }
 
     pub fn decide(
@@ -345,6 +374,42 @@ impl ParentGraph {
         Ok(Some(maximal))
     }
 
+    fn plan_external_checkpoint_update(
+        &self,
+        previous: &[Id],
+        proposed: &[Id],
+        local: &[Id],
+        external: Option<&[Id]>,
+        budget: usize,
+    ) -> Result<ExternalCheckpointAction, &'static str> {
+        self.validate_heads(previous)?;
+        self.validate_heads(proposed)?;
+        self.validate_heads(local)?;
+        let Some(external) = external else {
+            return Ok(ExternalCheckpointAction::Defer);
+        };
+        self.validate_heads(external)?;
+        if local != proposed || proposed == previous {
+            return Ok(ExternalCheckpointAction::Defer);
+        }
+        // The pending value must preserve every branch in the old checkpoint.
+        if self
+            .reconcile_trusted_heads(previous, proposed, budget)?
+            .as_deref()
+            != Some(proposed)
+        {
+            return Ok(ExternalCheckpointAction::Defer);
+        }
+        Ok(if external == previous {
+            ExternalCheckpointAction::CompareAndSwap
+        } else if external == proposed {
+            ExternalCheckpointAction::RecordConfirmed
+        } else {
+            // Reconcile authenticated history rather than blindly retry CAS.
+            ExternalCheckpointAction::Reconcile
+        })
+    }
+
     fn decide(
         &self,
         heads: &[Id],
@@ -517,6 +582,26 @@ mod tests {
             assert_eq!(name, row[4].as_str().unwrap(), "{row}");
         }
 
+        for row in vectors["external_checkpoint_updates"].as_array().unwrap() {
+            let external = (!row[4].is_null()).then(|| lookup(&row[4]));
+            let action = history
+                .plan_external_checkpoint_update(
+                    &lookup(&row[1]),
+                    &lookup(&row[2]),
+                    &lookup(&row[3]),
+                    external.as_deref(),
+                    row[5].as_u64().unwrap() as usize,
+                )
+                .unwrap();
+            let name = match action {
+                ExternalCheckpointAction::CompareAndSwap => "compare-and-swap",
+                ExternalCheckpointAction::RecordConfirmed => "record-confirmed",
+                ExternalCheckpointAction::Reconcile => "reconcile",
+                ExternalCheckpointAction::Defer => "defer",
+            };
+            assert_eq!(name, row[6].as_str().unwrap(), "{}", row[0]);
+        }
+
         for row in vectors["install_paths"].as_array().unwrap() {
             let phase = match row[1].as_str().unwrap() {
                 "planned" => InstallPhase::Planned,
@@ -589,9 +674,11 @@ mod tests {
             Outcome::Defer
         );
         let foreign = [99; 32];
-        assert!(history
-            .add_verified_header(Header::new(foreign, [1; 32], vec![origin(&foreign)]).unwrap())
-            .is_err());
+        assert!(
+            history
+                .add_verified_header(Header::new(foreign, [1; 32], vec![origin(&foreign)]).unwrap())
+                .is_err()
+        );
 
         let mut bytes = next().encode();
         bytes.push(0);

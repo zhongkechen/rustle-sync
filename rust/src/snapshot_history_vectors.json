@@ -37,6 +37,24 @@
     ["B", ["B"], ["B", "C"], 100, "defer"],
     ["B", ["B"], ["B", "D"], 0, "defer"]
   ],
+  "external_checkpoint_updates": [
+    ["before independent CAS", ["B"], ["C"], ["C"], ["B"], 200, "compare-and-swap"],
+    ["after independent CAS before local receipt", ["B"], ["C"], ["C"], ["C"], 200, "record-confirmed"],
+    ["external record unavailable or not freshly authenticated", ["B"], ["C"], ["C"], null, 200, "defer"],
+    ["stale local pending intent", ["B"], ["C"], ["M"], ["B"], 200, "defer"],
+    ["external record ahead", ["B"], ["C"], ["C"], ["M"], 200, "reconcile"],
+    ["external record rolled back", ["B"], ["C"], ["C"], ["A"], 200, "reconcile"],
+    ["external concurrent branch", ["B"], ["C"], ["C"], ["D"], 200, "reconcile"],
+    ["external head requires history", ["B"], ["C"], ["C"], ["?"], 200, "reconcile"],
+    ["pending update discards branch", ["D", "C"], ["C"], ["C"], ["D", "C"], 200, "defer"],
+    ["pending update rolls back", ["C"], ["B"], ["B"], ["C"], 200, "defer"],
+    ["pending introduces concurrent head", ["C"], ["D", "C"], ["D", "C"], ["C"], 200, "compare-and-swap"],
+    ["pending full merge already externally committed", ["D", "C"], ["M"], ["M"], ["M"], 200, "record-confirmed"],
+    ["unverified proposed head", ["C"], ["?"], ["?"], ["C"], 200, "defer"],
+    ["exhausted budget even after reported success", ["B"], ["C"], ["C"], ["C"], 0, "defer"],
+    ["corrupt previous nonmaximal heads", ["B", "C"], ["M"], ["M"], ["B", "C"], 200, "defer"],
+    ["no pending advancement", ["C"], ["C"], ["C"], ["C"], 200, "defer"]
+  ],
   "install_paths": [
     ["unchanged completed deletion", "complete", false, true, "complete"],
     ["file recreated after a completed deletion", "complete", true, false, "block"],
