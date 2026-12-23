@@ -99,15 +99,20 @@ impl Share {
     }
 
     fn pending_requests(&self) -> Result<Vec<Json>> {
-        Ok(self.data.field("members")?.map()?.iter()
+        Ok(self
+            .data
+            .field("members")?
+            .map()?
+            .iter()
             .filter(|(_, value)| {
-                value.get("access_cert").is_none()
-                    && value.number_or("denied", 0).ok() != Some(1)
+                value.get("access_cert").is_none() && value.number_or("denied", 0).ok() != Some(1)
             })
-            .map(|(user, record)| json!({
-                "id": hex::encode(user),
-                "name": String::from_utf8_lossy(record.data("name").unwrap_or_default()),
-            }))
+            .map(|(user, record)| {
+                json!({
+                    "id": hex::encode(user),
+                    "name": String::from_utf8_lossy(record.data("name").unwrap_or_default()),
+                })
+            })
             .collect())
     }
 
@@ -753,9 +758,7 @@ impl Node {
                 self.wake_sync();
                 Ok(json!({"id": hex::encode(management_id)}))
             }
-            (Method::Get, ["requests"]) => {
-                Ok(json!({"requests": share.pending_requests()?}))
-            }
+            (Method::Get, ["requests"]) => Ok(json!({"requests": share.pending_requests()?})),
             (Method::Get, ["members"]) => {
                 let members = share
                     .data
