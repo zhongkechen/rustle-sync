@@ -1096,12 +1096,13 @@ impl Session {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let remote = self.snapshot()?;
-            let confirmed = tree.entries.iter().all(|(path, entry)| {
-                remote
-                    .entries
-                    .get(path)
-                    .is_some_and(|other| entry.get("sig") == other.get("sig"))
-            });
+            let mut confirmed = true;
+            for (path, entry) in &tree.entries {
+                if !publication_confirmed(entry, remote.entries.get(path))? {
+                    confirmed = false;
+                    break;
+                }
+            }
             if confirmed {
                 return Ok(());
             }
@@ -1347,8 +1348,12 @@ impl Session {
                 let Some(other) = remote.entries.get(path) else {
                     continue;
                 };
-                if entry.get("sig") != other.get("sig") {
-                    if self.strict || !newer(other, entry, &self.folder.key)? {
+                if self.strict {
+                    if !publication_confirmed(entry, Some(other))? {
+                        continue;
+                    }
+                } else if entry.get("sig") != other.get("sig") {
+                    if !newer(other, entry, &self.folder.key)? {
                         continue;
                     }
                 } else if pending.contains(path)
@@ -1432,6 +1437,18 @@ impl Session {
         );
         Ok(tree)
     }
+}
+
+/// A matching signed version alone says nothing about the receiver's
+/// availability. A one-shot publisher cannot reconcile again later; require
+/// every offered payload to be reported complete, even if a peer opened and
+/// closed an upload substream without downloading all of its pieces.
+fn publication_confirmed(entry: &Value, remote: Option<&Value>) -> Result<bool> {
+    let Some(other) = remote else {
+        return Ok(false);
+    };
+    Ok(entry.get("sig") == other.get("sig")
+        && other.number_or("have", 0)? >= entry.number_or("have", 0)?)
 }
 
 fn check_manifest_budget(entries: usize, bytes: usize) -> Result<()> {
@@ -1741,6 +1758,83 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_publish_does_not_confirm_a_selective_placeholder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&dest)?;
+        let path = vec![b"payload.txt".to_vec()];
+        let local_file = source.join("payload.txt");
+        std::fs::write(&local_file, b"real publication payload")?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let read = ShareKey::parse(&key.read_key())?;
+        let (client, server) = crate::wire::test_tunnels(&key.share)?;
+        let source_folder = Arc::new(Folder::new(
+            source,
+            key,
+            dir.path().join("source-index"),
+            client.local,
+            false,
+            Default::default(),
+        )?);
+        source_folder.scan()?;
+        let entry = source_folder.tree()?.entries[&path].clone();
+        let source_file = File::open(local_file)?;
+        let observed = crate::folder::stamp(&source_file.metadata()?);
+        let info = transfer::make_info(&source_file, observed, &source_folder.key)?;
+        let receiver = Arc::new(Folder::new(
+            dest.clone(),
+            read,
+            dir.path().join("dest-index"),
+            server.local,
+            false,
+            crate::folder::Preferences {
+                selective: true,
+                ..Default::default()
+            },
+        )?);
+        let paused = Arc::new(AtomicBool::new(false));
+        let rates = Arc::new(Rates::new(0, 0)?);
+        let mut responder =
+            Session::new(server, Arc::clone(&receiver), paused.clone(), rates.clone());
+        // Keep the real receiving folder in selective mode. Stop the tunnel
+        // after the second completed snapshot, so this test need not wait
+        // for the whole production deadline to demonstrate a failed publish.
+        let responder = std::thread::spawn(move || -> Result<usize> {
+            while responder.dispatch().is_ok() {
+                responder.apply_offers()?;
+                if responder.manifest_requests >= 2 && responder.inbound.is_empty() {
+                    break;
+                }
+            }
+            Ok(responder.manifest_requests)
+        });
+        let mut publisher = Session::new(client, source_folder, paused, rates);
+        publisher.one_shot();
+        let result = publisher.publish(BTreeMap::from([(
+            path.clone(),
+            Published {
+                entry: entry.clone(),
+                source: Some((source_file, observed, info)),
+            },
+        )]));
+        drop(publisher);
+        let polls = responder.join().expect("receiver panicked")?;
+        let snapshot = receiver.tree()?;
+        let partial = &snapshot.entries[&path];
+        assert_eq!(partial.get("sig"), entry.get("sig"));
+        assert_eq!(partial.number_or("have", 0)?, 0);
+        assert!(!dest.join("payload.txt").exists());
+        assert_eq!(polls, 2, "publisher returned after only a metadata receipt");
+        assert!(
+            result.is_err(),
+            "metadata receipt is not a completed publication"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn standard_identity_requires_a_public_key() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (session, _peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
@@ -1879,6 +1973,22 @@ mod receive_buffer_tests {
 #[cfg(test)]
 mod offer_window_tests {
     use super::*;
+
+    #[test]
+    fn publication_requires_matching_version_and_complete_payload() -> Result<()> {
+        let offered = dict([("sig", bytes(b"new version")), ("have", int(3))]);
+        let mut remote = dict([("sig", bytes(b"new version")), ("have", int(2))]);
+        assert!(!publication_confirmed(&offered, Some(&remote))?);
+        remote.put("have", int(3));
+        assert!(publication_confirmed(&offered, Some(&remote))?);
+        remote.put("sig", bytes(b"old version"));
+        assert!(!publication_confirmed(&offered, Some(&remote))?);
+        assert!(!publication_confirmed(&offered, None)?);
+        let metadata = dict([("sig", bytes(b"new version"))]);
+        assert!(publication_confirmed(&metadata, Some(&metadata))?);
+        assert!(!publication_confirmed(&offered, Some(&metadata))?);
+        Ok(())
+    }
 
     #[test]
     fn pending_offer_accounting_tracks_entries_and_decoded_size() -> Result<()> {
