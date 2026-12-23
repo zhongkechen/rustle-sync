@@ -4,6 +4,7 @@
 
 import base64
 from contextlib import closing
+from hashlib import sha1, shake_256
 import json
 import os
 import sqlite3
@@ -14,8 +15,9 @@ from pathlib import Path
 from client_adapters import AdapterHTTPError
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
+from disk_contract import stopped_data
 from profiles import requires_version
-from sync_scenarios import observe_for
+from sync_scenarios import observe_for, wait_for, write
 from wait_policy import quiet_window
 
 
@@ -73,6 +75,101 @@ class ManagementTests(DaemonTestCase):
         node.stop()
         node.start(10)
         check()
+
+    @requires_version("v3", feature="selective-sync")
+    def test_byte_path_selection_and_exclusion_survive_restart(self):
+        target = self.start_node("raw-path-target")
+        source = self.start_node("raw-path-source", command=self.peer_command)
+        owner = source.add("ab")
+        names = [
+            ("nested/a-\ufffd".encode(), "nested/a-\ufffd"),
+            ("nested/a-一".encode(), "nested/a-一"),
+            (b"ff", "ff"),
+        ]
+        if sys.platform == "linux":
+            names.extend([
+                (b"nested/a-\xfe", r"nested/a-\xfe"),
+                (b"nested/a-\xff", r"nested/a-\xff"),
+                (b"\xff", r"\xff"),
+            ])
+        # The source includes the three lossy-UTF-8 collisions together and a
+        # filename whose literal spelling (ff) is also an encoded raw byte.
+        records = {}
+        for index, (raw, display) in enumerate(names, 1):
+            content = bytes([index]) * index
+            path = Path(os.fsdecode(os.fsencode(source.share) + b"/" + raw))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(content)
+            records[raw] = (sha1(raw).hexdigest(), display, content)
+        replica = target.http("POST", "folders", {
+            "path": str(target.share), "secret": owner["read_key"],
+            "selectivesync": True, "deletetotrash": False,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })
+        fid = replica["id"]
+        target.connect(fid, source)
+        route = f"folders/{fid}/files"
+
+        def check_rows():
+            rows = {row["id"]: row for row in target.http("GET", route)["files"] if row["type"] == 1}
+            if set(rows) != {file_id for file_id, _, _ in records.values()}:
+                return None
+            for file_id, display, content in records.values():
+                self.assertEqual(rows[file_id]["path"], display)
+                self.assertEqual(rows[file_id]["size"], len(content))
+                detail = target.http("GET", f"{route}/{file_id}")
+                self.assertEqual((detail["id"], detail["path"], detail["size"]),
+                                 (file_id, display, len(content)))
+            return rows
+
+        wait_for("all distinct byte paths indexed", 20, check_rows)
+
+        def target_path(raw):
+            return Path(os.fsdecode(os.fsencode(target.share) + b"/" + raw))
+
+        def check_selection(selected):
+            rows = check_rows()
+            if rows is None:
+                return False
+            for raw, (file_id, _, content) in records.items():
+                chosen = raw in selected
+                if rows[file_id]["selectedfordownload"] != chosen:
+                    return False
+                path = target_path(raw)
+                if chosen:
+                    if not path.is_file() or path.read_bytes() != content or rows[file_id]["progress"] != 100:
+                        return False
+                elif path.exists():
+                    return False
+            return True
+
+        self.assertTrue(check_selection(set()))
+        choose = b"nested/a-\xfe" if sys.platform == "linux" else "nested/a-一".encode()
+        keep = b"\xff" if sys.platform == "linux" else "nested/a-\ufffd".encode()
+        target.http("PATCH", f"{route}/{records[choose][0]}", {"download": True})
+        wait_for("REST selects exactly one byte path", 20, lambda: check_selection({choose}))
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setfilemode", folderid=fid, path=records[keep][1], selected=1)
+        self.assertEqual(status, 200)
+        wait_for("legacy selection preserves raw identity", 20, lambda: check_selection({choose, keep}))
+        # Choose literal ff as well, and evict only the first path. No sibling
+        # may disappear or become wanted because its display looks similar.
+        target.http("PATCH", f"{route}/{records[b'ff'][0]}", {"download": True})
+        wait_for("literal hex-looking filename selected", 20, lambda: check_selection({choose, keep, b"ff"}))
+        target.http("PATCH", f"{route}/{records[choose][0]}", {"download": False})
+        wait_for("only the requested byte path evicted", 20, lambda: check_selection({keep, b"ff"}))
+
+        target.stop()
+        [(raw_config,)] = stopped_data(target, "SELECT config FROM folders WHERE id=?", (fid,))
+        config = json.loads(raw_config)
+        self.assertEqual(config["format"], "B")
+        self.assertEqual(set(config["selected"]), {keep.hex(), b"ff".hex()})
+        self.assertEqual(set(config["excluded"]), {choose.hex()})
+        target.start(10)
+        wait_for("same byte choices after restart", 20, lambda: check_selection({keep, b"ff"}))
+        for raw, (_, _, content) in records.items():
+            self.assertEqual(Path(os.fsdecode(os.fsencode(source.share) + b"/" + raw)).read_bytes(), content)
 
     @requires_version("v2", feature="management")
     def test_new_peer_ids_use_standard_prefix_and_existing_identity_is_preserved(self):
@@ -526,6 +623,10 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(node.http("GET", "client")["paused"])
         self.assertEqual(legacy("pause")[1]["value"], {"paused": True, "sources": [4]})
         self.assertEqual(legacy("setpause", value="true")[1]["value"]["sources"], [1, 4])
+        self.assertEqual(legacy("getstatuses")[1]["value"], {
+            "loading": False, "paused": True, "sources": [1, 4],
+            "speed": {"downspeed": 0, "upspeed": 0},
+        })
         self.assertEqual(legacy("setpause", value="false")[1]["value"]["sources"], [4])
         node.stop()
         node.start(10)
@@ -537,7 +638,61 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(response["value"]["rules"], rules)
         self.assertEqual(legacy("setscheduler", enabled="false", rules=json.dumps(rules))[0], 200)
         self.assertFalse(node.http("GET", "client")["paused"])
-        self.assertEqual(legacy("getstatuses")[1]["value"], {"loading": False, "paused": False, "sources": []})
+        self.assertEqual(legacy("getstatuses")[1]["value"], {
+            "loading": False, "paused": False, "sources": [],
+            "speed": {"downspeed": 0, "upspeed": 0},
+        })
+
+    @requires_version("v2", feature="management")
+    def test_legacy_getstatuses_measures_download_speed(self):
+        self.check_legacy_transfer_speed(uploading=False)
+
+    @requires_version("v2", feature="management")
+    def test_legacy_getstatuses_measures_upload_speed(self):
+        self.check_legacy_transfer_speed(uploading=True)
+
+    def check_legacy_transfer_speed(self, *, uploading):
+        target = self.start_node("speed-target", **{
+            "upload_limit" if uploading else "download_limit": 512,
+        })
+        peer = self.start_node("speed-peer", command=self.peer_command)
+        owner, receiver = (target, peer) if uploading else (peer, target)
+        owned = owner.add("ab")
+        joined = receiver.add("ab", owned["read_key"])
+        receiver.connect(joined["id"], owner)
+        _, legacy = legacy_session(target)
+        name = "measured-transfer.bin"
+        payload = shake_256(b"observed content transfer speed").digest(3 * 1024 * 1024)
+        output = receiver.share / name
+
+        def speed():
+            status, result = legacy("getstatuses")
+            self.assertEqual(status, 200)
+            state = result["value"]
+            self.assertEqual({key: state[key] for key in ("loading", "paused", "sources")},
+                             {"loading": False, "paused": False, "sources": []})
+            measured = state["speed"]
+            self.assertEqual(set(measured), {"downspeed", "upspeed"})
+            for value in measured.values():
+                self.assertIs(type(value), int)
+                self.assertGreaterEqual(value, 0)
+            return measured
+
+        idle = {"downspeed": 0, "upspeed": 0}
+        self.assertEqual(speed(), idle)
+        write(owner, name, payload)
+        direction = "upspeed" if uploading else "downspeed"
+        opposite = "downspeed" if uploading else "upspeed"
+
+        def active():
+            measured = speed()
+            self.assertEqual(measured[opposite], 0)
+            return measured[direction] > 0 and not output.exists()
+
+        wait_for("measured transfer speed before completion", 20, active)
+        wait_for("rate-limited file arrives", 30,
+                 lambda: output.is_file() and output.read_bytes() == payload)
+        wait_for("measured speeds return to idle", 5, lambda: speed() == idle)
 
     @requires_version("v3", feature="devices")
     def test_m_key_discovers_linked_peer_and_folder(self):

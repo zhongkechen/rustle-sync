@@ -849,10 +849,10 @@ class StandardKey:
 ShareKey = StandardKey
 
 
-def open_share(wire, address, port, key, *, peer_id=None):
+def open_share(wire, address, port, key, *, peer_id=None, verbose=True):
     material = StandardKey(key)
     public = material.public or Ed25519PrivateKey.generate().public_key().public_bytes_raw()
-    tunnel = Tunnel(wire, address, port, material, peer_id=peer_id)
+    tunnel = Tunnel(wire, address, port, material, peer_id=peer_id, verbose=verbose)
     channel, verifier, tree_hash = open_state(
         tunnel, public, material.password, bytes(material.digest_size),
         verify_public=material.verify_public,

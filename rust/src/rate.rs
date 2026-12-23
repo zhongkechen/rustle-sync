@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex, RwLock, RwLockReadGuard,
@@ -9,10 +10,60 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 
+const SPEED_BUCKETS: u128 = 4;
+const SPEED_BUCKET_MS: u128 = 250;
+
+struct TransferSpeed {
+    start: Instant,
+    buckets: VecDeque<(u128, u64)>,
+}
+
+impl TransferSpeed {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            buckets: VecDeque::new(),
+        }
+    }
+
+    fn bucket(&self) -> u128 {
+        self.start.elapsed().as_millis() / SPEED_BUCKET_MS
+    }
+
+    fn prune(&mut self, bucket: u128) {
+        while self
+            .buckets
+            .front()
+            .is_some_and(|(old, _)| bucket - old >= SPEED_BUCKETS)
+        {
+            self.buckets.pop_front();
+        }
+    }
+
+    fn record(&mut self, bucket: u128, bytes: usize) {
+        self.prune(bucket);
+        if let Some((last, total)) = self.buckets.back_mut() {
+            if *last == bucket {
+                *total = total.saturating_add(bytes as u64);
+                return;
+            }
+        }
+        self.buckets.push_back((bucket, bytes as u64));
+    }
+
+    fn speed(&mut self, bucket: u128) -> u64 {
+        self.prune(bucket);
+        self.buckets
+            .iter()
+            .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes))
+    }
+}
+
 pub(crate) struct Rate {
     bytes_per_second: AtomicU64,
     enabled: AtomicBool,
     reserved_until: Mutex<Instant>,
+    speed: Mutex<TransferSpeed>,
 }
 
 impl Rate {
@@ -24,7 +75,23 @@ impl Rate {
             bytes_per_second: AtomicU64::new(bytes_per_second),
             enabled: AtomicBool::new(true),
             reserved_until: Mutex::new(Instant::now()),
+            speed: Mutex::new(TransferSpeed::new()),
         })
+    }
+
+    pub(crate) fn record(&self, bytes: usize) {
+        if bytes != 0 {
+            let mut speed = self.speed.lock().unwrap();
+            let bucket = speed.bucket();
+            speed.record(bucket, bytes);
+        }
+    }
+
+    /// Integer content bytes per second across the four latest quarters.
+    pub(crate) fn speed(&self) -> u64 {
+        let mut speed = self.speed.lock().unwrap();
+        let bucket = speed.bucket();
+        speed.speed(bucket)
     }
 
     pub(crate) fn update(&self, limit: i64) {
@@ -124,6 +191,26 @@ impl Rates {
 mod tests {
     use super::*;
     use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn content_rates_are_bounded_non_destructive_and_expire() {
+        let rate = Rate::new(512).unwrap();
+        assert_eq!(rate.speed(), 0);
+        let mut speed = TransferSpeed::new();
+        speed.record(0, 300);
+        speed.record(0, 700);
+        assert_eq!(speed.speed(0), 1000);
+        assert_eq!(speed.speed(0), 1000);
+        speed.record(1, 500);
+        assert_eq!(speed.speed(1), 1500);
+        assert_eq!(speed.speed(4), 500);
+        assert_eq!(speed.speed(5), 0);
+        for bucket in 6..106 {
+            speed.record(bucket, 10);
+        }
+        assert_eq!(speed.speed(105), 40);
+        assert!(speed.buckets.len() <= 4);
+    }
 
     #[test]
     fn unlimited_rate_rechecks_interruption() -> Result<()> {

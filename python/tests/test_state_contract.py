@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
 from rustle_sync.jobs import TransferJobRecord
+from rustle_sync.protocol import StandardKey
 from rustle_sync.store import FolderConfig, Store
 
 
@@ -72,7 +74,8 @@ class DiskContractTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)
             try:
-                store.put_folder(FolderConfig("42", "fixture", "before", None))
+                key = StandardKey.generate(version=2).key.decode()
+                store.put_folder(FolderConfig("42", key, "before", None))
                 with store.transaction() as db:
                     [(raw,)] = db.execute("SELECT config FROM folders WHERE id = '42'").fetchall()
                     data = json.loads(raw)
@@ -80,11 +83,71 @@ class DiskContractTests(unittest.TestCase):
                     db.execute("UPDATE folders SET config = ? WHERE id = '42'", (json.dumps(data),))
                 [saved] = store.folders()
                 self.assertIsNone(saved.path)
-                store.put_folder(FolderConfig("42", "fixture", "after", None))
+                store.put_folder(FolderConfig("42", key, "after", None))
                 with store.transaction() as db:
                     [(raw,)] = db.execute("SELECT config FROM folders WHERE id = '42'").fetchall()
                 self.assertEqual(json.loads(raw)["future_extension"], {"kept": True})
                 self.assertEqual(json.loads(raw)["name"], "after")
+            finally:
+                store.close()
+
+    def test_selection_hex_paths_upgrade_without_confusing_old_hex_looking_names(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            try:
+                key = StandardKey.generate(version=2).key.decode()
+                raw = {
+                    "id": "42", "key": key, "name": "fixture", "path": None,
+                    "selected": ["ff", "nested/\ufffd", os.fsdecode(b"nested/\xff")],
+                    "excluded": ["nested/fe", os.fsdecode(b"nested/\xfe")],
+                    "extension": {"kept": True},
+                }
+                with store.transaction() as db:
+                    db.execute("INSERT INTO folders VALUES (?, ?)", ("42", json.dumps(raw)))
+                [before] = store.folders()
+                self.assertEqual(before.selected, tuple(raw["selected"]))
+                self.assertEqual(before.excluded, tuple(raw["excluded"]))
+                store.upgrade_folder_selections()
+                with store.transaction() as db:
+                    [(saved_raw,)] = db.execute("SELECT config FROM folders").fetchall()
+                saved = json.loads(saved_raw)
+                self.assertEqual(saved["format"], "A")
+                self.assertEqual(saved["selected"], ["6666", "6e65737465642fefbfbd", "6e65737465642fff"])
+                self.assertEqual(saved["excluded"], ["6e65737465642f6665", "6e65737465642ffe"])
+                self.assertEqual(saved["extension"], raw["extension"])
+                self.assertEqual(list(store.folders()), [before])
+            finally:
+                store.close()
+            reopened = Store(tmp)
+            try:
+                self.assertEqual(list(reopened.folders()), [before])
+                reopened.upgrade_folder_selections()
+                with reopened.transaction() as db:
+                    self.assertEqual(db.execute("SELECT config FROM folders").fetchone(), (saved_raw,))
+            finally:
+                reopened.close()
+
+    def test_formatted_selection_rejects_invalid_hex_paths_and_wrong_family(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            try:
+                key = StandardKey.generate(version=2).key.decode()
+                base = {"id": "42", "key": key, "format": "A", "name": "fixture", "path": None}
+                invalid = [
+                    {"selected": ["FF"]}, {"selected": ["ff 00"]}, {"selected": ["f"]},
+                    {"selected": ["2e2e"]}, {"selected": ["2f61"]}, {"selected": ["2e73796e63"]},
+                    {"selected": ["610062"]}, {"selected": [1]}, {"excluded": "ff"},
+                    {"format": "B"}, {"format": None},
+                ]
+                for changes in invalid:
+                    with self.subTest(changes=changes):
+                        raw = json.dumps({**base, **changes})
+                        with store.transaction() as db:
+                            db.execute("INSERT OR REPLACE INTO folders VALUES (?, ?)", ("42", raw))
+                        with self.assertRaises(ValueError):
+                            list(store.folders())
+                        with store.transaction() as db:
+                            self.assertEqual(db.execute("SELECT config FROM folders").fetchone(), (raw,))
             finally:
                 store.close()
 
@@ -119,7 +182,7 @@ class DiskContractTests(unittest.TestCase):
             store = Store(tmp)
             try:
                 stage = str(store.directory / ".TransferJobs" / "fixture-a" / "recv")
-                key = "B" + "A" * 32
+                key = StandardKey.generate(version=2).read_key
                 job = {"id": "fixture-a", "key": key, "staging_path": stage, "master": False,
                        "name": "fixture", "job_type": 5, "state": 3, "created_at": 42,
                        "dest_path": str(Path(tmp).parent / "dest")}

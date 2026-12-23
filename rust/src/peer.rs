@@ -90,6 +90,30 @@ struct DiffBudget {
     bytes: usize,
 }
 
+/// Decode one digest-associated v4 entry. The caller checks complete
+/// bitlist consumption. Unlike signed metadata, this is a source hint.
+fn read_availability_count(main: &Value, bits: &[u8], offset: &mut usize) -> Result<i64> {
+    let count = main.number_or("npieces", 0)?;
+    let state = main.num("state")?;
+    ensure!(count >= 0, "invalid manifest piece count");
+    let flag = *bits
+        .get(*offset)
+        .context("truncated availability bitlist")?;
+    *offset += 1;
+    Ok(match flag {
+        1 if state == 1 => count,
+        2 if state == 2 || count > 0 => 0,
+        8 if state == 1 && count > 0 && matches!(main.num("type")?, 1 | 5) => 0,
+        4 if state == 1 && bits.len().saturating_sub(*offset) >= 8 => {
+            let have = i64::from(u32::from_le_bytes(bits[*offset..*offset + 4].try_into()?));
+            *offset += 8;
+            ensure!(0 < have && have < count, "invalid partial piece count");
+            have
+        }
+        _ => bail!("invalid availability flag"),
+    })
+}
+
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
 type PeerNameCallback = Box<dyn Fn(&str) + Send>;
 
@@ -225,6 +249,7 @@ impl Session {
     }
 
     pub(crate) fn wait_download(&self, size: usize) -> Result<()> {
+        self.rates.download.record(size);
         self.rates
             .download
             .wait(size, || self.check_active().is_ok())
@@ -497,7 +522,9 @@ impl Session {
                     Ok((path, upload)) => {
                         channel.served = Some(path);
                         if version == V3 {
-                            self.upload_bytes(id, &frame(&upload.v3_reply()?)?)?;
+                            let reply = upload.v3_reply()?;
+                            self.upload_bytes(id, &frame(&reply)?)?;
+                            self.rates.upload.record(reply.data("data")?.len());
                         } else {
                             for payload in upload.v2_greeting(&login)? {
                                 self.send(id, &payload)?;
@@ -528,6 +555,7 @@ impl Session {
                 if let Some(reply) = upload.handle(&data)? {
                     if reply.get(4) == Some(&7) {
                         self.upload_bytes(id, &reply)?;
+                        self.rates.upload.record(reply.len() - 13);
                     } else {
                         self.send(id, &reply)?;
                     }
@@ -1207,7 +1235,9 @@ impl Session {
             for entry in entries.values_mut() {
                 entry.put("have", int(0));
             }
-            Ok(Arc::new(Tree::new(entries, &self.folder.key)?))
+            let mut unavailable = Tree::new(entries, &self.folder.key)?;
+            unavailable.unselected = tree.unselected.clone();
+            Ok(Arc::new(unavailable))
         }
     }
 
@@ -1820,23 +1850,7 @@ impl Session {
         );
         let mut offset = 0;
         for (path, entry) in &mut tree.entries {
-            let main = entry.field("main")?;
-            let count = main.number_or("npieces", 0)?;
-            let state = main.num("state")?;
-            ensure!(count >= 0, "invalid manifest piece count");
-            let flag = *bits.get(offset).context("truncated availability bitlist")?;
-            offset += 1;
-            let have = match flag {
-                1 if state == 1 => count,
-                2 if state == 2 || count > 0 => 0,
-                4 if state == 1 && offset + 8 <= bits.len() => {
-                    let have = i64::from(u32::from_le_bytes(bits[offset..offset + 4].try_into()?));
-                    offset += 8;
-                    ensure!(0 < have && have < count, "invalid partial piece count");
-                    have
-                }
-                _ => bail!("invalid availability flag"),
-            };
+            let have = read_availability_count(entry.field("main")?, bits, &mut offset)?;
             if fetched.contains(path) {
                 ensure!(
                     entry.number_or("have", 0)? == have,
@@ -2139,6 +2153,25 @@ mod tests {
     }
 
     #[test]
+    fn availability_v4_counts_shared_vectors() -> Result<()> {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("availability-v4.json"))?;
+        for vector in vectors {
+            let main = dict([
+                ("state", Value::Int(vector["state"].as_i64().unwrap())),
+                ("type", Value::Int(vector["type"].as_i64().unwrap())),
+                ("npieces", Value::Int(vector["npieces"].as_i64().unwrap())),
+            ]);
+            let bits = hex::decode(vector["bitlist"].as_str().unwrap())?;
+            let mut offset = 0;
+            let actual = read_availability_count(&main, &bits, &mut offset);
+            let actual = actual.ok().filter(|_| offset == bits.len());
+            assert_eq!(actual, vector["have"].as_i64(), "{}", vector["name"]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn selective_seed_declined_offer_settles_and_remains_pullable() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let owner_key = ShareKey::generate(Some(2), None)?;
@@ -2218,10 +2251,15 @@ mod tests {
         assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
         assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?, (0, 0));
 
-        // Selecting a file doesn't change its availability before download.
-        let before = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
+        // Selection changes availability (08 -> 02) before any pieces arrive.
+        let initial = receiver.tree()?;
+        let (before, bits) = initial.availability(&receiver.key)?;
+        assert_eq!(bits[0], 8);
         assert!(receiver.select(&id, true, false)?);
-        assert_eq!(before, receiver.tree()?.availability(&receiver.key)?.0);
+        let waiting = receiver.tree()?;
+        assert_eq!(waiting.availability(&receiver.key)?.1[0], 2);
+        assert_ne!(before, waiting.availability(&receiver.key)?.0);
+        assert_eq!(waiting.root(), root);
         assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
         assert_eq!(std::fs::read(receiver.root.join("live.txt"))?, contents);
         assert_ne!(before, receiver.tree()?.availability(&receiver.key)?.0);
@@ -2455,8 +2493,10 @@ mod tests {
 
         let idle_hash = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
         assert_ne!(remote_hash, idle_hash);
-        assert_eq!(round([2; 20], false)?, (0, vec![remote_hash.clone()]));
-        assert_eq!(round([2; 20], true)?, (1, vec![idle_hash]));
+        assert_eq!(round([2; 20], false)?, (1, vec![remote_hash.clone()]));
+        let paused_hash = owner.key.hash(&[full.root(), &[2, 2]].concat());
+        assert_eq!(round([2; 20], false)?, (0, vec![paused_hash.clone()]));
+        assert_eq!(round([2; 20], true)?, (1, vec![paused_hash]));
 
         let id = hex::encode(crate::crypto::sha1(&[b"live.txt"]));
         assert!(receiver.select(&id, true, false)?);

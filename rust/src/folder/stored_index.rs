@@ -8,7 +8,7 @@ use ed25519_dalek::VerifyingKey;
 
 use crate::bencode::{bytes, decode, encode, Value};
 use crate::crypto::{RelativePath, ShareKey};
-use crate::daemon::sqlite_store::{FileRow, SqliteStore, StoredFingerprint};
+use crate::daemon::sqlite_store::{read_folder_selection, FileRow, SqliteStore, StoredFingerprint};
 
 use super::{
     entry_path, open_share_file, share_file_status, streams::AttributeStamp,
@@ -145,23 +145,6 @@ impl StoredIndex {
             );
         }
         let config = store.folder_config(&self.id)?.unwrap_or_default();
-        let select = |field: &str| -> Result<_> {
-            let entries = config
-                .get(field)
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let entries: Vec<String> = serde_json::from_value(entries)?;
-            entries
-                .into_iter()
-                .map(|path| {
-                    let parts = path
-                        .split('/')
-                        .map(|part| part.as_bytes().to_vec())
-                        .collect();
-                    crate::crypto::read_path(&crate::crypto::path_value(&parts))
-                })
-                .collect()
-        };
         // A verified predecessor may be kept while its newer version is
         // incomplete (including an imported transfer). It is not a local edit.
         let mut migration_baselines = std::collections::BTreeMap::new();
@@ -189,8 +172,8 @@ impl StoredIndex {
             generation: 0,
             public,
             entries,
-            selected: select("selected")?,
-            excluded: select("excluded")?,
+            selected: read_folder_selection(&config, "selected")?,
+            excluded: read_folder_selection(&config, "excluded")?,
             migration_baselines,
         })
     }
@@ -300,20 +283,14 @@ impl StoredIndex {
                     .collect::<Vec<_>>()
             }
         };
-        let convert = |paths: &BTreeSet<RelativePath>| -> Result<Vec<String>> {
+        let convert = |paths: &BTreeSet<RelativePath>| -> Vec<String> {
             paths
                 .iter()
-                .map(|path| {
-                    String::from_utf8(path.join(&b'/'))
-                        .context("Python selection path is not UTF-8")
-                })
+                .map(|path| hex::encode(path.join(&b'/')))
                 .collect()
         };
-        let converted = selection
-            .map(|(selected, excluded)| -> Result<_> {
-                Ok((convert(selected)?, convert(excluded)?))
-            })
-            .transpose()?;
+        let converted =
+            selection.map(|(selected, excluded)| (convert(selected), convert(excluded)));
         let selection_slices = converted
             .as_ref()
             .map(|(selected, excluded)| (selected.as_slice(), excluded.as_slice()));
