@@ -158,6 +158,10 @@ class Archive:
 
     def expire(self, root, before):
         for item in self.store.archives(self.folder, root, before=before):
+            # Imported files predate managed retention and have no trusted
+            # archival timestamp. Keep them even after indexing/restarting.
+            if item.reason == "legacy":
+                continue
             try:
                 with open_directory(root, (*ARCHIVE, *item.stored[:-1])) as directory:
                     if not self.status(directory, item.stored[-1], item):

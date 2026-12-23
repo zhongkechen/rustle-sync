@@ -93,7 +93,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 - Use the Web UI's file sending feature to create a temporary link with an expiration date without setting up a persistent share. The link grants access to the files, so share it only with intended recipients. Before receiving files, check the link, destination, and available disk space.
 - A receive link must include a positive file count (`fc`). Ask the sender to generate a new link if an older one omits it. The receiver keeps downloaded staging files if delivery fails; do not remove a failed job before recovering any files you still need.
-- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. An ignored file or ignored ancestor prevents restoration (HTTP 409); the archived version is retained. `sync_trash_ttl` controls archive retention in days. An archive isn't a separate backup.
+- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. An ignored file or ignored ancestor prevents restoration (HTTP 409); the archived version is retained. `sync_trash_ttl` controls managed archive retention in days. Previously existing archive files are indexed as legacy versions and are not automatically expired. An archive isn't a separate backup.
 
 ## Status and diagnostics
 
