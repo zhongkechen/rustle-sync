@@ -73,6 +73,33 @@ with check.assertRaisesRegex(AssertionError, r"Standard TLS peer failed \(exit [
 check.assertFalse("rustle_sync" in sys.modules, "fixture runner imported implementation")
 """, str(DIR)], check=True, timeout=65)
 
+    def test_manifest_wire_fixture_failure_is_not_reported_as_success(self):
+        subprocess.run([sys.executable, "-c", r"""
+import sys
+import unittest
+sys.path.insert(0, sys.argv[1])
+check = unittest.TestCase()
+check.assertNotIn("rustle_sync", sys.modules)
+from manifest_wire_peer import exchange
+with check.assertRaisesRegex(AssertionError, "Wire fixture failed: KeyError"):
+    exchange("invalid fixture operation")
+check.assertNotIn("rustle_sync", sys.modules)
+""", str(DIR)], check=True, timeout=10)
+
+    def test_cli_runner_rejects_implementation_import(self):
+        # An actual CI runner is a fresh interpreter. Inject the forbidden
+        # module directly to verify that the command's exit status is nonzero.
+        result = subprocess.run([sys.executable, "-c", r"""
+import runpy
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.argv = [sys.argv[1] + "/run.py", "--list"]
+sys.modules["rustle_sync"] = object()
+runpy.run_path(sys.argv[0], run_name="__main__")
+""", str(DIR)], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The black-box runner imported the implementation", result.stderr)
+
     def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
         with TemporaryDirectory() as tmp:
             node = SimpleNamespace(state=Path(tmp))
