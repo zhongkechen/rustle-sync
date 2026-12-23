@@ -443,6 +443,97 @@ class ServicePersistenceTests(DaemonTestCase):
             with self.assertRaisesRegex(RuntimeError, "loopback address already in use"):
                 node.start(10)
 
+    @requires_version("v2", feature="sync")
+    def test_startup_shared_folder_preserves_saved_preferences_and_hosts(self):
+        owner = self.start_node("startup-owner", command=self.peer_command)
+        created = owner.add("ab")
+        first_payload = b"read-only enrollment through startup config"
+        (owner.share / "startup.txt").write_bytes(first_payload)
+
+        target = self.make_node("startup-target")
+        original_host = f"{LOOPBACK}:{owner.peer_port}"
+        target.config["shared_folders"] = [{
+            "dir": str(target.share), "secret": created["read_key"],
+            "known_hosts": [original_host],
+            "search_lan": False, "use_dht": False, "use_tracker": False,
+            "use_relay_server": False, "use_sync_trash": True,
+        }]
+        target.start(10)
+
+        def registration():
+            folders = target.http("GET", "folders")["folders"]
+            self.assertEqual(len(folders), 1)
+            folder = folders[0]
+            self.assertEqual(folder["path"], str(target.share))
+            self.assertIs(folder["iswritable"], False)
+            return folder["id"]
+
+        fid = registration()
+        route = f"folders/{fid}"
+        hosts = route + "/knownhosts"
+        prefs = route + "/prefs"
+
+        def check_settings(port, trash):
+            self.assertEqual(registration(), fid)
+            preferences = target.http("GET", prefs)
+            expected = {"searchlan": False, "searchdht": False, "usetracker": False,
+                        "relay": False, "usehosts": True, "deletetotrash": trash}
+            self.assertEqual({key: preferences[key] for key in expected}, expected)
+            self.assertEqual([(host["host"], host["port"])
+                              for host in target.http("GET", hosts)["knownhosts"]],
+                             [(LOOPBACK, port)])
+
+        check_settings(owner.peer_port, True)
+        first = target.share / "startup.txt"
+        wait_for("startup-config reader receives original file", 20,
+                 lambda: first.is_file() and first.read_bytes() == first_payload)
+
+        # Only the saved address will lead to the new writer. It is not even
+        # started until after the reader stops, so no previously discovered
+        # address or existing connection to that writer can mask a regression.
+        replacement = self.make_node("startup-replacement", command=self.peer_command)
+        saved_host = f"{LOOPBACK}:{replacement.peer_port}"
+        target.http("PATCH", prefs, {"deletetotrash": False})
+        target.http("DELETE", hosts)
+        target.http("POST", hosts, {"host": LOOPBACK, "port": replacement.peer_port})
+        check_settings(replacement.peer_port, False)
+        target.stop()
+
+        def check_disk():
+            [(saved_id, raw)] = data(target, "SELECT id, config FROM folders")
+            self.assertEqual(saved_id, fid)
+            saved = json.loads(raw)
+            self.assertEqual(saved["id"], fid)
+            self.assertEqual(saved["path"], str(target.share))
+            self.assertTrue(saved["key"] == created["read_key"],
+                            "persisted share key differs from enrollment key")
+            self.assertEqual(saved["hosts"], [saved_host])
+            self.assertIs(saved["deletetotrash"], False)
+            self.assertIs(saved["usehosts"], True)
+            for flag in ("searchlan", "searchdht", "usetracker", "relay"):
+                self.assertIs(saved[flag], False)
+
+        check_disk()
+        replacement.start(10)
+        replacement_id = replacement.add("ab", created["key"])["id"]
+        replacement.connect(replacement_id, owner)
+        old_file = replacement.share / first.name
+        wait_for("replacement writer receives original file", 20,
+                 lambda: old_file.is_file() and old_file.read_bytes() == first_payload)
+        owner.stop()
+
+        second_payload = b"new file available only at the saved peer address"
+        (replacement.share / "after-restart.txt").write_bytes(second_payload)
+        # Keep the original startup JSON unchanged on restart.
+        target.start(10)
+        check_settings(replacement.peer_port, False)
+        second = target.share / "after-restart.txt"
+        wait_for("restarted reader reaches saved known host", 20,
+                 lambda: second.is_file() and second.read_bytes() == second_payload)
+        self.assertEqual(first.read_bytes(), first_payload)
+        target.stop()
+        check_disk()
+
     @requires_version("v2", feature="encrypted-replicas")
     def test_ciphertext_replica_disk_contract_and_restart(self):
         exercise(self.command, self.peer_command, "F")

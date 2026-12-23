@@ -35,7 +35,8 @@ from .dht import (
 )
 from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
-from .index import Folder, disk_stamp
+from .ignore import IgnoreRules
+from .index import DIRECT_ROUTE_RECENT_SECONDS, Folder, disk_stamp
 from .jobs import (
     DEFAULT_SHARE_FILE_TTL, JOB_STATE_ERROR, JOB_STATE_EXPIRED, JOB_STATE_FINISHED,
     JOB_STATE_SEEDING, JOB_STATE_VERSION, JOB_STATE_WAITING_COMMIT, JOB_STATE_WORKING,
@@ -354,7 +355,7 @@ class Node:
         self.dht_query_timeout = float(config.get("dht_query_timeout", 2.0))
         if self.dht_query_timeout <= 0:
             raise ValueError("dht_query_timeout must be positive")
-        self.tracker_mode = config.get("tracker_mode", "lb")
+        self.tracker_mode = config.get("tracker_mode", "ha")
         if self.tracker_mode not in ("lb", "ha"):
             raise ValueError("tracker_mode must be 'lb' or 'ha'")
         self.tunnel_protocols = _parse_protocols(config.get("tunnel_protocols"), ("tcp", "utp", "relay"))
@@ -881,6 +882,7 @@ class Node:
             folders = list(self.folders.values())
         for folder in folders:
             with folder.lock:
+                folder.notify_sync()
                 for peer in folder.peers.values():
                     peer.pop("retry_at", None)
                     peer.pop("failures", None)
@@ -994,6 +996,7 @@ class Node:
                         bucket[pid_bytes]["direct_ok_at"] = now
         if is_direct:
             with folder.lock:
+                folder.finish_contact(f"relay:{pid_hex}", False, folder.sync_revision, now)
                 relay_entry = folder.peers.get(f"relay:{pid_hex}")
                 if relay_entry and relay_entry.get("online"):
                     relay_entry["online"] = False
@@ -1039,6 +1042,7 @@ class Node:
                 else:
                     self._active_incoming.pop(key, None)
         with folder.lock:
+            folder.finish_contact(f"relay:{pid_hex}", False, folder.sync_revision, time.monotonic())
             relay_entry = folder.peers.get(f"relay:{pid_hex}")
             if relay_entry and relay_entry.get("online"):
                 relay_entry["online"] = False
@@ -1123,8 +1127,8 @@ class Node:
             "on_tunnel_stats": self._record_tunnel_stats,
         }
 
-    def _record_tunnel_stats(self, tunnel):
-        self.diagnostics.tunnel_completed(tunnel)
+    def _record_tunnel_stats(self, tunnel, *, incoming):
+        self.diagnostics.tunnel_completed(tunnel, incoming=incoming)
         with self.lock:
             self.compression_stats["tx_frames"] += tunnel.compressed_tx_frames
             self.compression_stats["rx_frames"] += tunnel.compressed_rx_frames
@@ -1353,6 +1357,7 @@ class Node:
                             host_owner.setdefault(h, pid_hex)
                         addresses.update(dict.fromkeys(info["hosts"]))
         eligible = []
+        idle_direct = set()
         now = time.monotonic()
         allow_tcp = "tcp" in self.tunnel_protocols
         allow_utp = not advanced and "utp" in self.tunnel_protocols and self.utp is not None
@@ -1369,9 +1374,12 @@ class Node:
                         retry_at = now + self.direct_upgrade_interval
                         previous["retry_at"] = retry_at
                     if retry_at <= now:
-                        eligible.append(host)
+                        if not has_relayed_peer and folder.idle_contact_waiting(host, now) and previous.get("id"):
+                            idle_direct.add(previous["id"])
+                        else:
+                            eligible.append(host)
 
-        direct_peer_ids = set()
+        direct_peer_ids = set(idle_direct)
         tcp_failed_hosts = []
 
         def sync_one(host):
@@ -1380,8 +1388,9 @@ class Node:
             address, port = endpoint(host)
             with folder.lock:
                 previous = folder.peers.get(host, {})
+                revision = folder.sync_revision
             try:
-                peer = sync_peer(
+                peer, idle = sync_peer(
                     folder, address, port, self.name.encode(),
                     track=self.track_socket, max_time_diff=self.sync_max_time_diff,
                     lan_peer_id=lan_peer_ids.get(host),
@@ -1396,11 +1405,13 @@ class Node:
                 if has_relayed_peer and self.direct_upgrade_interval > 0:
                     backoff = min(backoff, self.direct_upgrade_interval)
                 with folder.lock:
+                    folder.finish_contact(host, False, revision, time.monotonic())
                     folder.peers[host] = {**previous, "online": False, "error": err, "failures": count,
                                           "retry_at": time.monotonic() + backoff}
                 log.debug("Peer %s: %s", host, err)
-                return False, err, None
+                return False, "" if folder.redundant_peer_error(exc) else err, None
             with folder.lock:
+                folder.finish_contact(host, idle, revision, time.monotonic())
                 folder.set_peer_endpoint(host, {"id": peer, "online": True, "lastseen": int(time.time()),
                                                 "transport": "tcp"})
                 folder.last_sync = int(time.time())
@@ -1408,7 +1419,7 @@ class Node:
             return True, "", peer
 
         error = ""
-        connected = False
+        connected = bool(idle_direct)
         if self.max_parallel_peers > 1 and len(eligible) > 1:
             workers = min(self.max_parallel_peers, len(eligible))
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rustle-sync-peer-sync") as pool:
@@ -1484,6 +1495,12 @@ class Node:
                 utp_key = f"utp:{target}"
                 with folder.lock:
                     previous = folder.peers.get(utp_key, {})
+                    revision = folder.sync_revision
+                    if not has_relayed_peer and folder.idle_contact_waiting(utp_key, now) and previous.get("id"):
+                        idle_direct.add(previous["id"])
+                        direct_peer_ids.add(previous["id"])
+                        connected = True
+                        continue
                     retry_at = previous.get("retry_at", 0)
                     if has_relayed_peer and self.direct_upgrade_interval > 0 and retry_at > now + self.direct_upgrade_interval:
                         retry_at = now + self.direct_upgrade_interval
@@ -1499,7 +1516,7 @@ class Node:
                         infos = socket.getaddrinfo(u_host, u_port, type=socket.SOCK_DGRAM)
                         u_addr = ip_address(infos[0][4][0].split("%", 1)[0])
                     u_addr = getattr(u_addr, "ipv4_mapped", None) or u_addr
-                    peer = sync_peer_connection(
+                    peer, idle = sync_peer_connection(
                         folder, utp_sock, u_addr, u_port, self.name.encode(),
                         track=self.track_socket, max_time_diff=self.sync_max_time_diff,
                         ifp=100,
@@ -1514,14 +1531,17 @@ class Node:
                     if has_relayed_peer and self.direct_upgrade_interval > 0:
                         backoff = min(backoff, self.direct_upgrade_interval)
                     with folder.lock:
+                        folder.finish_contact(utp_key, False, revision, time.monotonic())
                         folder.peers[utp_key] = {
                             **previous, "online": False, "error": err, "failures": count,
                             "retry_at": time.monotonic() + backoff, "transport": "utp",
                         }
                     log.debug("uTP peer %s: %s", target, err)
-                    error = err
+                    if not folder.redundant_peer_error(exc):
+                        error = err
                     continue
                 with folder.lock:
+                    folder.finish_contact(utp_key, idle, revision, time.monotonic())
                     folder.set_peer_endpoint(utp_key, {
                         "id": peer, "online": True, "lastseen": int(time.time()), "transport": "utp",
                     })
@@ -1531,10 +1551,10 @@ class Node:
                 connected = True
 
         now = time.monotonic()
-        if direct_peer_ids:
+        if direct_peer_ids - idle_direct:
             with self.lock:
                 bucket = self.tracker_peers.get(config.id, {})
-                for pid_hex in direct_peer_ids:
+                for pid_hex in direct_peer_ids - idle_direct:
                     pid_bytes = bytes.fromhex(pid_hex)
                     if pid_bytes in bucket:
                         bucket[pid_bytes]["direct_ok_at"] = now
@@ -1565,7 +1585,10 @@ class Node:
                     first_seen = live_info["first_seen"]
                     direct_ok_at = live_info["direct_ok_at"]
                 if direct_ok_at > 0:
-                    direct_grace = max(self.relay_fallback_delay, self.sync_interval * 3)
+                    # An intentionally sleeping direct peer must not be
+                    # mistaken for a lost route. This is measured from a real
+                    # authenticated observation, not refreshed by idle skips.
+                    direct_grace = max(self.relay_fallback_delay, self.sync_interval * 3, DIRECT_ROUTE_RECENT_SECONDS)
                     if now - direct_ok_at < direct_grace:
                         continue
                 elif now - first_seen < self.relay_fallback_delay:
@@ -1573,6 +1596,10 @@ class Node:
                 relay_key = f"relay:{pid_hex}"
                 with folder.lock:
                     previous = folder.peers.get(relay_key, {})
+                    revision = folder.sync_revision
+                    if folder.idle_contact_waiting(relay_key, now) and previous.get("id"):
+                        connected = True
+                        continue
                 if previous.get("retry_at", 0) > now:
                     continue
                 try:
@@ -1584,7 +1611,7 @@ class Node:
                         infos = socket.getaddrinfo(r_host, r_port, type=socket.SOCK_STREAM)
                         r_addr = ip_address(infos[0][4][0].split("%", 1)[0])
                     r_addr = getattr(r_addr, "ipv4_mapped", None) or r_addr
-                    peer = sync_peer_connection(
+                    peer, idle = sync_peer_connection(
                         folder, relayed_sock, r_addr, r_port, self.name.encode(),
                         track=self.track_socket, max_time_diff=self.sync_max_time_diff,
                         ifp=10000,
@@ -1596,14 +1623,17 @@ class Node:
                     err = str(exc) or type(exc).__name__
                     count = previous.get("failures", 0) + 1
                     with folder.lock:
+                        folder.finish_contact(relay_key, False, revision, time.monotonic())
                         folder.peers[relay_key] = {
                             **previous, "online": False, "error": err, "failures": count,
                             "retry_at": time.monotonic() + min(60, 2 ** min(count, 6)),
                         }
                     log.debug("Relayed peer %s: %s", pid_hex, err)
-                    error = err
+                    if not folder.redundant_peer_error(exc):
+                        error = err
                     continue
                 with folder.lock:
+                    folder.finish_contact(relay_key, idle, revision, time.monotonic())
                     folder.set_peer_endpoint(relay_key, {
                         "id": peer, "online": True, "lastseen": int(time.time()),
                         "via": relay_ep.key, "transport": "relay",
@@ -1765,13 +1795,13 @@ class Node:
                 sync_extended_attributes=self.sync_extended_attributes,
             )
             self.folders[fid] = folder
-            if config.searchlan:
+            if not config.paused and config.searchlan:
                 self.lan_wakeup.set()
-            if config.searchdht and self.dht is not None:
+            if not config.paused and config.searchdht and self.dht is not None:
                 self.dht.wakeup.set()
-            if config.usetracker and self.tracker is not None:
+            if not config.paused and config.usetracker and self.tracker is not None:
                 self.tracker.wakeup.set()
-            if config.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+            if not config.paused and config.relay and self.relay_pool is not None and self.relay_pool.endpoints():
                 self.relay_pool.register_all()
             self.rescan(fid)
             if self.master_folder is not None:
@@ -2962,6 +2992,8 @@ class Node:
         if not self.paused and (paused or directions_changed):
             self.interrupt_peers()
         if not paused and (self.paused or directions_changed):
+            for folder in self._all_folders():
+                folder.notify_sync()
             self.next_scan.clear()
             self.next_sync.clear()
             self.changed.set()
@@ -3005,6 +3037,9 @@ class Node:
     def evict(self, folder, prefix=()):
         config = folder.config
         root = Path(config.path)
+        # A paused folder has not scanned a newly edited IgnoreList.
+        # Consult current rules before removing any local copy.
+        rules = IgnoreRules.read(root)
         # The callers hold receive_lock before lock, so no scheduled scan or
         # incoming file can interleave with the local eviction.
         records = folder.records
@@ -3016,7 +3051,8 @@ class Node:
             logical = folder.logical_main(record.entry[b"main"])
             disk_p = tuple(logical[b"path"])
             if (disk_p[:len(prefix)] != prefix or record.stamp is None or logical[b"type"] != 1
-                    or not folder.visible(disk_p)):
+                    or logical[b"state"] != 1 or not folder.visible(disk_p)
+                    or rules.excludes(disk_p)):
                 continue
             target = destination(root, disk_p)
             if disk_stamp(target) != record.stamp:

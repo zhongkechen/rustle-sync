@@ -11,6 +11,63 @@ from rustle_sync.store import FolderConfig, Store
 
 
 class DiskContractTests(unittest.TestCase):
+    def test_durable_wal_commit_visible_to_second_connection_and_checkpointed_on_close(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rustle-sync.sqlite3"
+            store = Store(tmp)
+            try:
+                with store.transaction() as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+                    self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (2,))
+                store.set_setting("fixture", 42)
+                self.assertGreater(path.with_name(path.name + "-wal").stat().st_size, 0)
+                with sqlite3.connect(path) as reader:
+                    self.assertEqual(reader.execute("SELECT value FROM settings WHERE name='fixture'").fetchone(), ("42",))
+                reader.close()
+            finally:
+                store.close()
+            self.assertFalse(path.with_name(path.name + "-wal").exists())
+            reopened = Store(tmp)
+            try:
+                self.assertEqual(reopened.setting("fixture"), 42)
+            finally:
+                reopened.close()
+
+    def test_legacy_stage_upgrade_validates_before_enabling_wal(self):
+        for valid in (False, True):
+            with self.subTest(valid=valid), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "rustle-sync.sqlite3"
+                store = Store(tmp)
+                store.close()
+                with sqlite3.connect(path) as db:
+                    db.execute("PRAGMA journal_mode = DELETE")
+                    db.execute("DROP TABLE partial_stage_progress")
+                    if not valid:
+                        db.execute("UPDATE settings SET value='null' WHERE name='peer_id'")
+                db.close()
+                previous = path.read_bytes()
+                if not valid:
+                    with self.assertRaisesRegex(ValueError, "Invalid persisted peer ID"):
+                        Store(tmp)
+                    self.assertEqual(path.read_bytes(), previous)
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+                        self.assertIsNone(db.execute(
+                            "SELECT 1 FROM sqlite_schema WHERE name='partial_stage_progress'"
+                        ).fetchone())
+                    db.close()
+                else:
+                    upgraded = Store(tmp)
+                    try:
+                        with upgraded.transaction() as db:
+                            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+                            self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (2,))
+                            self.assertEqual(db.execute(
+                                "SELECT 1 FROM sqlite_schema WHERE name='partial_stage_progress'"
+                            ).fetchone(), (1,))
+                    finally:
+                        upgraded.close()
+
     def test_folder_update_keeps_extension_fields(self):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)

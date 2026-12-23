@@ -216,16 +216,24 @@ class Store(StageProgress):
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported shared state format (application_id={app_id}, version={version})")
             validate_advanced_rows(self._db)
-            if not self._db.execute(
+            needs_stage = not self._db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='partial_stage_progress'"
-            ).fetchone():
-                # Keep the v1 preflight ahead of the additive schema upgrade.
+            ).fetchone()
+            if needs_stage:
+                # Keep the v1 preflight ahead of any durable format change.
                 from .jobs import TransferJobRecord, validate_job_registrations
 
                 self.peer_id()
                 jobs = (TransferJobRecord.from_disk(raw, self.directory) for raw in self.jobs())
                 validate_job_registrations({job.id: job for job in jobs},
                                            {folder.id: folder for folder in self.folders()})
+            # Commit to the WAL without weakening crash durability, only
+            # after validating the prior store. Keep the daemon's connection.
+            mode = self._db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if mode.lower() != "wal":
+                raise RuntimeError("Shared storage does not support WAL")
+            self._db.execute("PRAGMA synchronous = FULL")
+            if needs_stage:
                 self._db.executescript(_stage_schema())
         except Exception:
             if hasattr(self, "_db"):

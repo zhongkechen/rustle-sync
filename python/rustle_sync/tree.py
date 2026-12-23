@@ -5,6 +5,7 @@
 from bisect import bisect_left
 from collections import defaultdict
 from functools import cached_property
+from itertools import islice
 from struct import pack
 
 from .codec import encode, sha
@@ -97,13 +98,16 @@ class Tree:
                 bits.append(1 if available else 2)
         return (self.hash_fn(self.root + bits) if bits else self.hash_fn(b"")), bytes(bits)
 
+    def remaining_children(self, path, offset):
+        return max(0, len(self.children.get(path, {})) - offset)
+
     def node(self, path, offset, limit):
         children = self.children.get(path, {})
-        page = dict(list(children.items())[offset:offset + limit])
+        page = dict(islice(children.items(), offset, offset + limit))
         return {b"offset": offset, b"children": page, b"file": self.leaves.get(path, self.empty_root),
                 b"more": max(0, len(children) - offset - len(page))}
 
     def query(self, paths):
-        requested = [tuple(value.strip(b"/").split(b"/")) if value.strip(b"/") else () for value in paths]
+        requested = [tuple(part for part in value.split(b"/") if part) for value in paths]
         return [entry for path, entry in sorted(self.entries.items())
                 if any(path[:len(prefix)] == prefix for prefix in requested)]

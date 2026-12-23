@@ -59,7 +59,7 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 - A/B and G/H are standard share families. For an encrypted D/E/F share, D allows reading and writing, E allows reading and decryption, and F stores and forwards ciphertext without decryption. Use F for a host that should not have plaintext access. The M key links your own devices; do not send it as a folder invitation.
 - To download only selected files, enable **Selective sync** when adding the share, then use the **Files** tab to download what you need. Removing a local copy through selective sync is different from deleting the shared file in the filesystem. With a read/write share, an ordinary deletion can propagate to other devices.
 
-For management API clients, `PATCH /api/v2/folders/{id}/files/{fileId}` with `{"download":false}` evicts only the local copy. Explicitly adding `"remove":true` publishes a signed deletion to other devices instead. The latter requires a writable selective share and a complete, unchanged local regular file; directories, placeholders, incomplete files and read-only shares are rejected. A successful request returns `{"id":fileId,"removed":true}` after saving the deletion record, so the file no longer appears in the live list. The legacy `setfilemode` action with `selected=false&removefromall=true` follows the same deletion rules.
+For management API clients, `PATCH /api/v2/folders/{id}/files/{fileId}` with `{"download":false}` evicts only the local copy. Deselecting a directory evicts its unchanged downloaded regular descendants, retains the directory and signed versions, and leaves locally modified or ignored files untouched. Explicitly adding `"remove":true` publishes a signed deletion to other devices instead. The latter requires a writable selective share and a complete, unchanged local regular file; directories, placeholders, incomplete files and read-only shares are rejected. A successful request returns `{"id":fileId,"removed":true}` after saving the deletion record, so the file no longer appears in the live list. The legacy `setfilemode` action with `selected=false&removefromall=true` follows the same deletion rules.
 
 Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
 
@@ -93,7 +93,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 - Use the Web UI's file sending feature to create a temporary link with an expiration date without setting up a persistent share. The link grants access to the files, so share it only with intended recipients. Before receiving files, check the link, destination, and available disk space.
 - A receive link must include a positive file count (`fc`). Ask the sender to generate a new link if an older one omits it. The receiver keeps downloaded staging files if delivery fails; do not remove a failed job before recovering any files you still need.
-- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. An ignored file or ignored ancestor prevents restoration (HTTP 409); the archived version is retained. `sync_trash_ttl` controls archive retention in days. An archive isn't a separate backup.
+- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. An ignored file or ignored ancestor prevents restoration (HTTP 409); the archived version is retained. `sync_trash_ttl` controls managed archive retention in days. Previously existing archive files are indexed as legacy versions and are not automatically expired. An archive isn't a separate backup.
 
 ## Status and diagnostics
 
@@ -107,7 +107,7 @@ CPU usage measures the daemon process. Disk occupancy refers to the filesystem c
 | Long-poll for events | `GET /events?after=0&timeout=25`. Use returned `next` for the next request; reload history if `truncated` is true. |
 | Notifications | `GET /notifications` lists unread entries; `DELETE /notifications/{id}` marks one read. |
 | Alerts | `GET /alerts`, `GET /alerts/{id}`; `PATCH /alerts/{id}` with `{"acknowledged":true}`. |
-| Session statistics | `GET /client/session`; `POST /client/session/reset`. |
+| Session statistics | `GET /client/session`; `POST /client/session/reset`. Counts all completed tunnels and the outbound subset (`completed_outbound_tunnels`). |
 | Metrics and logs | `GET /debug/metrics`, `GET /debug/log.json`; `DELETE /debug/log?before=<Unix seconds>` prunes older entries. |
 | Advanced preferences | `GET /client/preferences?q=...` lists supported settings, defaults and allowed choices; `POST /client/preferences/reset` with `{"name":"dlrate"}` resets one setting. |
 

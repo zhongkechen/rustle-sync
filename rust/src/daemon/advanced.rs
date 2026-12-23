@@ -1098,7 +1098,7 @@ impl Node {
             !key.active(&user) || key.role() == "revoked",
         )?;
         self.configure_tunnel(&mut tunnel);
-        self.sync_session(tunnel, folder, true)
+        self.sync_session(tunnel, folder, true).map(|_| ())
     }
 
     pub(super) fn connect_advanced(

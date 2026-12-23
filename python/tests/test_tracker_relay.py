@@ -21,7 +21,7 @@ from rustle_sync.relay import (
 )
 from rustle_sync.store import Store
 from rustle_sync.tracker import (
-    ServiceEndpoint, TrackerServer, decode_compact_addr, encode_compact_addr,
+    ServiceEndpoint, TrackerClient, TrackerServer, decode_compact_addr, encode_compact_addr,
     fetch_sync_conf, parse_peers_response, parse_sync_conf, query_tracker_tcp,
     relay_selection_key, select_endpoint, send_tracker_message, read_tracker_message,
 )
@@ -76,6 +76,36 @@ class TrackerRelayUnitTests(unittest.TestCase):
 
         chosen_m1 = select_endpoint(sha(b"share-key"), relays, mode=1)
         self.assertIn(chosen_m1, relays)
+
+    def test_tracker_assignments_default_to_ha_and_explicit_lb_remains(self):
+        endpoints = [ServiceEndpoint(addr=f"127.0.0.1:{port}") for port in range(3000, 3017)]
+        share = b"k" * 20
+        kwargs = {"shares_provider": lambda: [share], "on_peers": None, "trackers": endpoints}
+        default = TrackerClient(b"p" * 20, 4000, **kwargs)
+        self.assertEqual(list(default._desired_assignments([share])),
+                         [ep.key for ep in endpoints[:16]])
+        lb = TrackerClient(b"p" * 20, 4000, mode="lb", **kwargs)
+        self.assertEqual(list(lb._desired_assignments([share])),
+                         [select_endpoint(share, endpoints).key])
+
+    def test_compact_external_candidates_are_validated_and_deduplicated(self):
+        peer = b"p" * 20
+        own = b"s" * 20
+        ipv4 = encode_compact_addr("192.0.2.10", 4321)
+        ipv6 = encode_compact_addr("2001:db8::1", 4322)
+        _, peers = parse_peers_response({b"peers": [
+            {b"p": peer, b"a": ipv4, b"la": ipv4},
+            {b"p": peer, b"a": ipv6},
+            {b"p": peer, b"a": b"bad"},
+            {b"p": peer, b"a": encode_compact_addr("192.0.2.1")},
+            {b"p": peer, b"a": encode_compact_addr("192.0.2.1", 0)},
+            {b"p": peer, b"a": encode_compact_addr("224.0.0.1", 257)},
+            {b"p": peer, b"a": encode_compact_addr("0.0.0.0", 257)},
+            {b"p": own, b"a": ipv4},
+        ]}, own)
+        self.assertEqual([p.candidate_hosts for p in peers if p.candidate_hosts],
+                         [("192.0.2.10:4321",), ("[2001:db8::1]:4322",)])
+        self.assertTrue(all(p.peer_id == peer and not p.utp_addresses for p in peers))
 
     def test_sync_conf_parse_and_http_fetch(self):
         parsed = parse_sync_conf(json.dumps({

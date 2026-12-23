@@ -91,6 +91,7 @@ struct Data {
     dirty: bool,
     since: i64,
     completed: u64,
+    completed_outbound: u64,
     compressed_tx_raw_bytes: u64,
     compressed_tx_wire_bytes: u64,
     samples: VecDeque<Value>,
@@ -224,9 +225,12 @@ impl Diagnostics {
         self.changed.notify_all();
     }
 
-    pub(super) fn count_completed(&self, (raw, wire): (u64, u64)) {
+    pub(super) fn count_completed(&self, (raw, wire): (u64, u64), incoming: bool) {
         let mut state = self.state.lock().unwrap();
         state.completed = state.completed.saturating_add(1);
+        if !incoming {
+            state.completed_outbound = state.completed_outbound.saturating_add(1);
+        }
         state.compressed_tx_raw_bytes = state.compressed_tx_raw_bytes.saturating_add(raw);
         state.compressed_tx_wire_bytes = state.compressed_tx_wire_bytes.saturating_add(wire);
     }
@@ -541,6 +545,7 @@ impl Diagnostics {
                 Ok(json!({
                     "since": state.since,
                     "completed_tunnels": state.completed,
+                    "completed_outbound_tunnels": state.completed_outbound,
                     "compressed_tx_raw_bytes": state.compressed_tx_raw_bytes,
                     "compressed_tx_wire_bytes": state.compressed_tx_wire_bytes,
                 }))
@@ -549,6 +554,7 @@ impl Diagnostics {
                 {
                     let mut state = self.state.lock().unwrap();
                     state.completed = 0;
+                    state.completed_outbound = 0;
                     state.compressed_tx_raw_bytes = 0;
                     state.compressed_tx_wire_bytes = 0;
                     state.since = now();

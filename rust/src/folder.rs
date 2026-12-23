@@ -9,7 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -516,6 +516,30 @@ impl Tree {
         &self.root.hash
     }
 
+    pub(crate) fn subtree_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        Some(&node.hash)
+    }
+
+    pub(crate) fn leaf_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        node.leaf.as_deref()
+    }
+
+    pub(crate) fn remaining_children(&self, path: &[Vec<u8>], offset: usize) -> usize {
+        let mut node = Some(&self.root);
+        for name in path {
+            node = node.and_then(|node| node.children.get(name));
+        }
+        node.map_or(0, |node| node.children.len().saturating_sub(offset))
+    }
+
     pub(crate) fn node(&self, path: &[Vec<u8>], offset: usize, limit: usize) -> Value {
         let mut node = Some(&self.root);
         for name in path {
@@ -540,7 +564,7 @@ impl Tree {
         ])
     }
 
-    fn entries_under<'a>(
+    pub(crate) fn entries_under<'a>(
         &'a self,
         prefix: &'a RelativePath,
     ) -> impl Iterator<Item = (&'a RelativePath, &'a Value)> {
@@ -631,6 +655,7 @@ pub(crate) struct AvailabilityCheckpoint {
     root: Vec<u8>,
     pub(crate) remote: Vec<u8>,
     pub(crate) settled: Option<Vec<u8>>,
+    pub(crate) advertised: bool,
 }
 
 pub(crate) struct Folder {
@@ -638,6 +663,7 @@ pub(crate) struct Folder {
     pub(crate) key: ShareKey,
     pub(crate) active: AtomicBool,
     pub(crate) last_sync: AtomicI64,
+    sync_hint: AtomicU64,
     extended_attributes: bool,
     posix_fs_acl_mode: u8,
     prefs: RwLock<Preferences>,
@@ -688,6 +714,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -716,6 +743,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -805,6 +833,18 @@ impl Folder {
 
     pub(crate) fn set_preferences(&self, prefs: Preferences) {
         *self.prefs.write().unwrap() = prefs;
+        self.notify_sync();
+    }
+
+    pub(crate) fn notify_sync(&self) {
+        self.sync_hint.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sync_revision(&self) -> (u64, u64) {
+        (
+            self.index.lock().unwrap().generation,
+            self.sync_hint.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -1079,6 +1119,7 @@ impl Folder {
         root: Vec<u8>,
         remote: Vec<u8>,
         settled: Option<Vec<u8>>,
+        advertised: bool,
     ) {
         let mut cache = self.peer_availability.lock().unwrap();
         cache.retain(|(id, _)| *id != peer);
@@ -1091,6 +1132,7 @@ impl Folder {
                 root,
                 remote,
                 settled,
+                advertised,
             },
         ));
     }

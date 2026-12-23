@@ -37,6 +37,15 @@ from .tree import Tree, is_sync_path, newer
 log = logging.getLogger(__name__)
 
 
+MAX_IDLE_SECONDS = 12
+PEER_RECENT_SECONDS = 5
+DIRECT_ROUTE_RECENT_SECONDS = 15
+
+
+def idle_poll_seconds(streak):
+    return min(MAX_IDLE_SECONDS, 3 * (2 ** min(streak, 2)))
+
+
 ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
 
 
@@ -170,6 +179,43 @@ class Folder:
         self.peer_names = {}
         self.retired_peers = {}
         self._peer_availability = {}
+        self._peer_reconciled = {}
+        self.sync_revision = 0
+        self._idle_contacts = {}
+
+    def notify_sync(self):
+        with self.lock:
+            self.sync_revision += 1
+
+    def idle_contact_waiting(self, endpoint, now):
+        with self.lock:
+            idle = self._idle_contacts.get(endpoint)
+            return idle is not None and idle[0] == self.sync_revision and now < idle[2]
+
+    def finish_contact(self, endpoint, idle, revision, now):
+        with self.lock:
+            previous = self._idle_contacts.pop(endpoint, None)
+            if idle and revision == self.sync_revision:
+                count = min(2, previous[1] + 1) if previous and previous[0] == revision else 1
+                if len(self._idle_contacts) >= 4096:
+                    del self._idle_contacts[next(iter(self._idle_contacts))]
+                self._idle_contacts[endpoint] = (revision, count, now + idle_poll_seconds(count))
+
+    def peer_reconciled(self, peer_id):
+        with self.lock:
+            self._peer_reconciled.pop(peer_id, None)
+            if len(self._peer_reconciled) >= 4096:
+                del self._peer_reconciled[next(iter(self._peer_reconciled))]
+            self._peer_reconciled[peer_id] = time.monotonic()
+
+    def redundant_peer_error(self, error):
+        peer = getattr(error, "reconcile_peer_id", None)
+        if peer is None or not getattr(error, "peer_transient_io", False):
+            return False
+        with self.lock:
+            now = time.monotonic()
+            return any(other != peer and now - last < 30
+                       for other, last in self._peer_reconciled.items())
 
     def availability_checkpoint(self, peer, root):
         with self.lock:
@@ -177,14 +223,14 @@ class Folder:
             if checkpoint is not None and checkpoint[0] == root:
                 return checkpoint[1:]
             self._peer_availability.pop(peer, None)
-            return None, None
+            return None, None, False
 
-    def remember_availability(self, peer, root, remote, settled):
+    def remember_availability(self, peer, root, remote, settled, advertised):
         with self.lock:
             self._peer_availability.pop(peer, None)
             if len(self._peer_availability) == 64:
                 del self._peer_availability[next(iter(self._peer_availability))]
-            self._peer_availability[peer] = (root, remote, settled)
+            self._peer_availability[peer] = (root, remote, settled, advertised)
 
     def selective_idle(self, tree):
         """A same-root checkpoint cannot hide a newly selected or missing file."""
@@ -262,7 +308,7 @@ class Folder:
                 status = {"address": endpoint, **record}
                 # Incoming peers can use short-lived poll sessions. Keep the same
                 # five-second continuity window as the Rust roster.
-                if endpoint.startswith("incoming:") and now - status["lastseen"] < 5:
+                if endpoint.startswith("incoming:") and now - status["lastseen"] < PEER_RECENT_SECONDS:
                     status["online"] = True
                 prior = devices.get(peer_id)
                 # Prefer the endpoint that's still active, then its freshest observation.
@@ -280,6 +326,8 @@ class Folder:
             self.store.put_folder(config, reset_observations=reset)
             previous = self.config
             self.config = config
+            if previous != config:
+                self.notify_sync()
             if previous.path and previous.placeholders and (
                 previous.path != config.path or not config.selective or not config.placeholders
             ):
@@ -322,6 +370,7 @@ class Folder:
                 if self.public is None:
                     self.store.set_setting(f"public:{self.config.id}", public.hex())
                     self.public = public
+                    self.notify_sync()
 
     def sign(self, main):
         if isinstance(self.key, AdvancedKey):
@@ -405,6 +454,8 @@ class Folder:
         with self.lock:
             if self.config != config:
                 return
+            if self.ignore is None or self.ignore.rules != rules.rules or self.streams.rules != stream_rules.rules:
+                self.notify_sync()
             self.ignore = rules
             self.streams = stream_rules
         markers = {}
@@ -520,7 +571,10 @@ class Folder:
                         raise OSError(ROOT_UNAVAILABLE)
                     if expected is None:
                         self.store.bind_root_identity(config.id, identity)
-                self.present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                if self.present != present:
+                    self.notify_sync()
+                self.present = present
                 self.commit(changes)
                 if self._placeholders_enabled() or markers:
                     desired = {}
@@ -574,6 +628,7 @@ class Folder:
             if config is not None:
                 self.config = config
             self.records = {**self.records, **changes}
+            self.notify_sync()
             for path in finished:
                 self.partials.pop(path).discard()
             if self._placeholders_enabled():
@@ -745,6 +800,7 @@ class Folder:
                     if self.partials.get(wire_p) is cache and cache.on_verified is not None:
                         self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
                         cache.on_verified = None
+                        self.notify_sync()
 
             if previous is not None and not same_version:
                 # Both generations have the same raw filename: retire the old

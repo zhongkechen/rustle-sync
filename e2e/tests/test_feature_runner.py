@@ -99,6 +99,27 @@ os._exit(0)
             self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
             self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
 
+    def test_stopped_index_reads_committed_wal_only_from_copy(self):
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            path = node.state / "rustle-sync.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("PRAGMA user_version=1; CREATE TABLE sample(value);")
+            # Commit a value into the WAL, then crash before its checkpoint.
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+db.executescript("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; INSERT INTO sample VALUES (42);")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE sample SET value=0")
+os._exit(0)
+""", str(path)], check=True, timeout=10)
+            before = {f.name: f.read_bytes() for f in node.state.iterdir()}
+            self.assertIn(path.name + "-wal", before)
+            self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
+            self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
+
     def test_manifest_poll_does_not_fail_on_a_transient_database_lock(self):
         with TemporaryDirectory() as tmp:
             receiver = SimpleNamespace(state=Path(tmp))

@@ -59,7 +59,7 @@
 - A/B 和 G/H 是标准共享类型。加密共享中，D 可读写，E 可只读解密，F 只能保存和提供密文。只想让服务器持有密文时用 F。M 密钥用于关联自己的设备，不要当作文件夹邀请发给别人。
 - 只下载所需文件时，在添加共享时启用「选择性同步」，再从「文件」标签逐项下载。通过选择性同步移除本地副本，与直接在文件系统删除共享文件不同。读写共享中的普通删除可能传播到其他设备。
 
-对于管理 API 客户端，向 `PATCH /api/v2/folders/{id}/files/{fileId}` 发送 `{"download":false}` 只移除本地副本；显式添加 `"remove":true` 则会向其他设备发布签名删除记录。后者要求读写选择性共享中已有完整且未修改的本地普通文件，不支持目录、占位文件、未下载完的文件或只读共享。成功请求在保存删除记录后返回 `{"id":fileId,"removed":true}`，文件将不再出现在有效文件列表中。旧版 `setfilemode` 操作的 `selected=false&removefromall=true` 遵循同样的删除规则。
+对于管理 API 客户端，向 `PATCH /api/v2/folders/{id}/files/{fileId}` 发送 `{"download":false}` 只移除本地副本。取消目录选择会移除其中已下载且未发生修改的普通文件，保留目录及签名版本，不移除本地修改过或被忽略的文件；显式添加 `"remove":true` 则会向其他设备发布签名删除记录。后者要求读写选择性共享中已有完整且未修改的本地普通文件，不支持目录、占位文件、未下载完的文件或只读共享。成功请求在保存删除记录后返回 `{"id":fileId,"removed":true}`，文件将不再出现在有效文件列表中。旧版 `setfilemode` 操作的 `selected=false&removefromall=true` 遵循同样的删除规则。
 
 在共享详情的「同步偏好」中查看当前同步模式。勾选「显示 .rsls 占位符」只会改变占位文件的显示，不会开启或关闭选择性同步。
 
@@ -93,7 +93,7 @@
 
 - Web UI 的「文件发送」可创建有有效期的临时分享链接，无需建立长期共享。链接本身具有访问权限，只发给预期收件人。收到后先核对链接、目标目录和磁盘容量。
 - 接收链接必须包含大于零的文件数（`fc`）。如果旧链接缺少该字段，请让发送方重新生成。交付失败时会保留暂存的下载文件；如需恢复，请先保留失败的任务。
-- 开启归档后，远端替换或删除的旧文件可保留在共享的 `.sync/Archive`。可通过 Web UI 或 `GET /api/v2/folders/{id}/archive` 查看；恢复可能创建一个重新同步的新版本，先核对目标位置和权限。如果目标文件或其上级目录被忽略，恢复会被拒绝（HTTP 409），保留归档版本。`sync_trash_ttl` 控制归档保留天数。归档不是独立备份。
+- 开启归档后，远端替换或删除的旧文件可保留在共享的 `.sync/Archive`。可通过 Web UI 或 `GET /api/v2/folders/{id}/archive` 查看；恢复可能创建一个重新同步的新版本，先核对目标位置和权限。如果目标文件或其上级目录被忽略，恢复会被拒绝（HTTP 409），保留归档版本。`sync_trash_ttl` 控制受管理的归档保留天数。原有归档文件会作为历史版本导入索引，不会被自动清理。归档不是独立备份。
 
 ## 状态与诊断
 
@@ -107,7 +107,7 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 | 长轮询 | `GET /events?after=0&timeout=25`；下次请求传返回的 `next`。若 `truncated` 为真，重新读取历史。 |
 | 通知 | `GET /notifications` 列未读；`DELETE /notifications/{id}` 标为已读。 |
 | 告警 | `GET /alerts`、`GET /alerts/{id}`；`PATCH /alerts/{id}` 提交 `{"acknowledged":true}`。 |
-| 会话统计 | `GET /client/session`；`POST /client/session/reset`。 |
+| 会话统计 | `GET /client/session`；`POST /client/session/reset`。统计全部已结束隧道及其中的出站隧道（`completed_outbound_tunnels`）。 |
 | 资源与日志 | `GET /debug/metrics`、`GET /debug/log.json`；`DELETE /debug/log?before=<Unix 秒>` 只清理更早的记录。 |
 | 高级首选项 | `GET /client/preferences?q=...` 查询支持的选项、默认值和枚举；`POST /client/preferences/reset` 提交 `{"name":"dlrate"}`。 |
 
