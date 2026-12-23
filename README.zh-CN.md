@@ -37,28 +37,62 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 
 ### 安装
 
-需要 Linux 或 macOS 上的 Python 3.13 或以上版本。Python 守护进程还需要支持 PSK 的 OpenSSL 构建（`python3 -c 'import ssl; print(ssl.HAS_PSK)'` 必须输出 `True`）。从仓库根目录执行：
+从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本（包括预发布版），选择下文的一种安装方式。各安装渠道应使用相同的发布版本。以下命令以 `v0.5.0-alpha.1` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
+
+> 首个 Alpha 版以 Linux 上的 A/B 标准共享及与 Resilio Sync 3.1.3 的互操作为主要目标，其他功能和平台仍处于实验阶段。请使用可丢弃的测试数据或已备份的目录；预发布版不代表稳定版本兼容承诺。
+
+#### Linux 独立二进制（推荐）
+
+从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载匹配架构的 `rustle-sync-<版本>-linux-x86_64.tar.gz` 或 `rustle-sync-<版本>-linux-aarch64.tar.gz` 及其 `.sha256` 文件，放在同一目录。无需另装 Rust、OpenSSL 或 SQLite，Web UI 也已内置。支持基线为 glibc 2.35、Linux 内核 5.15 或以上（Ubuntu 22.04+、Debian 12+）；不支持 musl 或 RHEL/Rocky 9 的 glibc 2.34。
 
 ```sh
-python3 -m pip install ./python
+version=0.5.0-alpha.1
+arch=$(uname -m)  # x86_64 或 aarch64
+archive="rustle-sync-$version-linux-$arch.tar.gz"
+sha256sum -c "$archive.sha256" &&
+  tar -xzf "$archive" &&
+  install -d "$HOME/.local/bin" &&
+  install -m 0755 "${archive%.tar.gz}/rustle-sync" "$HOME/.local/bin/rustle-sync" &&
+  export PATH="$HOME/.local/bin:$PATH" &&
+  rustle-sync --version
 ```
 
-### Linux 独立二进制
+请将 `$HOME/.local/bin` 加入 shell 的 `PATH`。随包提供非 root systemd 服务示例，参见[守护进程部署](docs/rustle-sync-daemon.zh-CN.md#linux-独立二进制与-systemd)。
 
-从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载匹配架构的 `rustle-sync-<版本>-linux-x86_64.tar.gz` 或 `rustle-sync-<版本>-linux-aarch64.tar.gz` 及其 `.sha256` 文件。使用 `sha256sum -c <压缩包>.sha256` 校验，再用 `tar -xzf <压缩包>` 解压，并执行二进制的 `--help`。支持基线为 glibc 2.35、Linux 内核 5.15 或更新版本（Ubuntu 22.04+、Debian 12+）；不支持 musl 或 RHEL/Rocky 9 的 glibc 2.34。OpenSSL、SQLite 和 Web UI 均内置。随包附带非 root systemd 服务示例，参见[守护进程部署](docs/rustle-sync-daemon.zh-CN.md#linux-独立二进制与-systemd)。
+#### macOS 应用（仅支持 M 系列处理器）
 
-### macOS 应用（仅支持 M 系列处理器）
-
-Rustle Sync 支持 Apple Silicon（M1/M2/M3/M4，`arm64`）架构的 macOS，并通过原生 FSEvents 提供文件变更通知。在 M 系列 Mac 上可构建独立的 `.dmg` 安装包（包含菜单栏应用 `Rustle Sync.app` 与原生 `rustle-sync` 命令行程序）：
+如果所选版本提供 Apple Silicon 安装包，从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 `rustle-sync-<版本>-macos-arm64.dmg` 及其 `.sha256` 文件。在下载目录校验后再打开 DMG：
 
 ```sh
-brew install openssl@3
-bash packaging/macos/build-dmg.sh
+shasum -a 256 -c rustle-sync-0.5.0-alpha.1-macos-arm64.dmg.sha256
 ```
 
-脚本会在 `dist/` 下生成 `rustle-sync-<version>-macos-arm64.dmg` 及 `.sha256` 校验文件。将 `Rustle Sync.app` 拖入「应用程序」即可使用；内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。发布 GitHub Release 时，`macOS DMG (Apple Silicon)` workflow 也会自动构建并上传该 `.dmg` 安装包。
+将 `Rustle Sync.app` 拖入「应用程序」并启动。菜单栏应用的管理端口只绑定回环地址，内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。如需自定义端口，在其 `config.json` 中设置 `webui.listen`，再从菜单重启守护进程。
 
-菜单栏应用的管理端口只绑定回环地址。如需自定义端口，在其 `config.json` 中设置 `webui.listen`，然后从菜单重启守护进程。
+#### Python 包（PyPI）
+
+在 Linux 或 macOS 上使用 Python 3.13 或更新版本及支持 PSK 的 OpenSSL 构建，在虚拟环境中安装已发布的包。示例 Alpha 对应的 Python 版本号为 `0.5.0a1`（PEP 440）：
+
+```sh
+python3 -c 'import ssl; assert ssl.HAS_PSK'
+python3 -m venv .rustle-venv
+. .rustle-venv/bin/activate
+python3 -m pip install 'rustle-sync==0.5.0a1'
+rustle-sync --version
+```
+
+可用版本参见 [PyPI 项目](https://pypi.org/project/rustle-sync/)。
+
+#### Rust 包（crates.io）
+
+如需自行编译发布版 crate，请使用稳定版 Rust、C 工具链、pkg-config 和 OpenSSL 开发头文件及库，从 [crates.io](https://crates.io/crates/rustle-sync) 安装：
+
+```sh
+cargo install --locked --version '=0.5.0-alpha.1' rustle-sync
+rustle-sync --version
+```
+
+容器部署参见下方[容器镜像](#容器镜像)。如需从开发分支源码构建，而非安装已发布版本，参见[本地开发与测试](docs/development.zh-CN.md#开发入口)。
 
 ### 守护进程模式
 
@@ -80,10 +114,10 @@ rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:808
 
 ### 容器镜像
 
-Python 和 Rust 由独立的 workflow 构建并运行冒烟测试，再将 Linux AMD64 和 ARM64 镜像发布到 GHCR：
-`ghcr.io/zhongkechen/rustle-sync-python:master` 和
-`ghcr.io/zhongkechen/rustle-sync-rust:master`。`master` 跟踪主分支。发布 GitHub Release（含预发行版）时，
-从该发布的提交构建并沿用其版本标签，例如 `v0.5.0-alpha.1`，不更新 `master`。Docker 会自动选用对应架构。若镜像是私有的，请先登录 GHCR。
+使用 GitHub Container Registry 中带发布版本标签的 Linux AMD64/ARM64 镜像：
+`ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.1`（推荐）或
+`ghcr.io/zhongkechen/rustle-sync-python:v0.5.0-alpha.1`。将示例标签替换为实际选择的
+[GitHub Release](https://github.com/zhongkechen/rustle-sync/releases) 标签。Docker 会自动选用对应架构。若镜像是私有的，请先登录 GHCR。
 
 先设置管理界面的登录凭据。配置文件须能被容器内的 UID 10001 读取，
 同时将宿主机上的配置目录设为私有。下面的命令会生成随机密码；打开 Web 界面时使用用户名 `admin` 和配置文件中的密码。
@@ -100,7 +134,7 @@ docker run -d --name rustle-sync \
   -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
   -v rustle-sync-data:/data \
   --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
-  ghcr.io/zhongkechen/rustle-sync-rust:master
+  ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.1
 ```
 
 打开 <http://127.0.0.1:8888/gui/>。管理端口应保持绑定在宿主机的回环地址。
