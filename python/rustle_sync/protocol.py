@@ -92,6 +92,14 @@ class Wire:
         self.outgoing.flush()
 
 
+def socket_io(call, *args):
+    try:
+        return call(*args)
+    except (BlockingIOError, BrokenPipeError, TimeoutError) as error:
+        error.peer_transient_io = True
+        raise
+
+
 class SocketWire:
     def __init__(self, sock, timeout=15, *, download=None, upload=None, cancelled=None):
         self.sock = sock
@@ -119,10 +127,12 @@ class SocketWire:
         while len(data) < size:
             remaining = min(self.timeout, deadline - time.monotonic())
             if remaining <= 0:
-                raise TimeoutError("Timed out waiting for peer bytes")
-            self.sock.settimeout(remaining)
+                error = TimeoutError("Timed out waiting for peer bytes")
+                error.peer_transient_io = True
+                raise error
+            socket_io(self.sock.settimeout, remaining)
             amount = min(size - len(data), IO_CHUNK)
-            chunk = self.sock.recv(min(amount, limiter.chunk_size()) if limiter is not None else amount)
+            chunk = socket_io(self.sock.recv, min(amount, limiter.chunk_size()) if limiter is not None else amount)
             if not chunk:
                 raise EOFError("Peer closed the connection")
             if limiter is not None:
@@ -133,14 +143,14 @@ class SocketWire:
         return bytes(data)
 
     def write(self, data):
-        self.sock.settimeout(self.timeout)
+        socket_io(self.sock.settimeout, self.timeout)
         if not self.authenticated or self.upload is None:
-            self.sock.sendall(data)
+            socket_io(self.sock.sendall, data)
             return
         remaining = memoryview(data)
         while remaining:
             size = self.upload.acquire(min(len(remaining), IO_CHUNK), self.cancelled)
-            self.sock.sendall(remaining[:size])
+            socket_io(self.sock.sendall, remaining[:size])
             remaining = remaining[size:]
 
 

@@ -32,6 +32,29 @@ pub(crate) const VERSION: &[u8] = b"3.1.3";
 pub(crate) type ChannelId = [u8; 4];
 pub(crate) type PeerId = [u8; 20];
 
+/// Distinguish transient socket I/O from identically classified filesystem
+/// errors. Preserve the original error text and underlying io::Error.
+#[derive(Debug)]
+pub(crate) struct PeerTransientIo(String);
+
+impl std::fmt::Display for PeerTransientIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn peer_io(error: io::Error) -> anyhow::Error {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
+    ) {
+        let context = PeerTransientIo(error.to_string());
+        anyhow::Error::new(error).context(context)
+    } else {
+        error.into()
+    }
+}
+
 pub(crate) struct Credential {
     pub(crate) password: Vec<u8>,
     pub(crate) encrypted: bool,
@@ -723,9 +746,9 @@ impl Tunnel {
         if let Some(tx) = &mut self.tx {
             let mut encrypted = data.to_vec();
             tx.xor(&mut encrypted);
-            self.stream.write_all(&encrypted)?;
+            self.stream.write_all(&encrypted).map_err(peer_io)?;
         } else {
-            self.stream.write_all(data)?;
+            self.stream.write_all(data).map_err(peer_io)?;
         }
         Ok(())
     }
@@ -735,7 +758,7 @@ impl Tunnel {
     }
 
     fn read_until(&mut self, data: &mut [u8], deadline: Instant) -> Result<()> {
-        read_exact_until(&mut self.stream, data, deadline)?;
+        read_exact_until(&mut self.stream, data, deadline).map_err(peer_io)?;
         if let Some(rx) = &mut self.rx {
             rx.xor(data);
         }
@@ -835,7 +858,8 @@ impl Tunnel {
             return Ok(true);
         }
         self.stream
-            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
+            .map_err(peer_io)?;
         match self.stream.peek() {
             Ok(0) => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
             Ok(_) => Ok(true),
@@ -854,7 +878,7 @@ impl Tunnel {
                 }
                 Ok(false)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(peer_io(error)),
         }
     }
 

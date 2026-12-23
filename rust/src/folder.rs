@@ -639,6 +639,7 @@ pub(crate) struct AvailabilityCheckpoint {
     root: Vec<u8>,
     pub(crate) remote: Vec<u8>,
     pub(crate) settled: Option<Vec<u8>>,
+    pub(crate) advertised: bool,
 }
 
 pub(crate) struct Folder {
@@ -1087,6 +1088,7 @@ impl Folder {
         root: Vec<u8>,
         remote: Vec<u8>,
         settled: Option<Vec<u8>>,
+        advertised: bool,
     ) {
         let mut cache = self.peer_availability.lock().unwrap();
         cache.retain(|(id, _)| *id != peer);
@@ -1099,6 +1101,7 @@ impl Folder {
                 root,
                 remote,
                 settled,
+                advertised,
             },
         ));
     }
