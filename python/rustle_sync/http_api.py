@@ -689,7 +689,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
             if action == "setpause":
                 node.set_pause(flag(params["value"]))
             pause = node.pause_status()
-            return value(pause if action != "getstatuses" else {**pause, "loading": False})
+            if action == "getstatuses":
+                pause.update(loading=False, speed={"downspeed": node.download.speed(),
+                                                   "upspeed": node.upload.speed()})
+            return value(pause)
         if action in ("getfoldersstoragepath", "setfoldersstoragepath", "getfoldersettings"):
             if action == "setfoldersstoragepath":
                 self.set_client_settings({"folders_storage_path": params["path"]})

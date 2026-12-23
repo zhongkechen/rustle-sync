@@ -6,6 +6,7 @@ from contextlib import closing, nullcontext, suppress
 import os
 import time
 
+from .bandwidth import record_content
 from .codec import decode, decode_prefix, encode, frame, pack, rolling_checksum, sha, uint
 from .encrypted import decrypt_file_data, decrypt_path, encrypt_path
 from .filesystem import safe_name, safe_path
@@ -161,6 +162,7 @@ class PieceStream:
                     or uint(packet[5:9]) != offset
                 ):
                     raise ValueError("PIECE does not match its pending REQUEST")
+                record_content(self.tunnel, amount, uploading=False)
                 return packet[9:]
         raise ValueError("Missing v2 PIECE")
 
@@ -207,6 +209,7 @@ class PieceStream:
                     expected_len = pending.pop(p_offset, None)
                     if p_index != index or expected_len is None or len(packet) - 9 != expected_len:
                         raise ValueError("PIECE does not match its pending REQUEST")
+                    record_content(self.tunnel, expected_len, uploading=False)
                     if not rejected:
                         received[p_offset] = packet[9:]
                     break

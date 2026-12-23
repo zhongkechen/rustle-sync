@@ -10,6 +10,7 @@ import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from .bandwidth import record_content
 from .codec import decode, encode, frame, pack, sha, uint
 from .download import V3_MAX_SIZE
 from .encrypted import (
@@ -123,6 +124,7 @@ class V2Upload:
                 self.send(16, packet[1:])
                 return None
             self.send(7, packet[1:9] + data)
+            record_content(self.tunnel, len(data), uploading=True)
             self.sent_data = True
             return index, offset, size
         return None

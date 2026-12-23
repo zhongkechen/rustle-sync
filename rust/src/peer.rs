@@ -207,6 +207,7 @@ impl Session {
     }
 
     pub(crate) fn wait_download(&self, size: usize) -> Result<()> {
+        self.rates.download.record(size);
         self.rates
             .download
             .wait(size, || self.check_active().is_ok())
@@ -462,7 +463,9 @@ impl Session {
                     Ok((path, upload)) => {
                         channel.served = Some(path);
                         if version == V3 {
-                            self.upload_bytes(id, &frame(&upload.v3_reply()?)?)?;
+                            let reply = upload.v3_reply()?;
+                            self.upload_bytes(id, &frame(&reply)?)?;
+                            self.rates.upload.record(reply.data("data")?.len());
                         } else {
                             for payload in upload.v2_greeting(&login)? {
                                 self.send(id, &payload)?;
@@ -493,6 +496,7 @@ impl Session {
                 if let Some(reply) = upload.handle(&data)? {
                     if reply.get(4) == Some(&7) {
                         self.upload_bytes(id, &reply)?;
+                        self.rates.upload.record(reply.len() - 13);
                     } else {
                         self.send(id, &reply)?;
                     }

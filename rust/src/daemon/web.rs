@@ -599,6 +599,10 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
             let mut result = node.pause_status();
             if action == "getstatuses" {
                 result["loading"] = json!(false);
+                result["speed"] = json!({
+                    "downspeed": node.rates.download.speed(),
+                    "upspeed": node.rates.upload.speed(),
+                });
             }
             result
         }

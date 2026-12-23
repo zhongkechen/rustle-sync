@@ -111,7 +111,7 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 | 资源与日志 | `GET /debug/metrics`、`GET /debug/log.json`；`DELETE /debug/log?before=<Unix 秒>` 只清理更早的记录。 |
 | 高级首选项 | `GET /client/preferences?q=...` 查询支持的选项、默认值和枚举；`POST /client/preferences/reset` 提交 `{"name":"dlrate"}`。 |
 
-旧 `/gui/` 会话也支持 `history`、`events`、`getnotifications`、`deletenotification` 和 `getlog`；这不是对旧管理接口的完整兼容承诺。
+旧 `/gui/` 会话也支持 `history`、`events`、`getnotifications`、`deletenotification` 和 `getlog`；这不是对旧管理接口的完整兼容承诺。 旧版 `getstatuses` 操作返回 `value.speed.downspeed` 和 `value.speed.upspeed`（以非负整数表示每秒传输的内容字节数），根据最近四个 250 毫秒区间内的对端文件传输量估算。某个方向连续一秒没有内容传输时返回零；不将元数据、心跳或配置的限速值计入已传输内容。
 
 ## 使用管理 API
 
