@@ -19,6 +19,7 @@ from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from disk_contract import stopped_data
 from profiles import requires_version
+from rustle_adapter import rustle_spec
 from sync_scenarios import observe_for, wait_for, write
 from wait_policy import quiet_window
 
@@ -127,24 +128,25 @@ class ManagementTests(DaemonTestCase):
         node.start(10)
         check()
 
-    @requires_version("v3", feature="selective-sync")
-    def test_byte_path_selection_and_exclusion_survive_restart(self):
-        target = self.start_node("raw-path-target")
-        source = self.start_node("raw-path-source", command=self.peer_command)
-        owner = source.add("ab")
+    @staticmethod
+    def byte_path_fixture_names(*, raw_bytes):
         names = [
             ("nested/a-\ufffd".encode(), "nested/a-\ufffd"),
             ("nested/a-一".encode(), "nested/a-一"),
             (b"ff", "ff"),
         ]
-        if sys.platform == "linux":
+        if raw_bytes and sys.platform == "linux":
             names.extend([
                 (b"nested/a-\xfe", r"nested/a-\xfe"),
                 (b"nested/a-\xff", r"nested/a-\xff"),
                 (b"\xff", r"\xff"),
             ])
-        # The source includes the three lossy-UTF-8 collisions together and a
-        # filename whose literal spelling (ff) is also an encoded raw byte.
+        return names
+
+    @staticmethod
+    def write_byte_path_fixture(source, names):
+        # Keep the literal spelling ff and, when the protocol fixture is used,
+        # the three filenames that collide under lossy UTF-8 conversion.
         records = {}
         for index, (raw, display) in enumerate(names, 1):
             content = bytes([index]) * index
@@ -153,6 +155,33 @@ class ManagementTests(DaemonTestCase):
             with path.open("xb") as stream:
                 stream.write(content)
             records[raw] = (sha1(raw).hexdigest(), display, content)
+        return records
+
+    @requires_version("v3", feature="selective-sync")
+    def test_utf8_path_selection_and_exclusion_survive_restart(self):
+        # UTF-8 filenames are the original client's documented input contract.
+        # Keep native-peer coverage for Unicode and hex-looking literal names.
+        self.check_byte_path_selection_and_restart(
+            self.peer_command, raw_bytes=False,
+        )
+
+    @requires_version("v3", feature="selective-sync",
+                      peer_fixture="Python raw-byte-path publisher")
+    def test_byte_path_selection_and_exclusion_survive_restart(self):
+        # The original client's filename contract is UTF-8. A real
+        # subprocess running the packaged Python daemon supplies signed
+        # records for all byte paths without changing the target assertions.
+        self.check_byte_path_selection_and_restart(
+            rustle_spec([sys.executable, "-m", "rustle_sync"]), raw_bytes=True,
+        )
+
+    def check_byte_path_selection_and_restart(self, source_command, *, raw_bytes):
+        target = self.start_node("raw-path-target")
+        source = self.start_node("raw-path-source", command=source_command)
+        owner = source.add("ab")
+        records = self.write_byte_path_fixture(
+            source, self.byte_path_fixture_names(raw_bytes=raw_bytes),
+        )
         replica = target.http("POST", "folders", {
             "path": str(target.share), "secret": owner["read_key"],
             "selectivesync": True, "deletetotrash": False,
@@ -196,8 +225,8 @@ class ManagementTests(DaemonTestCase):
             return True
 
         self.assertTrue(check_selection(set()))
-        choose = b"nested/a-\xfe" if sys.platform == "linux" else "nested/a-一".encode()
-        keep = b"\xff" if sys.platform == "linux" else "nested/a-\ufffd".encode()
+        choose = b"nested/a-\xfe" if raw_bytes and sys.platform == "linux" else "nested/a-一".encode()
+        keep = b"\xff" if raw_bytes and sys.platform == "linux" else "nested/a-\ufffd".encode()
         target.http("PATCH", f"{route}/{records[choose][0]}", {"download": True})
         wait_for("REST selects exactly one byte path", 20, lambda: check_selection({choose}))
         _, legacy = legacy_session(target)
@@ -221,6 +250,50 @@ class ManagementTests(DaemonTestCase):
         wait_for("same byte choices after restart", 20, lambda: check_selection({keep, b"ff"}))
         for raw, (_, _, content) in records.items():
             self.assertEqual(Path(os.fsdecode(os.fsencode(source.share) + b"/" + raw)).read_bytes(), content)
+
+    @requires_version("v3", feature="selective-sync",
+                      peer_fixture="Python raw-byte-path receiver")
+    def test_byte_path_publisher_preserves_exact_bytes(self):
+        # Exercise raw-path publication by the tested implementation in the
+        # opposite direction, not just reception from the Python fixture.
+        target = self.start_node("raw-path-publisher")
+        receiver = self.start_node(
+            "raw-path-receiver", command=rustle_spec([sys.executable, "-m", "rustle_sync"]),
+        )
+        owner = target.add("ab")
+        records = self.write_byte_path_fixture(
+            target, self.byte_path_fixture_names(raw_bytes=True),
+        )
+        replica = receiver.add("ab", owner["read_key"])
+        receiver.connect(replica["id"], target)
+        route = f"folders/{owner['id']}/files"
+
+        def received_all():
+            rows = {row["id"]: row for row in target.http("GET", route)["files"] if row["type"] == 1}
+            if set(rows) != {file_id for file_id, _, _ in records.values()}:
+                return False
+            for raw, (file_id, display, payload) in records.items():
+                self.assertEqual(rows[file_id]["path"], display)
+                self.assertEqual(rows[file_id]["size"], len(payload))
+                path = Path(os.fsdecode(os.fsencode(receiver.share) + b"/" + raw))
+                if not path.is_file() or path.read_bytes() != payload:
+                    return False
+            # A lossy display alias must not appear in place of or in
+            # addition to a filename. Inspect only ordinary shared files.
+            root_bytes = os.fsencode(receiver.share)
+            files = set()
+            for directory, subdirs, filenames in os.walk(root_bytes):
+                if directory == root_bytes and b".sync" in subdirs:
+                    subdirs.remove(b".sync")
+                files.update(os.path.relpath(os.path.join(directory, f), root_bytes)
+                             for f in filenames)
+            return files == set(records)
+
+        wait_for("all distinct signed byte paths published and downloaded", 20, received_all)
+        # All fixture input bytes remain intact; only the target's API is
+        # inspected, and no fixture implementation storage is queried.
+        for raw, (_, _, payload) in records.items():
+            self.assertEqual(Path(os.fsdecode(os.fsencode(target.share) + b"/" + raw)).read_bytes(), payload)
 
     @requires_version("v2", feature="management")
     def test_new_peer_ids_use_standard_prefix_and_existing_identity_is_preserved(self):
