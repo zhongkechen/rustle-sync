@@ -628,6 +628,9 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
         }
         "addsyncfolder" => {
             let mut body = preferences(fields);
+            if let Some(priority) = fields.get("transferpriority") {
+                body["transferpriority"] = json!(priority.parse::<u8>()?);
+            }
             for name in ["path", "secret", "link", "name", "known_hosts", "force"] {
                 if let Some(value) = fields.get(name) {
                     body[name] = json!(value);
