@@ -723,6 +723,18 @@ class ManagementHandler(BaseHTTPRequestHandler):
             return value({"path": node.default_path})
         if action in ("getdir", "adddir", "getattr", "getsuggestedpath"):
             return self.dir_action(action, params)
+        if action == "getpendingrequests":
+            return value(node.advanced.legacy_pending())
+        if action in ("setrequeststatus", "setuserpermission"):
+            pending = action == "setrequeststatus"
+            level = params["status" if pending else "access"]
+            if level not in ("1", "2", "3"):
+                raise ValueError("Unsupported advanced access level")
+            change = ("deny" if pending else "revoke") if level == "1" else ("approve" if pending else "role")
+            role = {"2": "read", "3": "write"}.get(level)
+            return value(node.advanced.set_member(
+                params["folderid"], params["fingerprint" if pending else "userid"], change, role,
+            ))
         if action == "getmasterfolder":
             return value(node.master_status())
         if action == "getmfdevices":
