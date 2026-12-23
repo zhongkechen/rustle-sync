@@ -34,7 +34,7 @@ from .manifest import (
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
-    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, StandardKey, Tunnel, decode_record_sized, open_state,
+    MAX_RECORD, OPERATION_TIMEOUT, VERSION, SocketWire, StandardKey, Tunnel, decode_record_sized, open_state, socket_io,
 )
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
@@ -170,13 +170,17 @@ class PeerSession:
         self.tunnel.extra_buffered = self.buffered_bytes
 
     def __enter__(self):
+        self.folder.peer_session_started(self.tunnel.remote_peer)
         return self
 
     def __exit__(self, *_):
-        self.tunnel.on_unmatched = None
-        self.tunnel.extra_buffered = None
-        for channel in self.channels.values():
-            channel.resources.close()
+        try:
+            self.tunnel.on_unmatched = None
+            self.tunnel.extra_buffered = None
+            for channel in self.channels.values():
+                channel.resources.close()
+        finally:
+            self.folder.peer_session_finished(self.tunnel.remote_peer)
 
     def buffered_bytes(self):
         return sum(len(channel.buffer) for channel in self.channels.values())
@@ -781,7 +785,7 @@ def wait_for_availability_pull(session):
     deadline = time.monotonic() + 2.0
     while (remaining := min(hard, deadline) - time.monotonic()) > 0:
         tunnel.flush_compressed()
-        if not tunnel.has_buffered_rx() and not select.select([tunnel.wire.sock], [], [], remaining)[0]:
+        if not tunnel.has_buffered_rx() and not socket_io(select.select, [tunnel.wire.sock], [], [], remaining)[0]:
             return
         try:
             session.receive(deadline=hard, yield_heartbeat=True)
@@ -805,7 +809,7 @@ def serve_offered(session, pending, *, hard_deadline=None):
             continue
         wait = min(idle_deadline, hard_deadline) - time.monotonic()
         tunnel.flush_compressed()
-        if not tunnel.has_buffered_rx() and (wait <= 0 or not select.select([tunnel.wire.sock], [], [], wait)[0]):
+        if not tunnel.has_buffered_rx() and (wait <= 0 or not socket_io(select.select, [tunnel.wire.sock], [], [], wait)[0]):
             break
         before_served = len(session.served)
         session.receive(deadline=hard_deadline)
@@ -859,7 +863,7 @@ def sync_peer_connection(
         try:
             if use_psk:
                 connection.settimeout(15)
-                connection.do_handshake()
+                socket_io(connection.do_handshake)
             tunnel = Tunnel(
                 wire, endpoint, port, folder.key, folder.peer_id,
                 verbose=False, ifp=ifp,
@@ -907,7 +911,7 @@ def sync_peer(
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
     on_tunnel_stats=None, lan_peer_id=None,
 ):
-    connection = socket.create_connection((address, port), timeout=5)
+    connection = socket_io(socket.create_connection, (address, port), 5)
     endpoint = _canonical_ip(connection.getpeername()[0])
     return sync_peer_connection(
         folder, connection, endpoint, port, name,
@@ -994,7 +998,7 @@ def accept_peer(
                     streak = min(2, streak + 1) if idle and after == revision else 0
                     observed = after
                     next_poll = time.monotonic() + idle_poll_seconds(streak)
-                elif session.tunnel.has_buffered_rx() or select.select([connection], [], [], min(delay, 0.5))[0]:
+                elif session.tunnel.has_buffered_rx() or socket_io(select.select, [connection], [], [], min(delay, 0.5))[0]:
                     # A complete heartbeat is an idle event, not a reason
                     # to wait for another frame past the reconciliation poll.
                     session.receive(yield_heartbeat=True)

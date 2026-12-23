@@ -34,6 +34,7 @@ MODULUS = bytes.fromhex(
 MAX_RECORD = 16 * 1024 * 1024
 MAX_SUBSTREAM_BUFFER = MAX_RECORD + 64
 SESSION_BUFFER_BUDGET = 2 * MAX_SUBSTREAM_BUFFER
+IO_TIMEOUT = 15.0
 OPERATION_TIMEOUT = 180.0
 VERSION = b"3.1.3"
 HEARTBEAT_INTERVAL = 20.0
@@ -95,13 +96,13 @@ class Wire:
 def socket_io(call, *args):
     try:
         return call(*args)
-    except (BlockingIOError, BrokenPipeError, TimeoutError) as error:
+    except (BlockingIOError, BrokenPipeError, TimeoutError, ConnectionRefusedError) as error:
         error.peer_transient_io = True
         raise
 
 
 class SocketWire:
-    def __init__(self, sock, timeout=15, *, download=None, upload=None, cancelled=None):
+    def __init__(self, sock, timeout=IO_TIMEOUT, *, download=None, upload=None, cancelled=None):
         self.sock = sock
         self.timeout = timeout
         self.download = download

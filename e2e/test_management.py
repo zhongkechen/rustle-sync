@@ -783,6 +783,56 @@ class ManagementTests(DaemonTestCase):
             self.assertEqual(sender.http("GET", "client/session")[field], 0)
 
     @requires_version("v2", feature="diagnostics")
+    def test_healthy_share_does_not_alert_for_redundant_unreachable_route(self):
+        sender = self.start_node("healthy-alert-source", command=self.peer_cli_command)
+        receiver = self.start_node("healthy-alert-target")
+        owned = sender.add("ab")
+        item = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": owned["read_key"],
+            "selectivesync": True, "searchlan": False, "searchdht": False,
+            "usetracker": False, "relay": False,
+        })
+        fid = item["id"]
+        receiver.connect(fid, sender)
+        route = f"folders/{fid}"
+        def file_row(name):
+            return next((row for row in receiver.http("GET", route + "/files")["files"]
+                         if row["path"] == name), None)
+
+        def select_file(name):
+            wait_until(lambda: file_row(name), timeout=20)
+            self.assertFalse((receiver.share / name).exists())
+            receiver.http("PATCH", f"{route}/files/{file_row(name)['id']}", {"download": True})
+
+        write(sender, "before.txt", b"verified initial content")
+        select_file("before.txt")
+        wait_until(lambda: (receiver.share / "before.txt").is_file(), timeout=20)
+        wait_until(lambda: receiver.http("GET", f"folders/{fid}")["lastsync"] > 0, timeout=20)
+        self.assertEqual((receiver.share / "before.txt").read_bytes(), b"verified initial content")
+        # Reserve a TCP port without listening, so the second known route
+        # really fails, independently of LAN, tracker or relay discovery.
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as broken:
+            broken.bind(("127.0.0.1", 0))
+            port = broken.getsockname()[1]
+            cursor = {event["id"] for event in receiver.http(
+                "GET", f"client/history?kind=alert&folder={fid}")["history"]}
+            receiver.http("POST", f"folders/{fid}/knownhosts", {"host": "127.0.0.1", "port": port})
+
+            def no_new_alert():
+                history = receiver.http("GET", f"client/history?kind=alert&folder={fid}")["history"]
+                self.assertFalse([event for event in history if event["id"] not in cursor])
+                self.assertFalse([alert for alert in receiver.http("GET", "alerts")["alerts"]
+                                  if alert["folder"] == fid])
+
+            # Observe across multiple real contact retry cycles (2, 4, 8s).
+            observe_for("healthy folder with unreachable second route", quiet_window(9), no_new_alert)
+            write(sender, "after.txt", b"still synchronizing")
+            select_file("after.txt")
+            wait_until(lambda: (receiver.share / "after.txt").is_file(), timeout=20)
+            self.assertEqual((receiver.share / "after.txt").read_bytes(), b"still synchronizing")
+            no_new_alert()
+
+    @requires_version("v2", feature="diagnostics")
     def test_diagnostics_alert_acknowledges_and_marks_notification_read(self):
         node = self.start_node("diagnostic-alert")
         from compat import allocate_ports

@@ -29,7 +29,7 @@ from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .posix_acl import publication_acl, resolve_acl
-from .protocol import StandardKey
+from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
 from .store import FileRecord
 from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
 from .tree import Tree, is_sync_path, newer
@@ -184,6 +184,7 @@ class Folder:
         self.retired_peers = {}
         self._peer_availability = {}
         self._peer_reconciled = {}
+        self._active_peer_sessions = {}
         self.sync_revision = 0
         self._idle_contacts = {}
 
@@ -220,14 +221,38 @@ class Folder:
                 del self._peer_reconciled[next(iter(self._peer_reconciled))]
             self._peer_reconciled[peer_id] = time.monotonic()
 
-    def redundant_peer_error(self, error):
-        peer = getattr(error, "reconcile_peer_id", None)
-        if peer is None or not getattr(error, "peer_transient_io", False):
-            return False
+    def peer_session_started(self, peer):
+        with self.lock:
+            self._active_peer_sessions[peer] = self._active_peer_sessions.get(peer, 0) + 1
+
+    def peer_session_finished(self, peer):
+        with self.lock:
+            count = self._active_peer_sessions.get(peer, 0)
+            if count <= 1:
+                self._active_peer_sessions.pop(peer, None)
+            else:
+                self._active_peer_sessions[peer] = count - 1
+
+    def alternate_healthy_peer(self, peer):
+        # Match Rust: not the UI's online indicator. Require an actual
+        # successful reconcile, allow three missed idle polls and bound
+        # the additional grace for an authenticated in-flight operation.
         with self.lock:
             now = time.monotonic()
-            return any(other != peer and now - last < 30
-                       for other, last in self._peer_reconciled.items())
+            return any(
+                other != peer and now - last < 3 * MAX_IDLE_SECONDS + (
+                    OPERATION_TIMEOUT if self._active_peer_sessions.get(other) else IO_TIMEOUT
+                )
+                for other, last in self._peer_reconciled.items()
+            )
+
+    def redundant_peer_error(self, error, candidate=None):
+        if not getattr(error, "peer_transient_io", False):
+            return False
+        # Before a handshake completes, only the expected/previous
+        # identity is available. Never treat it as successful evidence.
+        peer = getattr(error, "reconcile_peer_id", candidate)
+        return self.alternate_healthy_peer(peer)
 
     def availability_checkpoint(self, peer, root):
         with self.lock:

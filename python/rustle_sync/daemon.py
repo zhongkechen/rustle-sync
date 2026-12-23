@@ -1409,7 +1409,11 @@ class Node:
                     folder.peers[host] = {**previous, "online": False, "error": err, "failures": count,
                                           "retry_at": time.monotonic() + backoff}
                 log.debug("Peer %s: %s", host, err)
-                return False, "" if folder.redundant_peer_error(exc) else err, None
+                candidate = lan_peer_ids.get(host)
+                known = previous.get("id") or host_owner.get(host)
+                if candidate is None and known:
+                    candidate = bytes.fromhex(known)
+                return False, "" if folder.redundant_peer_error(exc, candidate) else err, None
             with folder.lock:
                 folder.finish_contact(host, idle, revision, time.monotonic())
                 folder.set_peer_endpoint(host, {"id": peer, "online": True, "lastseen": int(time.time()),
@@ -1537,7 +1541,9 @@ class Node:
                             "retry_at": time.monotonic() + backoff, "transport": "utp",
                         }
                     log.debug("uTP peer %s: %s", target, err)
-                    if not folder.redundant_peer_error(exc):
+                    known = previous.get("id") or utp_owner.get(target)
+                    candidate = bytes.fromhex(known) if known else None
+                    if not folder.redundant_peer_error(exc, candidate):
                         error = err
                     continue
                 with folder.lock:
@@ -1629,7 +1635,7 @@ class Node:
                             "retry_at": time.monotonic() + min(60, 2 ** min(count, 6)),
                         }
                     log.debug("Relayed peer %s: %s", pid_hex, err)
-                    if not folder.redundant_peer_error(exc):
+                    if not folder.redundant_peer_error(exc, pid_bytes):
                         error = err
                     continue
                 with folder.lock:

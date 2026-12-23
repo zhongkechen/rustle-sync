@@ -443,19 +443,44 @@ impl std::fmt::Display for PeerSessionFailure {
     }
 }
 
+// Contact health is not the UI's five-second online indicator. Allow
+// three missed idle polls and a bounded in-flight operation, but never
+// let a stale or merely discovered peer mask a folder-wide outage.
+fn healthy_peer(peer: &PeerStatus, now: Instant) -> bool {
+    let grace = 3 * crate::peer::MAX_IDLE_POLL
+        + if peer.sessions > 0 {
+            crate::wire::OPERATION_TIMEOUT
+        } else {
+            crate::wire::IO_TIMEOUT
+        };
+    peer.last_reconciled
+        .is_some_and(|last| now.saturating_duration_since(last) < grace)
+}
+
+fn alternate_healthy_peer(
+    history: &PeerHistory,
+    share: &[u8],
+    failed: Option<PeerId>,
+    failed_addresses: &[SocketAddr],
+    now: Instant,
+) -> bool {
+    history.iter().any(|((id, peer_id), peer)| {
+        id == share
+            && Some(*peer_id) != failed
+            && !peer
+                .address
+                .is_some_and(|address| failed_addresses.contains(&address))
+            && healthy_peer(peer, now)
+    })
+}
+
 fn redundant_peer_error(
     history: &PeerHistory,
     id: &(Vec<u8>, PeerId),
     error: &anyhow::Error,
 ) -> bool {
     error.is::<crate::wire::PeerTransientIo>()
-        && history.iter().any(|(other, peer)| {
-            other.0 == id.0
-                && other.1 != id.1
-                && peer
-                    .last_reconciled
-                    .is_some_and(|last| last.elapsed() < Duration::from_secs(30))
-        })
+        && alternate_healthy_peer(history, &id.0, Some(id.1), &[], Instant::now())
 }
 
 type ContactKey = (String, String, bool);
@@ -1423,7 +1448,17 @@ impl Node {
                     .filter(|entry| entry.user_share() && !entry.disconnected)
                     .and_then(|entry| entry.local_id.clone());
                 if let Some(id) = local {
-                    node.diagnostics.observe_folder_error(id, Some(error));
+                    let suppressed = error.is::<crate::wire::PeerTransientIo>()
+                        && alternate_healthy_peer(
+                            &node.peer_history.lock().unwrap(),
+                            &folder.key.share,
+                            peer,
+                            &[],
+                            Instant::now(),
+                        );
+                    if !suppressed {
+                        node.diagnostics.observe_folder_error(id, Some(error));
+                    }
                 }
             }
             node.log(result.map(|_| ()));
@@ -1543,8 +1578,21 @@ impl Node {
                 })
                 .and_then(|entry| entry.local_id.clone());
             if let Some(id) = local {
+                let addresses: Vec<_> = host.addresses().map(Iterator::collect).unwrap_or_default();
+                let redundant = !addresses.is_empty()
+                    && alternate_healthy_peer(
+                        &self.peer_history.lock().unwrap(),
+                        &folder.key.share,
+                        None,
+                        &addresses,
+                        Instant::now(),
+                    );
                 let error = anyhow::anyhow!("Could not connect to known peer {}", host.id());
-                self.diagnostics.observe_folder_error(id, Some(&error));
+                if redundant {
+                    self.log(Err(error));
+                } else {
+                    self.diagnostics.observe_folder_error(id, Some(&error));
+                }
             }
         }
         Ok(active.then_some(false))
@@ -1681,9 +1729,10 @@ impl Node {
             .count_completed(compressed_tx_bytes, incoming);
         if let Some(local_id) = local_id {
             // Suppress only a transient transport error from one authenticated
-            // peer while another has actually reconciled this same share
-            // recently. Keep its retry and verbose diagnostics; do not clear
-            // an existing folder error just because this failure is routine.
+            // peer while another has recently reconciled this same share,
+            // including verified peers between idle polls. Keep its retry
+            // and verbose diagnostics; do not clear an existing folder error
+            // just because this failure is routine.
             let suppress = result.as_ref().err().is_some_and(|error| {
                 redundant_peer_error(&self.peer_history.lock().unwrap(), &id, error)
             });
@@ -3269,6 +3318,29 @@ mod management_io_tests {
     use super::*;
 
     #[test]
+    fn pre_authentication_transport_failure_has_peer_io_context() -> Result<()> {
+        let (socket, remote) = std::os::unix::net::UnixStream::pair()?;
+        drop(remote);
+        let key = ShareKey::generate(Some(2), None)?;
+        let result = Tunnel::connect(
+            Stream::Relayed(socket, "127.0.0.1:12345".parse()?),
+            crate::crypto::generate_peer_id(),
+            &key.share,
+            crate::wire::Credential {
+                password: key.password.clone(),
+                encrypted: key.encrypted(),
+            },
+        );
+        let error = result.err().context("closed peer unexpectedly accepted")?;
+        assert!(error.is::<crate::wire::PeerTransientIo>());
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        Ok(())
+    }
+
+    #[test]
     fn transient_peer_alert_requires_recent_other_reconciliation() -> Result<()> {
         let mut history = PeerHistory::new();
         let share = vec![1; 20];
@@ -3294,9 +3366,36 @@ mod management_io_tests {
         assert!(!redundant_peer_error(&history, &current, &error));
         history.get_mut(&other).unwrap().last_reconciled =
             Some(Instant::now() - Duration::from_secs(31));
+        assert!(redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().sessions = 0;
+        assert!(redundant_peer_error(&history, &current, &error));
+        let now = Instant::now();
+        let grace = 3 * crate::peer::MAX_IDLE_POLL + crate::wire::IO_TIMEOUT;
+        history.get_mut(&other).unwrap().last_reconciled = Some(now - grace);
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().sessions = 1;
+        assert!(redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().last_reconciled =
+            Some(now - 3 * crate::peer::MAX_IDLE_POLL - crate::wire::OPERATION_TIMEOUT);
         assert!(!redundant_peer_error(&history, &current, &error));
         history.get_mut(&other).unwrap().last_reconciled = Some(Instant::now());
         assert!(redundant_peer_error(&history, &current, &error));
+        let addr = "127.0.0.1:12345".parse()?;
+        history.get_mut(&other).unwrap().address = Some(addr);
+        assert!(!alternate_healthy_peer(
+            &history,
+            &share,
+            Some(current.1),
+            &[addr],
+            now
+        ));
+        assert!(alternate_healthy_peer(
+            &history,
+            &share,
+            Some(current.1),
+            &[],
+            now
+        ));
         let local = anyhow::Error::new(io::Error::from(io::ErrorKind::WouldBlock));
         assert!(!redundant_peer_error(&history, &current, &local));
         assert!(!redundant_peer_error(
