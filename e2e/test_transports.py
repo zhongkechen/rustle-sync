@@ -3,6 +3,7 @@
 """Transfer files over independently configured transport and discovery paths."""
 
 import socket
+import time
 
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
@@ -20,6 +21,89 @@ class TransportTests(DaemonTestCase):
     def online_transports(self, node, folder_id):
         peers = node.http("GET", f"folders/{folder_id}/peers")["peers"]
         return {peer["transport"] for peer in peers if peer.get("online") and peer.get("transport")}
+
+    @requires_version("v2", feature="transport")
+    def test_idle_direct_reconciliation_reduces_tunnels_and_wakes_for_edits(self):
+        # Production synchronization cadence, one known-host initiator:
+        # the peer has no alternative path by which to mask the retry.
+        settings = {"folder_rescan_interval": 3, "lan_discovery": False, "enable_dht": False,
+                    "tunnel_protocols": ["tcp"]}
+        source = self.start_node("idle-source", command=self.peer_command, **settings)
+        target = self.start_node("idle-target", **settings)
+        owner = source.add("ab")
+        follower = target.add("ab", owner["key"])
+        target.connect(follower["id"], source)
+        write(source, "initial.txt", b"initial state")
+        self.expect_file(target, "initial.txt", b"initial state")
+
+        def completed():
+            return target.http("GET", "client/session")["completed_tunnels"]
+
+        wait_for("settled authenticated direct reconcile", 18, lambda: completed() >= 2)
+        start = completed()
+        # Deliberate measurement interval, not a synchronization sleep.
+        time.sleep(25)
+        count = completed() - start
+        print(f"Idle direct completed tunnels in 25s: {count}", flush=True)
+        self.assertGreaterEqual(count, 1, "Remote-only peers still require periodic polling")
+        self.assertLessEqual(count, 4, "Idle tunnel budget exceeded")
+        wait_for("next idle poll", 18, lambda: completed() > start + count)
+        write(target, "local-wakeup.txt", b"local edit bypasses idle cooldown")
+        wait_for("local edit during cooldown", 6, lambda: (
+            (source.share / "local-wakeup.txt").is_file()
+            and (source.share / "local-wakeup.txt").read_bytes() == b"local edit bypasses idle cooldown"
+        ))
+        write(source, "remote-wakeup.txt", b"remote-only edit")
+        wait_for("remote update despite bounded idle polling", 18, lambda: (
+            (target.share / "remote-wakeup.txt").is_file()
+            and (target.share / "remote-wakeup.txt").read_bytes() == b"remote-only edit"
+        ))
+
+    @requires_version("v2", feature="transport")
+    def test_idle_relay_reconciliation_reduces_tunnels(self):
+        tracker_port, conf_port = next(self.ports)
+        relay_port, unreachable_port = next(self.ports)
+        with socket.socket() as unreachable:
+            unreachable.bind((LOOPBACK, unreachable_port))
+            with self.start_hub(conf_port, "--tracker", f"{LOOPBACK}:{tracker_port}",
+                                "--public-host", LOOPBACK, relay_port=relay_port):
+                settings = {
+                    "trackers": [f"{LOOPBACK}:{tracker_port}"], "relays": [f"{LOOPBACK}:{relay_port}"],
+                    "tunnel_protocols": ["relay"], "tracker_protocols": ["tcp"],
+                    "external_port": unreachable_port, "relay_fallback_delay": 0.3,
+                    "lan_discovery": False, "enable_dht": False, "folder_rescan_interval": 3,
+                }
+                source = self.start_node("idle-relay-source", command=self.peer_command, **settings)
+                target = self.start_node("idle-relay-target", **settings)
+                toggles = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": True}
+                owner = source.control("share_create", path=str(source.share), version=2, **toggles)
+                folder = target.http("POST", "folders", {
+                    "path": str(target.share), "secret": owner["secret"], **toggles,
+                })
+                fid = folder["id"]
+                write(source, "initial.txt", b"relay initial state")
+                self.expect_file(target, "initial.txt", b"relay initial state")
+                wait_for("relay is the only online transport", 15,
+                         lambda: self.online_transports(target, fid) == {"relay"})
+
+                def completed():
+                    return target.http("GET", "client/session")["completed_outbound_tunnels"]
+
+                wait_for("settled authenticated relay reconcile", 18,
+                         lambda: target.http("GET", "client/session")["completed_tunnels"] >= 2)
+                start = completed()
+                time.sleep(25)
+                count = completed() - start
+                print(f"Idle relay completed outbound tunnels in 25s: {count}", flush=True)
+                # The assisting peer may initiate its own tunnels, so only
+                # constrain the tested target's outgoing contact scheduler.
+                self.assertLessEqual(count, 4, "Idle outgoing relay tunnel budget exceeded")
+                self.assertEqual(self.online_transports(target, fid), {"relay"})
+                write(target, "local-relay.txt", b"local relay wake")
+                wait_for("local update via relay", 10, lambda: (
+                    (source.share / "local-relay.txt").is_file()
+                    and (source.share / "local-relay.txt").read_bytes() == b"local relay wake"
+                ))
 
     @requires_version("v2", feature="transport")
     def test_relay_fallback_then_tcp_upgrade_without_hub(self):

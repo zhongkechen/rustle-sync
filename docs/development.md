@@ -126,6 +126,20 @@ uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
 
+An authenticated, unchanged ordinary-share reconciliation allows the per-contact
+idle delay to grow to 6 and then 12 seconds. Changes to local index/selection,
+configuration or a peer state notification invalidate that idle delay;
+failure backoff remains independent. Incoming sessions use the same adaptive
+poll, checking local revision and notification hints at most every 500 ms.
+With no open tunnel, a remote-only change without a notification must wait
+for the next bounded poll (up to 12 seconds plus scheduling/transport delay).
+Recent direct-route observations remain valid across this intentional idle
+interval so that direct-to-relay churn is not introduced. The shared idle
+transport tests measure completed direct and outbound relay tunnels over 25
+seconds, verify actual delivery after local/remote edits, and keep the original
+relay-to-direct upgrade regression. Advanced and internal service shares
+retain their normal polling policy.
+
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
 excludes known hosts, DHT, Tracker and Relay. Both backends attempt group

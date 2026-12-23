@@ -203,12 +203,14 @@ class Diagnostics:
 
     def reset_stats(self):
         with self.stats_lock:
-            self.session = {"since": int(time.time()), "completed_tunnels": 0,
+            self.session = {"since": int(time.time()), "completed_tunnels": 0, "completed_outbound_tunnels": 0,
                             "compressed_tx_raw_bytes": 0, "compressed_tx_wire_bytes": 0}
 
-    def tunnel_completed(self, tunnel):
+    def tunnel_completed(self, tunnel, *, incoming):
         with self.stats_lock:
             self.session["completed_tunnels"] += 1
+            if not incoming:
+                self.session["completed_outbound_tunnels"] += 1
             self.session["compressed_tx_raw_bytes"] += tunnel.compressed_tx_raw_bytes
             self.session["compressed_tx_wire_bytes"] += tunnel.compressed_tx_wire_bytes
 

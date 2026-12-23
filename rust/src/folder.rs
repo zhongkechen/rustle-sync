@@ -9,7 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -646,6 +646,7 @@ pub(crate) struct Folder {
     pub(crate) key: ShareKey,
     pub(crate) active: AtomicBool,
     pub(crate) last_sync: AtomicI64,
+    sync_hint: AtomicU64,
     extended_attributes: bool,
     posix_fs_acl_mode: u8,
     prefs: RwLock<Preferences>,
@@ -696,6 +697,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -724,6 +726,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -813,6 +816,18 @@ impl Folder {
 
     pub(crate) fn set_preferences(&self, prefs: Preferences) {
         *self.prefs.write().unwrap() = prefs;
+        self.notify_sync();
+    }
+
+    pub(crate) fn notify_sync(&self) {
+        self.sync_hint.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sync_revision(&self) -> (u64, u64) {
+        (
+            self.index.lock().unwrap().generation,
+            self.sync_hint.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn running(&self) -> bool {

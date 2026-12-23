@@ -22,7 +22,7 @@ from .download import download_file
 from .filesystem import (
     apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, safe_name, validate_metadata,
 )
-from .index import disk_stamp
+from .index import disk_stamp, idle_poll_seconds
 from .posix_acl import resolve_acl
 from .manifest import (
     FILE_PAGE, MAX_NODE_CHILDREN, MAX_NODE_OFFSET, MAX_QUERY_PATHS,
@@ -156,6 +156,7 @@ class PeerSession:
         self.config = folder.config
         self.name = name
         self.incoming = incoming
+        self.reconciling = False
         self.max_time_diff = max_time_diff
         self.advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
         self.refresh_tree()
@@ -374,7 +375,12 @@ class PeerSession:
             if bits and availability != message.get(b"prev_hash"):
                 response[b"bitlist"] = bits
             send(channel_id, response)
-        elif kind in (b"state_notify", b"have_pieces"):
+        elif kind == b"state_notify":
+            # A notification is only a scheduling hint, never authority.
+            if not self.reconciling:
+                self.folder.notify_sync()
+            return
+        elif kind == b"have_pieces":
             # Original peers send state notifications on separate channels and
             # push their own have_pieces summary during outgoing state sync.
             return
@@ -540,6 +546,14 @@ def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20,
 
 
 def reconcile(session):
+    session.reconciling = True
+    try:
+        return reconcile_inner(session)
+    finally:
+        session.reconciling = False
+
+
+def reconcile_inner(session):
     tunnel, folder = session.tunnel, session.folder
     session.refresh_tree()
     session.served.clear()
@@ -572,7 +586,7 @@ def reconcile(session):
             session.channels.pop(channel, None)
             if observed is not None:
                 folder.remember_availability(peer, root, observed, availability)
-            return
+            return session.advanced is None and not folder.config.service
     elif checkpoint_enabled:
         folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
     remote = remote_tree(
@@ -584,7 +598,7 @@ def reconcile(session):
     if folder.key.signer is None and not session.tree.entries:
         tunnel.mux(4, channel)
         session.channels.pop(channel, None)
-        return
+        return False
 
     offers = []
     pending = set()
@@ -630,6 +644,7 @@ def reconcile(session):
     if observed is not None and root == session.tree.root:
         settled = session.tree.availability()[0] if not offers else None
         folder.remember_availability(peer, root, observed, settled)
+    return False
 
 
 def sync_peer_connection(
@@ -694,11 +709,11 @@ def sync_peer_connection(
             raise ValueError("Cannot sync with the local peer ID")
         try:
             with PeerSession(tunnel, folder, name, incoming=False, max_time_diff=max_time_diff) as session:
-                reconcile(session)
-                return tunnel.remote_peer.hex()
+                idle = reconcile(session)
+                return tunnel.remote_peer.hex(), idle
         finally:
             if on_tunnel_stats is not None:
-                on_tunnel_stats(tunnel)
+                on_tunnel_stats(tunnel, incoming=False)
 
 
 def _canonical_ip(raw_ip):
@@ -777,22 +792,37 @@ def accept_peer(
     try:
         with PeerSession(tunnel, folder, name, incoming=True, max_time_diff=max_time_diff) as session:
             next_poll = time.monotonic() + 1
+            streak = 0
+            last_poll = time.monotonic()
+            observed = folder.sync_revision
             while True:
+                if folder.config != session.config or (tunnel.wire.cancelled is not None
+                                                       and tunnel.wire.cancelled.is_set()):
+                    raise EOFError("Folder settings changed or session interrupted")
+                revision = folder.sync_revision
+                if revision != observed:
+                    observed = revision
+                    streak = 0
+                    next_poll = max(time.monotonic(), last_poll + 0.5)
                 delay = max(0, next_poll - time.monotonic())
                 session.tunnel.flush_compressed()
-                if session.tunnel.has_buffered_rx() or (delay > 0 and select.select([connection], [], [], delay)[0]):
+                if delay == 0:
+                    last_poll = time.monotonic()
+                    idle = reconcile(session)
+                    with folder.lock:
+                        folder.last_sync = int(time.time())
+                        after = folder.sync_revision
+                    streak = min(2, streak + 1) if idle and after == revision else 0
+                    observed = after
+                    next_poll = time.monotonic() + idle_poll_seconds(streak)
+                elif session.tunnel.has_buffered_rx() or select.select([connection], [], [], min(delay, 0.5))[0]:
                     # A complete heartbeat is an idle event, not a reason
                     # to wait for another frame past the reconciliation poll.
                     session.receive(yield_heartbeat=True)
-                else:
-                    reconcile(session)
-                    with folder.lock:
-                        folder.last_sync = int(time.time())
-                    next_poll = time.monotonic() + 3
                 session.apply_offers()
     finally:
         if on_tunnel_stats is not None:
-            on_tunnel_stats(tunnel)
+            on_tunnel_stats(tunnel, incoming=True)
         if on_closed is not None:
             on_closed(folder, pid, transport, connection)
         with folder.lock:
