@@ -89,7 +89,7 @@ impl Discovery {
             "empty sync.conf source"
         );
         let refresh = config.config_refresh_interval.unwrap_or(3600.0);
-        let mode = config.tracker_mode.as_deref().unwrap_or("lb");
+        let mode = config.tracker_mode.as_deref().unwrap_or("ha");
         ensure!(matches!(mode, "lb" | "ha"), "tracker_mode must be lb or ha");
         let interval = config.tracker_refresh_interval.unwrap_or(300.0);
         ensure!(

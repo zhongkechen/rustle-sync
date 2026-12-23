@@ -13,6 +13,10 @@ permissions:
   contents: read
 
 jobs:
+  release-gate:
+    if: github.event_name == 'release'
+    uses: ./.github/workflows/release-gate.yml
+
   build:
     name: Build Apple Silicon DMG (arm64)
     runs-on: macos-15
@@ -20,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Build Swift targets for default CodeQL discovery
         run: swift build --scratch-path "$RUNNER_TEMP/swift-build"
@@ -46,7 +51,7 @@ jobs:
   publish:
     name: Attach DMG to GitHub Release
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, release-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -62,11 +67,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          if [[ $GITHUB_REF != "refs/tags/$RELEASE_TAG" || ${#RELEASE_TAG} -gt 128 ||
-                ! $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo '::error::Expected a release tag such as v1.2.3 or v1.2.3-alpha.1.'
-            exit 1
-          fi
           gh release upload "$RELEASE_TAG" \
             "$RUNNER_TEMP"/dmg-out/*.dmg \
             "$RUNNER_TEMP"/dmg-out/*.dmg.sha256 \

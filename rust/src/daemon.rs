@@ -541,6 +541,7 @@ impl Node {
                 prefs,
                 posix_fs_acl_mode,
             )?;
+            folder.revalidate_staged_pieces()?;
             folders.insert(id.clone(), Arc::new(folder));
         }
         let effective = persisted.settings.get_or_insert(settings);
@@ -1810,7 +1811,7 @@ fn handle(request: Request, node: &Node, auth: &Management) {
         return;
     };
     if !auth.authorized(&request) {
-        web::unauthorized(request);
+        web::unauthorized(request, auth.has_basic());
         return;
     }
     let mut body = Vec::new();
@@ -2813,13 +2814,18 @@ pub fn serve(options: Options) -> Result<()> {
             .flat_map(tracker::Endpoint::addresses)
             .map(str::to_owned),
     );
+    let dht_bootstrap = crate::dht::expand_bootstrap_nodes(dht_bootstrap);
     // Compare with the actual uTP binding, which can differ from the TCP port.
     let shared_udp = match (&utp, config.dht_port) {
         (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
         (Some(_), None) => true,
         (None, _) => false,
     };
-    sqlite_store::SqliteStore::initialize(&storage, None)?;
+    // Hold a connection under the volume lock for the daemon lifetime.
+    // Otherwise short-lived worker connections checkpoint the WAL on every
+    // last close, turning small-file commits back into synchronous rewrites.
+    let _store = sqlite_store::SqliteStore::initialize(&storage, None)?;
+    _store.enable_wal()?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
         ensure!(
@@ -2906,7 +2912,7 @@ pub fn serve(options: Options) -> Result<()> {
         if config.enable_ipv6.unwrap_or(true) && peer_endpoint.is_ipv6() && lan_mode & 1 != 0 {
             lan.push((
                 true,
-                Lan::open_v6(config.lan_port, config.lan_group6, interface)?,
+                Lan::open_v6(config.lan_port, config.lan_group6, interface, node.verbose)?,
             ));
         }
     }
@@ -2965,7 +2971,7 @@ pub fn serve(options: Options) -> Result<()> {
                 let service = if let Some(open) = initial.take() {
                     Ok(open)
                 } else if ipv6 {
-                    Lan::open_v6(port, group6, lan_bind.as_deref())
+                    Lan::open_v6(port, group6, lan_bind.as_deref(), discovery.verbose)
                 } else {
                     Lan::open(lan_mode, port, group, lan_bind.as_deref()).map(Some)
                 };
@@ -2979,6 +2985,7 @@ pub fn serve(options: Options) -> Result<()> {
                             !discovery.stopping.load(Ordering::Acquire)
                                 && discovery.network_reloads.load(Ordering::Acquire) == generation
                         },
+                        discovery.verbose,
                     )),
                     Ok(None) => {}
                     Err(error) => discovery.log(Err(error)),

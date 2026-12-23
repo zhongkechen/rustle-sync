@@ -680,6 +680,7 @@ impl SqliteStore {
         )?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "synchronous", "FULL")?;
         let id: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
@@ -698,6 +699,25 @@ impl SqliteStore {
             db,
             storage: storage.to_path_buf(),
         })
+    }
+
+    /// Switch a validated local volume to WAL while its daemon owns the lock.
+    /// FULL is required on every connection: durable progress and signed
+    /// records must survive a crash, not just a clean shutdown.
+    pub(super) fn enable_wal(&self) -> Result<()> {
+        let mode: String = self
+            .db
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        ensure!(
+            mode.eq_ignore_ascii_case("wal"),
+            "shared storage does not support WAL"
+        );
+        // Reading a page attaches the keeper to the WAL. Merely changing
+        // journal_mode need not open the WAL until its first read/write.
+        let _: i64 = self
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(())
     }
 
     pub(crate) fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
@@ -1437,6 +1457,34 @@ mod tests {
         assert_eq!(StoredFingerprint::decode(bytes)?, row);
         assert_eq!(row.encode()?, bytes);
         assert!(StoredFingerprint::decode(b"li33ei100ei42ei-1ee").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn durable_wal_commit_visible_to_second_connection_and_checkpointed_on_close() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let keeper = SqliteStore::initialize(tmp.path(), Some([9; 20]))?;
+        keeper.enable_wal()?;
+        {
+            let mut writer = SqliteStore::open(tmp.path())?;
+            let mode: String = writer
+                .db
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            let synchronous: i64 = writer
+                .db
+                .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+            assert_eq!(mode, "wal");
+            assert_eq!(synchronous, 2); // FULL, not NORMAL.
+            writer.put_settings(&[("fixture", 42)])?;
+        }
+        assert!(tmp.path().join("rustle-sync.sqlite3-wal").metadata()?.len() > 0);
+        assert_eq!(keeper.setting::<i64>("fixture")?, Some(42));
+        drop(keeper);
+        assert!(!tmp.path().join("rustle-sync.sqlite3-wal").exists());
+        assert_eq!(
+            SqliteStore::open(tmp.path())?.setting::<i64>("fixture")?,
+            Some(42)
+        );
         Ok(())
     }
 

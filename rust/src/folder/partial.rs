@@ -655,6 +655,62 @@ impl Folder {
         Ok(())
     }
 
+    /// Authenticate completed ranges recovered from a stopped managed volume
+    /// before advertising them or reporting their verified progress. Normal
+    /// live-tree queries keep the inexpensive extent check; every actual
+    /// read continues to authenticate its piece independently.
+    pub(crate) fn revalidate_staged_pieces(&self) -> Result<()> {
+        let index = self.index.lock().unwrap();
+        let sources = self.partial_sources(&index)?;
+        let state = self.stage_state()?;
+        let Some(db) = state.open(false)? else {
+            return Ok(());
+        };
+        for (path, source) in sources {
+            let signature = source.entry.data("sig")?;
+            let (size, length) = validate_info(&source.info, &source.entry, &self.key)?;
+            let hashes = source.info.data("pieces")?;
+            let width = self.key.digest_size();
+            let plaintext = self
+                .key
+                .encryption
+                .as_ref()
+                .map(|key| decrypt_piece_hashes(&source.info, key))
+                .transpose()?;
+            for (piece, present) in source.have.into_iter().enumerate() {
+                if !present {
+                    continue;
+                }
+                let start = piece * length;
+                let amount = length.min(size - start);
+                let digest = &hashes[piece * width..(piece + 1) * width];
+                let mut verified = false;
+                for file in source.stage.iter().chain(source.marker.iter()) {
+                    if verified_range(
+                        file,
+                        start as u64,
+                        amount,
+                        piece,
+                        digest,
+                        (self.key.encryption.as_ref(), plaintext.as_deref()),
+                    )?
+                    .is_some()
+                    {
+                        verified = true;
+                        break;
+                    }
+                }
+                if !verified {
+                    // These exact complete bytes failed the signed digest.
+                    // Retain the signed metadata, all other complete ranges,
+                    // and unverified prefixes for normal resume.
+                    db.set_stage_len(state.id(), &path.join(&b'/'), signature, piece, 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn partial_progress(&self) -> Result<Vec<(Value, usize)>> {
         let index = self.index.lock().unwrap();
         self.partial_sources(&index)?
@@ -920,6 +976,34 @@ mod tests {
                 .db()?
                 .stage_len("cli", &wire_path, old.data("sig")?, 0)?,
             0
+        );
+        restarted.put(0, &wire[..32768])?;
+        assert_eq!(fs::read(&raw)?, data);
+
+        // Startup must authenticate the staged plaintext against the signed
+        // encrypted metadata without discarding the other valid range.
+        raw_writer.write_all_at(&[data[0] ^ 1], 0)?;
+        drop(restarted);
+        folder.revalidate_staged_pieces()?;
+        let restarted = folder
+            .piece_store(&old, None)?
+            .context("revalidated stage")?;
+        restarted.metadata(&old, &info, key)?;
+        assert_eq!(
+            restarted
+                .db()?
+                .stage_len("cli", &wire_path, old.data("sig")?, 0)?,
+            0
+        );
+        assert_eq!(
+            restarted
+                .db()?
+                .stage_len("cli", &wire_path, old.data("sig")?, 1)?,
+            97
+        );
+        assert_eq!(
+            restarted.get(1, 97, &hashes[20..40], key)?.as_deref(),
+            Some(&wire[32768..])
         );
         restarted.put(0, &wire[..32768])?;
         assert_eq!(fs::read(&raw)?, data);

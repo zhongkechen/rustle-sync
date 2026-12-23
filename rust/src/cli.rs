@@ -20,7 +20,8 @@ use crate::crypto::{
     generate_peer_id, path_value, read_path, safe_link, sha1, RelativePath, ShareKey,
 };
 use crate::folder::{
-    display_path, now, read_marker_file, save, stamp, visible_name, Folder, Preferences, Tree,
+    display_path, now, read_marker_file, save, stamp, visible_name, Folder, OpenDirectory,
+    Preferences, Stamp, StreamRules, Tree,
 };
 use crate::peer::{Published, Session};
 use crate::rate::Rates;
@@ -311,35 +312,36 @@ pub fn run(args: Direct) -> Result<()> {
                 args.docker_network.as_deref(),
             )?;
             let tree = link.snapshot()?;
+            // Only a directory publication uses the source root's StreamsList.
+            // A standalone regular file or symlink does not opt into streams.
+            let streams = if source.is_dir() && !source.is_symlink() {
+                StreamRules::read(&OpenDirectory::root(&source)?)?
+            } else {
+                StreamRules::default()
+            };
             let mut plan = Publication {
                 key: &folder.key,
                 tree: &tree,
                 entries: BTreeMap::new(),
+                streams,
                 peer,
                 replace,
             };
-            if source.is_dir() && !source.is_symlink() && remote_path.is_none() {
-                for child in fs::read_dir(&source)? {
-                    let child = child?;
-                    let name = child.file_name().as_bytes().to_vec();
-                    if visible_name(&name) {
-                        plan.visit(&child.path(), &mut vec![name], false)?;
-                    }
-                }
-            } else {
-                let mut path = match remote_path {
-                    Some(value) => relative(&value)?,
-                    None => vec![source
-                        .file_name()
-                        .context("source needs a filename")?
-                        .as_bytes()
-                        .to_vec()],
-                };
-                for depth in 1..path.len() {
-                    plan.directory(path[..depth].to_vec(), 0o755, now())?;
-                }
-                plan.visit(&source, &mut path, true)?;
+            // Directories and regular files both default to their source
+            // basename. Visiting the directory itself also publishes empty
+            // directories and applies the same destination conflict checks.
+            let mut path = match remote_path {
+                Some(value) => relative(&value)?,
+                None => vec![source
+                    .file_name()
+                    .context("source needs a filename")?
+                    .as_bytes()
+                    .to_vec()],
+            };
+            for depth in 1..path.len() {
+                plan.directory(path[..depth].to_vec(), 0o755, now())?;
             }
+            plan.visit(&source, &mut path, true)?;
             link.publish(plan.entries)?;
         }
         Operation::Delete { path, recursive } => {
@@ -411,7 +413,15 @@ fn stamp_version(main: &mut Value, old: Option<&Value>, peer: PeerId) -> Result<
     main.put("owner", bytes(peer));
     main.put("time", Value::Int(time));
     main.put("otime", Value::Int(sequence));
-    main.put("write_times", int(1));
+    // Streams have no independent write timestamp in the daemon/Python
+    // manifest format. Also discard it when replacing a legacy stream record.
+    if main.num("type")? == 5 {
+        if let Value::Dict(fields) = main {
+            fields.remove(b"write_times".as_slice());
+        }
+    } else {
+        main.put("write_times", int(1));
+    }
     Ok(())
 }
 
@@ -419,6 +429,7 @@ struct Publication<'a> {
     key: &'a ShareKey,
     tree: &'a Tree,
     entries: BTreeMap<RelativePath, Published>,
+    streams: StreamRules,
     peer: PeerId,
     replace: bool,
 }
@@ -503,6 +514,7 @@ impl Publication<'_> {
                 ("mtime", Value::Int(status.mtime().max(0))),
                 ("size", int(usize::try_from(snapshot.size)?)),
             ]);
+            self.attributes(&file, snapshot, path)?;
             let source = if snapshot.size > 0 {
                 let info = make_info(&file, snapshot, self.key)?;
                 main.put("hash", bytes(content_hash(&info, self.key)?));
@@ -521,6 +533,39 @@ impl Publication<'_> {
         Ok(())
     }
 
+    fn attributes(&mut self, file: &fs::File, snapshot: Stamp, path: &RelativePath) -> Result<()> {
+        // A stream is represented as one additional path component beneath
+        // its regular-file parent. Respect the same depth limit as scanning.
+        if path.len() >= 32 {
+            return Ok(());
+        }
+        for name in self.streams.selected_names(file)? {
+            let Some((source, observed)) = self.streams.publication_source(file, &name)? else {
+                continue;
+            };
+            let mut attribute_path = path.clone();
+            attribute_path.push(name);
+            let info = make_info(&source, observed, self.key)?;
+            let main = dict([
+                ("path", path_value(&attribute_path)),
+                ("type", int(5)),
+                ("state", int(1)),
+                ("size", int(usize::try_from(observed.size)?)),
+                ("hash", bytes(content_hash(&info, self.key)?)),
+                (
+                    "npieces",
+                    int(info.data("pieces")?.len() / self.key.digest_size()),
+                ),
+            ]);
+            self.add(attribute_path, main, Some((source, observed, info)))?;
+        }
+        ensure!(
+            stamp(&file.metadata()?) == snapshot,
+            "source changed during publication"
+        );
+        Ok(())
+    }
+
     fn add(
         &mut self,
         path: RelativePath,
@@ -528,15 +573,11 @@ impl Publication<'_> {
         source: Option<(fs::File, crate::folder::Stamp, Value)>,
     ) -> Result<()> {
         let wire = self.key.wire_path(&path);
-        let old = self
-            .tree
-            .entries
-            .get(&wire)
-            .map(|entry| entry.field("main"))
-            .transpose()?;
+        let previous = self.tree.entries.get(&wire);
+        let old = previous.map(|entry| entry.field("main")).transpose()?;
         let kind = main.num("type")?;
-        if let Some(old) = old {
-            let current = self.key.logical(old)?;
+        if let Some(previous) = previous {
+            let current = self.key.logical(previous.field("main")?)?;
             if current.num("state")? == 1 {
                 ensure!(
                     current.num("type")? == kind,
@@ -545,7 +586,22 @@ impl Publication<'_> {
                 if kind == 2 {
                     return Ok(());
                 }
+                // An identical live symlink does not need an offer, including
+                // when its parent directory is being published again.
+                if kind == 3 && current.get("link") == main.get("link") {
+                    return Ok(());
+                }
                 ensure!(self.replace, "remote path already exists; use --replace");
+                // Mirror the Python publisher: only skip identical payloads
+                // when the receiver has the complete version. Incomplete
+                // remote copies must still be offered, even with equal hashes.
+                if matches!(kind, 1 | 5)
+                    && current.get("size") == main.get("size")
+                    && current.get("hash") == main.get("hash")
+                    && previous.number_or("have", 0)? == main.number_or("npieces", 0)?
+                {
+                    return Ok(());
+                }
             }
         }
         stamp_version(&mut main, old, self.peer)?;
@@ -561,6 +617,102 @@ impl Publication<'_> {
                 .is_none(),
             "duplicate publication path"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &RelativePath, kind: usize, size: usize, hash: &[u8]) -> Value {
+        let mut main = dict([
+            ("path", path_value(path)),
+            ("type", int(kind)),
+            ("state", int(1)),
+            ("size", int(size)),
+        ]);
+        if size > 0 {
+            main.put("hash", bytes(hash));
+            main.put("npieces", int(1));
+        }
+        if kind == 1 {
+            main.put("perm", int(0o644));
+            main.put("mtime", int(123));
+        }
+        main
+    }
+
+    #[test]
+    fn replacement_offers_only_changed_stream_and_omits_write_times() -> Result<()> {
+        for encrypted in [false, true] {
+            let key = ShareKey::generate(Some(if encrypted { 3 } else { 2 }), Some(encrypted))?;
+            let peer = generate_peer_id();
+            let path = vec![b"dir".to_vec(), b"note".to_vec()];
+            let stream = [path.clone(), vec![b"user.selected".to_vec()]].concat();
+            let unchanged = [path.clone(), vec![b"user.unchanged".to_vec()]].concat();
+            let alias = vec![b"dir".to_vec(), b"alias".to_vec()];
+            let empty = vec![b"dir".to_vec(), b"empty".to_vec()];
+            let partial = vec![b"dir".to_vec(), b"partial".to_vec()];
+            let parent = file(&path, 1, 10, &[1; 20]);
+            let old_attribute = file(&stream, 5, 6, &[2; 20]);
+            let new_attribute = file(&stream, 5, 6, &[3; 20]);
+            let other_attribute = file(&unchanged, 5, 6, &[4; 20]);
+            let symlink = dict([
+                ("path", path_value(&alias)),
+                ("type", int(3)),
+                ("state", int(1)),
+                ("link", bytes(b"note")),
+            ]);
+            let zero = file(&empty, 1, 0, &[]);
+            let incomplete = file(&partial, 1, 10, &[5; 20]);
+            let mut entries = BTreeMap::new();
+            for (path, main) in [
+                (&path, &parent),
+                (&stream, &old_attribute),
+                (&unchanged, &other_attribute),
+                (&alias, &symlink),
+                (&empty, &zero),
+                (&partial, &incomplete),
+            ] {
+                let mut main = main.clone();
+                stamp_version(&mut main, None, peer)?;
+                let mut entry = key.sign(main)?;
+                if path == &partial {
+                    entry.put("have", int(0));
+                }
+                entries.insert(key.wire_path(path), entry);
+            }
+            let tree = Tree::new(entries, &key)?;
+            let mut plan = Publication {
+                key: &key,
+                tree: &tree,
+                entries: BTreeMap::new(),
+                streams: StreamRules::default(),
+                peer,
+                replace: true,
+            };
+            for (path, main) in [
+                (&path, parent),
+                (&stream, new_attribute),
+                (&unchanged, other_attribute),
+                (&alias, symlink),
+                (&empty, zero),
+            ] {
+                plan.add(path.clone(), main, None)?;
+            }
+            assert_eq!(plan.entries.len(), 1);
+            let entry = &plan.entries[&key.wire_path(&stream)].entry;
+            let main = key.logical(entry.field("main")?)?;
+            assert_eq!(main.num("type")?, 5);
+            assert_eq!(main.data("hash")?, &[3; 20]);
+            assert!(main.get("write_times").is_none());
+            assert_eq!(main.num("otime")?, 2);
+            // Identical content is not a no-op if the receiver lacks data.
+            plan.add(partial.clone(), incomplete, None)?;
+            assert_eq!(plan.entries.len(), 2);
+            assert!(plan.entries.contains_key(&key.wire_path(&partial)));
+        }
         Ok(())
     }
 }

@@ -63,6 +63,8 @@ Python 测试不需要第三方同步客户端。请留意结果中是否有平�
 
 管理文件列表使用原始字节路径标识文件并合并分片进度。JSON 的 `name` 和 `path` 字段中，每个无效 UTF-8 字节表示为 `\xNN`（小写十六进制）；有效 UTF-8 字符不变。索引文件名不允许反斜杠，因此这些显示名称互不冲突。文件 ID 仍根据原始字节路径计算哈希。这不改变网络或磁盘路径编码。当前 Rust 的选择状态持久化仍拒绝非 UTF-8 路径；支持管理列表和查询并不代表支持选择这些文件。
 
+标准共享的 REST 注册和偏好更新使用相同的偏好解析规则：开关使用 JSON 布尔值，`transferpriority` 使用 0 到 4 的整数。发现相关的规范字段 `searchlan`、`searchdht`、`usetracker` 和 `relay` 优先于别名 `search_lan`、`use_dht`、`use_tracker` 和 `use_relay_server`。初始暂停的共享在恢复前不得扫描或同步。管理回归用例验证无效注册、偏好优先级、重启后的持久化，以及恢复后才收到完整文件。
+
 签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513），并在 JSON 报告和 CI Summary 中明确标注。只选中该用例时，不启动或初始化指定的对端。其结果只验证被测接收端处理分页边界的行为，不证明与指定对端互通；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
 
 状态子流使用最近一次 `get_root` 公布的目录树回答文件、节点与可用分片查询。另一条子流可以公布更新的快照。守护进程回归用例在同一隧道上打开两条子流，在两次请求之间修改共享目录，分别核对签名清单及其对应的根哈希。
@@ -105,6 +107,8 @@ python3 -m unittest discover -s e2e/tests -v
 
 在 Linux 上，`test_lan_discovery_syncs_without_known_hosts` 使用 IPv4 广播（模式 2），`test_ipv4_multicast_lan_discovery_syncs_without_known_hosts` 使用 IPv4 组播（模式 1）。macOS 上原有 LAN 用例仍使用组播。两个用例均使用全新只读共享、IPv4 回环绑定和双方协商的 LAN 端口，不使用已知对端、DHT、Tracker 或 Relay。
 
+IPv6 回环 LAN 用例以两种启动顺序使用全新对端，要求观察到经过认证且在线的 IPv6 TCP 对端及完全一致的文件内容，不使用已知对端地址、DHT、Tracker 或 Relay。两种实现均尝试组播；仅当显式选择回环接口时，无论组播发送成功与否，也尝试向 `::1` 单播。发送成功不代表组播已送达，复用端口的单播套接字也可能只有一个监听者收到报文；任一对端均可发起经过认证的双向会话。详细日志区分路径不可用与操作系统已接受发送，不据此宣称报文已送达或实现双向发现。
+
 对于由新鲜 LAN 公告触发的普通 A/B 共享出站 TCP 连接，远端 Peer ID 首字节的高四位为 0–1 时选择 SRP，为 2–15 时选择 TLS 1.2 DHE-PSK AES-GCM。选择与本地 ID 无关；同步前核对隧道远端 ID 与公告一致，认证失败不改用 SRP 重试 TCP。没有 LAN ID 的已知地址、仅 Tracker/DHT 发现的对端、其他共享类型、高级共享证书 TLS、uTP 与 Relay 保留原分流。`test_outbound_lan_selects_handshake_from_remote_peer_id` 使用只发送 LAN 公告的被动监听夹具，覆盖边界、两种 PSK 套件、保留的旧本地 ID、错误凭据和远端 ID 不一致，验证守护进程主动建立的连接上签名文件的完整内容。
 
 `test_inbound_standard_tls_psk_authenticates_share_and_transfers_file` 使用独立的 TLS-PSK 协议夹具，而非指定的对端。使用 A/B 共享的二进制凭据和规范 Base32 共享标识认证，验证两个 DHE-PSK AES-GCM 套件、分段 ClientHello、未知或错误凭据、暂停共享及其他共享凭据，随后发送签名文件并验证只读被测端落盘及共享隔离。签名及密钥生成在夹具子进程中执行，通过私有管道传递参数，黑盒运行器不导入实现。新建守护进程和直连客户端的 Peer ID 为 20 字节，首字节固定 `0x20`，其余 19 字节来自操作系统随机源。已有、迁移导入及显式指定的 20 字节身份不改写，即使首字节不同；此规则仅用于生成，不用于拒绝来访节点。DHT 节点 ID 和共享凭据不变。原版 LAN 互操作测试独立运行。SRP 与高级共享证书 TLS 保留原有分流。Python 守护进程直接 TLS-PSK 需要 Python 3.13+ 及启用 PSK 的 OpenSSL 构建。不支持 `ssl.HAS_PSK` 时，守护进程在打开存储或广播 Peer ID 前即停止启动，并给出明确的修复提示。原生 Rust 守护进程不依赖 Python。
@@ -140,7 +144,7 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 可用 `--report-json /path/to/results.json` 记录选中的用例名、功能、耗时和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
 Python 和 Rust CI 的 **Summary** 页面会为每个端到端任务展示此表；只要生成了报告，失败和未运行的用例也会列出。
 
-可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。显式指定 `--timeout` 时，会覆盖目录用例和工作流的每次就绪或同步轮询等待；`--quiet-time` 同样覆盖检查意外传输时的观察时长。未传入参数时，目录用例默认分别为 60 秒和 5 秒，工作流保留各用例默认值。这些参数不会更改协议计时器、套接字 I/O 时限、子进程时限或整个 CI 作业的上限。所有浏览器用例共用 Chromium 或 Google Chrome 的查找逻辑（包括 macOS 的标准应用包），并要求 Node.js。
+可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。显式指定 `--timeout` 时，会设置目录用例的每次就绪或同步轮询等待时长，并作为工作流等待时长下限，保留用例中更长的时限；`--quiet-time` 同样覆盖检查意外传输时的观察时长。未传入参数时，目录用例默认分别为 60 秒和 5 秒，工作流保留各用例默认值。这些参数不会更改协议计时器、套接字 I/O 时限、子进程时限或整个 CI 作业的上限。所有浏览器用例共用 Chromium 或 Google Chrome 的查找逻辑（包括 macOS 的标准应用包），并要求 Node.js。
 
 随仓库提供的 RustleAdapter使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
 
@@ -268,6 +272,8 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 互补分片恢复用例使用真实下载中断后保存的签名元数据。在两个停机来源上分别准备偶数片和奇数片，并确认不再读取旧分片缓存。保持原始发布端离线：被测端收到一半后重启，仅从另一个来源补齐文件，再次重启后仍应报告 100%。
 
+两种守护进程的本地状态数据库都使用 SQLite WAL 和 `synchronous=FULL`。持有独占卷锁期间持续保持连接，避免每次持久提交都立即检查点写回。数据库应放在支持 SQLite 本地共享内存锁的文件系统上；备份时复制已停止的完整存储卷（包括可能存在的恢复辅助文件），而不是只复制 SQLite 主文件。不要直接复制正在运行的数据库文件。
+
 守护进程在共享的 `.sync/<路径 SHA-1 大写十六进制>.!sync` 中按最终偏移保存下载字节。哈希输入是共享相对路径的原始字节分量，每项末尾加 NUL（含最后一项）。文件是无头的稀疏文件，签名与已持久化前缀长度存于 Rustle SQLite。旧开发版的 `storage/pieces/` 和 `.sync/Parts/` 不会被读取；只有旧格式里存在的未完成进度需重新下载，已同步的正式文件不受影响。最终安装先在目标文件的父目录组装并校验临时文件，再原子替换目标。
 
 例如 `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"` 同时检查网络行为和适用的磁盘格式。持久化需要重启时，重启同一个被测端，不逐功能交换守护进程。只使用可丢弃的数据。
@@ -313,10 +319,31 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 - [ ] 交接后重放 [ADR 0004 的历史样例](adr/0004-snapshot-replay-and-rollback-protection.zh-CN.md#共用判断向量)。旧删除不得影响重建的文件。保留两个并发分支头，直到签名合并快照覆盖两者。执行含本地文件重建的安装中断样例，核对已应用 ID、逐路径进度和发布清单。
 - [ ] 恢复旧卷并提供更新的独立检查点，协调历史前不得应用变更。分别中断检查点更新和文件安装，换用另一实现接手恢复。导出历史快照不得改动当前检查点和文件。
 
-## 发布到 PyPI
+## 发布版本和发布流程
 
 首次上传前，为 `rustle-sync` 添加 [PyPI Pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。填写所有者 `zhongkechen`、仓库 `rustle-sync`、工作流 `pypi.yml`、环境 `pypi`。如果项目已存在且由你管理，请在该 PyPI 项目设置中添加发布者。无需在 GitHub 保存 PyPI Token。建议先建立 GitHub 的 `pypi` 环境，若仓库套餐支持，可设置审批人。
 
-在 **Actions → PyPI → Run workflow** 可手动构建和检查安装包，不会上传。正式发包时，基于要发布的提交创建稳定版 GitHub Release，标签须与 `python/pyproject.toml` 中的版本一致，例如 `v0.1.0`。全套测试及安装包检查通过后才会发布。预发布、普通推送和手动运行都不会上传到 PyPI。
+所有 GitHub Release 统一使用 SemVer 标签：`vX.Y.Z`、`vX.Y.Z-alpha.N`、`vX.Y.Z-beta.N` 或 `vX.Y.Z-rc.N`。`rust/Cargo.toml` 中去掉开头的 `v`，`python/pyproject.toml` 和 `python/rustle_sync/__init__.py` 则使用对应的 PEP 440 版本（例如 `v0.5.0-alpha.1` 分别对应 `0.5.0-alpha.1` 和 `0.5.0a1`）。Beta 映射为 `bN`，候选版映射为 `rcN`。稳定版不得标记为预发布，alpha、beta 和 rc 必须标记为预发布。
+
+公共发布检查会校验这三处源码版本、标签、ref 和 GitHub 预发布标志，然后针对同一发布提交运行现有 Python 与 Rust CI，包括 Rust 格式检查及混合实现端到端测试。任何检查失败都会阻止发布任务；若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。
+
+| 渠道 | 稳定版 | 预发布版 |
+| --- | --- | --- |
+| PyPI | 发布 | 发布（使用 `pip install --pre rustle-sync` 或指定版本安装） |
+| crates.io | 发布 | 发布（需显式选择预发布版本） |
+| GHCR | 发布带 SemVer 标签的 Python 和 Rust 镜像 | 发布带 SemVer 标签的 Python 和 Rust 镜像 |
+| GitHub Release | 附加经过验证的 macOS Apple Silicon DMG 和校验文件 | 附加经过验证的 macOS Apple Silicon DMG 和校验文件 |
+
+Alpha 阶段仍以 Linux 上的 Rust 部署为重点；预发布安装包不代表稳定版本兼容承诺。已有的 GHCR master 镜像构建不受发布检查影响。
+
+发布前可在本地验证拟发布版本，不创建标签或上传：
+
+```bash
+python3 packaging/check_release_version.py
+python3 packaging/check_release_version.py --tag v0.5.0-alpha.1 --ref refs/tags/v0.5.0-alpha.1 --prerelease true
+python3 -m unittest discover -s e2e/tests -p test_release_version.py
+```
+
+安装包预检时，在 **Actions → PyPI → Run workflow** 选择目标分支（完整 CI、构建包、Twine 严格检查、不上传），在 **Actions → Publish to crates.io → Run workflow** 选择目标分支（完整 CI，仅执行 `cargo publish --locked --registry crates-io --dry-run`）。两个工作流的手动运行及普通推送均不会发包。修改发布工作流或版本元数据的 PR 也会检查安装包但不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。原有 PyPI Trusted Publisher 与 crates.io Token 配置不变。注意容器工作流在 master 手动运行并非安装包预检，仍会发布 master 镜像。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

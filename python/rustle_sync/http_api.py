@@ -326,9 +326,13 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def api_authorized(self, _params=None):
         return self.primary_authorized() or self.server.valid_session(None, self.bearer())
 
-    def unauthorized(self):
+    def unauthorized(self, *, basic=True):
+        # API-key-only clients can authenticate with Bearer, not Basic.
+        # A Basic challenge would open a browser login prompt before fetch
+        # can deliver the 401 to the dashboard's API-key form.
+        scheme = "Basic" if basic else "Bearer"
         self.respond(401, {"status": 401, "error": "Authentication required"},
-                     WWW_Authenticate='Basic realm="Rustle Sync"')
+                     WWW_Authenticate=f'{scheme} realm="Rustle Sync"')
 
     def issued(self, legacy):
         cookie, token = self.server.issue(legacy=legacy)
@@ -403,7 +407,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 # not an existing session token.
                 mint = path == ("token",) and self.command in ("GET", "POST")
                 if not (self.primary_authorized() if mint else self.api_authorized()):
-                    self.unauthorized()
+                    self.unauthorized(basic=self.basic_required())
                     return
                 if mint:
                     self.issued(legacy=False)
@@ -446,7 +450,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
             version = 2
         return StandardKey.generate(encrypted=encrypted, version=version, master=master)
 
-    def add_folder(self, params):
+    def add_folder(self, params, *, legacy=False):
         if params.get("origin_id"):
             raise ManagementError("Advanced identity shares are unavailable", status=501)
         encrypted = flag(params.get("encrypted", False))
@@ -468,21 +472,20 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 raise ValueError("Expected an encrypted D, E, or F share key when encrypted=true")
         else:
             key = self._generate_key(params)
-        extra = {}
-        if "override" in params:
-            extra["override"] = flag(params["override"])
-        elif key.is_ciphertext_only:
-            extra["override"] = True
+        # Parse before registration: paused/discovery flags and validation must
+        # be effective before the daemon can advertise or reconcile the share.
+        settings = self.pref_updates(params, legacy=legacy)
+        for key_name, default in (
+            ("searchlan", True), ("searchdht", self.node.default_use_dht),
+            ("usetracker", self.node.default_use_tracker), ("relay", self.node.default_use_relay),
+            ("override", key.is_ciphertext_only),
+        ):
+            settings.setdefault(key_name, default)
         return self.node.add_folder(
             params["path"], key, name=name,
             hosts=hosts, force=flag(params.get("force", False)),
             selective=flag(params.get("selectivesync", params.get("selective_sync", False))),
-            placeholders=flag(params.get("placeholders", False)),
-            searchlan=flag(params.get("searchlan", params.get("search_lan", True))),
-            searchdht=flag(params.get("searchdht", params.get("use_dht", self.node.default_use_dht))),
-            usetracker=flag(params.get("usetracker", params.get("use_tracker", self.node.default_use_tracker))),
-            relay=flag(params.get("relay", params.get("use_relay_server", self.node.default_use_relay))),
-            **extra,
+            **settings,
         )
 
     def prefs(self, folder):
@@ -493,23 +496,35 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 "transferpriority": config.transferpriority, "paused": config.paused,
                 "placeholders": config.placeholders}
 
-    def pref_updates(self, params):
+    def pref_updates(self, params, *, legacy=False):
+        def boolean(raw):
+            if legacy:
+                return flag(raw)
+            if type(raw) is not bool:
+                raise ValueError("Expected a boolean")
+            return raw
+
         settings = {
-            key: flag(params[key])
-            for key in ("relay", "usetracker", "searchlan", "searchdht", "usehosts", "deletetotrash", "override", "paused", "placeholders")
+            key: boolean(params[key])
+            for key in ("relay", "usetracker", "searchlan", "searchdht", "usehosts",
+                        "deletetotrash", "override", "paused", "placeholders")
             if key in params
         }
-        if "searchdht" not in settings and "use_dht" in params:
-            settings["searchdht"] = flag(params["use_dht"])
+        for key, alias in (
+            ("searchlan", "search_lan"), ("searchdht", "use_dht"),
+            ("usetracker", "use_tracker"), ("relay", "use_relay_server"),
+        ):
+            if key not in settings and alias in params:
+                settings[key] = boolean(params[alias])
         if "transferpriority" in params:
-            priority = int(params["transferpriority"])
-            if priority not in range(5):
+            priority = int(params["transferpriority"]) if legacy else params["transferpriority"]
+            if type(priority) is not int or priority not in range(5):
                 raise ValueError("Invalid transfer priority")
             settings["transferpriority"] = priority
         return settings
 
-    def set_prefs(self, folder, params):
-        return self.node.update_folder(folder.config.id, **self.pref_updates(params))
+    def set_prefs(self, folder, params, *, legacy=False):
+        return self.node.update_folder(folder.config.id, **self.pref_updates(params, legacy=legacy))
 
     def secret(self, params):
         folder_id = params.get("folderid")
@@ -659,7 +674,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if action == "secret":
             return value(self.secret(params))
         if action == "addsyncfolder":
-            folder = self.add_folder(params)
+            folder = self.add_folder(params, legacy=True)
             return value({"folderid": folder.config.id, "path": folder.config.path, "error": 0,
                           **self.secret({"folderid": folder.config.id})})
         if action in ("settings", "setsettings"):
@@ -827,7 +842,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 node.update_folder(fid, hosts=params.get("hosts", ""))
             return value([{"peer": host} for host in folder.config.hosts])
         if action in ("folderpref", "setfolderpref"):
-            return value(self.prefs(self.set_prefs(folder, params) if action == "setfolderpref" else folder))
+            return value(self.prefs(self.set_prefs(folder, params, legacy=True) if action == "setfolderpref" else folder))
         if action == "getfileslist":
             parent = params.get("path", "").strip("/")
             files = [item for item in file_views(folder) if item["path"].rpartition("/")[0] == parent]

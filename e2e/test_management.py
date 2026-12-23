@@ -15,32 +15,43 @@ from client_adapters import AdapterHTTPError
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from profiles import requires_version
+from sync_scenarios import observe_for
+from wait_policy import quiet_window
 
 
 class ManagementTests(DaemonTestCase):
     @requires_version("v2", feature="management")
     def test_file_listing_preserves_distinct_byte_paths(self):
-        if sys.platform != "linux":
-            self.skipTest("Linux raw-byte filenames required")
         node = self.start_node("raw-file-list")
         folder = node.root / "raw-files"
         folder.mkdir()
-        names = (b"a-\xfe", b"a-\xff", "a-\ufffd".encode())
-        # Fixed protocol IDs are the SHA-1 hashes of the three raw basenames.
-        expected = {
-            "5aaec1bcb5e1b2d0db804f17d50b7b90cf305680": 1,
-            "6556dfd3f33332a352452cd072e86612c69f6137": 2,
-            "cc2514a55e60443395f4e0c3869fdc2dbca96027": 3,
-        }
-        for index, name in enumerate(names, start=1):
-            with open(os.fsencode(folder) + b"/" + name, "wb") as stream:
-                stream.write(bytes([index]) * index)
+        # Fixed protocol IDs hash the original basename bytes, not the JSON
+        # display string. Exercise valid UTF-8 on every platform. On Linux
+        # additionally create both invalid UTF-8 basenames alongside U+FFFD
+        # to catch lossy decoding and identity collisions. macOS filesystems
+        # cannot be assumed to represent arbitrary invalid UTF-8 names.
+        files = [
+            ("a-\ufffd".encode(), "cc2514a55e60443395f4e0c3869fdc2dbca96027", "a-\ufffd", 3),
+            ("a-一".encode(), "82bf1ed480b0f31b52622d3e2e73671fcba284d0", "a-一", 4),
+            ("a-二".encode(), "9a802b7ceba6f12c544d26e593a2d185d8299b00", "a-二", 5),
+        ]
+        if sys.platform == "linux":
+            files.extend([
+                (b"a-\xfe", "5aaec1bcb5e1b2d0db804f17d50b7b90cf305680", r"a-\xfe", 1),
+                (b"a-\xff", "6556dfd3f33332a352452cd072e86612c69f6137", r"a-\xff", 2),
+            ])
+        expected = {file_id: size for _, file_id, _, size in files}
+        displayed = {file_id: display for _, file_id, display, _ in files}
+        for name, _, _, size in files:
+            # Exclusive creation prevents an aliased host path from hiding
+            # a collision in the fixture itself.
+            with open(os.fsencode(folder) + b"/" + name, "xb") as stream:
+                stream.write(bytes([size]) * size)
         added = node.http("POST", "folders", {
             "path": str(folder), "version": 2, "force": True,
             "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
         })
         endpoint = f"folders/{added['id']}/files"
-        displayed = dict(zip(expected, (r"a-\xfe", r"a-\xff", "a-\ufffd")))
 
         def check():
             self.assertTrue(wait_until(lambda: len(node.http("GET", endpoint)["files"])
@@ -279,6 +290,72 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(current["selectivesync"])
 
     @requires_version("v2", feature="management")
+    def test_initial_folder_preferences_are_persisted_before_sync(self):
+        sender = self.start_node("initial-pref-source", command=self.peer_command)
+        receiver = self.start_node("initial-pref-target")
+        owned = sender.add("ab")
+        payload = b"source bytes must remain absent until explicit resume"
+        (sender.share / "initial-pref.txt").write_bytes(payload)
+        received = receiver.share / "initial-pref.txt"
+        request = {"path": str(receiver.share), "secret": owned["read_key"],
+                   "paused": True, "usehosts": False, "deletetotrash": False,
+                   "transferpriority": 3, "searchlan": False, "search_lan": True,
+                   "searchdht": False, "usetracker": False, "relay": False,
+                   "known_hosts": [f"127.0.0.1:{sender.peer_port}"]}
+        # Reject all request validation errors before a registration exists.
+        for invalid in ({"transferpriority": 5}, {"transferpriority": 1.5},
+                        {"paused": "false"}):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(AdapterHTTPError) as error:
+                    receiver.http("POST", "folders", {**request, **invalid})
+                self.assertEqual(error.exception.status, 400)
+                self.assertEqual(receiver.http("GET", "folders")["folders"], [])
+        joined = receiver.http("POST", "folders", request)
+        fid = joined["id"]
+        route = f"folders/{fid}/prefs"
+        expected = {"paused": True, "usehosts": False, "deletetotrash": False,
+                    "transferpriority": 3, "searchlan": False, "searchdht": False,
+                    "usetracker": False, "relay": False}
+
+        def check(expected):
+            actual = receiver.http("GET", route)
+            self.assertEqual({name: actual[name] for name in expected}, expected)
+
+        check(expected)
+        receiver.http("PATCH", route, {"use_tracker": True, "use_relay_server": True,
+                                       "search_lan": True, "use_dht": True})
+        expected.update(searchlan=True, searchdht=True, usetracker=True, relay=True)
+        check(expected)
+        receiver.stop()
+        receiver.start(10)
+        check(expected)
+        # Canonical values win over aliases in both registration and updates.
+        receiver.http("PATCH", route, {"usetracker": False, "use_tracker": True,
+                                       "relay": False, "use_relay_server": True,
+                                       "searchlan": False, "search_lan": True,
+                                       "searchdht": False, "use_dht": True, "usehosts": True})
+        expected.update(searchlan=False, searchdht=False, usetracker=False, relay=False, usehosts=True)
+        check(expected)
+        with self.assertRaises(AdapterHTTPError) as error:
+            receiver.http("PATCH", route, {"paused": False, "transferpriority": True})
+        self.assertEqual(error.exception.status, 400)
+        check(expected)
+
+        def paused():
+            self.assertFalse(received.exists())
+            self.assertEqual(receiver.http("GET", f"folders/{fid}/files")["files"], [])
+
+        observe_for("initial pause with reachable preset peer", quiet_window(3), paused)
+        receiver.stop()
+        receiver.start(10)
+        check(expected)
+        observe_for("initial pause survives restart even with reachable preset peer", quiet_window(3), paused)
+        receiver.http("PATCH", route, {"paused": False})
+        wait_until(lambda: received.is_file() and received.read_bytes() == payload, timeout=20)
+        expected["paused"] = False
+        check(expected)
+
+    @requires_version("v2", feature="management")
     def test_legacy_folder_preferences_accept_share_key_and_name(self):
         node = self.start_node("legacy-folder-lookup")
         folder = node.http("POST", "folders", {"path": str(node.share), "version": 2,
@@ -291,6 +368,19 @@ class ManagementTests(DaemonTestCase):
         status, _ = legacy("setfolderpref", secret=folder["secret"], name="compat-folder", searchlan="true")
         self.assertEqual(status, 200)
         self.assertTrue(node.http("GET", f"folders/{fid}/prefs")["searchlan"])
+        # Legacy HTTP fields are strings; initial transfer priority and
+        # pause must also survive the same registration path there.
+        other = node.root / "legacy-initial-preferences"
+        other.mkdir()
+        generated = node.http("POST", "secret", {"version": 2})
+        status, result = legacy("addsyncfolder", path=str(other), secret=generated["secret"],
+                                transferpriority="3", paused="true", searchlan="false")
+        self.assertEqual(status, 200)
+        other_id = result["value"].get("folderid", result["value"].get("id"))
+        prefs = node.http("GET", f"folders/{other_id}/prefs")
+        self.assertEqual(prefs["transferpriority"], 3)
+        self.assertTrue(prefs["paused"])
+        self.assertFalse(prefs["searchlan"])
 
     @requires_version("v2", feature="diagnostics")
     def test_session_reports_and_resets_uncompressed_transfer(self):

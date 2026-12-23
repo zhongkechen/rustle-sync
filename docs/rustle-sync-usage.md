@@ -93,7 +93,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 - Use the Web UI's file sending feature to create a temporary link with an expiration date without setting up a persistent share. The link grants access to the files, so share it only with intended recipients. Before receiving files, check the link, destination, and available disk space.
 - A receive link must include a positive file count (`fc`). Ask the sender to generate a new link if an older one omits it. The receiver keeps downloaded staging files if delivery fails; do not remove a failed job before recovering any files you still need.
-- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. An ignored file or ignored ancestor prevents restoration (HTTP 409); the archived version is retained. `sync_trash_ttl` controls archive retention in days. An archive isn't a separate backup.
+- When archiving is enabled, files replaced or deleted by a remote peer can be kept in `.sync/Archive` in the share. View versions in the Web UI or through `GET /api/v2/folders/{id}/archive`. Restoring can create a new version that syncs to other peers, so check the destination and permissions first. An ignored file or ignored ancestor prevents restoration (HTTP 409); the archived version is retained. `sync_trash_ttl` controls managed archive retention in days. Previously existing archive files are indexed as legacy versions and are not automatically expired. An archive isn't a separate backup.
 
 ## Status and diagnostics
 
@@ -123,7 +123,7 @@ This example lists local shares with `curl`. Include credentials if you enabled 
 curl -fsS http://127.0.0.1:8888/api/v2/folders
 ```
 
-Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
+Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. If Basic is not configured, unauthorized REST requests return a Bearer challenge instead of triggering a browser Basic login prompt. The dashboard's API-key prompt keeps the entered key only in page memory, clears any previously stored session key and requires re-entry after a page reload. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
 
 | REST path | Purpose |
 | --- | --- |

@@ -63,6 +63,8 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. This does not change wire or disk path encoding. The current Rust selection persistence still rejects non-UTF-8 paths; management listing and lookup do not imply support for selecting those files.
 
+Standard folder registration and preference updates use the same REST preference parser: JSON booleans for flags and an integer from 0 to 4 for `transferpriority`. The canonical discovery fields `searchlan`, `searchdht`, `usetracker`, and `relay` take precedence over their aliases `search_lan`, `use_dht`, `use_tracker`, and `use_relay_server`. An initially paused share must not scan or synchronize before it is resumed. The management regression checks invalid registration, preference precedence, persistence after restart, and exact delivery only after resume.
+
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 An open state channel answers file, node and availability queries from the tree advertised by its latest `get_root`. An interleaved channel can advertise a newer snapshot. The daemon regression opens both channels on one tunnel, changes the share between requests and verifies each signed tree against its own advertised root.
@@ -123,6 +125,16 @@ On Linux, `test_lan_discovery_syncs_without_known_hosts` uses IPv4 broadcast
 uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
+
+The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
+requires an authenticated online IPv6 TCP peer and exact file bytes, and
+excludes known hosts, DHT, Tracker and Relay. Both backends attempt group
+multicast and, on explicitly selected loopback only, unicast to `::1` even
+when a multicast send succeeds. A successful send does not prove group
+delivery, and reused unicast sockets may deliver to only one listener;
+either peer can initiate the authenticated bidirectional session. Verbose
+logging distinguishes an unavailable path from a send accepted by the OS,
+without claiming delivery or symmetric discovery.
 
 For outbound ordinary A/B TCP connections initiated from
 a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
@@ -202,9 +214,10 @@ The **Summary** tab of each Python or Rust CI run shows this table for each E2E 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. When supplied,
-`--timeout` overrides each readiness or sync polling wait across the catalog
-and workflows, and `--quiet-time` overrides how long they observe an unwanted
-transfer. With neither flag, catalog cases default to 60 and 5 seconds and
+`--timeout` sets the catalog readiness or sync polling wait and sets a minimum
+for workflow waits, leaving larger case-specific budgets intact.
+`--quiet-time` overrides how long they observe an unwanted transfer.
+With neither flag, catalog cases default to 60 and 5 seconds and
 workflows keep their case-specific defaults. These switches do not change
 protocol timers, socket I/O limits, subprocess limits, or the overall CI job
 deadline. All browser cases use the same Chromium or Google Chrome discovery
@@ -424,6 +437,13 @@ The sync cases change `.sync/IgnoreList` while the daemon is running and check t
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
+Both daemons use SQLite WAL with `synchronous=FULL` for the local state database.
+The daemon keeps a connection open while it holds the exclusive volume lock,
+so each durable commit does not require an immediate checkpoint.
+Keep the database on a filesystem supporting SQLite local shared-memory locks;
+copy the entire stopped storage volume, including any recovery sidecars, not just
+the main SQLite file. Do not copy a running database file directly.
+
 The daemon writes staged data at its final offsets in the receiving share's `.sync/<uppercase path SHA-1>.!sync` file. Hash each raw relative path component followed by a NUL, including the last component. The sparse file has no header; Rustle SQLite holds the signed metadata and durable prefix lengths. The older development-only `storage/pieces/` and `.sync/Parts/` layouts are not read. Downloads with bytes only in those old caches must fetch those bytes again; already installed files are unaffected. Final installation assembles and verifies a temporary file in the destination's own parent directory, then replaces the destination atomically.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
@@ -518,10 +538,31 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
       installation separately, then resume with the other daemon. A historical
       export must leave the live checkpoint and files untouched.
 
-## Publish to PyPI
+## Release versions and publishing
 
 Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `pypi.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
 
-Use **Actions → PyPI → Run workflow** to build and check packages without uploading. To publish, create a stable GitHub Release at the intended commit, with a tag matching the package version in `python/pyproject.toml` (for example, `v0.1.0`). The workflow publishes only after the full test suite and distribution checks pass. A prerelease, an ordinary push, or a manual workflow run won't upload to PyPI.
+Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.1` maps to `0.5.0-alpha.1` and `0.5.0a1`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
+
+The shared release gate checks all three source versions, the tag/ref and the GitHub prerelease flag and runs both existing Python and Rust CI workflows on the exact release commit, including Rust formatting and mixed-implementation E2E tests. A failed check blocks every release publishing job; a release is not rolled back if another distribution job fails after a successful publication.
+
+| Channel | Stable release | Prerelease |
+| --- | --- | --- |
+| PyPI | Publishes to PyPI | Publishes to PyPI (opt in with `pip install --pre rustle-sync` or an exact version) |
+| crates.io | Publishes crate | Publishes prerelease crate (opt in to the prerelease version) |
+| GHCR | Publishes SemVer-tagged Python and Rust images | Publishes SemVer-tagged Python and Rust images |
+| GitHub Release | Attaches verified macOS Apple Silicon DMG and checksum | Attaches verified macOS Apple Silicon DMG and checksum |
+
+Rust on Linux remains the alpha deployment focus; prerelease packages do not imply stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
+
+Before a release, verify the proposed event locally without creating a tag or uploading:
+
+```bash
+python3 packaging/check_release_version.py
+python3 packaging/check_release_version.py --tag v0.5.0-alpha.1 --ref refs/tags/v0.5.0-alpha.1 --prerelease true
+python3 -m unittest discover -s e2e/tests -p test_release_version.py
+```
+
+For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (full CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (full CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
 
 [Back to the documentation index](../README.md#more-documentation)

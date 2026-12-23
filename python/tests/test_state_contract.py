@@ -11,6 +11,28 @@ from rustle_sync.store import FolderConfig, Store
 
 
 class DiskContractTests(unittest.TestCase):
+    def test_durable_wal_commit_visible_to_second_connection_and_checkpointed_on_close(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rustle-sync.sqlite3"
+            store = Store(tmp)
+            try:
+                with store.transaction() as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+                    self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (2,))
+                store.set_setting("fixture", 42)
+                self.assertGreater(path.with_name(path.name + "-wal").stat().st_size, 0)
+                with sqlite3.connect(path) as reader:
+                    self.assertEqual(reader.execute("SELECT value FROM settings WHERE name='fixture'").fetchone(), ("42",))
+                reader.close()
+            finally:
+                store.close()
+            self.assertFalse(path.with_name(path.name + "-wal").exists())
+            reopened = Store(tmp)
+            try:
+                self.assertEqual(reopened.setting("fixture"), 42)
+            finally:
+                reopened.close()
+
     def test_folder_update_keeps_extension_fields(self):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)

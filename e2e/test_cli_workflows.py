@@ -14,6 +14,7 @@ from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+from xattr_helpers import getxattr, listxattr, setxattr
 
 
 # A fixed, synthetic A key and its corresponding share ID.
@@ -127,6 +128,92 @@ class CLIWorkflowTests(DaemonTestCase):
                 self.assertIn("max_parallel_peers must be an integer from 1 to 16", result.stderr)
 
     @requires_version("v2", feature="sync")
+    def test_cli_publish_default_directory_preserves_source_basename(self):
+        daemon = self.start_node("cli-default-directory", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "directory.key"
+        key_file.write_text(owner["key"])
+        key_file.chmod(0o600)
+        peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+
+        source = self.root / "docs"
+        source.mkdir()
+        note = source / "note.txt"
+        note.write_bytes(b"original directory content")
+        self.run_cli(*peer, "publish", source.name)
+        nested = daemon.share / "docs" / note.name
+        root_note = daemon.share / note.name
+        # Distinguish a wrongly flattened publication from a missing transfer.
+        wait_for("published directory file", 15,
+                 lambda: nested.is_file() or root_note.is_file())
+        self.assertFalse(root_note.exists(), "Directory contents escaped to the share root")
+        self.assertEqual(nested.read_bytes(), note.read_bytes())
+
+        def root_file_visible(name):
+            listing = self.run_cli(*peer, "list")
+            return any(line.split("\t", 1)[0] in (name, repr(name))
+                       for line in listing.splitlines())
+
+        # A same-named root file is unrelated to the default directory: neither
+        # an ordinary publish nor an explicit --replace may clobber it.
+        sentinel = b"unrelated root-level file"
+        write(daemon, note.name, sentinel)
+        wait_for("unrelated root file indexed", 15, lambda: root_file_visible(note.name))
+        other = self.root / "other-docs"
+        other.mkdir()
+        (other / note.name).write_bytes(b"independent directory")
+        self.run_cli(*peer, "publish", other)
+        other_remote = daemon.share / other.name / note.name
+        wait_for("independent directory despite root name", 15,
+                 lambda: other_remote.is_file() and other_remote.read_bytes() == b"independent directory")
+        self.assertEqual(root_note.read_bytes(), sentinel)
+        note.write_bytes(b"updated directory content")
+        refused = subprocess.run(cli_invocation(self.command, *map(str, (
+            *peer, "publish", source))), cwd=self.root, capture_output=True, text=True, timeout=40)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(nested.read_bytes(), b"original directory content")
+        self.assertEqual(root_note.read_bytes(), sentinel)
+
+        self.run_cli(*peer, "publish", source, "--replace")
+        wait_for("replacement in the directory", 15,
+                 lambda: nested.is_file() and nested.read_bytes() == note.read_bytes())
+        self.assertEqual(root_note.read_bytes(), sentinel)
+
+        # An empty directory is still a directory publication. Explicit
+        # destination overrides and standalone file defaults remain unchanged.
+        empty = self.root / "empty-dir"
+        empty.mkdir()
+        self.run_cli(*peer, "publish", empty)
+        wait_for("empty directory publication", 15, (daemon.share / empty.name).is_dir)
+        self.assertEqual(list((daemon.share / empty.name).iterdir()), [])
+        self.run_cli(*peer, "publish", source, "--remote-path", "explicit/renamed")
+        explicit = daemon.share / "explicit" / "renamed" / note.name
+        wait_for("explicit directory destination", 15,
+                 lambda: explicit.is_file() and explicit.read_bytes() == note.read_bytes())
+        self.assertFalse((explicit.parent / source.name).exists())
+        standalone = self.root / "standalone.dat"
+        standalone.write_bytes(b"standalone file")
+        self.run_cli(*peer, "publish", standalone)
+        remote = daemon.share / standalone.name
+        wait_for("standalone default destination", 15,
+                 lambda: remote.is_file() and remote.read_bytes() == standalone.read_bytes())
+
+        # Even --replace must reject a directory destination occupied by a
+        # regular file instead of dropping its children into the share root.
+        collision = self.root / "collision"
+        collision.mkdir()
+        (collision / "child.txt").write_bytes(b"must not be published")
+        write(daemon, collision.name, sentinel)
+        wait_for("conflicting file indexed", 15, lambda: root_file_visible(collision.name))
+        refused = subprocess.run(cli_invocation(self.command, *map(str, (
+            *peer, "publish", collision, "--replace"))), cwd=self.root,
+            capture_output=True, text=True, timeout=40)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual((daemon.share / collision.name).read_bytes(), sentinel)
+        self.assertFalse((daemon.share / "child.txt").exists())
+        self.assertEqual(root_note.read_bytes(), sentinel)
+
+    @requires_version("v2", feature="sync")
     def test_direct_cli_generates_and_preserves_peer_id_file(self):
         daemon = self.start_node("cli-peer-id", command=self.peer_command)
         owner = daemon.add("ab")
@@ -187,6 +274,86 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertFalse((pulled / uploaded).exists())
         self.assertEqual((pulled / name).read_bytes(), fixture)
 
+
+    @requires_version("v2", feature="metadata")
+    def test_cli_publish_directory_preserves_only_selected_extended_attributes(self):
+        daemon = self.start_node("cli-attributes", command=self.peer_command)
+        owner = daemon.add("ab")
+        # The receiver accepts all user attributes, so absence of an unlisted
+        # source attribute proves the publisher applied its own StreamsList.
+        # Register the empty directory first (also required by original peers),
+        # then prove the receiver has indexed the policy before publishing.
+        (daemon.share / ".sync").mkdir(exist_ok=True)
+        rules = daemon.share / ".sync" / "StreamsList"
+        rules.write_text("user.*\n")
+        policy_probe = daemon.share / "receiver-policy-probe.txt"
+        policy_probe.write_bytes(b"receiver policy readiness")
+        setxattr(policy_probe, "user.policy-probe", b"receiver policy active")
+        source = self.root / "docs"
+        (source / ".sync").mkdir(parents=True)
+        (source / ".sync" / "StreamsList").write_text(
+            "user.selected*\n!user.selected-excluded\n"
+        )
+        (source / "nested").mkdir()
+        note = source / "nested" / "note.txt"
+        note.write_bytes(b"file with attributes")
+        setxattr(note, "user.selected", b"exact\x00attribute\xff")
+        setxattr(note, "user.selected-excluded", b"excluded")
+        setxattr(note, "user.private", b"unlisted")
+        setxattr(note, "user.selected-empty", b"")
+        (source / "alias").symlink_to("nested/note.txt")
+        # Also make a rules file adjacent to the single-file source so the
+        # standalone publish cannot accidentally inherit the directory policy.
+        (note.parent / ".sync").mkdir()
+        (note.parent / ".sync" / "StreamsList").write_text("user.*\n")
+        key_file = self.root / "cli-attributes.key"
+        key_file.write_text(owner["key"])
+        key_file.chmod(0o600)
+        peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+        daemon.control("share_rescan", id=owner["id"])
+        wait_for("receiver StreamsList policy to be indexed", 15,
+                 lambda: "receiver-policy-probe.txt/user.policy-probe" in self.run_cli(*peer, "list", "--all"))
+        self.assertEqual(rules.read_text(), "user.*\n")
+        self.run_cli(*peer, "publish", source, "--remote-path", "attrs")
+        received = daemon.share / "attrs" / "nested" / "note.txt"
+        wait_for("published file bytes", 15,
+                 lambda: received.is_file() and received.read_bytes() == note.read_bytes())
+        wait_for("selected attribute", 15,
+                 lambda: "user.selected" in listxattr(received))
+        self.assertEqual(getxattr(received, "user.selected"), b"exact\x00attribute\xff")
+        self.assertNotIn("user.selected-excluded", listxattr(received))
+        self.assertNotIn("user.private", listxattr(received))
+        self.assertNotIn("user.selected-empty", listxattr(received))
+        self.assertFalse((daemon.share / "attrs" / ".sync").exists())
+        self.assertFalse((received.parent / ".sync").exists())
+        alias = daemon.share / "attrs" / "alias"
+        wait_for("published relative symlink", 15, alias.is_symlink)
+        self.assertEqual(str(alias.readlink()), "nested/note.txt")
+        listing = self.run_cli(*peer, "list", "--all")
+        self.assertIn("attrs/nested/note.txt/user.selected", listing)
+        self.assertNotIn("attrs/alias/user.selected", listing)
+        self.assertNotIn("user.selected-excluded", listing)
+        self.assertNotIn("user.private", listing)
+        self.assertNotIn("user.selected-empty", listing)
+
+        # Explicit replacement publishes a newer attribute version even when
+        # the parent file's content is unchanged.
+        setxattr(note, "user.selected", b"updated attribute")
+        self.run_cli(*peer, "publish", source, "--remote-path", "attrs", "--replace")
+        wait_for("updated selected attribute", 15,
+                 lambda: received.is_file() and "user.selected" in listxattr(received)
+                 and getxattr(received, "user.selected") == b"updated attribute")
+        self.assertEqual(received.read_bytes(), note.read_bytes())
+
+        # Direct single-file publication does not implicitly adopt a directory
+        # StreamsList, matching the Python command's explicit semantics.
+        self.run_cli(*peer, "publish", note, "--remote-path", "plain.txt")
+        plain = daemon.share / "plain.txt"
+        wait_for("single-file publication", 15,
+                 lambda: plain.is_file() and plain.read_bytes() == note.read_bytes())
+        self.assertNotIn("user.selected", listxattr(plain))
+        self.assertEqual(policy_probe.read_bytes(), b"receiver policy readiness")
+        self.assertEqual(getxattr(policy_probe, "user.policy-probe"), b"receiver policy active")
 
     @requires_version("v2", feature="sync")
     def test_cli_publish_never_transfers_managed_placeholders(self):

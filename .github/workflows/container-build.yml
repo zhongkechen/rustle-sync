@@ -11,6 +11,10 @@ permissions:
   contents: read
 
 jobs:
+  release-gate:
+    if: github.event_name == 'release'
+    uses: ./.github/workflows/release-gate.yml
+
   build:
     name: Build and test linux/${{ matrix.arch }}
     if: github.event_name == 'pull_request' || github.event_name == 'release' || github.ref == 'refs/heads/master'
@@ -29,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Build and smoke-test the native image
         shell: bash
@@ -62,8 +67,11 @@ jobs:
 
   publish:
     name: Publish the multi-platform image to GHCR
-    if: github.event_name == 'release' || (github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
-    needs: build
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' &&
+          ((github.event_name == 'release' && needs.release-gate.result == 'success') ||
+           (github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release-gate.result == 'skipped')) }}
+    needs: [build, release-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -89,11 +97,6 @@ jobs:
           image="ghcr.io/${repo}-$IMPLEMENTATION"
           tag=master
           if [[ $GITHUB_EVENT_NAME == release ]]; then
-            if [[ $GITHUB_REF != "refs/tags/$RELEASE_TAG" || ${#RELEASE_TAG} -gt 128 ||
-                  ! $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-              echo '::error::Expected a release tag such as v1.2.3 or v1.2.3-alpha.1.'
-              exit 1
-            fi
             tag="$RELEASE_TAG"
           fi
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin

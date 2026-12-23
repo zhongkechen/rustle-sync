@@ -3,11 +3,15 @@
 """LAN, Tracker and DHT discovery workflows."""
 
 import hashlib
+from ipaddress import IPv6Address
 import base64
 import ssl
 import time
 import json
 import socket
+import socketserver
+import struct
+from threading import Event, Lock, Thread
 import sys
 
 from client_adapters import HTTP, LOOPBACK, allocate_lan_port
@@ -22,6 +26,8 @@ from lan_handshake_peer import run_listener
 
 
 class DiscoveryTests(DaemonTestCase):
+    port_pairs = 4
+
     def check_advanced_discovery(self, owner, member, *, tracker):
         prefs = {"searchlan": not tracker, "usetracker": tracker}
         owner_id = owner.control("advanced_create", path=str(owner.share), **prefs)["id"]
@@ -111,16 +117,67 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_peer_on_ipv6_loopback(self):
-        lan_port = allocate_lan_port(self.command, self.peer_cli_command, host="::1")
-        config = {"lan_discovery": True, "lan_discovery_mode": 1, "bind_interface": "lo", "lan_port": lan_port}
-        sender = self.start_node("ip6-python", command=self.peer_cli_command, listen_host="::1", **config)
-        receiver = self.start_node("ip6-target", listen_host="::1", **config)
-        content = b"learned via IPv6 only"
-        folder = sender.control("share_create", path=str(sender.share), version=2, searchlan=True)
-        (sender.share / "ip6.txt").write_bytes(content)
-        receiver.http("POST", "folders", {"path": str(receiver.share), "force": True, "secret": folder["rosecret"], "searchlan": True})
-        received = receiver.share / "ip6.txt"
-        wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=20)
+        prefs = {"searchlan": True, "searchdht": False, "usetracker": False, "relay": False}
+        for reverse in (False, True):
+            with self.subTest(receiver_first=reverse):
+                lan_port = allocate_lan_port(self.command, self.peer_cli_command, host="::1")
+                config = {"lan_discovery": True, "lan_discovery_mode": 1,
+                          "bind_interface": "lo", "lan_port": lan_port,
+                          "enable_dht": False, "enable_utp": False,
+                          "tunnel_protocols": ["tcp"]}
+                sender = self.make_node(f"ip6-source-{int(reverse)}", command=self.peer_cli_command,
+                                        listen_host="::1", **config)
+                receiver = self.make_node(f"ip6-target-{int(reverse)}", listen_host="::1", **config)
+                try:
+                    for node in ((receiver, sender) if reverse else (sender, receiver)):
+                        node.start(10)
+                    content = b"learned via IPv6 only"
+                    folder = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+                    (sender.share / "ip6.txt").write_bytes(content)
+                    joined = receiver.http("POST", "folders", {
+                        "path": str(receiver.share), "force": True, "secret": folder["rosecret"], **prefs,
+                    })
+                    route = f"folders/{joined['id']}"
+                    self.assertEqual(receiver.http("GET", route + "/knownhosts")["knownhosts"], [])
+                    received = receiver.share / "ip6.txt"
+
+                    def ipv6_session():
+                        for peer in receiver.http("GET", route + "/peers")["peers"]:
+                            if not peer.get("online") or peer.get("transport") != "tcp" or peer.get("discovered"):
+                                continue
+                            address = peer.get("address") or ""
+                            host, port = address, None
+                            if address.startswith("["):
+                                host, sep, port = address[1:].partition("]:")
+                                if not sep or not port.isdecimal():
+                                    continue
+                            try:
+                                parsed = IPv6Address(host)
+                            except ValueError:
+                                continue
+                            if parsed.ipv4_mapped is None:
+                                direction = ("target initiated" if port == str(sender.peer_port)
+                                             else "peer initiated" if port else "not reported")
+                                return direction
+                        return None
+
+                    direction = None
+
+                    def complete():
+                        nonlocal direction
+                        if not received.is_file() or received.read_bytes() != content:
+                            return False
+                        direction = ipv6_session()
+                        return direction is not None
+
+                    wait_for("exact file and authenticated IPv6 LAN-discovered TCP peer", 20, complete)
+                    self.assertEqual(receiver.http("GET", route + "/knownhosts")["knownhosts"], [])
+                    progress(f"IPv6 LAN-only evidence: receiver_first={reverse}; TCP IPv6; "
+                             f"connection direction={direction}; exact bytes; "
+                             "multicast vs loopback fallback is not inferred from TCP")
+                finally:
+                    receiver.stop()
+                    sender.stop()
 
     @requires_version("v2", feature="transport")
     def test_daemon_syncs_peer_over_utp_only(self):
@@ -443,6 +500,102 @@ class DiscoveryTests(DaemonTestCase):
                 finally:
                     target.stop()
         self.assertNotIn("rustle_sync", sys.modules, "runner imported implementation")
+
+    @requires_version("v2", feature="discovery")
+    def test_default_tracker_queries_all_endpoints_and_uses_compact_external_address(self):
+        # Two independent Tracker shards, with a real source registered only
+        # on the second shard. Its response deliberately contains only p/a,
+        # not la, tcp_list or lp. Neither peer can discover the other elsewhere.
+        # Generate one disposable A/B fixture before any peer announces, so
+        # the tracker knows the expected wire share ID independently of the peer.
+        key = exchange({"operation": "generate"})
+        expected_share = bytes.fromhex(key["share"])
+        queried = [Event(), Event()]
+        lock = Lock()
+        registrations = {}
+
+        def source_registered():
+            with lock:
+                return expected_share in registrations
+
+        class TrackerHandler(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(5)
+                with self.request.makefile("rb") as stream:
+                    try:
+                        while header := stream.read(4):
+                            size = struct.unpack("!I", header)[0]
+                            if not size:
+                                continue
+                            if size > 8192:
+                                return
+                            request = decode(stream.read(size))
+                            if request.get(b"m") != b"get_peers":
+                                return
+                            share, peer_id = request[b"share"], request[b"peer"]
+                            peers = []
+                            with lock:
+                                # An unrelated service share cannot register the source.
+                                if (self.server.shard == 1 and share == expected_share
+                                        and share not in registrations):
+                                    registrations[share] = peer_id
+                                if (share == expected_share and share in registrations
+                                        and registrations[share] != peer_id):
+                                    if self.server.shard == 1:
+                                        peers = [{b"p": registrations[share],
+                                                  b"a": socket.inet_aton(LOOPBACK) +
+                                                  struct.pack("!H", sender.peer_port)}]
+                                    queried[self.server.shard].set()
+                            body = encode({b"m": b"peers", b"share": share, b"peers": peers})
+                            self.request.sendall(struct.pack("!I", len(body)) + body)
+                    except (OSError, EOFError):
+                        return
+
+        servers = []
+        for shard in range(2):
+            server = socketserver.ThreadingTCPServer((LOOPBACK, 0), TrackerHandler)
+            server.daemon_threads = True
+            server.shard = shard
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            servers.append(server)
+        endpoints = [{"addr": f"{LOOPBACK}:{s.server_address[1]}"} for s in servers]
+        # A running peer can advertise another share first. Simulate that
+        # ordering on the same shard without querying any peer internals.
+        unrelated = encode({b"m": b"get_peers", b"pv": 2,
+                            b"share": b"unrelated-share-0001", b"peer": b"unrelated-peer-00001"})
+        with socket.create_connection(servers[1].server_address, timeout=5) as probe:
+            probe.sendall(struct.pack("!I", len(unrelated)) + unrelated)
+            with probe.makefile("rb") as stream:
+                size = struct.unpack("!I", stream.read(4))[0]
+                self.assertEqual(decode(stream.read(size))[b"peers"], [])
+        # The source has one explicitly configured shard. The target reads
+        # the full sync.conf, rather than injecting known hosts into either daemon.
+        all_conf = self.root / "all-sync.conf"
+        all_conf.write_text(json.dumps({"trackers": endpoints}))
+        common = {"lan_discovery": False, "enable_dht": False,
+                  "enable_utp": False, "tunnel_protocols": ["tcp"],
+                  "tracker_refresh_interval": 1.0}
+        prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
+        sender = self.start_node("shard-source", command=self.peer_command,
+                                 folder_config={"trackers": endpoints[1:]}, **common)
+        sender.control("share_join", path=str(sender.share), secret=key["write_key"], **prefs)
+        payload = b"file from second independent Tracker shard"
+        (sender.share / "shard.txt").write_bytes(payload)
+        wait_for("source registered the expected share on the second shard", 15, source_registered)
+        receiver = self.start_node("shard-target", sync_conf_url=str(all_conf),
+                                   tracker_protocols=["tcp"], **common)
+        joined = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": key["read_key"], **prefs,
+        })
+        self.assertEqual(receiver.http("GET", f"folders/{joined['id']}/knownhosts")["knownhosts"], [])
+        wait_for("default Tracker registered with both shards", 15,
+                 lambda: all(event.is_set() for event in queried))
+        received = receiver.share / "shard.txt"
+        wait_for("exact bytes via compact external address only", 15,
+                 lambda: received.is_file() and received.read_bytes() == payload)
 
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker(self):
