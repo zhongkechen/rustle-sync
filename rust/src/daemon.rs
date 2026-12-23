@@ -215,6 +215,7 @@ struct StartupFolder {
 
 #[derive(Clone, Default, Deserialize)]
 struct WebUi {
+    context: Option<String>,
     listen: Option<String>,
     api_key: Option<String>,
     login: Option<String>,

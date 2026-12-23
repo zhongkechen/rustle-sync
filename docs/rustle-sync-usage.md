@@ -113,6 +113,8 @@ CPU usage measures the daemon process. Disk occupancy refers to the filesystem c
 
 The legacy `/gui/` session also supports `history`, `events`, `getnotifications`, `deletenotification` and `getlog`. This is a subset of the legacy management actions. The legacy `getstatuses` action returns `value.speed.downspeed` and `value.speed.upspeed` as nonnegative integer content bytes per second, estimated from the four latest 250 ms intervals across peer file transfers. Idle directions return zero after one second without content transfer; metadata, heartbeats and configured rate limits are not counted as transferred content.
 
+The legacy actions `getwebuicontext`, `getappinfo` and `getsysteminfo` require the same authenticated session. `getwebuicontext` returns the top-level `context` string, defaulting to `"{}"`. Configure `webui.context` as JSON text (a string, not a JSON object); the server returns it unchanged on each startup. Do not include secrets in this client-visible context. `getappinfo` reports Rustle Sync branding, standalone application type and placeholder support. `getsysteminfo` returns the platform, hostname, effective OS username and the bundled UI language. Neither information response contains authentication settings or storage/share paths.
+
 ## Use the management API
 
 Creating a folder or generating a new key without choosing a format defaults to D/E/F. Use `version: 2` for A/B or `version: 4` for G/H. Joining with an existing key or link keeps its format. One-time file transfers still default to v4.

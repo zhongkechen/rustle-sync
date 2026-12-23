@@ -113,6 +113,8 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 
 旧 `/gui/` 会话也支持 `history`、`events`、`getnotifications`、`deletenotification` 和 `getlog`；这不是对旧管理接口的完整兼容承诺。 旧版 `getstatuses` 操作返回 `value.speed.downspeed` 和 `value.speed.upspeed`（以非负整数表示每秒传输的内容字节数），根据最近四个 250 毫秒区间内的对端文件传输量估算。某个方向连续一秒没有内容传输时返回零；不将元数据、心跳或配置的限速值计入已传输内容。
 
+旧版 `getwebuicontext`、`getappinfo` 和 `getsysteminfo` 操作同样要求经过认证的会话。`getwebuicontext` 返回顶层 `context` 字符串，默认值为 `"{}"`。将 `webui.context` 配置为 JSON 文本（字符串而非 JSON 对象）；服务端每次启动后原样返回该值。不要在此客户端可见的上下文中包含秘密。`getappinfo` 返回 Rustle Sync 品牌、独立应用类型及占位符支持情况。`getsysteminfo` 返回平台、主机名、有效操作系统用户名和内置界面语言。两个信息接口均不返回认证设置及存储或共享目录路径。
+
 ## 使用管理 API
 
 新建共享或生成新密钥时，不指定格式默认为 D/E/F。用 `version: 2` 指定 A/B，用 `version: 4` 指定 G/H。通过现有密钥或链接加入时沿用原格式。一次性文件发送仍默认 v4。
