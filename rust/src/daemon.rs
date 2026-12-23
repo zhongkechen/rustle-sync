@@ -2812,7 +2812,11 @@ pub fn serve(options: Options) -> Result<()> {
         (Some(_), None) => true,
         (None, _) => false,
     };
-    sqlite_store::SqliteStore::initialize(&storage, None)?;
+    // Hold a connection under the volume lock for the daemon lifetime.
+    // Otherwise short-lived worker connections checkpoint the WAL on every
+    // last close, turning small-file commits back into synchronous rewrites.
+    let _store = sqlite_store::SqliteStore::initialize(&storage, None)?;
+    _store.enable_wal()?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
         ensure!(
