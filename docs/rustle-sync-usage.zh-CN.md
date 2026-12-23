@@ -38,6 +38,8 @@
 | 列出待审批请求 | `GET /advanced/{id}/requests` | 在 `requests` 中返回请求 ID |
 | 批准、拒绝或调整成员权限 | `POST /advanced/{id}/members` | `member` 为成员 ID。`action` 取 `approve`、`deny`、`role` 或 `revoke`。审批和改权需给出 `role`，取 `read` 或 `write` |
 
+完成认证的旧版 `/gui/?action=...` 会话可通过 `getpendingrequests` 列出本机拥有的所有高级共享中的待审批请求。每行的 `id` 为本机共享 ID，`user_identity.fingerprint` 为申请人的成员 ID，`user_identity.username` 为申请人名称。将这两个 ID 分别作为 `setrequeststatus` 的 `folderid` 和 `fingerprint`；`status=1` 表示拒绝，`2` 为授权只读，`3` 为授权读写。对于已获批成员，`setuserpermission` 接受 `folderid`、`userid`（成员 ID）和 `access=1/2/3`，分别表示撤销、授予只读或授予读写权限。上述操作与 REST API 使用同一持久化状态和权限检查。Rustle 的申请记录没有请求权限级别，所有者需要明确选择。上述接口不支持转移所有权和旧版邀请生成、加入操作；请继续通过前述 REST 接口创建和加入邀请。
+
 与 Resilio Sync 3.1.3 互操作时，在两端将对方的 TCP 同步地址加入已知主机。如果对方获批后仍显示待审批，保留现有状态并重启客户端，让它重新连接并取得访问证书。共享身份和授权保存在守护进程状态中。参见 [E2E 适配指南](development.zh-CN.md#高级共享成员操作)。
 
 到期或撤销的邀请不能再用于加入。升级后，不带到期时间的旧邀请，以及开发版本中没有管理 ID 的邀请，都需要重新生成。邀请链接格式不变。已获批成员无需重新加入。 每个共享最多保留 256 个有效邀请和 256 条待审批请求，成员表最多保存 4,096 个身份。

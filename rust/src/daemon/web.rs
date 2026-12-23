@@ -606,6 +606,26 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
             }
             result
         }
+        "getpendingrequests" => node.legacy_pending_requests()?,
+        "setrequeststatus" | "setuserpermission" => {
+            let pending = action == "setrequeststatus";
+            let level = fields.get(if pending { "status" } else { "access" })
+                .context("missing advanced access level")?.as_str();
+            let (change, role) = match (pending, level) {
+                (true, "1") => ("deny", None),
+                (false, "1") => ("revoke", None),
+                (true, "2") => ("approve", Some("read")),
+                (true, "3") => ("approve", Some("write")),
+                (false, "2") => ("role", Some("read")),
+                (false, "3") => ("role", Some("write")),
+                _ => anyhow::bail!("unsupported advanced access level"),
+            };
+            let folder = fields.get("folderid").context("missing advanced folder ID")?;
+            let member = fields.get(if pending { "fingerprint" } else { "userid" })
+                .context("missing advanced member ID")?;
+            route(&Method::Post, &["advanced", folder, "members"],
+                json!({"member": member, "action": change, "role": role}))?
+        }
         "getmasterfolder" => route(&Method::Get, &["master"], json!({}))?,
         "setmfsecret" => {
             let mut input = preferences(fields);

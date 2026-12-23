@@ -480,14 +480,33 @@ class AdvancedShares:
             return {b"m": b"access", b"status": status, b"acl": entries,
                     b"root_cert": folder.key.enrollment.root, b"access_cert": access}
 
+    @staticmethod
+    def _pending_rows(state):
+        return [
+            {"id": user.hex(), "name": member[b"name"].decode("utf-8", "replace")}
+            for user, member in state[b"members"].items()
+            if b"access_cert" not in member and not member.get(b"denied")
+        ]
+
     def pending(self, fid):
         with self.node.lock:
             self._owner(fid)
-            return {"requests": [
-                {"id": user.hex(), "name": member[b"name"].decode("utf-8", "replace")}
-                for user, member in self.state[fid][b"members"].items()
-                if b"access_cert" not in member and not member.get(b"denied")
-            ]}
+            return {"requests": self._pending_rows(self.state[fid])}
+
+    def legacy_pending(self):
+        # Keep the folder ID and member ID in their distinct namespaces.
+        # The applicant does not specify a requested access level in the
+        # enrollment identity; the owner chooses an explicit level at approval.
+        with self.node.lock:
+            return [
+                {"id": fid, "user_identity": {
+                    "fingerprint": request["id"],
+                    "username": request["name"],
+                }}
+                for fid in sorted(self.state)
+                if self.state[fid][b"owner"]
+                for request in sorted(self._pending_rows(self.state[fid]), key=lambda request: request["id"])
+            ]
 
     def set_member(self, fid, member, action, role=None):
         user = bytes.fromhex(member)
