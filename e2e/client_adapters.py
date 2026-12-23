@@ -5,6 +5,7 @@ from contextlib import nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import socket
 import secrets
 import subprocess
@@ -117,13 +118,20 @@ class PeerAdapter:
     required_lan_port = None
 
     def __init__(self, role, root, peer_port, http_port, *,
-                 options=None, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK):
+                 options=None, api_key=None, config=None, serve_args=(), listen_host=LOOPBACK,
+                 share_basename="share"):
+        if (not isinstance(share_basename, str)
+                or not re.fullmatch(r"[^\W\d_][\w &-]{0,63}", share_basename)
+                or share_basename.endswith(" ")
+                or share_basename.lower() in {"state", "baseline", "share-data"}
+                or share_basename.lower().startswith("reference")):
+            raise ValueError("Expected an isolated fixture share basename")
         self.options = dict(options or {})
         self.role = role
         self.root = Path(root).resolve()
         self.peer_port = peer_port
         self._http_port = http_port
-        self.share = self.root / "share"
+        self.share = self.root / share_basename
         self._state = self.root / "state"
         self.log = self.root / "daemon.log"
         self.process = None

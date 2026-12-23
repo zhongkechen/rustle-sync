@@ -1,0 +1,8 @@
+# Use the same oldest supported glibc as the build. Recent Ubuntu base layers
+# may include OpenSSL for unrelated OS utilities; deliberately remove it from
+# this disposable test-only image, rather than accidentally testing with it.
+FROM ubuntu:22.04
+RUN if dpkg-query -W -f='${db:Status-Status}' libssl3 2>/dev/null | grep -qx installed; then \
+        dpkg --purge --force-depends libssl3; \
+    fi
+USER 65532:65532

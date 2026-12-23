@@ -20,8 +20,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::crypto::{random, read_path, sha1, ShareKey};
-use crate::folder::{display_path, visible_name, ArchiveDestinationExcluded, Folder, Preferences};
+use crate::crypto::{random, read_path, sha1, RelativePath, ShareKey};
+use crate::folder::{visible_name, ArchiveDestinationExcluded, Folder, Preferences};
 use crate::lan::Lan;
 use crate::peer::Session;
 use crate::rate::Rates;
@@ -67,6 +67,15 @@ fn rescan_interval(option: Option<f64>, configured: Option<f64>) -> Result<Durat
 
 fn sync_interval(rescan: Duration) -> Duration {
     rescan.min(MAX_SYNC_INTERVAL)
+}
+
+fn dht_refresh_interval(configured: Option<f64>) -> Result<Duration> {
+    let seconds = configured.unwrap_or(180.0);
+    ensure!(
+        (0.1..=86400.0).contains(&seconds),
+        "invalid DHT refresh interval"
+    );
+    Ok(Duration::from_secs_f64(seconds))
 }
 
 extern "C" fn stop_signal(_signal: libc::c_int) {
@@ -525,6 +534,7 @@ impl Node {
                 prefs,
                 posix_fs_acl_mode,
             )?;
+            folder.revalidate_staged_pieces()?;
             folders.insert(id.clone(), Arc::new(folder));
         }
         let effective = persisted.settings.get_or_insert(settings);
@@ -1100,7 +1110,9 @@ impl Node {
                                 self.diagnostics.clear_folder(id);
                             }
                         }
-                        self.log(scan.and_then(|_| folder.finish_cached()));
+                        self.log(scan.and_then(|_| {
+                            folder.finish_cached(|| self.rates.download_commit(&self.paused))
+                        }));
                         if expire && !suspect_root {
                             self.log(folder.expire_archive(retention));
                         }
@@ -1790,7 +1802,7 @@ fn handle(request: Request, node: &Node, auth: &Management) {
         return;
     };
     if !auth.authorized(&request) {
-        web::unauthorized(request);
+        web::unauthorized(request, auth.has_basic());
         return;
     }
     let mut body = Vec::new();
@@ -2327,7 +2339,19 @@ fn folder_request(
             serde_json::to_value(&folder.prefs)?
         };
         let old = registered.folders.get(id);
-        let current = transition_mount(node, old, &next.folders[id], key, || node.persist(&next))?;
+        let replacement = &next.folders[id];
+        // Persist selection before publishing the selective preference: existing
+        // regular files keep their selected status across a daemon restart.
+        if let Some(old) = old.filter(|old| {
+            !details.prefs.selective
+                && replacement.prefs.selective
+                && !replacement.disconnected
+                && old.root == replacement.path
+                && body["clear"] == false
+        }) {
+            old.seed_selection_from_observations(&replacement.prefs)?;
+        }
+        let current = transition_mount(node, old, replacement, key, || node.persist(&next))?;
         let displaced = old
             .filter(|old| current.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new)))
             .cloned();
@@ -2434,8 +2458,18 @@ fn folder_request(
                     .get("download")
                     .and_then(Value::as_bool)
                     .context("download must be a boolean")?;
-                if !folder.select(id, download, body["remove"] == true)? {
+                let remove = body.get("remove").map_or(Ok(false), |flag| {
+                    flag.as_bool().context("remove must be a boolean")
+                })?;
+                ensure!(!remove || !download, "removal requires download=false");
+                if remove && !folder.key.can_write() {
+                    return Err(Forbidden.into());
+                }
+                if !folder.select(id, download, remove)? {
                     return Err(NotFound.into());
+                }
+                if remove {
+                    return Ok(json!({"id": id, "removed": true}));
                 }
             }
             let files = file_views(&folder)?;
@@ -2512,21 +2546,48 @@ fn file_views(folder: &Folder) -> Result<Vec<Value>> {
         let (path, row) = file_view(folder, &logical, progress)?;
         files.insert(path, row);
     }
-    Ok(files.into_values().collect())
+    let mut rows: Vec<_> = files.into_values().collect();
+    rows.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    Ok(rows)
+}
+
+// A visible path cannot contain a literal backslash. Escape each invalid
+// UTF-8 byte, preserving every valid Unicode character (including U+FFFD).
+// The display form is unambiguous, but the raw byte path remains the key.
+fn management_file_name(mut raw: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut display = String::new();
+    loop {
+        match std::str::from_utf8(raw) {
+            Ok(text) => {
+                display.push_str(text);
+                return display;
+            }
+            Err(error) => {
+                let (valid, invalid) = raw.split_at(error.valid_up_to());
+                display.push_str(std::str::from_utf8(valid).expect("valid UTF-8 prefix"));
+                let count = error.error_len().unwrap_or(invalid.len());
+                for byte in &invalid[..count] {
+                    write!(&mut display, "\\x{byte:02x}").expect("write to String");
+                }
+                raw = &invalid[count..];
+            }
+        }
+    }
 }
 
 fn file_view(
     folder: &Folder,
     logical: &crate::bencode::Value,
     progress: usize,
-) -> Result<(String, Value)> {
+) -> Result<(RelativePath, Value)> {
     let path = read_path(logical.field("path")?)?;
     let id = hex::encode(sha1(&[&path.join(&b'/')]));
-    let name = String::from_utf8_lossy(path.last().context("file has no name")?).into_owned();
+    let name = management_file_name(path.last().context("file has no name")?);
     let selected = folder.selected(&path);
-    let path = display_path(path);
+    let display = management_file_name(&path.join(&b'/'));
     let mut row = json!({
-        "id": id, "path": path, "name": name, "size": logical.number_or("size", 0)?,
+        "id": id, "path": display, "name": name, "size": logical.number_or("size", 0)?,
         "type": logical.num("type")?, "progress": progress, "selectedfordownload": selected,
     });
     if let Some(link) = logical.get("link") {
@@ -2750,6 +2811,7 @@ pub fn serve_with_storage_protection(
     let peer_endpoint = peer.local_addr()?;
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
+    let dht_interval = dht_refresh_interval(config.dht_refresh_interval)?;
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
@@ -2771,15 +2833,15 @@ pub fn serve_with_storage_protection(
             .flat_map(tracker::Endpoint::addresses)
             .map(str::to_owned),
     );
-    let shared_udp = config.dht_port.is_none() && utp.is_some();
+    // Compare with the actual uTP binding, which can differ from the TCP port.
+    let shared_udp = match (&utp, config.dht_port) {
+        (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
     sqlite_store::SqliteStore::initialize(&storage, None)?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
-        let seconds = config.dht_refresh_interval.unwrap_or(180.0);
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
-        ensure!(
-            (0.1..=86400.0).contains(&seconds),
-            "invalid DHT refresh interval"
-        );
         ensure!(
             timeout.is_finite() && timeout > 0.0 && timeout <= 86400.0,
             "invalid DHT query timeout"
@@ -2796,7 +2858,7 @@ pub fn serve_with_storage_protection(
                 socket,
                 random(),
                 &dht_bootstrap,
-                Duration::from_secs_f64(seconds),
+                dht_interval,
                 Duration::from_secs(600),
                 Duration::from_secs_f64(timeout),
             )?
@@ -2862,7 +2924,7 @@ pub fn serve_with_storage_protection(
         if config.enable_ipv6.unwrap_or(true) && peer_endpoint.is_ipv6() && lan_mode & 1 != 0 {
             lan.push((
                 true,
-                Lan::open_v6(config.lan_port, config.lan_group6, interface)?,
+                Lan::open_v6(config.lan_port, config.lan_group6, interface, node.verbose)?,
             ));
         }
     }
@@ -2921,7 +2983,7 @@ pub fn serve_with_storage_protection(
                 let service = if let Some(open) = initial.take() {
                     Ok(open)
                 } else if ipv6 {
-                    Lan::open_v6(port, group6, lan_bind.as_deref())
+                    Lan::open_v6(port, group6, lan_bind.as_deref(), discovery.verbose)
                 } else {
                     Lan::open(lan_mode, port, group, lan_bind.as_deref()).map(Some)
                 };
@@ -2935,6 +2997,7 @@ pub fn serve_with_storage_protection(
                             !discovery.stopping.load(Ordering::Acquire)
                                 && discovery.network_reloads.load(Ordering::Acquire) == generation
                         },
+                        discovery.verbose,
                     )),
                     Ok(None) => {}
                     Err(error) => discovery.log(Err(error)),
@@ -3151,6 +3214,20 @@ mod management_io_tests {
         assert_eq!(outbound_peer_limit(Some(16))?, 16);
         assert!(outbound_peer_limit(Some(0)).is_err());
         assert!(outbound_peer_limit(Some(17)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dht_refresh_defaults_to_three_minutes_and_accepts_fractional_seconds() -> Result<()> {
+        assert_eq!(dht_refresh_interval(None)?, Duration::from_secs(180));
+        assert_eq!(dht_refresh_interval(Some(0.1))?, Duration::from_millis(100));
+        assert_eq!(
+            dht_refresh_interval(Some(86400.0))?,
+            Duration::from_secs(86400)
+        );
+        for invalid in [0.09, 86401.0, f64::NAN, f64::INFINITY] {
+            assert!(dht_refresh_interval(Some(invalid)).is_err());
+        }
         Ok(())
     }
 

@@ -19,8 +19,8 @@ use url::form_urlencoded;
 
 use crate::crypto::{random, read_path, ShareKey};
 use crate::folder::{
-    display_path, now, open_share_file, stamp, visible_name, Folder, OpenDirectory, Preferences,
-    Stamp,
+    display_path, now, open_share_file, read_marker_file, stamp, visible_name, Folder,
+    OpenDirectory, Preferences, Stamp,
 };
 use crate::links;
 use crate::transfer::{content_hash, make_info};
@@ -556,7 +556,15 @@ impl Node {
         let mut seen = BTreeSet::new();
         for path in &job.from {
             let name = path.file_name().context("source path has no name")?;
+            ensure!(
+                visible_name(name.as_bytes()),
+                "source name is not eligible for transfer"
+            );
             let top_name = unique_name(&mut seen, name);
+            ensure!(
+                visible_name(top_name.as_bytes()),
+                "source name is not eligible for transfer"
+            );
             let target = scratch.path().join(&top_name);
             let mut files = Vec::new();
             stage_path(path, &target, scratch.path(), &mut files)?;
@@ -1205,14 +1213,17 @@ fn stage_path(
     root: &Path,
     files: &mut Vec<StoredSourceFile>,
 ) -> Result<()> {
+    let depth = target.strip_prefix(root)?.components().count();
     let status = fs::symlink_metadata(source)?;
     if status.is_dir() {
         fs::create_dir(target)?;
-        for child in fs::read_dir(source)? {
-            let child = child?;
-            let name = child.file_name();
-            if visible_name(name.as_bytes()) {
-                stage_path(&child.path(), &target.join(name), root, files)?;
+        if depth < 32 {
+            for child in fs::read_dir(source)? {
+                let child = child?;
+                let name = child.file_name();
+                if visible_name(name.as_bytes()) {
+                    stage_path(&child.path(), &target.join(name), root, files)?;
+                }
             }
         }
     } else if status.is_file() {
@@ -1228,6 +1239,14 @@ fn stage_path(
             stamp(&input.metadata()?) == before,
             "source changed before staging"
         );
+        let name = source.file_name().context("source path has no name")?;
+        if read_marker_file(&input, name.as_bytes()).is_some() {
+            ensure!(
+                depth != 1,
+                "Download the file before sending its placeholder"
+            );
+            return Ok(());
+        }
         let mut output = OpenOptions::new()
             .create_new(true)
             .write(true)

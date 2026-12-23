@@ -78,7 +78,7 @@ impl Management {
         self.config.api_key.as_deref().filter(|key| !key.is_empty())
     }
 
-    fn has_basic(&self) -> bool {
+    pub(super) fn has_basic(&self) -> bool {
         self.config.login.is_some()
     }
 
@@ -202,7 +202,7 @@ impl Management {
             if request.method() != &Method::Get {
                 reply(request, 405, json!("unsupported method"));
             } else if self.has_basic() && !self.basic(&request) {
-                unauthorized(request);
+                unauthorized(request, true);
             } else {
                 respond(
                     request,
@@ -232,7 +232,7 @@ impl Management {
             if authorized {
                 self.issue(request, legacy);
             } else {
-                unauthorized(request);
+                unauthorized(request, legacy || self.has_basic());
             }
             return None;
         }
@@ -332,7 +332,7 @@ impl Management {
 
     fn legacy(&self, mut request: Request, node: &Node) {
         if !self.basic(&request) {
-            unauthorized(request);
+            unauthorized(request, true);
             return;
         }
         let result = (|| {
@@ -397,14 +397,21 @@ impl Management {
     }
 }
 
-pub(super) fn unauthorized(request: Request) {
+pub(super) fn unauthorized(request: Request, basic: bool) {
+    // API-key-only REST clients use Bearer, not Basic. A Basic challenge
+    // would block dashboard fetch on Chromium's native login prompt.
+    let challenge = if basic {
+        "Basic realm=\"Rustle Sync\""
+    } else {
+        "Bearer realm=\"Rustle Sync\""
+    };
     let body = json!({"status": 401, "error": "Authentication required"}).to_string();
     respond(
         request,
         401,
         "application/json",
         body.into_bytes(),
-        &[("WWW-Authenticate", "Basic realm=\"Rustle Sync\"")],
+        &[("WWW-Authenticate", challenge)],
     );
 }
 

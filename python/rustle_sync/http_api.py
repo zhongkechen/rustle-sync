@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__ as VERSION
 from .archive import ARCHIVE, retention_days
 from .codec import sha
-from .daemon import ManagementError, endpoint, host_list
+from .daemon import ManagementError, endpoint, host_list, validate_default_sync_level, validate_share_file_ttl
 from .diagnostics import PREFERENCES, preferences
 from .protocol import StandardKey
 from .schedule import rate
@@ -68,6 +68,26 @@ def folder_view(folder):
         }
 
 
+def management_file_name(raw):
+    # Backslash cannot occur in an indexable path. Escape invalid UTF-8
+    # bytes only; leave valid Unicode (including U+FFFD) unchanged.
+    return "".join(
+        f"\\x{ord(char) - 0xdc00:02x}" if "\udc80" <= char <= "\udcff" else char
+        for char in raw.decode("utf-8", "surrogateescape")
+    )
+
+
+def raw_management_path(display):
+    # Restore the surrogate-escaped filesystem path for selective operations.
+    # Only high bytes have escapes; malformed/ASCII escapes remain invalid
+    # path components and are rejected by select_file.
+    raw = re.sub(r"\\x([89a-f][0-9a-f])",
+                 lambda match: chr(0xdc00 + int(match.group(1), 16)), display)
+    if "\\" in display and management_file_name(os.fsencode(raw)) != display:
+        raise ValueError("Invalid escaped file path")
+    return raw
+
+
 def file_views(folder):
     with folder.lock:
         files = []
@@ -80,7 +100,7 @@ def file_views(folder):
                 continue
             joined = b"/".join(disk_path)
             progress = min(99, len(cached.available()) * 100 // cached.count) if cached else (100 if record.stamp else 0)
-            row = {"id": sha(joined).hex(), "name": os.fsdecode(disk_path[-1]), "path": os.fsdecode(joined),
+            row = {"id": sha(joined).hex(), "name": management_file_name(disk_path[-1]), "path": management_file_name(joined),
                    "type": logical[b"type"], "size": logical.get(b"size", 0),
                    "selectedfordownload": folder.wanted(folder.config, disk_path),
                    "progress": progress}
@@ -306,9 +326,13 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def api_authorized(self, _params=None):
         return self.primary_authorized() or self.server.valid_session(None, self.bearer())
 
-    def unauthorized(self):
+    def unauthorized(self, *, basic=True):
+        # API-key-only clients can authenticate with Bearer, not Basic.
+        # A Basic challenge would open a browser login prompt before fetch
+        # can deliver the 401 to the dashboard's API-key form.
+        scheme = "Basic" if basic else "Bearer"
         self.respond(401, {"status": 401, "error": "Authentication required"},
-                     WWW_Authenticate='Basic realm="Rustle Sync"')
+                     WWW_Authenticate=f'{scheme} realm="Rustle Sync"')
 
     def issued(self, legacy):
         cookie, token = self.server.issue(legacy=legacy)
@@ -383,7 +407,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 # not an existing session token.
                 mint = path == ("token",) and self.command in ("GET", "POST")
                 if not (self.primary_authorized() if mint else self.api_authorized()):
-                    self.unauthorized()
+                    self.unauthorized(basic=self.basic_required())
                     return
                 if mint:
                     self.issued(legacy=False)
@@ -564,8 +588,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
             show_always = params["files_default_show_always"]
             if not isinstance(show_always, bool):
                 raise ValueError("show_always must be a boolean")
-        share_ttl = int(params["share_file_ttl"]) if "share_file_ttl" in params else None
-        default_sync = int(params["defaultsynclevel"]) if "defaultsynclevel" in params else None
+        # The setters validate these ranges too, but a multi-field request
+        # must be rejected before any earlier setting is saved or published.
+        share_ttl = validate_share_file_ttl(params["share_file_ttl"]) if "share_file_ttl" in params else None
+        default_sync = validate_default_sync_level(params["defaultsynclevel"]) if "defaultsynclevel" in params else None
         node = self.node
         with node.lock:
             if name is not None:
@@ -816,7 +842,7 @@ class ManagementHandler(BaseHTTPRequestHandler):
             node.set_selective(fid, flag(params["selectivesync"]), clear=flag(params.get("clearfoldercontents", False)))
             return value({"folderid": fid})
         if action == "setfilemode":
-            node.select_file(fid, params["path"], flag(params["selected"]),
+            node.select_file(fid, raw_management_path(params["path"]), flag(params["selected"]),
                              remove=flag(params.get("removefromall", False)))
             return value({"folderid": fid})
         raise ManagementError("Unknown management action", status=404)
@@ -1042,8 +1068,16 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 if file is None:
                     raise ManagementError("Unknown file", status=404)
                 if method != "GET":
-                    node.select_file(folder.config.id, file["path"], flag(params["download"]))
-                    file["selectedfordownload"] = flag(params["download"])
+                    remove = params.get("remove", False)
+                    if not isinstance(remove, bool):
+                        raise ValueError("remove must be a boolean")
+                    node.select_file(folder.config.id, raw_management_path(file["path"]),
+                                     flag(params["download"]), remove=remove)
+                    if remove:
+                        return {"id": file["id"], "removed": True}
+                    file = next((entry for entry in file_views(folder) if entry["id"] == path[3]), None)
+                    if file is None:
+                        raise ManagementError("Unknown file", status=404)
                 return file
         if endpoint_name == "activity" and len(path) == 3 and method == "GET":
             return folder_view(folder)

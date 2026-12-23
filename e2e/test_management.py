@@ -5,7 +5,9 @@
 import base64
 from contextlib import closing
 import json
+import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -16,6 +18,60 @@ from profiles import requires_version
 
 
 class ManagementTests(DaemonTestCase):
+    @requires_version("v2", feature="management")
+    def test_file_listing_preserves_distinct_byte_paths(self):
+        node = self.start_node("raw-file-list")
+        folder = node.root / "raw-files"
+        folder.mkdir()
+        # Fixed protocol IDs hash the original basename bytes, not the JSON
+        # display string. Exercise valid UTF-8 on every platform. On Linux
+        # additionally create both invalid UTF-8 basenames alongside U+FFFD
+        # to catch lossy decoding and identity collisions. macOS filesystems
+        # cannot be assumed to represent arbitrary invalid UTF-8 names.
+        files = [
+            ("a-\ufffd".encode(), "cc2514a55e60443395f4e0c3869fdc2dbca96027", "a-\ufffd", 3),
+            ("a-一".encode(), "82bf1ed480b0f31b52622d3e2e73671fcba284d0", "a-一", 4),
+            ("a-二".encode(), "9a802b7ceba6f12c544d26e593a2d185d8299b00", "a-二", 5),
+        ]
+        if sys.platform == "linux":
+            files.extend([
+                (b"a-\xfe", "5aaec1bcb5e1b2d0db804f17d50b7b90cf305680", r"a-\xfe", 1),
+                (b"a-\xff", "6556dfd3f33332a352452cd072e86612c69f6137", r"a-\xff", 2),
+            ])
+        expected = {file_id: size for _, file_id, _, size in files}
+        displayed = {file_id: display for _, file_id, display, _ in files}
+        for name, _, _, size in files:
+            # Exclusive creation prevents an aliased host path from hiding
+            # a collision in the fixture itself.
+            with open(os.fsencode(folder) + b"/" + name, "xb") as stream:
+                stream.write(bytes([size]) * size)
+        added = node.http("POST", "folders", {
+            "path": str(folder), "version": 2, "force": True,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })
+        endpoint = f"folders/{added['id']}/files"
+
+        def check():
+            self.assertTrue(wait_until(lambda: len(node.http("GET", endpoint)["files"])
+                                       == len(expected), timeout=10))
+            rows = node.http("GET", endpoint)["files"]
+            self.assertEqual({row["id"]: row["size"] for row in rows}, expected)
+            self.assertEqual(len({row["path"] for row in rows}), len(expected))
+            self.assertEqual(len({row["name"] for row in rows}), len(expected))
+            self.assertEqual({row["id"]: row["path"] for row in rows}, displayed)
+            self.assertEqual({row["id"]: row["name"] for row in rows}, displayed)
+            _, legacy = legacy_session(node)
+            code, result = legacy("getfileslist", folderid=added["id"], path="")
+            self.assertEqual(code, 200)
+            self.assertEqual({row["id"]: row["path"] for row in result["value"]["files"]}, displayed)
+            for row in rows:
+                self.assertEqual(node.http("GET", endpoint + "/" + row["id"]), row)
+                self.assertEqual(row["progress"], 100)
+        check()
+        node.stop()
+        node.start(10)
+        check()
+
     @requires_version("v2", feature="management")
     def test_new_peer_ids_use_standard_prefix_and_existing_identity_is_preserved(self):
         identities = set()
@@ -52,6 +108,57 @@ class ManagementTests(DaemonTestCase):
         node.start(10)
         self.assertEqual(node.http("GET", "client")["peerid"], old)
         self.assertEqual(persisted(), old)
+
+    @requires_version("v2", feature="management")
+    def test_rejected_client_settings_update_leaves_all_values_unchanged(self):
+        node = self.start_node("settings-validation")
+        initial = {"devicename": "Before", "defaultsynclevel": 2,
+                   "share_file_ttl": 3600, "dlrate": 256}
+        node.http("PATCH", "client/settings", initial)
+
+        def assert_settings(expected):
+            current = node.http("GET", "client/settings")
+            self.assertEqual({key: current[key] for key in expected}, expected)
+            _, legacy = legacy_session(node)
+            status, value = legacy("settings")
+            self.assertEqual(status, 200)
+            self.assertEqual({key: value["value"][key] for key in expected}, expected)
+
+        def patch_settings(legacy_api, values):
+            if legacy_api:
+                _, legacy = legacy_session(node)
+                status, result = legacy("setsettings", **values)
+                return status, result["value"] if status == 200 else None
+            try:
+                return 200, node.http("PATCH", "client/settings", values)
+            except AdapterHTTPError as exc:
+                return exc.status, None
+
+        for legacy_api in (False, True):
+            for invalid in ({"defaultsynclevel": 9}, {"share_file_ttl": 365 * 86400 + 1},
+                            {"share_file_ttl": -1}):
+                with self.subTest(legacy=legacy_api, invalid=invalid):
+                    # A valid multi-field prefix must not be applied when a
+                    # later field makes the complete request invalid.
+                    node.http("PATCH", "client/settings", initial)
+                    update = {"devicename": "Rejected", "defaultsynclevel": 1,
+                              "share_file_ttl": 7200, "dlrate": 512, **invalid}
+                    status, _ = patch_settings(legacy_api, update)
+                    self.assertEqual(status, 400)
+                    assert_settings(initial)
+                    node.stop()
+                    node.start(10)
+                    assert_settings(initial)
+
+            updated = {"devicename": "Accepted", "defaultsynclevel": 1,
+                       "share_file_ttl": 7200, "dlrate": 512}
+            status, result = patch_settings(legacy_api, updated)
+            self.assertEqual(status, 200)
+            self.assertEqual({key: result[key] for key in updated}, updated)
+            assert_settings(updated)
+            node.stop()
+            node.start(10)
+            assert_settings(updated)
 
     @requires_version("rustle", feature="management")
     def test_receive_directory_prompt_setting_is_shared_and_persistent(self):
@@ -195,6 +302,29 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(node.http("GET", f"folders/{fid}/prefs")["searchlan"])
 
     @requires_version("v2", feature="diagnostics")
+    def test_session_reports_and_resets_uncompressed_transfer(self):
+        sender = self.start_node("uncompressed-stats-source")
+        self.assertFalse(sender.http("GET", "client/settings")["tunnel_compress_stream"])
+        receiver = self.start_node("uncompressed-stats-target", command=self.peer_cli_command)
+        owned = sender.add("ab")
+        followed = receiver.add("ab", owned["read_key"])
+        content = b"repeatable uncompressed counter fixture\n" * 12000
+        (sender.share / "compressible.bin").write_bytes(content)
+        receiver.connect(followed["id"], sender)
+        path = receiver.share / "compressible.bin"
+        wait_until(lambda: path.is_file() and path.read_bytes() == content, timeout=20)
+        receiver.stop()
+        wait_until(lambda: sender.http("GET", "client/session")["completed_tunnels"] > 0, timeout=15)
+        counters = sender.http("GET", "client/session")
+        self.assertEqual(counters["compressed_tx_raw_bytes"], 0)
+        self.assertEqual(counters["compressed_tx_wire_bytes"], 0)
+        reset = sender.http("POST", "client/session/reset", {})
+        self.assertEqual(reset["completed_tunnels"], 0)
+        self.assertEqual(sender.http("GET", "client/session")["completed_tunnels"], 0)
+
+    # The assisting peer must accept compressed tunnel frames. The baseline
+    # still exercises the same diagnostics API with an uncompressed tunnel.
+    @requires_version("rustle", feature="diagnostics")
     def test_session_reports_and_resets_compressed_bytes(self):
         sender = self.start_node("compression-stats-source", tunnel_compress_stream=True,
                                  tunnel_compress_delay_size=2048, tunnel_compress_delay_time=15000)
@@ -331,7 +461,7 @@ class ManagementTests(DaemonTestCase):
     def test_m_key_discovers_linked_peer_and_folder(self):
         destination = self.root / "linked-folders"
         destination.mkdir()
-        owner = self.start_node("identity", command=self.peer_cli_command)
+        owner = self.start_node("identity", command=self.peer_cli_command, share_basename="Advertised")
         linked = self.start_node("linked", folders_storage_path=str(destination))
         master = owner.control("master_create", name="Linked identity", searchlan=False)
         linked.http("POST", "master", {"secret": master["secret"], "defaultsynclevel": 2,
@@ -545,7 +675,7 @@ class ManagementTests(DaemonTestCase):
 
     def check_remove_folder_from_my_devices(self, *, peer_owns):
         owner = self.start_node("m-owner", command=self.peer_cli_command if peer_owns else None,
-                                folder_rescan_interval=0.25)
+                                share_basename="Shared", folder_rescan_interval=0.25)
         member_storage = self.root / "member-folders"
         member_storage.mkdir()
         member = self.start_node("m-member", command=None if peer_owns else self.peer_cli_command,

@@ -169,6 +169,56 @@ class Folder:
         self.peers = {}
         self.peer_names = {}
         self.retired_peers = {}
+        self._peer_availability = {}
+
+    def availability_checkpoint(self, peer, root):
+        with self.lock:
+            checkpoint = self._peer_availability.get(peer)
+            if checkpoint is not None and checkpoint[0] == root:
+                return checkpoint[1:]
+            self._peer_availability.pop(peer, None)
+            return None, None
+
+    def remember_availability(self, peer, root, remote, settled):
+        with self.lock:
+            self._peer_availability.pop(peer, None)
+            if len(self._peer_availability) == 64:
+                del self._peer_availability[next(iter(self._peer_availability))]
+            self._peer_availability[peer] = (root, remote, settled)
+
+    def selective_idle(self, tree):
+        """A same-root checkpoint cannot hide a newly selected or missing file."""
+        with self.lock:
+            config = self.config
+            if not config.selective:
+                return False
+            if not config.selected:
+                return True
+
+            def candidates():
+                if self.key.enc_key is not None:
+                    # Preserve logical matching for encrypted remote paths.
+                    yield from tree.entries.items()
+                    return
+                prefixes = sorted(tuple(os.fsencode(name).split(b"/")) for name in config.selected)
+                covered = None
+                for prefix in prefixes:
+                    if covered is not None and prefix[:len(covered)] == covered:
+                        continue
+                    covered = prefix
+                    yield from tree.entries_under(prefix)
+
+            for path, entry in candidates():
+                main = entry[b"main"]
+                if main[b"state"] != 1 or not self.wanted(config, self.disk_path(path)):
+                    continue
+                if main[b"type"] in (1, 5) and entry.get(b"have", 0) < main.get(b"npieces", 0):
+                    return False
+                record = self.records.get(path)
+                if (record is None or record.stamp is None or self.present is None
+                        or self.present.get(path) != record.stamp):
+                    return False
+            return True
 
     def remember_peer_name(self, peer_id, raw):
         if not isinstance(raw, bytes) or len(raw) > 256 or peer_id == self.peer_id.hex():
@@ -511,7 +561,7 @@ class Folder:
             pass
         return None
 
-    def commit(self, changes):
+    def commit(self, changes, *, config=None):
         if changes:
             finished = []
             for path, record in changes.items():
@@ -520,7 +570,9 @@ class Folder:
                                            newer(record.entry, cached.entry, hash_fn=self.key.hash_fn) or
                                            record.stamp is not None and record.entry[b"sig"] == cached.entry[b"sig"]):
                     finished.append(path)
-            self.store.put_files(self.config.id, changes, finished=finished)
+            self.store.put_files(self.config.id, changes, finished=finished, config=config)
+            if config is not None:
+                self.config = config
             self.records = {**self.records, **changes}
             for path in finished:
                 self.partials.pop(path).discard()
@@ -532,6 +584,74 @@ class Folder:
                         create_marker(root, path, self.marker_tag)
                     else:
                         self._remove_placeholder(root, wire_path)
+
+    def remove_selected_file(self, path, config):
+        # This is an explicit signed deletion, never a selective eviction.
+        # A complete observed file is required; do not infer a deletion from
+        # a placeholder, an unfinished download or an inaccessible mount.
+        root = Path(self.config.path)
+        identity = self.store.root_identity(self.config.id)
+        wire = self.wire_path(path)
+        previous = self.records.get(wire)
+        if (identity is None or root_identity(root) != identity
+                or not self.visible(path) or IgnoreRules.read(root).excludes(path)
+                or previous is None or previous.stamp is None
+                or wire in self.partials):
+            raise ValueError("Removal requires a complete observed file")
+        logical = self.logical_main(previous.entry[b"main"])
+        if logical[b"state"] != 1 or logical[b"type"] != 1:
+            raise ValueError("Removal requires a complete observed regular file")
+        with open_directory(root, path[:-1]) as parent:
+            def matches():
+                status = os.stat(path[-1], dir_fd=parent, follow_symlinks=False)
+                return stat.S_ISREG(status.st_mode) and file_fingerprint(status) == previous.stamp
+
+            if not matches():
+                raise ValueError("Selected file changed before removal")
+            main = self.local_version(path, None, previous, deletion=True)
+            if self.key.enc_key is not None:
+                main = encrypt_manifest_main(main, self.key.enc_key)
+            record = FileRecord(self.sign(main))
+            if self.config.deletetotrash:
+                self.archive_file(root, path, previous.stamp, "delete")
+            if root_identity(root) != identity or not matches():
+                raise ValueError("Selected file changed before removal")
+            # Match Rust's same-directory hidden eviction backup. Keep the
+            # original bytes until the signed record and selection are durable.
+            backup = f".rustle-sync-{secrets.token_hex(12)}.evicted"
+            os.rename(path[-1], backup, src_dir_fd=parent, dst_dir_fd=parent)
+            try:
+                staged = os.stat(backup, dir_fd=parent, follow_symlinks=False)
+                # Renaming may update ctime; every other file fingerprint
+                # field must still match the observed version.
+                if (not stat.S_ISREG(staged.st_mode)
+                        or file_fingerprint(staged)[:-1] != previous.stamp[:-1]
+                        or root_identity(root) != identity):
+                    raise ValueError("Selected file changed during removal")
+                os.fsync(parent)
+                self.commit({wire: record}, config=config)
+            except Exception:
+                if self.records.get(wire) is not record:
+                    # Never replace a file recreated concurrently. If restore
+                    # fails, leave the hidden backup intact for recovery.
+                    try:
+                        os.link(backup, path[-1], src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        os.unlink(backup, dir_fd=parent)
+                        os.fsync(parent)
+                    except OSError:
+                        log.warning("Unable to restore staged removal; backup retained")
+                    raise
+                # The database commit succeeded; a post-commit marker cleanup
+                # failure is not a rejected deletion.
+                log.warning("Post-commit removal cleanup failed")
+            try:
+                if file_fingerprint(os.stat(backup, dir_fd=parent, follow_symlinks=False)) != file_fingerprint(staged):
+                    log.warning("Staged file changed during removal; backup retained")
+                else:
+                    os.unlink(backup, dir_fd=parent)
+                    os.fsync(parent)
+            except OSError:
+                log.warning("Unable to clean up committed removal backup")
 
     def visible(self, path):
         if self.config.legacy_placeholders and any(part.endswith(SUFFIX) for part in path):

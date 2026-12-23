@@ -2,7 +2,7 @@
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex,
+    Mutex, RwLock, RwLockReadGuard,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,7 +52,7 @@ impl Rate {
     }
 
     pub(crate) fn wait(&self, bytes: usize, active: impl Fn() -> bool) -> Result<()> {
-        ensure!(self.enabled(), "transfer direction is paused");
+        ensure!(active() && self.enabled(), "transfer direction is paused");
         let mut reserved = self.reserved_until.lock().unwrap();
         let rate = self.bytes_per_second.load(Ordering::Relaxed);
         if rate != 0 && bytes != 0 {
@@ -72,6 +72,7 @@ impl Rate {
                 thread::sleep(delay.min(Duration::from_millis(100)));
             }
         }
+        ensure!(active() && self.enabled(), "transfer rate wait interrupted");
         Ok(())
     }
 }
@@ -79,6 +80,9 @@ impl Rate {
 pub(crate) struct Rates {
     pub(crate) download: Rate,
     pub(crate) upload: Rate,
+    // Only local durable download commits take a shared guard; no socket
+    // read, rate wait, data assembly or file fsync before commit holds it.
+    download_commits: RwLock<()>,
 }
 
 impl Rates {
@@ -86,6 +90,76 @@ impl Rates {
         Ok(Self {
             download: Rate::new(download)?,
             upload: Rate::new(upload)?,
+            download_commits: RwLock::new(()),
         })
+    }
+
+    /// Serialize pause acknowledgement with publishing verified download
+    /// progress and installing a completed file. Existing commits may finish
+    /// before this returns; a later commit must see the new policy.
+    pub(crate) fn apply_policy(
+        &self,
+        paused: &AtomicBool,
+        manual: bool,
+        download: i64,
+        upload: i64,
+    ) {
+        let _commits = self.download_commits.write().unwrap();
+        self.download.update(download);
+        self.upload.update(upload);
+        paused.store(manual || download == 0 && upload == 0, Ordering::Release);
+    }
+
+    pub(crate) fn download_commit(&self, paused: &AtomicBool) -> Result<RwLockReadGuard<'_, ()>> {
+        let guard = self.download_commits.read().unwrap();
+        ensure!(
+            !paused.load(Ordering::Acquire) && self.download.enabled(),
+            "download commit interrupted"
+        );
+        Ok(guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn unlimited_rate_rechecks_interruption() -> Result<()> {
+        let rate = Rate::new(0)?;
+        assert!(rate.wait(1, || false).is_err());
+        assert!(rate.wait(1, || true).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn pause_acknowledgement_serializes_download_commits() -> Result<()> {
+        let rates = Arc::new(Rates::new(0, 0)?);
+        let paused = Arc::new(AtomicBool::new(false));
+        let guard = rates.download_commit(&paused)?;
+        let (starting, started) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let worker_rates = rates.clone();
+        let worker_paused = paused.clone();
+        let worker = thread::spawn(move || {
+            starting.send(()).unwrap();
+            worker_rates.apply_policy(&worker_paused, true, -1, -1);
+            done.send(()).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The write guard must not report pause until the prior local commit
+        // has released its reader guard.
+        assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(!paused.load(Ordering::Acquire));
+        drop(guard);
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert!(rates.download_commit(&paused).is_err());
+        rates.apply_policy(&paused, false, 0, -1);
+        assert!(rates.download_commit(&paused).is_err());
+        rates.apply_policy(&paused, false, -1, -1);
+        assert!(rates.download_commit(&paused).is_ok());
+        Ok(())
     }
 }

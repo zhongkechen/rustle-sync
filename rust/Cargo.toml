@@ -4,7 +4,8 @@ version = "0.5.0-alpha.1"
 edition = "2021"
 license = "MPL-2.0"
 description = "Native Rustle Sync peer-to-peer synchronization daemon"
-homepage = "https://pypi.org/project/rustle-sync/"
+homepage = "https://github.com/zhongkechen/rustle-sync"
+repository = "https://github.com/zhongkechen/rustle-sync"
 readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets/**"]
 
@@ -44,3 +45,8 @@ tempfile = "3"
 ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 url = "2"
 zeroize = "1"
+
+# The debug E2E publisher verifies every signed manifest page. Optimize the
+# existing curve dependency so the same checks fit the bounded bulk case.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3

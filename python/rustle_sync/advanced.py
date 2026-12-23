@@ -526,6 +526,7 @@ class AdvancedKey:
 
     def wrap_tls(self, sock, *, server_side):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server_side else ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.check_hostname = False
         context.verify_mode = ssl.CERT_REQUIRED
         root = x509.load_der_x509_certificate(self.enrollment.root).public_bytes(serialization.Encoding.PEM)

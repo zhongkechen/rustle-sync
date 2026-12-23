@@ -11,7 +11,7 @@ from sync_scenarios import wait_for
 class LinkedDirectoryTests(DaemonTestCase):
     def setup_link(self, follower, base):
         follower.http("PATCH", "client/settings", {"folders_storage_path": str(base)})
-        owner = self.start_node("source", command=self.peer_command)
+        owner = self.start_node("source", command=self.peer_command, share_basename="Reports")
         identity = owner.control("master_create", name="Fixture devices", searchlan=False)
         follower.http("POST", "master", {
             "secret": identity["secret"],

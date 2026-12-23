@@ -28,6 +28,19 @@ class BulkPublishTests(DaemonTestCase):
         expected["tail.txt"] = b"only payload after the boundary\n"
         self._publish_and_check(expected)
 
+    @requires_version("v2", feature="sync")
+    def test_cli_bulk_publish_beyond_historical_offer_limit(self):
+        # Include the directory entry and more than 1,152 children so the
+        # target must publish beyond the historical 128-entry batch limit.
+        # The first entry is nonempty to exercise a substream while offers
+        # are pending; later batches have nonempty and empty files too.
+        expected = {
+            f"note-{index:04}.txt": f"Batch payload {index}\n".encode() if index % 64 == 0 else b""
+            for index in range(1_216)
+        }
+        expected["zz-final.txt"] = b"payload beyond the historical limit\n"
+        self._publish_and_check(expected)
+
     def _publish_and_check(self, expected):
         receiver = self.start_node("bulk-receiver", command=self.peer_cli_command)
         key = self.root / "publish.key"

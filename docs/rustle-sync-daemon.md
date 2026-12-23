@@ -12,6 +12,12 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 For writable shares, the daemon remembers the actual directory behind the configured path. If a drive is unmounted or a different directory appears at the same path, the daemon stops scanning that share instead of propagating deletions. Restore the original mount to resume. If you intentionally moved the data to a new directory or filesystem, verify the files there before disconnecting and reconnecting the share to the new root.
 
+## Standalone Linux binary and systemd
+
+Download the x86_64 or aarch64 `.tar.gz` and matching `.sha256` from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases). In the download directory run `sha256sum -c <archive>.sha256` followed by `tar -xzf <archive>` (substitute the actual filename). The bundled binary targets glibc 2.35+ and Linux 5.15+ (Ubuntu 22.04+, Debian 12+; not musl or glibc 2.34 on RHEL/Rocky 9). OpenSSL, SQLite and management assets are embedded.
+
+For long-running service deployment, the archive includes a [reference unit](../packaging/linux/rustle-sync.service). Install the verified executable at `/usr/local/bin/rustle-sync`, create the dedicated non-root user/group `rustle-sync`, and create `/etc/rustle-sync/config.json` readable by that account only and administrators (e.g. mode 0640). Use a writable dedicated `directory_root` such as `/srv/rustle-sync` outside home directories and grant only necessary access. The unit uses `StateDirectory=rustle-sync` and loopback management; configure the sync listener for remote peers if needed. Review and install the example at `/etc/systemd/system/rustle-sync.service`, then as administrator run `systemctl daemon-reload` and `systemctl enable --now rustle-sync.service`. Use `journalctl -u rustle-sync.service` for logs. See the [package instructions](../packaging/linux/README.md) for details.
+
 ## Startup configuration
 
 Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration. Replace the placeholder paths with directories you have permission to use:
@@ -58,6 +64,10 @@ Mapping excludes share roots, symlinks, internal service shares and ciphertext-o
 - **Same network:** Create a share on one node and join on the other with its key. Leave LAN discovery enabled, or add the reachable IP address and peer port under **Known hosts**. Do not enter the Web UI port as a peer port.
 - **Across networks:** If one peer is reachable, add its address directly. Otherwise, a [self-hosted Hub](rustle-sync-hub.md) can provide discovery and relay. Tracker and relay are opt-in; a Hub is not required for ordinary sync.
 - **Remote management:** Keep the Web UI on loopback. From your workstation, `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com` forwards the remote Web UI to your own `http://127.0.0.1:8888/gui/`.
+
+### Tunnel compression
+
+`tunnel_compress_stream` is a top-level JSON option, disabled by default. It enables sending compressed tunnel frames locally; peers do not negotiate support or automatically fall back to uncompressed frames. Leave it disabled when any peer cannot receive those frames, or when its capability is unknown. A peer without receive support can disconnect as soon as it receives a compressed frame. If that happens, set `"tunnel_compress_stream": false` on the Rustle Sync sender and restart it.
 
 ### Load a share at startup
 
