@@ -506,10 +506,17 @@ class DiscoveryTests(DaemonTestCase):
         # Two independent Tracker shards, with a real source registered only
         # on the second shard. Its response deliberately contains only p/a,
         # not la, tcp_list or lp. Neither peer can discover the other elsewhere.
+        # Generate one disposable A/B fixture before any peer announces, so
+        # the tracker knows the expected wire share ID independently of the peer.
+        key = exchange({"operation": "generate"})
+        expected_share = bytes.fromhex(key["share"])
         queried = [Event(), Event()]
-        source_ready = Event()
         lock = Lock()
         registrations = {}
+
+        def source_registered():
+            with lock:
+                return expected_share in registrations
 
         class TrackerHandler(socketserver.BaseRequestHandler):
             def handle(self):
@@ -528,15 +535,17 @@ class DiscoveryTests(DaemonTestCase):
                             share, peer_id = request[b"share"], request[b"peer"]
                             peers = []
                             with lock:
-                                if self.server.shard == 1 and not source_ready.is_set():
+                                # An unrelated service share cannot register the source.
+                                if (self.server.shard == 1 and share == expected_share
+                                        and share not in registrations):
                                     registrations[share] = peer_id
-                                    source_ready.set()
-                                elif registrations.get(share) != peer_id:
-                                    queried[self.server.shard].set()
-                                    if self.server.shard == 1 and share in registrations:
+                                if (share == expected_share and share in registrations
+                                        and registrations[share] != peer_id):
+                                    if self.server.shard == 1:
                                         peers = [{b"p": registrations[share],
                                                   b"a": socket.inet_aton(LOOPBACK) +
                                                   struct.pack("!H", sender.peer_port)}]
+                                    queried[self.server.shard].set()
                             body = encode({b"m": b"peers", b"share": share, b"peers": peers})
                             self.request.sendall(struct.pack("!I", len(body)) + body)
                     except (OSError, EOFError):
@@ -553,6 +562,15 @@ class DiscoveryTests(DaemonTestCase):
             self.addCleanup(server.shutdown)
             servers.append(server)
         endpoints = [{"addr": f"{LOOPBACK}:{s.server_address[1]}"} for s in servers]
+        # A running peer can advertise another share first. Simulate that
+        # ordering on the same shard without querying any peer internals.
+        unrelated = encode({b"m": b"get_peers", b"pv": 2,
+                            b"share": b"unrelated-share-0001", b"peer": b"unrelated-peer-00001"})
+        with socket.create_connection(servers[1].server_address, timeout=5) as probe:
+            probe.sendall(struct.pack("!I", len(unrelated)) + unrelated)
+            with probe.makefile("rb") as stream:
+                size = struct.unpack("!I", stream.read(4))[0]
+                self.assertEqual(decode(stream.read(size))[b"peers"], [])
         # The source has one explicitly configured shard. The target reads
         # the full sync.conf, rather than injecting known hosts into either daemon.
         all_conf = self.root / "all-sync.conf"
@@ -563,14 +581,14 @@ class DiscoveryTests(DaemonTestCase):
         prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
         sender = self.start_node("shard-source", command=self.peer_command,
                                  folder_config={"trackers": endpoints[1:]}, **common)
-        owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+        sender.control("share_join", path=str(sender.share), secret=key["write_key"], **prefs)
         payload = b"file from second independent Tracker shard"
         (sender.share / "shard.txt").write_bytes(payload)
-        wait_until(source_ready.is_set, timeout=15)
+        wait_for("source registered the expected share on the second shard", 15, source_registered)
         receiver = self.start_node("shard-target", sync_conf_url=str(all_conf),
                                    tracker_protocols=["tcp"], **common)
         joined = receiver.http("POST", "folders", {
-            "path": str(receiver.share), "secret": owner["rosecret"], **prefs,
+            "path": str(receiver.share), "secret": key["read_key"], **prefs,
         })
         self.assertEqual(receiver.http("GET", f"folders/{joined['id']}/knownhosts")["knownhosts"], [])
         wait_for("default Tracker registered with both shards", 15,
