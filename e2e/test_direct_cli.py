@@ -5,12 +5,12 @@
 import os
 import subprocess
 import sys
-from client_adapters import cli_invocation
+from client_adapters import LOOPBACK, cli_invocation
 from hashlib import shake_256
 
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for
+from sync_scenarios import wait_for, write
 
 
 class DirectCliTests(DaemonTestCase):
@@ -105,3 +105,134 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         wait_for("remote deletion", 10, lambda: not remote_file.exists())
         call("pull", downloaded, "--delete")
         self.assertFalse((downloaded / remote).exists())
+
+    def _mutation_cli(self, daemon, key, *protected_keys):
+        key_file = self.root / "mutation.key"
+        with open(key_file, "x", encoding="ascii",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as key_output:
+            key_output.write(key)
+        prefix = cli_invocation(self.command, "cli", "--peer",
+                                f"{LOOPBACK}:{daemon.peer_port}", "--key-file", str(key_file))
+
+        def call(*args, error=None):
+            result = subprocess.run([*prefix, *map(str, args)], cwd=self.root,
+                                    capture_output=True, text=True, timeout=35)
+            for secret in (key, *protected_keys):
+                self.assertFalse(secret in result.stdout or secret in result.stderr,
+                                 "CLI exposed share credentials")
+            if error is None:
+                self.assertEqual(result.returncode, 0, "CLI operation failed")
+            else:
+                self.assertEqual(result.returncode, 1, "CLI did not refuse the mutation")
+                self.assertTrue(error in result.stderr.lower(),
+                                "CLI did not explain the refused mutation")
+            return result.stdout
+
+        return call
+
+    def _assert_read_only_cli(self, share_format, key_prefix):
+        daemon = self.start_node("readonly-peer", command=self.peer_command)
+        owner = daemon.add(share_format)
+        key = owner["read_key"]
+        self.assertTrue(key.startswith(key_prefix), "Expected the read-only key family")
+        call = self._mutation_cli(daemon, key, owner["key"])
+        name = "original.bin"
+        payload = b"original read-only peer content"
+        write(daemon, name, payload)
+        wait_for("read-only CLI sees the peer file", 15, lambda: name in call("list"))
+        initial = self.root / "initial"
+        call("pull", initial)
+        self.assertEqual((initial / name).read_bytes(), payload)
+
+        source = self.root / "attempt.bin"
+        source.write_bytes(b"attempted unauthorized mutation")
+        call("publish", source, "--remote-path", "unauthorized.bin", error="read/write")
+        call("publish", source, "--remote-path", name, "--replace", error="read/write")
+        call("delete", name, error="read/write")
+
+        # A new CLI connection and output directory cannot reuse the first pull.
+        # Both the signed view and actual peer files must still be unchanged.
+        listing = call("list")
+        self.assertIn(name, listing)
+        self.assertNotIn("unauthorized.bin", listing)
+        after = self.root / "after"
+        call("pull", after)
+        self.assertEqual((after / name).read_bytes(), payload)
+        self.assertFalse((after / "unauthorized.bin").exists())
+        self.assertEqual((daemon.share / name).read_bytes(), payload)
+        self.assertFalse((daemon.share / "unauthorized.bin").exists())
+
+    @requires_version("v2", feature="sync")
+    def test_read_only_cli_b_key_rejects_mutations(self):
+        self._assert_read_only_cli("ab", "B")
+
+    @requires_version("v2", feature="sync")
+    def test_read_only_cli_e_key_rejects_mutations(self):
+        self._assert_read_only_cli("def", "E")
+
+    @requires_version("v2", feature="sync")
+    def test_read_only_cli_h_key_rejects_mutations(self):
+        self._assert_read_only_cli("gh", "H")
+
+    @requires_version("v2", feature="sync")
+    def test_cli_replacement_requires_explicit_opt_in(self):
+        daemon = self.start_node("replace-peer", command=self.peer_command)
+        owner = daemon.add("ab")
+        call = self._mutation_cli(daemon, owner["key"], owner["read_key"])
+        name = "existing.bin"
+        original = b"existing content"
+        replacement = b"a different and longer replacement"
+        write(daemon, name, original)
+        wait_for("existing file visible to CLI", 15, lambda: name in call("list"))
+        source = self.root / "replacement.bin"
+        source.write_bytes(replacement)
+
+        call("publish", source, "--remote-path", name, error="already exists")
+        refused = self.root / "refused"
+        call("pull", refused)
+        self.assertEqual((refused / name).read_bytes(), original)
+        self.assertEqual((daemon.share / name).read_bytes(), original)
+
+        call("publish", source, "--remote-path", name, "--replace")
+        remote = daemon.share / name
+        wait_for("explicit replacement on peer", 15,
+                 lambda: remote.is_file() and remote.read_bytes() == replacement)
+        accepted = self.root / "accepted"
+        call("pull", accepted)
+        self.assertEqual((accepted / name).read_bytes(), replacement)
+
+    @requires_version("v2", feature="sync")
+    def test_cli_nonempty_tree_deletion_requires_recursive_opt_in(self):
+        daemon = self.start_node("delete-peer", command=self.peer_command)
+        owner = daemon.add("ab")
+        call = self._mutation_cli(daemon, owner["key"], owner["read_key"])
+        files = {"tree/child.bin": b"child",
+                 "tree/nested/leaf.bin": b"leaf",
+                 "tree-sibling/keep.bin": b"unrelated sibling"}
+        for name, payload in files.items():
+            write(daemon, name, payload)
+        def tree_visible():
+            listing = call("list")
+            return all(name in listing for name in files)
+
+        wait_for("complete tree visible to CLI", 15, tree_visible)
+
+        call("delete", "tree", error="not empty")
+        refused = self.root / "refused"
+        call("pull", refused)
+        for name, payload in files.items():
+            self.assertEqual((refused / name).read_bytes(), payload)
+            self.assertEqual((daemon.share / name).read_bytes(), payload)
+
+        call("delete", "tree", "--recursive")
+        wait_for("explicit recursive deletion on peer", 15,
+                 lambda: not (daemon.share / "tree").exists())
+        listing = call("list")
+        self.assertNotIn("tree/child.bin", listing)
+        self.assertNotIn("tree/nested/leaf.bin", listing)
+        self.assertIn("tree-sibling/keep.bin", listing)
+        accepted = self.root / "accepted"
+        call("pull", accepted)
+        self.assertFalse((accepted / "tree").exists())
+        self.assertEqual((accepted / "tree-sibling/keep.bin").read_bytes(), files["tree-sibling/keep.bin"])
+        self.assertEqual((daemon.share / "tree-sibling/keep.bin").read_bytes(), files["tree-sibling/keep.bin"])
