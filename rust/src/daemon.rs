@@ -37,6 +37,7 @@ mod migrate;
 mod nat;
 mod settings;
 pub(crate) mod sqlite_store;
+mod startup_config;
 mod watch;
 mod web;
 
@@ -2747,8 +2748,9 @@ fn decode_query(value: &str) -> Result<Vec<u8>> {
 fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(path) => {
-            let config: Config =
-                serde_json::from_value(read_config(path)?).context("invalid daemon config")?;
+            let value = read_config(path)?;
+            startup_config::validate(&value)?;
+            let config: Config = serde_json::from_value(value).context("invalid daemon config")?;
             ensure!(
                 config.posix_fs_acl_mode <= 2,
                 "posix_fs_acl_mode must be an integer from 0 to 2"
