@@ -69,12 +69,18 @@ class TransportTests(DaemonTestCase):
                                 "--public-host", LOOPBACK, relay_port=relay_port):
                 settings = {
                     "trackers": [f"{LOOPBACK}:{tracker_port}"], "relays": [f"{LOOPBACK}:{relay_port}"],
-                    "tunnel_protocols": ["relay"], "tracker_protocols": ["tcp"],
                     "external_port": unreachable_port, "relay_fallback_delay": 0.3,
                     "lan_discovery": False, "enable_dht": False, "folder_rescan_interval": 3,
                 }
-                source = self.start_node("idle-relay-source", command=self.peer_command, **settings)
-                target = self.start_node("idle-relay-target", **settings)
+                # Exercise the peer's normal Tracker selection and relay fallback.
+                # Restrict only the target's transport: both advertised TCP
+                # endpoints are unreachable, and no known hosts or LAN discovery
+                # can provide a direct route. The peer may need to attempt a
+                # preferred Tracker transport before falling back to TCP.
+                source = self.start_node("idle-relay-source", command=self.peer_command,
+                                         tunnel_protocols=["tcp", "relay"], **settings)
+                target = self.start_node("idle-relay-target", tunnel_protocols=["relay"],
+                                         tracker_protocols=["tcp"], **settings)
                 toggles = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": True}
                 owner = source.control("share_create", path=str(source.share), version=2, **toggles)
                 folder = target.http("POST", "folders", {
