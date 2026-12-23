@@ -674,11 +674,8 @@ mod tests {
             Outcome::Defer
         );
         let foreign = [99; 32];
-        assert!(
-            history
-                .add_verified_header(Header::new(foreign, [1; 32], vec![origin(&foreign)]).unwrap())
-                .is_err()
-        );
+        let foreign_header = Header::new(foreign, [1; 32], vec![origin(&foreign)]).unwrap();
+        assert!(history.add_verified_header(foreign_header).is_err());
 
         let mut bytes = next().encode();
         bytes.push(0);
