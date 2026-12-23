@@ -629,6 +629,7 @@ def reconcile(session):
 
 def reconcile_inner(session):
     tunnel, folder = session.tunnel, session.folder
+    digest_size = folder.key.digest_size
     session.refresh_tree()
     session.served.clear()
     public = folder.public or Ed25519PrivateKey.generate().public_key().public_bytes_raw()
@@ -651,8 +652,8 @@ def reconcile_inner(session):
     peer = tunnel.remote_peer
     if root == session.tree.root:
         availability, _ = session.tree.availability()
-        previous, settled = (folder.availability_checkpoint(peer, root) if checkpoint_enabled
-                             else (availability, None))
+        previous, settled, advertised = (folder.availability_checkpoint(peer, root) if checkpoint_enabled
+                                         else (availability, None, False))
         tunnel.message(channel, {b"m": b"get_have_pieces",
                                  b"prev_hash": previous or bytes(folder.key.digest_size)})
         remote_hash = tunnel.expect(channel, b"have_pieces")[b"hash"]
@@ -662,8 +663,14 @@ def reconcile_inner(session):
         if remote_hash == availability or (same_settled_state and folder.selective_idle(session.tree)):
             tunnel.mux(4, channel)
             session.channels.pop(channel, None)
+            advertised = remote_hash != availability and advertised
+            if advertised:
+                # Permit a pull on this same tunnel when the other daemon
+                # cannot dial us and its selection has changed independently
+                # of its reported availability digest.
+                wait_for_availability_pull(session)
             if observed is not None:
-                folder.remember_availability(peer, root, observed, availability)
+                folder.remember_availability(peer, root, observed, availability, advertised)
             return session.advanced is None and not folder.config.service
     elif checkpoint_enabled:
         folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
@@ -693,9 +700,12 @@ def reconcile_inner(session):
         session.channels.pop(channel, None)
         return False
 
+    # Keep the immutable snapshot whose availability is actually offered.
+    # Incoming offers can refresh session.tree while files are being served.
+    local = session.tree
     offers = []
     pending = set()
-    for path, entry in session.tree.entries.items():
+    for path, entry in local.entries.items():
         previous = remote.entries.get(path)
         main = entry[b"main"]
         available = entry.get(b"have", 0)
@@ -711,10 +721,80 @@ def reconcile_inner(session):
             if main[b"state"] == 1 and available:
                 pending.add(path)
     offers.sort(key=apply_order)
-    for start in range(0, len(offers), 128):
-        tunnel.message(channel, {b"m": b"files", b"files": offers[start:start + 128]})
+    availability_only = (
+        observed is not None and root == local.root
+        and all(remote.entries.get(entry_path(entry, digest_size=digest_size), {}).get(b"sig") == entry[b"sig"] for entry in offers)
+    )
+
+    # Metadata-changing offers retain their ordinary flow. For an identical
+    # signed root use one availability page per state channel; some peers
+    # consume only its first files message. Merely declining the available
+    # pieces is not a failed metadata commit.
+    deadline = time.monotonic() + OPERATION_TIMEOUT
+    attempted = True
+    if availability_only:
+        for start in range(0, len(offers), 128):
+            if start:
+                tunnel.mux(4, channel)
+                session.channels.pop(channel, None)
+                if time.monotonic() >= deadline:
+                    attempted = False
+                    channel = None
+                    break
+                channel, _, advertised = open_state(
+                    tunnel, public, folder.key.password, local.root,
+                    share_public=folder.public, verify_public=folder.key.verify_public,
+                    name=session.name, max_time_diff=session.max_time_diff,
+                    on_identity=session.remember_identity,
+                )
+                session.channels[channel] = Channel(kind="state")
+                if advertised != local.root:
+                    attempted = False
+                    break
+            page = offers[start:start + 128]
+            tunnel.message(channel, {b"m": b"files", b"files": page})
+            if not serve_offered(session, pending.intersection(
+                entry_path(entry, digest_size=digest_size) for entry in page
+            ), hard_deadline=deadline):
+                attempted = False
+                break
+    else:
+        for start in range(0, len(offers), 128):
+            tunnel.message(channel, {b"m": b"files", b"files": offers[start:start + 128]})
+        serve_offered(session, pending)
+    if channel is not None:
+        tunnel.mux(4, channel)
+        tunnel.flush_compressed()
+        session.channels.pop(channel, None)
+    if observed is not None and root == local.root:
+        settled = local.availability()[0] if attempted and availability_only else None
+        folder.remember_availability(peer, root, observed, settled, settled is not None and bool(offers))
+    return False
+
+
+def wait_for_availability_pull(session):
+    tunnel = session.tunnel
+    hard = time.monotonic() + OPERATION_TIMEOUT
+    deadline = time.monotonic() + 2.0
+    while (remaining := min(hard, deadline) - time.monotonic()) > 0:
+        tunnel.flush_compressed()
+        if not tunnel.has_buffered_rx() and not select.select([tunnel.wire.sock], [], [], remaining)[0]:
+            return
+        try:
+            session.receive(deadline=hard, yield_heartbeat=True)
+        except EOFError:
+            if session.channels or session.folder.config != session.config:
+                raise
+            return
+        if session.channels:
+            deadline = time.monotonic() + 2.0
+
+
+def serve_offered(session, pending, *, hard_deadline=None):
+    tunnel = session.tunnel
     idle_deadline = time.monotonic() + 2.0
-    hard_deadline = time.monotonic() + OPERATION_TIMEOUT
+    if hard_deadline is None:
+        hard_deadline = time.monotonic() + OPERATION_TIMEOUT
     while pending - session.served and time.monotonic() < hard_deadline:
         if any(item.upload is not None or item.sent_v3 for item in session.channels.values()):
             session.receive(deadline=hard_deadline)
@@ -731,13 +811,10 @@ def reconcile_inner(session):
             or any(item.upload is not None or item.sent_v3 for item in session.channels.values())
         ):
             idle_deadline = time.monotonic() + 2.0
-    tunnel.mux(4, channel)
-    tunnel.flush_compressed()
-    session.channels.pop(channel, None)
-    if observed is not None and root == session.tree.root:
-        settled = session.tree.availability()[0] if not offers else None
-        folder.remember_availability(peer, root, observed, settled)
-    return False
+    return time.monotonic() < hard_deadline and not any(
+        item.path in pending and (item.upload is not None or item.sent_v3)
+        for item in session.channels.values()
+    )
 
 
 def sync_peer_connection(
@@ -802,7 +879,12 @@ def sync_peer_connection(
             raise ValueError("Cannot sync with the local peer ID")
         try:
             with PeerSession(tunnel, folder, name, incoming=False, max_time_diff=max_time_diff) as session:
-                idle = reconcile(session)
+                try:
+                    idle = reconcile(session)
+                except OSError as error:
+                    error.reconcile_peer_id = tunnel.remote_peer
+                    raise
+                folder.peer_reconciled(tunnel.remote_peer)
                 return tunnel.remote_peer.hex(), idle
         finally:
             if on_tunnel_stats is not None:
@@ -902,6 +984,7 @@ def accept_peer(
                 if delay == 0:
                     last_poll = time.monotonic()
                     idle = reconcile(session)
+                    folder.peer_reconciled(tunnel.remote_peer)
                     with folder.lock:
                         folder.last_sync = int(time.time())
                         after = folder.sync_revision

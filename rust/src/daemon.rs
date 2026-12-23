@@ -428,6 +428,32 @@ struct PeerStatus {
     transport: &'static str,
     address: Option<SocketAddr>,
     last_direct: Option<Instant>,
+    last_reconciled: Option<Instant>,
+}
+
+/// The authenticated session already decided whether its failure was
+/// actionable for the folder. Preserve that decision through connect().
+#[derive(Debug)]
+struct PeerSessionFailure(String);
+impl std::fmt::Display for PeerSessionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn redundant_peer_error(
+    history: &PeerHistory,
+    id: &(Vec<u8>, PeerId),
+    error: &anyhow::Error,
+) -> bool {
+    error.is::<crate::wire::PeerTransientIo>()
+        && history.iter().any(|(other, peer)| {
+            other.0 == id.0
+                && other.1 != id.1
+                && peer
+                    .last_reconciled
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(30))
+        })
 }
 
 type ContactKey = (String, String, bool);
@@ -1372,6 +1398,10 @@ impl Node {
                 }
             }
             if let Err(error) = &result {
+                if error.is::<PeerSessionFailure>() {
+                    node.log(result.map(|_| ()));
+                    return;
+                }
                 let local = node
                     .registered
                     .lock()
@@ -1571,6 +1601,7 @@ impl Node {
                     transport: tunnel.transport(),
                     address: tunnel.address(),
                     last_direct: None,
+                    last_reconciled: None,
                 });
                 status.sessions += 1;
                 status.last_seen = crate::folder::now();
@@ -1618,6 +1649,13 @@ impl Node {
                 }
             }
         }));
+        let history = Arc::clone(&self.peer_history);
+        let peer_key = id.clone();
+        session.on_reconciled(Box::new(move || {
+            if let Some(status) = history.lock().unwrap().get_mut(&peer_key) {
+                status.last_reconciled = Some(Instant::now());
+            }
+        }));
         if inspect_files {
             let diagnostics = Arc::clone(&self.diagnostics);
             let fid = local_id.clone().expect("a user share has a local ID");
@@ -1630,9 +1668,18 @@ impl Node {
         drop(session);
         self.diagnostics
             .count_completed(compressed_tx_bytes, incoming);
-        if let Some(id) = local_id {
-            self.diagnostics
-                .observe_folder_error(id, result.as_ref().err());
+        if let Some(local_id) = local_id {
+            // Suppress only a transient transport error from one authenticated
+            // peer while another has actually reconciled this same share
+            // recently. Keep its retry and verbose diagnostics; do not clear
+            // an existing folder error just because this failure is routine.
+            let suppress = result.as_ref().err().is_some_and(|error| {
+                redundant_peer_error(&self.peer_history.lock().unwrap(), &id, error)
+            });
+            if !suppress {
+                self.diagnostics
+                    .observe_folder_error(local_id, result.as_ref().err());
+            }
         }
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
             status.sessions = status.sessions.saturating_sub(1);
@@ -1648,7 +1695,10 @@ impl Node {
                 status.last_direct = Some(Instant::now());
             }
         }
-        result
+        result.map_err(|error| {
+            let context = PeerSessionFailure(error.to_string());
+            error.context(context)
+        })
     }
 
     fn peer_statuses(&self, share: &[u8], unavailable: bool) -> Vec<Value> {
@@ -3205,6 +3255,45 @@ fn route_snapshot() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
+
+    #[test]
+    fn transient_peer_alert_requires_recent_other_reconciliation() -> Result<()> {
+        let mut history = PeerHistory::new();
+        let share = vec![1; 20];
+        let current = (share.clone(), [1; 20]);
+        let other = (share.clone(), [2; 20]);
+        let status = |last_reconciled| PeerStatus {
+            name: None,
+            sessions: 1,
+            last_seen: crate::folder::now(),
+            transport: "tcp",
+            address: None,
+            last_direct: None,
+            last_reconciled,
+        };
+        let (mut tunnel, remote) = crate::wire::test_tunnels(&share)?;
+        drop(remote);
+        let error = tunnel.mux(3, [0; 4], b"peer closed").unwrap_err();
+        assert!(error.is::<crate::wire::PeerTransientIo>());
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.insert(current.clone(), status(Some(Instant::now())));
+        history.insert((vec![2; 20], [2; 20]), status(Some(Instant::now())));
+        history.insert(other.clone(), status(None));
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().last_reconciled =
+            Some(Instant::now() - Duration::from_secs(31));
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().last_reconciled = Some(Instant::now());
+        assert!(redundant_peer_error(&history, &current, &error));
+        let local = anyhow::Error::new(io::Error::from(io::ErrorKind::WouldBlock));
+        assert!(!redundant_peer_error(&history, &current, &local));
+        assert!(!redundant_peer_error(
+            &history,
+            &current,
+            &anyhow!("bad signature")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn posix_owner_mapping_requires_explicit_integer_mode() -> Result<()> {

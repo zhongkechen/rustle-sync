@@ -1408,7 +1408,7 @@ class Node:
                     folder.peers[host] = {**previous, "online": False, "error": err, "failures": count,
                                           "retry_at": time.monotonic() + backoff}
                 log.debug("Peer %s: %s", host, err)
-                return False, err, None
+                return False, "" if folder.redundant_peer_error(exc) else err, None
             with folder.lock:
                 folder.finish_contact(host, idle, revision, time.monotonic())
                 folder.set_peer_endpoint(host, {"id": peer, "online": True, "lastseen": int(time.time()),
@@ -1536,7 +1536,8 @@ class Node:
                             "retry_at": time.monotonic() + backoff, "transport": "utp",
                         }
                     log.debug("uTP peer %s: %s", target, err)
-                    error = err
+                    if not folder.redundant_peer_error(exc):
+                        error = err
                     continue
                 with folder.lock:
                     folder.finish_contact(utp_key, idle, revision, time.monotonic())
@@ -1627,7 +1628,8 @@ class Node:
                             "retry_at": time.monotonic() + min(60, 2 ** min(count, 6)),
                         }
                     log.debug("Relayed peer %s: %s", pid_hex, err)
-                    error = err
+                    if not folder.redundant_peer_error(exc):
+                        error = err
                     continue
                 with folder.lock:
                     folder.finish_contact(relay_key, idle, revision, time.monotonic())

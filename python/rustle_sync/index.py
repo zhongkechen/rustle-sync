@@ -179,6 +179,7 @@ class Folder:
         self.peer_names = {}
         self.retired_peers = {}
         self._peer_availability = {}
+        self._peer_reconciled = {}
         self.sync_revision = 0
         self._idle_contacts = {}
 
@@ -200,6 +201,21 @@ class Folder:
                     del self._idle_contacts[next(iter(self._idle_contacts))]
                 self._idle_contacts[endpoint] = (revision, count, now + idle_poll_seconds(count))
 
+    def peer_reconciled(self, peer_id):
+        with self.lock:
+            self._peer_reconciled.pop(peer_id, None)
+            if len(self._peer_reconciled) >= 4096:
+                del self._peer_reconciled[next(iter(self._peer_reconciled))]
+            self._peer_reconciled[peer_id] = time.monotonic()
+
+    def redundant_peer_error(self, error):
+        peer = getattr(error, "reconcile_peer_id", None)
+        if peer is None or not getattr(error, "peer_transient_io", False):
+            return False
+        with self.lock:
+            now = time.monotonic()
+            return any(other != peer and now - last < 30
+                       for other, last in self._peer_reconciled.items())
 
     def availability_checkpoint(self, peer, root):
         with self.lock:
@@ -207,14 +223,14 @@ class Folder:
             if checkpoint is not None and checkpoint[0] == root:
                 return checkpoint[1:]
             self._peer_availability.pop(peer, None)
-            return None, None
+            return None, None, False
 
-    def remember_availability(self, peer, root, remote, settled):
+    def remember_availability(self, peer, root, remote, settled, advertised):
         with self.lock:
             self._peer_availability.pop(peer, None)
             if len(self._peer_availability) == 64:
                 del self._peer_availability[next(iter(self._peer_availability))]
-            self._peer_availability[peer] = (root, remote, settled)
+            self._peer_availability[peer] = (root, remote, settled, advertised)
 
     def selective_idle(self, tree):
         """A same-root checkpoint cannot hide a newly selected or missing file."""
