@@ -7,6 +7,10 @@ from .filesystem import MAX_PATH_DEPTH, safe_name
 
 
 MAX_PAGES = 4096
+FILE_PAGE = 256
+MAX_QUERY_PATHS = 1000
+MAX_NODE_CHILDREN = 1000
+MAX_NODE_OFFSET = FILE_PAGE * MAX_PAGES
 # Independent of the sender's preferred page size; shared across one pull.
 MAX_MANIFEST_ENTRIES = 2_097_152
 MAX_MANIFEST_BYTES = 256 * 1024 * 1024
@@ -69,20 +73,25 @@ def node_children(tunnel, channel, path, expected_hash, *, hash_fn=sha, digest_s
 
 def manifest_entries(tunnel, channel, names, *, budget=None):
     budget = ManifestBudget() if budget is None else budget
-    tunnel.message(channel, {b"m": b"get_files", b"paths": [b"/" + name + b"//" for name in names]})
-    for page in range(MAX_PAGES):
-        manifest = tunnel.expect(channel, b"files")
-        files = manifest[b"files"]
-        more = manifest.get(b"more", 0)
-        if not isinstance(files, list) or not isinstance(more, int) or more < 0:
-            raise ValueError("Invalid manifest page")
-        if more and (not files or page + 1 == MAX_PAGES):
-            raise ValueError("Manifest pagination did not complete")
-        budget.add_page(manifest, files)
-        yield from files
-        if not more:
-            return
-        tunnel.message(channel, {b"m": b"get_files_next"})
+    # Keep every request within the common wire limit, including CLI listing
+    # of shares with more than 1,000 top-level paths. Finish each cursor
+    # before opening the next batch and keep the snapshot budget shared.
+    for start in range(0, len(names), MAX_QUERY_PATHS):
+        paths = [b"/" + name + b"//" for name in names[start:start + MAX_QUERY_PATHS]]
+        tunnel.message(channel, {b"m": b"get_files", b"paths": paths})
+        for page in range(MAX_PAGES):
+            manifest = tunnel.expect(channel, b"files")
+            files = manifest[b"files"]
+            more = manifest.get(b"more", 0)
+            if not isinstance(files, list) or not isinstance(more, int) or more < 0:
+                raise ValueError("Invalid manifest page")
+            if more and (not files or page + 1 == MAX_PAGES):
+                raise ValueError("Manifest pagination did not complete")
+            budget.add_page(manifest, files)
+            yield from files
+            if not more:
+                break
+            tunnel.message(channel, {b"m": b"get_files_next"})
 
 
 def verify_entry(entry, verifier, expected_hash, *, hash_fn=sha, sign_raw=False):

@@ -516,6 +516,14 @@ impl Tree {
         &self.root.hash
     }
 
+    pub(crate) fn remaining_children(&self, path: &[Vec<u8>], offset: usize) -> usize {
+        let mut node = Some(&self.root);
+        for name in path {
+            node = node.and_then(|node| node.children.get(name));
+        }
+        node.map_or(0, |node| node.children.len().saturating_sub(offset))
+    }
+
     pub(crate) fn node(&self, path: &[Vec<u8>], offset: usize, limit: usize) -> Value {
         let mut node = Some(&self.root);
         for name in path {

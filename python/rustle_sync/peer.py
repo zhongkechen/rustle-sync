@@ -24,7 +24,10 @@ from .filesystem import (
 )
 from .index import disk_stamp
 from .posix_acl import resolve_acl
-from .manifest import ManifestBudget, manifest_entries, node_children
+from .manifest import (
+    FILE_PAGE, MAX_NODE_CHILDREN, MAX_NODE_OFFSET, MAX_QUERY_PATHS,
+    ManifestBudget, manifest_entries, node_children,
+)
 from .protocol import (
     AdvancedAccessRevoked,
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
@@ -327,19 +330,39 @@ class PeerSession:
             send(channel_id, {b"m": b"acl_entries_accepted"})
         elif kind == b"get_nodes":
             tree = channel.tree or self.tree
-            nodes = {}
-            for query in message[b"paths"]:
+            paths = message[b"paths"]
+            if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_QUERY_PATHS:
+                raise ValueError("Invalid directory query count")
+            queries = {}
+            for query in paths:
                 key, offset = (query[b"path"], query.get(b"from", 0)) if isinstance(query, dict) else (query, 0)
-                path = tuple(segment for segment in key.split(b"/") if segment)
-                if not isinstance(offset, int) or offset < 0:
+                if not isinstance(key, bytes) or key in queries:
+                    raise ValueError("Invalid or duplicate directory query")
+                if not isinstance(offset, int) or not 0 <= offset <= MAX_NODE_OFFSET:
                     raise ValueError("Invalid directory offset")
-                nodes[key] = tree.node(path, offset, max(1, 1000 // max(1, len(message[b"paths"]))))
+                path = tuple(segment for segment in key.split(b"/") if segment)
+                queries[key] = path, offset, tree.remaining_children(path, offset)
+            # Reserve one child for each nonempty page so every continuing
+            # path advances. Empty/exhausted pages consume no child budget.
+            pending = sum(available > 0 for _, _, available in queries.values())
+            remaining = MAX_NODE_CHILDREN
+            nodes = {}
+            for key, (path, offset, available) in queries.items():
+                if available:
+                    pending -= 1
+                limit = min(available, remaining - pending)
+                nodes[key] = tree.node(path, offset, limit)
+                remaining -= len(nodes[key][b"children"])
             send(channel_id, {b"m": b"nodes", b"nodes": nodes})
         elif kind in (b"get_files", b"get_files_next"):
             if kind == b"get_files":
-                channel.files = (channel.tree or self.tree).query(message[b"paths"])
+                paths = message[b"paths"]
+                if (not isinstance(paths, list) or len(paths) > MAX_QUERY_PATHS
+                        or any(not isinstance(path, bytes) for path in paths)):
+                    raise ValueError("Invalid manifest query")
+                channel.files = (channel.tree or self.tree).query(paths)
                 channel.offset = 0
-            page = channel.files[channel.offset:channel.offset + 256]
+            page = channel.files[channel.offset:channel.offset + FILE_PAGE]
             channel.offset += len(page)
             send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
         elif kind == b"get_have_pieces":

@@ -24,6 +24,9 @@ const SESSION_BUFFER_BUDGET: usize = 2 * MAX_SUBSTREAM_BUFFER;
 const MAX_PACKETS_PER_DISPATCH: usize = 128;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
+const MAX_QUERY_PATHS: usize = 1000;
+const MAX_NODE_CHILDREN: usize = 1000;
+const MAX_NODE_OFFSET: usize = FILE_PAGE * MAX_PAGES;
 const OFFER_PAGE: usize = 128;
 const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OFFER_WINDOW: usize = OFFER_PAGE * 2;
@@ -658,28 +661,41 @@ impl Session {
                 b"get_nodes" => {
                     let paths = message.field("paths")?.list()?;
                     ensure!(
-                        !paths.is_empty() && paths.len() <= 1000,
+                        !paths.is_empty() && paths.len() <= MAX_QUERY_PATHS,
                         "invalid directory query count"
                     );
                     let tree = state
                         .tree
                         .as_ref()
                         .context("directory request preceded root request")?;
-                    let mut nodes = Dict::new();
+                    let mut queries = Vec::new();
+                    let mut seen = HashSet::new();
                     for query in paths {
                         let (path, offset) = if matches!(query, Value::Dict(_)) {
                             (query.data("path")?, query.number_or("from", 0)?.try_into()?)
                         } else {
                             (query.bytes()?, 0)
                         };
-                        ensure!(
-                            offset <= FILE_PAGE * MAX_PAGES,
-                            "directory offset exceeds limit"
-                        );
-                        nodes.insert(
-                            path.to_vec(),
-                            tree.node(&query_path(path), offset, 1000 / paths.len()),
-                        );
+                        ensure!(offset <= MAX_NODE_OFFSET, "directory offset exceeds limit");
+                        ensure!(seen.insert(path), "duplicate directory query");
+                        let components = query_path(path);
+                        let available = tree.remaining_children(&components, offset);
+                        queries.push((path, components, offset, available));
+                    }
+                    // Reserve a child for each nonempty page, so every
+                    // continuing path advances. Empty pages cost nothing.
+                    let mut pending = queries.iter().filter(|(_, _, _, count)| *count > 0).count();
+                    let mut remaining = MAX_NODE_CHILDREN;
+                    let mut nodes = Dict::new();
+                    for (path, components, offset, available) in queries {
+                        if available > 0 {
+                            pending -= 1;
+                        }
+                        let limit = available.min(remaining - pending);
+                        nodes.insert(path.to_vec(), tree.node(&components, offset, limit));
+                        // The chosen limit is at most the number of remaining
+                        // children in the immutable tree, so all slots are used.
+                        remaining -= limit;
                     }
                     dict([("m", bytes(b"nodes")), ("nodes", Value::Dict(nodes))])
                 }
@@ -690,7 +706,10 @@ impl Session {
                             self.manifest_requests += 1;
                         }
                         let paths = message.field("paths")?.list()?;
-                        ensure!(paths.len() <= 1000, "invalid manifest query count");
+                        ensure!(
+                            paths.len() <= MAX_QUERY_PATHS,
+                            "invalid manifest query count"
+                        );
                         let paths: Vec<_> = paths
                             .iter()
                             .map(|path| Ok(query_path(path.bytes()?)))

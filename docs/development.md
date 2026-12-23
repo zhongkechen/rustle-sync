@@ -229,6 +229,21 @@ Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
 Only run trusted clients and adapters.
 
+### Directory and manifest query bounds
+
+Both backends accept at most 1,000 paths in each `get_nodes` or `get_files`
+request. Directory queries require at least one unique path, and an integral
+`from` offset from 0 through 1,048,576 inclusive. A response contains at most
+1,000 children across all requested paths; empty or exhausted paths consume no
+child slots. Every unfinished nonempty path advances at least one child; use
+its own returned `offset`, actual child count and `more` to continue.
+Manifest responses contain up to 256 entries; consume `get_files_next` until
+`more` is zero before starting another request. An empty manifest query
+returns no entries. The Python listing client batches wider path sets into
+1,000-path requests and shares one snapshot budget across all batches; the Rust
+client requests the entire snapshot using one root path. These are Rustle
+limits, not assumptions about third-party peer limits.
+
 ### Advanced-share denial interoperability
 
 The legacy `advanced` applicant accepts the exact two-field `access/rejected`
