@@ -70,7 +70,7 @@ class Client:
         mat = self._material
         with transport(self.address, self.port, self.docker_network) as wire:
             tunnel, channel, verifier, tree = open_share(
-                wire, self.address, self.port, self._key, peer_id=self.peer_id,
+                wire, self.address, self.port, self._key, peer_id=self.peer_id, verbose=False,
             )
             root = node_children(tunnel, channel, (), tree, hash_fn=mat.hash_fn, digest_size=mat.digest_size)
             files = []
@@ -102,7 +102,7 @@ class Client:
         mat = self._material
         with transport(self.address, self.port, self.docker_network) as wire:
             tunnel, channel, verifier, tree = open_share(
-                wire, self.address, self.port, self._key, peer_id=self.peer_id,
+                wire, self.address, self.port, self._key, peer_id=self.peer_id, verbose=False,
             )
             root = node_children(tunnel, channel, (), tree, hash_fn=mat.hash_fn, digest_size=mat.digest_size)
             entries = []
