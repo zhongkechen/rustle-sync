@@ -190,6 +190,20 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                     .is_some_and(|value| flag(value, "overwrite_changes", false)),
             paused: flag(folder, "paused", false) || flag(folder, "stopped", false),
             searchlan: startup["search_lan"].as_bool().unwrap_or_default(),
+            usetracker: discovery_preference(
+                &startup,
+                folder,
+                "use_tracker",
+                "folder_defaults.use_tracker",
+                source_id,
+            )?,
+            relay: discovery_preference(
+                &startup,
+                folder,
+                "use_relay_server",
+                "folder_defaults.use_relay",
+                source_id,
+            )?,
             ..Preferences::default()
         };
         if prefs.selective {
@@ -335,6 +349,28 @@ fn flag(value: &Value, field: &str, default: bool) -> bool {
         .get(field)
         .and_then(|value| value.int().ok())
         .map_or(default, |value| value != 0)
+}
+
+fn discovery_preference(
+    startup: &Json,
+    folder: &Value,
+    config_key: &str,
+    state_key: &str,
+    folder_id: i64,
+) -> Result<bool> {
+    if let Some(value) = startup.get(config_key) {
+        return value.as_bool().with_context(|| {
+            format!("Folder {folder_id}: invalid discovery preference {config_key}")
+        });
+    }
+    if let Some(value) = folder.get("sett").and_then(|prefs| prefs.get(state_key)) {
+        return match value.int() {
+            Ok(0) => Ok(false),
+            Ok(1) => Ok(true),
+            _ => anyhow::bail!("Folder {folder_id}: invalid discovery preference {state_key}"),
+        };
+    }
+    Ok(false)
 }
 
 fn index_location(

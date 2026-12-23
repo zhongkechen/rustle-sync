@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, Permissions};
 use std::io::{self, Read, Write};
@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,8 +37,8 @@ mod selective;
 mod streams;
 
 pub(crate) use partial::{next_partial_data, stage_name, verified_range, Pieces};
-pub(crate) use selective::Preferences;
-use streams::StreamRules;
+pub(crate) use selective::{read_marker_file, Preferences};
+pub(crate) use streams::StreamRules;
 
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -489,6 +489,7 @@ pub(crate) struct Tree {
     root: Node,
     digest_size: usize,
     partials: BTreeMap<RelativePath, Vec<bool>>,
+    availability: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Tree {
@@ -507,6 +508,7 @@ impl Tree {
             root,
             digest_size: key.digest_size(),
             partials: BTreeMap::new(),
+            availability: OnceLock::new(),
         })
     }
 
@@ -538,7 +540,26 @@ impl Tree {
         ])
     }
 
-    pub(crate) fn availability(&self, key: &ShareKey) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn entries_under<'a>(
+        &'a self,
+        prefix: &'a RelativePath,
+    ) -> impl Iterator<Item = (&'a RelativePath, &'a Value)> {
+        self.entries
+            .range(prefix.clone()..)
+            .take_while(move |(path, _)| path.starts_with(prefix))
+    }
+
+    pub(crate) fn availability(&self, key: &ShareKey) -> Result<(&[u8], &[u8])> {
+        ensure!(
+            key.digest_size() == self.digest_size,
+            "tree hash algorithm mismatch"
+        );
+        // A Tree is a snapshot: its entries and partial bitmaps are finalized
+        // before publication. Folder::tree invalidates the snapshot when its
+        // index or observations change, including evictions and read-only edits.
+        if let Some((digest, bits)) = self.availability.get() {
+            return Ok((digest, bits));
+        }
         let mut bits = Vec::with_capacity(self.entries.len());
         for (path, entry) in &self.entries {
             let main = entry.field("main")?;
@@ -563,6 +584,7 @@ impl Tree {
         } else {
             key.hash(&[self.root(), &bits].concat())
         };
+        let (digest, bits) = self.availability.get_or_init(|| (digest, bits));
         Ok((digest, bits))
     }
 }
@@ -604,6 +626,13 @@ pub(super) struct PlaceholderState {
 // Bound peer metadata work per index critical section and SQLite transaction.
 const INDEX_IMPORT_BATCH: usize = 128;
 
+#[derive(Clone)]
+pub(crate) struct AvailabilityCheckpoint {
+    root: Vec<u8>,
+    pub(crate) remote: Vec<u8>,
+    pub(crate) settled: Option<Vec<u8>>,
+}
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -617,6 +646,7 @@ pub(crate) struct Folder {
     index: Mutex<Index>,
     stored: Option<StoredIndex>,
     tree_cache: Mutex<Option<CachedTree>>,
+    peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
     placeholder_state: Mutex<Option<PlaceholderState>>,
 }
 
@@ -666,6 +696,7 @@ impl Folder {
             index,
             stored: None,
             tree_cache: Mutex::new(None),
+            peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
         })
     }
@@ -693,6 +724,7 @@ impl Folder {
             index,
             stored: Some(stored),
             tree_cache: Mutex::new(None),
+            peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
         })
     }
@@ -871,6 +903,19 @@ impl Folder {
         self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
     }
 
+    /// A read-only peer poll only needs index-driven marker updates. The
+    /// ordinary scan (background, watcher or explicit rescan) still performs
+    /// a full repair regardless of generation for removed/colliding markers.
+    pub(crate) fn scan_for_reconcile(&self) -> Result<()> {
+        if self.key.can_write() {
+            self.scan()
+        } else if self.running() {
+            self.refresh_markers_if_needed()
+        } else {
+            Ok(())
+        }
+    }
+
     fn scan_with_attribute_query(
         &self,
         query: impl Fn(&File, &OsStr) -> rustix::io::Result<usize>,
@@ -1011,6 +1056,115 @@ impl Folder {
         } else {
             Ok(StreamRules::default())
         }
+    }
+
+    pub(crate) fn availability_checkpoint(
+        &self,
+        peer: PeerId,
+        root: &[u8],
+    ) -> Option<AvailabilityCheckpoint> {
+        let mut cache = self.peer_availability.lock().unwrap();
+        let i = cache.iter().position(|(id, _)| *id == peer)?;
+        if cache[i].1.root == root {
+            Some(cache[i].1.clone())
+        } else {
+            cache.remove(i);
+            None
+        }
+    }
+
+    pub(crate) fn remember_availability(
+        &self,
+        peer: PeerId,
+        root: Vec<u8>,
+        remote: Vec<u8>,
+        settled: Option<Vec<u8>>,
+    ) {
+        let mut cache = self.peer_availability.lock().unwrap();
+        cache.retain(|(id, _)| *id != peer);
+        if cache.len() == 64 {
+            cache.pop_front();
+        }
+        cache.push_back((
+            peer,
+            AvailabilityCheckpoint {
+                root,
+                remote,
+                settled,
+            },
+        ));
+    }
+
+    /// A same-root checkpoint cannot hide a newly selected or missing file.
+    pub(crate) fn selective_idle(&self, tree: &Tree) -> Result<bool> {
+        let index = self.index.lock().unwrap();
+        if !self.preferences().selective {
+            return Ok(false);
+        }
+        if index.selected.is_empty() {
+            return Ok(true);
+        }
+        // Plain wire paths are the logical byte paths. Every wanted path
+        // must descend from a selected prefix; limit the search to their
+        // ordered map ranges. Keep the existing logical scan for encrypted
+        // paths, rather than depending on canonical re-encryption of remote
+        // path names.
+        let candidates: Box<dyn Iterator<Item = (&RelativePath, &Value)>> =
+            if self.key.encryption.is_none() {
+                let mut covered: Option<&RelativePath> = None;
+                Box::new(
+                    index
+                        .selected
+                        .iter()
+                        .filter(move |prefix| {
+                            let prefix = *prefix;
+                            if covered.is_some_and(|prior| prefix.starts_with(prior)) {
+                                return false;
+                            }
+                            covered = Some(prefix);
+                            true
+                        })
+                        .flat_map(|prefix| tree.entries_under(prefix)),
+                )
+            } else {
+                Box::new(tree.entries.iter())
+            };
+        for (path, entry) in candidates {
+            let main = entry.field("main")?;
+            if main.num("state")? != 1 {
+                continue;
+            }
+            let logical = self.key.logical(main)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            if !self.wanted(&index, &disk_path) {
+                continue;
+            }
+            let kind = logical.num("type")?;
+            if matches!(kind, 1 | 5)
+                && entry.number_or("have", 0)? < main.number_or("npieces", 0)?
+            {
+                return Ok(false);
+            }
+            if kind == 5 {
+                // Tree construction already checks local attribute availability.
+                continue;
+            }
+            let Some(record) = index.entries.get(path).filter(|item| item.stamp.is_some()) else {
+                return Ok(false);
+            };
+            let (parent, name) = match self.parent(&disk_path, false) {
+                Ok(value) => value,
+                Err(error) if missing_parent(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let Some(status) = parent.status(name)? else {
+                return Ok(false);
+            };
+            if !self.matches_observation(record, &parent, name, &status)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn tree(&self) -> Result<Arc<Tree>> {
@@ -1409,11 +1563,12 @@ impl Folder {
         Ok(self.plan(entry, &index)?.map(Incoming))
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish<G>(
         &self,
         Incoming(mut plan): Incoming,
         info: Value,
         cache: &Pieces,
+        commit: impl FnOnce() -> Result<G>,
     ) -> Result<bool> {
         let (opened_parent, _) = self.parent(&plan.disk_path, true)?;
         let mut temporary = opened_parent.create_temp(".rustle-sync-")?;
@@ -1431,6 +1586,9 @@ impl Folder {
         let owner = posix_acl::resolve(&plan.logical, self.posix_fs_acl_mode)?;
         metadata(temporary.as_file(), &plan.logical, false, owner.as_ref())?;
         temporary.as_file().sync_all()?;
+        // Assembly and its fsync can be long. Serialize only the actual
+        // destination/index commit with the daemon's pause policy.
+        let _commit = commit()?;
         let mut index = self.index.lock().unwrap();
         if !self.current(&plan, &index)? {
             return Ok(false);
@@ -1829,9 +1987,9 @@ fn metadata(
 }
 
 fn modification_time(file: &File, logical: &Value) -> Result<()> {
-    // A POSIX directory manifest can carry only the version timestamp.
+    // Directory manifests can carry the modification time as the version timestamp.
     let mtime = logical.get("mtime").or_else(|| {
-        if logical.get("type") == Some(&int(2)) && posix_acl_mode(logical).is_some() {
+        if logical.get("type") == Some(&int(2)) {
             logical.get("time")
         } else {
             None
@@ -2421,6 +2579,62 @@ mod version_order_tests {
     }
 
     #[test]
+    fn time_only_signed_directory_mtime_survives_child_install() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.read_key())?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_posix_acl_mode(0);
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        let expected = 1_700_005_000;
+        let directory = root.join("nested");
+        let installed_time = || fs::metadata(&directory)?.modified();
+        for (name, mtime) in [
+            (b"nested".as_slice(), None),
+            (b"explicit".as_slice(), Some(0)),
+        ] {
+            let entry = signed_file(&rw, &[name], 0, 0)?;
+            let mut main = entry.field("main")?.clone();
+            main.put("type", int(2));
+            main.put("time", int(expected));
+            main.put("perm", int(0o755));
+            if let Some(mtime) = mtime {
+                main.put("mtime", int(mtime));
+            }
+            let entry = rw.sign(main)?;
+            folder.key.verify_entry(Some(&public), &entry)?;
+            folder.apply_without_data(&entry)?;
+            assert_eq!(
+                fs::metadata(root.join(OsStr::from_bytes(name)))?.modified()?,
+                UNIX_EPOCH + Duration::from_secs(mtime.unwrap_or(expected) as u64),
+            );
+        }
+        let child = signed_file(&rw, &[b"nested", b"child.txt"], 0, 0)?;
+        folder.key.verify_entry(Some(&public), &child)?;
+        folder.apply_without_data(&child)?;
+        let signed_time = UNIX_EPOCH + Duration::from_secs(expected as u64);
+        assert!(root.join("nested/child.txt").is_file());
+        assert_ne!(installed_time()?, signed_time);
+        folder.restore_indexed_parent_mtime(&[b"nested".to_vec(), b"child.txt".to_vec()])?;
+        assert_eq!(installed_time()?, signed_time);
+
+        // A regular file with only a version timestamp still has no mtime override.
+        let file = File::open(root.join("nested/child.txt"))?;
+        let before = file.metadata()?.modified()?;
+        modification_time(&file, &dict([("type", int(1)), ("time", int(expected))]))?;
+        assert_eq!(file.metadata()?.modified()?, before);
+        Ok(())
+    }
+
+    #[test]
     fn scanned_file_versions_publish_complete_posix_acl_only_when_enabled() -> Result<()> {
         for encrypted in [false, true] {
             for mode in 0..=2 {
@@ -2593,7 +2807,7 @@ mod version_order_tests {
                 .context("expected replacement stage")?;
             cached.metadata(&entry, &info, &folder.key)?;
             cached.put(0, payload)?;
-            assert!(folder.finish(incoming, info, &cached)?);
+            assert!(folder.finish(incoming, info, &cached, || Ok(()))?);
             cached.clear()?;
             let target = root.join("empty.txt");
             assert_eq!(fs::read(&target)?, payload);
@@ -2602,6 +2816,67 @@ mod version_order_tests {
                 perm as u32
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn paused_download_commit_keeps_previous_file_and_verified_stage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        fs::create_dir_all(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let ro = ShareKey::parse(&rw.read_key())?;
+        let folder = Folder::new(
+            root.clone(),
+            ro,
+            dir.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let public = rw.signer.as_ref().unwrap().verifying_key();
+        let target = root.join("replacement.txt");
+        let old = signed_file(&rw, &[b"replacement.txt"], 0, 0)?;
+        folder.key.verify_entry(Some(&public), &old)?;
+        folder.apply_without_data(&old)?;
+        let payload = b"verified but not yet installed";
+        let source = NamedTempFile::new_in(dir.path())?;
+        fs::write(source.path(), payload)?;
+        let info = make_info(source.as_file(), stamp(&source.as_file().metadata()?), &rw)?;
+        let entry = signed_file(&rw, &[b"replacement.txt"], payload.len(), 1)?;
+        let mut main = entry.field("main")?.clone();
+        main.put("hash", bytes(content_hash(&info, &rw)?));
+        main.put("otime", int(2));
+        let entry = rw.sign(main)?;
+        folder.key.verify_entry(Some(&public), &entry)?;
+        let incoming = folder.begin(&entry)?.context("expected replacement")?;
+        let cached = folder
+            .piece_store(&entry, incoming.baseline())?
+            .context("expected stage")?;
+        cached.metadata(&entry, &info, &folder.key)?;
+        cached.put(0, payload)?;
+
+        let rates = crate::rate::Rates::new(0, 0)?;
+        let paused = AtomicBool::new(false);
+        rates.apply_policy(&paused, true, -1, -1);
+        let result = folder.finish(incoming, info.clone(), &cached, || {
+            rates.download_commit(&paused)
+        });
+        assert!(result.is_err());
+        assert!(fs::read(&target)?.is_empty());
+        assert!(
+            folder.begin(&entry)?.is_some(),
+            "pending version was committed"
+        );
+
+        rates.apply_policy(&paused, false, -1, -1);
+        let retry = folder
+            .begin(&entry)?
+            .context("expected uncommitted replacement")?;
+        // No new cache put or transfer: the already verified piece survives pause.
+        assert!(folder.finish(retry, info, &cached, || rates.download_commit(&paused))?);
+        cached.clear()?;
+        assert_eq!(fs::read(&target)?, payload);
         Ok(())
     }
 
@@ -2716,6 +2991,70 @@ mod version_order_tests {
     }
 
     #[test]
+    fn selective_idle_uses_cached_availability_and_selected_ranges() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let owner = ShareKey::generate(Some(2), None)?;
+        let reader = ShareKey::parse(&owner.read_key())?;
+        let folder = Folder::new(
+            root,
+            reader,
+            temp.path().join("index"),
+            [3; 20],
+            false,
+            Preferences {
+                selective: true,
+                ..Default::default()
+            },
+        )?;
+        // Model the reported idle workload: many tombstones outside the
+        // selected subtree. Tree availability hashes exactly the same bytes.
+        let mut entries = BTreeMap::new();
+        for n in 0..20_000 {
+            let path = vec![format!("old-{n:05}").into_bytes()];
+            let entry = dict([("main", dict([("state", int(2))]))]);
+            entries.insert(path, entry);
+        }
+        let live = vec![b"selected".to_vec(), b"missing".to_vec()];
+        entries.insert(
+            live.clone(),
+            dict([(
+                "main",
+                dict([
+                    ("state", int(1)),
+                    ("type", int(1)),
+                    ("path", path_value(&live)),
+                    ("npieces", int(1)),
+                ]),
+            )]),
+        );
+        let tree = Tree::new(entries, &owner)?;
+        let (hash, bits) = tree.availability(&owner)?;
+        assert_eq!(bits, vec![2; 20_001]);
+        assert_eq!(hash, owner.hash(&[tree.root(), bits].concat()));
+        let (repeat_hash, repeat_bits) = tree.availability(&owner)?;
+        assert!(std::ptr::eq(hash, repeat_hash));
+        assert!(std::ptr::eq(bits, repeat_bits));
+        let selected = vec![b"selected".to_vec()];
+        assert_eq!(tree.entries_under(&selected).count(), 1);
+        assert!(folder.selective_idle(&tree)?);
+        {
+            let mut index = folder.index.lock().unwrap();
+            index.selected.insert(selected.clone());
+        }
+        assert!(!folder.selective_idle(&tree)?);
+        {
+            let mut index = folder.index.lock().unwrap();
+            index.excluded.insert(selected);
+        }
+        assert!(folder.selective_idle(&tree)?);
+        folder.index.lock().unwrap().selected.insert(live);
+        assert!(!folder.selective_idle(&tree)?);
+        Ok(())
+    }
+
+    #[test]
     fn index_unselected_batch_reconciles_markers_on_unchanged_scans() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("share");
@@ -2752,7 +3091,7 @@ mod version_order_tests {
         fs::remove_file(&marker)?;
         // An event/peer refresh may skip the unchanged index; a normal scan
         // must still check the local filesystem.
-        folder.refresh_markers_if_needed()?;
+        folder.scan_for_reconcile()?;
         assert!(!marker.exists());
         folder.scan()?;
         assert_eq!(fs::read(&marker)?, contents);
@@ -2855,6 +3194,55 @@ mod index_batch_tests {
             assert_eq!(actual.entry.data("sig")?, expected.data("sig")?);
         }
         assert_eq!(index.entries.len(), entries.len());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_removal_commit_failure_keeps_observed_file_and_selection() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let share = tempfile::tempdir()?;
+        let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let stored = StoredIndex {
+            id: "test".into(),
+            state: state.path().into(),
+        };
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new_stored(
+            share.path().into(),
+            ShareKey::parse(&key.text)?,
+            [7; 20],
+            false,
+            Preferences {
+                selective: true,
+                deletetotrash: false,
+                ..Preferences::default()
+            },
+            stored,
+        )?;
+        let target = share.path().join("keep.txt");
+        fs::write(&target, b"last local copy")?;
+        folder.scan()?;
+        let path = vec![b"keep.txt".to_vec()];
+        let id = hex::encode(crate::crypto::sha1(&[b"keep.txt"]));
+        assert!(folder.select(&id, true, false)?);
+        let original = folder.index.lock().unwrap().entries[&path].entry.clone();
+        db.execute_batch(
+            "CREATE TRIGGER fail_remove BEFORE INSERT ON files
+             WHEN CAST(NEW.path AS TEXT) = 'keep.txt'
+             BEGIN SELECT RAISE(ABORT, 'test removal commit failure'); END;",
+        )?;
+        assert!(folder.select(&id, false, true).is_err());
+        assert_eq!(fs::read(&target)?, b"last local copy");
+        assert!(folder.selected(&path));
+        assert_eq!(folder.index.lock().unwrap().entries[&path].entry, original);
+        let rows = SqliteStore::open(state.path())?.files("test")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(decode(&rows[0].entry)?, original);
+        assert!(!fs::read_dir(share.path())?
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".evicted")));
         Ok(())
     }
 

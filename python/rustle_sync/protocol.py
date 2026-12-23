@@ -311,6 +311,7 @@ class Tunnel:
         self._tx_mux_buf = bytearray()
         self._tx_mux_since = 0.0
         self._rx_mux_buf = bytearray()
+        self._rx_heartbeats = 0
         self.compressed_tx_frames = 0
         self.compressed_rx_frames = 0
         self.compressed_tx_raw_bytes = 0
@@ -369,6 +370,7 @@ class Tunnel:
         tunnel._tx_mux_buf = bytearray()
         tunnel._tx_mux_since = 0.0
         tunnel._rx_mux_buf = bytearray()
+        tunnel._rx_heartbeats = 0
         tunnel.compressed_tx_frames = 0
         tunnel.compressed_rx_frames = 0
         tunnel.compressed_tx_raw_bytes = 0
@@ -503,6 +505,11 @@ class Tunnel:
                 self.mux(2, source)
         raise ValueError("No matching tunnel frame")
 
+    def _received_heartbeat(self):
+        self._rx_heartbeats += 1
+        if self._rx_heartbeats >= 64:
+            raise ValueError("Too many consecutive tunnel heartbeats")
+
     def _fill_rx_mux(self, min_bytes, deadline):
         if self._rx_mux_buf is None:
             self._rx_mux_buf = bytearray()
@@ -513,7 +520,10 @@ class Tunnel:
             length = mux_frame_length(header)
             op = header[5]
             payload = self.read(length - 10, deadline=deadline)
-            if op == 5:
+            if op == 5 and self._rx_mux_buf:
+                # An outer heartbeat cannot become bytes of a partially
+                # inflated inner frame. Finish that frame before yielding.
+                self._received_heartbeat()
                 continue
             if op == 6:
                 if not self.allow_compressed_rx:
@@ -538,7 +548,7 @@ class Tunnel:
                 self._rx_mux_buf.extend(payload)
         raise ValueError("Too many fragmented frames or tunnel heartbeats")
 
-    def read_frame(self, *, deadline=None):
+    def read_frame(self, *, deadline=None, yield_heartbeat=False):
         if deadline is None:
             deadline = time.monotonic() + OPERATION_TIMEOUT
         if self._tx_mux_buf:
@@ -556,7 +566,11 @@ class Tunnel:
             payload = bytes(self._rx_mux_buf[10:length])
             del self._rx_mux_buf[:length]
             if op == 5:
+                self._received_heartbeat()
+                if yield_heartbeat:
+                    return op, channel, payload
                 continue
+            self._rx_heartbeats = 0
             return op, channel, payload
         raise ValueError("Too many consecutive tunnel heartbeats")
 

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from datetime import datetime
 from hashlib import sha256, shake_256
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -97,6 +98,29 @@ def legacy_session(base):
 
 
 class DaemonTests(unittest.TestCase):
+    def test_serve_rejects_missing_tls_psk_before_opening_storage(self):
+        from rustle_sync.__main__ import main
+
+        storage = self.root / "unsupported-psk"
+        stderr = StringIO()
+        with (patch("rustle_sync.daemon.ssl.HAS_PSK", False),
+              patch("rustle_sync.daemon.Store", side_effect=AssertionError("opened storage")),
+              patch("sys.argv", ["rustle-sync", "serve", "--storage", str(storage)]),
+              redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped):
+            main()
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIn("Python 3.13+", stderr.getvalue())
+        self.assertIn("OpenSSL", stderr.getvalue())
+        self.assertIn("ssl.HAS_PSK", stderr.getvalue())
+        self.assertFalse(storage.exists())
+
+    def test_node_rejects_missing_tls_psk_before_reading_peer_identity(self):
+        store = Mock(spec=Store)
+        with (patch("rustle_sync.daemon.ssl.HAS_PSK", False),
+              self.assertRaisesRegex(ValueError, "Python 3.13.*OpenSSL")):
+            Node(store, {})
+        self.assertEqual(store.mock_calls, [])
+
     def test_outbound_peer_limit_default_and_serve_cli_override(self):
         from rustle_sync.__main__ import _build_parser
         from rustle_sync.daemon import serve_main

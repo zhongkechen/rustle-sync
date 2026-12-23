@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 
 use anyhow::{ensure, Context, Result};
 use rustix::fs as unix;
@@ -91,18 +93,29 @@ impl Preferences {
     }
 }
 
+fn marker_suffix(name: &[u8]) -> bool {
+    name.ends_with(SUFFIX) || name.ends_with(PREVIOUS_SUFFIX)
+}
+
 pub(super) fn read_marker(parent: &OpenDirectory, name: &[u8]) -> Option<([u8; 64], Stamp)> {
-    const LENGTH: usize = HEADER.len() + 65;
-    if !name.ends_with(SUFFIX) && !name.ends_with(PREVIOUS_SUFFIX) {
+    if !marker_suffix(name) {
         return None;
     }
-    let file = parent.open_file(name).ok()?;
+    read_marker_file(&parent.open_file(name).ok()?, name)
+}
+
+/// Recognize only a complete managed marker on the already-open source.
+pub(crate) fn read_marker_file(file: &File, name: &[u8]) -> Option<([u8; 64], Stamp)> {
+    const LENGTH: usize = HEADER.len() + 65;
+    if !marker_suffix(name) {
+        return None;
+    }
     let before = stamp(&file.metadata().ok()?);
     if before.size != LENGTH as u64 {
         return None;
     }
     let mut data = [0; LENGTH];
-    (&file).read_exact(&mut data).ok()?;
+    file.read_exact_at(&mut data, 0).ok()?;
     if !data.starts_with(HEADER)
         || data.last() != Some(&b'\n')
         || before != stamp(&file.metadata().ok()?)
@@ -327,6 +340,40 @@ impl Folder {
         self.wanted(&self.index.lock().unwrap(), path)
     }
 
+    /// Enter selective mode without evicting the files already synchronized.
+    /// Replace any previous selection rather than selecting directories, since a
+    /// directory selection would also download future, never-observed children.
+    pub(crate) fn seed_selection_from_observations(&self, preferences: &Preferences) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        let root = OpenDirectory::root(&self.root)?;
+        let rules = IgnoreRules::read(&root)?;
+        let mut selected = std::collections::BTreeSet::new();
+        for record in index.entries.values() {
+            if record.stamp.is_none() {
+                continue;
+            }
+            let logical = self.key.logical(record.entry.field("main")?)?;
+            if logical.num("type")? != 1 || logical.num("state")? != 1 {
+                continue;
+            }
+            let path = read_path(logical.field("path")?)?;
+            if path.iter().all(|part| {
+                super::visible_name(part)
+                    && !(preferences.legacy_placeholders && part.ends_with(SUFFIX))
+            }) && !rules.excludes(&path)
+            {
+                selected.insert(path);
+            }
+        }
+        if index.selected != selected || !index.excluded.is_empty() {
+            let mut next = index.clone();
+            next.selected = selected;
+            next.excluded.clear();
+            self.update(&mut index, next)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn select(&self, id: &str, download: bool, propagate: bool) -> Result<bool> {
         ensure!(
             self.preferences().selective,
@@ -352,6 +399,38 @@ impl Folder {
         let Some((wire, path, record, logical)) = matching else {
             return Ok(false);
         };
+        let removal_identity = if propagate {
+            ensure!(
+                !download && logical.num("type")? == 1 && record.stamp.is_some(),
+                "removal requires a complete observed regular file"
+            );
+            let root = OpenDirectory::root(&self.root)?;
+            let stored = self.stored.as_ref().context("missing persisted folder")?;
+            let store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
+            let identity = store
+                .folder_config(&stored.id)?
+                .and_then(|config| config.get("root_identity").cloned())
+                .map(serde_json::from_value::<[u64; 2]>)
+                .transpose()?;
+            ensure!(
+                identity == Some(root.identity()?),
+                "shared root identity could not be verified"
+            );
+            ensure!(
+                !IgnoreRules::read(&root)?.excludes(&path),
+                "selected path is ignored"
+            );
+            ensure!(
+                !self
+                    .partial_sources(&index)?
+                    .iter()
+                    .any(|(partial, _)| partial == &wire),
+                "removal requires a complete observed file"
+            );
+            identity
+        } else {
+            None
+        };
         let mut next = index.clone();
         let mut moved = None;
         if download {
@@ -375,6 +454,14 @@ impl Folder {
                         &status,
                         if propagate { "delete" } else { "evict" },
                     )?;
+                    if propagate {
+                        ensure!(
+                            parent.status(name)?.is_some_and(
+                                |status| status.is_file() && stamp(&status) == snapshot
+                            ),
+                            "selected file changed before removal"
+                        );
+                    }
                     let mut entry = record.entry.clone();
                     if propagate {
                         let mut deleted = logical.clone();
@@ -409,16 +496,85 @@ impl Folder {
                 }
             }
         }
-        if let Err(error) = self.update(&mut index, next) {
+        let mut staged_stamp = None;
+        let result = (|| {
+            if propagate {
+                if let Some((parent, backup, _)) = &moved {
+                    let status = parent
+                        .status(backup.as_bytes())?
+                        .context("staged file is missing")?;
+                    ensure!(
+                        status.is_file()
+                            && record
+                                .stamp
+                                .is_some_and(|snapshot| stamp(&status).same_file_content(snapshot)),
+                        "selected file changed during removal"
+                    );
+                    ensure!(
+                        removal_identity == Some(OpenDirectory::root(&self.root)?.identity()?),
+                        "shared root identity changed during removal"
+                    );
+                    staged_stamp = Some(stamp(&status));
+                    parent.0.sync_all()?;
+                }
+            }
+            self.update(&mut index, next)
+        })();
+        if let Err(error) = result {
             if let Some((parent, backup, name)) = moved {
-                unix::renameat(&parent.0, &backup, &parent.0, OsStr::from_bytes(&name))?;
+                if propagate {
+                    // Do not overwrite a concurrently recreated file. If
+                    // restoration fails, retain the backup for recovery.
+                    if unix::linkat(
+                        &parent.0,
+                        &backup,
+                        &parent.0,
+                        OsStr::from_bytes(&name),
+                        unix::AtFlags::empty(),
+                    )
+                    .is_ok()
+                    {
+                        let _ = parent.remove_file(backup.as_bytes());
+                        let _ = parent.0.sync_all();
+                    } else {
+                        log::warn!("Unable to restore staged removal; backup retained");
+                    }
+                } else {
+                    unix::renameat(&parent.0, &backup, &parent.0, OsStr::from_bytes(&name))?;
+                }
             }
             return Err(error);
         }
         if let Some((parent, backup, _)) = moved {
-            parent.remove_file(backup.as_bytes())?;
+            if propagate {
+                let cleanup = (|| -> Result<()> {
+                    ensure!(
+                        staged_stamp.is_some()
+                            && parent
+                                .status(backup.as_bytes())?
+                                .map(|status| stamp(&status))
+                                == staged_stamp,
+                        "staged file changed during removal"
+                    );
+                    parent.remove_file(backup.as_bytes())?;
+                    parent.0.sync_all()?;
+                    Ok(())
+                })();
+                if cleanup.is_err() {
+                    log::warn!("Unable to clean up committed removal backup");
+                }
+            } else {
+                parent.remove_file(backup.as_bytes())?;
+            }
         }
-        self.placeholders(&index, false)?;
+        let markers = self.placeholders(&index, false);
+        if propagate {
+            if markers.is_err() {
+                log::warn!("Post-commit removal cleanup failed");
+            }
+        } else {
+            markers?;
+        }
         drop(index);
         if download && logical.num("type")? == 1 && logical.number_or("size", 0)? == 0 {
             self.apply_without_data(&record.entry)?;

@@ -335,7 +335,7 @@ class Ipv6AndNatTests(unittest.TestCase):
             store_b.close()
 
     @unittest.skipUnless(_has_ipv6_loopback(), "IPv6 loopback unavailable")
-    def test_ipv6_lan_multicast_discovery_syncs_without_known_hosts(self):
+    def test_ipv6_lan_discovery_syncs_without_known_hosts(self):
         with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp:
             udp.bind(("::", 0))
             lan_port = udp.getsockname()[1]
@@ -345,7 +345,7 @@ class Ipv6AndNatTests(unittest.TestCase):
         dir_b = self.root / "lan6_b"
         dir_a.mkdir()
         dir_b.mkdir()
-        (dir_a / "mcast6.txt").write_bytes(b"discovered over ipv6 ff08 multicast")
+        (dir_a / "mcast6.txt").write_bytes(b"discovered by IPv6 LAN")
 
         store_a = Store(self.root / "lan6_state_a")
         store_b = Store(self.root / "lan6_state_b")
@@ -374,7 +374,7 @@ class Ipv6AndNatTests(unittest.TestCase):
             folder_b = node_b.add_folder(str(dir_b), StandardKey(key.read_key), searchlan=True)
             eventually(
                 lambda: (dir_b / "mcast6.txt").is_file()
-                and (dir_b / "mcast6.txt").read_bytes() == b"discovered over ipv6 ff08 multicast",
+                and (dir_b / "mcast6.txt").read_bytes() == b"discovered by IPv6 LAN",
                 timeout=15,
             )
             with folder_a.lock, folder_b.lock:

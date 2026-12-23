@@ -89,6 +89,32 @@ def signed_history_matches(node, fid, expected):
     return {path.decode(): decode(entry)[b"main"][b"state"] for path, entry in rows} == expected
 
 
+def manifest_download_summary(receiver, fid, paths):
+    """Read only the target at timeout; do not change the acceptance check."""
+    counts = {"exact": 0, "missing": 0, "different": 0, "unreadable": 0}
+    for path, payload in paths.items():
+        try:
+            if not (receiver.share / path).is_file():
+                counts["missing"] += 1
+            elif (receiver.share / path).read_bytes() == payload:
+                counts["exact"] += 1
+            else:
+                counts["different"] += 1
+        except OSError:
+            counts["unreadable"] += 1
+    try:
+        rows = receiver.http("GET", f"folders/{fid}/files")["files"]
+        wanted = [row for row in rows if row.get("path") in paths]
+        counts["indexed"] = len(wanted)
+        counts["partial"] = sum(0 < row.get("progress", 0) < 100 for row in wanted)
+        counts["reported_complete"] = sum(row.get("progress") == 100 for row in wanted)
+        counts["synclevel"] = receiver.http("GET", f"folders/{fid}").get("synclevel")
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+        # Keep the original timeout even if management is unresponsive.
+        counts["target_api"] = type(exc).__name__
+    return counts
+
+
 class ManifestPageTests(DaemonTestCase):
     port_pairs = 4
 
@@ -162,10 +188,14 @@ class ManifestPageTests(DaemonTestCase):
                          lambda: destination.is_file() and destination.read_bytes() == paths[chosen])
                 self.assertFalse(any((receiver.share / path).is_file() for path in paths if path != chosen))
                 receiver.http("PATCH", route, {"synclevel": 2})
-                wait_for("full manifest download", 60, lambda: all(
-                    (receiver.share / path).is_file() and (receiver.share / path).read_bytes() == payload
-                    for path, payload in paths.items()
-                ))
+                try:
+                    wait_for("full manifest download", 60, lambda: all(
+                        (receiver.share / path).is_file() and (receiver.share / path).read_bytes() == payload
+                        for path, payload in paths.items()
+                    ))
+                except RuntimeError as error:
+                    error.add_note(f"Target manifest download status: {manifest_download_summary(receiver, fid, paths)}")
+                    raise
             receiver.stop()
 
     @requires_version("v3", feature="selective-sync")

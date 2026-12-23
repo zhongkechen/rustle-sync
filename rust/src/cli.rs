@@ -19,7 +19,10 @@ use crate::bencode::{bytes, dict, int, Value};
 use crate::crypto::{
     generate_peer_id, path_value, read_path, safe_link, sha1, RelativePath, ShareKey,
 };
-use crate::folder::{display_path, now, save, stamp, visible_name, Folder, Preferences, Tree};
+use crate::folder::{
+    display_path, now, read_marker_file, save, stamp, visible_name, Folder, OpenDirectory,
+    Preferences, Stamp, StreamRules, Tree,
+};
 use crate::peer::{Published, Session};
 use crate::rate::Rates;
 use crate::transfer::{content_hash, make_info};
@@ -309,35 +312,36 @@ pub fn run(args: Direct) -> Result<()> {
                 args.docker_network.as_deref(),
             )?;
             let tree = link.snapshot()?;
+            // Only a directory publication uses the source root's StreamsList.
+            // A standalone regular file or symlink does not opt into streams.
+            let streams = if source.is_dir() && !source.is_symlink() {
+                StreamRules::read(&OpenDirectory::root(&source)?)?
+            } else {
+                StreamRules::default()
+            };
             let mut plan = Publication {
                 key: &folder.key,
                 tree: &tree,
                 entries: BTreeMap::new(),
+                streams,
                 peer,
                 replace,
             };
-            if source.is_dir() && !source.is_symlink() && remote_path.is_none() {
-                for child in fs::read_dir(&source)? {
-                    let child = child?;
-                    let name = child.file_name().as_bytes().to_vec();
-                    if visible_name(&name) {
-                        plan.visit(&child.path(), &mut vec![name])?;
-                    }
-                }
-            } else {
-                let mut path = match remote_path {
-                    Some(value) => relative(&value)?,
-                    None => vec![source
-                        .file_name()
-                        .context("source needs a filename")?
-                        .as_bytes()
-                        .to_vec()],
-                };
-                for depth in 1..path.len() {
-                    plan.directory(path[..depth].to_vec(), 0o755, now())?;
-                }
-                plan.visit(&source, &mut path)?;
+            // Directories and regular files both default to their source
+            // basename. Visiting the directory itself also publishes empty
+            // directories and applies the same destination conflict checks.
+            let mut path = match remote_path {
+                Some(value) => relative(&value)?,
+                None => vec![source
+                    .file_name()
+                    .context("source needs a filename")?
+                    .as_bytes()
+                    .to_vec()],
+            };
+            for depth in 1..path.len() {
+                plan.directory(path[..depth].to_vec(), 0o755, now())?;
             }
+            plan.visit(&source, &mut path, true)?;
             link.publish(plan.entries)?;
         }
         Operation::Delete { path, recursive } => {
@@ -417,6 +421,7 @@ struct Publication<'a> {
     key: &'a ShareKey,
     tree: &'a Tree,
     entries: BTreeMap<RelativePath, Published>,
+    streams: StreamRules,
     peer: PeerId,
     replace: bool,
 }
@@ -436,7 +441,7 @@ impl Publication<'_> {
         )
     }
 
-    fn visit(&mut self, source: &Path, path: &mut RelativePath) -> Result<()> {
+    fn visit(&mut self, source: &Path, path: &mut RelativePath, explicit: bool) -> Result<()> {
         ensure!(
             (1..=32).contains(&path.len()) && path.iter().all(|part| visible_name(part)),
             "unsupported source path"
@@ -453,7 +458,7 @@ impl Publication<'_> {
                 let name = item.file_name().as_bytes().to_vec();
                 if visible_name(&name) {
                     path.push(name);
-                    self.visit(&item.path(), path)?;
+                    self.visit(&item.path(), path, false)?;
                     path.pop();
                 }
             }
@@ -485,6 +490,14 @@ impl Publication<'_> {
                 stamp(&file.metadata()?) == snapshot,
                 "source changed during publication"
             );
+            let name = source.file_name().context("source needs a filename")?;
+            if read_marker_file(&file, name.as_bytes()).is_some() {
+                ensure!(
+                    !explicit,
+                    "Download the file before publishing its placeholder"
+                );
+                return Ok(());
+            }
             let mut main = dict([
                 ("path", path_value(path)),
                 ("type", int(1)),
@@ -493,6 +506,7 @@ impl Publication<'_> {
                 ("mtime", Value::Int(status.mtime().max(0))),
                 ("size", int(usize::try_from(snapshot.size)?)),
             ]);
+            self.attributes(&file, snapshot, path)?;
             let source = if snapshot.size > 0 {
                 let info = make_info(&file, snapshot, self.key)?;
                 main.put("hash", bytes(content_hash(&info, self.key)?));
@@ -508,6 +522,39 @@ impl Publication<'_> {
         } else {
             bail!("source entry is neither a file, directory nor relative symbolic link");
         }
+        Ok(())
+    }
+
+    fn attributes(&mut self, file: &fs::File, snapshot: Stamp, path: &RelativePath) -> Result<()> {
+        // A stream is represented as one additional path component beneath
+        // its regular-file parent. Respect the same depth limit as scanning.
+        if path.len() >= 32 {
+            return Ok(());
+        }
+        for name in self.streams.selected_names(file)? {
+            let Some((source, observed)) = self.streams.publication_source(file, &name)? else {
+                continue;
+            };
+            let mut attribute_path = path.clone();
+            attribute_path.push(name);
+            let info = make_info(&source, observed, self.key)?;
+            let main = dict([
+                ("path", path_value(&attribute_path)),
+                ("type", int(5)),
+                ("state", int(1)),
+                ("size", int(usize::try_from(observed.size)?)),
+                ("hash", bytes(content_hash(&info, self.key)?)),
+                (
+                    "npieces",
+                    int(info.data("pieces")?.len() / self.key.digest_size()),
+                ),
+            ]);
+            self.add(attribute_path, main, Some((source, observed, info)))?;
+        }
+        ensure!(
+            stamp(&file.metadata()?) == snapshot,
+            "source changed during publication"
+        );
         Ok(())
     }
 

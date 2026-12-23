@@ -95,6 +95,10 @@ pub(crate) struct Session {
     time_limit: u64,
     diagnostic: Option<DiagnosticCallback>,
     peer_name: Option<PeerNameCallback>,
+    #[cfg(test)]
+    manifest_requests: usize,
+    #[cfg(test)]
+    availability_requests: Vec<Vec<u8>>,
 }
 
 pub(crate) struct Published {
@@ -146,6 +150,10 @@ impl Session {
             time_limit: 0,
             diagnostic: None,
             peer_name: None,
+            #[cfg(test)]
+            manifest_requests: 0,
+            #[cfg(test)]
+            availability_requests: Vec::new(),
         }
     }
 
@@ -177,6 +185,13 @@ impl Session {
         self.rates
             .download
             .wait(size, || self.check_active().is_ok())
+    }
+
+    /// Guard the local durable portion only, never while waiting for a peer.
+    pub(crate) fn download_commit(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.rates.download_commit(&self.paused)?;
+        self.check_active()?;
+        Ok(guard)
     }
 
     fn upload_bytes(&mut self, channel: ChannelId, data: &[u8]) -> Result<()> {
@@ -331,16 +346,27 @@ impl Session {
     }
 
     fn dispatch(&mut self) -> Result<()> {
-        self.dispatch_before(Instant::now() + OPERATION_TIMEOUT)
+        self.check_active()?;
+        // Return to the idle reconciliation loop after a complete heartbeat.
+        let frame = self.tunnel.receive_idle()?;
+        self.dispatch_frame(frame)
     }
 
     fn dispatch_before(&mut self, deadline: Instant) -> Result<()> {
         self.check_active()?;
+        let frame = self.tunnel.receive_before(deadline)?;
+        self.dispatch_frame(frame)
+    }
+
+    fn dispatch_frame(&mut self, frame: MuxFrame) -> Result<()> {
         let MuxFrame {
             op,
             channel: id,
             payload,
-        } = self.tunnel.receive_before(deadline)?;
+        } = frame;
+        if op == 5 {
+            return Ok(());
+        }
         let allocated = self
             .outbound
             .values()
@@ -659,6 +685,10 @@ impl Session {
                 }
                 b"get_files" | b"get_files_next" => {
                     if kind == b"get_files" {
+                        #[cfg(test)]
+                        {
+                            self.manifest_requests += 1;
+                        }
                         let paths = message.field("paths")?.list()?;
                         ensure!(paths.len() <= 1000, "invalid manifest query count");
                         let paths: Vec<_> = paths
@@ -694,9 +724,11 @@ impl Session {
                         .get("prev_hash")
                         .cloned()
                         .unwrap_or(bytes(vec![0; self.folder.key.digest_size()]));
+                    #[cfg(test)]
+                    self.availability_requests.push(previous.bytes()?.to_vec());
                     let mut result = dict([
                         ("m", bytes(b"have_pieces")),
-                        ("hash", bytes(&hash)),
+                        ("hash", bytes(hash)),
                         ("prev_hash", previous.clone()),
                     ]);
                     if !bits.is_empty() && previous.bytes()? != hash {
@@ -875,7 +907,7 @@ impl Session {
                 else {
                     continue;
                 };
-                match folder.finish(incoming, info, &cache) {
+                match folder.finish(incoming, info, &cache, || self.download_commit()) {
                     Ok(true) => {
                         cache.clear()?;
                         if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
@@ -912,21 +944,52 @@ impl Session {
 
     fn reconcile_inner(&mut self) -> Result<()> {
         self.check_active()?;
-        self.folder.scan()?;
+        self.folder.scan_for_reconcile()?;
         let tree = self.state_tree()?;
         let (channel, public, root) = self.open_state(tree.root())?;
+        let checkpoint_enabled = self.folder.preferences().selective
+            && matches!(self.folder.key.kind, b'B' | b'E' | b'H');
+        let peer = self.tunnel.remote;
+        let checkpoint = if checkpoint_enabled {
+            self.folder.availability_checkpoint(peer, &root)
+        } else {
+            None
+        };
+        let mut observed = None;
         if root == tree.root() {
             let (hash, _) = tree.availability(&self.folder.key)?;
+            let previous = if checkpoint_enabled {
+                checkpoint.as_ref().map_or_else(
+                    || vec![0; self.folder.key.digest_size()],
+                    |state| state.remote.clone(),
+                )
+            } else {
+                hash.to_vec()
+            };
             self.tunnel.message(
                 channel,
                 &dict([
                     ("m", bytes(b"get_have_pieces")),
-                    ("prev_hash", bytes(&hash)),
+                    ("prev_hash", bytes(&previous)),
                 ]),
             )?;
-            if self.expect(channel, b"have_pieces")?.data("hash")? == hash {
+            let response = self.expect(channel, b"have_pieces")?;
+            let remote_hash = response.data("hash")?;
+            if checkpoint_enabled && remote_hash.len() == self.folder.key.digest_size() {
+                observed = Some(remote_hash.to_vec());
+            }
+            let same_settled_state = observed.is_some()
+                && checkpoint.as_ref().is_some_and(|state| {
+                    state.remote == remote_hash && state.settled.as_deref() == Some(hash)
+                });
+            if remote_hash == hash || (same_settled_state && self.folder.selective_idle(&tree)?) {
                 self.close(channel)?;
-                return self.apply_offers();
+                self.apply_offers()?;
+                if let Some(observed) = observed {
+                    self.folder
+                        .remember_availability(peer, root, observed, Some(hash.to_vec()));
+                }
+                return Ok(());
             }
         }
 
@@ -954,7 +1017,17 @@ impl Session {
             }
             offers.push(entry.clone());
         }
-        self.send_offers(channel, local.root(), &offers, pending)
+        self.send_offers(channel, local.root(), &offers, pending)?;
+        if let Some(observed) = observed.filter(|_| root == local.root()) {
+            let settled = if offers.is_empty() {
+                Some(local.availability(&self.folder.key)?.0.to_vec())
+            } else {
+                None
+            };
+            self.folder
+                .remember_availability(peer, root, observed, settled);
+        }
+        Ok(())
     }
 
     fn file_error(&self, error: anyhow::Error) -> Result<()> {
@@ -1574,6 +1647,96 @@ mod tests {
         check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES)?;
         assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES + 1, MAX_MANIFEST_BYTES).is_err());
         assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selective_idle_reconcile_reuses_remote_availability_across_connections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&dest)?;
+
+        let key = ShareKey::generate(Some(2), None)?;
+        let read = ShareKey::parse(&key.read_key())?;
+        let owner = Arc::new(Folder::new(
+            source.clone(),
+            key,
+            dir.path().join("source-index"),
+            [2; 20],
+            false,
+            Default::default(),
+        )?);
+        std::fs::write(source.join("old.txt"), b"previous contents")?;
+        owner.scan()?;
+        std::fs::remove_file(source.join("old.txt"))?;
+        let contents = b"kept unselected until an explicit request";
+        std::fs::write(source.join("live.txt"), contents)?;
+        owner.scan()?;
+        let full = owner.tree()?;
+        assert!(full.entries.values().any(|entry| {
+            entry.field("main").and_then(|main| main.num("state")).ok() == Some(2)
+        }));
+        let remote_hash = full.availability(&owner.key)?.0.to_vec();
+        let receiver = Arc::new(Folder::new(
+            dest.clone(),
+            read,
+            dir.path().join("dest-index"),
+            [1; 20],
+            false,
+            crate::folder::Preferences {
+                selective: true,
+                ..Default::default()
+            },
+        )?);
+
+        let round = |peer_id, uploading: bool| -> Result<(usize, Vec<Vec<u8>>)> {
+            let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
+            client.remote = peer_id;
+            server.local = peer_id;
+            let paused = Arc::new(AtomicBool::new(false));
+            let rates = Arc::new(Rates::new(0, 0)?);
+            let owner_rates = Arc::new(Rates::new(0, 0)?);
+            if !uploading {
+                owner_rates.upload.update(0);
+            }
+            let mut responder =
+                Session::new(server, Arc::clone(&owner), paused.clone(), owner_rates);
+            let responder = std::thread::spawn(move || {
+                while responder.dispatch().is_ok() {}
+                (responder.manifest_requests, responder.availability_requests)
+            });
+            let mut session = Session::new(client, Arc::clone(&receiver), paused, rates);
+            let result = session.reconcile();
+            drop(session);
+            let seen = responder.join().expect("peer responder panicked");
+            result?;
+            Ok(seen)
+        };
+        assert_eq!(round([2; 20], true)?, (1, vec![]));
+        assert_eq!(receiver.tree()?.root(), full.root());
+        assert!(!dest.join("live.txt").exists());
+        let first = round([2; 20], true)?;
+        assert_eq!(round([2; 20], true)?, (0, vec![remote_hash.clone()]));
+        assert_eq!(first, (1, vec![vec![0; 20]]));
+        assert!(!dest.join("live.txt").exists());
+        assert_eq!(round([3; 20], true)?, (1, vec![vec![0; 20]]));
+
+        let idle_hash = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
+        assert_ne!(remote_hash, idle_hash);
+        assert_eq!(round([2; 20], false)?, (0, vec![remote_hash.clone()]));
+        assert_eq!(round([2; 20], true)?, (1, vec![idle_hash]));
+
+        let id = hex::encode(crate::crypto::sha1(&[b"live.txt"]));
+        assert!(receiver.select(&id, true, false)?);
+        assert_eq!(round([2; 20], true)?, (1, vec![remote_hash]));
+        assert_eq!(std::fs::read(dest.join("live.txt"))?, contents);
+
+        std::fs::write(source.join("new.txt"), b"new signed manifest")?;
+        owner.scan()?;
+        assert_eq!(round([2; 20], true)?, (1, vec![]));
+        assert_eq!(receiver.tree()?.root(), owner.tree()?.root());
         Ok(())
     }
 

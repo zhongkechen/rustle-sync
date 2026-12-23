@@ -22,7 +22,7 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 | `list [--all]` | Lists and verifies the share manifest. `--all` includes entries other than regular files as well as deletion records. |
 | `pull OUTPUT [--cache CACHE] [--delete]` | Downloads a directory snapshot. The piece cache can be reused on later runs. Only use `--delete` if you want remote deletion records to remove local entries. |
 | `resume PATH OUTPUT CACHE [--fallback-peer HOST:PORT]` | Resumes a download for one path relative to the share. Repeat `--fallback-peer` to specify more than one alternate source. |
-| `publish SOURCE [--remote-path PATH] [--replace]` | Publishes a file or directory tree. Only use `--replace` if you intend to overwrite existing entries. |
+| `publish SOURCE [--remote-path PATH] [--replace]` | Publishes a file or directory tree. Managed selective-sync placeholders cannot be explicitly published and are omitted from directory publication. Only use `--replace` if you intend to overwrite existing entries. |
 | `delete PATH [--recursive]` | Publishes a deletion record for an entry in the share. Deleting a nonempty directory requires `--recursive`. |
 
 When a peer closes a v2 file channel before sending any reply, `pull` retries

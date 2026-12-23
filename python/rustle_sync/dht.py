@@ -23,7 +23,7 @@ log = logging.getLogger(__name__)
 K_BUCKET_SIZE = 8
 ALPHA = 3
 NODE_ID_LEN = 20
-DEFAULT_REFRESH_INTERVAL = 300.0
+DEFAULT_REFRESH_INTERVAL = 180.0
 DEFAULT_PEER_TTL = 1800.0
 TOKEN_ROTATE_INTERVAL = 300.0
 QUERY_TIMEOUT = 2.0
@@ -896,10 +896,9 @@ class DhtNode:
                     except ValueError:
                         continue
                     with self._lock:
-                        last = self._last_announced.get(ih, 0.0)
-                    if now - last < self.refresh_interval:
-                        continue
-                    with self._lock:
+                        last = self._last_announced.get(ih)
+                        if last is not None and now - last < self.refresh_interval:
+                            continue
                         self._last_announced[ih] = now
                     self.lookup_and_announce(ih, announce_port=ann_port)
             self.wakeup.wait(min(5.0, max(0.2, self.refresh_interval / 4)))

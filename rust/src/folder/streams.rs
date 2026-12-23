@@ -61,10 +61,10 @@ impl AttributeStamp {
 }
 
 #[derive(Default)]
-pub(super) struct StreamRules(Vec<(Vec<u8>, bool)>);
+pub(crate) struct StreamRules(Vec<(Vec<u8>, bool)>);
 
 impl StreamRules {
-    pub(super) fn read(root: &OpenDirectory) -> Result<Self> {
+    pub(crate) fn read(root: &OpenDirectory) -> Result<Self> {
         let file = match root
             .child(b".sync", false)
             .and_then(|dir| dir.open_file(b"StreamsList"))
@@ -104,6 +104,31 @@ impl StreamRules {
 
     pub(super) fn dormant(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The CLI publisher shares the daemon's bounded allowlist and fd-based
+    /// reads. It never enumerates attributes without explicit stream rules.
+    pub(crate) fn selected_names(&self, file: &File) -> Result<Vec<Vec<u8>>> {
+        if self.dormant() {
+            return Ok(Vec::new());
+        }
+        let mut names = attribute_names(file)?;
+        names.retain(|name| self.includes(name));
+        names.sort();
+        Ok(names)
+    }
+
+    pub(crate) fn publication_source(
+        &self,
+        file: &File,
+        name: &[u8],
+    ) -> Result<Option<(File, Stamp)>> {
+        if !self.includes(name) {
+            return Ok(None);
+        }
+        attribute(file, name)?
+            .map(|value| data_file(&value))
+            .transpose()
     }
 }
 

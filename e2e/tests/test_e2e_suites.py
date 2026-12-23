@@ -26,22 +26,51 @@ class E2EProfileTests(unittest.TestCase):
         self.assertTrue(result.wasSuccessful(), result.errors)
         return result.testsRun
 
+    def test_link_join_fixture_uses_requested_unicode_share_basename(self):
+        from cli_cases import build_cli_suite
+        from client_adapters import PeerAdapter
+        from contracts import LINK_JOIN_SHARE_NAME
+
+        class Spec:
+            def make(self, *args, **kwargs):
+                return PeerAdapter(*args, **kwargs)
+
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            for name in ("../outside", "a/b", "a\\b", "a:", "a ", "state", "reference-data", ".hidden"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    PeerAdapter("peer", Path(tmp) / "node", 1, 2, share_basename=name)
+
+        case = next(case for case in profiles.select_cases("v3")
+                    if case.name == "link_join_contract")
+
+        def inspect(target, peer, timeout):
+            self.assertEqual(target.share.name, "share")
+            self.assertEqual(peer.share.name, LINK_JOIN_SHARE_NAME)
+            self.assertTrue(peer.share.is_dir())
+            self.assertEqual(peer.share.parent, peer.root)
+
+        with patch("contracts.link_join_contract", side_effect=inspect) as check:
+            suite = build_cli_suite([case], [("target", Spec()), ("peer", Spec())])
+            self.assertEqual(self.run_suite(suite), 1)
+            check.assert_called_once()
+
     def test_catalog_is_unique_and_profiles_are_cumulative(self):
         baseline, extended, full = [
             {case.name for case in profiles.select_cases(name)}
             for name in ("v2", "v3", "rustle")
         ]
-        self.assertEqual((len(baseline), len(extended), len(full)), (22, 29, 29))
+        self.assertEqual((len(baseline), len(extended), len(full)), (22, 29, 30))
         self.assertEqual(len(profiles.CATALOG), len(full))
         self.assertLess(baseline, extended)
-        self.assertEqual(extended, full)
+        self.assertLess(extended, full)
         self.assertEqual(profiles.select_cases("rustle"), profiles.select_cases("all"))
         self.assertEqual({case.tier for case in profiles.select_cases("v2")}, {"v2"})
         self.assertEqual({case.tier for case in profiles.select_cases("v3")}, {"v2", "v3"})
 
     def test_default_catalog_covers_both_creators_and_owners(self):
         cases = profiles.select_cases("all")
-        self.assertEqual(len(cases), 29)
+        self.assertEqual(len(cases), 30)
         self.assertEqual({case.role for case in cases if case.kind == "sync"}, {"target", "peer"})
         self.assertEqual({case.role for case in cases if case.kind == "membership"}, {"target", "peer"})
         with self.assertRaisesRegex(ValueError, "No membership adapter"):

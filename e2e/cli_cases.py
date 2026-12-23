@@ -22,6 +22,8 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
             endpoints = []
             for i, (role, command) in enumerate(specs):
                 options = {"api_key": secrets.token_urlsafe(24)} if case.kind == "contract" else {}
+                if role == "peer" and case.name == "link_join_contract":
+                    options["share_basename"] = contracts.LINK_JOIN_SHARE_NAME
                 endpoint = command.make(role, Path(work) / role, *ports[2*i:2*i+2], **options)
                 endpoints.append(endpoint)
                 stack.callback(endpoint.stop)

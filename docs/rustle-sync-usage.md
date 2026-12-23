@@ -59,6 +59,8 @@ The equivalent management operation is `DELETE /api/v2/folders/{id}?fromalldevic
 - A/B and G/H are standard share families. For an encrypted D/E/F share, D allows reading and writing, E allows reading and decryption, and F stores and forwards ciphertext without decryption. Use F for a host that should not have plaintext access. The M key links your own devices; do not send it as a folder invitation.
 - To download only selected files, enable **Selective sync** when adding the share, then use the **Files** tab to download what you need. Removing a local copy through selective sync is different from deleting the shared file in the filesystem. With a read/write share, an ordinary deletion can propagate to other devices.
 
+For management API clients, `PATCH /api/v2/folders/{id}/files/{fileId}` with `{"download":false}` evicts only the local copy. Explicitly adding `"remove":true` publishes a signed deletion to other devices instead. The latter requires a writable selective share and a complete, unchanged local regular file; directories, placeholders, incomplete files and read-only shares are rejected. A successful request returns `{"id":fileId,"removed":true}` after saving the deletion record, so the file no longer appears in the live list. The legacy `setfilemode` action with `selected=false&removefromall=true` follows the same deletion rules.
+
 Check the current sync mode under **Sync preferences** in the share details. **Show .rsls placeholders** controls only the placeholder files; it does not turn selective sync on or off.
 
 After clearing local copies, selecting a nested file downloads that file only, even if its parent folder was excluded. Other files in that folder stay remote-only until selected.
@@ -121,7 +123,7 @@ This example lists local shares with `curl`. Include credentials if you enabled 
 curl -fsS http://127.0.0.1:8888/api/v2/folders
 ```
 
-Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
+Send the configured API key in `X-Api-Key` (not in the URL), or use configured Basic authentication. If Basic is not configured, unauthorized REST requests return a Bearer challenge instead of triggering a browser Basic login prompt. The dashboard's API-key prompt keeps the entered key only in page memory, clears any previously stored session key and requires re-entry after a page reload. A directly authenticated `GET /api/v2/token` can issue a separate, non-renewable 30-minute API token for `Authorization: Bearer …`. A token issued for the legacy `/gui/` interface is cookie-bound and cannot authorize REST requests.
 
 | REST path | Purpose |
 | --- | --- |

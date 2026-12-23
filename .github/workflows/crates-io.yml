@@ -3,26 +3,57 @@ name: Publish to crates.io
 on:
   release:
     types: [published]
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/crates-io.yml'
+      - '.github/workflows/release-gate.yml'
+      - 'packaging/check_release_version.py'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/__init__.py'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  publish:
-    if: github.event_name == 'release' || github.ref == 'refs/heads/master'
+  release-gate:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/release-gate.yml
+
+  verify:
+    if: >-
+      ${{ !cancelled() &&
+          ((github.event_name == 'pull_request' && needs.release-gate.result == 'skipped') ||
+           ((github.event_name == 'release' || github.event_name == 'workflow_dispatch') && needs.release-gate.result == 'success')) }}
+    needs: release-gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Test and verify the crate
+      - name: Check source versions
+        run: python3 packaging/check_release_version.py
+      - name: Verify the crate without publishing
         working-directory: rust
-        run: |
-          cargo +stable test --locked
-          cargo +stable publish --locked --registry crates-io --dry-run
+        run: cargo +stable publish --locked --registry crates-io --dry-run
+
+  publish:
+    if: github.event_name == 'release'
+    needs: [release-gate, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the verified source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Publish rustle-sync
         working-directory: rust
         env:
