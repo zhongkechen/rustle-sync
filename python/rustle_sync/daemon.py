@@ -1765,13 +1765,13 @@ class Node:
                 sync_extended_attributes=self.sync_extended_attributes,
             )
             self.folders[fid] = folder
-            if config.searchlan:
+            if not config.paused and config.searchlan:
                 self.lan_wakeup.set()
-            if config.searchdht and self.dht is not None:
+            if not config.paused and config.searchdht and self.dht is not None:
                 self.dht.wakeup.set()
-            if config.usetracker and self.tracker is not None:
+            if not config.paused and config.usetracker and self.tracker is not None:
                 self.tracker.wakeup.set()
-            if config.relay and self.relay_pool is not None and self.relay_pool.endpoints():
+            if not config.paused and config.relay and self.relay_pool is not None and self.relay_pool.endpoints():
                 self.relay_pool.register_all()
             self.rescan(fid)
             if self.master_folder is not None:

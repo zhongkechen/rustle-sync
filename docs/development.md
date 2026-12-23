@@ -63,6 +63,8 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. This does not change wire or disk path encoding. The current Rust selection persistence still rejects non-UTF-8 paths; management listing and lookup do not imply support for selecting those files.
 
+Standard folder registration and preference updates use the same REST preference parser: JSON booleans for flags and an integer from 0 to 4 for `transferpriority`. The canonical discovery fields `searchlan`, `searchdht`, `usetracker`, and `relay` take precedence over their aliases `search_lan`, `use_dht`, `use_tracker`, and `use_relay_server`. An initially paused share must not scan or synchronize before it is resumed. The management regression checks invalid registration, preference precedence, persistence after restart, and exact delivery only after resume.
+
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 An open state channel answers file, node and availability queries from the tree advertised by its latest `get_root`. An interleaved channel can advertise a newer snapshot. The daemon regression opens both channels on one tunnel, changes the share between requests and verifies each signed tree against its own advertised root.
@@ -212,9 +214,10 @@ The **Summary** tab of each Python or Rust CI run shows this table for each E2E 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. When supplied,
-`--timeout` overrides each readiness or sync polling wait across the catalog
-and workflows, and `--quiet-time` overrides how long they observe an unwanted
-transfer. With neither flag, catalog cases default to 60 and 5 seconds and
+`--timeout` sets the catalog readiness or sync polling wait and sets a minimum
+for workflow waits, leaving larger case-specific budgets intact.
+`--quiet-time` overrides how long they observe an unwanted transfer.
+With neither flag, catalog cases default to 60 and 5 seconds and
 workflows keep their case-specific defaults. These switches do not change
 protocol timers, socket I/O limits, subprocess limits, or the overall CI job
 deadline. All browser cases use the same Chromium or Google Chrome discovery
@@ -433,6 +436,13 @@ own output is valid.
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
+Both daemons use SQLite WAL with `synchronous=FULL` for the local state database.
+The daemon keeps a connection open while it holds the exclusive volume lock,
+so each durable commit does not require an immediate checkpoint.
+Keep the database on a filesystem supporting SQLite local shared-memory locks;
+copy the entire stopped storage volume, including any recovery sidecars, not just
+the main SQLite file. Do not copy a running database file directly.
 
 The daemon writes staged data at its final offsets in the receiving share's `.sync/<uppercase path SHA-1>.!sync` file. Hash each raw relative path component followed by a NUL, including the last component. The sparse file has no header; Rustle SQLite holds the signed metadata and durable prefix lengths. The older development-only `storage/pieces/` and `.sync/Parts/` layouts are not read. Downloads with bytes only in those old caches must fetch those bytes again; already installed files are unaffected. Final installation assembles and verifies a temporary file in the destination's own parent directory, then replaces the destination atomically.
 

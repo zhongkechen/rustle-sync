@@ -149,6 +149,12 @@ class Store(StageProgress):
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if (app_id, version) != (APPLICATION_ID, SCHEMA_VERSION):
                 raise ValueError(f"Unsupported shared state format (application_id={app_id}, version={version})")
+            # Commit to the WAL without weakening crash durability. The daemon
+            # owns the volume lock and keeps this connection open until shutdown.
+            mode = self._db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if mode.lower() != "wal":
+                raise RuntimeError("Shared storage does not support WAL")
+            self._db.execute("PRAGMA synchronous = FULL")
             # Existing v1 stores predate the additive staging progress table.
             self._db.executescript(_stage_schema())
         except Exception:
