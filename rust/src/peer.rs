@@ -106,12 +106,15 @@ pub(crate) struct Session {
     time_limit: u64,
     diagnostic: Option<DiagnosticCallback>,
     peer_name: Option<PeerNameCallback>,
+    reconciled: Option<Box<dyn Fn() + Send>>,
     #[cfg(test)]
     manifest_requests: usize,
     #[cfg(test)]
     manifest_paths: Vec<Vec<u8>>,
     #[cfg(test)]
     availability_requests: Vec<Vec<u8>>,
+    #[cfg(test)]
+    offered_entries: usize,
     #[cfg(test)]
     omit_availability_bitlist: bool,
 }
@@ -165,12 +168,15 @@ impl Session {
             time_limit: 0,
             diagnostic: None,
             peer_name: None,
+            reconciled: None,
             #[cfg(test)]
             manifest_requests: 0,
             #[cfg(test)]
             manifest_paths: Vec::new(),
             #[cfg(test)]
             availability_requests: Vec::new(),
+            #[cfg(test)]
+            offered_entries: 0,
             #[cfg(test)]
             omit_availability_bitlist: false,
         }
@@ -237,6 +243,10 @@ impl Session {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn on_reconciled(&mut self, callback: Box<dyn Fn() + Send>) {
+        self.reconciled = Some(callback);
     }
 
     pub(crate) fn compressed_tx_bytes(&self) -> (u64, u64) {
@@ -795,6 +805,10 @@ impl Session {
                         entry_path(entry, &self.folder.key)?;
                         self.folder.key.verify_entry(public.as_ref(), entry)?;
                     }
+                    #[cfg(test)]
+                    {
+                        self.offered_entries += items.len();
+                    }
                     self.offered.push(items, record_size)?;
                     return Ok(());
                 }
@@ -983,6 +997,9 @@ impl Session {
         let result = self.reconcile_inner();
         if result.is_ok() {
             self.folder.last_sync.store(now(), Ordering::Relaxed);
+            if let Some(callback) = &self.reconciled {
+                callback();
+            }
         }
         result
     }
@@ -1030,9 +1047,22 @@ impl Session {
             if remote_hash == hash || (same_settled_state && self.folder.selective_idle(&tree)?) {
                 self.close(channel)?;
                 self.apply_offers()?;
+                let advertised = remote_hash != hash
+                    && checkpoint.as_ref().is_some_and(|state| state.advertised);
+                if advertised {
+                    // With only one known-host direction the other daemon can
+                    // initiate its pull on this incoming tunnel, not dial us.
+                    // Its demand can change before its availability digest.
+                    self.wait_for_availability_pull()?;
+                }
                 if let Some(observed) = observed {
-                    self.folder
-                        .remember_availability(peer, root, observed, Some(hash.to_vec()));
+                    self.folder.remember_availability(
+                        peer,
+                        root,
+                        observed,
+                        Some(hash.to_vec()),
+                        advertised,
+                    );
                 }
                 return Ok(());
             }
@@ -1080,15 +1110,31 @@ impl Session {
             }
             offers.push(entry.clone());
         }
-        self.send_offers(channel, local.root(), &offers, pending)?;
+        // Same signed root: offers are availability advertisements, not
+        // new versions to be committed. A selective peer may legitimately
+        // decline every advertised piece. Cache the exact attempted snapshot,
+        // not an assumption that the remote actually downloaded anything.
+        let availability_only = observed.is_some()
+            && root == local.root()
+            && offers.iter().all(|entry| {
+                entry_path(entry, &self.folder.key).is_ok_and(|path| {
+                    remote
+                        .entries
+                        .get(&path)
+                        .is_some_and(|previous| previous.get("sig") == entry.get("sig"))
+                })
+            });
+        let attempted =
+            self.send_offers(channel, local.root(), &offers, pending, availability_only)?;
         if let Some(observed) = observed.filter(|_| root == local.root()) {
-            let settled = if offers.is_empty() {
+            let settled = if attempted && availability_only {
                 Some(local.availability(&self.folder.key)?.0.to_vec())
             } else {
                 None
             };
+            let advertised = settled.is_some() && !offers.is_empty();
             self.folder
-                .remember_availability(peer, root, observed, settled);
+                .remember_availability(peer, root, observed, settled, advertised);
         }
         Ok(())
     }
@@ -1155,7 +1201,7 @@ impl Session {
             .map(|(path, _)| path.clone())
             .collect();
         let offers: Vec<_> = tree.entries.values().cloned().collect();
-        self.send_offers(channel, tree.root(), &offers, pending)?;
+        self.send_offers(channel, tree.root(), &offers, pending, false)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let remote = self.snapshot()?;
@@ -1298,22 +1344,56 @@ impl Session {
         Ok(root)
     }
 
+    fn wait_for_availability_pull(&mut self) -> Result<()> {
+        let hard = Instant::now() + OPERATION_TIMEOUT;
+        let idle = Duration::from_secs(2);
+        let mut deadline = Instant::now() + idle;
+        loop {
+            let remaining = deadline.min(hard).saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let ready = self.tunnel.ready(remaining);
+            match ready {
+                Ok(false) => return Ok(()),
+                Err(error)
+                    if self.inbound.is_empty()
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof) =>
+                {
+                    return Ok(())
+                }
+                Err(error) => return Err(error),
+                Ok(true) => {}
+            }
+            self.dispatch()?;
+            self.apply_offers()?;
+            if !self.inbound.is_empty() {
+                deadline = Instant::now() + idle;
+            }
+        }
+    }
+
     fn send_offers(
         &mut self,
         mut channel: ChannelId,
         local_root: &[u8],
         offers: &[Value],
         pending: HashSet<RelativePath>,
-    ) -> Result<()> {
+        availability_only: bool,
+    ) -> Result<bool> {
         // Some peers consume only the first files message on a state channel.
         // A one-shot publisher cannot rely on a later reconciliation pass, so
         // confirm each page and open a new channel for the next one.
-        let window_size = if self.strict {
+        let window_size = if self.strict || availability_only {
             OFFER_PAGE
         } else {
             OFFER_WINDOW
         };
         let mut windows = offers.chunks(window_size).peekable();
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let mut attempted = true;
         while let Some(window) = windows.next() {
             self.check_active()?;
             let paths = window
@@ -1329,7 +1409,12 @@ impl Session {
                     ]),
                 )?;
             }
-            self.serve_offered(&paths, &pending)?;
+            let offered =
+                self.serve_offered(&paths, &pending, availability_only.then_some(deadline))?;
+            if availability_only && !offered {
+                self.close(channel)?;
+                return Ok(false);
+            }
 
             // Peers need not support a new acknowledgement message. Use a
             // signed snapshot as the fence for an intermediate offer window:
@@ -1338,7 +1423,22 @@ impl Session {
             if windows.peek().is_none() {
                 break;
             }
-            if self.strict {
+            if availability_only {
+                // The signed metadata is already identical. A missing piece
+                // request is not a failed metadata commit, and a full signed
+                // snapshot is not useful as an acknowledgement. Still open
+                // a fresh channel for peers consuming only one offer page.
+                self.close(channel)?;
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                let (next, _, advertised) = self.open_state(local_root)?;
+                if advertised != local_root {
+                    self.close(next)?;
+                    return Ok(false);
+                }
+                channel = next;
+            } else if self.strict {
                 self.close(channel)?;
                 ensure!(
                     self.confirm_offer_window(window, &paths, &pending)?,
@@ -1347,18 +1447,21 @@ impl Session {
                 channel = self.open_state(local_root)?.0;
             } else if !self.confirm_offer_window(window, &paths, &pending)? {
                 // Daemon sync can reconcile again on its next pass.
+                attempted = false;
                 break;
             }
         }
-        self.close(channel)
+        self.close(channel)?;
+        Ok(attempted)
     }
 
     fn serve_offered(
         &mut self,
         paths: &[RelativePath],
         pending: &HashSet<RelativePath>,
-    ) -> Result<()> {
-        let hard_deadline = Instant::now() + OPERATION_TIMEOUT;
+        hard_deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let hard_deadline = hard_deadline.unwrap_or_else(|| Instant::now() + OPERATION_TIMEOUT);
         let mut deadline = Instant::now() + Duration::from_secs(2);
         while paths
             .iter()
@@ -1384,7 +1487,13 @@ impl Session {
                 deadline = Instant::now() + Duration::from_secs(2);
             }
         }
-        Ok(())
+        Ok(Instant::now() < hard_deadline
+            && !self.inbound.values().any(|channel| {
+                channel
+                    .served
+                    .as_ref()
+                    .is_some_and(|path| paths.contains(path) && pending.contains(path))
+            }))
     }
 
     fn confirm_offer_window(
@@ -1986,6 +2095,110 @@ mod tests {
         check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES)?;
         assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES + 1, MAX_MANIFEST_BYTES).is_err());
         assert!(check_manifest_budget(MAX_MANIFEST_ENTRIES, MAX_MANIFEST_BYTES + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selective_seed_declined_offer_settles_and_remains_pullable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner_key = ShareKey::generate(Some(2), None)?;
+        let read_key = owner_key.read_key();
+        let make = |name: &str, key, peer, selective| -> Result<_> {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root)?;
+            Ok(Arc::new(Folder::new(
+                root,
+                key,
+                dir.path().join(format!("{name}-index")),
+                peer,
+                false,
+                crate::folder::Preferences {
+                    selective,
+                    ..Default::default()
+                },
+            )?))
+        };
+        let owner = make("owner", owner_key, [3; 20], false)?;
+        let seed = make("seed", ShareKey::parse(&read_key)?, [1; 20], true)?;
+        let receiver = make("receiver", ShareKey::parse(&read_key)?, [2; 20], true)?;
+        let contents = b"read-only selective source still serves explicit pulls";
+        std::fs::write(owner.root.join("live.txt"), contents)?;
+        for i in 0..12 {
+            std::fs::write(owner.root.join(format!("old-{i}")), b"tombstone")?;
+        }
+        owner.scan()?;
+        for i in 0..12 {
+            std::fs::remove_file(owner.root.join(format!("old-{i}")))?;
+        }
+        owner.scan()?;
+
+        let round = |local: &Arc<Folder>, local_id, remote: &Arc<Folder>, remote_id| -> Result<_> {
+            let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
+            client.local = local_id;
+            client.remote = remote_id;
+            server.local = remote_id;
+            server.remote = local_id;
+            let paused = Arc::new(AtomicBool::new(false));
+            let rates = Arc::new(Rates::new(0, 0)?);
+            let mut responder =
+                Session::new(server, Arc::clone(remote), paused.clone(), rates.clone());
+            let responder = std::thread::spawn(move || -> Result<_> {
+                while responder.dispatch().is_ok() {
+                    responder.apply_offers()?;
+                }
+                Ok((responder.manifest_requests, responder.offered_entries))
+            });
+            let mut session = Session::new(client, Arc::clone(local), paused, rates);
+            let result = session.reconcile();
+            drop(session);
+            let seen = responder.join().expect("peer responder panicked")?;
+            result?;
+            Ok(seen)
+        };
+
+        round(&seed, [1; 20], &owner, [3; 20])?;
+        round(&receiver, [2; 20], &owner, [3; 20])?;
+        let id = hex::encode(crate::crypto::sha1(&[b"live.txt"]));
+        assert!(seed.select(&id, true, false)?);
+        round(&seed, [1; 20], &owner, [3; 20])?;
+        assert_eq!(std::fs::read(seed.root.join("live.txt"))?, contents);
+        assert!(!receiver.root.join("live.txt").exists());
+        let root = seed.tree()?.root().to_vec();
+        assert_eq!(root, receiver.tree()?.root());
+        assert_ne!(
+            seed.tree()?.availability(&seed.key)?.0,
+            receiver.tree()?.availability(&receiver.key)?.0
+        );
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (1, 1));
+        for _ in 0..2 {
+            assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+        }
+        assert!(!receiver.root.join("live.txt").exists());
+
+        assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
+        assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?, (0, 0));
+
+        // Selecting a file doesn't change its availability before download.
+        let before = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
+        assert!(receiver.select(&id, true, false)?);
+        assert_eq!(before, receiver.tree()?.availability(&receiver.key)?.0);
+        assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
+        assert_eq!(std::fs::read(receiver.root.join("live.txt"))?, contents);
+        assert_ne!(before, receiver.tree()?.availability(&receiver.key)?.0);
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+
+        // A new remote availability snapshot invalidates the previous hint.
+        assert!(receiver.select(&id, false, false)?);
+        assert_eq!(receiver.tree()?.root(), root);
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (1, 1));
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+        assert!(!receiver.root.join("live.txt").exists());
+
+        std::fs::write(owner.root.join("new.txt"), b"owner's new version")?;
+        owner.scan()?;
+        round(&receiver, [2; 20], &owner, [3; 20])?;
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?.0, 1);
+        assert_eq!(seed.tree()?.root(), owner.tree()?.root());
         Ok(())
     }
 
