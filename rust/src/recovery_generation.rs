@@ -370,6 +370,59 @@ pub(crate) fn open_selected_piece(
     Ok(plaintext)
 }
 
+/// Preflight authenticated, decrypted live paths before staging any files.
+///
+/// Each entry is a byte-component path and whether it denotes a directory.
+/// The caller authenticates and decodes the complete inventory first.
+/// The budgets are caller-selected component limits, not wire-format limits.
+/// This is lexical validation only; filesystem aliases, symlink targets,
+/// existing destinations and races still need checks at installation.
+#[allow(dead_code)]
+pub(crate) fn validate_recovery_paths(
+    entries: &[(Vec<Vec<u8>>, bool)],
+    max_entries: u64,
+    max_path_bytes: u64,
+) -> Result<()> {
+    ensure!(
+        max_entries < 1 << 63 && max_path_bytes < 1 << 63,
+        "Invalid recovery path budget"
+    );
+    ensure!(
+        entries.len() as u64 <= max_entries,
+        "Recovery path entry budget exhausted"
+    );
+    let mut remaining = max_path_bytes;
+    for (path, _) in entries {
+        ensure!(
+            (1..=32).contains(&path.len()),
+            "Invalid recovery path entry"
+        );
+        for name in path {
+            ensure!(
+                name.len() as u64 <= remaining,
+                "Recovery path byte budget exhausted"
+            );
+            remaining -= name.len() as u64;
+            ensure!(
+                crate::folder::visible_name(name) && !name.eq_ignore_ascii_case(b".sync"),
+                "Unsafe recovery path component"
+            );
+        }
+    }
+    // A lexical ancestor precedes its first descendant immediately.
+    let mut ordered: Vec<_> = entries.iter().collect();
+    ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    for adjacent in ordered.windows(2) {
+        let (parent, directory) = adjacent[0];
+        let (path, _) = adjacent[1];
+        ensure!(
+            path != parent && (*directory || !path.starts_with(parent)),
+            "Conflicting recovery paths"
+        );
+    }
+    Ok(())
+}
+
 /// Reconstruct an authenticated content object into anonymous trusted staging.
 /// The caller has authenticated the descriptor, exact selected inventory and
 /// complete ordered piece list, authorized reading, and supplied a trusted
@@ -631,6 +684,41 @@ mod tests {
         fs::write(&current, format!("{}\n", "0".repeat(64)))?;
         assert!(read(&key, 0, 7, &digest).is_err());
         assert_eq!(fs::read(&block)?, ciphertext);
+        Ok(())
+    }
+
+    #[test]
+    fn decrypted_path_preflight_matches_shared_vectors() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            name: String,
+            entries: Vec<(Vec<String>, bool)>,
+            max_entries: u64,
+            max_path_bytes: u64,
+            valid: bool,
+        }
+        let vectors: Vec<Vector> =
+            serde_json::from_str(include_str!("recovery_path_vectors.json"))?;
+        for vector in vectors {
+            let entries: Vec<_> = vector
+                .entries
+                .into_iter()
+                .map(|(path, directory)| {
+                    let path = path
+                        .iter()
+                        .map(hex::decode)
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    Ok((path, directory))
+                })
+                .collect::<Result<_>>()?;
+            assert_eq!(
+                validate_recovery_paths(&entries, vector.max_entries, vector.max_path_bytes)
+                    .is_ok(),
+                vector.valid,
+                "{}",
+                vector.name
+            );
+        }
         Ok(())
     }
 

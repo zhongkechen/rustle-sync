@@ -12,6 +12,8 @@ from tempfile import TemporaryFile
 from typing import Sequence
 
 from .encrypted_objects import MAX_PIECE, _TAG_SIZE, ObjectKind, open_piece
+from .filesystem import MAX_PATH_DEPTH, safe_name
+from .ignore import internal_name
 
 
 def _generation(selector: bytes) -> str:
@@ -283,6 +285,50 @@ def open_selected_piece(
         plaintext = open_piece(read_secret, share_id, kind, version, index, length, ciphertext, digest)
         _require_current(recovery, generation)
         return plaintext
+
+
+def validate_recovery_paths(
+    entries: tuple[tuple[tuple[bytes, ...], bool], ...],
+    *, max_entries: int, max_path_bytes: int,
+) -> None:
+    """Preflight authenticated, decrypted live paths before staging any files.
+
+    Each entry is a byte-component path and whether it denotes a directory.
+    The caller parses and authenticates the full inventory first. Bounds are
+    caller-selected component budgets, not final wire-format limits. This is
+    lexical validation only: destination aliases, symlink targets, existing
+    filesystem entries, and races must still be checked at installation.
+    """
+    if (type(max_entries) is not int or type(max_path_bytes) is not int or
+            not 0 <= max_entries < 1 << 63 or not 0 <= max_path_bytes < 1 << 63):
+        raise ValueError("Invalid recovery path budget")
+    if type(entries) is not tuple or len(entries) > max_entries:
+        raise ValueError("Recovery path entry budget exhausted")
+    remaining = max_path_bytes
+    for entry in entries:
+        if type(entry) is not tuple or len(entry) != 2:
+            raise ValueError("Invalid recovery path entry")
+        path, directory = entry
+        if (type(path) is not tuple or not 1 <= len(path) <= MAX_PATH_DEPTH or
+                type(directory) is not bool):
+            raise ValueError("Invalid recovery path entry")
+        for name in path:
+            if type(name) is not bytes:
+                raise ValueError("Unsafe recovery path component")
+            if len(name) > remaining:
+                raise ValueError("Recovery path byte budget exhausted")
+            remaining -= len(name)
+            if not safe_name(name) or internal_name(name) or name.lower() == b".sync":
+                raise ValueError("Unsafe recovery path component")
+
+    # Lexical order makes an ancestor adjacent to its first descendant.
+    previous = None
+    for path, directory in sorted(entries, key=lambda entry: entry[0]):
+        if previous is not None:
+            parent, parent_directory = previous
+            if path == parent or (not parent_directory and path[:len(parent)] == parent):
+                raise ValueError("Conflicting recovery paths")
+        previous = path, directory
 
 
 def stage_selected_content(

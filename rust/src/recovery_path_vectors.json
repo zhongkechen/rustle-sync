@@ -1,0 +1,543 @@
+[
+  {
+    "name": "empty_inventory",
+    "entries": [],
+    "max_entries": 0,
+    "max_path_bytes": 0,
+    "valid": true
+  },
+  {
+    "name": "unordered_live_tree",
+    "entries": [
+      [
+        [
+          "61",
+          "6368696c64"
+        ],
+        false
+      ],
+      [
+        [
+          "6162"
+        ],
+        false
+      ],
+      [
+        [
+          "61"
+        ],
+        true
+      ],
+      [
+        [
+          "61",
+          "ff"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": true
+  },
+  {
+    "name": "implicit_parent",
+    "entries": [
+      [
+        [
+          "61",
+          "66696c65"
+        ],
+        false
+      ],
+      [
+        [
+          "61",
+          "6f74686572"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": true
+  },
+  {
+    "name": "duplicate_path",
+    "entries": [
+      [
+        [
+          "61"
+        ],
+        false
+      ],
+      [
+        [
+          "61"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "duplicate_kind_conflict",
+    "entries": [
+      [
+        [
+          "61"
+        ],
+        false
+      ],
+      [
+        [
+          "61"
+        ],
+        true
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "non_directory_ancestor",
+    "entries": [
+      [
+        [
+          "61",
+          "62"
+        ],
+        false
+      ],
+      [
+        [
+          "7a"
+        ],
+        false
+      ],
+      [
+        [
+          "61"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "nested_non_directory_ancestor",
+    "entries": [
+      [
+        [
+          "61"
+        ],
+        true
+      ],
+      [
+        [
+          "61",
+          "62",
+          "63"
+        ],
+        false
+      ],
+      [
+        [
+          "61",
+          "62"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "directory_parent",
+    "entries": [
+      [
+        [
+          "61",
+          "62"
+        ],
+        false
+      ],
+      [
+        [
+          "61"
+        ],
+        true
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": true
+  },
+  {
+    "name": "distinct_byte_prefix",
+    "entries": [
+      [
+        [
+          "61"
+        ],
+        false
+      ],
+      [
+        [
+          "6162",
+          "63"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": true
+  },
+  {
+    "name": "empty_path",
+    "entries": [
+      [
+        [],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "empty_component",
+    "entries": [
+      [
+        [
+          "61",
+          ""
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "dot",
+    "entries": [
+      [
+        [
+          "2e"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "parent_component",
+    "entries": [
+      [
+        [
+          "61",
+          "2e2e"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "embedded_slash",
+    "entries": [
+      [
+        [
+          "612f62"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "embedded_backslash",
+    "entries": [
+      [
+        [
+          "615c62"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "nul",
+    "entries": [
+      [
+        [
+          "610062"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "reserved_metadata",
+    "entries": [
+      [
+        [
+          "2e73796e63",
+          "5265636f76657279"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "reserved_metadata_case_alias",
+    "entries": [
+      [
+        [
+          "2e53594e43",
+          "5265636f76657279"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "reserved_nested_metadata",
+    "entries": [
+      [
+        [
+          "61",
+          "2e73796e63",
+          "5265636f76657279"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "reserved_temporary",
+    "entries": [
+      [
+        [
+          "612e2173796e63"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "exact_depth",
+    "entries": [
+      [
+        [
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": true
+  },
+  {
+    "name": "too_deep",
+    "entries": [
+      [
+        [
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61",
+          "61"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 32,
+    "max_path_bytes": 4096,
+    "valid": false
+  },
+  {
+    "name": "exact_budget",
+    "entries": [
+      [
+        [
+          "6162"
+        ],
+        false
+      ],
+      [
+        [
+          "61",
+          "62"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 2,
+    "max_path_bytes": 4,
+    "valid": true
+  },
+  {
+    "name": "count_budget",
+    "entries": [
+      [
+        [
+          "61"
+        ],
+        false
+      ],
+      [
+        [
+          "62"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 1,
+    "max_path_bytes": 4,
+    "valid": false
+  },
+  {
+    "name": "byte_budget_counts_all_components",
+    "entries": [
+      [
+        [
+          "61",
+          "78"
+        ],
+        false
+      ],
+      [
+        [
+          "61",
+          "79"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 2,
+    "max_path_bytes": 3,
+    "valid": false
+  },
+  {
+    "name": "empty_count_budget",
+    "entries": [
+      [
+        [
+          "61"
+        ],
+        false
+      ]
+    ],
+    "max_entries": 0,
+    "max_path_bytes": 10,
+    "valid": false
+  },
+  {
+    "name": "invalid_count_budget",
+    "entries": [],
+    "max_entries": 9223372036854775808,
+    "max_path_bytes": 0,
+    "valid": false
+  },
+  {
+    "name": "invalid_byte_budget",
+    "entries": [],
+    "max_entries": 0,
+    "max_path_bytes": 9223372036854775808,
+    "valid": false
+  }
+]

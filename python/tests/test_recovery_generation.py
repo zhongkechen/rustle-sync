@@ -18,12 +18,37 @@ from rustle_sync.recovery_generation import (
     stage_ciphertext_block,
     stage_selected_content,
     stage_recovery_index,
+    validate_recovery_paths,
     verify_ciphertext_block,
     verify_selected_generation,
 )
 
 
 class RecoveryGenerationTests(unittest.TestCase):
+    def test_decrypted_path_preflight_matches_shared_vectors(self):
+        vector_path = Path(__file__).resolve().parents[2] / "rust/src/recovery_path_vectors.json"
+        vectors = json.loads(vector_path.read_text())
+        for vector in vectors:
+            with self.subTest(case=vector["name"]):
+                entries = tuple((tuple(bytes.fromhex(s) for s in parts), directory)
+                                for parts, directory in vector["entries"])
+                args = dict(max_entries=vector["max_entries"],
+                            max_path_bytes=vector["max_path_bytes"])
+                if vector["valid"]:
+                    validate_recovery_paths(entries, **args)
+                else:
+                    with self.assertRaises(ValueError):
+                        validate_recovery_paths(entries, **args)
+
+        # The decoded component API accepts immutable bytes and explicit kinds.
+        for entries in ([((b"a",), True)], (((b"a",), 1),),
+                        (((bytearray(b"a"),), True),), (((b"a",), None),)):
+            with self.assertRaises(ValueError):
+                validate_recovery_paths(entries, max_entries=32, max_path_bytes=4096)
+        for budget in (-1, True, 1.0):
+            with self.assertRaises(ValueError):
+                validate_recovery_paths((), max_entries=budget, max_path_bytes=0)
+
     def test_prepare_empty_layout_preserves_existing_selection_and_refuses_links(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "share"
