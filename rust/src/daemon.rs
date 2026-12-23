@@ -3312,13 +3312,14 @@ mod management_io_tests {
     fn pre_authentication_transport_failure_has_peer_io_context() -> Result<()> {
         let (socket, remote) = std::os::unix::net::UnixStream::pair()?;
         drop(remote);
+        let key = ShareKey::generate(Some(2), None)?;
         let result = Tunnel::connect(
             Stream::Relayed(socket, "127.0.0.1:12345".parse()?),
-            [1; 20],
-            &[2; 20],
+            crate::crypto::generate_peer_id(),
+            &key.share,
             crate::wire::Credential {
-                password: vec![3; 20],
-                encrypted: false,
+                password: key.password.clone(),
+                encrypted: key.encrypted(),
             },
         );
         let error = result.err().context("closed peer unexpectedly accepted")?;
