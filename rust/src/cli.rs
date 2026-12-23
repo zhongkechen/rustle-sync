@@ -188,7 +188,7 @@ fn folder(root: &Path, cache: &Path, key: ShareKey, id: PeerId) -> Result<Arc<Fo
     )?))
 }
 
-// Match Python's ascii() of a UTF-8 path decoded with surrogateescape.
+// Match Python's quoted UTF-8 path with surrogateescape.
 // In particular, invalid UTF-8 bytes must not collide with a real U+FFFD,
 // and tabs, newlines, controls and quotes must not create extra columns.
 fn quoted_name(raw: &[u8]) -> String {
@@ -210,10 +210,14 @@ fn quoted_name(raw: &[u8]) -> String {
                     out.push('\\');
                     out.push(c);
                 }
-                ' '..='~' => out.push(c),
-                c if c as u32 <= 0xff => write!(out, "\\x{:02x}", c as u32).unwrap(),
-                c if c as u32 <= 0xffff => write!(out, "\\u{:04x}", c as u32).unwrap(),
-                c => write!(out, "\\U{:08x}", c as u32).unwrap(),
+                c if matches!(c as u32, 0..=0x1f | 0x7f..=0xa0 | 0xad | 0x61c | 0x1680 | 0x180e | 0x2000..=0x200f | 0x2028..=0x202f | 0x205f..=0x206f | 0x3000 | 0xfeff) => {
+                    if c as u32 <= 0xff {
+                        write!(out, "\\x{:02x}", c as u32).unwrap();
+                    } else {
+                        write!(out, "\\u{:04x}", c as u32).unwrap();
+                    }
+                }
+                c => out.push(c),
             }
         }
         for byte in chunk.invalid() {
@@ -722,9 +726,13 @@ mod tests {
         assert_eq!(quoted_name(b"a'b\"c\n\\\x7f"), "'a\\'b\"c\\n\\\\\\x7f'");
         assert_eq!(quoted_name(b"a-\xfe"), r"'a-\udcfe'");
         assert_eq!(quoted_name(b"a-\xff"), r"'a-\udcff'");
-        assert_eq!(quoted_name("a-\u{fffd}".as_bytes()), r"'a-\ufffd'");
-        assert_eq!(quoted_name("文😀".as_bytes()), r"'\u6587\U0001f600'");
+        assert_eq!(quoted_name("a-\u{fffd}".as_bytes()), "'a-�'");
+        assert_eq!(quoted_name("文😀".as_bytes()), "'文😀'");
         assert_eq!(quoted_name(b"\xf0\x9f"), r"'\udcf0\udc9f'");
+        assert_eq!(
+            quoted_name("a\u{2028}b\u{202e}".as_bytes()),
+            r"'a\u2028b\u202e'"
+        );
     }
 
     #[test]

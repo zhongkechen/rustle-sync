@@ -35,8 +35,25 @@ def _entry_state(state):
 
 
 def _quoted_name(path):
-    # Stable ASCII output, independent of locale and without lossy decoding.
-    return ascii(os.fsencode(path).decode("utf-8", "surrogateescape"))
+    # Preserve complete UTF-8 names for existing CLI consumers, while
+    # escaping bytes that cannot be decoded and characters that would
+    # obscure a row boundary or reorder its display.
+    name = os.fsencode(path).decode("utf-8", "surrogateescape")
+    quote = '"' if "'" in name and '"' not in name else "'"
+    escapes = {"\\": r"\\", "\t": r"\t", "\r": r"\r", "\n": r"\n", quote: "\\" + quote}
+    parts = [quote]
+    for ch in name:
+        cp = ord(ch)
+        if ch in escapes:
+            parts.append(escapes[ch])
+        elif (cp < 0x20 or 0x7f <= cp <= 0xa0 or cp in (0xad, 0x61c, 0x1680, 0x180e, 0x3000, 0xfeff)
+              or 0x2000 <= cp <= 0x200f or 0x2028 <= cp <= 0x202f or 0x205f <= cp <= 0x206f
+              or 0xdc80 <= cp <= 0xdcff):
+            parts.append(f"\\x{cp:02x}" if cp <= 0xff else f"\\u{cp:04x}")
+        else:
+            parts.append(ch)
+    parts.append(quote)
+    return "".join(parts)
 
 
 def _build_parser():

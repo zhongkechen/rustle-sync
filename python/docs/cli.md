@@ -31,10 +31,10 @@ connection diagnostics. `list` returns only live regular files, with columns
 `list --all` returns `TYPE	STATE	PATH	SIZE	HAVE/PIECES`, with
 `file`, `dir`, `symlink` or `xattr` types and `live` or `deleted` states.
 Symlink rows append a tab and `-> TARGET`. Rows are sorted by the complete
-logical byte path. Paths and targets use Python-style ASCII string literals:
-tabs/newlines, quotes, non-ASCII characters, and invalid UTF-8 bytes are escaped
-(the latter as `\udcXX`), so distinct paths never collapse and each row remains
-one line. For example, a symlink row is:
+logical byte path. Paths and targets use quoted UTF-8 strings: printable Unicode
+remains readable, while tabs/newlines, quotes, control and directional characters,
+selected invisible spaces, and invalid UTF-8 bytes (the latter as `\udcXX`) are
+escaped, preserving distinct paths and one line per row. For example, a symlink row is:
 
 ```text
 symlink	live	'alias'	0	0/0	-> 'note.txt'

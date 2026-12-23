@@ -273,7 +273,7 @@ class CLIWorkflowTests(DaemonTestCase):
             return all(name in rows for name in (
                 "a-z", "a/nested.txt", "empty.txt", "gone.txt", "note.txt",
                 "alias", "empty-dir", "quote", ".txt"
-            )) and ("\\u6587.txt" in rows or "\u6587.txt" in rows)
+            )) and ("\u6587.txt" in rows)
 
         wait_for("all live entries indexed", 15, all_live)
         (daemon.share / "gone.txt").unlink()
@@ -283,14 +283,14 @@ class CLIWorkflowTests(DaemonTestCase):
                  lambda: "gone.txt" not in listing() and "gone.txt" in listing("--all"))
 
         # Assert complete stdout, not matching a path anywhere in a line.
-        # Tabs/quotes and non-ASCII names remain single escaped columns.
+        # Tabs/quotes remain escaped; printable UTF-8 names stay readable.
         self.assertEqual(listing(), (
             "'a-z'\t3\t1/1\n"
             "'a/nested.txt'\t3\t1/1\n"
             "'empty.txt'\t0\t0/0\n"
             "'note.txt'\t5\t1/1\n"
             '"quote\'\\t.txt"\t1\t1/1\n'
-            "'\\u6587.txt'\t1\t1/1\n"
+            "'\u6587.txt'\t1\t1/1\n"
         ))
         self.assertEqual(listing("--all"), (
             "dir\tlive\t'a'\t0\t0/0\n"
@@ -302,7 +302,7 @@ class CLIWorkflowTests(DaemonTestCase):
             "file\tdeleted\t'gone.txt'\t0\t0/0\n"
             "file\tlive\t'note.txt'\t5\t1/1\n"
             'file\tlive\t"quote\'\\t.txt"\t1\t1/1\n'
-            "file\tlive\t'\\u6587.txt'\t1\t1/1\n"
+            "file\tlive\t'\u6587.txt'\t1\t1/1\n"
         ))
         self.assertTrue((daemon.share / "alias").is_symlink())
         self.assertEqual(os.readlink(daemon.share / "alias"), "note.txt")

@@ -1218,9 +1218,10 @@ class PeerIdAndCliTests(unittest.TestCase):
             (b"a'b\"c\n\\\x7f", "'a\\'b\"c\\n\\\\\\x7f'"),
             (b"a-\xfe", r"'a-\udcfe'"),
             (b"a-\xff", r"'a-\udcff'"),
-            ("a-\ufffd".encode("utf-8"), r"'a-\ufffd'"),
-            ("文😀".encode("utf-8"), r"'\u6587\U0001f600'"),
+            ("a-\ufffd".encode("utf-8"), "'a-�'"),
+            ("文😀".encode("utf-8"), "'文😀'"),
             (b"\xf0\x9f", r"'\udcf0\udc9f'"),
+            ("a\u2028b\u202e".encode("utf-8"), r"'a\u2028b\u202e'"),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(_quoted_name(os.fsdecode(raw)), expected)

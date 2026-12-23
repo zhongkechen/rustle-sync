@@ -30,8 +30,8 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 可用分片数／总分片数）。`list --all` 的列为 `TYPE	STATE	PATH	SIZE	HAVE/PIECES`，
 类型为 `file`、`dir`、`symlink` 或 `xattr`，状态为 `live` 或 `deleted`。
 符号链接行末追加制表符和 `-> TARGET`。按完整逻辑字节路径排序。路径与目标使用 Python 风格的
-ASCII 字符串字面量：转义制表符、换行符、引号、非 ASCII 字符及无效 UTF-8 字节
-（后者表示为 `\udcXX`），避免不同路径折叠，且每条记录只占一行。例如：
+UTF-8 引号字符串：可打印的 Unicode 字符保留原样；制表符、换行符、引号、控制及方向字符、
+部分不可见空白和无效 UTF-8 字节（后者表示为 `\udcXX`）均转义，避免不同路径折叠，且每条记录只占一行。例如：
 
 ```text
 symlink	live	'alias'	0	0/0	-> 'note.txt'
