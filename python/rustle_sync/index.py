@@ -39,6 +39,8 @@ log = logging.getLogger(__name__)
 
 
 MAX_IDLE_SECONDS = 12
+# Require sustained unchanged reconciliations before lengthening outbound polls.
+OUTBOUND_IDLE_WARMUP_SECONDS = 6
 PEER_RECENT_SECONDS = 5
 DIRECT_ROUTE_RECENT_SECONDS = 15
 
@@ -198,10 +200,18 @@ class Folder:
         with self.lock:
             previous = self._idle_contacts.pop(endpoint, None)
             if idle and revision == self.sync_revision:
-                count = min(2, previous[1] + 1) if previous and previous[0] == revision else 1
+                same = previous is not None and previous[0] == revision
+                first = previous[3] if same else now
+                if now - first < OUTBOUND_IDLE_WARMUP_SECONDS:
+                    # A single unchanged snapshot can occur in the middle of
+                    # a peer's publication burst. Keep the normal cadence.
+                    count, due = 0, now
+                else:
+                    count = min(2, previous[1] + 1) if same else 1
+                    due = now + idle_poll_seconds(count)
                 if len(self._idle_contacts) >= 4096:
                     del self._idle_contacts[next(iter(self._idle_contacts))]
-                self._idle_contacts[endpoint] = (revision, count, now + idle_poll_seconds(count))
+                self._idle_contacts[endpoint] = (revision, count, due, first)
 
     def peer_reconciled(self, peer_id):
         with self.lock:

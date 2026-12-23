@@ -460,6 +460,7 @@ fn redundant_peer_error(
 
 type ContactKey = (String, String, bool);
 type ContactRevision = (u64, u64, usize, bool, bool);
+const OUTBOUND_IDLE_WARMUP: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
 struct Contacts {
@@ -471,7 +472,7 @@ struct ContactAttempt {
     started: Instant,
     failures: u32,
     retry_at: Option<Instant>,
-    idle: Option<(ContactRevision, u8, Instant)>,
+    idle: Option<(ContactRevision, u8, Instant, Instant)>,
 }
 
 impl ContactAttempt {
@@ -497,18 +498,26 @@ impl ContactAttempt {
     }
 
     fn finish_idle(&mut self, now: Instant, revision: ContactRevision) {
-        let streak = self
+        let previous = self
             .idle
-            .filter(|(previous, _, _)| *previous == revision)
-            .map_or(1, |(_, count, _)| count.saturating_add(1));
+            .filter(|(previous, _, _, _)| *previous == revision);
+        let first = previous.map_or(now, |(_, _, _, first)| first);
+        let (streak, due) = if now.saturating_duration_since(first) < OUTBOUND_IDLE_WARMUP {
+            // An unchanged snapshot can occur during a burst of peer
+            // publications. Keep normal polling until it stays quiet.
+            (0, now)
+        } else {
+            let streak = previous.map_or(1, |(_, count, _, _)| count.saturating_add(1).min(2));
+            (streak, now + crate::peer::idle_poll(streak))
+        };
         self.failures = 0;
         self.retry_at = None;
-        self.idle = Some((revision, streak, now + crate::peer::idle_poll(streak)));
+        self.idle = Some((revision, streak, due, first));
     }
 
     fn idle_waiting(&self, now: Instant, revision: ContactRevision) -> bool {
         self.idle
-            .is_some_and(|(previous, _, due)| previous == revision && now < due)
+            .is_some_and(|(previous, _, due, _)| previous == revision && now < due)
     }
 
     fn waiting(&self, now: Instant) -> bool {
@@ -3359,6 +3368,11 @@ mod management_io_tests {
         let revision = (1, 2, 3, true, true);
         let mut attempt = ContactAttempt::new(now);
         attempt.finish_idle(now, revision);
+        assert!(!attempt.idle_waiting(now, revision));
+        attempt.finish_idle(now + Duration::from_secs(3), revision);
+        assert!(!attempt.idle_waiting(now + Duration::from_secs(3), revision));
+        let now = now + OUTBOUND_IDLE_WARMUP;
+        attempt.finish_idle(now, revision);
         assert!(attempt.idle_waiting(now + Duration::from_secs(5), revision));
         assert!(!attempt.idle_waiting(now + Duration::from_secs(6), revision));
         let now = now + Duration::from_secs(6);
@@ -3379,7 +3393,17 @@ mod management_io_tests {
         attempt.finish(now, true);
         assert!(!attempt.waiting(now));
         attempt.finish_idle(now, revision);
-        assert!(!attempt.idle_waiting(now + Duration::from_secs(6), revision));
+        assert!(!attempt.idle_waiting(now, revision));
+        // Even a single new revision during the quiet interval restarts it.
+        let changed = (2, 2, 3, true, true);
+        let now = now + Duration::from_secs(3);
+        attempt.finish_idle(now, changed);
+        let now = now + Duration::from_secs(3);
+        attempt.finish_idle(now, changed);
+        assert!(!attempt.idle_waiting(now, changed));
+        let now = now + Duration::from_secs(3);
+        attempt.finish_idle(now, changed);
+        assert!(attempt.idle_waiting(now, changed));
     }
 
     #[test]
