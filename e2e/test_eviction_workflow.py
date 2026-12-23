@@ -142,6 +142,93 @@ class SelectiveEvictionTests(DaemonTestCase):
         check_only_first_selected()
 
     @requires_version("v3", feature="selective-sync")
+    def test_directory_deselection_evicts_only_unchanged_downloaded_descendants(self):
+        from disk_contract import data, decode
+
+        target = self.start_node("directory-evict-target")
+        peer = self.start_node("directory-evict-peer", command=self.peer_command)
+        owner = peer.add("ab")
+        replica = target.add("ab", owner["key"])
+        fid = replica["id"]
+        target.connect(fid, peer)
+        route = f"folders/{fid}"
+        contents = {"nested/first.txt": b"first", "nested/deep/second.txt": b"second",
+                    "nested/ignored.txt": b"will be ignored before the second eviction",
+                    "sibling/keep.txt": b"outside the requested directory"}
+
+        def files():
+            return {row["path"]: row for row in target.http("GET", f"{route}/files")["files"]}
+
+        def matches(node, name, payload):
+            path = node.share / name
+            return path.is_file() and path.read_bytes() == payload
+
+        def complete():
+            rows = files()
+            return all(name in rows and rows[name]["progress"] == 100
+                       and matches(target, name, payload) for name, payload in contents.items())
+
+        for name, payload in contents.items():
+            write(peer, name, payload)
+        wait_for("populated directory and sibling downloaded", 20, complete)
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setselectivesync", folderid=fid,
+                           selectivesync="true", clearfoldercontents="false")
+        self.assertEqual(status, 200)
+        rows = files()
+        directory = f"{route}/files/{rows['nested']['id']}"
+        for name in ("nested", *contents):
+            target.http("PATCH", f"{route}/files/{rows[name]['id']}", {"download": True})
+
+        def signature(name):
+            [(entry, stamp)] = data(target, "SELECT entry, stamp FROM files WHERE folder=? AND path=?",
+                                   (fid, name.encode()))
+            decoded = decode(entry)
+            self.assertEqual(decoded[b"main"][b"state"], 1)
+            return decoded[b"sig"], stamp
+
+        evicted = [name for name in contents if name.startswith("nested/")]
+        original = {name: signature(name)[0] for name in evicted}
+        target.http("PATCH", directory, {"download": False})
+
+        def check_evicted():
+            current = files()
+            self.assertTrue((target.share / "nested/deep").is_dir())
+            for name in evicted:
+                self.assertFalse((target.share / name).exists(), name)
+                self.assertFalse(current[name]["selectedfordownload"], name)
+                self.assertEqual(current[name]["progress"], 0, name)
+                self.assertEqual(signature(name), (original[name], None))
+                self.assertTrue(matches(peer, name, contents[name]))
+            self.assertTrue(matches(target, "sibling/keep.txt", contents["sibling/keep.txt"]))
+            versions = target.http("GET", f"{route}/archive")["versions"]
+            self.assertEqual(sorted(item["path"] for item in versions if item["reason"] == "evict"),
+                             sorted(evicted))
+
+        check_evicted()
+        target.stop()
+        target.start(10)
+        write(target, "barrier-directory-eviction.txt", b"post-restart publication")
+        wait_for("peer reconciles after local eviction", 20,
+                 lambda: matches(peer, "barrier-directory-eviction.txt", b"post-restart publication"))
+        check_evicted()
+
+        target.http("PATCH", directory, {"download": True})
+        wait_for("directory can be downloaded again", 20, complete)
+        # An unobserved local edit must never be removed as an unchanged copy.
+        target.http("PATCH", f"{route}/prefs", {"paused": True, "deletetotrash": False})
+        write(target, evicted[0], b"unpublished local edit")
+        write(target, ".sync/IgnoreList", b"ignored.txt\n")
+        target.http("PATCH", directory, {"download": False})
+        self.assertTrue(matches(target, evicted[0], b"unpublished local edit"))
+        self.assertFalse((target.share / evicted[1]).exists())
+        self.assertTrue(matches(target, "nested/ignored.txt", contents["nested/ignored.txt"]))
+        self.assertTrue(matches(peer, evicted[0], contents[evicted[0]]))
+        versions = target.http("GET", f"{route}/archive")["versions"]
+        self.assertEqual(sorted(item["path"] for item in versions if item["reason"] == "evict"),
+                         sorted(evicted))
+
+    @requires_version("v3", feature="selective-sync")
     def test_explicit_selective_file_removal_publishes_tombstones(self):
         from contextlib import closing
         import sqlite3
