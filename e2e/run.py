@@ -75,7 +75,7 @@ def main(argv=None):
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float,
-                        help="Override seconds per readiness or sync check")
+                        help="Seconds per catalog wait; minimum for workflow readiness and sync waits")
     parser.add_argument("--quiet-time", type=float,
                         help="Override seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
