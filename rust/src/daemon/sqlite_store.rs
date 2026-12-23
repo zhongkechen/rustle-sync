@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::{jobs::Job, settings::Settings, KnownHost, PeerId, Registration, State};
 use crate::bencode::{bytes, decode, dict, encode, int, Value as BValue};
-use crate::crypto::{generate_peer_id, ShareKey};
+use crate::crypto::{generate_peer_id, RelativePath, ShareKey};
 use crate::folder::Preferences;
 
 // A local registration ID is also a directory component in the piece cache.
@@ -29,6 +29,81 @@ pub(super) fn valid_folder_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+}
+
+// v1 uses hexadecimal relative local bytes in selected/excluded. The
+// existing required format field is absent in early plaintext developer
+// volumes. Only that absence enables migration of ordinary UTF-8 strings.
+fn folder_format(key: &str) -> Result<&str> {
+    if key.is_empty() {
+        return Ok("advanced");
+    }
+    let kind = key.get(..1).context("invalid stored share key family")?;
+    ensure!(
+        matches!(kind, "A" | "B" | "D" | "E" | "F" | "G" | "H" | "M"),
+        "invalid stored share key family"
+    );
+    Ok(kind)
+}
+
+pub(crate) fn read_folder_selection(
+    data: &Value,
+    field: &str,
+) -> Result<std::collections::BTreeSet<RelativePath>> {
+    let encoded = if let Some(format) = data.get("format") {
+        let key = data["key"].as_str().context("missing stored share key")?;
+        ensure!(
+            format.as_str() == Some(folder_format(key)?),
+            "stored format differs from share key"
+        );
+        true
+    } else {
+        false
+    };
+    let entries = data.get(field).cloned().unwrap_or_else(|| json!([]));
+    let entries: Vec<String> = serde_json::from_value(entries)?;
+    entries
+        .into_iter()
+        .map(|path| {
+            let raw = if encoded {
+                let raw = hex::decode(&path)?;
+                ensure!(
+                    hex::encode(&raw) == path,
+                    "invalid hexadecimal selection path"
+                );
+                raw
+            } else {
+                path.into_bytes()
+            };
+            let parts: RelativePath = raw
+                .split(|byte| *byte == b'/')
+                .map(|part| part.to_vec())
+                .collect();
+            ensure!(
+                (1..=32).contains(&parts.len())
+                    && parts.iter().all(|part| crate::folder::visible_name(part)),
+                "invalid stored selection path"
+            );
+            Ok(parts)
+        })
+        .collect()
+}
+
+fn upgrade_selection_encoding(data: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let old = Value::Object(data.clone());
+    let fmt = folder_format(old["key"].as_str().context("missing stored share key")?)?;
+    for field in ["selected", "excluded"] {
+        let paths = read_folder_selection(&old, field)?;
+        data.insert(
+            field.into(),
+            json!(paths
+                .iter()
+                .map(|path| hex::encode(path.join(&b'/')))
+                .collect::<Vec<_>>()),
+        );
+    }
+    data.insert("format".into(), json!(fmt));
+    Ok(())
 }
 
 fn parse_rate(value: &Value) -> Result<u64> {
@@ -216,6 +291,8 @@ impl SqliteStore {
         let mut folders = std::collections::BTreeMap::new();
         let mut master = None;
         for (local_id, data) in self.folders::<Value>()? {
+            read_folder_selection(&data, "selected")?;
+            read_folder_selection(&data, "excluded")?;
             if data.get("path") == Some(&Value::Null) {
                 // Disconnected shares have no Folder to load the index. Validate
                 // wire paths without opening their former root or touching data.
@@ -349,6 +426,17 @@ impl SqliteStore {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
+        if !data.is_empty() {
+            // Validate the old credential/format before a registration update.
+            // Do not allow format/key replacement to reinterpret stored paths.
+            if !data.contains_key("format") {
+                upgrade_selection_encoding(&mut data)?;
+            } else {
+                let old = Value::Object(data.clone());
+                read_folder_selection(&old, "selected")?;
+                read_folder_selection(&old, "excluded")?;
+            }
+        }
         if entry.master
             && data
                 .get("key")
@@ -382,6 +470,7 @@ impl SqliteStore {
             ("name", json!(entry.name)),
             ("service", json!(entry.master || entry.job.is_some())),
             ("key", json!(entry.secret)),
+            ("format", json!(folder_format(&entry.secret)?)),
             ("path", path),
             (
                 "hosts",
@@ -440,6 +529,25 @@ impl SqliteStore {
         }
         for entry in state.folders.values() {
             Self::write_registration(&tx, entry)?;
+        }
+        let advanced_rows = {
+            let mut query = tx.prepare(
+                "SELECT f.id,f.config FROM folders f JOIN advanced_shares a ON a.folder=f.id",
+            )?;
+            let rows = query.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (id, raw) in advanced_rows {
+            let mut data: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+            if !data.contains_key("format") {
+                upgrade_selection_encoding(&mut data)?;
+                tx.execute(
+                    "UPDATE folders SET config=?2 WHERE id=?1",
+                    params![id, serde_json::to_string(&data)?],
+                )?;
+            }
         }
         let stored_jobs = {
             let mut statement = tx.prepare("SELECT id,data FROM transfer_jobs")?;
@@ -1208,6 +1316,14 @@ impl SqliteStore {
                     row.get(0)
                 })?;
             let mut config: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+            let format = folder_format(
+                config
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .context("missing stored share key")?,
+            )?
+            .to_owned();
+            config.insert("format".into(), json!(format));
             config.insert("selected".into(), json!(included));
             config.insert("excluded".into(), json!(excluded));
             tx.execute(
@@ -1223,6 +1339,44 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_selections_use_hex_bytes_without_reinterpreting_legacy_names() -> Result<()> {
+        let key = ShareKey::generate(Some(2), Some(false))?.text;
+        let mut old = json!({"key": key, "selected": ["ff", "nested/�"], "excluded": ["nested/fe"], "extension": true});
+        upgrade_selection_encoding(old.as_object_mut().unwrap())?;
+        assert_eq!(old["format"], "A");
+        assert_eq!(old["selected"], json!(["6666", "6e65737465642fefbfbd"]));
+        assert_eq!(old["excluded"], json!(["6e65737465642f6665"]));
+        assert_eq!(old["extension"], true);
+        old["selected"] = json!(["6666", "ff", "6e65737465642fff", "6e65737465642fefbfbd"]);
+        let paths = read_folder_selection(&old, "selected")?;
+        for path in [
+            vec![b"ff".to_vec()],
+            vec![vec![0xff]],
+            vec![b"nested".to_vec(), vec![0xff]],
+            vec![b"nested".to_vec(), "�".as_bytes().to_vec()],
+        ] {
+            assert!(paths.contains(&path));
+        }
+        for invalid in ["FF", "ff 00", "f", "2e2e", "2f61", "2e73796e63", "610062"] {
+            old["selected"] = json!([invalid]);
+            assert!(
+                read_folder_selection(&old, "selected").is_err(),
+                "{invalid}"
+            );
+        }
+        old["selected"] = json!([1]);
+        assert!(read_folder_selection(&old, "selected").is_err());
+        old["selected"] = json!([]);
+        old["excluded"] = json!("ff");
+        assert!(read_folder_selection(&old, "excluded").is_err());
+        old["format"] = json!("B");
+        assert!(read_folder_selection(&old, "selected").is_err());
+        old["format"] = Value::Null;
+        assert!(read_folder_selection(&old, "selected").is_err());
+        Ok(())
+    }
 
     #[test]
     fn receive_job_write_failure_rolls_back_service_registration() -> Result<()> {

@@ -3278,12 +3278,15 @@ mod index_batch_tests {
         let share = tempfile::tempdir()?;
         let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
         db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
-        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let key = ShareKey::generate(Some(2), None)?;
+        db.execute(
+            "INSERT INTO folders VALUES ('test', ?1)",
+            [serde_json::json!({"id":"test","key":key.text,"format":"A","name":"fixture","path":share.path()}).to_string()],
+        )?;
         let stored = StoredIndex {
             id: "test".into(),
             state: state.path().into(),
         };
-        let key = ShareKey::generate(Some(2), None)?;
         let folder = Folder::new_stored(
             share.path().into(),
             ShareKey::parse(&key.text)?,
@@ -3312,7 +3315,11 @@ mod index_batch_tests {
         assert_eq!(fs::read(&target)?, b"last local copy");
         assert!(folder.selected(&path));
         assert_eq!(folder.index.lock().unwrap().entries[&path].entry, original);
-        let rows = SqliteStore::open(state.path())?.files("test")?;
+        let store = SqliteStore::open(state.path())?;
+        let config = store.folder_config("test")?.unwrap();
+        assert_eq!(config["selected"], serde_json::json!(["6b6565702e747874"]));
+        assert_eq!(config["excluded"], serde_json::json!([]));
+        let rows = store.files("test")?;
         assert_eq!(rows.len(), 1);
         assert_eq!(decode(&rows[0].entry)?, original);
         assert!(!fs::read_dir(share.path())?

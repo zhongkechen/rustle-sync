@@ -466,6 +466,7 @@ class Node:
             else:
                 self.folders[folder_cfg.id] = folder_obj
         # Do not mutate persisted state before validating the registered indexes.
+        store.upgrade_folder_selections()
         store.set_setting("dht_node_id", self.dht_node_id.hex())
         for fid in stale_job_folders:
             store.remove_folder(fid)

@@ -1264,6 +1264,23 @@ class PeerIdAndCliTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.folder = Path(stack.enter_context(TemporaryDirectory()))
 
+    def test_cli_list_names_escape_without_collapsing_bytes(self):
+        from rustle_sync.__main__ import _quoted_name
+
+        for raw, expected in (
+            (b"note.txt", "'note.txt'"),
+            (b"a'b\t", "\"a'b\\t\""),
+            (b"a'b\"c\n\\\x7f", "'a\\'b\"c\\n\\\\\\x7f'"),
+            (b"a-\xfe", r"'a-\udcfe'"),
+            (b"a-\xff", r"'a-\udcff'"),
+            ("a-\ufffd".encode("utf-8"), "'a-�'"),
+            ("文😀".encode("utf-8"), "'文😀'"),
+            (b"\xf0\x9f", r"'\udcf0\udc9f'"),
+            ("a\u2028b\u202e".encode("utf-8"), r"'a\u2028b\u202e'"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(_quoted_name(os.fsdecode(raw)), expected)
+
     def test_peer_id_generation_replaces_entire_first_byte(self):
         from rustle_sync.identity import generate_peer_id
         raw = bytes([0xff]) + bytes(range(19))
