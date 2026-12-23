@@ -4,7 +4,7 @@
 
 import base64
 from contextlib import closing
-from hashlib import sha1
+from hashlib import sha1, shake_256
 import json
 import os
 import sqlite3
@@ -17,7 +17,7 @@ from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from disk_contract import stopped_data
 from profiles import requires_version
-from sync_scenarios import observe_for, wait_for
+from sync_scenarios import observe_for, wait_for, write
 from wait_policy import quiet_window
 
 
@@ -623,6 +623,10 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(node.http("GET", "client")["paused"])
         self.assertEqual(legacy("pause")[1]["value"], {"paused": True, "sources": [4]})
         self.assertEqual(legacy("setpause", value="true")[1]["value"]["sources"], [1, 4])
+        self.assertEqual(legacy("getstatuses")[1]["value"], {
+            "loading": False, "paused": True, "sources": [1, 4],
+            "speed": {"downspeed": 0, "upspeed": 0},
+        })
         self.assertEqual(legacy("setpause", value="false")[1]["value"]["sources"], [4])
         node.stop()
         node.start(10)
@@ -634,7 +638,61 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(response["value"]["rules"], rules)
         self.assertEqual(legacy("setscheduler", enabled="false", rules=json.dumps(rules))[0], 200)
         self.assertFalse(node.http("GET", "client")["paused"])
-        self.assertEqual(legacy("getstatuses")[1]["value"], {"loading": False, "paused": False, "sources": []})
+        self.assertEqual(legacy("getstatuses")[1]["value"], {
+            "loading": False, "paused": False, "sources": [],
+            "speed": {"downspeed": 0, "upspeed": 0},
+        })
+
+    @requires_version("v2", feature="management")
+    def test_legacy_getstatuses_measures_download_speed(self):
+        self.check_legacy_transfer_speed(uploading=False)
+
+    @requires_version("v2", feature="management")
+    def test_legacy_getstatuses_measures_upload_speed(self):
+        self.check_legacy_transfer_speed(uploading=True)
+
+    def check_legacy_transfer_speed(self, *, uploading):
+        target = self.start_node("speed-target", **{
+            "upload_limit" if uploading else "download_limit": 512,
+        })
+        peer = self.start_node("speed-peer", command=self.peer_command)
+        owner, receiver = (target, peer) if uploading else (peer, target)
+        owned = owner.add("ab")
+        joined = receiver.add("ab", owned["read_key"])
+        receiver.connect(joined["id"], owner)
+        _, legacy = legacy_session(target)
+        name = "measured-transfer.bin"
+        payload = shake_256(b"observed content transfer speed").digest(3 * 1024 * 1024)
+        output = receiver.share / name
+
+        def speed():
+            status, result = legacy("getstatuses")
+            self.assertEqual(status, 200)
+            state = result["value"]
+            self.assertEqual({key: state[key] for key in ("loading", "paused", "sources")},
+                             {"loading": False, "paused": False, "sources": []})
+            measured = state["speed"]
+            self.assertEqual(set(measured), {"downspeed", "upspeed"})
+            for value in measured.values():
+                self.assertIs(type(value), int)
+                self.assertGreaterEqual(value, 0)
+            return measured
+
+        idle = {"downspeed": 0, "upspeed": 0}
+        self.assertEqual(speed(), idle)
+        write(owner, name, payload)
+        direction = "upspeed" if uploading else "downspeed"
+        opposite = "downspeed" if uploading else "upspeed"
+
+        def active():
+            measured = speed()
+            self.assertEqual(measured[opposite], 0)
+            return measured[direction] > 0 and not output.exists()
+
+        wait_for("measured transfer speed before completion", 20, active)
+        wait_for("rate-limited file arrives", 30,
+                 lambda: output.is_file() and output.read_bytes() == payload)
+        wait_for("measured speeds return to idle", 5, lambda: speed() == idle)
 
     @requires_version("v3", feature="devices")
     def test_m_key_discovers_linked_peer_and_folder(self):

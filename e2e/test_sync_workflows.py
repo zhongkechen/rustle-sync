@@ -298,15 +298,23 @@ class SyncWorkflowTests(DaemonTestCase):
         (owner.share / "removed").symlink_to("discarded-target")
         updated = receiver.share / "updated"
         removed = receiver.share / "removed"
-        wait_until(lambda: updated.is_symlink() and removed.is_symlink())
-
-        def signed_entry():
+        def signed_entry(path=b"updated"):
             uri = (receiver.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as db:
-                return db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
-                                  (fid, b"updated")).fetchone()[0]
+                row = db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
+                                 (fid, path)).fetchone()
+                return row[0] if row is not None else None
 
+        # Both backends install the link before committing its signed record.
+        # Wait for both durable records as well as the filesystem state before
+        # restarting, rather than racing the database transaction.
+        wait_until(lambda: updated.is_symlink() and removed.is_symlink()
+                   and os.readlink(updated) == "old-target"
+                   and os.readlink(removed) == "discarded-target"
+                   and signed_entry() is not None
+                   and signed_entry(b"removed") is not None)
         before = signed_entry()
+        self.assertIsNotNone(before)
         receiver.stop()
         receiver.start(10)
         if writable:

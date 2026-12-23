@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .bandwidth import record_content
 from .codec import decode, frame, rolling_checksum, sha
 from .encrypted import decrypt_file_data, decrypt_manifest_main
 from .filesystem import (
@@ -40,6 +41,7 @@ def download_file(
     tunnel.mux(3, channel, b"\x13BitTorrent proto v3" + frame(login))
     reply = tunnel.record(channel)
     data, info = reply[b"data"], decode(reply[b"meta"])[b"info"]
+    record_content(tunnel, len(data), uploading=False)
     validate_metadata(main, info, encrypted=is_encrypted, hash_fn=hash_fn, digest_size=digest_size)
     piece_size = info[b"piece length"]
     if len(data) != info[b"length"]:
