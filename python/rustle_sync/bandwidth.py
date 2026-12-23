@@ -31,6 +31,8 @@ class RateLimiter:
         self._credit = 0.0
         self._updated = time.monotonic()
         self._speed = deque()
+        self._session_speed = deque()
+        self._total = self._baseline = self._peak = 0
 
     def _prune_speed(self, bucket):
         while self._speed and self._speed[0][0] <= bucket - SPEED_BUCKETS:
@@ -42,10 +44,23 @@ class RateLimiter:
         with self._condition:
             bucket = time.monotonic_ns() // SPEED_BUCKET_NS
             self._prune_speed(bucket)
-            if self._speed and self._speed[-1][0] == bucket:
-                self._speed[-1][1] += size
-            else:
-                self._speed.append([bucket, size])
+            self._total += size
+            for samples in (self._speed, self._session_speed):
+                while samples and samples[0][0] <= bucket - SPEED_BUCKETS:
+                    samples.popleft()
+                if samples and samples[-1][0] == bucket:
+                    samples[-1][1] += size
+                else:
+                    samples.append([bucket, size])
+            self._peak = max(self._peak, sum(n for _, n in self._session_speed))
+
+    def statistics(self, *, reset=False):
+        with self._condition:
+            if reset:
+                self._baseline = self._total
+                self._peak = 0
+                self._session_speed.clear()
+            return self._peak, self._total - self._baseline, self._total
 
     def speed(self):
         # Integer content bytes per second across the four latest quarters.

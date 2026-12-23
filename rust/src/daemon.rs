@@ -3137,7 +3137,7 @@ pub fn serve(options: Options) -> Result<()> {
     let sample_node = Arc::clone(&node);
     let diagnostic_sampler = thread::spawn(move || {
         while !sample_node.stopping.load(Ordering::Acquire) {
-            sample_node.diagnostics.sample(&sample_node.storage);
+            sample_node.diagnostics.sample(&sample_node);
             sample_node.diagnostics.flush();
             for _ in 0..50 {
                 if sample_node.stopping.load(Ordering::Acquire) {

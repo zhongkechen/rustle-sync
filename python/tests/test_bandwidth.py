@@ -28,3 +28,19 @@ class TransferSpeedTests(unittest.TestCase):
                 rate.record(10)
             self.assertEqual(rate.speed(), 40)
             self.assertLessEqual(len(rate._speed), 4)
+
+    def test_session_totals_and_peak_reset_without_resetting_live_speed(self):
+        rate = RateLimiter()
+        with patch("rustle_sync.bandwidth.time.monotonic_ns", return_value=0) as clock:
+            rate.record(100)
+            clock.return_value = SPEED_BUCKET_NS
+            rate.record(200)
+            self.assertEqual(rate.statistics(), (300, 300, 300))
+            self.assertEqual(rate.statistics(reset=True), (0, 0, 300))
+            self.assertEqual(rate.speed(), 300)
+            rate.record(50)
+            self.assertEqual(rate.statistics(), (50, 50, 350))
+            self.assertEqual(rate.speed(), 350)
+            clock.return_value = 5 * SPEED_BUCKET_NS
+            self.assertEqual(rate.speed(), 0)
+            self.assertEqual(rate.statistics(), (50, 50, 350))

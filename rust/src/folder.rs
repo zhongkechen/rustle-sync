@@ -684,6 +684,7 @@ pub(crate) struct Folder {
     tree_cache: Mutex<Option<CachedTree>>,
     peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
     placeholder_state: Mutex<Option<PlaceholderState>>,
+    locked_files: Mutex<BTreeMap<RelativePath, i32>>,
 }
 
 struct ApplyPlan {
@@ -735,6 +736,7 @@ impl Folder {
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
+            locked_files: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -764,6 +766,7 @@ impl Folder {
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
+            locked_files: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1638,7 +1641,55 @@ impl Folder {
         Ok(self.plan(entry, &index)?.map(Incoming))
     }
 
+    pub(crate) fn locked_files(&self, limit: usize) -> Vec<(RelativePath, i32)> {
+        self.locked_files
+            .lock()
+            .unwrap()
+            .iter()
+            .take(limit)
+            .map(|(path, errno)| (path.clone(), *errno))
+            .collect()
+    }
+
+    fn observe_lock(&self, path: RelativePath, error: Option<&anyhow::Error>, completed: bool) {
+        let busy = error.and_then(|error| {
+            error.chain().find_map(|cause| {
+                let code = cause
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    .or_else(|| {
+                        cause
+                            .downcast_ref::<rustix::io::Errno>()
+                            .map(|err| err.raw_os_error())
+                    });
+                code.filter(|code| matches!(*code, libc::EBUSY | libc::ETXTBSY))
+            })
+        });
+        let mut locks = self.locked_files.lock().unwrap();
+        if let Some(code) = busy {
+            if locks.len() >= 1000 && !locks.contains_key(&path) {
+                locks.pop_first();
+            }
+            locks.insert(path, code);
+        } else if completed {
+            locks.remove(&path);
+        }
+    }
+
     pub(crate) fn finish<G>(
+        &self,
+        incoming: Incoming,
+        info: Value,
+        cache: &Pieces,
+        commit: impl FnOnce() -> Result<G>,
+    ) -> Result<bool> {
+        let path = incoming.0.disk_path.clone();
+        let result = self.finish_inner(incoming, info, cache, commit);
+        self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
+        result
+    }
+
+    fn finish_inner<G>(
         &self,
         Incoming(mut plan): Incoming,
         info: Value,
@@ -1854,6 +1905,18 @@ impl Folder {
         let Some(plan) = self.plan(entry, &index)? else {
             return Ok(());
         };
+        let path = plan.disk_path.clone();
+        let result = self.apply_without_data_tracked(&mut index, plan, refresh_placeholders);
+        self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
+        result.map(|_| ())
+    }
+
+    fn apply_without_data_tracked(
+        &self,
+        index: &mut Index,
+        plan: ApplyPlan,
+        refresh_placeholders: bool,
+    ) -> Result<bool> {
         let deleted = plan.logical.num("state")? == 2;
         let kind = plan.logical.num("type")?;
         let owner = if !deleted && matches!(kind, 1 | 2) {
@@ -1864,7 +1927,7 @@ impl Folder {
         let (parent, name) = match self.parent(&plan.disk_path, !deleted) {
             Ok(location) => location,
             Err(error) if deleted && missing_parent(&error) => {
-                return self.record(&mut index, plan, None, None)
+                return self.record(index, plan, None, None).map(|_| true)
             }
             Err(error) => return Err(error),
         };
@@ -1876,7 +1939,7 @@ impl Folder {
                 "destination changed during symlink install"
             );
             if !safe_share_symlink(&self.root, &plan.disk_path, plan.logical.data("link")?)? {
-                return Ok(());
+                return Ok(false);
             }
         }
         if let Some(status) = &status {
@@ -1989,11 +2052,11 @@ impl Folder {
         } else {
             parent.status(name)?.as_ref().map(stamp)
         };
-        self.record(&mut index, plan, current, None)?;
+        self.record(index, plan, current, None)?;
         if refresh_placeholders {
-            self.placeholders(&index, false)?;
+            self.placeholders(index, false)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2651,6 +2714,38 @@ mod version_order_tests {
         let mut entry = key.sign(main)?;
         entry.put("have", int(have));
         Ok(entry)
+    }
+
+    #[test]
+    fn busy_file_diagnostics_bound_observations_and_clear_on_completion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let folder = Folder::new(
+            root,
+            ShareKey::generate(Some(2), None)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let path = vec![b"busy".to_vec()];
+        let denied: anyhow::Error = io::Error::from_raw_os_error(libc::EACCES).into();
+        folder.observe_lock(path.clone(), Some(&denied), false);
+        assert!(folder.locked_files(1000).is_empty());
+        let busy: anyhow::Error = io::Error::from_raw_os_error(libc::EBUSY).into();
+        folder.observe_lock(path.clone(), Some(&busy), false);
+        assert_eq!(folder.locked_files(1000), vec![(path.clone(), libc::EBUSY)]);
+        folder.observe_lock(path.clone(), None, false);
+        assert_eq!(folder.locked_files(1000).len(), 1);
+        folder.observe_lock(path, None, true);
+        assert!(folder.locked_files(1000).is_empty());
+        for n in 0..1001 {
+            folder.observe_lock(vec![format!("{n:04}").into_bytes()], Some(&busy), false);
+        }
+        assert_eq!(folder.locked_files(1001).len(), 1000);
+        assert_eq!(folder.locked_files(5).len(), 5);
+        Ok(())
     }
 
     #[test]

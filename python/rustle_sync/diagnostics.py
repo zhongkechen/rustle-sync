@@ -203,6 +203,8 @@ class Diagnostics:
 
     def reset_stats(self):
         with self.stats_lock:
+            self.node.upload.statistics(reset=True)
+            self.node.download.statistics(reset=True)
             self.session = {"since": int(time.time()), "completed_tunnels": 0, "completed_outbound_tunnels": 0,
                             "compressed_tx_raw_bytes": 0, "compressed_tx_wire_bytes": 0}
 
@@ -214,9 +216,19 @@ class Diagnostics:
             self.session["compressed_tx_raw_bytes"] += tunnel.compressed_tx_raw_bytes
             self.session["compressed_tx_wire_bytes"] += tunnel.compressed_tx_wire_bytes
 
+    def _traffic_statistics(self, reset=False):
+        up = self.node.upload.statistics(reset=reset)
+        down = self.node.download.statistics(reset=reset)
+        return {name: {"up": up[i], "down": down[i]}
+                for i, name in enumerate(("max_speed", "transferred", "total_transferred"))}
+
+    def traffic_statistics(self, *, reset=False):
+        with self.stats_lock:
+            return self._traffic_statistics(reset)
+
     def statistics(self):
         with self.stats_lock:
-            return self.session.copy()
+            return {**self.session, **self._traffic_statistics()}
 
     def metrics(self):
         with self.stats_lock:
@@ -226,19 +238,52 @@ class Diagnostics:
         now, cpu = time.monotonic(), time.process_time()
         usage = disk_usage(self.store.directory)
         read, written = _process_disk_bytes()
+        up, down = self.node.upload.statistics()[2], self.node.download.statistics()[2]
         with self.stats_lock:
             point = {"time": int(time.time()), "disk_used_bytes": usage.used, "disk_total_bytes": usage.total,
-                     "cpu_percent": None, "disk_read_bps": None, "disk_write_bps": None}
+                     "cpu_percent": None, "disk_read_bps": None, "disk_write_bps": None,
+                     "download_bps": None, "upload_bps": None}
             if self.previous is not None:
-                old, old_cpu, old_rd, old_wr = self.previous
+                old, old_cpu, old_rd, old_wr, old_up, old_down = self.previous
                 duration = max(0.001, now - old)
+                point["upload_bps"] = int((up - old_up) / duration)
+                point["download_bps"] = int((down - old_down) / duration)
                 point["cpu_percent"] = round(100 * (cpu - old_cpu) / duration, 2)
                 if read is not None and old_rd is not None:
                     point["disk_read_bps"] = max(0, round((read - old_rd) / duration))
                 if written is not None and old_wr is not None:
                     point["disk_write_bps"] = max(0, round((written - old_wr) / duration))
             self.samples.append(point)
-            self.previous = now, cpu, read, written
+            self.previous = now, cpu, read, written, up, down
+
+    def chart(self, params):
+        kind = integer(params, "type", -1, 0, 2)
+        start = integer(params, "from", -1, 0, 2**63 - 1)
+        end = integer(params, "to", -1, start, 2**63 - 1)
+        field = ("cpu_percent", "download_bps", "upload_bps")[kind]
+        with self.stats_lock:
+            return [{"time": p["time"], "value": p[field]} for p in self.samples
+                    if start <= p["time"] <= end and p[field] is not None]
+
+    def disks(self):
+        # One row per accessible filesystem, with capacity for this process.
+        with self.node.lock:
+            paths = [str(self.store.directory)] + sorted(
+                folder.config.path for folder in self.node.folders.values() if folder.config.path)
+        rows = {}
+        for path in paths:
+            try:
+                device = os.stat(path).st_dev
+                usage = disk_usage(path)
+            except OSError:
+                continue
+            rows.setdefault(device, {"id": str(device), "path": path, "total": usage.total,
+                                     "used": usage.used, "free": usage.free})
+        return [rows[k] for k in sorted(rows)]
+
+    def performance_warnings(self):
+        return [{"id": disk["id"], "path": disk["path"], "message": "No available disk space"}
+                for disk in self.disks() if disk["free"] == 0]
 
     def sample_alerts(self):
         with self.node.lock:

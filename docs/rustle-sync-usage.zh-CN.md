@@ -113,6 +113,16 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 
 旧 `/gui/` 会话也支持 `history`、`events`、`getnotifications`、`deletenotification` 和 `getlog`；这不是对旧管理接口的完整兼容承诺。 旧版 `getstatuses` 操作返回 `value.speed.downspeed` 和 `value.speed.upspeed`（以非负整数表示每秒传输的内容字节数），根据最近四个 250 毫秒区间内的对端文件传输量估算。某个方向连续一秒没有内容传输时返回零；不将元数据、心跳或配置的限速值计入已传输内容。
 
+旧版诊断接口还包括：
+
+- `getsessionstats`：`value.max_speed`、`value.transferred` 和 `value.total_transferred` 均包含整型 `up` 和 `down`（速度为字节/秒，其余为文件内容字节数）。累计值从守护进程启动时开始计算，不跨重启持久化。`resetsessionstats` 重置本次会话的传输基准和峰值，保留累计值、实时速度、隧道统计及历史。现代会话接口使用同一组计数，现代 reset 接口同时重置隧道计数。
+- `getchartdata`：`type=0` 为进程 CPU 百分比，`1` 为下载，`2` 为上传（文件内容字节/秒），`from` 和 `to` 为包含边界的 Unix 秒。返回最近 180 个五秒采样中的实测 `{time,value}` 点。传输速率按照采样周期计算，缺失测量不返回。
+- `getpeersstat`：已实际观测到的对端列表，包括对端 `id`、本地共享 `transfer_id`、名称、在线状态、最后出现时间、地址和传输协议。不把全局流量计数虚构分配给单个对端。
+- `getdisksinfo`：守护进程存储与已挂载共享所处的可访问文件系统容量，按文件系统设备去重。`getperformancewarnings` 报告可用空间为零的文件系统。
+- `getwarnings` 和 `getlockedfiles`：使用 `id`、`isfolder=1` 查询共享。警告返回实际生效的共享告警，已确认的告警也会保留到恢复。锁定文件报告记录应用远程数据时实际遇到的文件繁忙错误（系统 EBUSY/ETXTBSY），成功应用后清除；最多保留 1,000 条路径，`limit` 范围为 1 至 1,000（默认 100）。不枚举建议性锁，不表示系统全局锁扫描。不支持非共享查询。
+
+以上为 Rustle 管理接口行为；尚未验证与原版成功响应的全部字段及持久化行为一致。
+
 ## 使用管理 API
 
 新建共享或生成新密钥时，不指定格式默认为 D/E/F。用 `version: 2` 指定 A/B，用 `version: 4` 指定 G/H。通过现有密钥或链接加入时沿用原格式。一次性文件发送仍默认 v4。

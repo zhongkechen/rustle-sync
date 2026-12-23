@@ -300,6 +300,134 @@ class ManagementTests(DaemonTestCase):
         assert_settings(second, False)
 
     @requires_version("v2", feature="diagnostics")
+    def test_legacy_diagnostics_reports_payload_and_recovers_folder_warning(self):
+        target = self.start_node("legacy-diagnostic-target", download_limit=512, api_key="fixture-api")
+        peer = self.start_node("legacy-diagnostic-peer", command=self.peer_cli_command)
+        owned = peer.add("ab")
+        from compat import allocate_ports
+        [unavailable] = allocate_ports(1)
+        followed = target.http("POST", "folders", {"path": str(target.share), "secret": owned["read_key"],
+                               "known_hosts": [f"127.0.0.1:{unavailable}"], "searchlan": False,
+                               "searchdht": False, "usetracker": False, "relay": False})
+        fid = followed["id"]
+        _, legacy = legacy_session(target)
+
+        def call(action, **params):
+            status, result = legacy(action, **params)
+            self.assertEqual(status, 200, action)
+            return result["value"]
+
+        def traffic():
+            result = call("getsessionstats")
+            rest = target.http("GET", "client/session")
+            for field in ("max_speed", "transferred", "total_transferred"):
+                self.assertEqual(set(result[field]), {"up", "down"})
+                for direction in ("up", "down"):
+                    self.assertIs(type(result[field][direction]), int)
+                    self.assertGreaterEqual(result[field][direction], 0)
+                    self.assertGreaterEqual(rest[field][direction], result[field][direction])
+            return result
+
+        self.assertTrue(call("version"))
+        self.assertEqual(legacy("getsyncfolders")[0], 200)
+        idle = {"up": 0, "down": 0}
+        for field in ("max_speed", "transferred", "total_transferred"):
+            self.assertEqual(traffic()[field], idle)
+        self.assertEqual(call("getpeersstat"), [])
+        self.assertEqual(call("getlockedfiles", id=fid, isfolder=1, limit=10), [])
+        disks = call("getdisksinfo")
+        self.assertTrue(disks)
+        self.assertTrue(all(disk["total"] > 0 and disk["used"] >= 0 and disk["free"] >= 0 for disk in disks))
+        self.assertEqual(call("getperformancewarnings"),
+                         [{"id": disk["id"], "path": disk["path"], "message": "No available disk space"}
+                          for disk in disks if disk["free"] == 0])
+        self.assertEqual(raw_request(target.http_port, "GET", "/gui/?action=getsessionstats")[0], 401)
+        for args in ({"type": 3, "from": 0, "to": 1}, {"type": 0, "from": 2, "to": 1},
+                     {"type": 0, "from": "bad", "to": 1}):
+            self.assertEqual(legacy("getchartdata", **args)[0], 400)
+        self.assertEqual(legacy("getwarnings", id="unknown", isfolder=1)[0], 404)
+        self.assertEqual(legacy("getlockedfiles", id=fid, isfolder=0)[0], 400)
+        self.assertEqual(legacy("getlockedfiles", id=fid, limit=1001)[0], 400)
+
+        def warnings():
+            rows = call("getwarnings", id=fid, isfolder=1, all=1, full=1)
+            self.assertTrue(all(row["folder"] == fid and row["message"] for row in rows))
+            return rows
+
+        wait_until(warnings, timeout=20)
+        # Remove the unavailable address and use the real owner, so the same
+        # folder must recover without being unregistered.
+        target.http("DELETE", f"folders/{fid}/knownhosts")
+        target.connect(fid, peer)
+        content = shake_256(b"session transfer diagnostics").digest(4 * 1024 * 1024)
+        name = "diagnostics.bin"
+        output = target.share / name
+        write(peer, name, content)
+        def active():
+            return traffic()["transferred"]["down"] > 0 and not output.exists()
+        wait_for("recorded payload during active download", 20, active)
+        wait_for("diagnostics payload arrives", 30, lambda: output.is_file() and output.read_bytes() == content)
+        wait_until(lambda: not warnings(), timeout=15)
+        self.assertEqual(call("getlockedfiles", id=fid, isfolder=1), [])
+        rows = call("getpeersstat")
+        peer_id = peer.control("device_identity")["peerid"]
+        self.assertTrue(any(row["transfer_id"] == fid and row["id"] == peer_id for row in rows))
+        before = traffic()
+        self.assertGreaterEqual(before["transferred"]["down"], len(content))
+        self.assertGreater(before["max_speed"]["down"], 0)
+        self.assertEqual(before["total_transferred"], before["transferred"])
+
+        def chart(kind):
+            return call("getchartdata", type=kind, **{"from": 0, "to": int(time.time())})
+        wait_for("nonzero sampled transfer chart", 15, lambda: any(p["value"] > 0 for p in chart(1)))
+        self.assertTrue(chart(0))
+        self.assertTrue(chart(2))
+        chart_before = chart(1)
+        history = target.http("GET", "client/history")["history"]
+        reset = call("resetsessionstats")
+        self.assertEqual(reset["transferred"], idle)
+        self.assertEqual(reset["max_speed"], idle)
+        self.assertEqual(reset["total_transferred"], before["total_transferred"])
+        self.assertEqual(traffic(), reset)
+        self.assertEqual(chart(1)[:len(chart_before)], chart_before)
+        self.assertTrue(set(row["id"] for row in history).issubset(
+            {row["id"] for row in target.http("GET", "client/history")["history"]}))
+        # The modern reset has the same traffic baseline and preserves totals.
+        current = target.http("POST", "client/session/reset", {})
+        self.assertEqual(current["transferred"], idle)
+        self.assertEqual(current["total_transferred"], before["total_transferred"])
+        self.assertEqual(current["max_speed"], idle)
+
+    @requires_version("v2", feature="diagnostics")
+    def test_legacy_session_stats_measures_upload(self):
+        target = self.start_node("session-upload-target", upload_limit=512)
+        peer = self.start_node("session-upload-peer", command=self.peer_cli_command)
+        owned = target.add("ab")
+        joined = peer.add("ab", owned["read_key"])
+        peer.connect(joined["id"], target)
+        _, legacy = legacy_session(target)
+
+        def stats():
+            status, result = legacy("getsessionstats")
+            self.assertEqual(status, 200)
+            return result["value"]
+
+        self.assertEqual(stats()["total_transferred"], {"up": 0, "down": 0})
+        payload = shake_256(b"session upload statistics").digest(3 * 1024 * 1024)
+        name = "upload.bin"
+        received = peer.share / name
+        write(target, name, payload)
+        wait_for("actual upload bytes while transfer is active", 20,
+                 lambda: stats()["transferred"]["up"] > 0 and not received.exists())
+        wait_for("upload completes", 30, lambda: received.is_file() and received.read_bytes() == payload)
+        result = stats()
+        self.assertGreaterEqual(result["transferred"]["up"], len(payload))
+        self.assertEqual(result["transferred"]["down"], 0)
+        self.assertGreater(result["max_speed"]["up"], 0)
+        self.assertEqual(result["max_speed"]["down"], 0)
+        self.assertEqual(result["transferred"], result["total_transferred"])
+
+    @requires_version("v2", feature="diagnostics")
     def test_diagnostics_history_events_and_preferences(self):
         from concurrent.futures import ThreadPoolExecutor
         node = self.start_node("diagnostics")

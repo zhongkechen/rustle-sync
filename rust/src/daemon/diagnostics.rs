@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
-#[cfg(target_os = "linux")]
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -95,7 +95,7 @@ struct Data {
     compressed_tx_raw_bytes: u64,
     compressed_tx_wire_bytes: u64,
     samples: VecDeque<Value>,
-    previous: Option<(Instant, f64, Option<u64>, Option<u64>)>,
+    previous: Option<(Instant, f64, Option<u64>, Option<u64>, u64, u64)>,
 }
 
 pub(super) struct Diagnostics {
@@ -348,7 +348,10 @@ impl Diagnostics {
         Ok(())
     }
 
-    pub(super) fn sample(&self, storage: &Path) {
+    pub(super) fn sample(&self, node: &Node) {
+        let storage = &node.storage;
+        let up = node.rates.upload.statistics(false).2;
+        let down = node.rates.download.statistics(false).2;
         let mut state = self.state.lock().unwrap();
         let stamp = Instant::now();
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -376,24 +379,100 @@ impl Diagnostics {
         let mut point = json!({
             "time": now(), "cpu_percent": null, "disk_read_bps": null, "disk_write_bps": null,
             "disk_used_bytes": disk.map(|pair| pair.0), "disk_total_bytes": disk.map(|pair| pair.1),
+            "download_bps": null, "upload_bps": null,
         });
         if let Some(cpu) = cpu {
-            if let Some((previous, old_cpu, old_read, old_write)) = state.previous {
+            if let Some((previous, old_cpu, old_read, old_write, old_up, old_down)) = state.previous
+            {
                 let elapsed = stamp.duration_since(previous).as_secs_f64().max(0.001);
                 let speed = |new: Option<u64>, old: Option<u64>| {
                     new.zip(old)
                         .map(|(new, old)| new.saturating_sub(old) as f64 / elapsed)
                 };
+                point["upload_bps"] = json!((up.saturating_sub(old_up) as f64 / elapsed) as u64);
+                point["download_bps"] =
+                    json!((down.saturating_sub(old_down) as f64 / elapsed) as u64);
                 point["cpu_percent"] = json!(100.0 * (cpu - old_cpu).max(0.0) / elapsed);
                 point["disk_read_bps"] = json!(speed(read, old_read));
                 point["disk_write_bps"] = json!(speed(write, old_write));
             }
-            state.previous = Some((stamp, cpu, read, write));
+            state.previous = Some((stamp, cpu, read, write, up, down));
         }
         if state.samples.len() >= 180 {
             state.samples.pop_front();
         }
         state.samples.push_back(point);
+    }
+
+    pub(super) fn traffic_statistics(&self, node: &Node, reset: bool) -> Value {
+        let _state = self.state.lock().unwrap();
+        let up = node.rates.upload.statistics(reset);
+        let down = node.rates.download.statistics(reset);
+        json!({
+            "max_speed": {"up": up.0, "down": down.0},
+            "transferred": {"up": up.1, "down": down.1},
+            "total_transferred": {"up": up.2, "down": down.2},
+        })
+    }
+
+    pub(super) fn chart(&self, params: &BTreeMap<String, String>) -> Result<Value> {
+        let kind = number(params, "type", u64::MAX, 0, 2)?;
+        let start = number(params, "from", u64::MAX, 0, i64::MAX as u64)? as i64;
+        let end = number(params, "to", u64::MAX, start as u64, i64::MAX as u64)? as i64;
+        let field = ["cpu_percent", "download_bps", "upload_bps"][kind as usize];
+        let state = self.state.lock().unwrap();
+        Ok(json!(state
+            .samples
+            .iter()
+            .filter_map(|point| {
+                let time = point["time"].as_i64()?;
+                (time >= start && time <= end && !point[field].is_null())
+                    .then(|| json!({"time": time, "value": point[field]}))
+            })
+            .collect::<Vec<_>>()))
+    }
+
+    pub(super) fn disks(&self, node: &Node) -> Vec<Value> {
+        let mut paths: Vec<_> = node
+            .registered
+            .lock()
+            .unwrap()
+            .folders
+            .values()
+            .map(|folder| folder.root.clone())
+            .collect();
+        paths.extend(
+            node.advanced
+                .lock()
+                .unwrap()
+                .mounted()
+                .map(|folder| folder.root.clone()),
+        );
+        paths.sort();
+        paths.insert(0, self.storage.clone());
+        let mut rows = BTreeMap::new();
+        for path in paths {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(name.as_ptr(), &mut stats) } != 0 {
+                continue;
+            }
+            let size = stats.f_frsize as u64;
+            let total = (stats.f_blocks as u64).saturating_mul(size);
+            let used = (stats.f_blocks as u64)
+                .saturating_sub(stats.f_bfree as u64)
+                .saturating_mul(size);
+            let free = (stats.f_bavail as u64).saturating_mul(size);
+            rows.entry(meta.dev())
+                .or_insert(json!({"id": meta.dev().to_string(), "path": path,
+                "total": total, "used": used, "free": free}));
+        }
+        rows.into_values().collect()
     }
 
     fn events(&self, node: &Node, params: &BTreeMap<String, String>, mode: &str) -> Result<Value> {
@@ -542,7 +621,12 @@ impl Diagnostics {
             }
             (Method::Get, ["client", "session"]) => {
                 let state = self.state.lock().unwrap();
+                let up = node.rates.upload.statistics(false);
+                let down = node.rates.download.statistics(false);
                 Ok(json!({
+                    "max_speed": {"up": up.0, "down": down.0},
+                    "transferred": {"up": up.1, "down": down.1},
+                    "total_transferred": {"up": up.2, "down": down.2},
                     "since": state.since,
                     "completed_tunnels": state.completed,
                     "completed_outbound_tunnels": state.completed_outbound,
@@ -553,6 +637,8 @@ impl Diagnostics {
             (Method::Post, ["client", "session", "reset"]) => {
                 {
                     let mut state = self.state.lock().unwrap();
+                    node.rates.upload.statistics(true);
+                    node.rates.download.statistics(true);
                     state.completed = 0;
                     state.completed_outbound = 0;
                     state.compressed_tx_raw_bytes = 0;

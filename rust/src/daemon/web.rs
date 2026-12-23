@@ -519,6 +519,83 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
                 .map(|event| &event["message"]).collect();
             return Ok(json!({"status": 200, "lines": lines}));
         }
+        "getsessionstats" | "resetsessionstats" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let reset = action == "resetsessionstats";
+            let result = node.diagnostics.traffic_statistics(node, reset);
+            if reset {
+                node.diagnostics.record("management", "Transfer counters reset", None);
+            }
+            result
+        }
+        "getchartdata" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            node.diagnostics.chart(fields)?
+        }
+        "getdisksinfo" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            json!(node.diagnostics.disks(node))
+        }
+        "getperformancewarnings" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let disks = node.diagnostics.disks(node);
+            json!(disks.iter().filter(|disk| disk["free"] == 0).map(|disk| json!({
+                "id": disk["id"], "path": disk["path"], "message": "No available disk space"
+            })).collect::<Vec<_>>())
+        }
+        "getpeersstat" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let folders = route(&Method::Get, &["folders"], json!({}))?;
+            let mut rows = Vec::new();
+            for folder in ["folders", "disconnectedfolders"].iter()
+                .flat_map(|key| folders[key].as_array().into_iter().flatten()) {
+                let fid = folder["id"].as_str().context("missing folder id")?;
+                let statuses = route(&Method::Get, &["folders", fid, "peers"], json!({}))?;
+                for peer in statuses["peers"].as_array().into_iter().flatten() {
+                    if peer["discovered"] == true { continue; }
+                    rows.push(json!({"transfer_id": fid, "id": peer["id"], "name": peer["name"],
+                        "online": peer["online"], "lastseen": peer["lastseen"],
+                        "transport": peer["transport"], "address": peer["address"]}));
+                }
+            }
+            rows.sort_by(|a, b| (a["transfer_id"].as_str(), a["id"].as_str())
+                .cmp(&(b["transfer_id"].as_str(), b["id"].as_str())));
+            json!(rows)
+        }
+        "getwarnings" | "getlockedfiles" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let diagnostic_flag = |name: &str, default: bool| -> Result<bool> {
+                match fields.get(name).map(String::as_str) {
+                    None => Ok(default),
+                    Some("1" | "true") => Ok(true),
+                    Some("0" | "false") => Ok(false),
+                    _ => anyhow::bail!("Expected a boolean"),
+                }
+            };
+            ensure!(!id.is_empty() && diagnostic_flag("isfolder", true)?, "A folder id is required");
+            route(&Method::Get, &["folders", id], json!({})).map_err(|error| {
+                if error.is::<NotFound>() { RequestError(404, "Unknown folder").into() } else { error }
+            })?;
+            if action == "getwarnings" {
+                diagnostic_flag("all", false)?;
+                diagnostic_flag("full", false)?;
+                let alerts = route(&Method::Get, &["alerts"], json!({}))?;
+                json!(alerts["alerts"].as_array().into_iter().flatten()
+                    .filter(|warning| warning["folder"] == id).collect::<Vec<_>>())
+            } else {
+                let limit = fields.get("limit").map_or(Ok(100), |v| v.parse::<usize>())?;
+                ensure!((1..=1000).contains(&limit), "limit must be between 1 and 1000");
+                let mounted = {
+                    let registered = node.registered.lock().unwrap();
+                    let network = registered.persisted.folders.iter()
+                        .find(|(network, entry)| entry.local_id.as_deref().unwrap_or(network) == id)
+                        .map(|(network, _)| network.as_str());
+                    network.and_then(|network| registered.folders.get(network).cloned())
+                }.or_else(|| node.advanced.lock().unwrap().mounted_folder(id));
+                let rows = mounted.map_or_else(Vec::new, |folder| folder.locked_files(limit));
+                json!(rows.into_iter().map(|(path, error)| json!({"path": super::management_file_name(&path.join(&b'/')), "error": error, "type": "busy"})).collect::<Vec<_>>())
+            }
+        }
         "version" => json!(env!("CARGO_PKG_VERSION")),
         "licenseagreed" => {
             json!({"usertermsagreed": true, "licenseagreed": true, "iswebuicredentialsset": true})
