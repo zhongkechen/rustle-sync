@@ -35,6 +35,7 @@ from .dht import (
 )
 from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
+from .ignore import IgnoreRules
 from .index import Folder, disk_stamp
 from .jobs import (
     DEFAULT_SHARE_FILE_TTL, JOB_STATE_ERROR, JOB_STATE_EXPIRED, JOB_STATE_FINISHED,
@@ -3004,6 +3005,9 @@ class Node:
     def evict(self, folder, prefix=()):
         config = folder.config
         root = Path(config.path)
+        # A paused folder has not scanned a newly edited IgnoreList.
+        # Consult current rules before removing any local copy.
+        rules = IgnoreRules.read(root)
         # The callers hold receive_lock before lock, so no scheduled scan or
         # incoming file can interleave with the local eviction.
         records = folder.records
@@ -3015,7 +3019,8 @@ class Node:
             logical = folder.logical_main(record.entry[b"main"])
             disk_p = tuple(logical[b"path"])
             if (disk_p[:len(prefix)] != prefix or record.stamp is None or logical[b"type"] != 1
-                    or not folder.visible(disk_p)):
+                    or logical[b"state"] != 1 or not folder.visible(disk_p)
+                    or rules.excludes(disk_p)):
                 continue
             target = destination(root, disk_p)
             if disk_stamp(target) != record.stamp:
