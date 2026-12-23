@@ -23,7 +23,7 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
-from rustle_sync.peer import PeerSession, reconcile
+from rustle_sync.peer import PeerSession, incremental_remote_tree, reconcile
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
 from rustle_sync.protocol import SocketWire, StandardKey, SubstreamClosed, open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
@@ -149,6 +149,100 @@ def make_tunnel_pair():
 
 
 class SelectiveReconcileTests(unittest.TestCase):
+    def test_incremental_manifest_reconstructs_remote_only_paths_and_piece_counts(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            root = work / "owner"
+            root.mkdir()
+            key = StandardKey(WRITE_KEY)
+            store = Store(work / "state")
+            stack.callback(store.close)
+            config = FolderConfig("1", key.key.decode(), "owner", str(root))
+            store.put_folder(config)
+            owner = Folder(config, store, PEER, key=key)
+            (root / "wide").mkdir()
+            (root / "nested").mkdir()
+            for n in range(1024):
+                (root / "wide" / f"old-{n:04d}").touch()
+            (root / "nested" / "modified").write_bytes(b"old content")
+            (root / "nested" / "deleted").write_bytes(b"delete this")
+            (root / "unselected").write_bytes(b"another file")
+            owner.scan()
+            original = owner.tree()
+            # A local-only, valid signed version must not be mistaken for
+            # a remote entry. Retain the remote have count, not our own.
+            only, _ = signed_file(b"", name=b"local-only")
+            entries = dict(original.entries)
+            entries[(b"local-only",)] = only
+            selected = (b"unselected",)
+            entries[selected] = {**entries[selected], b"have": 0}
+            local = Tree(entries)
+
+            # First change a nested leaf without changing directory metadata.
+            (root / "nested" / "modified").write_bytes(b"new content, different size")
+            owner.scan()
+            changed = owner.tree()
+
+            def fetch(local, expected, tamper=False):
+                requests = []
+
+                class ObservedSession(PeerSession):
+                    def state(self, channel_id, channel, message, record_size):
+                        kind = message.get(b"m")
+                        if kind == b"get_files":
+                            requests.extend(message[b"paths"])
+                        if kind == b"get_nodes" and tamper:
+                            name = message[b"paths"][0]
+                            self.tunnel.message(channel_id, {b"m": b"nodes", b"nodes": {
+                                name: {b"offset": 0, b"children": {b"forged": bytes(20)},
+                                       b"file": bytes(20), b"more": 0},
+                            }})
+                            return
+                        return super().state(channel_id, channel, message, record_size)
+
+                client, server = socket.socketpair()
+
+                def respond():
+                    with server:
+                        tunnel = Tunnel.accept(SocketWire(server, timeout=3), lambda _: key, PEER)
+                        with ObservedSession(tunnel, owner, b"owner", incoming=True) as session:
+                            try:
+                                while True:
+                                    session.receive()
+                            except EOFError:
+                                pass
+
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    done = executor.submit(respond)
+                    with client:
+                        tunnel = Tunnel(SocketWire(client, timeout=3), IPv4Address("127.0.0.1"),
+                                        38380, StandardKey(key.read_key), peer_id=REMOTE_PEER, verbose=False)
+                        with PeerSession(tunnel, owner, b"client", incoming=False):
+                            channel, verifier, advertised = open_state(tunnel, PUBLIC.public_bytes_raw(),
+                                                                        key.password, local.root)
+                            self.assertEqual(advertised, expected.root)
+                            if tamper:
+                                with self.assertRaisesRegex(ValueError, "directory hashes"):
+                                    incremental_remote_tree(tunnel, channel, verifier, advertised, local)
+                            else:
+                                rebuilt = incremental_remote_tree(tunnel, channel, verifier, advertised, local)
+                                self.assertEqual(rebuilt.root, expected.root)
+                                self.assertEqual(rebuilt.entries, expected.entries)
+                    done.result(timeout=5)
+                return requests
+
+            self.assertEqual(fetch(local, changed), [b"/nested/modified//"])
+            self.assertEqual(fetch(local, changed, tamper=True), [])
+            (root / "nested" / "deleted").unlink()
+            (root / "nested" / "added").write_bytes(b"added")
+            owner.scan()
+            updated = owner.tree()
+            paths = fetch(changed, updated)
+            self.assertTrue(paths)
+            self.assertTrue(all(path.startswith(b"/nested/") for path in paths))
+            self.assertNotIn(b"/wide//", paths)
+            self.assertEqual(updated.entries[(b"nested", b"deleted")][b"main"][b"state"], 2)
+
     def test_selective_idle_checks_selected_ranges_and_reuses_snapshot_availability(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)
@@ -206,14 +300,24 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertTrue(any(entry[b"main"][b"state"] == 2 for entry in full.entries.values()))
             remote_hash, _ = full.availability()
 
-            def round_trip(owner_id=PEER, *, uploader=None):
+            last_paths = []
+
+            def round_trip(owner_id=PEER, *, uploader=None, omit_bitlist=False):
                 requests = []
+                last_paths.clear()
 
                 class ObservedSession(PeerSession):
                     def state(self, channel_id, channel, message, record_size):
                         kind = message.get(b"m")
                         if kind in (b"get_files", b"get_have_pieces"):
                             requests.append((kind, message.get(b"prev_hash")))
+                        if kind == b"get_files":
+                            last_paths.extend(message[b"paths"])
+                        if kind == b"get_have_pieces" and omit_bitlist:
+                            digest, _ = channel.tree.availability()
+                            self.tunnel.message(channel_id, {b"m": b"have_pieces", b"hash": digest,
+                                                             b"prev_hash": message[b"prev_hash"]})
+                            return
                         return super().state(channel_id, channel, message, record_size)
 
                 client, server = socket.socketpair()
@@ -265,7 +369,17 @@ class SelectiveReconcileTests(unittest.TestCase):
 
             (source / "new.txt").write_bytes(b"new signed manifest")
             owner.scan()
-            self.assertEqual(round_trip(), [(b"get_files", None)])
+            self.assertEqual(round_trip(), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            self.assertEqual(last_paths, [b"/new.txt//"])
+            self.assertEqual(receiver.tree().root, owner.tree().root)
+
+            # An older peer may omit availability bits. The fallback must
+            # open a fresh state channel and pull the complete signed snapshot.
+            (source / "compat.txt").write_bytes(b"fallback")
+            owner.scan()
+            self.assertEqual(round_trip(omit_bitlist=True),
+                             [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            self.assertEqual(set(last_paths), {b"/compat.txt//", b"/new.txt//", b"/live.txt//", b"/old.txt//"})
             self.assertEqual(receiver.tree().root, owner.tree().root)
 
 
