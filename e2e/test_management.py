@@ -224,6 +224,7 @@ class ManagementTests(DaemonTestCase):
         self.assertEqual(node.http("GET", "client/settings")["dlrate"], pref["default"])
         counters = node.http("POST", "client/session/reset", {})
         self.assertEqual(counters["completed_tunnels"], 0)
+        self.assertEqual(counters["completed_outbound_tunnels"], 0)
         self.assertGreater(counters["since"], 0)
         wait_until(lambda: node.http("GET", "debug/metrics")["samples"])
         self.assertTrue(node.http("GET", "debug/log.json")["lines"])

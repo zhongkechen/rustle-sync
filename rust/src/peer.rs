@@ -18,6 +18,16 @@ use crate::wire::{
     decode_record, decode_record_sized, ChannelId, MuxFrame, Tunnel, OPERATION_TIMEOUT, VERSION,
 };
 
+// Only a positively verified unchanged reconcile may extend a poll.
+pub(crate) const MAX_IDLE_POLL: Duration = Duration::from_secs(12);
+// Keep the public roster's pre-existing recent-contact window. Route
+// fallback needs a separate grace across intentional idle polling.
+pub(crate) const PEER_RECENT_SECONDS: i64 = 5;
+pub(crate) const DIRECT_ROUTE_RECENT_SECONDS: u64 = 15;
+pub(crate) fn idle_poll(streak: u8) -> Duration {
+    Duration::from_secs(3 * (1u64 << streak.min(2))).min(MAX_IDLE_POLL)
+}
+
 const MAX_CHANNELS: usize = 32;
 const MAX_SUBSTREAM_BUFFER: usize = MAX_RECORD + 64;
 const SESSION_BUFFER_BUDGET: usize = 2 * MAX_SUBSTREAM_BUFFER;
@@ -98,6 +108,8 @@ pub(crate) struct Session {
     rates: Arc<Rates>,
     published: Option<BTreeMap<RelativePath, Published>>,
     strict: bool,
+    idle_backoff: bool,
+    reconciling: bool,
     outbound: HashMap<ChannelId, Outbound>,
     inbound: HashMap<ChannelId, Inbound>,
     offered: PendingOffers,
@@ -160,6 +172,8 @@ impl Session {
             rates,
             published: None,
             strict: false,
+            idle_backoff: true,
+            reconciling: false,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             offered: PendingOffers::default(),
@@ -193,6 +207,10 @@ impl Session {
     pub(crate) fn policy(&mut self, name: String, max_time_diff: u64) {
         self.device_name = name;
         self.time_limit = max_time_diff;
+    }
+
+    pub(crate) fn idle_backoff(&mut self, enabled: bool) {
+        self.idle_backoff = enabled;
     }
 
     fn clock_acceptable(&self, response: &Value) -> bool {
@@ -253,20 +271,37 @@ impl Session {
         self.tunnel.compressed_tx_bytes()
     }
 
-    pub(crate) fn run(&mut self, incoming: bool) -> Result<()> {
+    pub(crate) fn run(&mut self, incoming: bool) -> Result<bool> {
         if !incoming {
             return self.reconcile();
         }
         let mut next_poll = Instant::now() + Duration::from_secs(1);
+        let mut streak = 0u8;
+        let mut last_poll = Instant::now();
+        let mut observed = self.folder.sync_revision();
         loop {
             self.check_active()?;
+            let revision = self.folder.sync_revision();
+            if revision != observed {
+                observed = revision;
+                streak = 0;
+                next_poll = Instant::now().max(last_poll + Duration::from_millis(500));
+            }
             let wait = next_poll.saturating_duration_since(Instant::now());
-            if !wait.is_zero() && self.tunnel.ready(wait)? {
+            if wait.is_zero() {
+                last_poll = Instant::now();
+                let idle = self.reconcile()?;
+                let after = self.folder.sync_revision();
+                streak = if idle && revision == after {
+                    streak.saturating_add(1)
+                } else {
+                    0
+                };
+                observed = after;
+                next_poll = Instant::now() + idle_poll(streak);
+            } else if self.tunnel.ready(wait.min(Duration::from_millis(500)))? {
                 self.dispatch()?;
                 self.apply_offers()?;
-            } else {
-                self.reconcile()?;
-                next_poll = Instant::now() + Duration::from_secs(3);
             }
         }
     }
@@ -612,6 +647,9 @@ impl Session {
         // A separate notification stream can precede the merge stream.
         // Periodic reconciliation handles the hint. It grants no access.
         if kind == b"state_notify" {
+            if !self.reconciling {
+                self.folder.notify_sync();
+            }
             return Ok(());
         }
         let response = if kind == b"id" {
@@ -993,8 +1031,10 @@ impl Session {
         Ok(())
     }
 
-    fn reconcile(&mut self) -> Result<()> {
+    fn reconcile(&mut self) -> Result<bool> {
+        self.reconciling = true;
         let result = self.reconcile_inner();
+        self.reconciling = false;
         if result.is_ok() {
             self.folder.last_sync.store(now(), Ordering::Relaxed);
             if let Some(callback) = &self.reconciled {
@@ -1004,7 +1044,7 @@ impl Session {
         result
     }
 
-    fn reconcile_inner(&mut self) -> Result<()> {
+    fn reconcile_inner(&mut self) -> Result<bool> {
         self.check_active()?;
         self.folder.scan_for_reconcile()?;
         let tree = self.state_tree()?;
@@ -1064,7 +1104,7 @@ impl Session {
                         advertised,
                     );
                 }
-                return Ok(());
+                return Ok(self.idle_backoff && self.folder.key.advanced.is_none());
             }
         }
 
@@ -1136,7 +1176,7 @@ impl Session {
             self.folder
                 .remember_availability(peer, root, observed, settled, advertised);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn file_error(&self, error: anyhow::Error) -> Result<()> {
@@ -2529,7 +2569,9 @@ mod tests {
         let key = crate::advanced::test_owner(dir.path().into())?;
         let (mut session, _peer) = session(dir.path(), ShareKey::advanced(Arc::new(key)))?;
         let mut state = State::default();
+        let before = session.folder.sync_revision();
         session.state([1; 4], &mut state, dict([("m", bytes(b"state_notify"))]))?;
+        assert_ne!(before, session.folder.sync_revision());
         assert!(!state.seen_identity);
         assert!(session
             .state([1; 4], &mut state, dict([("m", bytes(b"get_root"))]))

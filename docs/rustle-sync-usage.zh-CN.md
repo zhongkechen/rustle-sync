@@ -107,7 +107,7 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 | 长轮询 | `GET /events?after=0&timeout=25`；下次请求传返回的 `next`。若 `truncated` 为真，重新读取历史。 |
 | 通知 | `GET /notifications` 列未读；`DELETE /notifications/{id}` 标为已读。 |
 | 告警 | `GET /alerts`、`GET /alerts/{id}`；`PATCH /alerts/{id}` 提交 `{"acknowledged":true}`。 |
-| 会话统计 | `GET /client/session`；`POST /client/session/reset`。 |
+| 会话统计 | `GET /client/session`；`POST /client/session/reset`。统计全部已结束隧道及其中的出站隧道（`completed_outbound_tunnels`）。 |
 | 资源与日志 | `GET /debug/metrics`、`GET /debug/log.json`；`DELETE /debug/log?before=<Unix 秒>` 只清理更早的记录。 |
 | 高级首选项 | `GET /client/preferences?q=...` 查询支持的选项、默认值和枚举；`POST /client/preferences/reset` 提交 `{"name":"dlrate"}`。 |
 

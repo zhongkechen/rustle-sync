@@ -107,7 +107,7 @@ CPU usage measures the daemon process. Disk occupancy refers to the filesystem c
 | Long-poll for events | `GET /events?after=0&timeout=25`. Use returned `next` for the next request; reload history if `truncated` is true. |
 | Notifications | `GET /notifications` lists unread entries; `DELETE /notifications/{id}` marks one read. |
 | Alerts | `GET /alerts`, `GET /alerts/{id}`; `PATCH /alerts/{id}` with `{"acknowledged":true}`. |
-| Session statistics | `GET /client/session`; `POST /client/session/reset`. |
+| Session statistics | `GET /client/session`; `POST /client/session/reset`. Counts all completed tunnels and the outbound subset (`completed_outbound_tunnels`). |
 | Metrics and logs | `GET /debug/metrics`, `GET /debug/log.json`; `DELETE /debug/log?before=<Unix seconds>` prunes older entries. |
 | Advanced preferences | `GET /client/preferences?q=...` lists supported settings, defaults and allowed choices; `POST /client/preferences/reset` with `{"name":"dlrate"}` resets one setting. |
 

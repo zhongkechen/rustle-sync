@@ -149,6 +149,37 @@ def make_tunnel_pair():
 
 
 class SelectiveReconcileTests(unittest.TestCase):
+    def test_idle_contact_backoff_resets_for_local_selection_or_peer_notification(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            root = work / "share"
+            root.mkdir()
+            store = Store(work / "state")
+            stack.callback(store.close)
+            key = StandardKey(StandardKey.generate(version=2).read_key)
+            config = FolderConfig("1", key.key.decode(), "share", str(root), selective=True)
+            store.put_folder(config)
+            folder = Folder(config, store, PEER, key=key)
+            revision = folder.sync_revision
+            for endpoint in ("127.0.0.1:1234", "utp:127.0.0.1:1234", "relay:peer"):
+                folder.finish_contact(endpoint, True, revision, 0)
+                self.assertTrue(folder.idle_contact_waiting(endpoint, 5))
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 6))
+                folder.finish_contact(endpoint, True, revision, 6)
+                self.assertTrue(folder.idle_contact_waiting(endpoint, 17))
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 18))
+            folder.configure(replace(config, selected=("wanted",)))
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 7))
+            revision = folder.sync_revision
+            folder.finish_contact("relay:peer", True, revision, 7)
+            folder.notify_sync()
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 8))
+            folder.finish_contact("relay:peer", True, revision, 8)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 8))
+            folder.finish_contact("relay:peer", True, folder.sync_revision, 8)
+            folder.finish_contact("relay:peer", False, folder.sync_revision, 9)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 9))
+
     def test_incremental_manifest_reconstructs_remote_only_paths_and_piece_counts(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)

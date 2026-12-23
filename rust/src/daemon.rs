@@ -457,6 +457,7 @@ fn redundant_peer_error(
 }
 
 type ContactKey = (String, String, bool);
+type ContactRevision = (u64, u64, usize, bool, bool);
 
 #[derive(Default)]
 struct Contacts {
@@ -468,6 +469,7 @@ struct ContactAttempt {
     started: Instant,
     failures: u32,
     retry_at: Option<Instant>,
+    idle: Option<(ContactRevision, u8, Instant)>,
 }
 
 impl ContactAttempt {
@@ -476,10 +478,12 @@ impl ContactAttempt {
             started: now,
             failures: 0,
             retry_at: None,
+            idle: None,
         }
     }
 
     fn finish(&mut self, now: Instant, succeeded: bool) {
+        self.idle = None;
         if succeeded {
             self.failures = 0;
             self.retry_at = None;
@@ -488,6 +492,21 @@ impl ContactAttempt {
             // Match the existing Python direct-contact retry range.
             self.retry_at = Some(now + Duration::from_secs((1u64 << self.failures).min(60)));
         }
+    }
+
+    fn finish_idle(&mut self, now: Instant, revision: ContactRevision) {
+        let streak = self
+            .idle
+            .filter(|(previous, _, _)| *previous == revision)
+            .map_or(1, |(_, count, _)| count.saturating_add(1));
+        self.failures = 0;
+        self.retry_at = None;
+        self.idle = Some((revision, streak, now + crate::peer::idle_poll(streak)));
+    }
+
+    fn idle_waiting(&self, now: Instant, revision: ContactRevision) -> bool {
+        self.idle
+            .is_some_and(|(previous, _, due)| previous == revision && now < due)
     }
 
     fn waiting(&self, now: Instant) -> bool {
@@ -916,7 +935,7 @@ impl Node {
             return self.serve_invitation(tunnel);
         };
         self.configure_tunnel(&mut tunnel);
-        self.sync_session(tunnel, folder, true)
+        self.sync_session(tunnel, folder, true).map(|_| ())
     }
 
     fn standard_psk_folder(&self, share: &[u8]) -> Option<Arc<Folder>> {
@@ -1035,7 +1054,7 @@ impl Node {
             "standard TLS-PSK share unavailable"
         );
         self.configure_tunnel(&mut tunnel);
-        self.sync_session(tunnel, folder, true)
+        self.sync_session(tunnel, folder, true).map(|_| ())
     }
 
     fn schedule(self: Arc<Self>, interval: Duration) {
@@ -1121,6 +1140,15 @@ impl Node {
                             continue;
                         }
                         let scan = folder.scan();
+                        if !roots.contains(&folder.root)
+                            || changed.as_ref().is_some_and(|event| {
+                                event
+                                    .as_ref()
+                                    .is_none_or(|paths| paths.contains(&folder.root))
+                            })
+                        {
+                            folder.notify_sync();
+                        }
                         let suspect_root = scan
                             .as_ref()
                             .is_err_and(|error| error.is::<crate::folder::RootUnavailable>());
@@ -1306,6 +1334,7 @@ impl Node {
     fn start_contact_using(self: &Arc<Self>, candidate: Contact<'_>) {
         let key = candidate.key();
         let (active, relaying, _) = self.contact_status(candidate.folder, candidate.peer);
+        let revision = self.contact_revision(candidate.folder);
         let mut contacts = self.contacts.lock().unwrap();
         let now = Instant::now();
         let attempt = contacts.started.get(&key);
@@ -1316,7 +1345,7 @@ impl Node {
                 || attempt
                     .is_some_and(|a| now.duration_since(a.started) < self.direct_upgrade_interval)
         } else {
-            attempt.is_some_and(|a| a.waiting(now))
+            attempt.is_some_and(|a| a.waiting(now) || a.idle_waiting(now, revision))
         };
         if defer {
             return;
@@ -1348,12 +1377,24 @@ impl Node {
         } = candidate;
         let node = Arc::clone(self);
         thread::spawn(move || {
-            let result = node.connect(host, folder, peer, utp_only, tracker_seen, standard_lan);
+            let result = node.connect(
+                host,
+                Arc::clone(&folder),
+                peer,
+                utp_only,
+                tracker_seen,
+                standard_lan,
+            );
+            let unchanged = node.contact_revision(&folder) == revision;
             {
                 let mut contacts = node.contacts.lock().unwrap();
                 contacts.active.remove(&key);
                 if let Some(attempt) = contacts.started.get_mut(&key) {
-                    attempt.finish(Instant::now(), matches!(&result, Ok(true)));
+                    if unchanged && matches!(&result, Ok(Some(true))) {
+                        attempt.finish_idle(Instant::now(), revision);
+                    } else {
+                        attempt.finish(Instant::now(), matches!(&result, Ok(Some(_))));
+                    }
                 }
             }
             if let Err(error) = &result {
@@ -1376,6 +1417,17 @@ impl Node {
             }
             node.log(result.map(|_| ()));
         });
+    }
+
+    fn contact_revision(&self, folder: &Folder) -> ContactRevision {
+        let (index, hint) = folder.sync_revision();
+        (
+            index,
+            hint,
+            self.network_reloads.load(Ordering::Acquire),
+            self.rates.download.enabled(),
+            self.rates.upload.enabled(),
+        )
     }
 
     fn contact_status(
@@ -1403,7 +1455,7 @@ impl Node {
         utp_only: bool,
         tracker_seen: Option<Instant>,
         standard_lan: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
@@ -1411,7 +1463,7 @@ impl Node {
                     {
                         match self.connect_tunnel(stream.into(), &folder, expected, standard_lan) {
                             Ok(tunnel) => {
-                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                                return self.sync_session(tunnel, folder, false).map(Some)
                             }
                             Err(error) => self.log(Err(error)),
                         }
@@ -1434,7 +1486,7 @@ impl Node {
                             false,
                         ) {
                             Ok(tunnel) => {
-                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                                return self.sync_session(tunnel, folder, false).map(Some)
                             }
                             Err(error) => self.log(Err(error)),
                         }
@@ -1449,14 +1501,17 @@ impl Node {
                 && folder.preferences().relay
                 && tracker_seen.is_some_and(|seen| seen.elapsed() >= self.relay_fallback_delay)
                 && direct.is_none_or(|last| {
-                    last.elapsed() >= self.relay_fallback_delay.max(3 * self.sync_interval)
+                    last.elapsed()
+                        >= self.relay_fallback_delay.max(3 * self.sync_interval).max(
+                            Duration::from_secs(crate::peer::DIRECT_ROUTE_RECENT_SECONDS),
+                        )
                 })
         }) {
             let clients = self.relay_clients.lock().unwrap().clone();
             for client in clients {
                 if let Ok(stream) = client.connect(remote) {
                     let tunnel = self.connect_tunnel(stream, &folder, expected, false)?;
-                    return self.sync_session(tunnel, folder, false).map(|()| true);
+                    return self.sync_session(tunnel, folder, false).map(Some);
                 }
             }
         }
@@ -1481,7 +1536,7 @@ impl Node {
                 self.diagnostics.observe_folder_error(id, Some(&error));
             }
         }
-        Ok(active)
+        Ok(active.then_some(false))
     }
 
     fn connect_tunnel(
@@ -1529,8 +1584,9 @@ impl Node {
         }
     }
 
-    fn sync_session(&self, tunnel: Tunnel, folder: Arc<Folder>, incoming: bool) -> Result<()> {
+    fn sync_session(&self, tunnel: Tunnel, folder: Arc<Folder>, incoming: bool) -> Result<bool> {
         let id = (tunnel.share.clone(), tunnel.remote);
+        let direct = tunnel.transport() != "relay";
         {
             let mut peers = self.peer_history.lock().unwrap();
             if peers.len() >= 4096 {
@@ -1583,6 +1639,7 @@ impl Node {
             Arc::clone(&self.rates),
         );
         session.policy(device, self.sync_max_time_diff);
+        session.idle_backoff(local_id.is_some());
         let history = Arc::clone(&self.peer_history);
         let peer_key = id.clone();
         session.on_peer_name(Box::new(move |name| {
@@ -1609,7 +1666,8 @@ impl Node {
         let result = session.run(incoming);
         let compressed_tx_bytes = session.compressed_tx_bytes();
         drop(session);
-        self.diagnostics.count_completed(compressed_tx_bytes);
+        self.diagnostics
+            .count_completed(compressed_tx_bytes, incoming);
         if let Some(local_id) = local_id {
             // Suppress only a transient transport error from one authenticated
             // peer while another has actually reconciled this same share
@@ -1626,6 +1684,16 @@ impl Node {
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
             status.sessions = status.sessions.saturating_sub(1);
             status.last_seen = crate::folder::now();
+            if direct
+                && (result.is_ok()
+                    || result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| error.downcast_ref::<io::Error>())
+                        .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof))
+            {
+                status.last_direct = Some(Instant::now());
+            }
         }
         result.map_err(|error| {
             let context = PeerSessionFailure(error.to_string());
@@ -1635,7 +1703,7 @@ impl Node {
 
     fn peer_statuses(&self, share: &[u8], unavailable: bool) -> Vec<Value> {
         self.peer_history.lock().unwrap().iter().filter(|((id, peer), _)| id == share && peer != &self.peer).map(|((_, peer), data)| {
-            let online = data.sessions > 0 || (crate::folder::now() - data.last_seen) < 5;
+            let online = data.sessions > 0 || (crate::folder::now() - data.last_seen) < crate::peer::PEER_RECENT_SECONDS;
             json!({"id": hex::encode(peer), "name": data.name, "online": online && !unavailable && !self.paused.load(Ordering::Acquire),
                 "transport": data.transport, "address": data.address.map(|addr| addr.to_string()), "lastseen": data.last_seen})
         }).collect()
@@ -1731,7 +1799,9 @@ fn folder_view(
             .lock()
             .unwrap()
             .range((key.share.clone(), [0; 20])..=(key.share.clone(), [u8::MAX; 20]))
-            .filter(|(_, status)| status.sessions > 0 || now - status.last_seen < 5)
+            .filter(|(_, status)| {
+                status.sessions > 0 || now - status.last_seen < crate::peer::PEER_RECENT_SECONDS
+            })
             .count()
     };
     view["onlinepeerscount"] = json!(online);
@@ -2006,6 +2076,9 @@ fn route_request_internal(
                     node.persist(&next)?;
                     registered.persisted = next;
                     node.apply_policy(&registered.persisted);
+                    for folder in registered.folders.values() {
+                        folder.notify_sync();
+                    }
                     node.wake_sync();
                 }
             }
@@ -2359,6 +2432,9 @@ fn folder_request(
         if method != &Method::Get {
             node.persist(&next)?;
             registered.persisted = next;
+            if let Some(folder) = registered.folders.get(id) {
+                folder.notify_sync();
+            }
             node.wake_sync();
         }
         return Ok(result);
@@ -2493,6 +2569,7 @@ fn folder_request(
             drop(registered);
             if !node.paused.load(Ordering::Acquire) {
                 folder.scan()?;
+                folder.notify_sync();
                 node.wake_sync();
             }
             Ok(json!({"folderid": folder_id}))
@@ -3271,6 +3348,35 @@ mod management_io_tests {
         assert!(!attempt.waiting(now));
         attempt.finish(now, false);
         assert_eq!(attempt.retry_at, Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn idle_contacts_back_off_only_for_unchanged_revisions() {
+        let now = Instant::now();
+        let revision = (1, 2, 3, true, true);
+        let mut attempt = ContactAttempt::new(now);
+        attempt.finish_idle(now, revision);
+        assert!(attempt.idle_waiting(now + Duration::from_secs(5), revision));
+        assert!(!attempt.idle_waiting(now + Duration::from_secs(6), revision));
+        let now = now + Duration::from_secs(6);
+        attempt.finish_idle(now, revision);
+        assert!(attempt.idle_waiting(now + Duration::from_secs(11), revision));
+        assert!(!attempt.idle_waiting(now + Duration::from_secs(12), revision));
+        for changed in [
+            (2, 2, 3, true, true),
+            (1, 3, 3, true, true),
+            (1, 2, 4, true, true),
+            (1, 2, 3, true, false),
+        ] {
+            assert!(!attempt.idle_waiting(now, changed));
+        }
+        attempt.finish(now, false);
+        assert!(!attempt.idle_waiting(now, revision));
+        assert!(attempt.waiting(now));
+        attempt.finish(now, true);
+        assert!(!attempt.waiting(now));
+        attempt.finish_idle(now, revision);
+        assert!(!attempt.idle_waiting(now + Duration::from_secs(6), revision));
     }
 
     #[test]
