@@ -170,10 +170,13 @@ def receiving_restart(target_command, peer_command, initial):
             source = publisher.share / "receive.bin"
             target = receiver.share / source.name
             first, second = b"version one" * 8192, b"version two" * 8192
-            for content in (first, second):
-                # Publish exactly one complete version per iteration. A scanner
-                # can otherwise observe the truncation before write_bytes writes.
-                write(publisher, source.name, content)
+            for content, mtime in ((first, 1700000000), (second, 1700000001)):
+                # Publish exactly one complete version per iteration. Distinct
+                # integral mtimes also ensure equal-size replacements are
+                # observable to publishers that index by size and whole seconds.
+                write(publisher, source.name, content, mtime=mtime)
+                require(source.stat().st_mtime_ns == mtime * 1_000_000_000,
+                        "fixture did not publish its intended version mtime")
                 wait_for("receive before switching", 20,
                          lambda: target.is_file() and target.read_bytes() == content)
             versions = receiver.http("GET", archive)["versions"]
@@ -190,7 +193,9 @@ def receiving_restart(target_command, peer_command, initial):
             require([v["id"] for v in receiver.http("GET", archive)["versions"]] == [first_archive],
                     f"{initial}: initial archive not visible to the replacement")
             content = b"version three" * 8192
-            write(publisher, source.name, content)
+            write(publisher, source.name, content, mtime=1700000002)
+            require(source.stat().st_mtime_ns == 1700000002 * 1_000_000_000,
+                    "fixture did not publish its intended version mtime")
             wait_for("receive after switching", 20,
                      lambda: target.is_file() and target.read_bytes() == content)
             versions = receiver.http("GET", archive)["versions"]
