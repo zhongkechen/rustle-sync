@@ -729,6 +729,9 @@ class Folder:
     def tree(self, *, allow_upload=True):
         with self.lock:
             entries = {}
+            unselected = set()
+            config = self.config
+            selected, excluded = set(config.selected), set(config.excluded)
             for wire_p, record in self.records.items():
                 if not self.entry_is_authorized(record.entry):
                     continue
@@ -750,17 +753,25 @@ class Folder:
                         self.present is not None and self.present.get(wire_p) == record.stamp
                     )
                     entry[b"have"] = main[b"npieces"] if available else 0
+                    if not self.wanted(config, disk_p, selected=selected, excluded=excluded):
+                        unselected.add(wire_p)
                 entries[wire_p] = entry
             partials = {}
             for wire_p, cached in self.partials.items():
                 disk_p = self.disk_path(wire_p)
                 if not self.visible(disk_p) or not self.entry_is_authorized(cached.entry):
                     continue
-                pieces = cached.available() if allow_upload and self.wanted(self.config, disk_p) else frozenset()
+                wanted = self.wanted(config, disk_p, selected=selected, excluded=excluded)
+                pieces = cached.available() if allow_upload and wanted else frozenset()
                 entries[wire_p] = {**cached.entry, b"have": len(pieces)}
+                if wanted:
+                    unselected.discard(wire_p)
+                else:
+                    unselected.add(wire_p)
                 if pieces:
                     partials[wire_p] = pieces
-        return Tree(entries, partials, hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
+        return Tree(entries, partials, unselected=unselected,
+                    hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
 
     def _piece_cache(self, config, entry, info, *, baseline=None, on_verified=None):
         if not config.path:
@@ -874,17 +885,22 @@ class Folder:
             yield src, record.info, None
 
     @staticmethod
-    def wanted(config, path):
+    def wanted(config, path, *, selected=None, excluded=None):
         if not config.selective:
             return True
-        decoded = os.fsdecode(b"/".join(path))
+        selected = config.selected if selected is None else selected
+        excluded = config.excluded if excluded is None else excluded
         # Longer component-aligned matches are more specific. Keep an
-        # exact tie excluded, matching the Rust daemon.
-        included = max((len(name) for name in config.selected
-                        if decoded == name or decoded.startswith(name + "/")), default=-1)
-        excluded = max((len(name) for name in config.excluded
-                        if decoded == name or decoded.startswith(name + "/")), default=-1)
-        return included > excluded
+        # exact tie excluded, matching the Rust daemon. Snapshot callers
+        # supply sets to avoid scanning every selected name per entry.
+        parts = [os.fsdecode(part) for part in path]
+        for length in range(len(parts), 0, -1):
+            prefix = "/".join(parts[:length])
+            if prefix in excluded:
+                return False
+            if prefix in selected:
+                return True
+        return False
 
     def remote_wins(self, entry):
         path = tuple(entry[b"main"][b"path"])
