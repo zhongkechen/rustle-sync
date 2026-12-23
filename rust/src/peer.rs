@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value, MAX_RECORD};
-use crate::crypto::{random, read_path, RelativePath};
+use crate::crypto::{random, read_path, safe_component, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
@@ -20,8 +20,10 @@ use crate::wire::{
 
 // Only a positively verified unchanged reconcile may extend a poll.
 pub(crate) const MAX_IDLE_POLL: Duration = Duration::from_secs(12);
-// Preserve the roster continuity window across intentional idle polling.
-pub(crate) const PEER_RECENT_SECONDS: i64 = 15;
+// Keep the public roster's pre-existing recent-contact window. Route
+// fallback needs a separate grace across intentional idle polling.
+pub(crate) const PEER_RECENT_SECONDS: i64 = 5;
+pub(crate) const DIRECT_ROUTE_RECENT_SECONDS: u64 = 15;
 pub(crate) fn idle_poll(streak: u8) -> Duration {
     Duration::from_secs(3 * (1u64 << streak.min(2))).min(MAX_IDLE_POLL)
 }
@@ -79,6 +81,14 @@ impl PendingOffers {
 // The sender's preferred page size is not a wire limit. Bound the whole pull.
 const MAX_MANIFEST_ENTRIES: usize = 2_097_152;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DIFF_NODE_PAGES: usize = 128;
+
+#[derive(Default)]
+struct DiffBudget {
+    pages: usize,
+    children: usize,
+    bytes: usize,
+}
 
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
 type PeerNameCallback = Box<dyn Fn(&str) + Send>;
@@ -111,7 +121,11 @@ pub(crate) struct Session {
     #[cfg(test)]
     manifest_requests: usize,
     #[cfg(test)]
+    manifest_paths: Vec<Vec<u8>>,
+    #[cfg(test)]
     availability_requests: Vec<Vec<u8>>,
+    #[cfg(test)]
+    omit_availability_bitlist: bool,
 }
 
 pub(crate) struct Published {
@@ -168,7 +182,11 @@ impl Session {
             #[cfg(test)]
             manifest_requests: 0,
             #[cfg(test)]
+            manifest_paths: Vec::new(),
+            #[cfg(test)]
             availability_requests: Vec::new(),
+            #[cfg(test)]
+            omit_availability_bitlist: false,
         }
     }
 
@@ -742,6 +760,12 @@ impl Session {
                             self.manifest_requests += 1;
                         }
                         let paths = message.field("paths")?.list()?;
+                        #[cfg(test)]
+                        self.manifest_paths.extend(
+                            paths
+                                .iter()
+                                .map(|path| path.bytes().unwrap_or_default().to_vec()),
+                        );
                         ensure!(
                             paths.len() <= MAX_QUERY_PATHS,
                             "invalid manifest query count"
@@ -787,6 +811,10 @@ impl Session {
                         ("prev_hash", previous.clone()),
                     ]);
                     if !bits.is_empty() && previous.bytes()? != hash {
+                        #[cfg(test)]
+                        if self.omit_availability_bitlist {
+                            return self.tunnel.message(id, &result);
+                        }
                         result.put("bitlist", bytes(bits));
                     }
                     result
@@ -1003,7 +1031,7 @@ impl Session {
         self.check_active()?;
         self.folder.scan_for_reconcile()?;
         let tree = self.state_tree()?;
-        let (channel, public, root) = self.open_state(tree.root())?;
+        let (mut channel, mut public, mut root) = self.open_state(tree.root())?;
         let checkpoint_enabled = self.folder.preferences().selective
             && matches!(self.folder.key.kind, b'B' | b'E' | b'H');
         let peer = self.tunnel.remote;
@@ -1050,7 +1078,25 @@ impl Session {
             }
         }
 
-        let remote = self.fetch_tree(channel, public, &root)?;
+        let remote = if self.folder.key.advanced.is_none()
+            && !tree.entries.is_empty()
+            && root != tree.root()
+            && root.iter().any(|&byte| byte != 0)
+        {
+            match self.fetch_incremental(channel, public.as_ref(), &root, &tree) {
+                Ok(remote) => remote,
+                Err(_) => {
+                    // The optimization may fail for older peers or when the
+                    // snapshot changes. Never apply a partial/unverified view.
+                    self.close(channel)?;
+                    (channel, public, root) = self.open_state(tree.root())?;
+                    observed = None;
+                    self.fetch_tree(channel, public, &root)?
+                }
+            }
+        } else {
+            self.fetch_tree(channel, public, &root)?
+        };
         self.apply(remote.entries.values().cloned())?;
         self.apply_offers()?;
         let local = self.state_tree()?;
@@ -1440,6 +1486,265 @@ impl Session {
         }
     }
 
+    fn diff_node(
+        &mut self,
+        channel: ChannelId,
+        path: &RelativePath,
+        expected: &[u8],
+        budget: &mut DiffBudget,
+    ) -> Result<(Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>)> {
+        let digest_size = self.folder.key.digest_size();
+        ensure!(
+            path.len() <= 32 && expected.len() == digest_size,
+            "invalid incremental node"
+        );
+        let empty = vec![0; digest_size];
+        let mut name = b"/".to_vec();
+        if !path.is_empty() {
+            name.extend(path.join(&b'/'));
+            name.push(b'/');
+        }
+        let mut leaf = None::<Vec<u8>>;
+        let mut children = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        loop {
+            ensure!(
+                budget.pages < MAX_DIFF_NODE_PAGES && children.len() <= MAX_NODE_OFFSET,
+                "incremental manifest walk exceeds budget"
+            );
+            let query = if children.is_empty() {
+                bytes(&name)
+            } else {
+                dict([("path", bytes(&name)), ("from", int(children.len()))])
+            };
+            self.tunnel.message(
+                channel,
+                &dict([
+                    ("m", bytes(b"get_nodes")),
+                    ("paths", Value::List(vec![query])),
+                ]),
+            )?;
+            let response = self.expect(channel, b"nodes")?;
+            let nodes = response.field("nodes")?.map()?;
+            ensure!(
+                nodes.len() == 1,
+                "unexpected incremental directory response"
+            );
+            let node = nodes.get(&name).context("missing incremental directory")?;
+            let page = node.field("children")?.map()?;
+            let summary = node.data("file")?;
+            let more = node.num("more")?;
+            ensure!(
+                node.num("offset")? == i64::try_from(children.len())?
+                    && summary.len() == digest_size
+                    && leaf.as_deref().is_none_or(|previous| previous == summary)
+                    && (!path.is_empty() || summary == empty)
+                    && more >= 0
+                    && page.len() <= MAX_NODE_CHILDREN
+                    && (more == 0 || !page.is_empty())
+                    && (path.len() < 32 || page.is_empty()),
+                "invalid incremental directory page"
+            );
+            budget.pages += 1;
+            budget.children += page.len();
+            budget.bytes += encode(&response).len();
+            check_manifest_budget(budget.children, budget.bytes)?;
+            leaf = Some(summary.to_vec());
+            for (name, digest) in page {
+                let digest = digest.bytes()?;
+                ensure!(
+                    safe_component(name)
+                        && digest.len() == digest_size
+                        && children.insert(name.clone(), digest.to_vec()).is_none(),
+                    "invalid or duplicate incremental directory child"
+                );
+            }
+            if more == 0 {
+                break;
+            }
+        }
+        let leaf = leaf.context("missing incremental leaf summary")?;
+        let key = &self.folder.key;
+        let digest = if children.is_empty() {
+            leaf.clone()
+        } else {
+            let hashes = children.values().flatten().copied().collect::<Vec<_>>();
+            let hash = key.hash(&hashes);
+            if leaf == empty {
+                hash
+            } else {
+                key.hash(&[leaf.as_slice(), hash.as_slice()].concat())
+            }
+        };
+        ensure!(
+            digest == expected,
+            "incremental directory hashes differ from advertised snapshot"
+        );
+        Ok((leaf, children))
+    }
+
+    fn fetch_incremental(
+        &mut self,
+        channel: ChannelId,
+        public: Option<&ed25519_dalek::VerifyingKey>,
+        root: &[u8],
+        local: &Tree,
+    ) -> Result<Tree> {
+        ensure!(
+            public.is_some() && local.entries.len() <= MAX_MANIFEST_ENTRIES,
+            "incremental manifest requires an authorized standard key and bounded base"
+        );
+        let empty = vec![0; self.folder.key.digest_size()];
+        self.tunnel.message(
+            channel,
+            &dict([
+                ("m", bytes(b"get_have_pieces")),
+                ("prev_hash", bytes(&empty)),
+            ]),
+        )?;
+        let availability = self.expect(channel, b"have_pieces")?;
+        let bits = availability.data("bitlist")?;
+        let digest = availability.data("hash")?;
+        let key = &self.folder.key;
+        ensure!(
+            !bits.is_empty()
+                && digest.len() == key.digest_size()
+                && key.hash(&[root, bits].concat()) == digest,
+            "peer did not provide a verifiable availability bitlist"
+        );
+
+        let mut entries = BTreeMap::new();
+        let mut prefixes = BTreeSet::new();
+        let mut fetched = HashSet::new();
+        let mut budget = DiffBudget {
+            bytes: encode(&availability).len(),
+            ..Default::default()
+        };
+        let mut pending = vec![(Vec::new(), root.to_vec())];
+        while let Some((path, expected)) = pending.pop() {
+            let (summary, children) = self.diff_node(channel, &path, &expected, &mut budget)?;
+            if !path.is_empty() {
+                if summary != local.leaf_hash(&path).unwrap_or(&empty) {
+                    // get_files is recursive. Request the changed directory's
+                    // own record and its descendants exactly once.
+                    prefixes.insert(path);
+                    continue;
+                }
+                if let Some(entry) = local.entries.get(&path) {
+                    entries.insert(path.clone(), entry.clone());
+                }
+            }
+            for (name, digest) in children {
+                let mut child = path.clone();
+                child.push(name);
+                if local.subtree_hash(&child) == Some(digest.as_slice()) {
+                    entries.extend(
+                        local
+                            .entries_under(&child)
+                            .map(|(p, e)| (p.clone(), e.clone())),
+                    );
+                } else if local.remaining_children(&child, 0) > 0 {
+                    pending.push((child, digest));
+                } else {
+                    prefixes.insert(child);
+                }
+            }
+            check_manifest_budget(entries.len() + prefixes.len(), 0)?;
+        }
+
+        let prefixes: Vec<_> = prefixes.into_iter().collect();
+        let mut manifest_bytes = budget.bytes;
+        for batch in prefixes.chunks(MAX_QUERY_PATHS) {
+            let paths = batch
+                .iter()
+                .map(|path| {
+                    let mut name = b"/".to_vec();
+                    name.extend(path.join(&b'/'));
+                    name.extend(b"//");
+                    bytes(name)
+                })
+                .collect();
+            self.tunnel.message(
+                channel,
+                &dict([("m", bytes(b"get_files")), ("paths", Value::List(paths))]),
+            )?;
+            for page in 0..MAX_PAGES {
+                let response = self.expect(channel, b"files")?;
+                let files = response.field("files")?.list()?;
+                let more = response.number_or("more", 0)?;
+                ensure!(more >= 0, "invalid incremental manifest page count");
+                manifest_bytes += encode(&response).len();
+                check_manifest_budget(entries.len() + files.len(), manifest_bytes)?;
+                for entry in files {
+                    let key = &self.folder.key;
+                    let path = entry_path(entry, key)?;
+                    ensure!(
+                        (1..=path.len()).any(|depth| batch
+                            .binary_search_by(|prefix| prefix.as_slice().cmp(&path[..depth]))
+                            .is_ok())
+                            && !entries.contains_key(&path),
+                        "unexpected entry in incremental manifest"
+                    );
+                    key.verify_entry(public, entry)?;
+                    fetched.insert(path.clone());
+                    entries.insert(path, entry.clone());
+                }
+                if more == 0 {
+                    break;
+                }
+                ensure!(
+                    !files.is_empty() && page + 1 < MAX_PAGES,
+                    "incremental manifest pagination did not complete"
+                );
+                self.tunnel
+                    .message(channel, &dict([("m", bytes(b"get_files_next"))]))?;
+            }
+        }
+
+        // Merkle hashes authenticate signed main records, not availability.
+        // The combined remote tree contains no local-only paths. Reused
+        // entries already originate in our authorized standard local index.
+        let key = &self.folder.key;
+        let mut tree = Tree::new(entries, key)?;
+        ensure!(
+            tree.root() == root,
+            "incremental manifest differs from advertised folder root"
+        );
+        let mut offset = 0;
+        for (path, entry) in &mut tree.entries {
+            let main = entry.field("main")?;
+            let count = main.number_or("npieces", 0)?;
+            let state = main.num("state")?;
+            ensure!(count >= 0, "invalid manifest piece count");
+            let flag = *bits.get(offset).context("truncated availability bitlist")?;
+            offset += 1;
+            let have = match flag {
+                1 if state == 1 => count,
+                2 if state == 2 || count > 0 => 0,
+                4 if state == 1 && offset + 8 <= bits.len() => {
+                    let have = i64::from(u32::from_le_bytes(bits[offset..offset + 4].try_into()?));
+                    offset += 8;
+                    ensure!(0 < have && have < count, "invalid partial piece count");
+                    have
+                }
+                _ => bail!("invalid availability flag"),
+            };
+            if fetched.contains(path) {
+                ensure!(
+                    entry.number_or("have", 0)? == have,
+                    "manifest and availability page disagree"
+                );
+            } else if entry.number_or("have", 0)? != have {
+                key.verify_entry(public, entry)?;
+                entry.put("have", Value::Int(have));
+            }
+        }
+        ensure!(
+            offset == bits.len(),
+            "availability bitlist does not match manifest"
+        );
+        Ok(tree)
+    }
+
     fn fetch_tree(
         &mut self,
         channel: ChannelId,
@@ -1725,6 +2030,136 @@ mod tests {
     }
 
     #[test]
+    fn incremental_directory_rejects_inconsistent_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut session, mut peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+        let responder = std::thread::spawn(move || -> Result<Tunnel> {
+            let open = peer.receive()?;
+            peer.mux(2, open.channel, &[])?;
+            let request = peer.receive()?;
+            let mut children = Dict::new();
+            children.insert(b"forged".to_vec(), bytes([7; 20]));
+            let node = dict([
+                ("offset", int(0)),
+                ("file", bytes([0; 20])),
+                ("children", Value::Dict(children)),
+                ("more", int(0)),
+            ]);
+            peer.message(
+                request.channel,
+                &dict([
+                    ("m", bytes(b"nodes")),
+                    (
+                        "nodes",
+                        Value::Dict(BTreeMap::from([(b"/".to_vec(), node)])),
+                    ),
+                ]),
+            )?;
+            Ok(peer)
+        });
+        let channel = session.open()?;
+        let error = session
+            .diff_node(channel, &Vec::new(), &[6; 20], &mut DiffBudget::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("hashes differ"));
+        let _peer = responder.join().expect("peer responder panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_manifest_reconstructs_remote_only_paths_and_piece_counts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("wide"))?;
+        std::fs::create_dir_all(source.join("nested"))?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let read = ShareKey::parse(&key.read_key())?;
+        let owner = Arc::new(Folder::new(
+            source.clone(),
+            key,
+            dir.path().join("source-index"),
+            [2; 20],
+            false,
+            Default::default(),
+        )?);
+        for n in 0..1024 {
+            std::fs::write(source.join("wide").join(format!("old-{n:04}")), [])?;
+        }
+        std::fs::write(source.join("nested/modified"), b"old content")?;
+        std::fs::write(source.join("nested/deleted"), b"delete this")?;
+        std::fs::write(source.join("unselected"), b"another file")?;
+        owner.scan()?;
+        let original = owner.tree()?;
+        let mut entries = original.entries.clone();
+        let mut only = entries[&vec![b"wide".to_vec(), b"old-0000".to_vec()]]
+            .field("main")?
+            .clone();
+        let only_path = vec![b"local-only".to_vec()];
+        only.put("path", crate::crypto::path_value(&only_path));
+        entries.insert(only_path, owner.key.sign(only)?);
+        entries
+            .get_mut(&vec![b"unselected".to_vec()])
+            .unwrap()
+            .put("have", int(0));
+        let local = Tree::new(entries, &owner.key)?;
+
+        std::fs::write(
+            source.join("nested/modified"),
+            b"new content, different size",
+        )?;
+        owner.scan()?;
+        let changed = owner.tree()?;
+        let receiver_root = dir.path().join("receiver");
+        std::fs::create_dir(&receiver_root)?;
+        let receiver = Arc::new(Folder::new(
+            receiver_root,
+            read,
+            dir.path().join("receiver-index"),
+            [1; 20],
+            false,
+            Default::default(),
+        )?);
+        let fetch = |local: &Tree, expected: &Tree| -> Result<Vec<Vec<u8>>> {
+            let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
+            client.remote = [2; 20];
+            server.local = [2; 20];
+            let paused = Arc::new(AtomicBool::new(false));
+            let rates = Arc::new(Rates::new(0, 0)?);
+            let mut responder =
+                Session::new(server, Arc::clone(&owner), paused.clone(), rates.clone());
+            let responder = std::thread::spawn(move || {
+                while responder.dispatch().is_ok() {}
+                responder.manifest_paths
+            });
+            let mut session = Session::new(client, Arc::clone(&receiver), paused, rates);
+            let (channel, public, root) = session.open_state(local.root())?;
+            assert_eq!(root, expected.root());
+            let result = session.fetch_incremental(channel, public.as_ref(), &root, local);
+            drop(session);
+            let requests = responder.join().expect("peer responder panicked");
+            let rebuilt = result?;
+            assert_eq!(rebuilt.root(), expected.root());
+            assert_eq!(rebuilt.entries, expected.entries);
+            Ok(requests)
+        };
+        assert_eq!(fetch(&local, &changed)?, [b"/nested/modified//".to_vec()]);
+        std::fs::remove_file(source.join("nested/deleted"))?;
+        std::fs::write(source.join("nested/added"), b"added")?;
+        owner.scan()?;
+        let updated = owner.tree()?;
+        let paths = fetch(&changed, &updated)?;
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|path| path.starts_with(b"/nested/")));
+        assert_eq!(
+            updated.entries[&vec![b"nested".to_vec(), b"deleted".to_vec()]]
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
     fn selective_idle_reconcile_reuses_remote_availability_across_connections() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("source");
@@ -1765,6 +2200,8 @@ mod tests {
             },
         )?);
 
+        let last_paths = std::cell::RefCell::new(Vec::new());
+        let omit_bitlist = std::cell::Cell::new(false);
         let round = |peer_id, uploading: bool| -> Result<(usize, Vec<Vec<u8>>)> {
             let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
             client.remote = peer_id;
@@ -1777,16 +2214,22 @@ mod tests {
             }
             let mut responder =
                 Session::new(server, Arc::clone(&owner), paused.clone(), owner_rates);
+            responder.omit_availability_bitlist = omit_bitlist.get();
             let responder = std::thread::spawn(move || {
                 while responder.dispatch().is_ok() {}
-                (responder.manifest_requests, responder.availability_requests)
+                (
+                    responder.manifest_requests,
+                    responder.availability_requests,
+                    responder.manifest_paths,
+                )
             });
             let mut session = Session::new(client, Arc::clone(&receiver), paused, rates);
             let result = session.reconcile();
             drop(session);
             let seen = responder.join().expect("peer responder panicked");
             result?;
-            Ok(seen)
+            *last_paths.borrow_mut() = seen.2;
+            Ok((seen.0, seen.1))
         };
         assert_eq!(round([2; 20], true)?, (1, vec![]));
         assert_eq!(receiver.tree()?.root(), full.root());
@@ -1809,7 +2252,15 @@ mod tests {
 
         std::fs::write(source.join("new.txt"), b"new signed manifest")?;
         owner.scan()?;
-        assert_eq!(round([2; 20], true)?, (1, vec![]));
+        assert_eq!(round([2; 20], true)?, (1, vec![vec![0; 20]]));
+        assert_eq!(*last_paths.borrow(), [b"/new.txt//".to_vec()]);
+        assert_eq!(receiver.tree()?.root(), owner.tree()?.root());
+
+        std::fs::write(source.join("compat.txt"), b"fallback")?;
+        owner.scan()?;
+        omit_bitlist.set(true);
+        assert_eq!(round([2; 20], true)?, (1, vec![vec![0; 20]]));
+        assert_eq!(*last_paths.borrow(), [b"/".to_vec()]);
         assert_eq!(receiver.tree()?.root(), owner.tree()?.root());
         Ok(())
     }

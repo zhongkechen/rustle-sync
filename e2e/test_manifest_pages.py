@@ -268,6 +268,49 @@ class ManifestPageTests(DaemonTestCase):
         wait_for("paged index from the selected peer", 25, indexed)
         self.assertFalse(any((receiver.share / path).is_file() for path in paths))
 
+    @requires_version("v3", feature="selective-sync")
+    def test_incremental_nested_manifest_preserves_selective_demand(self):
+        owner = self.start_node("delta-owner", command=self.peer_command)
+        share = owner.add("ab")
+        (owner.share / "wide").mkdir()
+        (owner.share / "nested").mkdir()
+        wide = {f"wide/entry-{i:04d}" for i in range(1024)}
+        for name in sorted(wide):
+            (owner.share / name).write_bytes(b"unchanged")
+        chosen, deleted, added = "nested/chosen", "nested/deleted", "nested/added"
+        (owner.share / chosen).write_bytes(b"selected before update")
+        (owner.share / deleted).write_bytes(b"unselected before deletion")
+        target = self.make_node("delta-target")
+        fid = start_selective(target, owner, share["read_key"])
+        expected = dict.fromkeys(wide | {"wide", "nested", chosen, deleted}, 1)
+        wait_for("complete initial signed manifest", 35,
+                 lambda: signed_history_matches(target, fid, expected))
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setfilemode", folderid=fid, path=chosen, selected=1)
+        self.assertEqual(status, 200)
+        destination = target.share / chosen
+        wait_for("initial selective download", 25,
+                 lambda: destination.is_file() and destination.read_bytes() == b"selected before update")
+
+        changed = b"selected file changed after initial manifest"
+        (owner.share / chosen).write_bytes(changed)
+        (owner.share / deleted).unlink()
+        (owner.share / added).write_bytes(b"unselected newly added file")
+        expected[deleted] = 2
+        expected[added] = 1
+        wait_for("nested add, modification and deletion in signed manifest", 35,
+                 lambda: signed_history_matches(target, fid, expected)
+                 and destination.is_file() and destination.read_bytes() == changed)
+        self.assertFalse((target.share / added).is_file())
+        self.assertFalse(any((target.share / name).is_file() for name in wide))
+        persisted = saved_index(target, fid)
+        owner.stop()
+        target.stop()
+        target.start(10)
+        self.assertEqual(saved_index(target, fid), persisted)
+        self.assertEqual(destination.read_bytes(), changed)
+        self.assertFalse((target.share / deleted).is_file())
+
     @requires_version("v3", feature="selective-sync", peer_fixture="signed-manifest page writer")
     def test_large_signed_manifest_pages(self):
         # Stock peers batch at 256; only this sender's test fixture forces wider pages.

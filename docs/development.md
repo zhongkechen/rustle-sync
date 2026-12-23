@@ -134,7 +134,9 @@ poll, checking local revision and notification hints at most every 500 ms.
 With no open tunnel, a remote-only change without a notification must wait
 for the next bounded poll (up to 12 seconds plus scheduling/transport delay).
 Recent direct-route observations remain valid across this intentional idle
-interval so that direct-to-relay churn is not introduced. The shared idle
+interval so that direct-to-relay churn is not introduced. This route grace is
+separate from the existing five-second roster recent-contact window; idle
+peers can appear offline between authenticated polls. The shared idle
 transport tests measure completed direct and outbound relay tunnels over 25
 seconds, verify actual delivery after local/remote edits, and keep the original
 relay-to-direct upgrade regression. Advanced and internal service shares
@@ -257,6 +259,20 @@ returns no entries. The Python listing client batches wider path sets into
 1,000-path requests and shares one snapshot budget across all batches; the Rust
 client requests the entire snapshot using one root path. These are Rustle
 limits, not assumptions about third-party peer limits.
+
+For standard-share daemon reconciliation with an existing local tree and a
+different remote root, both clients walk verified `get_nodes` summaries,
+reuse matching local signed subtrees and request only differing prefixes.
+A changed directory's own record requires one recursive subtree query.
+The reconstructed snapshot excludes local-only paths and must reproduce the
+remote root before any installation. Since the Merkle digest excludes piece
+availability, a digest-checked `get_have_pieces` bitlist supplies the remote
+counts (including partial counts); it must agree with fetched records.
+If a peer omits this summary, advertises inconsistent data, or exceeds the
+128-page directory-walk budget, a new state channel uses the ordinary
+full-snapshot path and verifies its root and signatures. Empty initial
+syncs, advanced shares, and strict CLI snapshots still use full pulls.
+No wire extension or persisted index change is required.
 
 ### Advanced-share denial interoperability
 

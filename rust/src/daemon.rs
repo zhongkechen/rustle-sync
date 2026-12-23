@@ -1472,10 +1472,9 @@ impl Node {
                 && tracker_seen.is_some_and(|seen| seen.elapsed() >= self.relay_fallback_delay)
                 && direct.is_none_or(|last| {
                     last.elapsed()
-                        >= self
-                            .relay_fallback_delay
-                            .max(3 * self.sync_interval)
-                            .max(Duration::from_secs(crate::peer::PEER_RECENT_SECONDS as u64))
+                        >= self.relay_fallback_delay.max(3 * self.sync_interval).max(
+                            Duration::from_secs(crate::peer::DIRECT_ROUTE_RECENT_SECONDS),
+                        )
                 })
         }) {
             let clients = self.relay_clients.lock().unwrap().clone();

@@ -98,7 +98,11 @@ class TransportTests(DaemonTestCase):
                 # The assisting peer may initiate its own tunnels, so only
                 # constrain the tested target's outgoing contact scheduler.
                 self.assertLessEqual(count, 4, "Idle outgoing relay tunnel budget exceeded")
-                self.assertEqual(self.online_transports(target, fid), {"relay"})
+                # A disconnected tunnel is allowed to leave the existing
+                # five-second online window during idle cooldown. Observe
+                # the authenticated transport at the next bounded poll.
+                wait_for("relay remains the only online transport after idle polling", 15,
+                         lambda: self.online_transports(target, fid) == {"relay"})
                 write(target, "local-relay.txt", b"local relay wake")
                 wait_for("local update via relay", 10, lambda: (
                     (source.share / "local-relay.txt").is_file()

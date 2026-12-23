@@ -36,7 +36,7 @@ from .dht import (
 from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
 from .ignore import IgnoreRules
-from .index import Folder, PEER_RECENT_SECONDS, disk_stamp
+from .index import DIRECT_ROUTE_RECENT_SECONDS, Folder, disk_stamp
 from .jobs import (
     DEFAULT_SHARE_FILE_TTL, JOB_STATE_ERROR, JOB_STATE_EXPIRED, JOB_STATE_FINISHED,
     JOB_STATE_SEEDING, JOB_STATE_VERSION, JOB_STATE_WAITING_COMMIT, JOB_STATE_WORKING,
@@ -1586,7 +1586,7 @@ class Node:
                     # An intentionally sleeping direct peer must not be
                     # mistaken for a lost route. This is measured from a real
                     # authenticated observation, not refreshed by idle skips.
-                    direct_grace = max(self.relay_fallback_delay, self.sync_interval * 3, PEER_RECENT_SECONDS)
+                    direct_grace = max(self.relay_fallback_delay, self.sync_interval * 3, DIRECT_ROUTE_RECENT_SECONDS)
                     if now - direct_ok_at < direct_grace:
                         continue
                 elif now - first_seen < self.relay_fallback_delay:

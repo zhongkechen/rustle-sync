@@ -516,6 +516,22 @@ impl Tree {
         &self.root.hash
     }
 
+    pub(crate) fn subtree_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        Some(&node.hash)
+    }
+
+    pub(crate) fn leaf_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        node.leaf.as_deref()
+    }
+
     pub(crate) fn remaining_children(&self, path: &[Vec<u8>], offset: usize) -> usize {
         let mut node = Some(&self.root);
         for name in path {
@@ -548,7 +564,7 @@ impl Tree {
         ])
     }
 
-    fn entries_under<'a>(
+    pub(crate) fn entries_under<'a>(
         &'a self,
         prefix: &'a RelativePath,
     ) -> impl Iterator<Item = (&'a RelativePath, &'a Value)> {

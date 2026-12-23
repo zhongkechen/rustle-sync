@@ -38,7 +38,8 @@ log = logging.getLogger(__name__)
 
 
 MAX_IDLE_SECONDS = 12
-PEER_RECENT_SECONDS = 15
+PEER_RECENT_SECONDS = 5
+DIRECT_ROUTE_RECENT_SECONDS = 15
 
 
 def idle_poll_seconds(streak):
@@ -290,7 +291,7 @@ class Folder:
                     continue
                 status = {"address": endpoint, **record}
                 # Incoming peers can use short-lived poll sessions. Keep the same
-                # fifteen-second continuity window as the Rust roster.
+                # five-second continuity window as the Rust roster.
                 if endpoint.startswith("incoming:") and now - status["lastseen"] < PEER_RECENT_SECONDS:
                     status["online"] = True
                 prior = devices.get(peer_id)
