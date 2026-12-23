@@ -3097,13 +3097,13 @@ class Node:
 
 def serve_main(args):
     from .http_api import ManagementServer
+    from .startup_config import validate_startup_config
 
     config = {}
     if args.config:
         content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
         config = json.loads(content)
-        if not isinstance(config, dict):
-            raise ValueError("Expected a JSON configuration object")
+        validate_startup_config(config)
     web = dict(config.get("webui", {}))
     if args.http is not None:
         web["listen"] = args.http

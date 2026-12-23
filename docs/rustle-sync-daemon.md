@@ -35,6 +35,8 @@ Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration
 }
 ```
 
+Both implementations validate the startup JSON before opening the state directory. Use JSON booleans for flags, JSON integers for ports and counts, and the documented string, object or array types; omit optional fields instead of setting them to `null`. Unknown field names (including nested configuration fields), duplicate alias spellings and invalid field types are rejected with the offending field path. A valid explicit command-line option still takes precedence over its JSON setting. This validation applies to the startup configuration, not the separately stored share state or downloaded Hub configuration.
+
 Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
 
 Management requests are handled with bounded application concurrency. On Linux, accepted Rust management connections inherit the listener’s write timeout. macOS does not inherit it; the application concurrency limit still applies. Socket reads and TLS handshakes are handled separately from application requests. Use a trusted network or a rate-limited reverse proxy if remote management is required.
