@@ -507,9 +507,13 @@ class DiscoveryTests(DaemonTestCase):
         # on the second shard. Its response deliberately contains only p/a,
         # not la, tcp_list or lp. Neither peer can discover the other elsewhere.
         queried = [Event(), Event()]
-        source_ready = Event()
         lock = Lock()
         registrations = {}
+        expected_share = None
+
+        def source_registered():
+            with lock:
+                return expected_share in registrations
 
         class TrackerHandler(socketserver.BaseRequestHandler):
             def handle(self):
@@ -528,15 +532,19 @@ class DiscoveryTests(DaemonTestCase):
                             share, peer_id = request[b"share"], request[b"peer"]
                             peers = []
                             with lock:
-                                if self.server.shard == 1 and not source_ready.is_set():
+                                # The source starts before its key is returned by the
+                                # adapter. Keep the first registration per share, not
+                                # the first one globally (e.g. a service share).
+                                if (self.server.shard == 1 and share not in registrations
+                                        and len(registrations) < 64):
                                     registrations[share] = peer_id
-                                    source_ready.set()
-                                elif registrations.get(share) != peer_id:
-                                    queried[self.server.shard].set()
-                                    if self.server.shard == 1 and share in registrations:
+                                if (share == expected_share and share in registrations
+                                        and registrations[share] != peer_id):
+                                    if self.server.shard == 1:
                                         peers = [{b"p": registrations[share],
                                                   b"a": socket.inet_aton(LOOPBACK) +
                                                   struct.pack("!H", sender.peer_port)}]
+                                    queried[self.server.shard].set()
                             body = encode({b"m": b"peers", b"share": share, b"peers": peers})
                             self.request.sendall(struct.pack("!I", len(body)) + body)
                     except (OSError, EOFError):
@@ -553,6 +561,15 @@ class DiscoveryTests(DaemonTestCase):
             self.addCleanup(server.shutdown)
             servers.append(server)
         endpoints = [{"addr": f"{LOOPBACK}:{s.server_address[1]}"} for s in servers]
+        # A running peer can advertise another share first. Simulate that
+        # ordering on the same shard without querying any peer internals.
+        unrelated = encode({b"m": b"get_peers", b"pv": 2,
+                            b"share": b"unrelated-share-0001", b"peer": b"unrelated-peer-00001"})
+        with socket.create_connection(servers[1].server_address, timeout=5) as probe:
+            probe.sendall(struct.pack("!I", len(unrelated)) + unrelated)
+            with probe.makefile("rb") as stream:
+                size = struct.unpack("!I", stream.read(4))[0]
+                self.assertEqual(decode(stream.read(size))[b"peers"], [])
         # The source has one explicitly configured shard. The target reads
         # the full sync.conf, rather than injecting known hosts into either daemon.
         all_conf = self.root / "all-sync.conf"
@@ -564,9 +581,16 @@ class DiscoveryTests(DaemonTestCase):
         sender = self.start_node("shard-source", command=self.peer_command,
                                  folder_config={"trackers": endpoints[1:]}, **common)
         owner = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+        # Derive the A/B share hash from the read key returned by the public
+        # control interface. Other shares cannot satisfy either barrier.
+        read_key = owner["rosecret"]
+        self.assertTrue(len(read_key) == 33 and read_key.startswith("B"),
+                        "source did not return a v2 read-only key")
+        with lock:
+            expected_share = hashlib.sha1(base64.b32decode(read_key[1:])).digest()
         payload = b"file from second independent Tracker shard"
         (sender.share / "shard.txt").write_bytes(payload)
-        wait_until(source_ready.is_set, timeout=15)
+        wait_for("source registered the expected share on the second shard", 15, source_registered)
         receiver = self.start_node("shard-target", sync_conf_url=str(all_conf),
                                    tracker_protocols=["tcp"], **common)
         joined = receiver.http("POST", "folders", {
