@@ -278,16 +278,17 @@ impl Folder {
     }
 
     pub(crate) fn archives(&self, filter: Option<&RelativePath>) -> Result<Vec<Json>> {
+        let archive = match archive_root(&self.root, false) {
+            Ok(archive) => archive,
+            Err(error) if missing_parent(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         let records = if self.stored.is_some() {
+            self.import_legacy_archive(&archive, None)?;
             self.stored_items()?
         } else {
-            let archive = match archive_root(&self.root, false) {
-                Ok(archive) => archive,
-                Err(error) if missing_parent(&error) => return Ok(Vec::new()),
-                Err(error) => return Err(error),
-            };
             let index = archive.child(INDEX, true)?;
-            self.import_legacy_archive(&archive, &index)?;
+            self.import_legacy_archive(&archive, Some(&index))?;
             let mut records = Vec::new();
             for name in index.read_dir()? {
                 if let Some(id) = std::str::from_utf8(&name)
@@ -337,20 +338,48 @@ impl Folder {
     fn import_legacy_archive(
         &self,
         root: &OpenDirectory,
-        destination: &OpenDirectory,
+        destination: Option<&OpenDirectory>,
     ) -> Result<()> {
         const IMPORTED: &[u8] = b"legacy-imported";
+        // Serialize imports against archive creation and retention. Reuse the
+        // Python v1 marker and *all* indexed paths, including stale rows: a
+        // restart/implementation handoff cannot relabel a managed copy as legacy.
         let records = self.index.lock().unwrap();
-        if destination.status(IMPORTED)?.is_some() {
-            return Ok(());
-        }
+        let root_bytes = self.root.as_os_str().as_bytes();
+        let mut backend = self
+            .stored
+            .as_ref()
+            .map(|p| {
+                let db = SqliteStore::open(&p.state)?;
+                let marker = format!("archive-index:{}:{}", p.id, hex::encode(root_bytes));
+                Ok::<_, anyhow::Error>((p, db, marker))
+            })
+            .transpose()?;
         let mut stored = BTreeSet::new();
-        for name in destination.read_dir()? {
-            if let Some(id) = std::str::from_utf8(&name)
-                .ok()
-                .and_then(|name| name.strip_suffix(".meta"))
-            {
-                stored.insert(Item::load(destination, id)?.stored);
+        if let Some((p, db, marker)) = &backend {
+            if db.setting::<bool>(marker)?.unwrap_or(false) {
+                return Ok(());
+            }
+            for row in db.archives(&p.id, root_bytes)? {
+                stored.insert(
+                    row.stored
+                        .split(|&b| b == b'/')
+                        .map(<[u8]>::to_vec)
+                        .collect(),
+                );
+            }
+        } else {
+            let destination = destination.context("missing archive index")?;
+            if destination.status(IMPORTED)?.is_some() {
+                return Ok(());
+            }
+            for name in destination.read_dir()? {
+                if let Some(id) = std::str::from_utf8(&name)
+                    .ok()
+                    .and_then(|name| name.strip_suffix(".meta"))
+                {
+                    stored.insert(Item::load(destination, id)?.stored);
+                }
             }
         }
         let known = records
@@ -392,7 +421,9 @@ impl Folder {
                     let mut archive = dir.open_file(name)?;
                     let snapshot = stamp(&archive.metadata()?);
                     let hash = self.archive_digest(&mut archive, snapshot.size, io::sink())?;
-                    if stamp(&archive.metadata()?) != snapshot {
+                    if stamp(&archive.metadata()?) != snapshot
+                        || dir.status(name)?.as_ref().map(stamp) != Some(snapshot)
+                    {
                         continue;
                     }
                     let live = if !known.contains(&path) {
@@ -418,11 +449,21 @@ impl Folder {
                         reason: "legacy".into(),
                         hash: Some(hash),
                     };
-                    item.save(destination)?;
+                    if backend.is_some() {
+                        self.put_stored_archive(&item)?;
+                    } else {
+                        item.save(destination.context("missing archive index")?)?;
+                    }
                 }
             }
         }
-        destination.save(IMPORTED, b"1")
+        if let Some((_, db, marker)) = &mut backend {
+            db.put_settings(&[(marker.as_str(), true)])
+        } else {
+            destination
+                .context("missing archive index")?
+                .save(IMPORTED, b"1")
+        }
     }
 
     pub(crate) fn expire_archive(&self, days: u64) -> Result<()> {
@@ -437,7 +478,7 @@ impl Folder {
             for item in self
                 .stored_items()?
                 .into_iter()
-                .filter(|item| item.at < cutoff)
+                .filter(|item| item.reason != "legacy" && item.at < cutoff)
             {
                 let (file, parents) = item
                     .stored
@@ -469,7 +510,7 @@ impl Folder {
                 continue;
             };
             let item = Item::load(&index, id)?;
-            if item.at >= cutoff {
+            if item.reason == "legacy" || item.at >= cutoff {
                 continue;
             }
             let (file, parents) = item
