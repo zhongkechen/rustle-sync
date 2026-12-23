@@ -2805,6 +2805,7 @@ pub fn serve(options: Options) -> Result<()> {
             .flat_map(tracker::Endpoint::addresses)
             .map(str::to_owned),
     );
+    let dht_bootstrap = crate::dht::expand_bootstrap_nodes(dht_bootstrap);
     // Compare with the actual uTP binding, which can differ from the TCP port.
     let shared_udp = match (&utp, config.dht_port) {
         (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
