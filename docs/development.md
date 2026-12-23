@@ -108,6 +108,14 @@ python3 e2e/run.py --list
 python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
 
+The shared black-box runner and its adapters do not import the daemon
+implementation. Directory-query, interleaved state-channel and selective
+availability wire probes run in isolated Python child processes; the runner
+still manages the real target daemon and observes its files and public API.
+The selective availability probe also uses the configured assisting peer.
+Install `./python` for these protocol fixtures even when testing the Rust target.
+Fixture failures fail the selected case and are not filtered.
+
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
 

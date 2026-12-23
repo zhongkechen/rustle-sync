@@ -190,4 +190,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    result = main()
+    if "rustle_sync" in sys.modules:
+        raise RuntimeError("The black-box runner imported the implementation into its own process")
+    sys.exit(result)
