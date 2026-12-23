@@ -466,6 +466,7 @@ class Node:
             else:
                 self.folders[folder_cfg.id] = folder_obj
         # Do not mutate persisted state before validating the registered indexes.
+        store.upgrade_folder_selections()
         store.set_setting("dht_node_id", self.dht_node_id.hex())
         for fid in stale_job_folders:
             store.remove_folder(fid)
@@ -3097,13 +3098,13 @@ class Node:
 
 def serve_main(args):
     from .http_api import ManagementServer
+    from .startup_config import validate_startup_config
 
     config = {}
     if args.config:
         content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
         config = json.loads(content)
-        if not isinstance(config, dict):
-            raise ValueError("Expected a JSON configuration object")
+        validate_startup_config(config)
     web = dict(config.get("webui", {}))
     if args.http is not None:
         web["listen"] = args.http

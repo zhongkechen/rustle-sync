@@ -489,6 +489,7 @@ pub(crate) struct Tree {
     root: Node,
     digest_size: usize,
     partials: BTreeMap<RelativePath, Vec<bool>>,
+    pub(crate) unselected: BTreeSet<RelativePath>,
     availability: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -508,6 +509,7 @@ impl Tree {
             root,
             digest_size: key.digest_size(),
             partials: BTreeMap::new(),
+            unselected: BTreeSet::new(),
             availability: OnceLock::new(),
         })
     }
@@ -600,7 +602,14 @@ impl Tree {
                 bits.extend(u32::try_from(count)?.to_le_bytes());
                 bits.extend(&key.hash(&bitmap)[..4]);
             } else {
-                bits.push(if complete { 1 } else { 2 });
+                // The v4 unselected state is independent of the signed main.
+                bits.push(if complete {
+                    1
+                } else if self.unselected.contains(path) {
+                    8
+                } else {
+                    2
+                });
             }
         }
         let digest = if bits.is_empty() {
@@ -627,6 +636,7 @@ impl std::error::Error for RootUnavailable {}
 #[derive(PartialEq, Eq)]
 struct TreeCacheKey {
     generation: u64,
+    selective: bool,
     acl_hash: Option<[u8; 20]>,
     ignore_symlinks: bool,
     ignore_digest: Option<[u8; 20]>,
@@ -1212,7 +1222,8 @@ impl Folder {
     pub(crate) fn tree(&self) -> Result<Arc<Tree>> {
         let index = self.index.lock().unwrap();
         let dir = OpenDirectory::root(&self.root)?;
-        let ignore_symlinks = self.preferences().ignore_symlinks;
+        let preferences = self.preferences();
+        let ignore_symlinks = preferences.ignore_symlinks;
         let ignore_digest = if self.key.kind == b'F' {
             None
         } else {
@@ -1227,6 +1238,7 @@ impl Folder {
         let had_partials = !partial_sources.is_empty();
         let key = TreeCacheKey {
             generation: index.generation,
+            selective: preferences.selective,
             acl_hash: self.key.advanced.as_ref().map(|key| key.hash()),
             ignore_symlinks,
             ignore_digest,
@@ -1263,6 +1275,7 @@ impl Folder {
         };
         let streams = self.stream_rules(&dir)?;
         let mut entries = BTreeMap::new();
+        let mut unselected = BTreeSet::new();
         let mut ro_checked = Vec::new();
         let mut has_live_attributes = false;
         for (path, item) in &index.entries {
@@ -1302,16 +1315,23 @@ impl Folder {
                             })
                         })
                         .unwrap_or(false);
-                    ro_checked.push((path.clone(), disk_path, actual));
+                    ro_checked.push((path.clone(), disk_path.clone(), actual));
                     if !actual {
                         entry.put("have", int(0));
                     }
+                }
+                if logical.num("state")? == 1
+                    && matches!(logical.num("type")?, 1 | 5)
+                    && logical.number_or("npieces", 0)? > 0
+                    && !Self::wanted_with_selection(&index, &disk_path, preferences.selective)
+                {
+                    unselected.insert(path.clone());
                 }
                 entries.insert(path.clone(), entry);
             }
         }
         let mut partials = BTreeMap::new();
-        for (path, source) in partial_sources {
+        for (path, mut source) in partial_sources {
             let logical = self.key.logical(source.entry.field("main")?)?;
             let disk_path = read_path(logical.field("path")?)?;
             if rules.excludes(&disk_path) || !source.have.iter().any(|present| *present) {
@@ -1322,12 +1342,19 @@ impl Folder {
                     continue;
                 }
             }
-            partials.insert(path.clone(), source.have);
+            if Self::wanted_with_selection(&index, &disk_path, preferences.selective) {
+                unselected.remove(&path);
+                partials.insert(path.clone(), source.have);
+            } else {
+                unselected.insert(path.clone());
+                source.entry.put("have", int(0));
+            }
             entries.insert(path, source.entry);
         }
         let cacheable = !had_partials && !has_live_attributes;
         let mut tree = Tree::new(entries, &self.key)?;
         tree.partials = partials;
+        tree.unselected = unselected;
         let tree = Arc::new(tree);
         *self.tree_cache.lock().unwrap() = cacheable.then(|| CachedTree {
             key,
@@ -1352,6 +1379,12 @@ impl Folder {
                     candidate == path && source.entry.data("sig").ok() == Some(signature)
                 })
                 .context("requested file version is unavailable")?;
+            let logical = self.key.logical(source.entry.field("main")?)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            ensure!(
+                self.wanted(&index, &disk_path),
+                "requested file version is unavailable"
+            );
             return Upload::partial(
                 source.stage,
                 source.marker,
@@ -3245,12 +3278,15 @@ mod index_batch_tests {
         let share = tempfile::tempdir()?;
         let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
         db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
-        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let key = ShareKey::generate(Some(2), None)?;
+        db.execute(
+            "INSERT INTO folders VALUES ('test', ?1)",
+            [serde_json::json!({"id":"test","key":key.text,"format":"A","name":"fixture","path":share.path()}).to_string()],
+        )?;
         let stored = StoredIndex {
             id: "test".into(),
             state: state.path().into(),
         };
-        let key = ShareKey::generate(Some(2), None)?;
         let folder = Folder::new_stored(
             share.path().into(),
             ShareKey::parse(&key.text)?,
@@ -3279,7 +3315,11 @@ mod index_batch_tests {
         assert_eq!(fs::read(&target)?, b"last local copy");
         assert!(folder.selected(&path));
         assert_eq!(folder.index.lock().unwrap().entries[&path].entry, original);
-        let rows = SqliteStore::open(state.path())?.files("test")?;
+        let store = SqliteStore::open(state.path())?;
+        let config = store.folder_config("test")?.unwrap();
+        assert_eq!(config["selected"], serde_json::json!(["6b6565702e747874"]));
+        assert_eq!(config["excluded"], serde_json::json!([]));
+        let rows = store.files("test")?;
         assert_eq!(rows.len(), 1);
         assert_eq!(decode(&rows[0].entry)?, original);
         assert!(!fs::read_dir(share.path())?

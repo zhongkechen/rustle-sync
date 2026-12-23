@@ -18,6 +18,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from .advanced import AdvancedKey
+from .bandwidth import record_content
 from .codec import decode, encode, sha, uint
 from .download import download_file
 from .filesystem import (
@@ -278,7 +279,9 @@ class PeerSession:
         if magic == V3:
             if pieces is not None:
                 raise ValueError("Partial sources require a v2 data stream")
-            self.tunnel.message(channel_id, v3_reply(source, info))
+            reply = v3_reply(source, info)
+            self.tunnel.message(channel_id, reply)
+            record_content(self.tunnel, len(reply[b"data"]), uploading=True)
             channel.sent_v3 = True
             channel.resources.close()
         else:

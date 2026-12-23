@@ -111,7 +111,7 @@ CPU usage measures the daemon process. Disk occupancy refers to the filesystem c
 | Metrics and logs | `GET /debug/metrics`, `GET /debug/log.json`; `DELETE /debug/log?before=<Unix seconds>` prunes older entries. |
 | Advanced preferences | `GET /client/preferences?q=...` lists supported settings, defaults and allowed choices; `POST /client/preferences/reset` with `{"name":"dlrate"}` resets one setting. |
 
-The legacy `/gui/` session also supports `history`, `events`, `getnotifications`, `deletenotification` and `getlog`. This is a subset of the legacy management actions.
+The legacy `/gui/` session also supports `history`, `events`, `getnotifications`, `deletenotification` and `getlog`. This is a subset of the legacy management actions. The legacy `getstatuses` action returns `value.speed.downspeed` and `value.speed.upspeed` as nonnegative integer content bytes per second, estimated from the four latest 250 ms intervals across peer file transfers. Idle directions return zero after one second without content transfer; metadata, heartbeats and configured rate limits are not counted as transferred content.
 
 ## Use the management API
 

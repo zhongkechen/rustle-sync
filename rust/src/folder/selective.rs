@@ -319,7 +319,11 @@ impl Folder {
     }
 
     pub(super) fn wanted(&self, index: &Index, path: &[Vec<u8>]) -> bool {
-        if !self.preferences().selective {
+        Self::wanted_with_selection(index, path, self.preferences().selective)
+    }
+
+    pub(super) fn wanted_with_selection(index: &Index, path: &[Vec<u8>], selective: bool) -> bool {
+        if !selective {
             return true;
         }
         // A direct selection can override its parent's exclusion without
