@@ -18,6 +18,16 @@ use crate::wire::{
     decode_record, decode_record_sized, ChannelId, MuxFrame, Tunnel, OPERATION_TIMEOUT, VERSION,
 };
 
+// Only a positively verified unchanged reconcile may extend a poll.
+pub(crate) const MAX_IDLE_POLL: Duration = Duration::from_secs(12);
+// Keep the public roster's pre-existing recent-contact window. Route
+// fallback needs a separate grace across intentional idle polling.
+pub(crate) const PEER_RECENT_SECONDS: i64 = 5;
+pub(crate) const DIRECT_ROUTE_RECENT_SECONDS: u64 = 15;
+pub(crate) fn idle_poll(streak: u8) -> Duration {
+    Duration::from_secs(3 * (1u64 << streak.min(2))).min(MAX_IDLE_POLL)
+}
+
 const MAX_CHANNELS: usize = 32;
 const MAX_SUBSTREAM_BUFFER: usize = MAX_RECORD + 64;
 const SESSION_BUFFER_BUDGET: usize = 2 * MAX_SUBSTREAM_BUFFER;
@@ -80,6 +90,30 @@ struct DiffBudget {
     bytes: usize,
 }
 
+/// Decode one digest-associated v4 entry. The caller checks complete
+/// bitlist consumption. Unlike signed metadata, this is a source hint.
+fn read_availability_count(main: &Value, bits: &[u8], offset: &mut usize) -> Result<i64> {
+    let count = main.number_or("npieces", 0)?;
+    let state = main.num("state")?;
+    ensure!(count >= 0, "invalid manifest piece count");
+    let flag = *bits
+        .get(*offset)
+        .context("truncated availability bitlist")?;
+    *offset += 1;
+    Ok(match flag {
+        1 if state == 1 => count,
+        2 if state == 2 || count > 0 => 0,
+        8 if state == 1 && count > 0 && matches!(main.num("type")?, 1 | 5) => 0,
+        4 if state == 1 && bits.len().saturating_sub(*offset) >= 8 => {
+            let have = i64::from(u32::from_le_bytes(bits[*offset..*offset + 4].try_into()?));
+            *offset += 8;
+            ensure!(0 < have && have < count, "invalid partial piece count");
+            have
+        }
+        _ => bail!("invalid availability flag"),
+    })
+}
+
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
 type PeerNameCallback = Box<dyn Fn(&str) + Send>;
 
@@ -98,6 +132,8 @@ pub(crate) struct Session {
     rates: Arc<Rates>,
     published: Option<BTreeMap<RelativePath, Published>>,
     strict: bool,
+    idle_backoff: bool,
+    reconciling: bool,
     outbound: HashMap<ChannelId, Outbound>,
     inbound: HashMap<ChannelId, Inbound>,
     offered: PendingOffers,
@@ -160,6 +196,8 @@ impl Session {
             rates,
             published: None,
             strict: false,
+            idle_backoff: true,
+            reconciling: false,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             offered: PendingOffers::default(),
@@ -193,6 +231,10 @@ impl Session {
     pub(crate) fn policy(&mut self, name: String, max_time_diff: u64) {
         self.device_name = name;
         self.time_limit = max_time_diff;
+    }
+
+    pub(crate) fn idle_backoff(&mut self, enabled: bool) {
+        self.idle_backoff = enabled;
     }
 
     fn clock_acceptable(&self, response: &Value) -> bool {
@@ -254,20 +296,37 @@ impl Session {
         self.tunnel.compressed_tx_bytes()
     }
 
-    pub(crate) fn run(&mut self, incoming: bool) -> Result<()> {
+    pub(crate) fn run(&mut self, incoming: bool) -> Result<bool> {
         if !incoming {
             return self.reconcile();
         }
         let mut next_poll = Instant::now() + Duration::from_secs(1);
+        let mut streak = 0u8;
+        let mut last_poll = Instant::now();
+        let mut observed = self.folder.sync_revision();
         loop {
             self.check_active()?;
+            let revision = self.folder.sync_revision();
+            if revision != observed {
+                observed = revision;
+                streak = 0;
+                next_poll = Instant::now().max(last_poll + Duration::from_millis(500));
+            }
             let wait = next_poll.saturating_duration_since(Instant::now());
-            if !wait.is_zero() && self.tunnel.ready(wait)? {
+            if wait.is_zero() {
+                last_poll = Instant::now();
+                let idle = self.reconcile()?;
+                let after = self.folder.sync_revision();
+                streak = if idle && revision == after {
+                    streak.saturating_add(1)
+                } else {
+                    0
+                };
+                observed = after;
+                next_poll = Instant::now() + idle_poll(streak);
+            } else if self.tunnel.ready(wait.min(Duration::from_millis(500)))? {
                 self.dispatch()?;
                 self.apply_offers()?;
-            } else {
-                self.reconcile()?;
-                next_poll = Instant::now() + Duration::from_secs(3);
             }
         }
     }
@@ -616,6 +675,9 @@ impl Session {
         // A separate notification stream can precede the merge stream.
         // Periodic reconciliation handles the hint. It grants no access.
         if kind == b"state_notify" {
+            if !self.reconciling {
+                self.folder.notify_sync();
+            }
             return Ok(());
         }
         let response = if kind == b"id" {
@@ -997,8 +1059,10 @@ impl Session {
         Ok(())
     }
 
-    fn reconcile(&mut self) -> Result<()> {
+    fn reconcile(&mut self) -> Result<bool> {
+        self.reconciling = true;
         let result = self.reconcile_inner();
+        self.reconciling = false;
         if result.is_ok() {
             self.folder.last_sync.store(now(), Ordering::Relaxed);
             if let Some(callback) = &self.reconciled {
@@ -1008,7 +1072,7 @@ impl Session {
         result
     }
 
-    fn reconcile_inner(&mut self) -> Result<()> {
+    fn reconcile_inner(&mut self) -> Result<bool> {
         self.check_active()?;
         self.folder.scan_for_reconcile()?;
         let tree = self.state_tree()?;
@@ -1068,7 +1132,7 @@ impl Session {
                         advertised,
                     );
                 }
-                return Ok(());
+                return Ok(self.idle_backoff && self.folder.key.advanced.is_none());
             }
         }
 
@@ -1140,7 +1204,7 @@ impl Session {
             self.folder
                 .remember_availability(peer, root, observed, settled, advertised);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn file_error(&self, error: anyhow::Error) -> Result<()> {
@@ -1171,7 +1235,9 @@ impl Session {
             for entry in entries.values_mut() {
                 entry.put("have", int(0));
             }
-            Ok(Arc::new(Tree::new(entries, &self.folder.key)?))
+            let mut unavailable = Tree::new(entries, &self.folder.key)?;
+            unavailable.unselected = tree.unselected.clone();
+            Ok(Arc::new(unavailable))
         }
     }
 
@@ -1784,23 +1850,7 @@ impl Session {
         );
         let mut offset = 0;
         for (path, entry) in &mut tree.entries {
-            let main = entry.field("main")?;
-            let count = main.number_or("npieces", 0)?;
-            let state = main.num("state")?;
-            ensure!(count >= 0, "invalid manifest piece count");
-            let flag = *bits.get(offset).context("truncated availability bitlist")?;
-            offset += 1;
-            let have = match flag {
-                1 if state == 1 => count,
-                2 if state == 2 || count > 0 => 0,
-                4 if state == 1 && offset + 8 <= bits.len() => {
-                    let have = i64::from(u32::from_le_bytes(bits[offset..offset + 4].try_into()?));
-                    offset += 8;
-                    ensure!(0 < have && have < count, "invalid partial piece count");
-                    have
-                }
-                _ => bail!("invalid availability flag"),
-            };
+            let have = read_availability_count(entry.field("main")?, bits, &mut offset)?;
             if fetched.contains(path) {
                 ensure!(
                     entry.number_or("have", 0)? == have,
@@ -2103,6 +2153,25 @@ mod tests {
     }
 
     #[test]
+    fn availability_v4_counts_shared_vectors() -> Result<()> {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("availability-v4.json"))?;
+        for vector in vectors {
+            let main = dict([
+                ("state", Value::Int(vector["state"].as_i64().unwrap())),
+                ("type", Value::Int(vector["type"].as_i64().unwrap())),
+                ("npieces", Value::Int(vector["npieces"].as_i64().unwrap())),
+            ]);
+            let bits = hex::decode(vector["bitlist"].as_str().unwrap())?;
+            let mut offset = 0;
+            let actual = read_availability_count(&main, &bits, &mut offset);
+            let actual = actual.ok().filter(|_| offset == bits.len());
+            assert_eq!(actual, vector["have"].as_i64(), "{}", vector["name"]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn selective_seed_declined_offer_settles_and_remains_pullable() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let owner_key = ShareKey::generate(Some(2), None)?;
@@ -2182,10 +2251,15 @@ mod tests {
         assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
         assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?, (0, 0));
 
-        // Selecting a file doesn't change its availability before download.
-        let before = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
+        // Selection changes availability (08 -> 02) before any pieces arrive.
+        let initial = receiver.tree()?;
+        let (before, bits) = initial.availability(&receiver.key)?;
+        assert_eq!(bits[0], 8);
         assert!(receiver.select(&id, true, false)?);
-        assert_eq!(before, receiver.tree()?.availability(&receiver.key)?.0);
+        let waiting = receiver.tree()?;
+        assert_eq!(waiting.availability(&receiver.key)?.1[0], 2);
+        assert_ne!(before, waiting.availability(&receiver.key)?.0);
+        assert_eq!(waiting.root(), root);
         assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
         assert_eq!(std::fs::read(receiver.root.join("live.txt"))?, contents);
         assert_ne!(before, receiver.tree()?.availability(&receiver.key)?.0);
@@ -2419,8 +2493,10 @@ mod tests {
 
         let idle_hash = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
         assert_ne!(remote_hash, idle_hash);
-        assert_eq!(round([2; 20], false)?, (0, vec![remote_hash.clone()]));
-        assert_eq!(round([2; 20], true)?, (1, vec![idle_hash]));
+        assert_eq!(round([2; 20], false)?, (1, vec![remote_hash.clone()]));
+        let paused_hash = owner.key.hash(&[full.root(), &[2, 2]].concat());
+        assert_eq!(round([2; 20], false)?, (0, vec![paused_hash.clone()]));
+        assert_eq!(round([2; 20], true)?, (1, vec![paused_hash]));
 
         let id = hex::encode(crate::crypto::sha1(&[b"live.txt"]));
         assert!(receiver.select(&id, true, false)?);
@@ -2533,7 +2609,9 @@ mod tests {
         let key = crate::advanced::test_owner(dir.path().into())?;
         let (mut session, _peer) = session(dir.path(), ShareKey::advanced(Arc::new(key)))?;
         let mut state = State::default();
+        let before = session.folder.sync_revision();
         session.state([1; 4], &mut state, dict([("m", bytes(b"state_notify"))]))?;
+        assert_ne!(before, session.folder.sync_revision());
         assert!(!state.seen_identity);
         assert!(session
             .state([1; 4], &mut state, dict([("m", bytes(b"get_root"))]))

@@ -386,7 +386,10 @@ class GHShareIntegrationTests(unittest.TestCase):
                     searchlan=False, selective=True,
                 )
                 self.assertTrue(wait_until(
-                    lambda: (dir_g2 / "alpha.txt").is_file() and (dir_g2 / "beta.txt").is_file(),
+                    lambda: (dir_g2 / "alpha.txt").is_file()
+                    and (dir_g2 / "alpha.txt").read_bytes() == b"v1-alpha-sha256"
+                    and (dir_g2 / "beta.txt").is_file()
+                    and (dir_g2 / "beta.txt").read_bytes() == b"v1-beta-sha256",
                     timeout=10,
                 ))
                 self.assertTrue(wait_until(lambda: len(f_h.records) >= 2, timeout=10))
@@ -401,14 +404,20 @@ class GHShareIntegrationTests(unittest.TestCase):
                 ))
                 self.assertFalse((dir_h / "beta.txt").exists())
 
-                # 3. Replace alpha.txt on G1 -> G2 archives v1 -> lookup via 32-byte SHA-256 hash & REST restore!
-                (dir_g1 / "alpha.txt").write_bytes(b"v2-alpha-sha256")
+                # 3. Publish exactly one replacement on G1. Stage outside the
+                # watched share: writing in place can expose an empty file
+                # between truncate and write, a legitimate additional version.
+                archive_url = f"/api/v2/folders/{fid_g2}/archive?path=alpha.txt"
+                self.assertEqual(api("GET", archive_url)["data"]["versions"], [])
+                staged = root / "alpha-v2.staged"
+                staged.write_bytes(b"v2-alpha-sha256")
+                staged.replace(dir_g1 / "alpha.txt")
                 n1.rescan()
                 self.assertTrue(wait_until(
                     lambda: (dir_g2 / "alpha.txt").read_bytes() == b"v2-alpha-sha256",
                     timeout=10,
                 ))
-                arch = api("GET", f"/api/v2/folders/{fid_g2}/archive?path=alpha.txt")["data"]["versions"]
+                arch = api("GET", archive_url)["data"]["versions"]
                 self.assertEqual(len(arch), 1)
                 expected_hash = sha256(sha256(b"v1-alpha-sha256"))
                 self.assertEqual(base64.b64decode(arch[0]["hash"]), expected_hash)

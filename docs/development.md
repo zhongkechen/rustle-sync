@@ -69,6 +69,8 @@ The signed-manifest regression runs as `--case test_large_signed_manifest_pages`
 
 An open state channel answers file, node and availability queries from the tree advertised by its latest `get_root`. An interleaved channel can advertise a newer snapshot. The daemon regression opens both channels on one tunnel, changes the share between requests and verifies each signed tree against its own advertised root.
 
+Selective-sync availability uses the v4 nonempty live-file state byte `08` for intentionally unselected content without advertised pieces, `02` for wanted content awaiting pieces, and `01` for complete content. Selection and eviction change the availability digest without changing the signed manifest root; a restarted node reconstructs the same state from persisted selection. A reader interpreting `08` treats it as zero available pieces, not a deleted file. The wire lifecycle regression verifies these distinctions, signature preservation, omitted bitlists for matching digests, and actual selected-file transfer and local-only eviction.
+
 For read-only selective peers with an identical signed root, availability-only offers may be declined. A completed advertisement records only the observed root, remote availability digest, and exact local availability digest; it does not assert delivery. Unchanged polls skip the manifest only while locally selected files are complete. Changed availability, a different signed root, or missing/selected local data still triggers reconciliation. After a cached advertisement, the initiator briefly keeps the tunnel open for the other peer to initiate its own pull, including when only one side knows the other address. The inactive wait is two seconds, bounded by the existing operation deadline; ordinary non-advertising idle polls do not wait. A transient authenticated peer socket failure stays in endpoint/verbose diagnostics rather than raising a folder alert only if a different peer reconciled the same share successfully within the last 30 seconds. Local filesystem and protocol errors retain their normal handling.
 
 The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
@@ -127,6 +129,22 @@ On Linux, `test_lan_discovery_syncs_without_known_hosts` uses IPv4 broadcast
 uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
+
+An authenticated, unchanged ordinary-share reconciliation allows the per-contact
+idle delay to grow to 6 and then 12 seconds. Changes to local index/selection,
+configuration or a peer state notification invalidate that idle delay;
+failure backoff remains independent. Incoming sessions use the same adaptive
+poll, checking local revision and notification hints at most every 500 ms.
+With no open tunnel, a remote-only change without a notification must wait
+for the next bounded poll (up to 12 seconds plus scheduling/transport delay).
+Recent direct-route observations remain valid across this intentional idle
+interval so that direct-to-relay churn is not introduced. This route grace is
+separate from the existing five-second roster recent-contact window; idle
+peers can appear offline between authenticated polls. The shared idle
+transport tests measure completed direct and outbound relay tunnels over 25
+seconds, verify actual delivery after local/remote edits, and keep the original
+relay-to-direct upgrade regression. Advanced and internal service shares
+retain their normal polling policy.
 
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and

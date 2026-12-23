@@ -9,7 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -489,6 +489,7 @@ pub(crate) struct Tree {
     root: Node,
     digest_size: usize,
     partials: BTreeMap<RelativePath, Vec<bool>>,
+    pub(crate) unselected: BTreeSet<RelativePath>,
     availability: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -508,6 +509,7 @@ impl Tree {
             root,
             digest_size: key.digest_size(),
             partials: BTreeMap::new(),
+            unselected: BTreeSet::new(),
             availability: OnceLock::new(),
         })
     }
@@ -600,7 +602,14 @@ impl Tree {
                 bits.extend(u32::try_from(count)?.to_le_bytes());
                 bits.extend(&key.hash(&bitmap)[..4]);
             } else {
-                bits.push(if complete { 1 } else { 2 });
+                // The v4 unselected state is independent of the signed main.
+                bits.push(if complete {
+                    1
+                } else if self.unselected.contains(path) {
+                    8
+                } else {
+                    2
+                });
             }
         }
         let digest = if bits.is_empty() {
@@ -627,6 +636,7 @@ impl std::error::Error for RootUnavailable {}
 #[derive(PartialEq, Eq)]
 struct TreeCacheKey {
     generation: u64,
+    selective: bool,
     acl_hash: Option<[u8; 20]>,
     ignore_symlinks: bool,
     ignore_digest: Option<[u8; 20]>,
@@ -663,6 +673,7 @@ pub(crate) struct Folder {
     pub(crate) key: ShareKey,
     pub(crate) active: AtomicBool,
     pub(crate) last_sync: AtomicI64,
+    sync_hint: AtomicU64,
     extended_attributes: bool,
     posix_fs_acl_mode: u8,
     prefs: RwLock<Preferences>,
@@ -713,6 +724,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -741,6 +753,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -830,6 +843,18 @@ impl Folder {
 
     pub(crate) fn set_preferences(&self, prefs: Preferences) {
         *self.prefs.write().unwrap() = prefs;
+        self.notify_sync();
+    }
+
+    pub(crate) fn notify_sync(&self) {
+        self.sync_hint.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sync_revision(&self) -> (u64, u64) {
+        (
+            self.index.lock().unwrap().generation,
+            self.sync_hint.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -1197,7 +1222,8 @@ impl Folder {
     pub(crate) fn tree(&self) -> Result<Arc<Tree>> {
         let index = self.index.lock().unwrap();
         let dir = OpenDirectory::root(&self.root)?;
-        let ignore_symlinks = self.preferences().ignore_symlinks;
+        let preferences = self.preferences();
+        let ignore_symlinks = preferences.ignore_symlinks;
         let ignore_digest = if self.key.kind == b'F' {
             None
         } else {
@@ -1212,6 +1238,7 @@ impl Folder {
         let had_partials = !partial_sources.is_empty();
         let key = TreeCacheKey {
             generation: index.generation,
+            selective: preferences.selective,
             acl_hash: self.key.advanced.as_ref().map(|key| key.hash()),
             ignore_symlinks,
             ignore_digest,
@@ -1248,6 +1275,7 @@ impl Folder {
         };
         let streams = self.stream_rules(&dir)?;
         let mut entries = BTreeMap::new();
+        let mut unselected = BTreeSet::new();
         let mut ro_checked = Vec::new();
         let mut has_live_attributes = false;
         for (path, item) in &index.entries {
@@ -1287,16 +1315,23 @@ impl Folder {
                             })
                         })
                         .unwrap_or(false);
-                    ro_checked.push((path.clone(), disk_path, actual));
+                    ro_checked.push((path.clone(), disk_path.clone(), actual));
                     if !actual {
                         entry.put("have", int(0));
                     }
+                }
+                if logical.num("state")? == 1
+                    && matches!(logical.num("type")?, 1 | 5)
+                    && logical.number_or("npieces", 0)? > 0
+                    && !Self::wanted_with_selection(&index, &disk_path, preferences.selective)
+                {
+                    unselected.insert(path.clone());
                 }
                 entries.insert(path.clone(), entry);
             }
         }
         let mut partials = BTreeMap::new();
-        for (path, source) in partial_sources {
+        for (path, mut source) in partial_sources {
             let logical = self.key.logical(source.entry.field("main")?)?;
             let disk_path = read_path(logical.field("path")?)?;
             if rules.excludes(&disk_path) || !source.have.iter().any(|present| *present) {
@@ -1307,12 +1342,19 @@ impl Folder {
                     continue;
                 }
             }
-            partials.insert(path.clone(), source.have);
+            if Self::wanted_with_selection(&index, &disk_path, preferences.selective) {
+                unselected.remove(&path);
+                partials.insert(path.clone(), source.have);
+            } else {
+                unselected.insert(path.clone());
+                source.entry.put("have", int(0));
+            }
             entries.insert(path, source.entry);
         }
         let cacheable = !had_partials && !has_live_attributes;
         let mut tree = Tree::new(entries, &self.key)?;
         tree.partials = partials;
+        tree.unselected = unselected;
         let tree = Arc::new(tree);
         *self.tree_cache.lock().unwrap() = cacheable.then(|| CachedTree {
             key,
@@ -1337,6 +1379,12 @@ impl Folder {
                     candidate == path && source.entry.data("sig").ok() == Some(signature)
                 })
                 .context("requested file version is unavailable")?;
+            let logical = self.key.logical(source.entry.field("main")?)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            ensure!(
+                self.wanted(&index, &disk_path),
+                "requested file version is unavailable"
+            );
             return Upload::partial(
                 source.stage,
                 source.marker,

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from dataclasses import replace
 import hashlib
+import json
 from io import StringIO
 from ipaddress import IPv4Address
 import os
@@ -23,6 +24,7 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
+from rustle_sync.manifest import availability_counts
 from rustle_sync.peer import PeerSession, incremental_remote_tree, reconcile
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
 from rustle_sync.protocol import SocketWire, StandardKey, SubstreamClosed, open_state
@@ -149,6 +151,37 @@ def make_tunnel_pair():
 
 
 class SelectiveReconcileTests(unittest.TestCase):
+    def test_idle_contact_backoff_resets_for_local_selection_or_peer_notification(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            root = work / "share"
+            root.mkdir()
+            store = Store(work / "state")
+            stack.callback(store.close)
+            key = StandardKey(StandardKey.generate(version=2).read_key)
+            config = FolderConfig("1", key.key.decode(), "share", str(root), selective=True)
+            store.put_folder(config)
+            folder = Folder(config, store, PEER, key=key)
+            revision = folder.sync_revision
+            for endpoint in ("127.0.0.1:1234", "utp:127.0.0.1:1234", "relay:peer"):
+                folder.finish_contact(endpoint, True, revision, 0)
+                self.assertTrue(folder.idle_contact_waiting(endpoint, 5))
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 6))
+                folder.finish_contact(endpoint, True, revision, 6)
+                self.assertTrue(folder.idle_contact_waiting(endpoint, 17))
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 18))
+            folder.configure(replace(config, selected=("wanted",)))
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 7))
+            revision = folder.sync_revision
+            folder.finish_contact("relay:peer", True, revision, 7)
+            folder.notify_sync()
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 8))
+            folder.finish_contact("relay:peer", True, revision, 8)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 8))
+            folder.finish_contact("relay:peer", True, folder.sync_revision, 8)
+            folder.finish_contact("relay:peer", False, folder.sync_revision, 9)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 9))
+
     def test_incremental_manifest_reconstructs_remote_only_paths_and_piece_counts(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)
@@ -242,6 +275,22 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertTrue(all(path.startswith(b"/nested/") for path in paths))
             self.assertNotIn(b"/wide//", paths)
             self.assertEqual(updated.entries[(b"nested", b"deleted")][b"main"][b"state"], 2)
+
+    def test_availability_v4_counts_shared_vectors(self):
+        vectors = json.loads((Path(__file__).resolve().parents[2] / "resources" /
+                              "test-vectors" / "availability-v4.json").read_text())
+        for vector in vectors:
+            with self.subTest(vector=vector["name"]):
+                entries = {(b"file",): {b"main": {
+                    field.encode(): vector[field] for field in ("state", "type", "npieces")
+                }}}
+                bits = bytes.fromhex(vector["bitlist"])
+                if vector["have"] is None:
+                    with self.assertRaises(ValueError):
+                        list(availability_counts(entries, bits))
+                else:
+                    self.assertEqual(list(availability_counts(entries, bits)),
+                                     [((b"file",), vector["have"])])
 
     def test_selective_idle_checks_selected_ranges_and_reuses_snapshot_availability(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
@@ -384,11 +433,15 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertIn(b"get_files", round_trip(receiver, seed))
             self.assertEqual(round_trip(receiver, seed), [b"get_have_pieces"])
 
-            # Selection does not alter availability before download. Receiver
-            # must still pull from the same seed, without an owner's help.
-            before = receiver.tree().availability()[0]
+            # Selection changes availability (08 -> 02) before any pieces
+            # arrive. Receiver must still pull from the same seed.
+            before, bits = receiver.tree().availability()
+            self.assertEqual(bits[0], 8)
             receiver.configure(replace(receiver.config, selected=("live.txt",)))
-            self.assertEqual(receiver.tree().availability()[0], before)
+            waiting, bits = receiver.tree().availability()
+            self.assertEqual(bits[0], 2)
+            self.assertNotEqual(waiting, before)
+            self.assertEqual(receiver.tree().root, root)
             self.assertIn(b"get_files", round_trip(receiver, seed))
             self.assertEqual((dest / "live.txt").read_bytes(), data)
             self.assertNotEqual(receiver.tree().availability()[0], before)
@@ -497,7 +550,9 @@ class SelectiveReconcileTests(unittest.TestCase):
             # the settled checkpoint. The next request carries the new hash.
             paused_hash, _ = owner.tree(allow_upload=False).availability()
             self.assertNotEqual(remote_hash, paused_hash)
-            self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", remote_hash)])
+            self.assertEqual(round_trip(uploader=Mock(limit=0)),
+                             [(b"get_have_pieces", remote_hash), (b"get_files", None)])
+            self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", paused_hash)])
             self.assertEqual(round_trip(), [(b"get_have_pieces", paused_hash), (b"get_files", None)])
 
             # Selection changes demand, even though neither the root nor the
