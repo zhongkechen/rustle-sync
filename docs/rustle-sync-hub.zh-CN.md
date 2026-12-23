@@ -59,6 +59,10 @@ rustle-sync hub \
 
 这些默认值供未显式指定选项的新共享使用。通过 Web UI 创建或加入时，请在表单勾选 Tracker 和 Relay；对已有共享，请在同步偏好中显式启用。若在 `shared_folders` 中声明启动共享，逐共享字段叫 `use_tracker` 和 `use_relay_server`，与 `folder_defaults.use_relay` 的拼写不同。只配置 URL，不会为共享自动启用 Tracker 或中继。
 
+共享启用 Tracker 后，默认 `"tracker_mode": "ha"` 会查询所有配置的 Tracker（最多 16 项），合并发现的对端地址。显式设置 `"tracker_mode": "lb"` 则按原有共享哈希选择单个端点，仅适合名单互通或有意按共享分片的 Tracker。中继端点选择不变。
+
+DHT 独立于 Tracker，仍须按共享启用。不含 `dht_nodes` 的 `sync.conf` 不会提供 DHT 引导地址。可以设置自建引导节点 `"dht_bootstrap_nodes": ["bootstrap.example.com:6881"]`，或者显式设置 `"dht_bootstrap_nodes": ["public"]` 使用公共 Mainline 引导节点。默认不访问公共引导服务；使用公共 DHT 可能向 DHT 参与者暴露共享发现标识和端点。
+
 验证 Tracker 时，用两个节点加入同一个测试共享，暂时去掉已知对端并关闭该共享的局域网发现和 DHT，确认对端可以连接并收到小文件。验证中继时，另选两端不能直连、但都能访问 Hub 的受控网络，检查对端连接类型和文件内容。直连成功不说明中继可用。两项验证都用临时共享，不动真实数据。
 
 如果读不到 Hub 配置，先查 HTTP 监听、防火墙和反向代理；配置能读但发现不了对端，查公告地址、TCP 3000 和共享的 Tracker 设置；已发现但传不动，再查直连是否可达，或查 TCP 3001 和中继设置。完整参数见 `rustle-sync hub --help`。
