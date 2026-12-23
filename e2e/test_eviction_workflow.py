@@ -2,6 +2,9 @@
 
 """Observable local eviction semantics for writable shares."""
 
+from ipaddress import ip_address
+
+from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session
 from profiles import requires_version
@@ -9,6 +12,96 @@ from sync_scenarios import wait_for, write
 
 
 class SelectiveEvictionTests(DaemonTestCase):
+    @requires_version("v3", feature="selective-sync")
+    def test_selective_availability_changes_without_changing_signed_root(self):
+        """Distinguish absent unselected content from an offline download request."""
+        from rustle_sync.codec import sha
+        from rustle_sync.peer import remote_tree
+        from rustle_sync.protocol import open_share, transport
+
+        target = self.start_node("availability-target")
+        owner = self.start_node("availability-owner", command=self.peer_command)
+        shared = owner.add("ab")
+        name, payload = "wanted.txt", b"selection controls demand, not the signed version"
+        write(owner, name, payload)
+        joined = target.http("POST", "folders", {
+            "path": str(target.share), "secret": shared["read_key"], "selectivesync": True,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })
+        fid = joined["id"]
+        route = f"folders/{fid}"
+        target.connect(fid, owner)
+
+        def row():
+            return next((r for r in target.http("GET", route + "/files")["files"]
+                         if r["path"] == name), None)
+
+        wait_for("unselected file metadata", 20, row)
+        file_route = f"{route}/files/{row()['id']}"
+        owner.stop()
+
+        def probe(previous=None):
+            address = ip_address(LOOPBACK)
+            key = shared["read_key"].encode()
+            with transport(address, target.peer_port) as wire:
+                tunnel, channel, verifier, root = open_share(wire, address, target.peer_port, key)
+                tree = remote_tree(tunnel, channel, verifier, root)
+                self.assertEqual(set(tree.entries), {(name.encode(),)})
+                entry = tree.entries[(name.encode(),)]
+                self.assertEqual(entry[b"main"][b"state"], 1)
+                self.assertEqual(entry[b"main"][b"npieces"], 1)
+                tunnel.message(channel, {b"m": b"get_have_pieces",
+                                         b"prev_hash": previous if previous is not None else bytes(20)})
+                reply = tunnel.expect(channel, b"have_pieces")
+                tunnel.mux(4, channel)
+                return root, entry, reply
+
+        def assert_snapshot(expected, selected, installed, previous=None):
+            root, entry, reply = probe(previous)
+            self.assertEqual(root, signed_root)
+            self.assertEqual(entry[b"main"], signed_main)
+            self.assertEqual(entry[b"sig"], signature)
+            self.assertEqual(reply[b"hash"], sha(root + bytes([expected])))
+            self.assertEqual(reply[b"bitlist"], bytes([expected]))
+            self.assertEqual(entry.get(b"have", 0), int(installed))
+            self.assertEqual(row()["selectedfordownload"], selected)
+            self.assertEqual(row()["progress"], 100 if installed else 0)
+            if installed:
+                self.assertEqual((target.share / name).read_bytes(), payload)
+            else:
+                self.assertFalse((target.share / name).exists())
+            _, _, unchanged = probe(reply[b"hash"])
+            self.assertEqual(unchanged[b"hash"], reply[b"hash"])
+            self.assertNotIn(b"bitlist", unchanged)
+            return reply[b"hash"]
+
+        signed_root, first, _ = probe()
+        signed_main, signature = first[b"main"], first[b"sig"]
+        unselected = assert_snapshot(8, False, False)
+        target.http("PATCH", file_route, {"download": True})
+        waiting = assert_snapshot(2, True, False, previous=unselected)
+        self.assertNotEqual(waiting, unselected)
+        target.stop()
+        target.start(10)
+        self.assertEqual(assert_snapshot(2, True, False), waiting)
+        target.http("PATCH", file_route, {"download": False})
+        self.assertEqual(assert_snapshot(8, False, False, previous=waiting), unselected)
+        target.stop()
+        target.start(10)
+        self.assertEqual(assert_snapshot(8, False, False), unselected)
+        target.http("PATCH", file_route, {"download": True})
+        self.assertEqual(assert_snapshot(2, True, False), waiting)
+
+        owner.start(10)
+        wait_for("selected file exactly downloaded", 20, lambda:
+                 (target.share / name).is_file() and (target.share / name).read_bytes() == payload
+                 and row()["progress"] == 100)
+        complete = assert_snapshot(1, True, True, previous=waiting)
+        self.assertNotEqual(complete, waiting)
+        target.http("PATCH", file_route, {"download": False})
+        self.assertEqual(assert_snapshot(8, False, False, previous=complete), unselected)
+        self.assertEqual((owner.share / name).read_bytes(), payload)
+
     @requires_version("v3", feature="selective-sync")
     def test_enabling_selective_sync_preserves_existing_files_after_restart(self):
         target = self.start_node("selective-target")

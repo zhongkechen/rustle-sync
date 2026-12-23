@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from dataclasses import replace
 import hashlib
+import json
 from io import StringIO
 from ipaddress import IPv4Address
 import os
@@ -23,6 +24,7 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
+from rustle_sync.manifest import availability_counts
 from rustle_sync.peer import PeerSession, incremental_remote_tree, reconcile
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
 from rustle_sync.protocol import SocketWire, StandardKey, SubstreamClosed, open_state
@@ -274,6 +276,22 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertNotIn(b"/wide//", paths)
             self.assertEqual(updated.entries[(b"nested", b"deleted")][b"main"][b"state"], 2)
 
+    def test_availability_v4_counts_shared_vectors(self):
+        vectors = json.loads((Path(__file__).resolve().parents[2] / "resources" /
+                              "test-vectors" / "availability-v4.json").read_text())
+        for vector in vectors:
+            with self.subTest(vector=vector["name"]):
+                entries = {(b"file",): {b"main": {
+                    field.encode(): vector[field] for field in ("state", "type", "npieces")
+                }}}
+                bits = bytes.fromhex(vector["bitlist"])
+                if vector["have"] is None:
+                    with self.assertRaises(ValueError):
+                        list(availability_counts(entries, bits))
+                else:
+                    self.assertEqual(list(availability_counts(entries, bits)),
+                                     [((b"file",), vector["have"])])
+
     def test_selective_idle_checks_selected_ranges_and_reuses_snapshot_availability(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)
@@ -415,11 +433,15 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertIn(b"get_files", round_trip(receiver, seed))
             self.assertEqual(round_trip(receiver, seed), [b"get_have_pieces"])
 
-            # Selection does not alter availability before download. Receiver
-            # must still pull from the same seed, without an owner's help.
-            before = receiver.tree().availability()[0]
+            # Selection changes availability (08 -> 02) before any pieces
+            # arrive. Receiver must still pull from the same seed.
+            before, bits = receiver.tree().availability()
+            self.assertEqual(bits[0], 8)
             receiver.configure(replace(receiver.config, selected=("live.txt",)))
-            self.assertEqual(receiver.tree().availability()[0], before)
+            waiting, bits = receiver.tree().availability()
+            self.assertEqual(bits[0], 2)
+            self.assertNotEqual(waiting, before)
+            self.assertEqual(receiver.tree().root, root)
             self.assertIn(b"get_files", round_trip(receiver, seed))
             self.assertEqual((dest / "live.txt").read_bytes(), data)
             self.assertNotEqual(receiver.tree().availability()[0], before)
@@ -528,7 +550,9 @@ class SelectiveReconcileTests(unittest.TestCase):
             # the settled checkpoint. The next request carries the new hash.
             paused_hash, _ = owner.tree(allow_upload=False).availability()
             self.assertNotEqual(remote_hash, paused_hash)
-            self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", remote_hash)])
+            self.assertEqual(round_trip(uploader=Mock(limit=0)),
+                             [(b"get_have_pieces", remote_hash), (b"get_files", None)])
+            self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", paused_hash)])
             self.assertEqual(round_trip(), [(b"get_have_pieces", paused_hash), (b"get_files", None)])
 
             # Selection changes demand, even though neither the root nor the

@@ -36,9 +36,10 @@ def newer(left, right, *, hash_fn=sha):
 
 
 class Tree:
-    def __init__(self, entries, partials=None, *, hash_fn=sha, digest_size=20):
+    def __init__(self, entries, partials=None, *, unselected=(), hash_fn=sha, digest_size=20):
         self.entries = entries
         self.partials = partials or {}
+        self.unselected = frozenset(unselected)
         self.hash_fn = hash_fn
         self.digest_size = digest_size
         self.empty_root = bytes(digest_size)
@@ -95,7 +96,9 @@ class Tree:
                 bits.extend(pack("<I", len(partial)))
                 bits.extend(self.hash_fn(piece_bitmap(main[b"npieces"], partial, padded=True))[:4])
             else:
-                bits.append(1 if available else 2)
+                # v4 distinguishes intentionally unselected data from a
+                # wanted file with no pieces. The signed main is unchanged.
+                bits.append(1 if available else 8 if path in self.unselected else 2)
         return (self.hash_fn(self.root + bits) if bits else self.hash_fn(b"")), bytes(bits)
 
     def remaining_children(self, path, offset):

@@ -186,6 +186,8 @@ def availability_counts(entries, bits):
             have = count
         elif flag == 2 and (main[b"state"] == 2 or count > 0):
             have = 0
+        elif flag == 8 and main[b"state"] == 1 and main[b"type"] in (1, 5) and count > 0:
+            have = 0  # An unselected entry is not a source for pieces.
         elif flag == 4 and main[b"state"] == 1 and offset + 8 <= len(bits):
             have = int.from_bytes(bits[offset:offset + 4], "little")
             offset += 8  # The trailing 4 bytes describe the remote piece bitmap.
