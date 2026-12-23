@@ -14,6 +14,7 @@ import ssl
 from tempfile import TemporaryDirectory
 import time
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from .advanced import AdvancedKey
@@ -26,7 +27,8 @@ from .index import disk_stamp
 from .posix_acl import resolve_acl
 from .manifest import (
     FILE_PAGE, MAX_NODE_CHILDREN, MAX_NODE_OFFSET, MAX_QUERY_PATHS,
-    ManifestBudget, manifest_entries, node_children,
+    DiffBudget, MAX_MANIFEST_ENTRIES, ManifestBudget, availability_bits, availability_counts, diff_node,
+    manifest_entries, node_children,
 )
 from .protocol import (
     AdvancedAccessRevoked,
@@ -539,21 +541,97 @@ def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20,
     return tree
 
 
+def incremental_remote_tree(tunnel, channel, verifier, root, local, *, hash_fn=sha,
+                            digest_size=20, sign_raw=False):
+    """Reconstruct the remote snapshot, not the union with our local tree."""
+    if len(local.entries) > MAX_MANIFEST_ENTRIES:
+        raise ValueError("Local manifest exceeds incremental snapshot budget")
+    tunnel.message(channel, {b"m": b"get_have_pieces", b"prev_hash": bytes(digest_size)})
+    availability_response = tunnel.expect(channel, b"have_pieces")
+    available = availability_bits(root, availability_response, hash_fn=hash_fn, digest_size=digest_size)
+    empty = bytes(digest_size)
+    entries = {}
+    prefixes = set()
+    fetched = set()
+    budget = DiffBudget()
+    budget.size = len(encode(availability_response))
+    pending = [((), root)]
+    while pending:
+        path, expected = pending.pop()
+        summary, children = diff_node(tunnel, channel, path, expected, budget,
+                                      hash_fn=hash_fn, digest_size=digest_size)
+        if path:
+            if summary != local.leaves.get(path, empty):
+                # get_files is a recursive prefix query, including a changed
+                # directory's own record. Fetch this subtree once.
+                prefixes.add(path)
+                continue
+            if path in local.entries:
+                entries[path] = local.entries[path]
+        previous = local.children.get(path, {})
+        for name, digest in children.items():
+            child = path + (name,)
+            if previous.get(name) == digest:
+                entries.update(local.entries_under(child))
+            elif local.children.get(child):
+                pending.append((child, digest))
+            else:
+                prefixes.add(child)
+        if len(entries) + len(prefixes) > MAX_MANIFEST_ENTRIES:
+            raise ValueError("Incremental manifest exceeds snapshot budget")
+    manifest_budget = ManifestBudget()
+    manifest_budget.size = budget.size
+    for entry in manifest_entries(tunnel, channel, sorted(b"/".join(path) for path in prefixes),
+                                  budget=manifest_budget):
+        path = entry_path(entry, digest_size=digest_size)
+        if path in entries or not any(path[:depth] in prefixes for depth in range(1, len(path) + 1)):
+            raise ValueError("Unexpected entry in incremental manifest")
+        raw = encode(entry[b"main"])
+        verifier.verify(entry[b"sig"], raw if sign_raw else hash_fn(raw))
+        entries[path] = entry
+        fetched.add(path)
+        if len(entries) > MAX_MANIFEST_ENTRIES:
+            raise ValueError("Incremental manifest exceeds snapshot budget")
+
+    # Only the new records came from the peer. Reused records are identical
+    # signed local records (for a standard share with the same authorized key).
+    # Authenticate the combined remote view before applying anything.
+    tree = Tree(entries, hash_fn=hash_fn, digest_size=digest_size)
+    if tree.root != root:
+        raise ValueError("Incremental manifest differs from the advertised folder root")
+    for path, have in availability_counts(entries, available):
+        entry = entries[path]
+        if path in fetched:
+            if entry.get(b"have", 0) != have:
+                raise ValueError("Manifest and availability page disagree")
+        elif entry.get(b"have", 0) != have:
+            # Availability is remote, not local. Recheck the reused signature
+            # before advertising newly available pieces of this record.
+            raw = encode(entry[b"main"])
+            verifier.verify(entry[b"sig"], raw if sign_raw else hash_fn(raw))
+            entries[path] = {**entry, b"have": have}
+    return tree
+
+
 def reconcile(session):
     tunnel, folder = session.tunnel, session.folder
     digest_size = folder.key.digest_size
     session.refresh_tree()
     session.served.clear()
     public = folder.public or Ed25519PrivateKey.generate().public_key().public_bytes_raw()
-    channel, verifier, root = open_state(
-        tunnel, public, folder.key.password, session.tree.root,
-        share_public=folder.public, verify_public=folder.key.verify_public if session.advanced is None else None,
-        name=session.name, max_time_diff=session.max_time_diff, advanced_key=session.advanced,
-        on_identity=session.remember_identity,
-    )
-    if session.advanced is None:
-        folder.remember_public(verifier.public_bytes_raw())
-    session.channels[channel] = Channel(kind="state")
+    def start_state():
+        channel, verifier, root = open_state(
+            tunnel, public, folder.key.password, session.tree.root,
+            share_public=folder.public, verify_public=folder.key.verify_public if session.advanced is None else None,
+            name=session.name, max_time_diff=session.max_time_diff, advanced_key=session.advanced,
+            on_identity=session.remember_identity,
+        )
+        if session.advanced is None:
+            folder.remember_public(verifier.public_bytes_raw())
+        session.channels[channel] = Channel(kind="state")
+        return channel, verifier, root
+
+    channel, verifier, root = start_state()
     checkpoint_enabled = (folder.config.selective and isinstance(folder.key, StandardKey)
                           and folder.key.kind in ("B", "E", "H"))
     observed = None
@@ -582,10 +660,25 @@ def reconcile(session):
             return
     elif checkpoint_enabled:
         folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
-    remote = remote_tree(
-        tunnel, channel, verifier, root,
-        hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
-    )
+    remote = None
+    if session.advanced is None and session.tree.entries and root != session.tree.root and any(root):
+        try:
+            remote = incremental_remote_tree(
+                tunnel, channel, verifier, root, session.tree,
+                hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
+            )
+        except (ValueError, KeyError, TypeError, EOFError, InvalidSignature):
+            # Older peers may reject nested node queries or omit the bitlist.
+            # Start a new state snapshot, never mix responses across epochs.
+            tunnel.mux(4, channel)
+            session.channels.pop(channel, None)
+            channel, verifier, root = start_state()
+            observed = None
+    if remote is None:
+        remote = remote_tree(
+            tunnel, channel, verifier, root,
+            hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
+        )
     apply_entries(folder, tunnel, verifier, remote.entries.values())
     session.refresh_tree()
     if folder.key.signer is None and not session.tree.entries:

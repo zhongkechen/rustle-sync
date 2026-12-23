@@ -246,6 +246,20 @@ returns no entries. The Python listing client batches wider path sets into
 client requests the entire snapshot using one root path. These are Rustle
 limits, not assumptions about third-party peer limits.
 
+For standard-share daemon reconciliation with an existing local tree and a
+different remote root, both clients walk verified `get_nodes` summaries,
+reuse matching local signed subtrees and request only differing prefixes.
+A changed directory's own record requires one recursive subtree query.
+The reconstructed snapshot excludes local-only paths and must reproduce the
+remote root before any installation. Since the Merkle digest excludes piece
+availability, a digest-checked `get_have_pieces` bitlist supplies the remote
+counts (including partial counts); it must agree with fetched records.
+If a peer omits this summary, advertises inconsistent data, or exceeds the
+128-page directory-walk budget, a new state channel uses the ordinary
+full-snapshot path and verifies its root and signatures. Empty initial
+syncs, advanced shares, and strict CLI snapshots still use full pulls.
+No wire extension or persisted index change is required.
+
 ### Advanced-share denial interoperability
 
 The legacy `advanced` applicant accepts the exact two-field `access/rejected`
