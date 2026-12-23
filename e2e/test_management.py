@@ -7,6 +7,8 @@ from contextlib import closing
 from hashlib import sha1, shake_256
 import json
 import os
+import pwd
+import socket
 import sqlite3
 import sys
 import time
@@ -22,6 +24,55 @@ from wait_policy import quiet_window
 
 
 class ManagementTests(DaemonTestCase):
+    @requires_version("v2", feature="management")
+    def test_legacy_webui_context_default(self):
+        node = self.start_node("default-context")
+        _, call = legacy_session(node)
+        self.assertEqual(call("getwebuicontext"), (200, {"status": 200, "context": "{}"}))
+
+    @requires_version("v2", feature="management")
+    def test_legacy_webui_context_and_info_authenticated_restart(self):
+        context = ' { "layout": ["列表", 1], "flag": true } '
+        node = self.make_node("configured-context", api_key="test-info-api-key")
+        node.config["webui"] = {"login": "fixture", "password": node.http_password,
+                                "api_key": node.api_key, "context": context}
+        node.start(10)
+        auth = "Basic " + base64.b64encode(f"fixture:{node.http_password}".encode()).decode()
+
+        def check():
+            token, call = legacy_session(node, auth=auth)
+            for action in ("getwebuicontext", "getappinfo", "getsysteminfo"):
+                path = f"/gui/?action={action}&token={token}"
+                self.assertEqual(raw_request(node.http_port, "GET", path)[0], 401)
+                self.assertEqual(raw_request(node.http_port, "GET", path,
+                                             headers={"Authorization": auth})[0], 400)
+            self.assertEqual(call("getwebuicontext"),
+                             (200, {"status": 200, "context": context}))
+            code, app = call("getappinfo")
+            self.assertEqual(code, 200)
+            self.assertEqual(app, {"status": 200, "value": {"branding": "Rustle Sync",
+                             "install": "standalone", "placeholders_enabled": True}})
+            code, system = call("getsysteminfo")
+            self.assertEqual(code, 200)
+            try:
+                username = pwd.getpwuid(os.geteuid()).pw_name
+            except KeyError:
+                username = ""
+            self.assertEqual(system, {"status": 200, "value": {
+                "os": "macos" if sys.platform == "darwin" else sys.platform,
+                "hostname": socket.gethostname(), "language": "zh-CN", "username": username}})
+            # These are allowlisted metadata, not the full startup configuration.
+            self.assertNotIn(node.http_password, json.dumps([app, system]))
+            self.assertNotIn(node.api_key, json.dumps([app, system]))
+            self.assertNotIn(str(node.root), json.dumps([app, system]))
+            return call
+
+        old_call = check()
+        node.stop()
+        node.start(10)
+        self.assertEqual(old_call("getwebuicontext")[0], 400)
+        check()
+
     @requires_version("v2", feature="management")
     def test_file_listing_preserves_distinct_byte_paths(self):
         node = self.start_node("raw-file-list")

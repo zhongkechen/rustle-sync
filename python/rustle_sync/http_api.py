@@ -10,6 +10,7 @@ from ipaddress import ip_address
 import json
 import logging
 import os
+import pwd
 from pathlib import Path
 import re
 import secrets
@@ -17,6 +18,7 @@ import socket
 import socketserver
 import sqlite3
 import ssl
+import sys
 import time
 from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
@@ -181,6 +183,7 @@ class ManagementServer(ThreadingHTTPServer):
 
     def __init__(self, address, node, config):
         self.node = node
+        self.context = config.get("context", "{}")
         self.username, self.password, self.password_hash, self.salt, self.api_key = (
             _management_credentials(config)
         )
@@ -664,6 +667,25 @@ class ManagementHandler(BaseHTTPRequestHandler):
             return {"status": 200, "lines": [item["message"] for item in node.diagnostics.journal(params)["history"]]}
         if action == "version":
             return value(VERSION)
+        if action == "getwebuicontext":
+            return {"status": 200, "context": self.server.context}
+        if action == "getappinfo":
+            return value({"branding": "Rustle Sync", "install": "standalone",
+                          "placeholders_enabled": True})
+        if action == "getsysteminfo":
+            # Report the effective account, not Web UI credentials or environment overrides.
+            try:
+                username = pwd.getpwuid(os.geteuid()).pw_name
+                username.encode("utf-8")
+            except (KeyError, OSError, UnicodeError):
+                username = ""
+            try:
+                hostname = socket.gethostname()
+                hostname.encode("utf-8")
+            except (OSError, UnicodeError):
+                hostname = ""
+            return value({"os": "macos" if sys.platform == "darwin" else sys.platform,
+                          "hostname": hostname, "language": "zh-CN", "username": username})
         if action == "licenseagreed":
             return value({"usertermsagreed": True, "licenseagreed": True, "iswebuicredentialsset": True,
                           "passwordset": self.server.password is not None or self.server.password_hash is not None})
