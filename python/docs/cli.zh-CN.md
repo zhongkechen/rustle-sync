@@ -25,6 +25,18 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 | `publish SOURCE [--remote-path PATH] [--replace]` | 发布文件或目录树。不允许直接发布受管理的选择性同步占位文件，发布目录时也会跳过它们。只有明确允许覆盖时才使用 `--replace`。 |
 | `delete PATH [--recursive]` | 向共享发布删除记录；删除非空目录需要 `--recursive`。 |
 
+两种实现的标准输出使用相同的制表符分隔格式，不包含连接诊断信息。
+`list` 仅列出有效普通文件，列为 `PATH	SIZE	HAVE/PIECES`（大小单位为字节，
+可用分片数／总分片数）。`list --all` 的列为 `TYPE	STATE	PATH	SIZE	HAVE/PIECES`，
+类型为 `file`、`dir`、`symlink` 或 `xattr`，状态为 `live` 或 `deleted`。
+符号链接行末追加制表符和 `-> TARGET`。按完整逻辑字节路径排序。路径与目标使用 Python 风格的
+ASCII 字符串字面量：转义制表符、换行符、引号、非 ASCII 字符及无效 UTF-8 字节
+（后者表示为 `\udcXX`），避免不同路径折叠，且每条记录只占一行。例如：
+
+```text
+symlink	live	'alias'	0	0/0	-> 'note.txt'
+```
+
 如果对端在回复前关闭了 v2 文件子流，`pull` 会在同一隧道内另开子流，重试该文件请求一次。
 收到部分回复或无效回复时仍按校验失败处理。此重试不会重放发布或删除操作。
 

@@ -25,6 +25,21 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 | `publish SOURCE [--remote-path PATH] [--replace]` | Publishes a file or directory tree. Managed selective-sync placeholders cannot be explicitly published and are omitted from directory publication. Only use `--replace` if you intend to overwrite existing entries. |
 | `delete PATH [--recursive]` | Publishes a deletion record for an entry in the share. Deleting a nonempty directory requires `--recursive`. |
 
+Both executables emit the same tab-separated listing on stdout, without
+connection diagnostics. `list` returns only live regular files, with columns
+`PATH	SIZE	HAVE/PIECES` (size in bytes and counts of available/total pieces).
+`list --all` returns `TYPE	STATE	PATH	SIZE	HAVE/PIECES`, with
+`file`, `dir`, `symlink` or `xattr` types and `live` or `deleted` states.
+Symlink rows append a tab and `-> TARGET`. Rows are sorted by the complete
+logical byte path. Paths and targets use Python-style ASCII string literals:
+tabs/newlines, quotes, non-ASCII characters, and invalid UTF-8 bytes are escaped
+(the latter as `\udcXX`), so distinct paths never collapse and each row remains
+one line. For example, a symlink row is:
+
+```text
+symlink	live	'alias'	0	0/0	-> 'note.txt'
+```
+
 When a peer closes a v2 file channel before sending any reply, `pull` retries
 that file request once on a fresh channel in the same tunnel. A partial or
 invalid reply fails verification. This retry does not replay a publication or deletion.

@@ -3,6 +3,7 @@
 //! One-shot operations against authenticated standard-share peers.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -20,8 +21,8 @@ use crate::crypto::{
     generate_peer_id, path_value, read_path, safe_link, sha1, RelativePath, ShareKey,
 };
 use crate::folder::{
-    display_path, now, read_marker_file, save, stamp, visible_name, Folder, OpenDirectory,
-    Preferences, Stamp, StreamRules, Tree,
+    now, read_marker_file, save, stamp, visible_name, Folder, OpenDirectory, Preferences, Stamp,
+    StreamRules, Tree,
 };
 use crate::peer::{Published, Session};
 use crate::rate::Rates;
@@ -187,6 +188,42 @@ fn folder(root: &Path, cache: &Path, key: ShareKey, id: PeerId) -> Result<Arc<Fo
     )?))
 }
 
+// Match Python's ascii() of a UTF-8 path decoded with surrogateescape.
+// In particular, invalid UTF-8 bytes must not collide with a real U+FFFD,
+// and tabs, newlines, controls and quotes must not create extra columns.
+fn quoted_name(raw: &[u8]) -> String {
+    let quote = if raw.contains(&b'\'') && !raw.contains(&b'"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::new();
+    out.push(quote);
+    for chunk in raw.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                c if c == quote => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                ' '..='~' => out.push(c),
+                c if c as u32 <= 0xff => write!(out, "\\x{:02x}", c as u32).unwrap(),
+                c if c as u32 <= 0xffff => write!(out, "\\u{:04x}", c as u32).unwrap(),
+                c => write!(out, "\\U{:08x}", c as u32).unwrap(),
+            }
+        }
+        for byte in chunk.invalid() {
+            write!(out, "\\udc{byte:02x}").unwrap();
+        }
+    }
+    out.push(quote);
+    out
+}
+
 /// Run a direct peer operation.
 pub fn run(args: Direct) -> Result<()> {
     let key = ShareKey::parse(&fs::read_to_string(&args.key_file)?)?;
@@ -202,17 +239,52 @@ pub fn run(args: Direct) -> Result<()> {
                 args.docker_network.as_deref(),
             )?
             .snapshot()?;
+            // Sort by the complete logical byte path, not by encrypted wire
+            // names or component order. Both CLIs use this same order.
+            let mut rows = Vec::new();
             for entry in tree.entries.values() {
                 let main = folder.key.logical(entry.field("main")?)?;
-                let (kind, live) = (main.num("type")?, main.num("state")? == 1);
-                if all || (kind == 1 && live) {
-                    let path = display_path(read_path(main.field("path")?)?);
-                    println!(
-                        "{path}\t{}\t{}",
-                        main.number_or("size", 0)?,
-                        if live { "live" } else { "deleted" }
-                    );
+                let (kind, state) = (main.num("type")?, main.num("state")?);
+                if !matches!(state, 1 | 2) || !matches!(kind, 1 | 2 | 3 | 5) {
+                    continue;
                 }
+                if !all && (kind != 1 || state != 1) {
+                    continue;
+                }
+                let path = read_path(main.field("path")?)?.join(&b'/');
+                let name = quoted_name(&path);
+                let size = main.number_or("size", 0)?;
+                let have = entry.number_or("have", 0)?;
+                let pieces = main.number_or("npieces", 0)?;
+                let row = if all {
+                    if kind == 3 {
+                        main.data("link")
+                            .context("Symbolic link manifest is missing link target")?;
+                    }
+                    let kind = match kind {
+                        1 => "file",
+                        2 => "dir",
+                        3 => "symlink",
+                        5 => "xattr",
+                        _ => unreachable!(),
+                    };
+                    let state = if state == 1 { "live" } else { "deleted" };
+                    let suffix = main
+                        .get("link")
+                        .map(|link| {
+                            Ok::<_, anyhow::Error>(format!("\t-> {}", quoted_name(link.bytes()?)))
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    format!("{kind}\t{state}\t{name}\t{size}\t{have}/{pieces}{suffix}")
+                } else {
+                    format!("{name}\t{size}\t{have}/{pieces}")
+                };
+                rows.push((path, row));
+            }
+            rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            for (_, row) in rows {
+                println!("{row}");
             }
         }
         Operation::Pull {
@@ -641,6 +713,18 @@ mod tests {
             main.put("mtime", int(123));
         }
         main
+    }
+
+    #[test]
+    fn list_names_escape_without_collapsing_bytes() {
+        assert_eq!(quoted_name(b"note.txt"), "'note.txt'");
+        assert_eq!(quoted_name(b"a'b\t"), "\"a'b\\t\"");
+        assert_eq!(quoted_name(b"a'b\"c\n\\\x7f"), "'a\\'b\"c\\n\\\\\\x7f'");
+        assert_eq!(quoted_name(b"a-\xfe"), r"'a-\udcfe'");
+        assert_eq!(quoted_name(b"a-\xff"), r"'a-\udcff'");
+        assert_eq!(quoted_name("a-\u{fffd}".as_bytes()), r"'a-\ufffd'");
+        assert_eq!(quoted_name("文😀".as_bytes()), r"'\u6587\U0001f600'");
+        assert_eq!(quoted_name(b"\xf0\x9f"), r"'\udcf0\udc9f'");
     }
 
     #[test]

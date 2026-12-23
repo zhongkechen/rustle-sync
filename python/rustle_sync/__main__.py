@@ -5,6 +5,7 @@
 import argparse
 import binascii
 import logging
+import os
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -31,6 +32,11 @@ def _entry_state(state):
     if state == 2:
         return "deleted"
     return f"state={state}"
+
+
+def _quoted_name(path):
+    # Stable ASCII output, independent of locale and without lossy decoding.
+    return ascii(os.fsencode(path).decode("utf-8", "surrogateescape"))
 
 
 def _build_parser():
@@ -134,15 +140,16 @@ def _run_cli(args, cli_parser):
         )
         if args.operation == "list":
             if args.all:
-                for entry in client.list_entries(include_deleted=True):
-                    suffix = f"\t-> {entry.link!r}" if entry.link is not None else ""
+                entries = client.list_entries(include_deleted=True)
+                for entry in sorted(entries, key=lambda item: os.fsencode(item.path)):
+                    suffix = f"\t-> {_quoted_name(entry.link)}" if entry.link is not None else ""
                     print(
                         f"{_entry_kind(entry.entry_type)}\t{_entry_state(entry.state)}\t"
-                        f"{entry.path!r}\t{entry.size}\t{entry.available_pieces}/{entry.pieces}{suffix}"
+                        f"{_quoted_name(entry.path)}\t{entry.size}\t{entry.available_pieces}/{entry.pieces}{suffix}"
                     )
             else:
-                for file in client.list_files():
-                    print(f"{file.path!r}\t{file.size}\t{file.available_pieces}/{file.pieces}")
+                for file in sorted(client.list_files(), key=lambda item: os.fsencode(item.path)):
+                    print(f"{_quoted_name(file.path)}\t{file.size}\t{file.available_pieces}/{file.pieces}")
         elif args.operation == "pull":
             client.pull(args.output, delete=args.delete, cache=args.cache)
         elif args.operation == "resume":

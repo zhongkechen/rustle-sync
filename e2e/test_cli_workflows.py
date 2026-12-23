@@ -5,6 +5,7 @@
 from contextlib import closing
 from hashlib import sha1, shake_256
 import json
+import os
 import sqlite3
 import subprocess
 
@@ -234,6 +235,78 @@ class CLIWorkflowTests(DaemonTestCase):
             peer_id_file.write_bytes(stored)
             self.run_cli(*args)
             self.assertEqual(peer_id_file.read_bytes(), stored)
+
+    @requires_version("v2", feature="sync")
+    def test_cli_list_has_exact_rows_and_symlink_target(self):
+        daemon = self.start_node("cli-list", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "read.key"
+        with open(key_file, "x", encoding="ascii",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+            out.write(owner["read_key"])
+        prefix = cli_invocation(self.command, "cli", "--peer",
+                                f"{LOOPBACK}:{daemon.peer_port}", "--key-file", str(key_file))
+
+        def listing(*args):
+            result = subprocess.run([*prefix, "list", *args], cwd=self.root,
+                                    capture_output=True, text=True, timeout=40)
+            self.assertEqual(result.returncode, 0, "CLI list failed")
+            for secret in (owner["key"], owner["read_key"]):
+                self.assertFalse(secret in result.stdout or secret in result.stderr,
+                                 "CLI exposed share credentials")
+            self.assertEqual(result.stderr, "")
+            return result.stdout
+
+        write(daemon, "a-z", b"one")
+        write(daemon, "a/nested.txt", b"two")
+        write(daemon, "empty.txt", b"")
+        write(daemon, "gone.txt", b"")
+        write(daemon, "note.txt", b"hello")
+        write(daemon, "quote'\t.txt", b"x")
+        write(daemon, "\u6587.txt", b"z")
+        (daemon.share / "empty-dir").mkdir()
+        (daemon.share / "alias").symlink_to("note.txt")
+
+        # Readiness uses the public signed listing, independently of format.
+        def all_live():
+            rows = listing("--all")
+            return all(name in rows for name in (
+                "a-z", "a/nested.txt", "empty.txt", "gone.txt", "note.txt",
+                "alias", "empty-dir", "quote", ".txt"
+            )) and ("\\u6587.txt" in rows or "\u6587.txt" in rows)
+
+        wait_for("all live entries indexed", 15, all_live)
+        (daemon.share / "gone.txt").unlink()
+
+        # A deleted row must still be visible with --all.
+        wait_for("deletion tombstone indexed", 15,
+                 lambda: "gone.txt" not in listing() and "gone.txt" in listing("--all"))
+
+        # Assert complete stdout, not matching a path anywhere in a line.
+        # Tabs/quotes and non-ASCII names remain single escaped columns.
+        self.assertEqual(listing(), (
+            "'a-z'\t3\t1/1\n"
+            "'a/nested.txt'\t3\t1/1\n"
+            "'empty.txt'\t0\t0/0\n"
+            "'note.txt'\t5\t1/1\n"
+            '"quote\'\\t.txt"\t1\t1/1\n'
+            "'\\u6587.txt'\t1\t1/1\n"
+        ))
+        self.assertEqual(listing("--all"), (
+            "dir\tlive\t'a'\t0\t0/0\n"
+            "file\tlive\t'a-z'\t3\t1/1\n"
+            "file\tlive\t'a/nested.txt'\t3\t1/1\n"
+            "symlink\tlive\t'alias'\t0\t0/0\t-> 'note.txt'\n"
+            "dir\tlive\t'empty-dir'\t0\t0/0\n"
+            "file\tlive\t'empty.txt'\t0\t0/0\n"
+            "file\tdeleted\t'gone.txt'\t0\t0/0\n"
+            "file\tlive\t'note.txt'\t5\t1/1\n"
+            'file\tlive\t"quote\'\\t.txt"\t1\t1/1\n'
+            "file\tlive\t'\\u6587.txt'\t1\t1/1\n"
+        ))
+        self.assertTrue((daemon.share / "alias").is_symlink())
+        self.assertEqual(os.readlink(daemon.share / "alias"), "note.txt")
+        self.assertEqual((daemon.share / "note.txt").read_bytes(), b"hello")
 
     @requires_version("v2", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
