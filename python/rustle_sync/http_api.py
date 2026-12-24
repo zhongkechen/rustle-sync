@@ -456,6 +456,9 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def add_folder(self, params, *, legacy=False):
         if params.get("origin_id"):
             raise ManagementError("Advanced identity shares are unavailable", status=501)
+        req_type = str(params.get("type", "")).strip()
+        if flag(params.get("master", False)) or req_type in ("M", "m", "master"):
+            raise ManagementError("add identity keys through the master endpoint", status=400)
         encrypted = flag(params.get("encrypted", False))
         raw_secret = params.get("secret", "").strip()
         raw_link = params.get("link") or (raw_secret if raw_secret.startswith(("http://", "https://")) else "")
@@ -475,6 +478,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 raise ValueError("Expected an encrypted D, E, or F share key when encrypted=true")
         else:
             key = self._generate_key(params)
+        if key.is_master:
+            raise ManagementError("add identity keys through the master endpoint", status=400)
         # Parse before registration: paused/discovery flags and validation must
         # be effective before the daemon can advertise or reconcile the share.
         settings = self.pref_updates(params, legacy=legacy)

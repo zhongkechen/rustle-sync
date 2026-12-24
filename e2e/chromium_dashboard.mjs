@@ -20,9 +20,11 @@ const roster = process.env.RUSTLE_PEER_BROWSER_CASE
 const selective = process.env.RUSTLE_SELECTIVE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_SELECTIVE_BROWSER_CASE) : null;
 const fileTree = process.env.RUSTLE_FILE_TREE_BROWSER_CASE === "1";
+const addShare = process.env.RUSTLE_ADD_SHARE_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_ADD_SHARE_BROWSER_CASE) : null;
 const apiKeyCase = process.env.RUSTLE_API_KEY_BROWSER_CASE || "";
 const authStatuses = [];
-const deadline = Date.now() + (advanced || roster || selective || fileTree ? 75_000 : 45_000);
+const deadline = Date.now() + (advanced || roster || selective || fileTree || addShare ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
 const pageErrors = [];
@@ -268,6 +270,36 @@ async function peerRosterWorkflow() {
         document.querySelectorAll('#peers-list tbody tr').length === 0`);
 }
 
+async function addShareWorkflow() {
+    const field = id => `document.getElementById(${JSON.stringify(id)})`;
+    await until("dashboard ready", `document.readyState === "complete" && !!${field("btn-add-folder")}`);
+    await evaluate(`document.querySelector('#btn-add-folder').click()`);
+    await until("add share modal open", `!document.querySelector('#modal-add').classList.contains('hidden')`);
+    const modes = await evaluate(`[...document.querySelector('#add-key-mode').options].map(option => option.value)`);
+    if (JSON.stringify(modes) !== JSON.stringify(["D", "G", "A"])) {
+        throw new Error("Add share mode selector must offer D, G and A only");
+    }
+    await evaluate(`document.querySelector('#modal-add [data-close="modal-add"]').click()`);
+    await until("add share modal closed", `document.querySelector('#modal-add').classList.contains('hidden')`);
+    for (const entry of addShare) {
+        await evaluate(`document.querySelector('#btn-add-folder').click()`);
+        await until("add share form ready", `!document.querySelector('#modal-add').classList.contains('hidden')`);
+        await evaluate(`(() => {
+            document.querySelector('#add-key-mode').value = ${JSON.stringify(entry.mode)};
+            document.querySelector('#add-key-mode').dispatchEvent(new Event('change'));
+            document.querySelector('#add-path').value = ${JSON.stringify(entry.path)};
+            document.querySelector('#add-lan').checked = false;
+            document.querySelector('#form-add-folder').requestSubmit();
+        })()`);
+        await until("created share opened", `document.querySelector('#modal-add').classList.contains('hidden') &&
+            !document.querySelector('#modal-detail').classList.contains('hidden')`);
+        await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+        await until("detail closed", `document.querySelector('#modal-detail').classList.contains('hidden')`);
+        await until("created share listed", `[...document.querySelectorAll('.folder-name')]
+            .some(el => el.textContent === ${JSON.stringify(entry.name)})`);
+    }
+}
+
 async function selectiveImport() {
     const field = id => `document.getElementById(${JSON.stringify(id)})`;
     const row = name => `[...document.querySelectorAll('.folder-name')].some(e => e.textContent === ${JSON.stringify(name)})`;
@@ -443,6 +475,7 @@ try {
         if (roster) await peerRosterWorkflow();
         if (selective) await selectiveImport();
         if (fileTree) await fileTreeWorkflow();
+        if (addShare) await addShareWorkflow();
         while (Date.now() < deadline) {
             const evaluated = await call("Runtime.evaluate", {
                 expression: "document.body?.innerText ?? ''", returnByValue: true,

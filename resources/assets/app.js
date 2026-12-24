@@ -1677,7 +1677,6 @@
         if (mode === "G") payload.version = 4;
         else if (mode === "A") payload.version = 2;
         else if (mode === "D") payload.encrypted = true;
-        else if (mode === "M") payload.master = true;
       }
       try {
         const created = await api("POST", "/api/v2/folders", payload);

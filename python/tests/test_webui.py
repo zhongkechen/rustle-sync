@@ -23,10 +23,13 @@ class WebUIAssetIntegrityTests(unittest.TestCase):
         self.assertEqual(js_ids - html_ids, set())
 
         key_modes = html.split('<select id="add-key-mode"', 1)[1].split("</select>", 1)[0]
+        self.assertEqual(re.findall(r'<option value="(\w+)"', key_modes), ["D", "G", "A"])
         self.assertEqual(re.findall(r'<option value="(\w+)" selected>', key_modes), ["D"])
+        self.assertNotIn('value="M"', key_modes)
         self.assertIn('if (mode === "G") payload.version = 4;', js)
         self.assertIn('if (mode === "A") payload.version = 2;', js)
         self.assertIn('if (mode === "D") payload.encrypted = true;', js)
+        self.assertNotIn("payload.master", js)
 
         # No unsafe innerHTML or inline event handlers or external CDN URLs
         self.assertNotIn("innerHTML", js)
