@@ -28,6 +28,44 @@ from .advanced_acl import (
 from .codec import decode, encode, frame, sha
 from .encrypted import keccak256
 
+INVITE_POP_DOMAIN = b"rustle-advanced-invite-pop-v1"
+_INVITE_POP_PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=20)
+
+
+def invite_pop_message(share, invite, user, binding):
+    if not all(isinstance(value, bytes) for value in (share, invite, user, binding)):
+        raise ValueError("Invalid invitation proof fields")
+    if len(share) != 32 or len(invite) != 20 or len(user) != 32 or len(binding) != 32:
+        raise ValueError("Invalid invitation proof fields")
+    return encode({
+        b"binding": binding, b"domain": INVITE_POP_DOMAIN, b"invite": invite,
+        b"share": share, b"user": user,
+    })
+
+
+def sign_invite_proof(identity, share, invite, binding):
+    message = invite_pop_message(share, invite, identity.user, binding)
+    return {
+        b"access": identity.access.sign(message, _INVITE_POP_PSS, hashes.SHA256()),
+        b"authority": identity.authority.sign(message, _INVITE_POP_PSS, hashes.SHA256()),
+        b"file": identity.file.sign(message),
+    }
+
+
+def verify_invite_proof(keys, proof, share, invite, user, binding):
+    if not isinstance(proof, dict) or set(proof) != {b"access", b"authority", b"file"}:
+        raise ValueError("Invalid invitation proof of possession")
+    message = invite_pop_message(share, invite, user, binding)
+    try:
+        for name in (b"access", b"authority"):
+            public = serialization.load_der_public_key(keys[name])
+            if not isinstance(public, rsa.RSAPublicKey):
+                raise ValueError("Invalid invitation proof of possession")
+            public.verify(proof[name], message, _INVITE_POP_PSS, hashes.SHA256())
+        ed25519.Ed25519PublicKey.from_public_bytes(keys[b"file"]).verify(proof[b"file"], message)
+    except Exception as error:
+        raise ValueError("Invitation proof of possession did not verify") from error
+
 
 def _base32(text, size):
     try:
@@ -137,6 +175,42 @@ def acl_document(entries):
     return {b"entries": ordered, b"hash": sha(b"".join(entry[b"hash"] for entry in ordered))}
 
 
+def _acl_wire_entry(entry):
+    return {b"main": entry[b"main"], b"signature": entry[b"signature"]}
+
+
+def _fetch_acl_entries(tunnel, channel, requested, advertised):
+    fetched = {}
+    pending = list(requested)
+    while pending:
+        batch = pending[:32]
+        pending = pending[32:]
+        tunnel.message(channel, {b"m": b"get_acl_entries", b"list": batch})
+        received = tunnel.expect(channel, b"acl_entries")[b"list"]
+        if len(received) != len(batch):
+            raise ValueError("Peer omitted required ACL entries")
+        for ident, entry in zip(batch, received):
+            if acl_entry_id(entry) != ident or advertised[ident] != entry_digest(entry):
+                raise ValueError("Advanced ACL entry differs from the advertised snapshot")
+            fetched[ident] = entry
+    return fetched
+
+
+def _newer_acl_entry(local, remote):
+    if local is None:
+        return remote
+    if remote is None:
+        return local
+    before, after = local[b"main"], remote[b"main"]
+    if (after[b"time"], after[b"otime"]) > (before[b"time"], before[b"otime"]):
+        return remote
+    if (before[b"time"], before[b"otime"]) > (after[b"time"], after[b"otime"]):
+        return local
+    if local[b"hash"] != remote[b"hash"]:
+        raise ValueError("Advanced ACL update is stale or changes the identity of a grant")
+    return local
+
+
 def reconcile_acl(tunnel, channel, key, get_root, root):
     expected = root[b"acl_hash"]
     if expected == key.acl[b"hash"]:
@@ -150,7 +224,7 @@ def reconcile_acl(tunnel, channel, key, get_root, root):
     if key.user == key.owner:
         # A member can still present its previous ACL when the owner dials it.
         # Send only the owner-signed entries that member is missing.
-        updates = [{b"main": entry[b"main"], b"signature": entry[b"signature"]}
+        updates = [_acl_wire_entry(entry)
                    for ident, entry in local.items() if entry[b"hash"] != advertised.get(ident)]
         if not updates:
             raise ValueError("Peer advertises an inconsistent advanced ACL")
@@ -162,25 +236,30 @@ def reconcile_acl(tunnel, channel, key, get_root, root):
         if root[b"acl_hash"] != expected:
             raise ValueError("Peer did not install the owner's advanced ACL")
         return root
-    changed = {ident for ident, digest in advertised.items()
-               if ident not in local or local[ident][b"hash"] != digest}
-    updated = {ident: local[ident] for ident in advertised.keys() - changed}
-    if changed:
-        tunnel.message(channel, {b"m": b"get_acl_entries", b"list": sorted(changed)})
-        for entry in tunnel.expect(channel, b"acl_entries")[b"list"]:
-            ident = acl_entry_id(entry)
-            if ident not in changed or advertised[ident] != entry_digest(entry):
-                raise ValueError("Advanced ACL entry differs from the advertised snapshot")
-            updated[ident] = entry
-            changed.remove(ident)
-        if changed:
-            raise ValueError("Peer omitted required ACL entries")
-    document = acl_document(list(updated.values()))
-    if document[b"hash"] != expected:
-        raise ValueError("Advanced ACL changes during reconciliation")
-    key.accept_acl(document)
+    missing = [ident for ident, digest in advertised.items()
+               if ident not in local or local[ident][b"hash"] != digest]
+    remote_entries = _fetch_acl_entries(tunnel, channel, missing, advertised) if missing else {}
+    merged = dict(local)
+    push = []
+    for ident, remote in remote_entries.items():
+        chosen = _newer_acl_entry(local.get(ident), remote)
+        merged[ident] = chosen
+        if chosen is local.get(ident) and advertised.get(ident) != chosen[b"hash"]:
+            push.append(_acl_wire_entry(chosen))
+    for ident, entry in local.items():
+        if ident not in advertised:
+            push.append(_acl_wire_entry(entry))
+            merged[ident] = entry
+    if push:
+        tunnel.message(channel, {b"m": b"acl_entries", b"list": push})
+        tunnel.expect(channel, b"acl_entries_accepted")
+    document = acl_document(list(merged.values()))
+    if document[b"hash"] != key.acl[b"hash"]:
+        key.accept_acl(document)
     if not key.active(key.user):
+        key.mark_revoked()
         raise EOFError("Local advanced membership is revoked")
+    expected = key.acl[b"hash"]
     tunnel.message(channel, {**get_root, b"acl_hash": expected})
     root = tunnel.expect(channel, b"root")
     if root[b"acl_hash"] != expected:
@@ -328,19 +407,45 @@ class DirectAuthority:
             ident = secrets.token_bytes(8)
             entries[ident] = self.entry(2, {b"id": ident, b"user": user}, start=int(time.time()))
         if role != "write" and active:
-            signatures = [entry[b"sig"] for entry in prior_files if entry[b"main"].get(b"user") == user]
-            for grant in active:
-                ident = grant[b"id"]
-                entries[ident] = self.entry(2, {b"id": ident, b"user": user, b"valid_signatures": signatures},
-                                            previous=grant, state=2, start=int(time.time()))
+            known = {
+                signature
+                for grant in key.write_entries(user) if grant[b"state"] == 2
+                for signature in grant.get(b"valid_signatures", ())
+            }
+            signatures = []
+            seen = set(known)
+            for entry in prior_files:
+                signature = entry[b"sig"]
+                if entry[b"main"].get(b"user") == user and signature not in seen:
+                    seen.add(signature)
+                    signatures.append(signature)
+            from .protocol import MAX_RECORD
+
+            def closed(selected):
+                updated = dict(entries)
+                for grant in active:
+                    ident = grant[b"id"]
+                    updated[ident] = self.entry(
+                        2, {b"id": ident, b"user": user, b"valid_signatures": selected},
+                        previous=grant, state=2, start=int(time.time()),
+                    )
+                return updated
+
+            selected = list(signatures)
+            while True:
+                candidate = closed(selected)
+                document = acl_document(list(candidate.values()))
+                try:
+                    _check_acl_wire_size(document[b"entries"], MAX_RECORD)
+                    return document
+                except ValueError:
+                    if not selected:
+                        raise
+                    selected.pop()
         from .protocol import MAX_RECORD
 
         document = acl_document(list(entries.values()))
-        # A transport ceiling must not prevent the owner from removing access.
-        # This allows a local, signed reduction only; wire limits still apply.
-        reduces_permissions = identity is None and (role == "revoked" or (role == "read" and active))
-        if not reduces_permissions:
-            _check_acl_wire_size(document[b"entries"], MAX_RECORD)
+        _check_acl_wire_size(document[b"entries"], MAX_RECORD)
         return document
 
 
@@ -550,8 +655,13 @@ def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
         tunnel = Tunnel(SocketWire(sock, timeout=timeout), endpoint, port, invitation.secret, peer_id,
                         share=sha(invitation.secret), verbose=False)
         channel = tunnel.open()
-        tunnel.message(channel, {b"m": b"get_access", b"version": 0x03010003, b"tunnel_revocation": 1,
-                                 b"identity": {b"name": identity.name, b"public_keys": identity.public_keys()}})
+        if tunnel.invite_binding is None:
+            raise ValueError("Invitation tunnel binding is unavailable")
+        tunnel.message(channel, {
+            b"m": b"get_access", b"version": 0x03010003, b"tunnel_revocation": 1,
+            b"identity": {b"name": identity.name, b"public_keys": identity.public_keys()},
+            b"proof": sign_invite_proof(identity, invitation.share, sha(invitation.secret), tunnel.invite_binding),
+        })
 
         def reply():
             response = tunnel.record(channel, strict=True)
@@ -561,6 +671,8 @@ def access_connection(invitation, identity, host, port, peer_id, *, timeout=8):
                 raise InvitationDenied("The enrollment request was refused")
             if response.get(b"m") != b"access" or response.get(b"status") not in (b"approved", b"revoked"):
                 raise ValueError("The invitation request was refused")
+            if response.get(b"status") == b"revoked" and b"acl" not in response:
+                return Enrollment(response.get(b"root_cert", b""), response.get(b"access_cert", b""), None)
             return Enrollment.approved(response, invitation, identity)
 
         yield reply

@@ -164,7 +164,7 @@ class PeerHandler(socketserver.BaseRequestHandler):
                 with node.track_socket(connection, timeout=30) as wire:
                     accept_peer(wire, node.get_share, node.peer_id, node.name.encode(),
                                 secure_share=folder.key.share,
-                                reject_revoked=folder.key.revoked or not folder.key.active(connection.advanced_user),
+                                reject_revoked=folder.key.revoked or not folder.key.active(folder.key.user),
                                 **options)
         except (EOFError, OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature) as error:
             log.debug("Closed incoming peer connection: %s", error)
