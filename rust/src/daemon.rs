@@ -3413,10 +3413,29 @@ mod management_io_tests {
             },
         );
         let error = result.err().context("closed peer unexpectedly accepted")?;
-        assert!(error.is::<crate::wire::PeerTransientIo>());
+        assert!(error.is::<crate::wire::PeerTransientIo>(), "{error:#}");
+        let underlying = error
+            .downcast_ref::<io::Error>()
+            .context("closed peer must retain the underlying I/O error")?;
+        // On macOS the kernel may reject setsockopt on a closed socket
+        // before the greeting write. Compare the actual OS error with an
+        // independent, identical socket setup rather than relaxing it.
+        let (mut control, closed) = std::os::unix::net::UnixStream::pair()?;
+        drop(closed);
+        let expected = control
+            .set_write_timeout(Some(crate::wire::IO_TIMEOUT))
+            .and_then(|()| std::io::Write::write_all(&mut control, b"RESSN\0"))
+            .expect_err("control socket has no peer");
+        assert!(
+            expected.kind() == io::ErrorKind::BrokenPipe
+                || (cfg!(target_os = "macos") && expected.raw_os_error() == Some(libc::EINVAL)),
+            "unexpected OS error from control: {expected:?}"
+        );
+        assert_eq!(underlying.kind(), expected.kind(), "{error:#}");
         assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::BrokenPipe
+            underlying.raw_os_error(),
+            expected.raw_os_error(),
+            "{error:#}"
         );
         Ok(())
     }
