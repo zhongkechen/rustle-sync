@@ -2,6 +2,11 @@ name: Verify release source and compatibility
 
 on:
   workflow_call:
+    inputs:
+      platform:
+        description: Distribution platform (linux or macos)
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -21,9 +26,11 @@ jobs:
       - name: Check source alignment and release event
         shell: bash
         env:
+          PLATFORM: ${{ inputs.platform }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
+          case "$PLATFORM" in linux|macos) ;; *) echo "::error::Unknown release platform"; exit 1 ;; esac
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             python packaging/check_release_version.py --tag "$RELEASE_TAG" --ref "$GITHUB_REF" --prerelease "$PRERELEASE"
           else
@@ -33,7 +40,11 @@ jobs:
   test-python:
     needs: versions
     uses: ./.github/workflows/python-ci.yml
+    with:
+      platform: ${{ inputs.platform }}
 
   test-rust:
     needs: versions
     uses: ./.github/workflows/rust-ci.yml
+    with:
+      platform: ${{ inputs.platform }}

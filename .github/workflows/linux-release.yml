@@ -63,6 +63,8 @@ jobs:
   rust-ci:
     if: github.event_name == 'release' && github.event.action == 'published'
     uses: ./.github/workflows/rust-ci.yml
+    with:
+      platform: linux
     permissions:
       contents: read
 

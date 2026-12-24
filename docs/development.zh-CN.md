@@ -356,14 +356,23 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 所有 GitHub Release 统一使用 SemVer 标签：`vX.Y.Z`、`vX.Y.Z-alpha.N`、`vX.Y.Z-beta.N` 或 `vX.Y.Z-rc.N`。`rust/Cargo.toml` 中去掉开头的 `v`，`python/pyproject.toml` 和 `python/rustle_sync/__init__.py` 则使用对应的 PEP 440 版本（例如 `v0.5.0-alpha.1` 分别对应 `0.5.0-alpha.1` 和 `0.5.0a1`）。Beta 映射为 `bN`，候选版映射为 `rcN`。稳定版不得标记为预发布，alpha、beta 和 rc 必须标记为预发布。
 
-公共发布检查会校验这三处源码版本、标签、ref 和 GitHub 预发布标志，然后针对同一发布提交运行现有 Python 与 Rust CI，包括 Rust 格式检查及混合实现端到端测试。任何检查失败都会阻止发布任务；若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。
+公共发布检查会校验这三处源码版本、标签、ref 和 GitHub 预发布标志，然后针对同一发布提交运行现有 Python 与 Rust CI，包括 Rust 格式检查及混合实现端到端测试。各发布工作流明确选择目标平台：
+
+| 发布渠道 | 必须通过的发布检查 |
+| --- | --- |
+| Linux 独立二进制包 | Linux Rust CI，以及 x86_64 和 ARM64 原生打包和冒烟测试 |
+| PyPI 和 crates.io | Linux Python 与 Rust CI，以及包检查或 crate 预发布检查 |
+| GHCR Python 和 Rust 镜像 | Linux Python 与 Rust CI，以及 amd64 和 arm64 原生镜像冒烟测试 |
+| macOS Apple Silicon DMG | macOS Python 实现测试和两个 Rust/Python 混合端到端测试组合（含 Rust 单测），以及 DMG 构建和验证 |
+
+常规 push 和 PR CI 仍运行完整的 Linux 和 macOS 矩阵。检查失败仅阻止依赖该检查的发布渠道；macOS 排队或测试失败不会阻止 Linux 安装包和软件包仓库的发布。若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。发布工作流按标签对应的源码运行，master 上的修改不会追溯改变已有标签的工作流。
 
 | 渠道 | 稳定版 | 预发布版 |
 | --- | --- | --- |
 | PyPI | 发布 | 发布（使用 `pip install --pre rustle-sync` 或指定版本安装） |
 | crates.io | 发布 | 发布（需显式选择预发布版本） |
 | GHCR | 发布带 SemVer 标签的 Python 和 Rust 镜像 | 发布带 SemVer 标签的 Python 和 Rust 镜像 |
-| GitHub Release | 附加经过验证的 macOS Apple Silicon DMG 和校验文件 | 附加经过验证的 macOS Apple Silicon DMG 和校验文件 |
+| GitHub Release | 附加经过验证的 Linux 二进制包、Apple Silicon DMG 和校验文件 | 附加经过验证的 Linux 二进制包、Apple Silicon DMG 和校验文件 |
 
 Alpha 阶段仍以 Linux 上的 Rust 部署为重点；预发布安装包不代表稳定版本兼容承诺。已有的 GHCR master 镜像构建不受发布检查影响。
 
@@ -375,6 +384,6 @@ python3 packaging/check_release_version.py --tag v0.5.0-alpha.1 --ref refs/tags/
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
-安装包预检时，在 **Actions → PyPI → Run workflow** 选择目标分支（完整 CI、构建包、Twine 严格检查、不上传），在 **Actions → Publish to crates.io → Run workflow** 选择目标分支（完整 CI，仅执行 `cargo publish --locked --registry crates-io --dry-run`）。两个工作流的手动运行及普通推送均不会发包。修改发布工作流或版本元数据的 PR 也会检查安装包但不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。原有 PyPI Trusted Publisher 与 crates.io Token 配置不变。注意容器工作流在 master 手动运行并非安装包预检，仍会发布 master 镜像。
+安装包预检时，在 **Actions → PyPI → Run workflow** 选择目标分支（Linux 发布 CI、构建包、Twine 严格检查、不上传），在 **Actions → Publish to crates.io → Run workflow** 选择目标分支（Linux 发布 CI，仅执行 `cargo publish --locked --registry crates-io --dry-run`）。两个工作流的手动运行及普通推送均不会发包。修改发布工作流或版本元数据的 PR 也会检查安装包但不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。原有 PyPI Trusted Publisher 与 crates.io Token 配置不变。注意容器工作流在 master 手动运行并非安装包预检，仍会发布 master 镜像。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)
