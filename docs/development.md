@@ -607,6 +607,24 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
       installation separately, then resume with the other daemon. A historical
       export must leave the live checkpoint and files untouched.
 
+## ADR 0002 transport component checks
+
+The ADR 0002 SRP-to-TLS component derives a PSK only from an exact framed
+exchange with mutual selection. Its tests exercise both enabled modes,
+malformed and unselected exchanges, byte-order changes, and purpose separation.
+The caller must verify both SRP proofs first; this is not live TLS or a daemon
+transport setting, and errors do not authorize a legacy retry.
+
+The disabled startup preflight also requires affirmative provider evidence for
+configuring and inspecting the hybrid group, single-use TLS 1.3 external PSK
+selection and enforcement of DHE and the required suite, disabling resumption
+and early data, mutual TLS, and fragmented byte streams. These facilities must
+be verified for both roles and all applicable routes. Both `prefer` and
+`required` reject absent or incomplete evidence; a provider version or standalone
+probe is not sufficient. The 19 shared preflight cases cover missing/false
+capabilities independently. The preflight is not wired into startup, and no
+provider is marked supported or runtime mode enabled.
+
 ## Release versions and publishing
 
 Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `pypi.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.

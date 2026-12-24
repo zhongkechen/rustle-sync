@@ -24,6 +24,22 @@ from profiles import requires_version
 from sync_scenarios import progress, wait_for, write
 
 
+def replica_file_sizes(root):
+    """Observe published ciphertext, not private replacement files."""
+    sizes = {}
+    try:
+        for path in root.rglob("*"):
+            if path.relative_to(root).parts[0] == ".sync" or path.name.startswith(".rustle-sync-"):
+                continue
+            info = path.stat(follow_symlinks=False)
+            if S_ISREG(info.st_mode):
+                sizes[path] = info.st_size
+    except FileNotFoundError:
+        # A rename between enumeration and stat is not a complete observation.
+        return None
+    return sizes
+
+
 def count_downstream_from(backup_port, *, release=None):
     chunks = []
 
@@ -469,14 +485,12 @@ class RecoveryTests(DaemonTestCase):
         # renamed and its signed record committed. Wait for both, not sizes alone.
         def complete():
             files = committed_replica_files()
-            try:
-                return sorted(files.values()) == encrypted_sizes and all(
-                    S_ISREG((status := (replica.share / name).stat(follow_symlinks=False)).st_mode)
-                    and status.st_size == size
-                    for name, size in files.items()
-                )
-            except FileNotFoundError:
+            observed = replica_file_sizes(replica.share)
+            if observed is None:
                 return False
+            published = {path.relative_to(replica.share).as_posix(): size
+                         for path, size in observed.items()}
+            return sorted(files.values()) == encrypted_sizes and published == files
 
         wait_for("all three ciphertext files committed in the replica", 25, complete)
         # Publish a new file while the ciphertext endpoint is stopped.

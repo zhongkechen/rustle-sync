@@ -45,7 +45,7 @@ def encode(value):
 MAX_DECODED_NODES = 256 * 1024
 
 
-def decode_prefix(data, *, max_nodes=MAX_DECODED_NODES):
+def decode_prefix(data, *, max_nodes=MAX_DECODED_NODES, strict_numbers=False):
     nodes = max_nodes
 
     def parse(pos, depth=0):
@@ -58,7 +58,12 @@ def decode_prefix(data, *, max_nodes=MAX_DECODED_NODES):
         tag = data[pos:pos + 1]
         if tag == b"i":
             end = data.index(b"e", pos + 1)
-            return int(data[pos + 1:end]), end + 1
+            token = data[pos + 1:end]
+            value = int(token)
+            if strict_numbers and (token != str(value).encode("ascii")
+                                   or not -(1 << 63) <= value < 1 << 63):
+                raise ValueError("Invalid bencode integer")
+            return value, end + 1
         if tag == b"l":
             items = []
             pos += 1
@@ -78,7 +83,10 @@ def decode_prefix(data, *, max_nodes=MAX_DECODED_NODES):
         if not tag.isdigit():
             raise ValueError("Invalid bencode tag")
         delimiter = data.index(b":", pos, pos + 12)
-        size = int(data[pos:delimiter])
+        token = data[pos:delimiter]
+        size = int(token)
+        if strict_numbers and token != str(size).encode("ascii"):
+            raise ValueError("Invalid bencode byte string length")
         end = delimiter + 1 + size
         if size < 0 or end > len(data):
             raise ValueError("Incomplete bencode byte string")
@@ -87,8 +95,8 @@ def decode_prefix(data, *, max_nodes=MAX_DECODED_NODES):
     return parse(0)
 
 
-def decode(data):
-    value, end = decode_prefix(data)
+def decode(data, *, strict_numbers=False):
+    value, end = decode_prefix(data, strict_numbers=strict_numbers)
     if end != len(data):
         raise ValueError("Trailing bencode bytes")
     return value
