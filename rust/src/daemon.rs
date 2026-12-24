@@ -485,12 +485,62 @@ fn redundant_peer_error(
 
 type ContactKey = (String, String, bool);
 type ContactRevision = (u64, u64, usize, bool, bool);
+type RelayContactKey = (String, PeerId);
 const OUTBOUND_IDLE_WARMUP: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
 struct Contacts {
     active: HashSet<ContactKey>,
     started: HashMap<ContactKey, ContactAttempt>,
+    // A relay reaches a peer ID, not one of its advertised addresses.
+    // Keep its lease and idle/backoff history independent of direct routes.
+    relays: HashMap<RelayContactKey, (bool, ContactAttempt)>,
+}
+
+impl Contacts {
+    fn begin_relay(
+        &mut self,
+        key: &RelayContactKey,
+        now: Instant,
+        revision: ContactRevision,
+    ) -> bool {
+        if self.relays.len() >= 8192 && !self.relays.contains_key(key) {
+            self.relays.retain(|_, (active, attempt)| {
+                *active || now.saturating_duration_since(attempt.started) < Duration::from_secs(600)
+            });
+            if self.relays.len() >= 8192 {
+                return false;
+            }
+        }
+        let (active, attempt) = self
+            .relays
+            .entry(key.clone())
+            .or_insert_with(|| (false, ContactAttempt::new(now)));
+        if *active || attempt.waiting(now) || attempt.idle_waiting(now, revision) {
+            return false;
+        }
+        *active = true;
+        attempt.started = now;
+        true
+    }
+
+    fn finish_relay(
+        &mut self,
+        key: &RelayContactKey,
+        now: Instant,
+        revision: ContactRevision,
+        unchanged: bool,
+        result: &Result<Option<bool>>,
+    ) {
+        if let Some((active, attempt)) = self.relays.get_mut(key) {
+            *active = false;
+            if unchanged && matches!(result, Ok(Some(true))) {
+                attempt.finish_idle(now, revision);
+            } else {
+                attempt.finish(now, matches!(result, Ok(Some(_))));
+            }
+        }
+    }
 }
 
 struct ContactAttempt {
@@ -1283,7 +1333,9 @@ impl Node {
         {
             let mut attempts = self.contacts.lock().unwrap();
             if attempts.started.len() >= 8192 {
-                let Contacts { active, started } = &mut *attempts;
+                let Contacts {
+                    active, started, ..
+                } = &mut *attempts;
                 started.retain(|key, attempt| {
                     state.folders.contains_key(&key.0)
                         && attempt.started.elapsed() < Duration::from_secs(600)
@@ -1553,13 +1605,42 @@ impl Node {
                         )
                 })
         }) {
-            let clients = self.relay_clients.lock().unwrap().clone();
-            for client in clients {
-                if let Ok(stream) = client.connect(remote) {
-                    let tunnel = self.connect_tunnel(stream, &folder, expected, false)?;
-                    return self.sync_session(tunnel, folder, false).map(Some);
-                }
+            // Track the relay fallback once per share and peer, even when
+            // several Tracker addresses or transports reach this branch.
+            // Do not prevent the independent direct connection attempts.
+            let key = (hex::encode(&folder.key.share), remote);
+            let revision = self.contact_revision(&folder);
+            if !self
+                .contacts
+                .lock()
+                .unwrap()
+                .begin_relay(&key, Instant::now(), revision)
+            {
+                // A deferred relay is not a failed direct route. Reconsider
+                // it on the normal tick so a changed revision can wake it.
+                return Ok(Some(false));
             }
+            let result = (|| {
+                let clients = self.relay_clients.lock().unwrap().clone();
+                for client in clients {
+                    if let Ok(stream) = client.connect(remote) {
+                        let tunnel = self.connect_tunnel(stream, &folder, expected, false)?;
+                        return self
+                            .sync_session(tunnel, Arc::clone(&folder), false)
+                            .map(Some);
+                    }
+                }
+                Ok(None)
+            })();
+            let unchanged = self.contact_revision(&folder) == revision;
+            self.contacts.lock().unwrap().finish_relay(
+                &key,
+                Instant::now(),
+                revision,
+                unchanged,
+                &result,
+            );
+            return result;
         }
         if expected.is_none() && !active {
             let id = hex::encode(&folder.key.share);
@@ -3503,6 +3584,38 @@ mod management_io_tests {
         let now = now + Duration::from_secs(3);
         attempt.finish_idle(now, changed);
         assert!(attempt.idle_waiting(now, changed));
+    }
+
+    #[test]
+    fn relay_fallback_lease_and_idle_history_are_shared_by_peer_not_route() {
+        let mut contacts = Contacts::default();
+        let key = ("share".to_owned(), [1; 20]);
+        let other_peer = ("share".to_owned(), [2; 20]);
+        let other_share = ("other".to_owned(), [1; 20]);
+        let now = Instant::now();
+        let revision = (1, 2, 3, true, true);
+        let changed = (1, 3, 3, true, true);
+        assert!(contacts.begin_relay(&key, now, revision));
+        // A second advertised endpoint of the same peer cannot initiate
+        // another relay, but a different authenticated peer/share may.
+        assert!(!contacts.begin_relay(&key, now, revision));
+        assert!(contacts.begin_relay(&other_peer, now, revision));
+        assert!(contacts.begin_relay(&other_share, now, revision));
+        contacts.finish_relay(&key, now, revision, true, &Ok(Some(true)));
+        let now = now + OUTBOUND_IDLE_WARMUP;
+        assert!(contacts.begin_relay(&key, now, revision));
+        contacts.finish_relay(&key, now, revision, true, &Ok(Some(true)));
+        assert!(!contacts.begin_relay(&key, now + Duration::from_secs(5), revision));
+        assert!(contacts.begin_relay(&key, now + Duration::from_secs(5), changed));
+        contacts.finish_relay(
+            &key,
+            now + Duration::from_secs(5),
+            changed,
+            false,
+            &Ok(None),
+        );
+        assert!(!contacts.begin_relay(&key, now + Duration::from_secs(6), changed));
+        assert!(contacts.begin_relay(&key, now + Duration::from_secs(7), changed));
     }
 
     #[test]
