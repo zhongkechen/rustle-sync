@@ -30,13 +30,17 @@ def progress(message):
         print(f"[e2e +{time.monotonic() - start:.3f}s] {message}", file=sys.stderr, flush=True)
 
 
+class WaitTimeout(RuntimeError):
+    """A readiness predicate did not become true within its deadline."""
+
+
 def wait_for(description, timeout, check):
     timeout = wait_limit(timeout)
     progress(f"WAIT {description} (timeout={timeout}s)")
     deadline = time.monotonic() + timeout
     while not check():
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Timed out waiting for {description}")
+            raise WaitTimeout(f"Timed out waiting for {description}")
         time.sleep(0.1)
     progress(f"READY {description}")
 

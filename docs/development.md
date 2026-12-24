@@ -13,6 +13,15 @@ python3 -m pip install -e ./python
 cargo build --locked --manifest-path rust/Cargo.toml
 ```
 
+For a local macOS installer build on an Apple Silicon Mac, install OpenSSL 3 and run the packaging script from the repository root:
+
+```sh
+brew install openssl@3
+bash packaging/macos/build-dmg.sh
+```
+
+The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [Quick Start](../README.md#installation).
+
 Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
 | Area | Source |
@@ -61,11 +70,17 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
-The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. This does not change wire or disk path encoding. The current Rust selection persistence still rejects non-UTF-8 paths; management listing and lookup do not imply support for selecting those files.
+The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. The display encoding does not change wire paths. Both daemons persist selections and exclusions as lowercase hex of the full relative local path bytes in the v1 folder configuration (ADR 0001), separate from the display string. The required credential-family `format` field distinguishes new records from pre-release records whose lists held ordinary filesystem strings. After validating existing registrations, daemons upgrade unformatted lists without guessing whether a literal filename is hex. For earlier Python volumes with surrogate-escaped invalid UTF-8 selections, first start and stop the updated Python daemon before handing the volume to Rust, because old JSON may contain isolated surrogates. Do not open an upgraded volume with an older development build. The regression exercises raw-byte and valid Unicode names together, selective download, local eviction, exact stored byte paths and restart. The actual-peer regression exercises UTF-8 Unicode and literal hex-looking names; the [Resilio filename encoding contract](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) specifies UTF-8. Independent Python daemon subprocess fixtures exercise all raw-byte names together for target-side selection, eviction and restart, plus target-to-fixture publication of the exact bytes. The protocol fixtures are reported separately from actual-peer interoperability.
+
+Standard folder registration and preference updates use the same REST preference parser: JSON booleans for flags and an integer from 0 to 4 for `transferpriority`. The canonical discovery fields `searchlan`, `searchdht`, `usetracker`, and `relay` take precedence over their aliases `search_lan`, `use_dht`, `use_tracker`, and `use_relay_server`. An initially paused share must not scan or synchronize before it is resumed. The management regression checks invalid registration, preference precedence, persistence after restart, and exact delivery only after resume.
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 An open state channel answers file, node and availability queries from the tree advertised by its latest `get_root`. An interleaved channel can advertise a newer snapshot. The daemon regression opens both channels on one tunnel, changes the share between requests and verifies each signed tree against its own advertised root.
+
+Selective-sync availability uses the v4 nonempty live-file state byte `08` for intentionally unselected content without advertised pieces, `02` for wanted content awaiting pieces, and `01` for complete content. Selection and eviction change the availability digest without changing the signed manifest root; a restarted node reconstructs the same state from persisted selection. A reader interpreting `08` treats it as zero available pieces, not a deleted file. The wire lifecycle regression verifies these distinctions, signature preservation, omitted bitlists for matching digests, and actual selected-file transfer and local-only eviction.
+
+For read-only selective peers with an identical signed root, availability-only offers may be declined. A completed advertisement records only the observed root, remote availability digest, and exact local availability digest; it does not assert delivery. Unchanged polls skip the manifest only while locally selected files are complete. Changed availability, a different signed root, or missing/selected local data still triggers reconciliation. After a cached advertisement, the initiator briefly keeps the tunnel open for the other peer to initiate its own pull, including when only one side knows the other address. The inactive wait is two seconds, bounded by the existing operation deadline; ordinary non-advertising idle polls do not wait. Transient peer socket and redundant known-route connection failures remain in endpoint/verbose diagnostics while another peer has successfully reconciled the same share within a bounded health window. This window covers three maximum idle polls plus the socket timeout (51 seconds), or the operation timeout while an authenticated session is active (216 seconds). Discovery alone does not establish health. Expired evidence cannot suppress a continuing outage; local filesystem and protocol errors retain their normal handling.
 
 The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
 
@@ -92,6 +107,14 @@ Run E2E tests without `-O` or `PYTHONOPTIMIZE`. The runner refuses optimized tes
 python3 e2e/run.py --list
 python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
+
+The shared black-box runner and its adapters do not import the daemon
+implementation. Directory-query, interleaved state-channel and selective
+availability wire probes run in isolated Python child processes; the runner
+still manages the real target daemon and observes its files and public API.
+The selective availability probe also uses the configured assisting peer.
+Install `./python` for these protocol fixtures even when testing the Rust target.
+Fixture failures fail the selected case and are not filtered.
 
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
@@ -123,6 +146,25 @@ On Linux, `test_lan_discovery_syncs_without_known_hosts` uses IPv4 broadcast
 uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
+
+Ordinary-share outbound contacts keep the normal polling cadence until
+authenticated, unchanged reconciliations have remained quiet for at least six
+seconds. The per-contact idle delay then grows to 6 and 12 seconds. A single
+unchanged snapshot during a publication burst is not sufficient. Changed
+local index/selection, configuration, a peer state notification or a non-idle
+reconciliation resets the quiet period; failure backoff remains independent.
+Incoming sessions keep their adaptive polling, checking local revision and
+notification hints at most every 500 ms.
+With no open tunnel, a remote-only change without a notification must wait
+for the next bounded poll (up to 12 seconds plus scheduling/transport delay).
+Recent direct-route observations remain valid across this intentional idle
+interval so that direct-to-relay churn is not introduced. This route grace is
+separate from the existing five-second roster recent-contact window; idle
+peers can appear offline between authenticated polls. The shared idle
+transport tests measure completed direct and outbound relay tunnels over 25
+seconds, verify actual delivery after local/remote edits, and keep the original
+relay-to-direct upgrade regression. Advanced and internal service shares
+retain their normal polling policy.
 
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
@@ -212,9 +254,10 @@ The **Summary** tab of each Python or Rust CI run shows this table for each E2E 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. When supplied,
-`--timeout` overrides each readiness or sync polling wait across the catalog
-and workflows, and `--quiet-time` overrides how long they observe an unwanted
-transfer. With neither flag, catalog cases default to 60 and 5 seconds and
+`--timeout` sets the catalog readiness or sync polling wait and sets a minimum
+for workflow waits, leaving larger case-specific budgets intact.
+`--quiet-time` overrides how long they observe an unwanted transfer.
+With neither flag, catalog cases default to 60 and 5 seconds and
 workflows keep their case-specific defaults. These switches do not change
 protocol timers, socket I/O limits, subprocess limits, or the overall CI job
 deadline. All browser cases use the same Chromium or Google Chrome discovery
@@ -225,6 +268,35 @@ for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
 Only run trusted clients and adapters.
+
+### Directory and manifest query bounds
+
+Both backends accept at most 1,000 paths in each `get_nodes` or `get_files`
+request. Directory queries require at least one unique path, and an integral
+`from` offset from 0 through 1,048,576 inclusive. A response contains at most
+1,000 children across all requested paths; empty or exhausted paths consume no
+child slots. Every unfinished nonempty path advances at least one child; use
+its own returned `offset`, actual child count and `more` to continue.
+Manifest responses contain up to 256 entries; consume `get_files_next` until
+`more` is zero before starting another request. An empty manifest query
+returns no entries. The Python listing client batches wider path sets into
+1,000-path requests and shares one snapshot budget across all batches; the Rust
+client requests the entire snapshot using one root path. These are Rustle
+limits, not assumptions about third-party peer limits.
+
+For standard-share daemon reconciliation with an existing local tree and a
+different remote root, both clients walk verified `get_nodes` summaries,
+reuse matching local signed subtrees and request only differing prefixes.
+A changed directory's own record requires one recursive subtree query.
+The reconstructed snapshot excludes local-only paths and must reproduce the
+remote root before any installation. Since the Merkle digest excludes piece
+availability, a digest-checked `get_have_pieces` bitlist supplies the remote
+counts (including partial counts); it must agree with fetched records.
+If a peer omits this summary, advertises inconsistent data, or exceeds the
+128-page directory-walk budget, a new state channel uses the ordinary
+full-snapshot path and verifies its root and signatures. Empty initial
+syncs, advanced shares, and strict CLI snapshots still use full pulls.
+No wire extension or persisted index change is required.
 
 ### Advanced-share denial interoperability
 
@@ -433,6 +505,13 @@ own output is valid.
 The sync cases change `.sync/IgnoreList` while the daemon is running and check that remote changes and deletions leave ignored local files intact. Ordinary updates and deletions must still arrive.
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
+
+Both daemons use SQLite WAL with `synchronous=FULL` for the local state database.
+The daemon keeps a connection open while it holds the exclusive volume lock,
+so each durable commit does not require an immediate checkpoint.
+Keep the database on a filesystem supporting SQLite local shared-memory locks;
+copy the entire stopped storage volume, including any recovery sidecars, not just
+the main SQLite file. Do not copy a running database file directly.
 
 The daemon writes staged data at its final offsets in the receiving share's `.sync/<uppercase path SHA-1>.!sync` file. Hash each raw relative path component followed by a NUL, including the last component. The sparse file has no header; Rustle SQLite holds the signed metadata and durable prefix lengths. The older development-only `storage/pieces/` and `.sync/Parts/` layouts are not read. Downloads with bytes only in those old caches must fetch those bytes again; already installed files are unaffected. Final installation assembles and verifies a temporary file in the destination's own parent directory, then replaces the destination atomically.
 

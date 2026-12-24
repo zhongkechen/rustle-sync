@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from dataclasses import replace
 import hashlib
+import json
 from io import StringIO
 from ipaddress import IPv4Address
 import os
@@ -23,7 +24,8 @@ from rustle_sync.__main__ import main as cli_main
 from rustle_sync.filedata import FileSource
 from rustle_sync import lan
 from rustle_sync.index import Folder
-from rustle_sync.peer import PeerSession, reconcile
+from rustle_sync.manifest import availability_counts
+from rustle_sync.peer import PeerSession, incremental_remote_tree, reconcile
 from rustle_sync.pieces import PieceCache, SourceMetadataMismatch, staged_path, validate_metadata
 from rustle_sync.protocol import SocketWire, StandardKey, SubstreamClosed, open_state
 from rustle_sync.protocol import StreamCipher, Tunnel, Wire, load_or_create_peer_id
@@ -149,6 +151,159 @@ def make_tunnel_pair():
 
 
 class SelectiveReconcileTests(unittest.TestCase):
+    def test_idle_contact_backoff_resets_for_local_selection_or_peer_notification(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            root = work / "share"
+            root.mkdir()
+            store = Store(work / "state")
+            stack.callback(store.close)
+            key = StandardKey(StandardKey.generate(version=2).read_key)
+            config = FolderConfig("1", key.key.decode(), "share", str(root), selective=True)
+            store.put_folder(config)
+            folder = Folder(config, store, PEER, key=key)
+            revision = folder.sync_revision
+            for endpoint in ("127.0.0.1:1234", "utp:127.0.0.1:1234", "relay:peer"):
+                folder.finish_contact(endpoint, True, revision, 0)
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 0))
+                folder.finish_contact(endpoint, True, revision, 3)
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 3))
+                folder.finish_contact(endpoint, True, revision, 6)
+                self.assertTrue(folder.idle_contact_waiting(endpoint, 11))
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 12))
+                folder.finish_contact(endpoint, True, revision, 12)
+                self.assertTrue(folder.idle_contact_waiting(endpoint, 23))
+                self.assertFalse(folder.idle_contact_waiting(endpoint, 24))
+            folder.configure(replace(config, selected=("wanted",)))
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 13))
+            revision = folder.sync_revision
+            folder.finish_contact("relay:peer", True, revision, 13)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 13))
+            folder.notify_sync()
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 16))
+            folder.finish_contact("relay:peer", True, revision, 16)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 16))
+            revision = folder.sync_revision
+            folder.finish_contact("relay:peer", True, revision, 16)
+            folder.finish_contact("relay:peer", True, revision, 19)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 19))
+            folder.finish_contact("relay:peer", True, revision, 22)
+            self.assertTrue(folder.idle_contact_waiting("relay:peer", 22))
+            folder.finish_contact("relay:peer", False, revision, 23)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 23))
+            folder.finish_contact("relay:peer", True, revision, 24)
+            self.assertFalse(folder.idle_contact_waiting("relay:peer", 24))
+
+    def test_incremental_manifest_reconstructs_remote_only_paths_and_piece_counts(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            root = work / "owner"
+            root.mkdir()
+            key = StandardKey(WRITE_KEY)
+            store = Store(work / "state")
+            stack.callback(store.close)
+            config = FolderConfig("1", key.key.decode(), "owner", str(root))
+            store.put_folder(config)
+            owner = Folder(config, store, PEER, key=key)
+            (root / "wide").mkdir()
+            (root / "nested").mkdir()
+            for n in range(1024):
+                (root / "wide" / f"old-{n:04d}").touch()
+            (root / "nested" / "modified").write_bytes(b"old content")
+            (root / "nested" / "deleted").write_bytes(b"delete this")
+            (root / "unselected").write_bytes(b"another file")
+            owner.scan()
+            original = owner.tree()
+            # A local-only, valid signed version must not be mistaken for
+            # a remote entry. Retain the remote have count, not our own.
+            only, _ = signed_file(b"", name=b"local-only")
+            entries = dict(original.entries)
+            entries[(b"local-only",)] = only
+            selected = (b"unselected",)
+            entries[selected] = {**entries[selected], b"have": 0}
+            local = Tree(entries)
+
+            # First change a nested leaf without changing directory metadata.
+            (root / "nested" / "modified").write_bytes(b"new content, different size")
+            owner.scan()
+            changed = owner.tree()
+
+            def fetch(local, expected, tamper=False):
+                requests = []
+
+                class ObservedSession(PeerSession):
+                    def state(self, channel_id, channel, message, record_size):
+                        kind = message.get(b"m")
+                        if kind == b"get_files":
+                            requests.extend(message[b"paths"])
+                        if kind == b"get_nodes" and tamper:
+                            name = message[b"paths"][0]
+                            self.tunnel.message(channel_id, {b"m": b"nodes", b"nodes": {
+                                name: {b"offset": 0, b"children": {b"forged": bytes(20)},
+                                       b"file": bytes(20), b"more": 0},
+                            }})
+                            return
+                        return super().state(channel_id, channel, message, record_size)
+
+                client, server = socket.socketpair()
+
+                def respond():
+                    with server:
+                        tunnel = Tunnel.accept(SocketWire(server, timeout=3), lambda _: key, PEER)
+                        with ObservedSession(tunnel, owner, b"owner", incoming=True) as session:
+                            try:
+                                while True:
+                                    session.receive()
+                            except EOFError:
+                                pass
+
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    done = executor.submit(respond)
+                    with client:
+                        tunnel = Tunnel(SocketWire(client, timeout=3), IPv4Address("127.0.0.1"),
+                                        38380, StandardKey(key.read_key), peer_id=REMOTE_PEER, verbose=False)
+                        with PeerSession(tunnel, owner, b"client", incoming=False):
+                            channel, verifier, advertised = open_state(tunnel, PUBLIC.public_bytes_raw(),
+                                                                        key.password, local.root)
+                            self.assertEqual(advertised, expected.root)
+                            if tamper:
+                                with self.assertRaisesRegex(ValueError, "directory hashes"):
+                                    incremental_remote_tree(tunnel, channel, verifier, advertised, local)
+                            else:
+                                rebuilt = incremental_remote_tree(tunnel, channel, verifier, advertised, local)
+                                self.assertEqual(rebuilt.root, expected.root)
+                                self.assertEqual(rebuilt.entries, expected.entries)
+                    done.result(timeout=5)
+                return requests
+
+            self.assertEqual(fetch(local, changed), [b"/nested/modified//"])
+            self.assertEqual(fetch(local, changed, tamper=True), [])
+            (root / "nested" / "deleted").unlink()
+            (root / "nested" / "added").write_bytes(b"added")
+            owner.scan()
+            updated = owner.tree()
+            paths = fetch(changed, updated)
+            self.assertTrue(paths)
+            self.assertTrue(all(path.startswith(b"/nested/") for path in paths))
+            self.assertNotIn(b"/wide//", paths)
+            self.assertEqual(updated.entries[(b"nested", b"deleted")][b"main"][b"state"], 2)
+
+    def test_availability_v4_counts_shared_vectors(self):
+        vectors = json.loads((Path(__file__).resolve().parents[2] / "resources" /
+                              "test-vectors" / "availability-v4.json").read_text())
+        for vector in vectors:
+            with self.subTest(vector=vector["name"]):
+                entries = {(b"file",): {b"main": {
+                    field.encode(): vector[field] for field in ("state", "type", "npieces")
+                }}}
+                bits = bytes.fromhex(vector["bitlist"])
+                if vector["have"] is None:
+                    with self.assertRaises(ValueError):
+                        list(availability_counts(entries, bits))
+                else:
+                    self.assertEqual(list(availability_counts(entries, bits)),
+                                     [((b"file",), vector["have"])])
+
     def test_selective_idle_checks_selected_ranges_and_reuses_snapshot_availability(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)
@@ -178,6 +333,167 @@ class SelectiveReconcileTests(unittest.TestCase):
             folder.configure(replace(config, selected=("selected", "selected/missing"), excluded=("selected",)))
             self.assertFalse(folder.selective_idle(tree))
 
+    def test_transient_peer_alert_requires_recent_other_reconciliation(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            key = StandardKey(StandardKey.generate(version=2).read_key)
+            root = work / "share"
+            root.mkdir()
+            store = Store(work / "state")
+            stack.callback(store.close)
+            config = FolderConfig("1", key.key.decode(), "share", str(root))
+            store.put_folder(config)
+            folder = Folder(config, store, PEER, key=key)
+            a, b = socket.socketpair()
+            b.close()
+            with a, self.assertRaises(BrokenPipeError) as raised:
+                SocketWire(a).write(b"peer closed")
+            error = raised.exception
+            error.reconcile_peer_id = REMOTE_PEER
+            self.assertFalse(folder.redundant_peer_error(error))
+            with patch("rustle_sync.index.time.monotonic", return_value=0):
+                folder.peer_reconciled(REMOTE_PEER)
+                self.assertFalse(folder.redundant_peer_error(error))
+                folder.peer_reconciled(b"Q" * 20)
+            with patch("rustle_sync.index.time.monotonic", return_value=31):
+                self.assertTrue(folder.redundant_peer_error(error))
+            other = b"Q" * 20
+            from rustle_sync.index import MAX_IDLE_SECONDS
+            from rustle_sync.protocol import IO_TIMEOUT, OPERATION_TIMEOUT
+            with patch("rustle_sync.index.time.monotonic", return_value=3 * MAX_IDLE_SECONDS + IO_TIMEOUT):
+                self.assertFalse(folder.redundant_peer_error(error))
+                folder.peer_session_started(other)
+                self.assertTrue(folder.redundant_peer_error(error))
+                folder.peer_session_finished(other)
+                self.assertFalse(folder.redundant_peer_error(error))
+                folder.peer_session_started(other)
+            with patch("rustle_sync.index.time.monotonic", return_value=3 * MAX_IDLE_SECONDS + OPERATION_TIMEOUT):
+                self.assertFalse(folder.redundant_peer_error(error))
+                folder.peer_session_finished(other)
+                folder.peer_reconciled(other)
+                self.assertTrue(folder.redundant_peer_error(error))
+                # The pre-authentication route can report a typed socket
+                # failure, but the failed peer itself is not alternate health.
+                del error.reconcile_peer_id
+                self.assertTrue(folder.redundant_peer_error(error, REMOTE_PEER))
+                self.assertFalse(folder.redundant_peer_error(error, other))
+                local = BlockingIOError("local file unavailable")
+                local.reconcile_peer_id = REMOTE_PEER
+                self.assertFalse(folder.redundant_peer_error(local))
+                self.assertFalse(folder.redundant_peer_error(ValueError("bad signature")))
+
+    def test_selective_seed_declined_offer_settles_and_remains_pullable(self):
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            work = Path(temp)
+            owner_key = StandardKey.generate(version=2)
+            read_key = StandardKey(owner_key.read_key)
+
+            def make(name, key, peer_id, selective=False):
+                root = work / name
+                root.mkdir()
+                store = Store(work / (name + "-state"))
+                stack.callback(store.close)
+                config = FolderConfig("1", key.key.decode(), name, str(root), selective=selective)
+                store.put_folder(config)
+                return root, Folder(config, store, peer_id, key=key)
+
+            source, owner = make("owner", owner_key, b"O" * 20)
+            seed_path, seed = make("seed", read_key, PEER, selective=True)
+            dest, receiver = make("receiver", read_key, REMOTE_PEER, selective=True)
+            data = b"read-only selective source still serves explicit pulls"
+            (source / "live.txt").write_bytes(data)
+            for i in range(12):
+                (source / f"old-{i}").write_bytes(b"tombstone")
+            owner.scan()
+            for i in range(12):
+                (source / f"old-{i}").unlink()
+            owner.scan()
+
+            def round_trip(local, remote):
+                requests = []
+
+                class ObservedSession(PeerSession):
+                    def state(self, channel_id, channel, message, record_size):
+                        kind = message.get(b"m")
+                        if kind in (b"get_files", b"get_have_pieces", b"files"):
+                            requests.append(kind)
+                        return super().state(channel_id, channel, message, record_size)
+
+                client, server = socket.socketpair()
+
+                def respond():
+                    with server:
+                        tunnel = Tunnel.accept(SocketWire(server, timeout=5),
+                                               lambda _: remote.key, remote.peer_id)
+                        with ObservedSession(tunnel, remote, b"source", incoming=True) as session:
+                            try:
+                                while True:
+                                    session.receive()
+                                    session.apply_offers()
+                            except EOFError:
+                                pass
+
+                local.scan()
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    done = executor.submit(respond)
+                    with client:
+                        tunnel = Tunnel(SocketWire(client, timeout=5), IPv4Address("127.0.0.1"),
+                                        38380, local.key, peer_id=local.peer_id, verbose=False)
+                        with PeerSession(tunnel, local, b"destination", incoming=False) as session:
+                            reconcile(session)
+                    done.result(timeout=10)
+                return requests
+
+            round_trip(seed, owner)
+            round_trip(receiver, owner)
+            seed.configure(replace(seed.config, selected=("live.txt",)))
+            round_trip(seed, owner)
+            self.assertEqual((seed_path / "live.txt").read_bytes(), data)
+            self.assertFalse((dest / "live.txt").exists())
+            root = seed.tree().root
+            self.assertEqual(root, receiver.tree().root)
+            self.assertNotEqual(seed.tree().availability()[0], receiver.tree().availability()[0])
+            first = round_trip(seed, receiver)
+            self.assertIn(b"get_files", first)
+            self.assertIn(b"files", first)
+            for _ in range(2):
+                self.assertEqual(round_trip(seed, receiver), [b"get_have_pieces"])
+            self.assertFalse((dest / "live.txt").exists())
+
+            self.assertIn(b"get_files", round_trip(receiver, seed))
+            self.assertEqual(round_trip(receiver, seed), [b"get_have_pieces"])
+
+            # Selection changes availability (08 -> 02) before any pieces
+            # arrive. Receiver must still pull from the same seed.
+            before, bits = receiver.tree().availability()
+            self.assertEqual(bits[0], 8)
+            receiver.configure(replace(receiver.config, selected=("live.txt",)))
+            waiting, bits = receiver.tree().availability()
+            self.assertEqual(bits[0], 2)
+            self.assertNotEqual(waiting, before)
+            self.assertEqual(receiver.tree().root, root)
+            self.assertIn(b"get_files", round_trip(receiver, seed))
+            self.assertEqual((dest / "live.txt").read_bytes(), data)
+            self.assertNotEqual(receiver.tree().availability()[0], before)
+            self.assertEqual(round_trip(seed, receiver), [b"get_have_pieces"])
+
+            # The remote's changed availability invalidates the settled tuple
+            # even though the signed manifest root is unchanged.
+            receiver.configure(replace(receiver.config, selected=()))
+            (dest / "live.txt").unlink()
+            receiver.scan()
+            self.assertEqual(receiver.tree().root, root)
+            self.assertIn(b"get_files", round_trip(seed, receiver))
+            self.assertEqual(round_trip(seed, receiver), [b"get_have_pieces"])
+            self.assertFalse((dest / "live.txt").exists())
+
+            # A new signed root also invalidates the hint.
+            (source / "new.txt").write_bytes(b"owner's new version")
+            owner.scan()
+            round_trip(receiver, owner)
+            self.assertIn(b"get_files", round_trip(seed, receiver))
+            self.assertEqual(seed.tree().root, owner.tree().root)
+
     def test_idle_same_root_reuses_remote_availability_across_connections(self):
         with TemporaryDirectory() as temp, ExitStack() as stack:
             work = Path(temp)
@@ -206,14 +522,24 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertTrue(any(entry[b"main"][b"state"] == 2 for entry in full.entries.values()))
             remote_hash, _ = full.availability()
 
-            def round_trip(owner_id=PEER, *, uploader=None):
+            last_paths = []
+
+            def round_trip(owner_id=PEER, *, uploader=None, omit_bitlist=False):
                 requests = []
+                last_paths.clear()
 
                 class ObservedSession(PeerSession):
                     def state(self, channel_id, channel, message, record_size):
                         kind = message.get(b"m")
                         if kind in (b"get_files", b"get_have_pieces"):
                             requests.append((kind, message.get(b"prev_hash")))
+                        if kind == b"get_files":
+                            last_paths.extend(message[b"paths"])
+                        if kind == b"get_have_pieces" and omit_bitlist:
+                            digest, _ = channel.tree.availability()
+                            self.tunnel.message(channel_id, {b"m": b"have_pieces", b"hash": digest,
+                                                             b"prev_hash": message[b"prev_hash"]})
+                            return
                         return super().state(channel_id, channel, message, record_size)
 
                 client, server = socket.socketpair()
@@ -254,7 +580,9 @@ class SelectiveReconcileTests(unittest.TestCase):
             # the settled checkpoint. The next request carries the new hash.
             paused_hash, _ = owner.tree(allow_upload=False).availability()
             self.assertNotEqual(remote_hash, paused_hash)
-            self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", remote_hash)])
+            self.assertEqual(round_trip(uploader=Mock(limit=0)),
+                             [(b"get_have_pieces", remote_hash), (b"get_files", None)])
+            self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", paused_hash)])
             self.assertEqual(round_trip(), [(b"get_have_pieces", paused_hash), (b"get_files", None)])
 
             # Selection changes demand, even though neither the root nor the
@@ -265,7 +593,17 @@ class SelectiveReconcileTests(unittest.TestCase):
 
             (source / "new.txt").write_bytes(b"new signed manifest")
             owner.scan()
-            self.assertEqual(round_trip(), [(b"get_files", None)])
+            self.assertEqual(round_trip(), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            self.assertEqual(last_paths, [b"/new.txt//"])
+            self.assertEqual(receiver.tree().root, owner.tree().root)
+
+            # An older peer may omit availability bits. The fallback must
+            # open a fresh state channel and pull the complete signed snapshot.
+            (source / "compat.txt").write_bytes(b"fallback")
+            owner.scan()
+            self.assertEqual(round_trip(omit_bitlist=True),
+                             [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            self.assertEqual(set(last_paths), {b"/compat.txt//", b"/new.txt//", b"/live.txt//", b"/old.txt//"})
             self.assertEqual(receiver.tree().root, owner.tree().root)
 
 
@@ -955,6 +1293,23 @@ class PeerIdAndCliTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.folder = Path(stack.enter_context(TemporaryDirectory()))
+
+    def test_cli_list_names_escape_without_collapsing_bytes(self):
+        from rustle_sync.__main__ import _quoted_name
+
+        for raw, expected in (
+            (b"note.txt", "'note.txt'"),
+            (b"a'b\t", "\"a'b\\t\""),
+            (b"a'b\"c\n\\\x7f", "'a\\'b\"c\\n\\\\\\x7f'"),
+            (b"a-\xfe", r"'a-\udcfe'"),
+            (b"a-\xff", r"'a-\udcff'"),
+            ("a-\ufffd".encode("utf-8"), "'a-�'"),
+            ("文😀".encode("utf-8"), "'文😀'"),
+            (b"\xf0\x9f", r"'\udcf0\udc9f'"),
+            ("a\u2028b\u202e".encode("utf-8"), r"'a\u2028b\u202e'"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(_quoted_name(os.fsdecode(raw)), expected)
 
     def test_peer_id_generation_replaces_entire_first_byte(self):
         from rustle_sync.identity import generate_peer_id

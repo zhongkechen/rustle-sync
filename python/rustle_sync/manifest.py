@@ -7,6 +7,10 @@ from .filesystem import MAX_PATH_DEPTH, safe_name
 
 
 MAX_PAGES = 4096
+FILE_PAGE = 256
+MAX_QUERY_PATHS = 1000
+MAX_NODE_CHILDREN = 1000
+MAX_NODE_OFFSET = FILE_PAGE * MAX_PAGES
 # Independent of the sender's preferred page size; shared across one pull.
 MAX_MANIFEST_ENTRIES = 2_097_152
 MAX_MANIFEST_BYTES = 256 * 1024 * 1024
@@ -69,20 +73,133 @@ def node_children(tunnel, channel, path, expected_hash, *, hash_fn=sha, digest_s
 
 def manifest_entries(tunnel, channel, names, *, budget=None):
     budget = ManifestBudget() if budget is None else budget
-    tunnel.message(channel, {b"m": b"get_files", b"paths": [b"/" + name + b"//" for name in names]})
-    for page in range(MAX_PAGES):
-        manifest = tunnel.expect(channel, b"files")
-        files = manifest[b"files"]
-        more = manifest.get(b"more", 0)
-        if not isinstance(files, list) or not isinstance(more, int) or more < 0:
-            raise ValueError("Invalid manifest page")
-        if more and (not files or page + 1 == MAX_PAGES):
-            raise ValueError("Manifest pagination did not complete")
-        budget.add_page(manifest, files)
-        yield from files
+    # Keep every request within the common wire limit, including CLI listing
+    # of shares with more than 1,000 top-level paths. Finish each cursor
+    # before opening the next batch and keep the snapshot budget shared.
+    for start in range(0, len(names), MAX_QUERY_PATHS):
+        paths = [b"/" + name + b"//" for name in names[start:start + MAX_QUERY_PATHS]]
+        tunnel.message(channel, {b"m": b"get_files", b"paths": paths})
+        for page in range(MAX_PAGES):
+            manifest = tunnel.expect(channel, b"files")
+            files = manifest[b"files"]
+            more = manifest.get(b"more", 0)
+            if not isinstance(files, list) or not isinstance(more, int) or more < 0:
+                raise ValueError("Invalid manifest page")
+            if more and (not files or page + 1 == MAX_PAGES):
+                raise ValueError("Manifest pagination did not complete")
+            budget.add_page(manifest, files)
+            yield from files
+            if not more:
+                break
+            tunnel.message(channel, {b"m": b"get_files_next"})
+
+
+# A delta is an optimization, not an alternative source of truth. Bound
+# requests across the entire walk so widespread changes fall back to a full
+# snapshot rather than issuing thousands of small sequential requests.
+MAX_DIFF_NODE_PAGES = 128
+
+
+class DiffBudget:
+    def __init__(self):
+        self.pages = 0
+        self.children = 0
+        self.size = 0
+
+    def add_node(self, response, count):
+        self.pages += 1
+        self.children += count
+        self.size += len(encode(response))
+        if (self.pages > MAX_DIFF_NODE_PAGES or self.children > MAX_MANIFEST_ENTRIES
+                or self.size > MAX_MANIFEST_BYTES):
+            raise ValueError("Incremental manifest walk exceeds budget")
+
+
+def diff_node(tunnel, channel, path, expected, budget, *, hash_fn=sha, digest_size=20):
+    """Authenticate one directory page sequence against its parent digest."""
+    if len(path) > MAX_PATH_DEPTH or len(expected) != digest_size:
+        raise ValueError("Invalid incremental directory path or digest")
+    key = b"/" + b"/".join(path) + b"/" if path else b"/"
+    empty = bytes(digest_size)
+    children = {}
+    leaf = None
+    while True:
+        if budget.pages >= MAX_DIFF_NODE_PAGES or len(children) > MAX_NODE_OFFSET:
+            raise ValueError("Incremental manifest walk exceeds budget")
+        query = key if not children else {b"path": key, b"from": len(children)}
+        tunnel.message(channel, {b"m": b"get_nodes", b"paths": [query]})
+        response = tunnel.expect(channel, b"nodes")
+        nodes = response[b"nodes"]
+        if set(nodes) != {key}:
+            raise ValueError("Unexpected incremental directory response")
+        node = nodes[key]
+        # A terminal page can omit the remaining-child count. The complete
+        # directory digest below still authenticates the returned children.
+        page, summary, more = node[b"children"], node[b"file"], node.get(b"more", 0)
+        if (not isinstance(page, dict) or node[b"offset"] != len(children)
+                or not isinstance(summary, bytes) or len(summary) != digest_size
+                or (leaf is not None and summary != leaf) or (not path and summary != empty)
+                or not isinstance(more, int) or more < 0
+                or len(page) > MAX_NODE_CHILDREN or children.keys() & page.keys()
+                or (more and not page) or (len(path) == MAX_PATH_DEPTH and page)
+                or any(not safe_name(name) or not isinstance(digest, bytes)
+                       or len(digest) != digest_size for name, digest in page.items())):
+            raise ValueError("Invalid incremental directory page")
+        budget.add_node(response, len(page))
+        leaf = summary
+        children.update(page)
         if not more:
-            return
-        tunnel.message(channel, {b"m": b"get_files_next"})
+            break
+    if children:
+        digest = hash_fn(b"".join(children[name] for name in sorted(children)))
+        if leaf != empty:
+            digest = hash_fn(leaf + digest)
+    else:
+        digest = leaf
+    if digest != expected:
+        raise ValueError("Incremental directory hashes differ from the advertised snapshot")
+    return leaf, children
+
+
+def availability_bits(root, response, *, hash_fn=sha, digest_size=20):
+    bits = response.get(b"bitlist")
+    digest = response.get(b"hash")
+    if (not isinstance(bits, bytes) or not bits or not isinstance(digest, bytes)
+            or len(digest) != digest_size or hash_fn(root + bits) != digest):
+        raise ValueError("Peer did not provide a verifiable availability bitlist")
+    return bits
+
+
+def availability_counts(entries, bits):
+    """Decode the digest-checked availability summary in path order.
+
+    The Merkle digest covers signed main records, not unsigned piece counts.
+    Never copy a local have value to an unchanged remote entry.
+    """
+    offset = 0
+    for path in sorted(entries):
+        main = entries[path][b"main"]
+        count = main.get(b"npieces", 0)
+        if offset >= len(bits) or not isinstance(count, int) or count < 0:
+            raise ValueError("Invalid availability bitlist")
+        flag = bits[offset]
+        offset += 1
+        if flag == 1 and main[b"state"] == 1:
+            have = count
+        elif flag == 2 and (main[b"state"] == 2 or count > 0):
+            have = 0
+        elif flag == 8 and main[b"state"] == 1 and main[b"type"] in (1, 5) and count > 0:
+            have = 0  # An unselected entry is not a source for pieces.
+        elif flag == 4 and main[b"state"] == 1 and offset + 8 <= len(bits):
+            have = int.from_bytes(bits[offset:offset + 4], "little")
+            offset += 8  # The trailing 4 bytes describe the remote piece bitmap.
+            if not 0 < have < count:
+                raise ValueError("Invalid partial piece count")
+        else:
+            raise ValueError("Invalid availability flag")
+        yield path, have
+    if offset != len(bits):
+        raise ValueError("Availability bitlist does not match the manifest")
 
 
 def verify_entry(entry, verifier, expected_hash, *, hash_fn=sha, sign_raw=False):

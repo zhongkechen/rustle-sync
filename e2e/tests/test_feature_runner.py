@@ -73,6 +73,33 @@ with check.assertRaisesRegex(AssertionError, r"Standard TLS peer failed \(exit [
 check.assertFalse("rustle_sync" in sys.modules, "fixture runner imported implementation")
 """, str(DIR)], check=True, timeout=65)
 
+    def test_manifest_wire_fixture_failure_is_not_reported_as_success(self):
+        subprocess.run([sys.executable, "-c", r"""
+import sys
+import unittest
+sys.path.insert(0, sys.argv[1])
+check = unittest.TestCase()
+check.assertNotIn("rustle_sync", sys.modules)
+from manifest_wire_peer import exchange
+with check.assertRaisesRegex(AssertionError, "Wire fixture failed: KeyError"):
+    exchange("invalid fixture operation")
+check.assertNotIn("rustle_sync", sys.modules)
+""", str(DIR)], check=True, timeout=10)
+
+    def test_cli_runner_rejects_implementation_import(self):
+        # An actual CI runner is a fresh interpreter. Inject the forbidden
+        # module directly to verify that the command's exit status is nonzero.
+        result = subprocess.run([sys.executable, "-c", r"""
+import runpy
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.argv = [sys.argv[1] + "/run.py", "--list"]
+sys.modules["rustle_sync"] = object()
+runpy.run_path(sys.argv[0], run_name="__main__")
+""", str(DIR)], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The black-box runner imported the implementation", result.stderr)
+
     def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
         with TemporaryDirectory() as tmp:
             node = SimpleNamespace(state=Path(tmp))
@@ -96,6 +123,27 @@ os._exit(0)
             self.assertIn(path.name + "-journal", before)
             with self.assertRaises(sqlite3.OperationalError):
                 data(node, "SELECT value FROM sample")
+            self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
+            self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
+
+    def test_stopped_index_reads_committed_wal_only_from_copy(self):
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            path = node.state / "rustle-sync.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("PRAGMA user_version=1; CREATE TABLE sample(value);")
+            # Commit a value into the WAL, then crash before its checkpoint.
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+db.executescript("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; INSERT INTO sample VALUES (42);")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE sample SET value=0")
+os._exit(0)
+""", str(path)], check=True, timeout=10)
+            before = {f.name: f.read_bytes() for f in node.state.iterdir()}
+            self.assertIn(path.name + "-wal", before)
             self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
             self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
 

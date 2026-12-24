@@ -295,11 +295,15 @@ class RelayConnection:
             with suppress(OSError):
                 app_sock.close()
             self._close_logical(key, notify_relay=True)
-            raise TimeoutError(f"Timed out waiting for Relay accept on {self.endpoint.addr}")
+            error = TimeoutError(f"Timed out waiting for Relay accept on {self.endpoint.addr}")
+            error.peer_transient_io = True
+            raise error
         if ch.rejected or ch.closed:
             with suppress(OSError):
                 app_sock.close()
-            raise ConnectionRefusedError(f"Relay rejected connection to {remote_peer_id.hex()}")
+            error = ConnectionRefusedError(f"Relay rejected connection to {remote_peer_id.hex()}")
+            error.peer_transient_io = True
+            raise error
         return app_sock
 
     def ensure_registered(self) -> None:
