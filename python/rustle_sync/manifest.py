@@ -133,7 +133,9 @@ def diff_node(tunnel, channel, path, expected, budget, *, hash_fn=sha, digest_si
         if set(nodes) != {key}:
             raise ValueError("Unexpected incremental directory response")
         node = nodes[key]
-        page, summary, more = node[b"children"], node[b"file"], node[b"more"]
+        # A terminal page can omit the remaining-child count. The complete
+        # directory digest below still authenticates the returned children.
+        page, summary, more = node[b"children"], node[b"file"], node.get(b"more", 0)
         if (not isinstance(page, dict) or node[b"offset"] != len(children)
                 or not isinstance(summary, bytes) or len(summary) != digest_size
                 or (leaf is not None and summary != leaf) or (not path and summary != empty)

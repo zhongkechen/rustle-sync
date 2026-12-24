@@ -1671,7 +1671,9 @@ impl Session {
             let node = nodes.get(&name).context("missing incremental directory")?;
             let page = node.field("children")?.map()?;
             let summary = node.data("file")?;
-            let more = node.num("more")?;
+            // A terminal directory page may omit the remaining-child count.
+            // The complete directory digest below still authenticates it.
+            let more = node.number_or("more", 0)?;
             ensure!(
                 node.num("offset")? == i64::try_from(children.len())?
                     && summary.len() == digest_size
@@ -2281,6 +2283,52 @@ mod tests {
     }
 
     #[test]
+    fn incremental_directory_accepts_terminal_page_without_more() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut session, mut peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+        let responder = std::thread::spawn(move || -> Result<Tunnel> {
+            let open = peer.receive()?;
+            peer.mux(2, open.channel, &[])?;
+            for (offset, name, digest) in [(0, b"a", [7; 20]), (1, b"b", [8; 20])] {
+                let request = peer.receive()?;
+                let mut node = dict([
+                    ("offset", int(offset)),
+                    ("file", bytes([0; 20])),
+                    (
+                        "children",
+                        Value::Dict(BTreeMap::from([(name.to_vec(), bytes(digest))])),
+                    ),
+                ]);
+                if offset == 0 {
+                    node.put("more", int(1));
+                }
+                peer.message(
+                    request.channel,
+                    &dict([
+                        ("m", bytes(b"nodes")),
+                        (
+                            "nodes",
+                            Value::Dict(BTreeMap::from([(b"/".to_vec(), node)])),
+                        ),
+                    ]),
+                )?;
+            }
+            Ok(peer)
+        });
+        let channel = session.open()?;
+        let expected = crate::crypto::sha1(&[&[7; 20], &[8; 20]]);
+        let (leaf, children) =
+            session.diff_node(channel, &Vec::new(), &expected, &mut DiffBudget::default())?;
+        assert_eq!(leaf, vec![0; 20]);
+        assert_eq!(
+            children,
+            BTreeMap::from([(b"a".to_vec(), vec![7; 20]), (b"b".to_vec(), vec![8; 20])])
+        );
+        let _peer = responder.join().expect("peer responder panicked")?;
+        Ok(())
+    }
+
+    #[test]
     fn incremental_directory_rejects_inconsistent_snapshot() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (mut session, mut peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
@@ -2294,7 +2342,6 @@ mod tests {
                 ("offset", int(0)),
                 ("file", bytes([0; 20])),
                 ("children", Value::Dict(children)),
-                ("more", int(0)),
             ]);
             peer.message(
                 request.channel,
