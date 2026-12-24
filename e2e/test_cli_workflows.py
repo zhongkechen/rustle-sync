@@ -5,9 +5,11 @@
 from contextlib import closing
 from hashlib import sha1, shake_256
 import json
+import os
 import sqlite3
 import subprocess
 
+from cli_helpers import cli_output, wait_for_cli_list
 from client_adapters import cli_invocation
 from client_adapters import LOOPBACK
 from disk_contract import decode, encode
@@ -98,11 +100,10 @@ def stopped_partial_fixture(original, share, *, share_local_index):
 class CLIWorkflowTests(DaemonTestCase):
     port_pairs = 4  # Two importer directions, each with and without a source ID.
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, polling=False, protected_keys=()):
         result = subprocess.run(cli_invocation(self.command, *map(str, args)), cwd=self.root,
                                 capture_output=True, text=True, timeout=40)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
+        return cli_output(result, polling=polling, protected_keys=protected_keys)
 
     @requires_version("v2", feature="management")
     def test_serve_parallel_peer_limit_uses_cli_override_and_validates_range(self):
@@ -150,7 +151,8 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual(nested.read_bytes(), note.read_bytes())
 
         def root_file_visible(name):
-            listing = self.run_cli(*peer, "list")
+            listing = self.run_cli(*peer, "list", polling=True,
+                                   protected_keys=(owner["key"], owner["read_key"]))
             return any(line.split("\t", 1)[0] in (name, repr(name))
                        for line in listing.splitlines())
 
@@ -158,7 +160,7 @@ class CLIWorkflowTests(DaemonTestCase):
         # an ordinary publish nor an explicit --replace may clobber it.
         sentinel = b"unrelated root-level file"
         write(daemon, note.name, sentinel)
-        wait_for("unrelated root file indexed", 15, lambda: root_file_visible(note.name))
+        wait_for_cli_list("unrelated root file indexed", 15, lambda: root_file_visible(note.name))
         other = self.root / "other-docs"
         other.mkdir()
         (other / note.name).write_bytes(b"independent directory")
@@ -204,7 +206,7 @@ class CLIWorkflowTests(DaemonTestCase):
         collision.mkdir()
         (collision / "child.txt").write_bytes(b"must not be published")
         write(daemon, collision.name, sentinel)
-        wait_for("conflicting file indexed", 15, lambda: root_file_visible(collision.name))
+        wait_for_cli_list("conflicting file indexed", 15, lambda: root_file_visible(collision.name))
         refused = subprocess.run(cli_invocation(self.command, *map(str, (
             *peer, "publish", collision, "--replace"))), cwd=self.root,
             capture_output=True, text=True, timeout=40)
@@ -236,6 +238,77 @@ class CLIWorkflowTests(DaemonTestCase):
             self.assertEqual(peer_id_file.read_bytes(), stored)
 
     @requires_version("v2", feature="sync")
+    def test_cli_list_has_exact_rows_and_symlink_target(self):
+        daemon = self.start_node("cli-list", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "read.key"
+        with open(key_file, "x", encoding="ascii",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+            out.write(owner["read_key"])
+        prefix = cli_invocation(self.command, "cli", "--peer",
+                                f"{LOOPBACK}:{daemon.peer_port}", "--key-file", str(key_file))
+
+        def listing(*args, polling=False):
+            result = subprocess.run([*prefix, "list", *args], cwd=self.root,
+                                    capture_output=True, text=True, timeout=40)
+            stdout = cli_output(result, polling=polling,
+                                protected_keys=(owner["key"], owner["read_key"]))
+            self.assertEqual(result.stderr, "")
+            return stdout
+
+        write(daemon, "a-z", b"one")
+        write(daemon, "a/nested.txt", b"two")
+        write(daemon, "empty.txt", b"")
+        write(daemon, "gone.txt", b"")
+        write(daemon, "note.txt", b"hello")
+        write(daemon, "quote'\t.txt", b"x")
+        write(daemon, "\u6587.txt", b"z")
+        (daemon.share / "empty-dir").mkdir()
+        (daemon.share / "alias").symlink_to("note.txt")
+
+        # Readiness uses the public signed listing, independently of format.
+        def all_live():
+            rows = listing("--all", polling=True)
+            return all(name in rows for name in (
+                "a-z", "a/nested.txt", "empty.txt", "gone.txt", "note.txt",
+                "alias", "empty-dir", "quote", ".txt"
+            )) and ("\u6587.txt" in rows)
+
+        wait_for_cli_list("all live entries indexed", 15, all_live)
+        (daemon.share / "gone.txt").unlink()
+
+        # A deleted row must still be visible with --all.
+        wait_for_cli_list("deletion tombstone indexed", 15,
+                          lambda: "gone.txt" not in listing(polling=True)
+                          and "gone.txt" in listing("--all", polling=True))
+
+        # Assert complete stdout, not matching a path anywhere in a line.
+        # Tabs/quotes remain escaped; printable UTF-8 names stay readable.
+        self.assertEqual(listing(), (
+            "'a-z'\t3\t1/1\n"
+            "'a/nested.txt'\t3\t1/1\n"
+            "'empty.txt'\t0\t0/0\n"
+            "'note.txt'\t5\t1/1\n"
+            '"quote\'\\t.txt"\t1\t1/1\n'
+            "'\u6587.txt'\t1\t1/1\n"
+        ))
+        self.assertEqual(listing("--all"), (
+            "dir\tlive\t'a'\t0\t0/0\n"
+            "file\tlive\t'a-z'\t3\t1/1\n"
+            "file\tlive\t'a/nested.txt'\t3\t1/1\n"
+            "symlink\tlive\t'alias'\t0\t0/0\t-> 'note.txt'\n"
+            "dir\tlive\t'empty-dir'\t0\t0/0\n"
+            "file\tlive\t'empty.txt'\t0\t0/0\n"
+            "file\tdeleted\t'gone.txt'\t0\t0/0\n"
+            "file\tlive\t'note.txt'\t5\t1/1\n"
+            'file\tlive\t"quote\'\\t.txt"\t1\t1/1\n'
+            "file\tlive\t'\u6587.txt'\t1\t1/1\n"
+        ))
+        self.assertTrue((daemon.share / "alias").is_symlink())
+        self.assertEqual(os.readlink(daemon.share / "alias"), "note.txt")
+        self.assertEqual((daemon.share / "note.txt").read_bytes(), b"hello")
+
+    @requires_version("v2", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
         daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
@@ -248,8 +321,9 @@ class CLIWorkflowTests(DaemonTestCase):
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
         # Readiness is the same wire-visible behavior the user sees, not an
         # index or management operation implemented by the assisting peer.
-        wait_for("CLI list to show the published fixture", 15,
-                 lambda: name in self.run_cli(*peer, "list", "--all"))
+        wait_for_cli_list("CLI list to show the published fixture", 15,
+                          lambda: name in self.run_cli(*peer, "list", "--all", polling=True,
+                                                      protected_keys=(owner["key"], owner["read_key"])))
         pulled = self.root / "pulled"
         self.run_cli(*peer, "pull", pulled)
         self.assertEqual((pulled / name).read_bytes(), fixture)
@@ -311,8 +385,10 @@ class CLIWorkflowTests(DaemonTestCase):
         key_file.chmod(0o600)
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
         daemon.control("share_rescan", id=owner["id"])
-        wait_for("receiver StreamsList policy to be indexed", 15,
-                 lambda: "receiver-policy-probe.txt/user.policy-probe" in self.run_cli(*peer, "list", "--all"))
+        wait_for_cli_list("receiver StreamsList policy to be indexed", 15,
+                          lambda: "receiver-policy-probe.txt/user.policy-probe" in self.run_cli(
+                              *peer, "list", "--all", polling=True,
+                              protected_keys=(owner["key"], owner["read_key"])))
         self.assertEqual(rules.read_text(), "user.*\n")
         self.run_cli(*peer, "publish", source, "--remote-path", "attrs")
         received = daemon.share / "attrs" / "nested" / "note.txt"

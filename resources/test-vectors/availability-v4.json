@@ -1,0 +1,14 @@
+[
+  {"name":"unselected file","state":1,"type":1,"npieces":3,"bitlist":"08","have":0},
+  {"name":"unselected stream","state":1,"type":5,"npieces":2,"bitlist":"08","have":0},
+  {"name":"waiting file","state":1,"type":1,"npieces":3,"bitlist":"02","have":0},
+  {"name":"complete file","state":1,"type":1,"npieces":3,"bitlist":"01","have":3},
+  {"name":"partial file","state":1,"type":1,"npieces":3,"bitlist":"040200000000000000","have":2},
+  {"name":"tombstone","state":2,"type":1,"npieces":3,"bitlist":"02","have":0},
+  {"name":"directory","state":1,"type":2,"npieces":0,"bitlist":"01","have":0},
+  {"name":"unselected tombstone","state":2,"type":1,"npieces":3,"bitlist":"08","have":null},
+  {"name":"unselected empty file","state":1,"type":1,"npieces":0,"bitlist":"08","have":null},
+  {"name":"unselected nonfile","state":1,"type":2,"npieces":1,"bitlist":"08","have":null},
+  {"name":"extra payload","state":1,"type":1,"npieces":3,"bitlist":"0800","have":null},
+  {"name":"truncated partial","state":1,"type":1,"npieces":3,"bitlist":"040200000000","have":null}
+]

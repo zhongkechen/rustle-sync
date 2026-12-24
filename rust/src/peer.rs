@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value, MAX_RECORD};
-use crate::crypto::{random, read_path, RelativePath};
+use crate::crypto::{random, read_path, safe_component, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
@@ -18,12 +18,25 @@ use crate::wire::{
     decode_record, decode_record_sized, ChannelId, MuxFrame, Tunnel, OPERATION_TIMEOUT, VERSION,
 };
 
+// Only a positively verified unchanged reconcile may extend a poll.
+pub(crate) const MAX_IDLE_POLL: Duration = Duration::from_secs(12);
+// Keep the public roster's pre-existing recent-contact window. Route
+// fallback needs a separate grace across intentional idle polling.
+pub(crate) const PEER_RECENT_SECONDS: i64 = 5;
+pub(crate) const DIRECT_ROUTE_RECENT_SECONDS: u64 = 15;
+pub(crate) fn idle_poll(streak: u8) -> Duration {
+    Duration::from_secs(3 * (1u64 << streak.min(2))).min(MAX_IDLE_POLL)
+}
+
 const MAX_CHANNELS: usize = 32;
 const MAX_SUBSTREAM_BUFFER: usize = MAX_RECORD + 64;
 const SESSION_BUFFER_BUDGET: usize = 2 * MAX_SUBSTREAM_BUFFER;
 const MAX_PACKETS_PER_DISPATCH: usize = 128;
 const FILE_PAGE: usize = 256;
 const MAX_PAGES: usize = 4096;
+const MAX_QUERY_PATHS: usize = 1000;
+const MAX_NODE_CHILDREN: usize = 1000;
+const MAX_NODE_OFFSET: usize = FILE_PAGE * MAX_PAGES;
 const OFFER_PAGE: usize = 128;
 const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const OFFER_WINDOW: usize = OFFER_PAGE * 2;
@@ -68,6 +81,38 @@ impl PendingOffers {
 // The sender's preferred page size is not a wire limit. Bound the whole pull.
 const MAX_MANIFEST_ENTRIES: usize = 2_097_152;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DIFF_NODE_PAGES: usize = 128;
+
+#[derive(Default)]
+struct DiffBudget {
+    pages: usize,
+    children: usize,
+    bytes: usize,
+}
+
+/// Decode one digest-associated v4 entry. The caller checks complete
+/// bitlist consumption. Unlike signed metadata, this is a source hint.
+fn read_availability_count(main: &Value, bits: &[u8], offset: &mut usize) -> Result<i64> {
+    let count = main.number_or("npieces", 0)?;
+    let state = main.num("state")?;
+    ensure!(count >= 0, "invalid manifest piece count");
+    let flag = *bits
+        .get(*offset)
+        .context("truncated availability bitlist")?;
+    *offset += 1;
+    Ok(match flag {
+        1 if state == 1 => count,
+        2 if state == 2 || count > 0 => 0,
+        8 if state == 1 && count > 0 && matches!(main.num("type")?, 1 | 5) => 0,
+        4 if state == 1 && bits.len().saturating_sub(*offset) >= 8 => {
+            let have = i64::from(u32::from_le_bytes(bits[*offset..*offset + 4].try_into()?));
+            *offset += 8;
+            ensure!(0 < have && have < count, "invalid partial piece count");
+            have
+        }
+        _ => bail!("invalid availability flag"),
+    })
+}
 
 type DiagnosticCallback = Box<dyn Fn(&str) + Send>;
 type PeerNameCallback = Box<dyn Fn(&str) + Send>;
@@ -87,6 +132,8 @@ pub(crate) struct Session {
     rates: Arc<Rates>,
     published: Option<BTreeMap<RelativePath, Published>>,
     strict: bool,
+    idle_backoff: bool,
+    reconciling: bool,
     outbound: HashMap<ChannelId, Outbound>,
     inbound: HashMap<ChannelId, Inbound>,
     offered: PendingOffers,
@@ -95,10 +142,17 @@ pub(crate) struct Session {
     time_limit: u64,
     diagnostic: Option<DiagnosticCallback>,
     peer_name: Option<PeerNameCallback>,
+    reconciled: Option<Box<dyn Fn() + Send>>,
     #[cfg(test)]
     manifest_requests: usize,
     #[cfg(test)]
+    manifest_paths: Vec<Vec<u8>>,
+    #[cfg(test)]
     availability_requests: Vec<Vec<u8>>,
+    #[cfg(test)]
+    offered_entries: usize,
+    #[cfg(test)]
+    omit_availability_bitlist: bool,
 }
 
 pub(crate) struct Published {
@@ -142,6 +196,8 @@ impl Session {
             rates,
             published: None,
             strict: false,
+            idle_backoff: true,
+            reconciling: false,
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             offered: PendingOffers::default(),
@@ -150,10 +206,17 @@ impl Session {
             time_limit: 0,
             diagnostic: None,
             peer_name: None,
+            reconciled: None,
             #[cfg(test)]
             manifest_requests: 0,
             #[cfg(test)]
+            manifest_paths: Vec::new(),
+            #[cfg(test)]
             availability_requests: Vec::new(),
+            #[cfg(test)]
+            offered_entries: 0,
+            #[cfg(test)]
+            omit_availability_bitlist: false,
         }
     }
 
@@ -170,6 +233,10 @@ impl Session {
         self.time_limit = max_time_diff;
     }
 
+    pub(crate) fn idle_backoff(&mut self, enabled: bool) {
+        self.idle_backoff = enabled;
+    }
+
     fn clock_acceptable(&self, response: &Value) -> bool {
         self.time_limit == 0
             || response
@@ -182,6 +249,7 @@ impl Session {
     }
 
     pub(crate) fn wait_download(&self, size: usize) -> Result<()> {
+        self.rates.download.record(size);
         self.rates
             .download
             .wait(size, || self.check_active().is_ok())
@@ -220,24 +288,45 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn on_reconciled(&mut self, callback: Box<dyn Fn() + Send>) {
+        self.reconciled = Some(callback);
+    }
+
     pub(crate) fn compressed_tx_bytes(&self) -> (u64, u64) {
         self.tunnel.compressed_tx_bytes()
     }
 
-    pub(crate) fn run(&mut self, incoming: bool) -> Result<()> {
+    pub(crate) fn run(&mut self, incoming: bool) -> Result<bool> {
         if !incoming {
             return self.reconcile();
         }
         let mut next_poll = Instant::now() + Duration::from_secs(1);
+        let mut streak = 0u8;
+        let mut last_poll = Instant::now();
+        let mut observed = self.folder.sync_revision();
         loop {
             self.check_active()?;
+            let revision = self.folder.sync_revision();
+            if revision != observed {
+                observed = revision;
+                streak = 0;
+                next_poll = Instant::now().max(last_poll + Duration::from_millis(500));
+            }
             let wait = next_poll.saturating_duration_since(Instant::now());
-            if !wait.is_zero() && self.tunnel.ready(wait)? {
+            if wait.is_zero() {
+                last_poll = Instant::now();
+                let idle = self.reconcile()?;
+                let after = self.folder.sync_revision();
+                streak = if idle && revision == after {
+                    streak.saturating_add(1)
+                } else {
+                    0
+                };
+                observed = after;
+                next_poll = Instant::now() + idle_poll(streak);
+            } else if self.tunnel.ready(wait.min(Duration::from_millis(500)))? {
                 self.dispatch()?;
                 self.apply_offers()?;
-            } else {
-                self.reconcile()?;
-                next_poll = Instant::now() + Duration::from_secs(3);
             }
         }
     }
@@ -433,7 +522,9 @@ impl Session {
                     Ok((path, upload)) => {
                         channel.served = Some(path);
                         if version == V3 {
-                            self.upload_bytes(id, &frame(&upload.v3_reply()?)?)?;
+                            let reply = upload.v3_reply()?;
+                            self.upload_bytes(id, &frame(&reply)?)?;
+                            self.rates.upload.record(reply.data("data")?.len());
                         } else {
                             for payload in upload.v2_greeting(&login)? {
                                 self.send(id, &payload)?;
@@ -464,6 +555,7 @@ impl Session {
                 if let Some(reply) = upload.handle(&data)? {
                     if reply.get(4) == Some(&7) {
                         self.upload_bytes(id, &reply)?;
+                        self.rates.upload.record(reply.len() - 13);
                     } else {
                         self.send(id, &reply)?;
                     }
@@ -583,6 +675,9 @@ impl Session {
         // A separate notification stream can precede the merge stream.
         // Periodic reconciliation handles the hint. It grants no access.
         if kind == b"state_notify" {
+            if !self.reconciling {
+                self.folder.notify_sync();
+            }
             return Ok(());
         }
         let response = if kind == b"id" {
@@ -658,28 +753,41 @@ impl Session {
                 b"get_nodes" => {
                     let paths = message.field("paths")?.list()?;
                     ensure!(
-                        !paths.is_empty() && paths.len() <= 1000,
+                        !paths.is_empty() && paths.len() <= MAX_QUERY_PATHS,
                         "invalid directory query count"
                     );
                     let tree = state
                         .tree
                         .as_ref()
                         .context("directory request preceded root request")?;
-                    let mut nodes = Dict::new();
+                    let mut queries = Vec::new();
+                    let mut seen = HashSet::new();
                     for query in paths {
                         let (path, offset) = if matches!(query, Value::Dict(_)) {
                             (query.data("path")?, query.number_or("from", 0)?.try_into()?)
                         } else {
                             (query.bytes()?, 0)
                         };
-                        ensure!(
-                            offset <= FILE_PAGE * MAX_PAGES,
-                            "directory offset exceeds limit"
-                        );
-                        nodes.insert(
-                            path.to_vec(),
-                            tree.node(&query_path(path), offset, 1000 / paths.len()),
-                        );
+                        ensure!(offset <= MAX_NODE_OFFSET, "directory offset exceeds limit");
+                        ensure!(seen.insert(path), "duplicate directory query");
+                        let components = query_path(path);
+                        let available = tree.remaining_children(&components, offset);
+                        queries.push((path, components, offset, available));
+                    }
+                    // Reserve a child for each nonempty page, so every
+                    // continuing path advances. Empty pages cost nothing.
+                    let mut pending = queries.iter().filter(|(_, _, _, count)| *count > 0).count();
+                    let mut remaining = MAX_NODE_CHILDREN;
+                    let mut nodes = Dict::new();
+                    for (path, components, offset, available) in queries {
+                        if available > 0 {
+                            pending -= 1;
+                        }
+                        let limit = available.min(remaining - pending);
+                        nodes.insert(path.to_vec(), tree.node(&components, offset, limit));
+                        // The chosen limit is at most the number of remaining
+                        // children in the immutable tree, so all slots are used.
+                        remaining -= limit;
                     }
                     dict([("m", bytes(b"nodes")), ("nodes", Value::Dict(nodes))])
                 }
@@ -690,7 +798,16 @@ impl Session {
                             self.manifest_requests += 1;
                         }
                         let paths = message.field("paths")?.list()?;
-                        ensure!(paths.len() <= 1000, "invalid manifest query count");
+                        #[cfg(test)]
+                        self.manifest_paths.extend(
+                            paths
+                                .iter()
+                                .map(|path| path.bytes().unwrap_or_default().to_vec()),
+                        );
+                        ensure!(
+                            paths.len() <= MAX_QUERY_PATHS,
+                            "invalid manifest query count"
+                        );
                         let paths: Vec<_> = paths
                             .iter()
                             .map(|path| Ok(query_path(path.bytes()?)))
@@ -732,6 +849,10 @@ impl Session {
                         ("prev_hash", previous.clone()),
                     ]);
                     if !bits.is_empty() && previous.bytes()? != hash {
+                        #[cfg(test)]
+                        if self.omit_availability_bitlist {
+                            return self.tunnel.message(id, &result);
+                        }
                         result.put("bitlist", bytes(bits));
                     }
                     result
@@ -749,6 +870,10 @@ impl Session {
                     for entry in items {
                         entry_path(entry, &self.folder.key)?;
                         self.folder.key.verify_entry(public.as_ref(), entry)?;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.offered_entries += items.len();
                     }
                     self.offered.push(items, record_size)?;
                     return Ok(());
@@ -934,19 +1059,24 @@ impl Session {
         Ok(())
     }
 
-    fn reconcile(&mut self) -> Result<()> {
+    fn reconcile(&mut self) -> Result<bool> {
+        self.reconciling = true;
         let result = self.reconcile_inner();
+        self.reconciling = false;
         if result.is_ok() {
             self.folder.last_sync.store(now(), Ordering::Relaxed);
+            if let Some(callback) = &self.reconciled {
+                callback();
+            }
         }
         result
     }
 
-    fn reconcile_inner(&mut self) -> Result<()> {
+    fn reconcile_inner(&mut self) -> Result<bool> {
         self.check_active()?;
         self.folder.scan_for_reconcile()?;
         let tree = self.state_tree()?;
-        let (channel, public, root) = self.open_state(tree.root())?;
+        let (mut channel, mut public, mut root) = self.open_state(tree.root())?;
         let checkpoint_enabled = self.folder.preferences().selective
             && matches!(self.folder.key.kind, b'B' | b'E' | b'H');
         let peer = self.tunnel.remote;
@@ -985,15 +1115,46 @@ impl Session {
             if remote_hash == hash || (same_settled_state && self.folder.selective_idle(&tree)?) {
                 self.close(channel)?;
                 self.apply_offers()?;
-                if let Some(observed) = observed {
-                    self.folder
-                        .remember_availability(peer, root, observed, Some(hash.to_vec()));
+                let advertised = remote_hash != hash
+                    && checkpoint.as_ref().is_some_and(|state| state.advertised);
+                if advertised {
+                    // With only one known-host direction the other daemon can
+                    // initiate its pull on this incoming tunnel, not dial us.
+                    // Its demand can change before its availability digest.
+                    self.wait_for_availability_pull()?;
                 }
-                return Ok(());
+                if let Some(observed) = observed {
+                    self.folder.remember_availability(
+                        peer,
+                        root,
+                        observed,
+                        Some(hash.to_vec()),
+                        advertised,
+                    );
+                }
+                return Ok(self.idle_backoff && self.folder.key.advanced.is_none());
             }
         }
 
-        let remote = self.fetch_tree(channel, public, &root)?;
+        let remote = if self.folder.key.advanced.is_none()
+            && !tree.entries.is_empty()
+            && root != tree.root()
+            && root.iter().any(|&byte| byte != 0)
+        {
+            match self.fetch_incremental(channel, public.as_ref(), &root, &tree) {
+                Ok(remote) => remote,
+                Err(_) => {
+                    // The optimization may fail for older peers or when the
+                    // snapshot changes. Never apply a partial/unverified view.
+                    self.close(channel)?;
+                    (channel, public, root) = self.open_state(tree.root())?;
+                    observed = None;
+                    self.fetch_tree(channel, public, &root)?
+                }
+            }
+        } else {
+            self.fetch_tree(channel, public, &root)?
+        };
         self.apply(remote.entries.values().cloned())?;
         self.apply_offers()?;
         let local = self.state_tree()?;
@@ -1017,17 +1178,33 @@ impl Session {
             }
             offers.push(entry.clone());
         }
-        self.send_offers(channel, local.root(), &offers, pending)?;
+        // Same signed root: offers are availability advertisements, not
+        // new versions to be committed. A selective peer may legitimately
+        // decline every advertised piece. Cache the exact attempted snapshot,
+        // not an assumption that the remote actually downloaded anything.
+        let availability_only = observed.is_some()
+            && root == local.root()
+            && offers.iter().all(|entry| {
+                entry_path(entry, &self.folder.key).is_ok_and(|path| {
+                    remote
+                        .entries
+                        .get(&path)
+                        .is_some_and(|previous| previous.get("sig") == entry.get("sig"))
+                })
+            });
+        let attempted =
+            self.send_offers(channel, local.root(), &offers, pending, availability_only)?;
         if let Some(observed) = observed.filter(|_| root == local.root()) {
-            let settled = if offers.is_empty() {
+            let settled = if attempted && availability_only {
                 Some(local.availability(&self.folder.key)?.0.to_vec())
             } else {
                 None
             };
+            let advertised = settled.is_some() && !offers.is_empty();
             self.folder
-                .remember_availability(peer, root, observed, settled);
+                .remember_availability(peer, root, observed, settled, advertised);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn file_error(&self, error: anyhow::Error) -> Result<()> {
@@ -1058,7 +1235,9 @@ impl Session {
             for entry in entries.values_mut() {
                 entry.put("have", int(0));
             }
-            Ok(Arc::new(Tree::new(entries, &self.folder.key)?))
+            let mut unavailable = Tree::new(entries, &self.folder.key)?;
+            unavailable.unselected = tree.unselected.clone();
+            Ok(Arc::new(unavailable))
         }
     }
 
@@ -1092,7 +1271,7 @@ impl Session {
             .map(|(path, _)| path.clone())
             .collect();
         let offers: Vec<_> = tree.entries.values().cloned().collect();
-        self.send_offers(channel, tree.root(), &offers, pending)?;
+        self.send_offers(channel, tree.root(), &offers, pending, false)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let remote = self.snapshot()?;
@@ -1235,22 +1414,56 @@ impl Session {
         Ok(root)
     }
 
+    fn wait_for_availability_pull(&mut self) -> Result<()> {
+        let hard = Instant::now() + OPERATION_TIMEOUT;
+        let idle = Duration::from_secs(2);
+        let mut deadline = Instant::now() + idle;
+        loop {
+            let remaining = deadline.min(hard).saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let ready = self.tunnel.ready(remaining);
+            match ready {
+                Ok(false) => return Ok(()),
+                Err(error)
+                    if self.inbound.is_empty()
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof) =>
+                {
+                    return Ok(())
+                }
+                Err(error) => return Err(error),
+                Ok(true) => {}
+            }
+            self.dispatch()?;
+            self.apply_offers()?;
+            if !self.inbound.is_empty() {
+                deadline = Instant::now() + idle;
+            }
+        }
+    }
+
     fn send_offers(
         &mut self,
         mut channel: ChannelId,
         local_root: &[u8],
         offers: &[Value],
         pending: HashSet<RelativePath>,
-    ) -> Result<()> {
+        availability_only: bool,
+    ) -> Result<bool> {
         // Some peers consume only the first files message on a state channel.
         // A one-shot publisher cannot rely on a later reconciliation pass, so
         // confirm each page and open a new channel for the next one.
-        let window_size = if self.strict {
+        let window_size = if self.strict || availability_only {
             OFFER_PAGE
         } else {
             OFFER_WINDOW
         };
         let mut windows = offers.chunks(window_size).peekable();
+        let deadline = Instant::now() + OPERATION_TIMEOUT;
+        let mut attempted = true;
         while let Some(window) = windows.next() {
             self.check_active()?;
             let paths = window
@@ -1266,7 +1479,12 @@ impl Session {
                     ]),
                 )?;
             }
-            self.serve_offered(&paths, &pending)?;
+            let offered =
+                self.serve_offered(&paths, &pending, availability_only.then_some(deadline))?;
+            if availability_only && !offered {
+                self.close(channel)?;
+                return Ok(false);
+            }
 
             // Peers need not support a new acknowledgement message. Use a
             // signed snapshot as the fence for an intermediate offer window:
@@ -1275,7 +1493,22 @@ impl Session {
             if windows.peek().is_none() {
                 break;
             }
-            if self.strict {
+            if availability_only {
+                // The signed metadata is already identical. A missing piece
+                // request is not a failed metadata commit, and a full signed
+                // snapshot is not useful as an acknowledgement. Still open
+                // a fresh channel for peers consuming only one offer page.
+                self.close(channel)?;
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                let (next, _, advertised) = self.open_state(local_root)?;
+                if advertised != local_root {
+                    self.close(next)?;
+                    return Ok(false);
+                }
+                channel = next;
+            } else if self.strict {
                 self.close(channel)?;
                 ensure!(
                     self.confirm_offer_window(window, &paths, &pending)?,
@@ -1284,18 +1517,21 @@ impl Session {
                 channel = self.open_state(local_root)?.0;
             } else if !self.confirm_offer_window(window, &paths, &pending)? {
                 // Daemon sync can reconcile again on its next pass.
+                attempted = false;
                 break;
             }
         }
-        self.close(channel)
+        self.close(channel)?;
+        Ok(attempted)
     }
 
     fn serve_offered(
         &mut self,
         paths: &[RelativePath],
         pending: &HashSet<RelativePath>,
-    ) -> Result<()> {
-        let hard_deadline = Instant::now() + OPERATION_TIMEOUT;
+        hard_deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let hard_deadline = hard_deadline.unwrap_or_else(|| Instant::now() + OPERATION_TIMEOUT);
         let mut deadline = Instant::now() + Duration::from_secs(2);
         while paths
             .iter()
@@ -1321,7 +1557,13 @@ impl Session {
                 deadline = Instant::now() + Duration::from_secs(2);
             }
         }
-        Ok(())
+        Ok(Instant::now() < hard_deadline
+            && !self.inbound.values().any(|channel| {
+                channel
+                    .served
+                    .as_ref()
+                    .is_some_and(|path| paths.contains(path) && pending.contains(path))
+            }))
     }
 
     fn confirm_offer_window(
@@ -1381,6 +1623,251 @@ impl Session {
             }
             std::thread::sleep(OFFER_POLL_INTERVAL);
         }
+    }
+
+    fn diff_node(
+        &mut self,
+        channel: ChannelId,
+        path: &RelativePath,
+        expected: &[u8],
+        budget: &mut DiffBudget,
+    ) -> Result<(Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>)> {
+        let digest_size = self.folder.key.digest_size();
+        ensure!(
+            path.len() <= 32 && expected.len() == digest_size,
+            "invalid incremental node"
+        );
+        let empty = vec![0; digest_size];
+        let mut name = b"/".to_vec();
+        if !path.is_empty() {
+            name.extend(path.join(&b'/'));
+            name.push(b'/');
+        }
+        let mut leaf = None::<Vec<u8>>;
+        let mut children = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        loop {
+            ensure!(
+                budget.pages < MAX_DIFF_NODE_PAGES && children.len() <= MAX_NODE_OFFSET,
+                "incremental manifest walk exceeds budget"
+            );
+            let query = if children.is_empty() {
+                bytes(&name)
+            } else {
+                dict([("path", bytes(&name)), ("from", int(children.len()))])
+            };
+            self.tunnel.message(
+                channel,
+                &dict([
+                    ("m", bytes(b"get_nodes")),
+                    ("paths", Value::List(vec![query])),
+                ]),
+            )?;
+            let response = self.expect(channel, b"nodes")?;
+            let nodes = response.field("nodes")?.map()?;
+            ensure!(
+                nodes.len() == 1,
+                "unexpected incremental directory response"
+            );
+            let node = nodes.get(&name).context("missing incremental directory")?;
+            let page = node.field("children")?.map()?;
+            let summary = node.data("file")?;
+            // A terminal directory page may omit the remaining-child count.
+            // The complete directory digest below still authenticates it.
+            let more = node.number_or("more", 0)?;
+            ensure!(
+                node.num("offset")? == i64::try_from(children.len())?
+                    && summary.len() == digest_size
+                    && leaf.as_deref().is_none_or(|previous| previous == summary)
+                    && (!path.is_empty() || summary == empty)
+                    && more >= 0
+                    && page.len() <= MAX_NODE_CHILDREN
+                    && (more == 0 || !page.is_empty())
+                    && (path.len() < 32 || page.is_empty()),
+                "invalid incremental directory page"
+            );
+            budget.pages += 1;
+            budget.children += page.len();
+            budget.bytes += encode(&response).len();
+            check_manifest_budget(budget.children, budget.bytes)?;
+            leaf = Some(summary.to_vec());
+            for (name, digest) in page {
+                let digest = digest.bytes()?;
+                ensure!(
+                    safe_component(name)
+                        && digest.len() == digest_size
+                        && children.insert(name.clone(), digest.to_vec()).is_none(),
+                    "invalid or duplicate incremental directory child"
+                );
+            }
+            if more == 0 {
+                break;
+            }
+        }
+        let leaf = leaf.context("missing incremental leaf summary")?;
+        let key = &self.folder.key;
+        let digest = if children.is_empty() {
+            leaf.clone()
+        } else {
+            let hashes = children.values().flatten().copied().collect::<Vec<_>>();
+            let hash = key.hash(&hashes);
+            if leaf == empty {
+                hash
+            } else {
+                key.hash(&[leaf.as_slice(), hash.as_slice()].concat())
+            }
+        };
+        ensure!(
+            digest == expected,
+            "incremental directory hashes differ from advertised snapshot"
+        );
+        Ok((leaf, children))
+    }
+
+    fn fetch_incremental(
+        &mut self,
+        channel: ChannelId,
+        public: Option<&ed25519_dalek::VerifyingKey>,
+        root: &[u8],
+        local: &Tree,
+    ) -> Result<Tree> {
+        ensure!(
+            public.is_some() && local.entries.len() <= MAX_MANIFEST_ENTRIES,
+            "incremental manifest requires an authorized standard key and bounded base"
+        );
+        let empty = vec![0; self.folder.key.digest_size()];
+        self.tunnel.message(
+            channel,
+            &dict([
+                ("m", bytes(b"get_have_pieces")),
+                ("prev_hash", bytes(&empty)),
+            ]),
+        )?;
+        let availability = self.expect(channel, b"have_pieces")?;
+        let bits = availability.data("bitlist")?;
+        let digest = availability.data("hash")?;
+        let key = &self.folder.key;
+        ensure!(
+            !bits.is_empty()
+                && digest.len() == key.digest_size()
+                && key.hash(&[root, bits].concat()) == digest,
+            "peer did not provide a verifiable availability bitlist"
+        );
+
+        let mut entries = BTreeMap::new();
+        let mut prefixes = BTreeSet::new();
+        let mut fetched = HashSet::new();
+        let mut budget = DiffBudget {
+            bytes: encode(&availability).len(),
+            ..Default::default()
+        };
+        let mut pending = vec![(Vec::new(), root.to_vec())];
+        while let Some((path, expected)) = pending.pop() {
+            let (summary, children) = self.diff_node(channel, &path, &expected, &mut budget)?;
+            if !path.is_empty() {
+                if summary != local.leaf_hash(&path).unwrap_or(&empty) {
+                    // get_files is recursive. Request the changed directory's
+                    // own record and its descendants exactly once.
+                    prefixes.insert(path);
+                    continue;
+                }
+                if let Some(entry) = local.entries.get(&path) {
+                    entries.insert(path.clone(), entry.clone());
+                }
+            }
+            for (name, digest) in children {
+                let mut child = path.clone();
+                child.push(name);
+                if local.subtree_hash(&child) == Some(digest.as_slice()) {
+                    entries.extend(
+                        local
+                            .entries_under(&child)
+                            .map(|(p, e)| (p.clone(), e.clone())),
+                    );
+                } else if local.remaining_children(&child, 0) > 0 {
+                    pending.push((child, digest));
+                } else {
+                    prefixes.insert(child);
+                }
+            }
+            check_manifest_budget(entries.len() + prefixes.len(), 0)?;
+        }
+
+        let prefixes: Vec<_> = prefixes.into_iter().collect();
+        let mut manifest_bytes = budget.bytes;
+        for batch in prefixes.chunks(MAX_QUERY_PATHS) {
+            let paths = batch
+                .iter()
+                .map(|path| {
+                    let mut name = b"/".to_vec();
+                    name.extend(path.join(&b'/'));
+                    name.extend(b"//");
+                    bytes(name)
+                })
+                .collect();
+            self.tunnel.message(
+                channel,
+                &dict([("m", bytes(b"get_files")), ("paths", Value::List(paths))]),
+            )?;
+            for page in 0..MAX_PAGES {
+                let response = self.expect(channel, b"files")?;
+                let files = response.field("files")?.list()?;
+                let more = response.number_or("more", 0)?;
+                ensure!(more >= 0, "invalid incremental manifest page count");
+                manifest_bytes += encode(&response).len();
+                check_manifest_budget(entries.len() + files.len(), manifest_bytes)?;
+                for entry in files {
+                    let key = &self.folder.key;
+                    let path = entry_path(entry, key)?;
+                    ensure!(
+                        (1..=path.len()).any(|depth| batch
+                            .binary_search_by(|prefix| prefix.as_slice().cmp(&path[..depth]))
+                            .is_ok())
+                            && !entries.contains_key(&path),
+                        "unexpected entry in incremental manifest"
+                    );
+                    key.verify_entry(public, entry)?;
+                    fetched.insert(path.clone());
+                    entries.insert(path, entry.clone());
+                }
+                if more == 0 {
+                    break;
+                }
+                ensure!(
+                    !files.is_empty() && page + 1 < MAX_PAGES,
+                    "incremental manifest pagination did not complete"
+                );
+                self.tunnel
+                    .message(channel, &dict([("m", bytes(b"get_files_next"))]))?;
+            }
+        }
+
+        // Merkle hashes authenticate signed main records, not availability.
+        // The combined remote tree contains no local-only paths. Reused
+        // entries already originate in our authorized standard local index.
+        let key = &self.folder.key;
+        let mut tree = Tree::new(entries, key)?;
+        ensure!(
+            tree.root() == root,
+            "incremental manifest differs from advertised folder root"
+        );
+        let mut offset = 0;
+        for (path, entry) in &mut tree.entries {
+            let have = read_availability_count(entry.field("main")?, bits, &mut offset)?;
+            if fetched.contains(path) {
+                ensure!(
+                    entry.number_or("have", 0)? == have,
+                    "manifest and availability page disagree"
+                );
+            } else if entry.number_or("have", 0)? != have {
+                key.verify_entry(public, entry)?;
+                entry.put("have", Value::Int(have));
+            }
+        }
+        ensure!(
+            offset == bits.len(),
+            "availability bitlist does not match manifest"
+        );
+        Ok(tree)
     }
 
     fn fetch_tree(
@@ -1668,6 +2155,309 @@ mod tests {
     }
 
     #[test]
+    fn availability_v4_counts_shared_vectors() -> Result<()> {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("availability-v4.json"))?;
+        for vector in vectors {
+            let main = dict([
+                ("state", Value::Int(vector["state"].as_i64().unwrap())),
+                ("type", Value::Int(vector["type"].as_i64().unwrap())),
+                ("npieces", Value::Int(vector["npieces"].as_i64().unwrap())),
+            ]);
+            let bits = hex::decode(vector["bitlist"].as_str().unwrap())?;
+            let mut offset = 0;
+            let actual = read_availability_count(&main, &bits, &mut offset);
+            let actual = actual.ok().filter(|_| offset == bits.len());
+            assert_eq!(actual, vector["have"].as_i64(), "{}", vector["name"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selective_seed_declined_offer_settles_and_remains_pullable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner_key = ShareKey::generate(Some(2), None)?;
+        let read_key = owner_key.read_key();
+        let make = |name: &str, key, peer, selective| -> Result<_> {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root)?;
+            Ok(Arc::new(Folder::new(
+                root,
+                key,
+                dir.path().join(format!("{name}-index")),
+                peer,
+                false,
+                crate::folder::Preferences {
+                    selective,
+                    ..Default::default()
+                },
+            )?))
+        };
+        let owner = make("owner", owner_key, [3; 20], false)?;
+        let seed = make("seed", ShareKey::parse(&read_key)?, [1; 20], true)?;
+        let receiver = make("receiver", ShareKey::parse(&read_key)?, [2; 20], true)?;
+        let contents = b"read-only selective source still serves explicit pulls";
+        std::fs::write(owner.root.join("live.txt"), contents)?;
+        for i in 0..12 {
+            std::fs::write(owner.root.join(format!("old-{i}")), b"tombstone")?;
+        }
+        owner.scan()?;
+        for i in 0..12 {
+            std::fs::remove_file(owner.root.join(format!("old-{i}")))?;
+        }
+        owner.scan()?;
+
+        let round = |local: &Arc<Folder>, local_id, remote: &Arc<Folder>, remote_id| -> Result<_> {
+            let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
+            client.local = local_id;
+            client.remote = remote_id;
+            server.local = remote_id;
+            server.remote = local_id;
+            let paused = Arc::new(AtomicBool::new(false));
+            let rates = Arc::new(Rates::new(0, 0)?);
+            let mut responder =
+                Session::new(server, Arc::clone(remote), paused.clone(), rates.clone());
+            let responder = std::thread::spawn(move || -> Result<_> {
+                while responder.dispatch().is_ok() {
+                    responder.apply_offers()?;
+                }
+                Ok((responder.manifest_requests, responder.offered_entries))
+            });
+            let mut session = Session::new(client, Arc::clone(local), paused, rates);
+            let result = session.reconcile();
+            drop(session);
+            let seen = responder.join().expect("peer responder panicked")?;
+            result?;
+            Ok(seen)
+        };
+
+        round(&seed, [1; 20], &owner, [3; 20])?;
+        round(&receiver, [2; 20], &owner, [3; 20])?;
+        let id = hex::encode(crate::crypto::sha1(&[b"live.txt"]));
+        assert!(seed.select(&id, true, false)?);
+        round(&seed, [1; 20], &owner, [3; 20])?;
+        assert_eq!(std::fs::read(seed.root.join("live.txt"))?, contents);
+        assert!(!receiver.root.join("live.txt").exists());
+        let root = seed.tree()?.root().to_vec();
+        assert_eq!(root, receiver.tree()?.root());
+        assert_ne!(
+            seed.tree()?.availability(&seed.key)?.0,
+            receiver.tree()?.availability(&receiver.key)?.0
+        );
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (1, 1));
+        for _ in 0..2 {
+            assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+        }
+        assert!(!receiver.root.join("live.txt").exists());
+
+        assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
+        assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?, (0, 0));
+
+        // Selection changes availability (08 -> 02) before any pieces arrive.
+        let initial = receiver.tree()?;
+        let (before, bits) = initial.availability(&receiver.key)?;
+        assert_eq!(bits[0], 8);
+        assert!(receiver.select(&id, true, false)?);
+        let waiting = receiver.tree()?;
+        assert_eq!(waiting.availability(&receiver.key)?.1[0], 2);
+        assert_ne!(before, waiting.availability(&receiver.key)?.0);
+        assert_eq!(waiting.root(), root);
+        assert_eq!(round(&receiver, [2; 20], &seed, [1; 20])?.0, 1);
+        assert_eq!(std::fs::read(receiver.root.join("live.txt"))?, contents);
+        assert_ne!(before, receiver.tree()?.availability(&receiver.key)?.0);
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+
+        // A new remote availability snapshot invalidates the previous hint.
+        assert!(receiver.select(&id, false, false)?);
+        assert_eq!(receiver.tree()?.root(), root);
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (1, 1));
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?, (0, 0));
+        assert!(!receiver.root.join("live.txt").exists());
+
+        std::fs::write(owner.root.join("new.txt"), b"owner's new version")?;
+        owner.scan()?;
+        round(&receiver, [2; 20], &owner, [3; 20])?;
+        assert_eq!(round(&seed, [1; 20], &receiver, [2; 20])?.0, 1);
+        assert_eq!(seed.tree()?.root(), owner.tree()?.root());
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_directory_accepts_terminal_page_without_more() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut session, mut peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+        let responder = std::thread::spawn(move || -> Result<Tunnel> {
+            let open = peer.receive()?;
+            peer.mux(2, open.channel, &[])?;
+            for (offset, name, digest) in [(0, b"a", [7; 20]), (1, b"b", [8; 20])] {
+                let request = peer.receive()?;
+                let mut node = dict([
+                    ("offset", int(offset)),
+                    ("file", bytes([0; 20])),
+                    (
+                        "children",
+                        Value::Dict(BTreeMap::from([(name.to_vec(), bytes(digest))])),
+                    ),
+                ]);
+                if offset == 0 {
+                    node.put("more", int(1));
+                }
+                peer.message(
+                    request.channel,
+                    &dict([
+                        ("m", bytes(b"nodes")),
+                        (
+                            "nodes",
+                            Value::Dict(BTreeMap::from([(b"/".to_vec(), node)])),
+                        ),
+                    ]),
+                )?;
+            }
+            Ok(peer)
+        });
+        let channel = session.open()?;
+        let expected = crate::crypto::sha1(&[&[7; 20], &[8; 20]]);
+        let (leaf, children) =
+            session.diff_node(channel, &Vec::new(), &expected, &mut DiffBudget::default())?;
+        assert_eq!(leaf, vec![0; 20]);
+        assert_eq!(
+            children,
+            BTreeMap::from([(b"a".to_vec(), vec![7; 20]), (b"b".to_vec(), vec![8; 20])])
+        );
+        let _peer = responder.join().expect("peer responder panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_directory_rejects_inconsistent_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut session, mut peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
+        let responder = std::thread::spawn(move || -> Result<Tunnel> {
+            let open = peer.receive()?;
+            peer.mux(2, open.channel, &[])?;
+            let request = peer.receive()?;
+            let mut children = Dict::new();
+            children.insert(b"forged".to_vec(), bytes([7; 20]));
+            let node = dict([
+                ("offset", int(0)),
+                ("file", bytes([0; 20])),
+                ("children", Value::Dict(children)),
+            ]);
+            peer.message(
+                request.channel,
+                &dict([
+                    ("m", bytes(b"nodes")),
+                    (
+                        "nodes",
+                        Value::Dict(BTreeMap::from([(b"/".to_vec(), node)])),
+                    ),
+                ]),
+            )?;
+            Ok(peer)
+        });
+        let channel = session.open()?;
+        let error = session
+            .diff_node(channel, &Vec::new(), &[6; 20], &mut DiffBudget::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("hashes differ"));
+        let _peer = responder.join().expect("peer responder panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_manifest_reconstructs_remote_only_paths_and_piece_counts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("wide"))?;
+        std::fs::create_dir_all(source.join("nested"))?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let read = ShareKey::parse(&key.read_key())?;
+        let owner = Arc::new(Folder::new(
+            source.clone(),
+            key,
+            dir.path().join("source-index"),
+            [2; 20],
+            false,
+            Default::default(),
+        )?);
+        for n in 0..1024 {
+            std::fs::write(source.join("wide").join(format!("old-{n:04}")), [])?;
+        }
+        std::fs::write(source.join("nested/modified"), b"old content")?;
+        std::fs::write(source.join("nested/deleted"), b"delete this")?;
+        std::fs::write(source.join("unselected"), b"another file")?;
+        owner.scan()?;
+        let original = owner.tree()?;
+        let mut entries = original.entries.clone();
+        let mut only = entries[&vec![b"wide".to_vec(), b"old-0000".to_vec()]]
+            .field("main")?
+            .clone();
+        let only_path = vec![b"local-only".to_vec()];
+        only.put("path", crate::crypto::path_value(&only_path));
+        entries.insert(only_path, owner.key.sign(only)?);
+        entries
+            .get_mut(&vec![b"unselected".to_vec()])
+            .unwrap()
+            .put("have", int(0));
+        let local = Tree::new(entries, &owner.key)?;
+
+        std::fs::write(
+            source.join("nested/modified"),
+            b"new content, different size",
+        )?;
+        owner.scan()?;
+        let changed = owner.tree()?;
+        let receiver_root = dir.path().join("receiver");
+        std::fs::create_dir(&receiver_root)?;
+        let receiver = Arc::new(Folder::new(
+            receiver_root,
+            read,
+            dir.path().join("receiver-index"),
+            [1; 20],
+            false,
+            Default::default(),
+        )?);
+        let fetch = |local: &Tree, expected: &Tree| -> Result<Vec<Vec<u8>>> {
+            let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
+            client.remote = [2; 20];
+            server.local = [2; 20];
+            let paused = Arc::new(AtomicBool::new(false));
+            let rates = Arc::new(Rates::new(0, 0)?);
+            let mut responder =
+                Session::new(server, Arc::clone(&owner), paused.clone(), rates.clone());
+            let responder = std::thread::spawn(move || {
+                while responder.dispatch().is_ok() {}
+                responder.manifest_paths
+            });
+            let mut session = Session::new(client, Arc::clone(&receiver), paused, rates);
+            let (channel, public, root) = session.open_state(local.root())?;
+            assert_eq!(root, expected.root());
+            let result = session.fetch_incremental(channel, public.as_ref(), &root, local);
+            drop(session);
+            let requests = responder.join().expect("peer responder panicked");
+            let rebuilt = result?;
+            assert_eq!(rebuilt.root(), expected.root());
+            assert_eq!(rebuilt.entries, expected.entries);
+            Ok(requests)
+        };
+        assert_eq!(fetch(&local, &changed)?, [b"/nested/modified//".to_vec()]);
+        std::fs::remove_file(source.join("nested/deleted"))?;
+        std::fs::write(source.join("nested/added"), b"added")?;
+        owner.scan()?;
+        let updated = owner.tree()?;
+        let paths = fetch(&changed, &updated)?;
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|path| path.starts_with(b"/nested/")));
+        assert_eq!(
+            updated.entries[&vec![b"nested".to_vec(), b"deleted".to_vec()]]
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
     fn selective_idle_reconcile_reuses_remote_availability_across_connections() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("source");
@@ -1708,6 +2498,8 @@ mod tests {
             },
         )?);
 
+        let last_paths = std::cell::RefCell::new(Vec::new());
+        let omit_bitlist = std::cell::Cell::new(false);
         let round = |peer_id, uploading: bool| -> Result<(usize, Vec<Vec<u8>>)> {
             let (mut client, mut server) = crate::wire::test_tunnels(&owner.key.share)?;
             client.remote = peer_id;
@@ -1720,16 +2512,22 @@ mod tests {
             }
             let mut responder =
                 Session::new(server, Arc::clone(&owner), paused.clone(), owner_rates);
+            responder.omit_availability_bitlist = omit_bitlist.get();
             let responder = std::thread::spawn(move || {
                 while responder.dispatch().is_ok() {}
-                (responder.manifest_requests, responder.availability_requests)
+                (
+                    responder.manifest_requests,
+                    responder.availability_requests,
+                    responder.manifest_paths,
+                )
             });
             let mut session = Session::new(client, Arc::clone(&receiver), paused, rates);
             let result = session.reconcile();
             drop(session);
             let seen = responder.join().expect("peer responder panicked");
             result?;
-            Ok(seen)
+            *last_paths.borrow_mut() = seen.2;
+            Ok((seen.0, seen.1))
         };
         assert_eq!(round([2; 20], true)?, (1, vec![]));
         assert_eq!(receiver.tree()?.root(), full.root());
@@ -1742,8 +2540,10 @@ mod tests {
 
         let idle_hash = receiver.tree()?.availability(&receiver.key)?.0.to_vec();
         assert_ne!(remote_hash, idle_hash);
-        assert_eq!(round([2; 20], false)?, (0, vec![remote_hash.clone()]));
-        assert_eq!(round([2; 20], true)?, (1, vec![idle_hash]));
+        assert_eq!(round([2; 20], false)?, (1, vec![remote_hash.clone()]));
+        let paused_hash = owner.key.hash(&[full.root(), &[2, 2]].concat());
+        assert_eq!(round([2; 20], false)?, (0, vec![paused_hash.clone()]));
+        assert_eq!(round([2; 20], true)?, (1, vec![paused_hash]));
 
         let id = hex::encode(crate::crypto::sha1(&[b"live.txt"]));
         assert!(receiver.select(&id, true, false)?);
@@ -1752,7 +2552,15 @@ mod tests {
 
         std::fs::write(source.join("new.txt"), b"new signed manifest")?;
         owner.scan()?;
-        assert_eq!(round([2; 20], true)?, (1, vec![]));
+        assert_eq!(round([2; 20], true)?, (1, vec![vec![0; 20]]));
+        assert_eq!(*last_paths.borrow(), [b"/new.txt//".to_vec()]);
+        assert_eq!(receiver.tree()?.root(), owner.tree()?.root());
+
+        std::fs::write(source.join("compat.txt"), b"fallback")?;
+        owner.scan()?;
+        omit_bitlist.set(true);
+        assert_eq!(round([2; 20], true)?, (1, vec![vec![0; 20]]));
+        assert_eq!(*last_paths.borrow(), [b"/".to_vec()]);
         assert_eq!(receiver.tree()?.root(), owner.tree()?.root());
         Ok(())
     }
@@ -1848,7 +2656,9 @@ mod tests {
         let key = crate::advanced::test_owner(dir.path().into())?;
         let (mut session, _peer) = session(dir.path(), ShareKey::advanced(Arc::new(key)))?;
         let mut state = State::default();
+        let before = session.folder.sync_revision();
         session.state([1; 4], &mut state, dict([("m", bytes(b"state_notify"))]))?;
+        assert_ne!(before, session.folder.sync_revision());
         assert!(!state.seen_identity);
         assert!(session
             .state([1; 4], &mut state, dict([("m", bytes(b"get_root"))]))

@@ -16,7 +16,8 @@ from threading import RLock
 from .codec import decode, encode
 from .identity import generate_peer_id
 from .state_contract import (
-    APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, read_record, valid_folder_id, write_record,
+    APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, folder_format,
+    read_folder_selection, read_record, valid_folder_id, write_folder_selection, write_record,
 )
 
 _FOLDER_ARRAYS = ("hosts", "selected", "excluded")
@@ -208,10 +209,27 @@ class Store(StageProgress):
         with self.transaction() as db:
             rows = db.execute("SELECT id, config FROM folders ORDER BY id").fetchall()
         for folder_id, raw in rows:
-            values = read_record(json.loads(raw), FOLDER_FIELDS, FOLDER_REQUIRED, arrays=_FOLDER_ARRAYS)
+            row = json.loads(raw)
+            values = read_record(row, FOLDER_FIELDS, FOLDER_REQUIRED, arrays=_FOLDER_ARRAYS)
+            for field in ("selected", "excluded"):
+                values[field] = read_folder_selection(row, field)
             if not valid_folder_id(folder_id) or values["id"] != folder_id:
                 raise ValueError("Persisted folder ID does not match its row")
             yield FolderConfig(**values)
+
+    def upgrade_folder_selections(self):
+        # The caller validates registered indexes before this conversion.
+        # Migrate text/surrogateescape rows in a single transaction, and
+        # preserve every unrelated field. Already formatted rows are untouched.
+        with self.transaction() as db:
+            for fid, raw in db.execute("SELECT id, config FROM folders").fetchall():
+                row = json.loads(raw)
+                if "format" in row:
+                    continue
+                for field in ("selected", "excluded"):
+                    row[field] = write_folder_selection(read_folder_selection(row, field))
+                row["format"] = folder_format(row["key"])
+                db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(row), fid))
 
     @staticmethod
     def _put_folder(db, config):
@@ -222,6 +240,9 @@ class Store(StageProgress):
         if (config.path is not None and row.get("path") != config.path) or row.get("key") != config.key:
             row.pop("root_identity", None)
         row.update(write_record(config, FOLDER_FIELDS, arrays=_FOLDER_ARRAYS))
+        row["format"] = folder_format(config.key)
+        for field in ("selected", "excluded"):
+            row[field] = write_folder_selection(getattr(config, field))
         db.execute(
             "INSERT INTO folders VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config",
             (config.id, json.dumps(row)),

@@ -20,6 +20,61 @@ from xattr_helpers import getxattr, listxattr, removexattr, setxattr
 
 class SyncWorkflowTests(DaemonTestCase):
     @requires_version("v2", feature="sync")
+    def test_selective_read_only_seed_serves_later_selection(self):
+        owner = self.start_node("seed-owner", command=self.peer_command)
+        seed = self.start_node("selective-seed")
+        receiver = self.start_node("selective-receiver")
+        created = owner.add("ab")
+        name, payload = "live.txt", b"read-only selective peer payload"
+        write(owner, name, payload)
+
+        def join(node):
+            item = node.http("POST", "folders", {
+                "path": str(node.share), "secret": created["read_key"],
+                "selectivesync": True, "searchlan": False, "searchdht": False,
+                "usetracker": False, "relay": False,
+            })
+            fid = item["id"]
+            node.connect(fid, owner)
+            route = f"folders/{fid}"
+            def row():
+                return next((r for r in node.http("GET", route + "/files")["files"]
+                             if r["path"] == name), None)
+            wait_for("read-only selective metadata", 20, row)
+            self.assertFalse((node.share / name).exists())
+            return fid, route, row
+
+        seed_id, seed_route, seed_row = join(seed)
+        receive_id, receive_route, receive_row = join(receiver)
+        seed.http("PATCH", f"{seed_route}/files/{seed_row()['id']}", {"download": True})
+        wait_for("seed has selected file", 20, lambda: (
+            (seed.share / name).is_file() and (seed.share / name).read_bytes() == payload))
+        owner.stop()
+        for node, route in [(seed, seed_route), (receiver, receive_route)]:
+            for host in node.http("GET", f"{route}/knownhosts")["knownhosts"]:
+                node.http("DELETE", f"{route}/knownhosts/{host['id']}")
+
+        # Only the read-only seed can advertise the file now. Receiver
+        # declines unsolicited data until its explicit selection.
+        baseline = seed.http("GET", "client/session")["completed_tunnels"]
+        seed.connect(seed_id, receiver)
+        receiver_peer = receiver.http("GET", "client")["peerid"]
+        wait_for("authenticated selective peer observed by seed", 20, lambda: any(
+            p["id"] == receiver_peer and p["online"]
+            for p in seed.http("GET", f"{seed_route}/peers")["peers"]))
+        wait_for("repeat sessions have settled with an unselected file", 25, lambda: (
+            seed.http("GET", "client/session")["completed_tunnels"] >= baseline + 3))
+        self.assertEqual(receive_row()["progress"], 0)
+        self.assertFalse((receiver.share / name).exists())
+        # Receiver has no known host for the seed and cannot dial it. Its
+        # changed selection must be served on the seed's next inbound tunnel.
+        self.assertFalse(receiver.http("GET", f"{receive_route}/knownhosts")["knownhosts"])
+        receiver.http("PATCH", f"{receive_route}/files/{receive_row()['id']}", {"download": True})
+        wait_for("later selection pulls from read-only seed with owner offline", 20, lambda: (
+            (receiver.share / name).is_file() and (receiver.share / name).read_bytes() == payload))
+        self.assertEqual((seed.share / name).read_bytes(), payload)
+
+    @requires_version("v2", feature="sync")
     def test_offline_conflict_target_wins(self):
         self.check_offline_edit_conflict(target_wins=True)
 
@@ -243,15 +298,23 @@ class SyncWorkflowTests(DaemonTestCase):
         (owner.share / "removed").symlink_to("discarded-target")
         updated = receiver.share / "updated"
         removed = receiver.share / "removed"
-        wait_until(lambda: updated.is_symlink() and removed.is_symlink())
-
-        def signed_entry():
+        def signed_entry(path=b"updated"):
             uri = (receiver.state / "rustle-sync.sqlite3").as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as db:
-                return db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
-                                  (fid, b"updated")).fetchone()[0]
+                row = db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
+                                 (fid, path)).fetchone()
+                return row[0] if row is not None else None
 
+        # Both backends install the link before committing its signed record.
+        # Wait for both durable records as well as the filesystem state before
+        # restarting, rather than racing the database transaction.
+        wait_until(lambda: updated.is_symlink() and removed.is_symlink()
+                   and os.readlink(updated) == "old-target"
+                   and os.readlink(removed) == "discarded-target"
+                   and signed_entry() is not None
+                   and signed_entry(b"removed") is not None)
         before = signed_entry()
+        self.assertIsNotNone(before)
         receiver.stop()
         receiver.start(10)
         if writable:

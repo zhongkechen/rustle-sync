@@ -3,6 +3,7 @@
 """Observe a folder, sign local changes and safely apply remote versions."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import logging
 import os
@@ -28,13 +29,24 @@ from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .posix_acl import publication_acl, resolve_acl
-from .protocol import StandardKey
+from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
 from .store import FileRecord
 from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
 from .tree import Tree, is_sync_path, newer
 
 
 log = logging.getLogger(__name__)
+
+
+MAX_IDLE_SECONDS = 12
+# Require sustained unchanged reconciliations before lengthening outbound polls.
+OUTBOUND_IDLE_WARMUP_SECONDS = 6
+PEER_RECENT_SECONDS = 5
+DIRECT_ROUTE_RECENT_SECONDS = 15
+
+
+def idle_poll_seconds(streak):
+    return min(MAX_IDLE_SECONDS, 3 * (2 ** min(streak, 2)))
 
 
 ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
@@ -165,11 +177,82 @@ class Folder:
         self.lock = RLock()
         self.receive_lock = Lock()
         self.error = ""
+        self.locked_files = {}
         self.last_sync = 0
         self.peers = {}
         self.peer_names = {}
         self.retired_peers = {}
         self._peer_availability = {}
+        self._peer_reconciled = {}
+        self._active_peer_sessions = {}
+        self.sync_revision = 0
+        self._idle_contacts = {}
+
+    def notify_sync(self):
+        with self.lock:
+            self.sync_revision += 1
+
+    def idle_contact_waiting(self, endpoint, now):
+        with self.lock:
+            idle = self._idle_contacts.get(endpoint)
+            return idle is not None and idle[0] == self.sync_revision and now < idle[2]
+
+    def finish_contact(self, endpoint, idle, revision, now):
+        with self.lock:
+            previous = self._idle_contacts.pop(endpoint, None)
+            if idle and revision == self.sync_revision:
+                same = previous is not None and previous[0] == revision
+                first = previous[3] if same else now
+                if now - first < OUTBOUND_IDLE_WARMUP_SECONDS:
+                    # A single unchanged snapshot can occur in the middle of
+                    # a peer's publication burst. Keep the normal cadence.
+                    count, due = 0, now
+                else:
+                    count = min(2, previous[1] + 1) if same else 1
+                    due = now + idle_poll_seconds(count)
+                if len(self._idle_contacts) >= 4096:
+                    del self._idle_contacts[next(iter(self._idle_contacts))]
+                self._idle_contacts[endpoint] = (revision, count, due, first)
+
+    def peer_reconciled(self, peer_id):
+        with self.lock:
+            self._peer_reconciled.pop(peer_id, None)
+            if len(self._peer_reconciled) >= 4096:
+                del self._peer_reconciled[next(iter(self._peer_reconciled))]
+            self._peer_reconciled[peer_id] = time.monotonic()
+
+    def peer_session_started(self, peer):
+        with self.lock:
+            self._active_peer_sessions[peer] = self._active_peer_sessions.get(peer, 0) + 1
+
+    def peer_session_finished(self, peer):
+        with self.lock:
+            count = self._active_peer_sessions.get(peer, 0)
+            if count <= 1:
+                self._active_peer_sessions.pop(peer, None)
+            else:
+                self._active_peer_sessions[peer] = count - 1
+
+    def alternate_healthy_peer(self, peer):
+        # Match Rust: not the UI's online indicator. Require an actual
+        # successful reconcile, allow three missed idle polls and bound
+        # the additional grace for an authenticated in-flight operation.
+        with self.lock:
+            now = time.monotonic()
+            return any(
+                other != peer and now - last < 3 * MAX_IDLE_SECONDS + (
+                    OPERATION_TIMEOUT if self._active_peer_sessions.get(other) else IO_TIMEOUT
+                )
+                for other, last in self._peer_reconciled.items()
+            )
+
+    def redundant_peer_error(self, error, candidate=None):
+        if not getattr(error, "peer_transient_io", False):
+            return False
+        # Before a handshake completes, only the expected/previous
+        # identity is available. Never treat it as successful evidence.
+        peer = getattr(error, "reconcile_peer_id", candidate)
+        return self.alternate_healthy_peer(peer)
 
     def availability_checkpoint(self, peer, root):
         with self.lock:
@@ -177,14 +260,14 @@ class Folder:
             if checkpoint is not None and checkpoint[0] == root:
                 return checkpoint[1:]
             self._peer_availability.pop(peer, None)
-            return None, None
+            return None, None, False
 
-    def remember_availability(self, peer, root, remote, settled):
+    def remember_availability(self, peer, root, remote, settled, advertised):
         with self.lock:
             self._peer_availability.pop(peer, None)
             if len(self._peer_availability) == 64:
                 del self._peer_availability[next(iter(self._peer_availability))]
-            self._peer_availability[peer] = (root, remote, settled)
+            self._peer_availability[peer] = (root, remote, settled, advertised)
 
     def selective_idle(self, tree):
         """A same-root checkpoint cannot hide a newly selected or missing file."""
@@ -262,7 +345,7 @@ class Folder:
                 status = {"address": endpoint, **record}
                 # Incoming peers can use short-lived poll sessions. Keep the same
                 # five-second continuity window as the Rust roster.
-                if endpoint.startswith("incoming:") and now - status["lastseen"] < 5:
+                if endpoint.startswith("incoming:") and now - status["lastseen"] < PEER_RECENT_SECONDS:
                     status["online"] = True
                 prior = devices.get(peer_id)
                 # Prefer the endpoint that's still active, then its freshest observation.
@@ -280,12 +363,16 @@ class Folder:
             self.store.put_folder(config, reset_observations=reset)
             previous = self.config
             self.config = config
+            if previous != config:
+                self.notify_sync()
             if previous.path and previous.placeholders and (
                 previous.path != config.path or not config.selective or not config.placeholders
             ):
                 root = Path(previous.path)
                 for path in self.records:
                     self._remove_placeholder(root, path)
+            if previous.path != config.path:
+                self.locked_files.clear()
             if reset:
                 for cached in self.partials.values():
                     cached.discard()
@@ -322,6 +409,7 @@ class Folder:
                 if self.public is None:
                     self.store.set_setting(f"public:{self.config.id}", public.hex())
                     self.public = public
+                    self.notify_sync()
 
     def sign(self, main):
         if isinstance(self.key, AdvancedKey):
@@ -405,6 +493,8 @@ class Folder:
         with self.lock:
             if self.config != config:
                 return
+            if self.ignore is None or self.ignore.rules != rules.rules or self.streams.rules != stream_rules.rules:
+                self.notify_sync()
             self.ignore = rules
             self.streams = stream_rules
         markers = {}
@@ -520,7 +610,10 @@ class Folder:
                         raise OSError(ROOT_UNAVAILABLE)
                     if expected is None:
                         self.store.bind_root_identity(config.id, identity)
-                self.present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                if self.present != present:
+                    self.notify_sync()
+                self.present = present
                 self.commit(changes)
                 if self._placeholders_enabled() or markers:
                     desired = {}
@@ -574,6 +667,7 @@ class Folder:
             if config is not None:
                 self.config = config
             self.records = {**self.records, **changes}
+            self.notify_sync()
             for path in finished:
                 self.partials.pop(path).discard()
             if self._placeholders_enabled():
@@ -674,6 +768,9 @@ class Folder:
     def tree(self, *, allow_upload=True):
         with self.lock:
             entries = {}
+            unselected = set()
+            config = self.config
+            selected, excluded = set(config.selected), set(config.excluded)
             for wire_p, record in self.records.items():
                 if not self.entry_is_authorized(record.entry):
                     continue
@@ -695,17 +792,25 @@ class Folder:
                         self.present is not None and self.present.get(wire_p) == record.stamp
                     )
                     entry[b"have"] = main[b"npieces"] if available else 0
+                    if not self.wanted(config, disk_p, selected=selected, excluded=excluded):
+                        unselected.add(wire_p)
                 entries[wire_p] = entry
             partials = {}
             for wire_p, cached in self.partials.items():
                 disk_p = self.disk_path(wire_p)
                 if not self.visible(disk_p) or not self.entry_is_authorized(cached.entry):
                     continue
-                pieces = cached.available() if allow_upload and self.wanted(self.config, disk_p) else frozenset()
+                wanted = self.wanted(config, disk_p, selected=selected, excluded=excluded)
+                pieces = cached.available() if allow_upload and wanted else frozenset()
                 entries[wire_p] = {**cached.entry, b"have": len(pieces)}
+                if wanted:
+                    unselected.discard(wire_p)
+                else:
+                    unselected.add(wire_p)
                 if pieces:
                     partials[wire_p] = pieces
-        return Tree(entries, partials, hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
+        return Tree(entries, partials, unselected=unselected,
+                    hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
 
     def _piece_cache(self, config, entry, info, *, baseline=None, on_verified=None):
         if not config.path:
@@ -745,6 +850,7 @@ class Folder:
                     if self.partials.get(wire_p) is cache and cache.on_verified is not None:
                         self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
                         cache.on_verified = None
+                        self.notify_sync()
 
             if previous is not None and not same_version:
                 # Both generations have the same raw filename: retire the old
@@ -818,17 +924,22 @@ class Folder:
             yield src, record.info, None
 
     @staticmethod
-    def wanted(config, path):
+    def wanted(config, path, *, selected=None, excluded=None):
         if not config.selective:
             return True
-        decoded = os.fsdecode(b"/".join(path))
+        selected = config.selected if selected is None else selected
+        excluded = config.excluded if excluded is None else excluded
         # Longer component-aligned matches are more specific. Keep an
-        # exact tie excluded, matching the Rust daemon.
-        included = max((len(name) for name in config.selected
-                        if decoded == name or decoded.startswith(name + "/")), default=-1)
-        excluded = max((len(name) for name in config.excluded
-                        if decoded == name or decoded.startswith(name + "/")), default=-1)
-        return included > excluded
+        # exact tie excluded, matching the Rust daemon. Snapshot callers
+        # supply sets to avoid scanning every selected name per entry.
+        parts = [os.fsdecode(part) for part in path]
+        for length in range(len(parts), 0, -1):
+            prefix = "/".join(parts[:length])
+            if prefix in excluded:
+                return False
+            if prefix in selected:
+                return True
+        return False
 
     def remote_wins(self, entry):
         path = tuple(entry[b"main"][b"path"])
@@ -1020,7 +1131,33 @@ class Folder:
                 self.present[wire_p] = stamp
         return True
 
+    def observe_lock(self, path, *, error=None, completed=False):
+        # Only explicit OS busy errors are lock observations; ordinary
+        # permission failures and advisory locks are not inferred to be busy.
+        with self.lock:
+            if error is not None and error.errno in (errno.EBUSY, errno.ETXTBSY):
+                if len(self.locked_files) >= 1000 and path not in self.locked_files:
+                    self.locked_files.pop(min(self.locked_files))
+                self.locked_files[path] = error.errno
+            elif completed:
+                self.locked_files.pop(path, None)
+
     def apply(self, entry, fetch):
+        try:
+            applied = self._apply(entry, fetch)
+        except OSError as error:
+            if error.errno in (errno.EBUSY, errno.ETXTBSY):
+                disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                self.observe_lock(disk, error=error)
+            raise
+        if applied:
+            with self.lock:
+                if self.locked_files:
+                    disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                    self.observe_lock(disk, completed=True)
+        return applied
+
+    def _apply(self, entry, fetch):
         """Apply one verified remote entry, guarding against edits during transfer."""
         main = entry[b"main"]
         wire_p = tuple(main[b"path"])

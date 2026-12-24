@@ -2,6 +2,12 @@
 
 """Field names of the versioned disk contract, not runtime class layouts."""
 
+import os
+
+from .filesystem import safe_path
+from .ignore import internal_name
+
+
 APPLICATION_ID = 0x52534C53
 SCHEMA_VERSION = 1
 FOLDER_FIELDS = (
@@ -43,3 +49,48 @@ def valid_folder_id(value):
     """A portable, opaque identifier that is safe as a cache directory name."""
     return (isinstance(value, str) and 1 <= len(value) <= 128 and value.isascii()
             and all(char.isalnum() or char in "_-" for char in value))
+
+
+def folder_format(key):
+    """Return the persisted credential family (empty key denotes advanced)."""
+    if key == "":
+        return "advanced"
+    if not isinstance(key, str) or key[:1] not in "ABDEFGHM":
+        raise ValueError("Invalid stored share key family")
+    return key[0]
+
+
+def _selection_bytes(path):
+    parts = safe_path(path)
+    if any(internal_name(part) for part in parts):
+        raise ValueError("Invalid stored selection path")
+    return b"/".join(parts)
+
+
+def read_folder_selection(row, field):
+    """Absent format denotes a pre-release row of ordinary filesystem strings.
+
+    A formatted v1 row always holds lowercase hex of the full relative bytes.
+    Never guess whether a filename such as 'ff' is a legacy name or hex.
+    """
+    fmt = row.get("format")
+    if "format" in row and fmt != folder_format(row["key"]):
+        raise ValueError("Stored format differs from share key")
+    values = row.get(field, [])
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        raise ValueError(f"Expected an array of stored {field} paths")
+    result = []
+    for value in values:
+        if "format" not in row:
+            raw = _selection_bytes(value)
+        else:
+            raw = bytes.fromhex(value)
+            if raw.hex() != value:
+                raise ValueError(f"Invalid hexadecimal {field} path")
+            raw = _selection_bytes(raw)
+        result.append(os.fsdecode(raw))
+    return tuple(result)
+
+
+def write_folder_selection(paths):
+    return [_selection_bytes(path).hex() for path in paths]

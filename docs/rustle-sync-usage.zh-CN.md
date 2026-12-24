@@ -38,6 +38,8 @@
 | 列出待审批请求 | `GET /advanced/{id}/requests` | 在 `requests` 中返回请求 ID |
 | 批准、拒绝或调整成员权限 | `POST /advanced/{id}/members` | `member` 为成员 ID。`action` 取 `approve`、`deny`、`role` 或 `revoke`。审批和改权需给出 `role`，取 `read` 或 `write` |
 
+完成认证的旧版 `/gui/?action=...` 会话可通过 `getpendingrequests` 列出本机拥有的所有高级共享中的待审批请求。每行的 `id` 为本机共享 ID，`user_identity.fingerprint` 为申请人的成员 ID，`user_identity.username` 为申请人名称。将这两个 ID 分别作为 `setrequeststatus` 的 `folderid` 和 `fingerprint`；`status=1` 表示拒绝，`2` 为授权只读，`3` 为授权读写。对于已获批成员，`setuserpermission` 接受 `folderid`、`userid`（成员 ID）和 `access=1/2/3`，分别表示撤销、授予只读或授予读写权限。上述操作与 REST API 使用同一持久化状态和权限检查。Rustle 的申请记录没有请求权限级别，所有者需要明确选择。上述接口不支持转移所有权和旧版邀请生成、加入操作；请继续通过前述 REST 接口创建和加入邀请。
+
 与 Resilio Sync 3.1.3 互操作时，在两端将对方的 TCP 同步地址加入已知主机。如果对方获批后仍显示待审批，保留现有状态并重启客户端，让它重新连接并取得访问证书。共享身份和授权保存在守护进程状态中。参见 [E2E 适配指南](development.zh-CN.md#高级共享成员操作)。
 
 到期或撤销的邀请不能再用于加入。升级后，不带到期时间的旧邀请，以及开发版本中没有管理 ID 的邀请，都需要重新生成。邀请链接格式不变。已获批成员无需重新加入。 每个共享最多保留 256 个有效邀请和 256 条待审批请求，成员表最多保存 4,096 个身份。
@@ -59,7 +61,7 @@
 - A/B 和 G/H 是标准共享类型。加密共享中，D 可读写，E 可只读解密，F 只能保存和提供密文。只想让服务器持有密文时用 F。M 密钥用于关联自己的设备，不要当作文件夹邀请发给别人。
 - 只下载所需文件时，在添加共享时启用「选择性同步」，再从「文件」标签逐项下载。通过选择性同步移除本地副本，与直接在文件系统删除共享文件不同。读写共享中的普通删除可能传播到其他设备。
 
-对于管理 API 客户端，向 `PATCH /api/v2/folders/{id}/files/{fileId}` 发送 `{"download":false}` 只移除本地副本；显式添加 `"remove":true` 则会向其他设备发布签名删除记录。后者要求读写选择性共享中已有完整且未修改的本地普通文件，不支持目录、占位文件、未下载完的文件或只读共享。成功请求在保存删除记录后返回 `{"id":fileId,"removed":true}`，文件将不再出现在有效文件列表中。旧版 `setfilemode` 操作的 `selected=false&removefromall=true` 遵循同样的删除规则。
+对于管理 API 客户端，向 `PATCH /api/v2/folders/{id}/files/{fileId}` 发送 `{"download":false}` 只移除本地副本。取消目录选择会移除其中已下载且未发生修改的普通文件，保留目录及签名版本，不移除本地修改过或被忽略的文件；显式添加 `"remove":true` 则会向其他设备发布签名删除记录。后者要求读写选择性共享中已有完整且未修改的本地普通文件，不支持目录、占位文件、未下载完的文件或只读共享。成功请求在保存删除记录后返回 `{"id":fileId,"removed":true}`，文件将不再出现在有效文件列表中。旧版 `setfilemode` 操作的 `selected=false&removefromall=true` 遵循同样的删除规则。
 
 在共享详情的「同步偏好」中查看当前同步模式。勾选「显示 .rsls 占位符」只会改变占位文件的显示，不会开启或关闭选择性同步。
 
@@ -107,11 +109,23 @@ CPU 为本进程占用，磁盘曲线为状态目录所在文件系统的占用�
 | 长轮询 | `GET /events?after=0&timeout=25`；下次请求传返回的 `next`。若 `truncated` 为真，重新读取历史。 |
 | 通知 | `GET /notifications` 列未读；`DELETE /notifications/{id}` 标为已读。 |
 | 告警 | `GET /alerts`、`GET /alerts/{id}`；`PATCH /alerts/{id}` 提交 `{"acknowledged":true}`。 |
-| 会话统计 | `GET /client/session`；`POST /client/session/reset`。 |
+| 会话统计 | `GET /client/session`；`POST /client/session/reset`。统计全部已结束隧道及其中的出站隧道（`completed_outbound_tunnels`）。 |
 | 资源与日志 | `GET /debug/metrics`、`GET /debug/log.json`；`DELETE /debug/log?before=<Unix 秒>` 只清理更早的记录。 |
 | 高级首选项 | `GET /client/preferences?q=...` 查询支持的选项、默认值和枚举；`POST /client/preferences/reset` 提交 `{"name":"dlrate"}`。 |
 
-旧 `/gui/` 会话也支持 `history`、`events`、`getnotifications`、`deletenotification` 和 `getlog`；这不是对旧管理接口的完整兼容承诺。
+旧 `/gui/` 会话也支持 `history`、`events`、`getnotifications`、`deletenotification` 和 `getlog`；这不是对旧管理接口的完整兼容承诺。 旧版 `getstatuses` 操作返回 `value.speed.downspeed` 和 `value.speed.upspeed`（以非负整数表示每秒传输的内容字节数），根据最近四个 250 毫秒区间内的对端文件传输量估算。某个方向连续一秒没有内容传输时返回零；不将元数据、心跳或配置的限速值计入已传输内容。
+
+旧版 `getwebuicontext`、`getappinfo` 和 `getsysteminfo` 操作同样要求经过认证的会话。`getwebuicontext` 返回顶层 `context` 字符串，默认值为 `"{}"`。将 `webui.context` 配置为 JSON 文本（字符串而非 JSON 对象）；服务端每次启动后原样返回该值。不要在此客户端可见的上下文中包含秘密。`getappinfo` 返回 Rustle Sync 品牌、独立应用类型及占位符支持情况。`getsysteminfo` 返回平台、主机名、有效操作系统用户名和内置界面语言。两个信息接口均不返回认证设置及存储或共享目录路径。
+
+旧版诊断接口还包括：
+
+- `getsessionstats`：`value.max_speed`、`value.transferred` 和 `value.total_transferred` 均包含整型 `up` 和 `down`（速度为字节/秒，其余为文件内容字节数）。累计值从守护进程启动时开始计算，不跨重启持久化。`resetsessionstats` 重置本次会话的传输基准和峰值，保留累计值、实时速度、隧道统计及历史。现代会话接口使用同一组计数，现代 reset 接口同时重置隧道计数。
+- `getchartdata`：`type=0` 为进程 CPU 百分比，`1` 为下载，`2` 为上传（文件内容字节/秒），`from` 和 `to` 为包含边界的 Unix 秒。返回最近 180 个五秒采样中的实测 `{time,value}` 点。传输速率按照采样周期计算，缺失测量不返回。
+- `getpeersstat`：已实际观测到的对端列表，包括对端 `id`、本地共享 `transfer_id`、名称、在线状态、最后出现时间、地址和传输协议。不把全局流量计数虚构分配给单个对端。
+- `getdisksinfo`：守护进程存储与已挂载共享所处的可访问文件系统容量，按文件系统设备去重。`getperformancewarnings` 报告可用空间为零的文件系统。
+- `getwarnings` 和 `getlockedfiles`：使用 `id`、`isfolder=1` 查询共享。警告返回实际生效的共享告警，已确认的告警也会保留到恢复。锁定文件报告记录应用远程数据时实际遇到的文件繁忙错误（系统 EBUSY/ETXTBSY），成功应用后清除；最多保留 1,000 条路径，`limit` 范围为 1 至 1,000（默认 100）。不枚举建议性锁，不表示系统全局锁扫描。不支持非共享查询。
+
+以上为 Rustle 管理接口行为；尚未验证与原版成功响应的全部字段及持久化行为一致。
 
 ## 使用管理 API
 

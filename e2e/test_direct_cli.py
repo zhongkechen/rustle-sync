@@ -8,6 +8,7 @@ import sys
 from client_adapters import LOOPBACK, cli_invocation
 from hashlib import shake_256
 
+from cli_helpers import cli_output, wait_for_cli_list
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for, write
@@ -60,12 +61,13 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
 
         def listed():
             accepted = run("private-test")
-            self.assertEqual(accepted.returncode, 0, accepted.stderr)
-            return "bridge.txt" in accepted.stdout
+            return "bridge.txt" in cli_output(
+                accepted, protected_keys=(created["key"], created["read_key"]), polling=True
+            )
 
         # Allow the peer's initial scan to finish, but observe readiness
         # through the target CLI rather than the peer's own file index.
-        wait_for("file listed by the target over the internal bridge", 10, listed)
+        wait_for_cli_list("file listed by the target over the internal bridge", 10, listed)
         rejected = run("public-test")
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("internal", rejected.stderr)
@@ -114,19 +116,13 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         prefix = cli_invocation(self.command, "cli", "--peer",
                                 f"{LOOPBACK}:{daemon.peer_port}", "--key-file", str(key_file))
 
-        def call(*args, error=None):
+        def call(*args, error=None, polling=False):
+            if polling and (args[0] != "list" or error is not None):
+                raise AssertionError("Only successful list readiness can be polled")
             result = subprocess.run([*prefix, *map(str, args)], cwd=self.root,
                                     capture_output=True, text=True, timeout=35)
-            for secret in (key, *protected_keys):
-                self.assertFalse(secret in result.stdout or secret in result.stderr,
-                                 "CLI exposed share credentials")
-            if error is None:
-                self.assertEqual(result.returncode, 0, "CLI operation failed")
-            else:
-                self.assertEqual(result.returncode, 1, "CLI did not refuse the mutation")
-                self.assertTrue(error in result.stderr.lower(),
-                                "CLI did not explain the refused mutation")
-            return result.stdout
+            return cli_output(result, protected_keys=(key, *protected_keys),
+                              polling=polling, expected_error=error)
 
         return call
 
@@ -139,7 +135,7 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         name = "original.bin"
         payload = b"original read-only peer content"
         write(daemon, name, payload)
-        wait_for("read-only CLI sees the peer file", 15, lambda: name in call("list"))
+        wait_for_cli_list("read-only CLI sees the peer file", 15, lambda: name in call("list", polling=True))
         initial = self.root / "initial"
         call("pull", initial)
         self.assertEqual((initial / name).read_bytes(), payload)
@@ -183,7 +179,7 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         original = b"existing content"
         replacement = b"a different and longer replacement"
         write(daemon, name, original)
-        wait_for("existing file visible to CLI", 15, lambda: name in call("list"))
+        wait_for_cli_list("existing file visible to CLI", 15, lambda: name in call("list", polling=True))
         source = self.root / "replacement.bin"
         source.write_bytes(replacement)
 
@@ -212,10 +208,10 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
         for name, payload in files.items():
             write(daemon, name, payload)
         def tree_visible():
-            listing = call("list")
+            listing = call("list", polling=True)
             return all(name in listing for name in files)
 
-        wait_for("complete tree visible to CLI", 15, tree_visible)
+        wait_for_cli_list("complete tree visible to CLI", 15, tree_visible)
 
         call("delete", "tree", error="not empty")
         refused = self.root / "refused"

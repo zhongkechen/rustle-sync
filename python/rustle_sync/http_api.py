@@ -10,6 +10,7 @@ from ipaddress import ip_address
 import json
 import logging
 import os
+import pwd
 from pathlib import Path
 import re
 import secrets
@@ -17,6 +18,7 @@ import socket
 import socketserver
 import sqlite3
 import ssl
+import sys
 import time
 from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
@@ -25,7 +27,7 @@ from . import __version__ as VERSION
 from .archive import ARCHIVE, retention_days
 from .codec import sha
 from .daemon import ManagementError, endpoint, host_list, validate_default_sync_level, validate_share_file_ttl
-from .diagnostics import PREFERENCES, preferences
+from .diagnostics import PREFERENCES, integer, preferences
 from .protocol import StandardKey
 from .schedule import rate
 from .share_links import parse_folder_link
@@ -181,6 +183,7 @@ class ManagementServer(ThreadingHTTPServer):
 
     def __init__(self, address, node, config):
         self.node = node
+        self.context = config.get("context", "{}")
         self.username, self.password, self.password_hash, self.salt, self.api_key = (
             _management_credentials(config)
         )
@@ -662,8 +665,68 @@ class ManagementHandler(BaseHTTPRequestHandler):
             return value({"read": True})
         if action == "getlog":
             return {"status": 200, "lines": [item["message"] for item in node.diagnostics.journal(params)["history"]]}
+        if action in ("getsessionstats", "resetsessionstats", "getpeersstat", "getchartdata",
+                      "getdisksinfo", "getperformancewarnings", "getwarnings", "getlockedfiles"):
+            if self.command not in ("GET", "POST"):
+                raise ValueError("Unsupported method")
+            d = node.diagnostics
+            if action == "resetsessionstats":
+                result = d.traffic_statistics(reset=True)
+                d.record("management", "Transfer counters reset")
+                return value(result)
+            if action == "getsessionstats":
+                return value(d.traffic_statistics())
+            if action == "getchartdata":
+                return value(d.chart(params))
+            if action == "getdisksinfo":
+                return value(d.disks())
+            if action == "getperformancewarnings":
+                return value(d.performance_warnings())
+            if action == "getpeersstat":
+                with node.lock:
+                    folders = sorted((f for f in node.folders.values() if not f.config.service),
+                                     key=lambda f: f.config.id)
+                return value([{"transfer_id": folder.config.id,
+                               **{k: peer.get(k) for k in ("id", "name", "online", "lastseen", "transport", "address")}}
+                              for folder in folders for peer in folder.peer_statuses(paused=node.paused)])
+            fid = params.get("id") or params.get("folderid")
+            if not fid or not flag(params.get("isfolder", "1")):
+                raise ValueError("A folder id is required")
+            folder = node.folder(fid)
+            if folder.config.service:
+                raise ManagementError("Unknown folder", status=404)
+            if action == "getwarnings":
+                for option in ("all", "full"):
+                    if option in params:
+                        flag(params[option])
+                return value([warning for warning in d.alerts() if warning["folder"] == fid])
+            limit = integer(params, "limit", 100, 1, 1000)
+            with folder.lock:
+                rows = [{"path": management_file_name(b"/".join(path)),
+                         "error": code, "type": "busy"}
+                        for path, code in sorted(folder.locked_files.items())[:limit]]
+            return value(rows)
         if action == "version":
             return value(VERSION)
+        if action == "getwebuicontext":
+            return {"status": 200, "context": self.server.context}
+        if action == "getappinfo":
+            return value({"branding": "Rustle Sync", "install": "standalone",
+                          "placeholders_enabled": True})
+        if action == "getsysteminfo":
+            # Report the effective account, not Web UI credentials or environment overrides.
+            try:
+                username = pwd.getpwuid(os.geteuid()).pw_name
+                username.encode("utf-8")
+            except (KeyError, OSError, UnicodeError):
+                username = ""
+            try:
+                hostname = socket.gethostname()
+                hostname.encode("utf-8")
+            except (OSError, UnicodeError):
+                hostname = ""
+            return value({"os": "macos" if sys.platform == "darwin" else sys.platform,
+                          "hostname": hostname, "language": "zh-CN", "username": username})
         if action == "licenseagreed":
             return value({"usertermsagreed": True, "licenseagreed": True, "iswebuicredentialsset": True,
                           "passwordset": self.server.password is not None or self.server.password_hash is not None})
@@ -689,7 +752,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
             if action == "setpause":
                 node.set_pause(flag(params["value"]))
             pause = node.pause_status()
-            return value(pause if action != "getstatuses" else {**pause, "loading": False})
+            if action == "getstatuses":
+                pause.update(loading=False, speed={"downspeed": node.download.speed(),
+                                                   "upspeed": node.upload.speed()})
+            return value(pause)
         if action in ("getfoldersstoragepath", "setfoldersstoragepath", "getfoldersettings"):
             if action == "setfoldersstoragepath":
                 self.set_client_settings({"folders_storage_path": params["path"]})
@@ -698,6 +764,18 @@ class ManagementHandler(BaseHTTPRequestHandler):
             return value({"path": node.default_path})
         if action in ("getdir", "adddir", "getattr", "getsuggestedpath"):
             return self.dir_action(action, params)
+        if action == "getpendingrequests":
+            return value(node.advanced.legacy_pending())
+        if action in ("setrequeststatus", "setuserpermission"):
+            pending = action == "setrequeststatus"
+            level = params["status" if pending else "access"]
+            if level not in ("1", "2", "3"):
+                raise ValueError("Unsupported advanced access level")
+            change = ("deny" if pending else "revoke") if level == "1" else ("approve" if pending else "role")
+            role = {"2": "read", "3": "write"}.get(level)
+            return value(node.advanced.set_member(
+                params["folderid"], params["fingerprint" if pending else "userid"], change, role,
+            ))
         if action == "getmasterfolder":
             return value(node.master_status())
         if action == "getmfdevices":

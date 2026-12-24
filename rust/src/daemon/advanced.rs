@@ -98,6 +98,24 @@ impl Share {
         self.data.number_or("denied", 0).ok() == Some(1)
     }
 
+    fn pending_requests(&self) -> Result<Vec<Json>> {
+        Ok(self
+            .data
+            .field("members")?
+            .map()?
+            .iter()
+            .filter(|(_, value)| {
+                value.get("access_cert").is_none() && value.number_or("denied", 0).ok() != Some(1)
+            })
+            .map(|(user, record)| {
+                json!({
+                    "id": hex::encode(user),
+                    "name": String::from_utf8_lossy(record.data("name").unwrap_or_default()),
+                })
+            })
+            .collect())
+    }
+
     fn role(&self) -> &'static str {
         if self.denied() {
             return "denied";
@@ -442,6 +460,10 @@ impl Shares {
         }
     }
 
+    pub(super) fn mounted_folder(&self, id: &str) -> Option<Arc<Folder>> {
+        self.shares.get(id)?.folder.clone()
+    }
+
     pub(super) fn mounted(&self) -> impl Iterator<Item = Arc<Folder>> + '_ {
         self.shares
             .values()
@@ -577,6 +599,28 @@ impl Node {
                 }
             }
         }
+    }
+
+    pub(super) fn legacy_pending_requests(&self) -> Result<Json> {
+        let shares = self.advanced.lock().unwrap();
+        let mut rows = Vec::new();
+        for (id, share) in &shares.shares {
+            if share.data.num("owner")? != 1 {
+                continue;
+            }
+            // The enrollment identity has no requested permission level.
+            // Approval must specify one explicitly.
+            for request in share.pending_requests()? {
+                rows.push(json!({
+                    "id": id,
+                    "user_identity": {
+                        "fingerprint": request["id"],
+                        "username": request["name"],
+                    },
+                }));
+            }
+        }
+        Ok(json!(rows))
     }
 
     pub(super) fn advanced_route(
@@ -720,23 +764,7 @@ impl Node {
                 self.wake_sync();
                 Ok(json!({"id": hex::encode(management_id)}))
             }
-            (Method::Get, ["requests"]) => {
-                let requests: Vec<_> = share
-                    .data
-                    .field("members")?
-                    .map()?
-                    .iter()
-                    .filter(|(_, value)| {
-                        value.get("access_cert").is_none()
-                            && value.number_or("denied", 0).ok() != Some(1)
-                    })
-                    .map(|(user, record)| json!({
-                        "id": hex::encode(user),
-                        "name": String::from_utf8_lossy(record.data("name").unwrap_or_default()),
-                    }))
-                    .collect();
-                Ok(json!({"requests": requests}))
-            }
+            (Method::Get, ["requests"]) => Ok(json!({"requests": share.pending_requests()?})),
             (Method::Get, ["members"]) => {
                 let members = share
                     .data
@@ -1102,7 +1130,7 @@ impl Node {
             !key.active(&user) || key.role() == "revoked",
         )?;
         self.configure_tunnel(&mut tunnel);
-        self.sync_session(tunnel, folder, true)
+        self.sync_session(tunnel, folder, true).map(|_| ())
     }
 
     pub(super) fn connect_advanced(

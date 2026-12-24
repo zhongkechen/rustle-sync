@@ -5,6 +5,7 @@
 from bisect import bisect_left
 from collections import defaultdict
 from functools import cached_property
+from itertools import islice
 from struct import pack
 
 from .codec import encode, sha
@@ -35,9 +36,10 @@ def newer(left, right, *, hash_fn=sha):
 
 
 class Tree:
-    def __init__(self, entries, partials=None, *, hash_fn=sha, digest_size=20):
+    def __init__(self, entries, partials=None, *, unselected=(), hash_fn=sha, digest_size=20):
         self.entries = entries
         self.partials = partials or {}
+        self.unselected = frozenset(unselected)
         self.hash_fn = hash_fn
         self.digest_size = digest_size
         self.empty_root = bytes(digest_size)
@@ -94,16 +96,21 @@ class Tree:
                 bits.extend(pack("<I", len(partial)))
                 bits.extend(self.hash_fn(piece_bitmap(main[b"npieces"], partial, padded=True))[:4])
             else:
-                bits.append(1 if available else 2)
+                # v4 distinguishes intentionally unselected data from a
+                # wanted file with no pieces. The signed main is unchanged.
+                bits.append(1 if available else 8 if path in self.unselected else 2)
         return (self.hash_fn(self.root + bits) if bits else self.hash_fn(b"")), bytes(bits)
+
+    def remaining_children(self, path, offset):
+        return max(0, len(self.children.get(path, {})) - offset)
 
     def node(self, path, offset, limit):
         children = self.children.get(path, {})
-        page = dict(list(children.items())[offset:offset + limit])
+        page = dict(islice(children.items(), offset, offset + limit))
         return {b"offset": offset, b"children": page, b"file": self.leaves.get(path, self.empty_root),
                 b"more": max(0, len(children) - offset - len(page))}
 
     def query(self, paths):
-        requested = [tuple(value.strip(b"/").split(b"/")) if value.strip(b"/") else () for value in paths]
+        requested = [tuple(part for part in value.split(b"/") if part) for value in paths]
         return [entry for path, entry in sorted(self.entries.items())
                 if any(path[:len(prefix)] == prefix for prefix in requested)]

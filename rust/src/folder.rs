@@ -9,7 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -489,6 +489,7 @@ pub(crate) struct Tree {
     root: Node,
     digest_size: usize,
     partials: BTreeMap<RelativePath, Vec<bool>>,
+    pub(crate) unselected: BTreeSet<RelativePath>,
     availability: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -508,12 +509,37 @@ impl Tree {
             root,
             digest_size: key.digest_size(),
             partials: BTreeMap::new(),
+            unselected: BTreeSet::new(),
             availability: OnceLock::new(),
         })
     }
 
     pub(crate) fn root(&self) -> &[u8] {
         &self.root.hash
+    }
+
+    pub(crate) fn subtree_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        Some(&node.hash)
+    }
+
+    pub(crate) fn leaf_hash(&self, path: &[Vec<u8>]) -> Option<&[u8]> {
+        let mut node = &self.root;
+        for name in path {
+            node = node.children.get(name)?;
+        }
+        node.leaf.as_deref()
+    }
+
+    pub(crate) fn remaining_children(&self, path: &[Vec<u8>], offset: usize) -> usize {
+        let mut node = Some(&self.root);
+        for name in path {
+            node = node.and_then(|node| node.children.get(name));
+        }
+        node.map_or(0, |node| node.children.len().saturating_sub(offset))
     }
 
     pub(crate) fn node(&self, path: &[Vec<u8>], offset: usize, limit: usize) -> Value {
@@ -540,7 +566,7 @@ impl Tree {
         ])
     }
 
-    fn entries_under<'a>(
+    pub(crate) fn entries_under<'a>(
         &'a self,
         prefix: &'a RelativePath,
     ) -> impl Iterator<Item = (&'a RelativePath, &'a Value)> {
@@ -576,7 +602,14 @@ impl Tree {
                 bits.extend(u32::try_from(count)?.to_le_bytes());
                 bits.extend(&key.hash(&bitmap)[..4]);
             } else {
-                bits.push(if complete { 1 } else { 2 });
+                // The v4 unselected state is independent of the signed main.
+                bits.push(if complete {
+                    1
+                } else if self.unselected.contains(path) {
+                    8
+                } else {
+                    2
+                });
             }
         }
         let digest = if bits.is_empty() {
@@ -603,6 +636,7 @@ impl std::error::Error for RootUnavailable {}
 #[derive(PartialEq, Eq)]
 struct TreeCacheKey {
     generation: u64,
+    selective: bool,
     acl_hash: Option<[u8; 20]>,
     ignore_symlinks: bool,
     ignore_digest: Option<[u8; 20]>,
@@ -631,6 +665,7 @@ pub(crate) struct AvailabilityCheckpoint {
     root: Vec<u8>,
     pub(crate) remote: Vec<u8>,
     pub(crate) settled: Option<Vec<u8>>,
+    pub(crate) advertised: bool,
 }
 
 pub(crate) struct Folder {
@@ -638,6 +673,7 @@ pub(crate) struct Folder {
     pub(crate) key: ShareKey,
     pub(crate) active: AtomicBool,
     pub(crate) last_sync: AtomicI64,
+    sync_hint: AtomicU64,
     extended_attributes: bool,
     posix_fs_acl_mode: u8,
     prefs: RwLock<Preferences>,
@@ -648,6 +684,7 @@ pub(crate) struct Folder {
     tree_cache: Mutex<Option<CachedTree>>,
     peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
     placeholder_state: Mutex<Option<PlaceholderState>>,
+    locked_files: Mutex<BTreeMap<RelativePath, i32>>,
 }
 
 struct ApplyPlan {
@@ -688,6 +725,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -698,6 +736,7 @@ impl Folder {
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
+            locked_files: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -716,6 +755,7 @@ impl Folder {
             key,
             active: AtomicBool::new(true),
             last_sync: AtomicI64::new(0),
+            sync_hint: AtomicU64::new(0),
             extended_attributes,
             prefs: RwLock::new(prefs),
             posix_fs_acl_mode: 0,
@@ -726,6 +766,7 @@ impl Folder {
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
+            locked_files: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -805,6 +846,18 @@ impl Folder {
 
     pub(crate) fn set_preferences(&self, prefs: Preferences) {
         *self.prefs.write().unwrap() = prefs;
+        self.notify_sync();
+    }
+
+    pub(crate) fn notify_sync(&self) {
+        self.sync_hint.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sync_revision(&self) -> (u64, u64) {
+        (
+            self.index.lock().unwrap().generation,
+            self.sync_hint.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -1079,6 +1132,7 @@ impl Folder {
         root: Vec<u8>,
         remote: Vec<u8>,
         settled: Option<Vec<u8>>,
+        advertised: bool,
     ) {
         let mut cache = self.peer_availability.lock().unwrap();
         cache.retain(|(id, _)| *id != peer);
@@ -1091,6 +1145,7 @@ impl Folder {
                 root,
                 remote,
                 settled,
+                advertised,
             },
         ));
     }
@@ -1170,7 +1225,8 @@ impl Folder {
     pub(crate) fn tree(&self) -> Result<Arc<Tree>> {
         let index = self.index.lock().unwrap();
         let dir = OpenDirectory::root(&self.root)?;
-        let ignore_symlinks = self.preferences().ignore_symlinks;
+        let preferences = self.preferences();
+        let ignore_symlinks = preferences.ignore_symlinks;
         let ignore_digest = if self.key.kind == b'F' {
             None
         } else {
@@ -1185,6 +1241,7 @@ impl Folder {
         let had_partials = !partial_sources.is_empty();
         let key = TreeCacheKey {
             generation: index.generation,
+            selective: preferences.selective,
             acl_hash: self.key.advanced.as_ref().map(|key| key.hash()),
             ignore_symlinks,
             ignore_digest,
@@ -1221,6 +1278,7 @@ impl Folder {
         };
         let streams = self.stream_rules(&dir)?;
         let mut entries = BTreeMap::new();
+        let mut unselected = BTreeSet::new();
         let mut ro_checked = Vec::new();
         let mut has_live_attributes = false;
         for (path, item) in &index.entries {
@@ -1260,16 +1318,23 @@ impl Folder {
                             })
                         })
                         .unwrap_or(false);
-                    ro_checked.push((path.clone(), disk_path, actual));
+                    ro_checked.push((path.clone(), disk_path.clone(), actual));
                     if !actual {
                         entry.put("have", int(0));
                     }
+                }
+                if logical.num("state")? == 1
+                    && matches!(logical.num("type")?, 1 | 5)
+                    && logical.number_or("npieces", 0)? > 0
+                    && !Self::wanted_with_selection(&index, &disk_path, preferences.selective)
+                {
+                    unselected.insert(path.clone());
                 }
                 entries.insert(path.clone(), entry);
             }
         }
         let mut partials = BTreeMap::new();
-        for (path, source) in partial_sources {
+        for (path, mut source) in partial_sources {
             let logical = self.key.logical(source.entry.field("main")?)?;
             let disk_path = read_path(logical.field("path")?)?;
             if rules.excludes(&disk_path) || !source.have.iter().any(|present| *present) {
@@ -1280,12 +1345,19 @@ impl Folder {
                     continue;
                 }
             }
-            partials.insert(path.clone(), source.have);
+            if Self::wanted_with_selection(&index, &disk_path, preferences.selective) {
+                unselected.remove(&path);
+                partials.insert(path.clone(), source.have);
+            } else {
+                unselected.insert(path.clone());
+                source.entry.put("have", int(0));
+            }
             entries.insert(path, source.entry);
         }
         let cacheable = !had_partials && !has_live_attributes;
         let mut tree = Tree::new(entries, &self.key)?;
         tree.partials = partials;
+        tree.unselected = unselected;
         let tree = Arc::new(tree);
         *self.tree_cache.lock().unwrap() = cacheable.then(|| CachedTree {
             key,
@@ -1310,6 +1382,12 @@ impl Folder {
                     candidate == path && source.entry.data("sig").ok() == Some(signature)
                 })
                 .context("requested file version is unavailable")?;
+            let logical = self.key.logical(source.entry.field("main")?)?;
+            let disk_path = read_path(logical.field("path")?)?;
+            ensure!(
+                self.wanted(&index, &disk_path),
+                "requested file version is unavailable"
+            );
             return Upload::partial(
                 source.stage,
                 source.marker,
@@ -1563,7 +1641,55 @@ impl Folder {
         Ok(self.plan(entry, &index)?.map(Incoming))
     }
 
+    pub(crate) fn locked_files(&self, limit: usize) -> Vec<(RelativePath, i32)> {
+        self.locked_files
+            .lock()
+            .unwrap()
+            .iter()
+            .take(limit)
+            .map(|(path, errno)| (path.clone(), *errno))
+            .collect()
+    }
+
+    fn observe_lock(&self, path: RelativePath, error: Option<&anyhow::Error>, completed: bool) {
+        let busy = error.and_then(|error| {
+            error.chain().find_map(|cause| {
+                let code = cause
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    .or_else(|| {
+                        cause
+                            .downcast_ref::<rustix::io::Errno>()
+                            .map(|err| err.raw_os_error())
+                    });
+                code.filter(|code| matches!(*code, libc::EBUSY | libc::ETXTBSY))
+            })
+        });
+        let mut locks = self.locked_files.lock().unwrap();
+        if let Some(code) = busy {
+            if locks.len() >= 1000 && !locks.contains_key(&path) {
+                locks.pop_first();
+            }
+            locks.insert(path, code);
+        } else if completed {
+            locks.remove(&path);
+        }
+    }
+
     pub(crate) fn finish<G>(
+        &self,
+        incoming: Incoming,
+        info: Value,
+        cache: &Pieces,
+        commit: impl FnOnce() -> Result<G>,
+    ) -> Result<bool> {
+        let path = incoming.0.disk_path.clone();
+        let result = self.finish_inner(incoming, info, cache, commit);
+        self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
+        result
+    }
+
+    fn finish_inner<G>(
         &self,
         Incoming(mut plan): Incoming,
         info: Value,
@@ -1779,6 +1905,18 @@ impl Folder {
         let Some(plan) = self.plan(entry, &index)? else {
             return Ok(());
         };
+        let path = plan.disk_path.clone();
+        let result = self.apply_without_data_tracked(&mut index, plan, refresh_placeholders);
+        self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
+        result.map(|_| ())
+    }
+
+    fn apply_without_data_tracked(
+        &self,
+        index: &mut Index,
+        plan: ApplyPlan,
+        refresh_placeholders: bool,
+    ) -> Result<bool> {
         let deleted = plan.logical.num("state")? == 2;
         let kind = plan.logical.num("type")?;
         let owner = if !deleted && matches!(kind, 1 | 2) {
@@ -1789,7 +1927,7 @@ impl Folder {
         let (parent, name) = match self.parent(&plan.disk_path, !deleted) {
             Ok(location) => location,
             Err(error) if deleted && missing_parent(&error) => {
-                return self.record(&mut index, plan, None, None)
+                return self.record(index, plan, None, None).map(|_| true)
             }
             Err(error) => return Err(error),
         };
@@ -1801,7 +1939,7 @@ impl Folder {
                 "destination changed during symlink install"
             );
             if !safe_share_symlink(&self.root, &plan.disk_path, plan.logical.data("link")?)? {
-                return Ok(());
+                return Ok(false);
             }
         }
         if let Some(status) = &status {
@@ -1914,11 +2052,11 @@ impl Folder {
         } else {
             parent.status(name)?.as_ref().map(stamp)
         };
-        self.record(&mut index, plan, current, None)?;
+        self.record(index, plan, current, None)?;
         if refresh_placeholders {
-            self.placeholders(&index, false)?;
+            self.placeholders(index, false)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2584,6 +2722,38 @@ mod version_order_tests {
     }
 
     #[test]
+    fn busy_file_diagnostics_bound_observations_and_clear_on_completion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let folder = Folder::new(
+            root,
+            ShareKey::generate(Some(2), None)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let path = vec![b"busy".to_vec()];
+        let denied: anyhow::Error = io::Error::from_raw_os_error(libc::EACCES).into();
+        folder.observe_lock(path.clone(), Some(&denied), false);
+        assert!(folder.locked_files(1000).is_empty());
+        let busy: anyhow::Error = io::Error::from_raw_os_error(libc::EBUSY).into();
+        folder.observe_lock(path.clone(), Some(&busy), false);
+        assert_eq!(folder.locked_files(1000), vec![(path.clone(), libc::EBUSY)]);
+        folder.observe_lock(path.clone(), None, false);
+        assert_eq!(folder.locked_files(1000).len(), 1);
+        folder.observe_lock(path, None, true);
+        assert!(folder.locked_files(1000).is_empty());
+        for n in 0..1001 {
+            folder.observe_lock(vec![format!("{n:04}").into_bytes()], Some(&busy), false);
+        }
+        assert_eq!(folder.locked_files(1001).len(), 1000);
+        assert_eq!(folder.locked_files(5).len(), 5);
+        Ok(())
+    }
+
+    #[test]
     fn time_only_signed_directory_mtime_survives_child_install() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("share");
@@ -3208,12 +3378,15 @@ mod index_batch_tests {
         let share = tempfile::tempdir()?;
         let db = Connection::open(state.path().join("rustle-sync.sqlite3"))?;
         db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
-        db.execute("INSERT INTO folders VALUES ('test', '{}')", [])?;
+        let key = ShareKey::generate(Some(2), None)?;
+        db.execute(
+            "INSERT INTO folders VALUES ('test', ?1)",
+            [serde_json::json!({"id":"test","key":key.text,"format":"A","name":"fixture","path":share.path()}).to_string()],
+        )?;
         let stored = StoredIndex {
             id: "test".into(),
             state: state.path().into(),
         };
-        let key = ShareKey::generate(Some(2), None)?;
         let folder = Folder::new_stored(
             share.path().into(),
             ShareKey::parse(&key.text)?,
@@ -3242,7 +3415,11 @@ mod index_batch_tests {
         assert_eq!(fs::read(&target)?, b"last local copy");
         assert!(folder.selected(&path));
         assert_eq!(folder.index.lock().unwrap().entries[&path].entry, original);
-        let rows = SqliteStore::open(state.path())?.files("test")?;
+        let store = SqliteStore::open(state.path())?;
+        let config = store.folder_config("test")?.unwrap();
+        assert_eq!(config["selected"], serde_json::json!(["6b6565702e747874"]));
+        assert_eq!(config["excluded"], serde_json::json!([]));
+        let rows = store.files("test")?;
         assert_eq!(rows.len(), 1);
         assert_eq!(decode(&rows[0].entry)?, original);
         assert!(!fs::read_dir(share.path())?
