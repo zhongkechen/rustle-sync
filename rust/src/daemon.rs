@@ -1333,7 +1333,9 @@ impl Node {
         {
             let mut attempts = self.contacts.lock().unwrap();
             if attempts.started.len() >= 8192 {
-                let Contacts { active, started, .. } = &mut *attempts;
+                let Contacts {
+                    active, started, ..
+                } = &mut *attempts;
                 started.retain(|key, attempt| {
                     state.folders.contains_key(&key.0)
                         && attempt.started.elapsed() < Duration::from_secs(600)
@@ -1623,7 +1625,9 @@ impl Node {
                 for client in clients {
                     if let Ok(stream) = client.connect(remote) {
                         let tunnel = self.connect_tunnel(stream, &folder, expected, false)?;
-                        return self.sync_session(tunnel, Arc::clone(&folder), false).map(Some);
+                        return self
+                            .sync_session(tunnel, Arc::clone(&folder), false)
+                            .map(Some);
                     }
                 }
                 Ok(None)
@@ -3603,7 +3607,13 @@ mod management_io_tests {
         contacts.finish_relay(&key, now, revision, true, &Ok(Some(true)));
         assert!(!contacts.begin_relay(&key, now + Duration::from_secs(5), revision));
         assert!(contacts.begin_relay(&key, now + Duration::from_secs(5), changed));
-        contacts.finish_relay(&key, now + Duration::from_secs(5), changed, false, &Ok(None));
+        contacts.finish_relay(
+            &key,
+            now + Duration::from_secs(5),
+            changed,
+            false,
+            &Ok(None),
+        );
         assert!(!contacts.begin_relay(&key, now + Duration::from_secs(6), changed));
         assert!(contacts.begin_relay(&key, now + Duration::from_secs(7), changed));
     }
