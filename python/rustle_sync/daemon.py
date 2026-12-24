@@ -1390,10 +1390,18 @@ class Node:
                 previous = folder.peers.get(host, {})
                 revision = folder.sync_revision
             try:
+                def mark_tcp_authenticated(peer_id, endpoint=host):
+                    with folder.lock:
+                        folder.set_peer_endpoint(endpoint, {
+                            "id": peer_id, "online": True, "lastseen": int(time.time()),
+                            "transport": "tcp",
+                        })
+
                 peer, idle = sync_peer(
                     folder, address, port, self.name.encode(),
                     track=self.track_socket, max_time_diff=self.sync_max_time_diff,
                     lan_peer_id=lan_peer_ids.get(host),
+                    on_authenticated=mark_tcp_authenticated,
                     **self._tunnel_compression_kwargs(),
                 )
             except TransferInterrupted:
@@ -1520,10 +1528,17 @@ class Node:
                         infos = socket.getaddrinfo(u_host, u_port, type=socket.SOCK_DGRAM)
                         u_addr = ip_address(infos[0][4][0].split("%", 1)[0])
                     u_addr = getattr(u_addr, "ipv4_mapped", None) or u_addr
+                    def mark_utp_authenticated(peer_id, endpoint=utp_key):
+                        with folder.lock:
+                            folder.set_peer_endpoint(endpoint, {
+                                "id": peer_id, "online": True, "lastseen": int(time.time()),
+                                "transport": "utp",
+                            })
+
                     peer, idle = sync_peer_connection(
                         folder, utp_sock, u_addr, u_port, self.name.encode(),
                         track=self.track_socket, max_time_diff=self.sync_max_time_diff,
-                        ifp=100,
+                        ifp=100, on_authenticated=mark_utp_authenticated,
                         **self._tunnel_compression_kwargs(),
                     )
                 except TransferInterrupted:
@@ -1617,10 +1632,17 @@ class Node:
                         infos = socket.getaddrinfo(r_host, r_port, type=socket.SOCK_STREAM)
                         r_addr = ip_address(infos[0][4][0].split("%", 1)[0])
                     r_addr = getattr(r_addr, "ipv4_mapped", None) or r_addr
+                    def mark_relay_authenticated(peer_id, endpoint=relay_key, via=relay_ep.key):
+                        with folder.lock:
+                            folder.set_peer_endpoint(endpoint, {
+                                "id": peer_id, "online": True, "lastseen": int(time.time()),
+                                "via": via, "transport": "relay",
+                            })
+
                     peer, idle = sync_peer_connection(
                         folder, relayed_sock, r_addr, r_port, self.name.encode(),
                         track=self.track_socket, max_time_diff=self.sync_max_time_diff,
-                        ifp=10000,
+                        ifp=10000, on_authenticated=mark_relay_authenticated,
                         **self._tunnel_compression_kwargs(),
                     )
                 except TransferInterrupted:

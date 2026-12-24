@@ -837,7 +837,7 @@ def sync_peer_connection(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None, lan_peer_id=None,
+    on_tunnel_stats=None, lan_peer_id=None, on_authenticated=None,
 ):
     advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
     standard_lan = (lan_peer_id is not None and isinstance(folder.key, StandardKey)
@@ -891,6 +891,10 @@ def sync_peer_connection(
         wire.authenticated = True
         if tunnel.remote_peer == folder.peer_id:
             raise ValueError("Cannot sync with the local peer ID")
+        # Record the outgoing contact before reconciliation so the roster
+        # matches incoming sessions and the file that transfer writes.
+        if on_authenticated is not None:
+            on_authenticated(tunnel.remote_peer.hex())
         try:
             with PeerSession(tunnel, folder, name, incoming=False, max_time_diff=max_time_diff) as session:
                 try:
@@ -916,7 +920,7 @@ def sync_peer(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None, lan_peer_id=None,
+    on_tunnel_stats=None, lan_peer_id=None, on_authenticated=None,
 ):
     connection = socket_io(socket.create_connection, (address, port), 5)
     endpoint = _canonical_ip(connection.getpeername()[0])
@@ -927,6 +931,7 @@ def sync_peer(
         compress_delay_size=compress_delay_size,
         compress_delay_time=compress_delay_time,
         on_tunnel_stats=on_tunnel_stats, lan_peer_id=lan_peer_id,
+        on_authenticated=on_authenticated,
     )
 
 

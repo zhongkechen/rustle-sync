@@ -37,11 +37,11 @@ class DaemonTestCase(unittest.TestCase):
         self.nodes = []
 
     def make_node(self, name, *, api_key=None, listen_host=LOOPBACK, command=None,
-                  share_basename=None, **config):
+                  share_basename=None, serve_args=(), **config):
         # Keep the fixture's directory choice out of the daemon configuration.
         fixture = {} if share_basename is None else {"share_basename": share_basename}
         node = (command or self.command).make(name, self.root / name, *next(self.ports),
-                             api_key=api_key, listen_host=listen_host,
+                             api_key=api_key, listen_host=listen_host, serve_args=serve_args,
                              config={"directory_root": str(self.root), **config}, **fixture)
         self.nodes.append(node)
         self.addCleanup(self.stop_node, node)
