@@ -776,15 +776,27 @@ impl Node {
             !root.starts_with(&self.storage) && !self.storage.starts_with(&root),
             "folder and daemon storage must be separate"
         );
-        let link = input.link.as_deref().map(links::parse_folder).transpose()?;
-        ensure!(
-            link.is_none() || input.secret.is_none(),
-            "provide a link or a key"
-        );
+        let secret = input
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let explicit_link = input
+            .link
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let secret_is_link = secret
+            .is_some_and(|value| value.starts_with("http://") || value.starts_with("https://"));
+        let link_text = explicit_link.or(secret.filter(|_| secret_is_link));
+        if let (Some(link), Some(secret)) = (link_text, secret) {
+            ensure!(secret == link, "provide a link or a key");
+        }
+        let link = link_text.map(links::parse_folder).transpose()?;
         let (key, link_name, link_hosts) = match link {
             Some(link) => (link.key, link.name, link.hosts),
             None => (
-                match input.secret.as_deref().filter(|key| !key.is_empty()) {
+                match secret {
                     Some(secret) => ShareKey::parse(secret)?,
                     None => ShareKey::generate(input.version, input.encrypted)?,
                 },
@@ -865,15 +877,28 @@ impl Node {
             path: root.clone(),
             secret: key.text.clone(),
             name,
-            hosts: if let Some(hosts) = &input.known_hosts {
-                master::known_hosts(hosts)?
-            } else if link_hosts.is_empty() {
-                previous.map(|old| old.hosts.clone()).unwrap_or_default()
-            } else {
-                link_hosts
+            hosts: {
+                let supplied = input
+                    .known_hosts
+                    .as_ref()
+                    .map(master::known_hosts)
+                    .transpose()?;
+                let mut hosts = link_hosts
                     .iter()
                     .map(|text| KnownHost::parse(text))
-                    .collect::<Result<_>>()?
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(supplied) = supplied {
+                    for host in supplied {
+                        if !hosts.iter().any(|existing| existing.id() == host.id()) {
+                            hosts.push(host);
+                        }
+                    }
+                    hosts
+                } else if hosts.is_empty() {
+                    previous.map(|old| old.hosts.clone()).unwrap_or_default()
+                } else {
+                    hosts
+                }
             },
             disconnected: false,
             job: None,
