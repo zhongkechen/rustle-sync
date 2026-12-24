@@ -328,6 +328,9 @@ class FolderApiMasterRejectionTests(unittest.TestCase):
                 reject({"path": str(share), "master": True, "force": True, "searchlan": False})
                 m_secret = StandardKey.generate(master=True).key.decode("ascii")
                 reject({"path": str(share), "secret": m_secret, "force": True, "searchlan": False})
+                m_link = "https://links.example.invalid/sharing/open/#r=folder&s=" + m_secret
+                reject({"path": str(share), "link": m_link, "force": True, "searchlan": False})
+                reject({"path": str(share), "secret": m_link, "force": True, "searchlan": False})
                 listing = api("GET", "/api/v2/folders")["data"]
                 self.assertEqual(listing["folders"], [])
                 self.assertEqual(listing["disconnectedfolders"], [])

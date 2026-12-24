@@ -161,6 +161,22 @@ mod tests {
     }
 
     #[test]
+    fn write_failure_closes_the_output_stream() -> io::Result<()> {
+        let (output, input) = UnixStream::pair()?;
+        drop(input);
+        let output = Output::start(Stream::Utp(output, "127.0.0.1:1234".parse().unwrap()), 8)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let _ = output.send(b"closed".to_vec());
+        while std::time::Instant::now() < deadline {
+            if !output.send(b"again".to_vec()) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("output stayed open after a write failure");
+    }
+
+    #[test]
     fn connection_budget_reuses_released_capacity() {
         let budget = Arc::new(ConnectionBudget::default());
         let a = "127.0.0.1".parse().unwrap();

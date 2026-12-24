@@ -533,6 +533,14 @@ fn datagram_reply(mut reply: Value, limit: usize) -> Option<Vec<u8>> {
 pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<()> {
     let peers = Arc::new(Peers::default());
     let sessions = Arc::new(ConnectionBudget::default());
+    let weak = Arc::downgrade(&peers);
+    thread::spawn(move || {
+        while let Some(peers) = weak.upgrade() {
+            peers.lock().unwrap().prune(&[], Instant::now(), ttl);
+            drop(peers);
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
     if udp {
         let endpoint = utp::Endpoint::bind(listener.local_addr()?)?;
         let peers = Arc::clone(&peers);
@@ -796,5 +804,148 @@ mod tests {
         normalized_addresses(&request, &mut entry);
         assert_eq!(entry.data("la").unwrap(), address);
         assert_eq!(entry.data("la_list").unwrap(), list);
+    }
+
+    #[test]
+    fn invalid_local_addresses_are_dropped() {
+        let oversized = vec![7; 64];
+        let too_many = encode(&Value::List(
+            (0..MAX_LOCAL_ADDRESSES + 1)
+                .map(|_| bytes(compact("127.0.0.1:4321".parse().unwrap())))
+                .collect(),
+        ));
+        let mixed = encode(&Value::List(vec![
+            bytes(compact("127.0.0.1:4321".parse().unwrap())),
+            bytes([1, 2, 3]),
+        ]));
+        let mut entry = dict([]);
+        normalized_addresses(
+            &dict([("la", bytes(&oversized)), ("la_list", bytes(&too_many))]),
+            &mut entry,
+        );
+        assert!(entry.data("la").is_err());
+        assert!(entry.data("la_list").is_err());
+        normalized_addresses(&dict([("la_list", bytes(&mixed))]), &mut entry);
+        assert!(entry.data("la_list").is_err());
+        for length in [4, 6, 16, 18] {
+            let mut entry = dict([]);
+            normalized_addresses(&dict([("la", bytes(vec![1; length]))]), &mut entry);
+            assert_eq!(entry.data("la").unwrap().len(), length);
+        }
+        let mut entry = dict([]);
+        normalized_addresses(&dict([("la", bytes([1, 2, 3, 4, 5]))]), &mut entry);
+        assert!(entry.data("la").is_err());
+    }
+
+    #[test]
+    fn datagram_reply_stays_within_budget_for_many_large_peers() {
+        let address = compact("192.0.2.10:4321".parse().unwrap());
+        let list = encode(&Value::List(
+            (0..MAX_LOCAL_ADDRESSES)
+                .map(|i| {
+                    bytes(compact(std::net::SocketAddr::from((
+                        [192, 0, 2, 10],
+                        4000 + i as u16,
+                    ))))
+                })
+                .collect(),
+        ));
+        let peers = (1..=MAX_PEERS)
+            .map(|i| {
+                dict([
+                    ("p", bytes([i as u8; 20])),
+                    ("la", bytes(&address)),
+                    ("la_list", bytes(&list)),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let reply = dict([
+            ("m", bytes(b"peers")),
+            ("share", bytes([9; 20])),
+            ("peers", Value::List(peers)),
+        ]);
+        let started = Instant::now();
+        let packet = datagram_reply(reply, 4096).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(packet.len() <= 4096);
+        let decoded = decode(&packet[DATAGRAM.len()..]).unwrap();
+        let selected = decoded.field("peers").unwrap().list().unwrap();
+        assert!(!selected.is_empty());
+        assert!(selected.len() < MAX_PEERS);
+        assert!(selected
+            .iter()
+            .all(|peer| peer.data("la_list").unwrap() == list));
+    }
+
+    #[test]
+    fn registry_prune_drops_stale_shares() {
+        let mut registry = Registry::default();
+        let share = vec![1; 20];
+        registry
+            .insert(
+                &share,
+                [2; 20],
+                Peer {
+                    last_seen: Instant::now() - Duration::from_secs(5),
+                    ip: "127.0.0.1".parse().unwrap(),
+                    data: dict([]),
+                    writer: Weak::new(),
+                },
+                false,
+            )
+            .unwrap();
+        registry.prune(&share, Instant::now(), Duration::from_secs(1));
+        assert!(registry.shares.is_empty());
+        assert_eq!(registry.record_count, 0);
+    }
+
+    fn start_tracker(udp: bool) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let _ = serve(listener, Duration::from_secs(2), udp);
+        });
+        thread::sleep(Duration::from_millis(50));
+        addr
+    }
+
+    fn tracker_query(addr: std::net::SocketAddr, request: &Value) -> Value {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write(&mut stream, request).unwrap();
+        read(&mut stream).unwrap().unwrap()
+    }
+
+    #[test]
+    fn tracker_rejects_invalid_local_addresses_on_the_wire() {
+        let addr = start_tracker(false);
+        let share = [3; 20];
+        let first = dict([
+            ("m", bytes(b"get_peers")),
+            ("peer", bytes([1; 20])),
+            ("share", bytes(share)),
+            ("lp", int(4000)),
+            ("la", bytes(vec![9; 40])),
+            (
+                "la_list",
+                bytes(encode(&Value::List(vec![bytes(vec![8; 30])]))),
+            ),
+        ]);
+        let reply = tracker_query(addr, &first);
+        assert!(reply.field("peers").unwrap().list().unwrap().is_empty());
+        let second = dict([
+            ("m", bytes(b"get_peers")),
+            ("peer", bytes([2; 20])),
+            ("share", bytes(share)),
+            ("lp", int(4001)),
+        ]);
+        let reply = tracker_query(addr, &second);
+        let peers = reply.field("peers").unwrap().list().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].data("la").is_err());
+        assert!(peers[0].data("la_list").is_err());
+        assert!(packet(&reply).unwrap().len() <= MAX_PACKET + 4);
     }
 }

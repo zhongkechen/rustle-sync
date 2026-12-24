@@ -159,6 +159,15 @@ fn post_folders_rejects_master_flag_and_supplied_m_keys() {
         daemon.http_port,
         json!({"path": path, "secret": secret, "force": true, "searchlan": false}),
     );
+    let link = format!("https://links.example.invalid/sharing/open/#r=folder&s={secret}");
+    reject_identity_request(
+        daemon.http_port,
+        json!({"path": path, "link": link, "force": true, "searchlan": false}),
+    );
+    reject_identity_request(
+        daemon.http_port,
+        json!({"path": path, "secret": link, "force": true, "searchlan": false}),
+    );
 
     let (status, listing) = request(daemon.http_port, "GET", "/api/v2/folders", None);
     assert_eq!(status, 200);

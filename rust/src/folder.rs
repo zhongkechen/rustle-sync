@@ -35,6 +35,8 @@ mod stored_index;
 pub(crate) use stored_index::StoredIndex;
 mod selective;
 mod streams;
+mod volume;
+pub(crate) use volume::VolumeBehavior;
 
 pub(crate) use partial::{next_partial_data, stage_name, verified_range, Pieces};
 pub(crate) use selective::{read_marker_file, Preferences};
@@ -72,6 +74,59 @@ pub(crate) fn visible_name(name: &[u8]) -> bool {
         && !name.starts_with(b".rustle-sync-")
         && !name.ends_with(b".!sync")
         && !name.ends_with(b".bts")
+}
+
+fn live_logical_path(folder: &Folder, record: &Record) -> Result<Option<RelativePath>> {
+    let logical = folder.key.logical(record.entry.field("main")?)?;
+    if logical.num("state")? != 1 {
+        return Ok(None);
+    }
+    Ok(Some(read_path(logical.field("path")?)?))
+}
+
+fn preserve_wire_path(
+    disk_path: &[Vec<u8>],
+    live_paths: &[RelativePath],
+    volume: VolumeBehavior,
+) -> RelativePath {
+    let mut mapped = Vec::new();
+    for (depth, part) in disk_path.iter().enumerate() {
+        if live_paths
+            .iter()
+            .any(|path| path.len() > depth && path[..depth] == mapped && path[depth] == *part)
+        {
+            mapped.push(part.clone());
+            continue;
+        }
+        let preserved = live_paths.iter().find_map(|path| {
+            (path.len() > depth
+                && path[..depth] == mapped
+                && volume.normalization_only(&path[depth], part))
+            .then(|| path[depth].clone())
+        });
+        mapped.push(preserved.unwrap_or_else(|| part.clone()));
+    }
+    mapped
+}
+
+fn equivalent_live_path(
+    path: &[Vec<u8>],
+    live_paths: &[RelativePath],
+    volume: VolumeBehavior,
+) -> Option<RelativePath> {
+    live_paths.iter().find_map(|candidate| {
+        (candidate.len() == path.len()
+            && candidate != path
+            && candidate
+                .iter()
+                .zip(path.iter())
+                .all(|(left, right)| volume.equivalent(left, right))
+            && candidate
+                .iter()
+                .zip(path.iter())
+                .any(|(left, right)| !volume.normalization_only(left, right)))
+        .then(|| candidate.clone())
+    })
 }
 
 fn share_file_location<'a>(root: &Path, path: &'a [Vec<u8>]) -> Result<(OpenDirectory, &'a [u8])> {
@@ -685,6 +740,10 @@ pub(crate) struct Folder {
     peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
     placeholder_state: Mutex<Option<PlaceholderState>>,
     locked_files: Mutex<BTreeMap<RelativePath, i32>>,
+    volume_override: Mutex<Option<VolumeBehavior>>,
+    volume_cache: Mutex<Option<VolumeBehavior>>,
+    name_conflicts: Mutex<BTreeMap<RelativePath, String>>,
+    remote_live: Mutex<Option<BTreeSet<RelativePath>>>,
 }
 
 struct ApplyPlan {
@@ -693,6 +752,8 @@ struct ApplyPlan {
     entry: Value,
     logical: Value,
     initial: Option<Stamp>,
+    rename_from: Option<Vec<u8>>,
+    conflict_with: Option<RelativePath>,
 }
 
 pub(crate) struct Incoming(ApplyPlan);
@@ -737,6 +798,10 @@ impl Folder {
             peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
             locked_files: Mutex::new(BTreeMap::new()),
+            volume_override: Mutex::new(None),
+            volume_cache: Mutex::new(None),
+            name_conflicts: Mutex::new(BTreeMap::new()),
+            remote_live: Mutex::new(None),
         })
     }
 
@@ -767,12 +832,58 @@ impl Folder {
             peer_availability: Mutex::new(VecDeque::new()),
             placeholder_state: Mutex::new(None),
             locked_files: Mutex::new(BTreeMap::new()),
+            volume_override: Mutex::new(None),
+            volume_cache: Mutex::new(None),
+            name_conflicts: Mutex::new(BTreeMap::new()),
+            remote_live: Mutex::new(None),
         })
     }
 
     pub(crate) fn with_posix_acl_mode(mut self, mode: u8) -> Self {
         self.posix_fs_acl_mode = if self.key.kind == b'F' { 0 } else { mode };
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_volume_behavior(self, volume: VolumeBehavior) -> Self {
+        *self.volume_override.lock().unwrap() = Some(volume);
+        *self.volume_cache.lock().unwrap() = Some(volume);
+        self
+    }
+
+    pub(crate) fn volume(&self) -> VolumeBehavior {
+        if let Some(volume) = *self.volume_override.lock().unwrap() {
+            return volume;
+        }
+        let mut cache = self.volume_cache.lock().unwrap();
+        if let Some(volume) = *cache {
+            return volume;
+        }
+        let volume = volume::detect_volume(&self.root);
+        *cache = Some(volume);
+        volume
+    }
+
+    pub(crate) fn set_remote_live(&self, paths: Option<BTreeSet<RelativePath>>) {
+        *self.remote_live.lock().unwrap() = paths;
+    }
+
+    pub(crate) fn name_conflict_message(&self) -> Option<String> {
+        self.name_conflicts.lock().unwrap().values().next().cloned()
+    }
+
+    fn remember_conflict(&self, path: RelativePath, message: String) {
+        self.name_conflicts.lock().unwrap().insert(path, message);
+    }
+
+    fn clear_conflict(&self, path: &RelativePath) {
+        self.name_conflicts.lock().unwrap().remove(path);
+    }
+
+    fn visible_on_volume(&self, path: &[Vec<u8>]) -> bool {
+        let volume = self.volume();
+        path.iter()
+            .all(|part| visible_name(part) && !volume.reserved_alias(part))
     }
 
     pub(crate) fn reset_local_observations(&self) {
@@ -976,6 +1087,7 @@ impl Folder {
         if !self.running() {
             return Ok(());
         }
+        self.set_remote_live(None);
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
             return self.reconcile_scan_markers(&index);
@@ -1006,10 +1118,19 @@ impl Folder {
             folder: self,
             index: &index,
             present: BTreeSet::new(),
+            present_disk: BTreeSet::new(),
             changes: BTreeMap::new(),
             root_dev: identity[0],
             root_witness: false,
+            volume: VolumeBehavior::default(),
+            live_paths: Vec::new(),
         };
+        scan.volume = self.volume();
+        scan.live_paths = index
+            .entries
+            .values()
+            .filter_map(|record| live_logical_path(self, record).ok().flatten())
+            .collect();
         scan.walk(&root, &mut Vec::new())?;
         if store.is_some()
             && expected.is_none()
@@ -1032,12 +1153,35 @@ impl Folder {
             let is_attribute = logical.num("type")? == 5;
             if rules.excludes(&path)
                 || logical.num("state")? != 1
+                || self.name_conflicts.lock().unwrap().contains_key(wire)
                 || (is_attribute
                     && (!streams.includes(path.last().context("attribute name is missing")?)
                         || rules.excludes(&path[..path.len() - 1])
                         || !streams::confirms_attribute_absence(&root, &path, &query)?))
             {
                 continue;
+            }
+            if let Some(actual) = scan.actual_disk_path(&path) {
+                if actual == path
+                    || actual
+                        .iter()
+                        .zip(path.iter())
+                        .all(|(left, right)| scan.volume.normalization_only(left, right))
+                {
+                    continue;
+                }
+                if equivalent_live_path(&path, &scan.live_paths, scan.volume).is_some()
+                    && scan.present_disk.iter().any(|present| {
+                        present != &path
+                            && present.len() == path.len()
+                            && present
+                                .iter()
+                                .zip(path.iter())
+                                .all(|(left, right)| scan.volume.equivalent(left, right))
+                    })
+                {
+                    continue;
+                }
             }
             self.version(&mut logical, Some(record), now())?;
             logical.put("state", int(2));
@@ -1489,7 +1633,7 @@ impl Folder {
         let logical = self.key.logical(main)?;
         let disk_path = read_path(logical.field("path")?)?;
         if !self.running()
-            || !disk_path.iter().all(|part| visible_name(part))
+            || !self.visible_on_volume(&disk_path)
             || logical.num("type")? == 5
             || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
             || (logical.num("type")? == 3
@@ -1530,12 +1674,59 @@ impl Folder {
             }
         }
         self.remove_owned_marker(&disk_path)?;
+        let volume = self.volume();
+        let mut rename_from = None;
+        let mut conflict_with = None;
+        let lookup_name = disk_path.last().cloned();
+        let parent_dir = volume::parent_directory(&self.root, &disk_path);
+        let actual = lookup_name
+            .as_ref()
+            .and_then(|name| volume::actual_name(&parent_dir, name, volume));
+        if let (Some(actual_name), Some(wanted)) = (actual.as_ref(), lookup_name.as_ref()) {
+            if actual_name != wanted {
+                let mut existing = disk_path.clone();
+                *existing.last_mut().unwrap() = actual_name.clone();
+                let local_existing_live = index.entries.values().any(|record| {
+                    live_logical_path(self, record)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|path| path == existing)
+                });
+                let remote_existing_live =
+                    self.remote_live
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_none_or(|live| {
+                            live.iter().any(|path| {
+                                path == &existing
+                                    || path.len() == existing.len()
+                                        && path
+                                            .iter()
+                                            .zip(existing.iter())
+                                            .all(|(left, right)| volume.equivalent(left, right))
+                            })
+                        });
+                if logical.num("state")? == 1 && local_existing_live && remote_existing_live {
+                    conflict_with = Some(existing);
+                } else if logical.num("state")? == 1
+                    && !volume.normalization_only(actual_name, wanted)
+                {
+                    rename_from = Some(actual_name.clone());
+                }
+            }
+        }
         let (status, previous_matches) = match self.parent(&disk_path, false) {
             Ok((parent, name)) => {
-                let status = parent.status(name)?;
+                let status_name = actual.as_deref().unwrap_or(name);
+                let status = if conflict_with.is_some() {
+                    None
+                } else {
+                    parent.status(status_name)?
+                };
                 let matches = match (previous, status.as_ref()) {
                     (Some(record), Some(status)) => {
-                        self.matches_observation(record, &parent, name, status)?
+                        self.matches_observation(record, &parent, status_name, status)?
                     }
                     _ => false,
                 };
@@ -1560,7 +1751,8 @@ impl Folder {
         } else {
             initial == baseline
         };
-        if (!read_only || initial.is_some() && !self.preferences().overwrite)
+        if conflict_with.is_none()
+            && (!read_only || initial.is_some() && !self.preferences().overwrite)
             && !matches_expected
             && !status.as_ref().is_some_and(EntryMeta::is_dir)
         {
@@ -1572,6 +1764,8 @@ impl Folder {
             entry: entry.clone(),
             logical,
             initial,
+            rename_from,
+            conflict_with,
         }))
     }
 
@@ -1637,8 +1831,17 @@ impl Folder {
     }
 
     pub(crate) fn begin(&self, entry: &Value) -> Result<Option<Incoming>> {
-        let index = self.index.lock().unwrap();
-        Ok(self.plan(entry, &index)?.map(Incoming))
+        let mut index = self.index.lock().unwrap();
+        let Some(plan) = self.plan(entry, &index)? else {
+            return Ok(None);
+        };
+        if let Some(existing) = plan.conflict_with.clone() {
+            let message = volume::conflict_message(&plan.disk_path, &existing);
+            self.remember_conflict(plan.disk_path.clone(), message);
+            self.record(&mut index, plan, None, None)?;
+            return Ok(None);
+        }
+        Ok(Some(Incoming(plan)))
     }
 
     pub(crate) fn locked_files(&self, limit: usize) -> Vec<(RelativePath, i32)> {
@@ -1718,6 +1921,21 @@ impl Folder {
         let mut index = self.index.lock().unwrap();
         if !self.current(&plan, &index)? {
             return Ok(false);
+        }
+        if let Some(existing) = plan.conflict_with.clone() {
+            let message = volume::conflict_message(&plan.disk_path, &existing);
+            self.remember_conflict(plan.disk_path.clone(), message);
+            self.record(&mut index, plan, None, Some(info))?;
+            return Ok(true);
+        }
+        if let Some(from) = plan.rename_from.clone() {
+            let (parent, name) = self.parent(&plan.disk_path, false)?;
+            unix::renameat(
+                &parent.0,
+                OsStr::from_bytes(&from),
+                &parent.0,
+                OsStr::from_bytes(name),
+            )?;
         }
         let (parent, name) = self.parent(&plan.disk_path, false)?;
         let opened = stamp(&opened_parent.0.metadata()?);
@@ -1919,6 +2137,23 @@ impl Folder {
     ) -> Result<bool> {
         let deleted = plan.logical.num("state")? == 2;
         let kind = plan.logical.num("type")?;
+        if let Some(existing) = plan.conflict_with.clone() {
+            let message = volume::conflict_message(&plan.disk_path, &existing);
+            self.remember_conflict(plan.disk_path.clone(), message);
+            self.record(index, plan, None, None)?;
+            return Ok(true);
+        }
+        if let Some(from) = plan.rename_from.clone() {
+            let (parent, name) = self.parent(&plan.disk_path, false)?;
+            unix::renameat(
+                &parent.0,
+                OsStr::from_bytes(&from),
+                &parent.0,
+                OsStr::from_bytes(name),
+            )?;
+        } else {
+            self.clear_conflict(&plan.disk_path);
+        }
         let owner = if !deleted && matches!(kind, 1 | 2) {
             posix_acl::resolve(&plan.logical, self.posix_fs_acl_mode)?
         } else {
@@ -1951,13 +2186,25 @@ impl Folder {
             )?;
         }
         if deleted {
-            if let Some(status) = status {
-                let flags = if status.is_dir() {
-                    unix::AtFlags::REMOVEDIR
-                } else {
-                    unix::AtFlags::empty()
-                };
-                unix::unlinkat(&parent.0, name_os, flags)?;
+            let volume = self.volume();
+            let parent_dir = volume::parent_directory(&self.root, &plan.disk_path);
+            let actual = volume::actual_name(&parent_dir, name, volume);
+            let same_spelling = actual
+                .as_ref()
+                .is_some_and(|actual| actual == name || volume.normalization_only(actual, name));
+            if same_spelling {
+                if let Some(status) = status {
+                    let flags = if status.is_dir() {
+                        unix::AtFlags::REMOVEDIR
+                    } else {
+                        unix::AtFlags::empty()
+                    };
+                    unix::unlinkat(
+                        &parent.0,
+                        OsStr::from_bytes(actual.as_ref().unwrap()),
+                        flags,
+                    )?;
+                }
             }
         } else if kind == 2 {
             if owner.is_some() && !status.as_ref().is_some_and(EntryMeta::is_dir) {
@@ -2412,15 +2659,18 @@ struct Scan<'a> {
     folder: &'a Folder,
     index: &'a Index,
     present: BTreeSet<RelativePath>,
+    present_disk: BTreeSet<RelativePath>,
     changes: BTreeMap<RelativePath, Record>,
     root_dev: u64,
     root_witness: bool,
+    volume: VolumeBehavior,
+    live_paths: Vec<RelativePath>,
 }
 
 impl Scan<'_> {
     fn walk(&mut self, dir: &OpenDirectory, prefix: &mut RelativePath) -> Result<()> {
         for name in dir.read_dir()? {
-            if !visible_name(&name) {
+            if !visible_name(&name) || self.volume.reserved_alias(&name) {
                 continue;
             }
             prefix.push(name.clone());
@@ -2430,6 +2680,17 @@ impl Scan<'_> {
             prefix.pop();
         }
         Ok(())
+    }
+
+    fn actual_disk_path(&self, path: &[Vec<u8>]) -> Option<RelativePath> {
+        let mut actual = Vec::new();
+        let mut directory = self.folder.root.clone();
+        for part in path {
+            let name = volume::actual_name(&directory, part, self.volume)?;
+            directory.push(OsStr::from_bytes(&name));
+            actual.push(name);
+        }
+        Some(actual)
     }
 
     fn observe(&mut self, dir: &OpenDirectory, path: &mut RelativePath, name: &[u8]) -> Result<()> {
@@ -2442,8 +2703,10 @@ impl Scan<'_> {
         {
             return Ok(());
         }
-        let wire = self.folder.key.wire_path(path);
+        let mapped = preserve_wire_path(path, &self.live_paths, self.volume);
+        let wire = self.folder.key.wire_path(&mapped);
         self.present.insert(wire.clone());
+        self.present_disk.insert(mapped.clone());
         if status.is_symlink() && self.folder.preferences().ignore_symlinks {
             return Ok(());
         }
@@ -2478,7 +2741,7 @@ impl Scan<'_> {
             }
         }
         let mut main = dict([
-            ("path", path_value(path)),
+            ("path", path_value(&mapped)),
             ("state", int(1)),
             ("write_times", int(1)),
         ]);
@@ -2487,7 +2750,7 @@ impl Scan<'_> {
         if status.is_symlink() {
             let target = dir.read_link(name)?;
             if !matches!(
-                safe_share_symlink(&self.folder.root, path, &target),
+                safe_share_symlink(&self.folder.root, &mapped, &target),
                 Ok(true)
             ) {
                 return Ok(());
@@ -3522,6 +3785,265 @@ mod index_batch_tests {
             .map(|r| r.entry.clone())
             .collect();
         assert_eq!(signed, entries);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod volume_name_tests {
+    use super::*;
+    use unicode_normalization::UnicodeNormalization;
+
+    fn folder(root: PathBuf, storage: PathBuf, volume: VolumeBehavior) -> Result<Folder> {
+        Ok(Folder::new(
+            root,
+            ShareKey::generate(Some(2), None)?,
+            storage,
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume))
+    }
+
+    fn signed_file(key: &ShareKey, path: &[&[u8]], size: usize, have: usize) -> Result<Value> {
+        let relative: RelativePath = path.iter().map(|part| part.to_vec()).collect();
+        let mut main = dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&relative)),
+            ("time", int(10)),
+            ("otime", int(1)),
+            ("type", int(1)),
+            ("state", int(1)),
+            ("size", int(size)),
+            ("npieces", int(usize::from(size > 0))),
+            ("perm", int(0o644)),
+        ]);
+        if size > 0 {
+            main.put("hash", bytes(vec![0; key.digest_size()]));
+        }
+        let mut entry = key.sign(main)?;
+        entry.put("have", int(have));
+        Ok(entry)
+    }
+
+    fn live_paths(folder: &Folder) -> Result<BTreeSet<RelativePath>> {
+        let index = folder.index.lock().unwrap();
+        let mut live = BTreeSet::new();
+        for record in index.entries.values() {
+            if let Some(path) = live_logical_path(folder, record)? {
+                live.insert(path);
+            }
+        }
+        Ok(live)
+    }
+
+    #[test]
+    fn detect_volume_matches_real_filesystem() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let detected = volume::detect_volume(temp.path());
+        fs::write(temp.path().join("Aa"), b"x")?;
+        let listed = volume::list_names(temp.path()).unwrap_or_default();
+        let insensitive =
+            temp.path().join("aa").exists() && !listed.iter().any(|name| name == b"aa");
+        assert_eq!(detected.case_insensitive, insensitive);
+        Ok(())
+    }
+
+    #[test]
+    fn case_sensitive_volume_keeps_distinct_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let detected = volume::detect_volume(&root);
+        let folder = folder(
+            root.clone(),
+            temp.path().join("index"),
+            VolumeBehavior::default(),
+        )?;
+        if detected.case_insensitive {
+            fs::write(root.join("Readme.md"), b"one")?;
+            folder.scan()?;
+            assert_eq!(
+                live_paths(&folder)?,
+                BTreeSet::from([vec![b"Readme.md".to_vec()]])
+            );
+            return Ok(());
+        }
+        fs::write(root.join("README.md"), b"upper")?;
+        fs::write(root.join("Readme.md"), b"mixed")?;
+        folder.scan()?;
+        assert_eq!(
+            live_paths(&folder)?,
+            BTreeSet::from([vec![b"README.md".to_vec()], vec![b"Readme.md".to_vec()]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn case_only_rename_rescans_and_restarts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let storage = temp.path().join("index");
+        let volume = VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+        };
+        let key = ShareKey::generate(Some(2), None)?;
+        let key_text = key.text.clone();
+        let folder = Folder::new(
+            root.clone(),
+            key,
+            storage.clone(),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+        fs::write(root.join("foo.txt"), b"original contents")?;
+        folder.scan()?;
+        fs::rename(root.join("foo.txt"), root.join("Foo.txt"))?;
+        folder.scan()?;
+        assert_eq!(
+            live_paths(&folder)?,
+            BTreeSet::from([vec![b"Foo.txt".to_vec()]])
+        );
+        assert_eq!(fs::read(root.join("Foo.txt"))?, b"original contents");
+        folder.scan()?;
+        let restarted = Folder::new(
+            root.clone(),
+            ShareKey::parse(&key_text)?,
+            storage,
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+        restarted.scan()?;
+        assert_eq!(
+            live_paths(&restarted)?,
+            BTreeSet::from([vec![b"Foo.txt".to_vec()]])
+        );
+        fs::rename(root.join("Foo.txt"), root.join("foo.txt"))?;
+        restarted.scan()?;
+        assert_eq!(
+            live_paths(&restarted)?,
+            BTreeSet::from([vec![b"foo.txt".to_vec()]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equivalent_collision_preserves_destination_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+        });
+        fs::write(root.join("README.md"), b"destination")?;
+        folder.scan()?;
+        let incoming = signed_file(&rw, &[b"Readme.md"], 0, 0)?;
+        folder.set_remote_live(Some(BTreeSet::from([
+            vec![b"README.md".to_vec()],
+            vec![b"Readme.md".to_vec()],
+        ])));
+        folder.apply_without_data(&incoming)?;
+        assert_eq!(fs::read(root.join("README.md"))?, b"destination");
+        assert!(folder.name_conflict_message().is_some());
+        folder.scan()?;
+        assert_eq!(fs::read(root.join("README.md"))?, b"destination");
+        Ok(())
+    }
+
+    #[test]
+    fn nfc_nfd_collision_preserves_destination_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: true,
+        });
+        let local: String = "café.txt".nfc().collect();
+        let remote: String = "café.txt".nfd().collect();
+        fs::write(root.join(&local), b"nfc-bytes")?;
+        folder.scan()?;
+        let incoming = signed_file(&rw, &[remote.as_bytes()], 0, 0)?;
+        folder.set_remote_live(Some(BTreeSet::from([
+            vec![local.as_bytes().to_vec()],
+            vec![remote.as_bytes().to_vec()],
+        ])));
+        folder.apply_without_data(&incoming)?;
+        assert_eq!(fs::read(root.join(&local))?, b"nfc-bytes");
+        assert!(folder.name_conflict_message().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_rename_and_reserved_alias_protect_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+        });
+        fs::create_dir(root.join(".sync"))?;
+        fs::write(root.join(".sync").join("ID"), b"keep-metadata")?;
+        fs::create_dir(root.join("Docs"))?;
+        fs::write(root.join("Docs").join("a.txt"), b"dir")?;
+        folder.scan()?;
+        fs::rename(root.join("Docs"), root.join("docs"))?;
+        folder.scan()?;
+        assert_eq!(
+            live_paths(&folder)?,
+            BTreeSet::from([
+                vec![b"docs".to_vec()],
+                vec![b"docs".to_vec(), b"a.txt".to_vec()]
+            ])
+        );
+        let main = dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&vec![b".SYNC".to_vec()])),
+            ("time", int(10)),
+            ("otime", int(1)),
+            ("type", int(2)),
+            ("state", int(1)),
+            ("perm", int(0o755)),
+        ]);
+        let incoming = rw.sign(main)?;
+        folder.apply_without_data(&incoming)?;
+        assert_eq!(fs::read(root.join(".sync").join("ID"))?, b"keep-metadata");
         Ok(())
     }
 }

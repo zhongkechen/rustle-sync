@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: MPL-2.0
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unicodedata
+import unittest
+
+from rustle_sync.index import Folder
+from rustle_sync.protocol import StandardKey
+from rustle_sync.store import FolderConfig, Store
+from rustle_sync.volume import (
+    CASE_INSENSITIVE, CASE_SENSITIVE, INSENSITIVE_NORMALIZING, VolumeBehavior, detect_volume,
+)
+
+
+def nfc(name):
+    return unicodedata.normalize("NFC", name).encode()
+
+
+def nfd(name):
+    return unicodedata.normalize("NFD", name).encode()
+
+
+class VolumeNameTests(unittest.TestCase):
+    def make_folder(self, work, *, volume=None):
+        root = work / "share"
+        root.mkdir()
+        store = Store(work / "state")
+        self.addCleanup(store.close)
+        key = StandardKey(StandardKey.generate(version=2).key)
+        config = FolderConfig("1", key.key.decode(), "share", str(root))
+        store.put_folder(config)
+        folder = Folder(config, store, b"P" * 20, key=key, volume=volume)
+        return root, folder, store, config, key
+
+    def live_paths(self, folder):
+        return {
+            path for path, record in folder.records.items()
+            if folder.logical_main(record.entry[b"main"])[b"state"] == 1
+        }
+
+    def reopen(self, config, store, key, volume=None):
+        return Folder(config, store, b"P" * 20, key=key, volume=volume)
+
+    def test_detect_volume_matches_real_filesystem(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            detected = detect_volume(root)
+            probe = root / "Aa"
+            probe.write_bytes(b"x")
+            listed = {os.fsencode(entry.name) for entry in os.scandir(root)}
+            insensitive = (root / "aa").exists() and b"aa" not in listed
+            self.assertEqual(detected.case_insensitive, insensitive)
+            nfc_name, nfd_name = nfc("café"), nfd("café")
+            if nfc_name != nfd_name:
+                (root / os.fsdecode(nfc_name)).write_bytes(b"u")
+                listed = {os.fsencode(entry.name) for entry in os.scandir(root)}
+                normalizing = (root / os.fsdecode(nfd_name)).exists() and nfd_name not in listed
+                self.assertEqual(detected.unicode_normalizing, normalizing)
+
+    def test_case_sensitive_volume_keeps_distinct_names(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            root, folder, *_ = self.make_folder(work, volume=CASE_SENSITIVE)
+            detected = detect_volume(root)
+            if detected.case_insensitive:
+                (root / "Readme.md").write_bytes(b"one")
+                folder.scan()
+                self.assertEqual(self.live_paths(folder), {(b"Readme.md",)})
+                return
+            (root / "README.md").write_bytes(b"upper")
+            (root / "Readme.md").write_bytes(b"mixed")
+            folder.scan()
+            self.assertEqual(self.live_paths(folder), {(b"README.md",), (b"Readme.md",)})
+            self.assertEqual((root / "README.md").read_bytes(), b"upper")
+            self.assertEqual((root / "Readme.md").read_bytes(), b"mixed")
+
+    def test_case_only_rename_rescans_and_restarts(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            volume = CASE_INSENSITIVE if detect_volume(work).case_insensitive else CASE_INSENSITIVE
+            root, folder, store, config, key = self.make_folder(work, volume=volume)
+            (root / "foo.txt").write_bytes(b"original contents")
+            folder.scan()
+            (root / "foo.txt").rename(root / "Foo.txt")
+            folder.scan()
+            live = self.live_paths(folder)
+            self.assertEqual(live, {(b"Foo.txt",)})
+            self.assertEqual(folder.logical_main(folder.records[(b"foo.txt",)].entry[b"main"])[b"state"], 2)
+            self.assertEqual((root / "Foo.txt").read_bytes(), b"original contents")
+            folder.scan()
+            self.assertEqual(self.live_paths(folder), {(b"Foo.txt",)})
+            restarted = self.reopen(config, store, key, volume=volume)
+            restarted.scan()
+            self.assertEqual(self.live_paths(restarted), {(b"Foo.txt",)})
+            (root / "Foo.txt").rename(root / "foo.txt")
+            restarted.scan()
+            self.assertEqual(self.live_paths(restarted), {(b"foo.txt",)})
+            self.assertEqual((root / "foo.txt").read_bytes(), b"original contents")
+
+    def test_equivalent_collision_preserves_data_and_stops_retries(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            root, folder, *_ = self.make_folder(work, volume=CASE_INSENSITIVE)
+            (root / "README.md").write_bytes(b"destination")
+            folder.scan()
+            incoming, _ = self.signed(folder, b"Readme.md", b"source-bytes")
+            folder.set_remote_live([(b"README.md",), (b"Readme.md",)])
+            applied = folder.apply(incoming, lambda *args: None)
+            self.assertTrue(applied)
+            self.assertEqual((root / "README.md").read_bytes(), b"destination")
+            self.assertIn("equivalent names", folder.error)
+            self.assertFalse(folder.remote_wins(incoming))
+            folder.scan()
+            self.assertEqual((root / "README.md").read_bytes(), b"destination")
+            self.assertEqual(folder.logical_main(folder.records[(b"README.md",)].entry[b"main"])[b"state"], 1)
+
+    def test_nfc_nfd_collision_preserves_both_payloads(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            root, folder, *_ = self.make_folder(work, volume=INSENSITIVE_NORMALIZING)
+            local, remote = nfc("café.txt"), nfd("café.txt")
+            (root / os.fsdecode(local)).write_bytes(b"nfc-bytes")
+            folder.scan()
+            incoming, _ = self.signed(folder, remote, b"nfd-bytes")
+            folder.set_remote_live([(local,), (remote,)])
+            self.assertTrue(folder.apply(incoming, lambda *args: None))
+            remaining = (root / os.fsdecode(local)).read_bytes()
+            self.assertEqual(remaining, b"nfc-bytes")
+            self.assertIn("equivalent names", folder.error)
+            folder.scan()
+            self.assertEqual((root / os.fsdecode(local)).read_bytes(), b"nfc-bytes")
+
+    def test_directory_and_reserved_alias_protect_metadata(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            root, folder, *_ = self.make_folder(work, volume=CASE_INSENSITIVE)
+            (root / ".sync").mkdir()
+            marker = root / ".sync" / "ID"
+            marker.write_bytes(b"keep-metadata")
+            (root / "Docs").mkdir()
+            (root / "Docs" / "a.txt").write_bytes(b"dir")
+            folder.scan()
+            (root / "Docs").rename(root / "docs")
+            folder.scan()
+            self.assertEqual(self.live_paths(folder), {(b"docs",), (b"docs", b"a.txt")})
+            incoming = self.signed_dir(folder, (b".SYNC",))
+            folder.set_remote_live([(b".SYNC",)])
+            self.assertFalse(folder.apply(incoming, lambda *args: None))
+            self.assertEqual(marker.read_bytes(), b"keep-metadata")
+            self.assertTrue((root / ".sync").is_dir())
+
+    def signed(self, folder, name, data):
+        from rustle_sync.codec import encode, sha
+        from rustle_sync.publish import metadata
+        parts = [name] if isinstance(name, bytes) else list(name)
+        main = {
+            b"path": parts, b"state": 1, b"type": 1, b"size": len(data),
+            b"perm": 0o644, b"mtime": 1_700_000_000, b"owner": folder.peer_id,
+            b"time": 200, b"otime": 1,
+        }
+        entry = {b"main": main}
+        if data:
+            info = metadata(data)
+            main[b"hash"] = sha(info[b"pieces"])
+            main[b"npieces"] = len(info[b"pieces"]) // 20
+            entry[b"have"] = main[b"npieces"]
+        entry[b"sig"] = folder.key.sign_manifest(main)
+        return entry, data
+
+    def signed_dir(self, folder, path):
+        main = {
+            b"path": list(path), b"state": 1, b"type": 2, b"perm": 0o755,
+            b"mtime": 1_700_000_000, b"owner": folder.peer_id, b"time": 200, b"otime": 1,
+        }
+        return {b"main": main, b"sig": folder.key.sign_manifest(main)}
