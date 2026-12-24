@@ -10,7 +10,7 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 
-from . import Client
+from . import Client, __version__
 from .tracker import parse_host_port
 
 
@@ -61,6 +61,7 @@ def _build_parser():
         prog="rustle-sync",
         description="Rustle Sync CLI, persistent daemon, and self-hosted discovery/relay hub.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     top = parser.add_subparsers(dest="command", required=True)
 
     hub = top.add_parser(

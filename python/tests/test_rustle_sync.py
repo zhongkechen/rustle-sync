@@ -1294,6 +1294,23 @@ class PeerIdAndCliTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.folder = Path(stack.enter_context(TemporaryDirectory()))
 
+    def test_cli_reports_installed_release_version(self):
+        from rustle_sync import __version__
+        from contextlib import redirect_stderr
+
+        for flag in ("--version", "-V"):
+            with self.subTest(flag=flag):
+                with (
+                    patch("sys.argv", ["rustle-sync", flag]),
+                    redirect_stdout(StringIO()) as out,
+                    redirect_stderr(StringIO()) as err,
+                    self.assertRaises(SystemExit) as exit_status,
+                ):
+                    cli_main()
+                self.assertEqual(exit_status.exception.code, 0)
+                self.assertEqual(out.getvalue(), f"rustle-sync {__version__}\n")
+                self.assertEqual(err.getvalue(), "")
+
     def test_cli_list_names_escape_without_collapsing_bytes(self):
         from rustle_sync.__main__ import _quoted_name
 

@@ -37,16 +37,16 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 
 ### Installation
 
-Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), including prereleases, and choose one installation method below. Use matching release versions across deployment channels. The commands below use `v0.5.0-alpha.1` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
+Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), including prereleases, and choose one installation method below. Use matching release versions across deployment channels. The commands below use `v0.5.0-alpha.2` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
 
-> The first alpha focuses on Linux and A/B standard-share interoperability with Resilio Sync 3.1.3. Other features and platforms remain experimental; use disposable test data or backed-up directories. Prereleases do not establish stable compatibility guarantees.
+> The alpha releases focus on Linux and A/B standard-share interoperability with Resilio Sync 3.1.3. Other features and platforms remain experimental; use disposable test data or backed-up directories. Prereleases do not establish stable compatibility guarantees.
 
 #### Standalone Linux binary (recommended)
 
 Download the matching `rustle-sync-<version>-linux-x86_64.tar.gz` or `rustle-sync-<version>-linux-aarch64.tar.gz` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) into the same directory. No separate Rust, OpenSSL or SQLite installation is required; the Web UI is bundled. Supported baseline: glibc 2.35 and Linux kernel 5.15 or newer (Ubuntu 22.04+, Debian 12+); musl and glibc 2.34 (RHEL/Rocky 9) are not supported by these binaries.
 
 ```sh
-version=0.5.0-alpha.1
+version=0.5.0-alpha.2
 arch=$(uname -m)  # x86_64 or aarch64
 archive="rustle-sync-$version-linux-$arch.tar.gz"
 sha256sum -c "$archive.sha256" &&
@@ -64,20 +64,20 @@ Keep `$HOME/.local/bin` in your shell's `PATH`. See [daemon deployment](docs/rus
 Download `rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), when attached to the selected release. In the download directory, verify the checksum before opening the DMG:
 
 ```sh
-shasum -a 256 -c rustle-sync-0.5.0-alpha.1-macos-arm64.dmg.sha256
+shasum -a 256 -c rustle-sync-0.5.0-alpha.2-macos-arm64.dmg.sha256
 ```
 
 Drag `Rustle Sync.app` to `Applications` and launch it. The menu bar app keeps management on loopback; the bundled CLI is `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`. Set a custom port in `webui.listen` in its `config.json`, then restart the daemon from the menu.
 
 #### Python package (PyPI)
 
-On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, install the published package in a virtual environment. The equivalent Python version for the example alpha is `0.5.0a1` (PEP 440):
+On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, install the published package in a virtual environment. The equivalent Python version for the example alpha is `0.5.0a2` (PEP 440):
 
 ```sh
 python3 -c 'import ssl; assert ssl.HAS_PSK'
 python3 -m venv .rustle-venv
 . .rustle-venv/bin/activate
-python3 -m pip install 'rustle-sync==0.5.0a1'
+python3 -m pip install 'rustle-sync==0.5.0a2'
 rustle-sync --version
 ```
 
@@ -88,7 +88,7 @@ See the [PyPI project](https://pypi.org/project/rustle-sync/) for available vers
 If you prefer to compile the released crate yourself, install it from [crates.io](https://crates.io/crates/rustle-sync) using stable Rust, a C toolchain, pkg-config and OpenSSL development headers/libraries:
 
 ```sh
-cargo install --locked --version '=0.5.0-alpha.1' rustle-sync
+cargo install --locked --version '=0.5.0-alpha.2' rustle-sync
 rustle-sync --version
 ```
 
@@ -115,8 +115,8 @@ rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:808
 ### Container Images
 
 Use the published, version-tagged Linux AMD64/ARM64 images from GitHub Container Registry:
-`ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.1` (recommended) or
-`ghcr.io/zhongkechen/rustle-sync-python:v0.5.0-alpha.1`. Replace the example tag
+`ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2` (recommended) or
+`ghcr.io/zhongkechen/rustle-sync-python:v0.5.0-alpha.2`. Replace the example tag
 with the selected [GitHub Release](https://github.com/zhongkechen/rustle-sync/releases).
 Docker selects the architecture automatically. Sign in to GHCR first if the packages are private.
 
@@ -136,7 +136,7 @@ docker run -d --name rustle-sync \
   -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
   -v rustle-sync-data:/data \
   --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
-  ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.1
+  ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2
 ```
 
 Open <http://127.0.0.1:8888/gui/>. Keep the management port bound to host loopback.
