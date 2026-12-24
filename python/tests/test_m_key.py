@@ -2,16 +2,21 @@
 
 """Unit, multi-device linking, HTTP API tests for M keys."""
 
+import json
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
+from threading import Thread
 import time
 import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from cryptography.hazmat.primitives import serialization
 
 from rustle_sync import Client
 from rustle_sync.daemon import Node
+from rustle_sync.http_api import ManagementServer
 from rustle_sync.master import (
     build_device_info, generate_identity, peer_id_base32, peer_id_from_base32,
     read_master_directory, write_bencode_atomic,
@@ -275,6 +280,69 @@ class MKeyIntegrationTests(unittest.TestCase):
                 for node, store in ((n_c, s_c), (n_b, s_b), (n_a, s_a)):
                     node.close()
                     store.close()
+
+
+class FolderApiMasterRejectionTests(unittest.TestCase):
+    def test_post_folders_rejects_master_flag_and_supplied_m_keys(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            share = root / "share"
+            share.mkdir()
+            store = Store(root / "store")
+            node = Node(store, {
+                "device_name": "folder-api",
+                "listening_address": "127.0.0.1",
+                "listening_port": 0,
+                "directory_root": str(root),
+                "folder_rescan_interval": 0.2,
+                "enable_utp": False,
+            })
+            node.start()
+            server = ManagementServer(("127.0.0.1", 0), node, {"api_key": "tok-m-folder"})
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            def api(method, path, payload=None):
+                body = json.dumps(payload).encode() if payload is not None else None
+                headers = {"X-Api-Key": "tok-m-folder"}
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                request = Request(base + path, data=body, headers=headers, method=method)
+                with urlopen(request, timeout=5) as response:
+                    return json.loads(response.read().decode())
+
+            def reject(payload):
+                try:
+                    api("POST", "/api/v2/folders", payload)
+                except HTTPError as error:
+                    self.assertEqual(error.code, 400)
+                    body = json.loads(error.read().decode())
+                    self.assertEqual(body["status"], 400)
+                    self.assertIn("master endpoint", body["error"])
+                    error.close()
+                    return
+                self.fail("POST /api/v2/folders accepted an identity-key request")
+
+            try:
+                reject({"path": str(share), "master": True, "force": True, "searchlan": False})
+                m_secret = StandardKey.generate(master=True).key.decode("ascii")
+                reject({"path": str(share), "secret": m_secret, "force": True, "searchlan": False})
+                m_link = "https://links.example.invalid/sharing/open/#r=folder&s=" + m_secret
+                reject({"path": str(share), "link": m_link, "force": True, "searchlan": False})
+                reject({"path": str(share), "secret": m_link, "force": True, "searchlan": False})
+                listing = api("GET", "/api/v2/folders")["data"]
+                self.assertEqual(listing["folders"], [])
+                self.assertEqual(listing["disconnectedfolders"], [])
+                self.assertFalse(api("GET", "/api/v2/master")["data"]["active"])
+                self.assertEqual(len(node.folders), 0)
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                node.close()
+                store.close()
+
 
 class LocalFolderLabelTests(unittest.TestCase):
     def test_local_folder_labels_are_safe_components(self):

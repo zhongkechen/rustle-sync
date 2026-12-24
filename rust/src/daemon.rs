@@ -776,6 +776,10 @@ impl Node {
             !root.starts_with(&self.storage) && !self.storage.starts_with(&root),
             "folder and daemon storage must be separate"
         );
+        ensure!(
+            input.master != Some(true),
+            "add identity keys through the master endpoint"
+        );
         let secret = input
             .secret
             .as_deref()
@@ -946,6 +950,7 @@ impl Node {
                 link: None,
                 version: None,
                 encrypted: None,
+                master: None,
                 name: None,
                 selective: share.selective_sync,
                 // Explicit startup configuration intentionally registers existing data.
@@ -1903,6 +1908,7 @@ struct AddFolder {
     known_hosts: Option<Value>,
     version: Option<u8>,
     encrypted: Option<bool>,
+    master: Option<bool>,
     name: Option<String>,
     #[serde(rename = "selectivesync", alias = "selective_sync")]
     selective: Option<bool>,

@@ -6,7 +6,7 @@ Open the Web UI at `http://127.0.0.1:8888/gui/` on the machine where the daemon 
 
 ## Create or join a share
 
-1. On the first node, select **Add folder → Create**. New shares default to D/E/F: use D for read/write, E for read-only, and F only for a ciphertext replica. Select G/H (v4) or A/B (v2) explicitly if needed. Enter an absolute local path. Use an empty directory for the first test, and uncheck **Allow a non-empty directory** unless you intentionally want to share existing files.
+1. On the first node, select **Add folder → Create**. New shares default to D/E/F: use D for read/write, E for read-only, and F only for a ciphertext replica. Select G/H (v4) or A/B (v2) explicitly if needed. M identity keys are created only in the linked-device workflow, not from this form. Enter an absolute local path. Use an empty directory for the first test, and uncheck **Allow a non-empty directory** unless you intentionally want to share existing files.
 2. Open the new share's **Keys and settings**. Give the other node a **read-only key** if it only needs to receive. Use a read/write key only if that node should also be able to publish changes and deletions. If you set up a [share-link landing page](rustle-sync-hub.md#self-host-the-share-link-landing-page), you can create a link instead.
 3. On the receiving node, select **Add folder → Join by key or link**, paste it, and set a different absolute directory on that node. Keep LAN discovery enabled for a local network, or enter a reachable peer's **sync** address under **Known hosts**. To use a configured Hub, explicitly enable Tracker and Relay in the form or share preferences.
 4. Write one test file on the first node. Open the share's **Peers** and **Files** tabs to check the connection and whether the file has been indexed and downloaded. For a read/write share, test a change in the other direction before relying on it.
@@ -129,7 +129,7 @@ These are Rustle management responses; exact original-client success payloads an
 
 ## Use the management API
 
-Creating a folder or generating a new key without choosing a format defaults to D/E/F. Use `version: 2` for A/B or `version: 4` for G/H. Joining with an existing key or link keeps its format. One-time file transfers still default to v4.
+Creating a folder or generating a new key without choosing a format defaults to D/E/F. Use `version: 2` for A/B or `version: 4` for G/H. Joining with an existing key or link keeps its format. One-time file transfers still default to v4. `POST /api/v2/folders` rejects `"master": true` and supplied M keys with HTTP 400; create or join a linked-device identity with `POST /api/v2/master`.
 
 This example lists local shares with `curl`. Include credentials if you enabled authentication:
 
@@ -141,7 +141,7 @@ Send the configured API key in `X-Api-Key` (not in the URL), or use configured B
 
 | REST path | Purpose |
 | --- | --- |
-| `/api/v2/folders` | List or create/join shares. Creating or joining a non-empty local directory requires explicit `"force": true`; otherwise HTTP 400 is returned without registering or indexing the directory. |
+| `/api/v2/folders` | List or create/join shares. Creating or joining a non-empty local directory requires explicit `"force": true`; otherwise HTTP 400 is returned without registering or indexing the directory. `"master": true` and M identity keys are rejected with HTTP 400; use `/api/v2/master` instead. |
 | `/api/v2/folders/{id}/files`, `/api/v2/folders/{id}/prefs`, `/api/v2/folders/{id}/knownhosts` | View files, manage preferences, and manage known peer addresses. |
 | `/api/v2/client`, `/api/v2/client/settings` | View node status, pause or resume syncing, and change settings. |
 | `/api/v2/jobs`, `/api/v2/master` | Manage temporary file transfers and device identity, respectively. |

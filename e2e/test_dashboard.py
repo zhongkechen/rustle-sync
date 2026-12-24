@@ -349,6 +349,39 @@ class DashboardTests(DaemonTestCase):
 
     @requires_browser
     @requires_version("v3", feature="web")
+    def test_browser_add_share_modes_match_created_key_types(self):
+        node = self.start_node("add-share-ui")
+        cases = []
+        for mode, name in (("D", "mode_d"), ("G", "mode_g"), ("A", "mode_a")):
+            path = node.root / name
+            path.mkdir()
+            cases.append({"mode": mode, "name": name, "path": str(path)})
+        profile = self.root / "add-share-browser-profile"
+        profile.mkdir()
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             find_browser(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/"],
+            capture_output=True, text=True, timeout=85,
+            env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                 "XDG_CACHE_HOME": str(profile), "RUSTLE_ADD_SHARE_BROWSER_CASE": json.dumps(cases)},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        def registered_types():
+            listing = node.http("GET", "folders")
+            folders = listing["folders"] + listing["disconnectedfolders"]
+            return {folder["name"]: folder["secrettype"] for folder in folders}
+
+        expected = {"mode_d": "D", "mode_g": "G", "mode_a": "A"}
+        self.assertEqual(registered_types(), expected)
+        self.assertFalse(node.http("GET", "master")["active"])
+        node.stop()
+        node.start(10)
+        self.assertEqual(registered_types(), expected)
+        self.assertFalse(node.http("GET", "master")["active"])
+
+    @requires_browser
+    @requires_version("v3", feature="web")
     def test_browser_joins_https_folder_link_and_keeps_embedded_known_host(self):
         owner = self.start_node("link-owner", command=self.peer_command,
                                 link_url="https://links.example.invalid/sharing/open/")
