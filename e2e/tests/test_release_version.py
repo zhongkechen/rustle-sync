@@ -33,6 +33,7 @@ class ReleaseVersionTests(unittest.TestCase):
     def test_supported_versions(self):
         for rust, python in (
             ("1.2.3", "1.2.3"), ("0.5.0-alpha.1", "0.5.0a1"),
+            ("0.5.0-alpha.2", "0.5.0a2"),
             ("0.0.0-beta.0", "0.0.0b0"), ("12.34.56-rc.10", "12.34.56rc10"),
         ):
             with self.subTest(rust=rust):
