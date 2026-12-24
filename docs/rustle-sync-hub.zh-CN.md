@@ -80,7 +80,7 @@ rustle-sync serve --link-url https://links.example.com/shares/open
 
 JSON 启动配置可写 `"link_url": "https://links.example.com/shares/open"`，命令行 `serve --link-url` 优先。地址里的协议、端口和明确指定的路径都会保留，包括明确写出的 `/` 或结尾斜杠。原有 `--link-domain` 和 `link_domain` 仍可用；省略路径时默认为 `/link`，只写域名时默认为 HTTPS。URL 不能带登录信息、查询字符串或片段。设定只影响新生成的链接；未配置时，一次性文件发送仍生成原有 URI。
 
-- **文件夹：** 在发送端 Web UI 的共享详情生成只读或读写链接，接收端到「添加共享 → 加入」中粘贴。管理 API 可用 `POST /api/v2/folders/{id}/link`（默认只读，可传 `hosts` 和 `readonly`）生成，再用 `POST /api/v2/folders` 提交 `link` 和本机 `path`。普通文件夹链接携带对应共享密钥，不另设邀请到期、审批或逐成员撤销。
+- **文件夹：** 在发送端 Web UI 的共享详情生成只读或读写链接，接收端到「添加共享 → 加入」中粘贴。管理 API 可用 `POST /api/v2/folders/{id}/link`（默认只读，可传 `hosts` 和 `readonly`）生成，再用 `POST /api/v2/folders` 提交本机 `path`，并把文件夹链接放在 `link` 或 `secret` 中。链接里携带的主机地址会保留，并与额外提供的 `known_hosts` 合并；空的 `known_hosts` 列表不会丢弃这些地址。普通文件夹链接携带对应共享密钥，不另设邀请到期、审批或逐成员撤销。
 - **一次性文件发送：** 使用原有文件发送和接收界面；链接保留任务有效期、文件信息和已指定的直连地址。
 - **已有的原版邀请：** 落地页可在用户点击后通过 `btsync:` 交给已安装的客户端。这不代表实现了高级共享邀请、审批或其他原版服务。
 

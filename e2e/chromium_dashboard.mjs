@@ -20,9 +20,11 @@ const roster = process.env.RUSTLE_PEER_BROWSER_CASE
 const selective = process.env.RUSTLE_SELECTIVE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_SELECTIVE_BROWSER_CASE) : null;
 const fileTree = process.env.RUSTLE_FILE_TREE_BROWSER_CASE === "1";
+const folderLink = process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE) : null;
 const apiKeyCase = process.env.RUSTLE_API_KEY_BROWSER_CASE || "";
 const authStatuses = [];
-const deadline = Date.now() + (advanced || roster || selective || fileTree ? 75_000 : 45_000);
+const deadline = Date.now() + (advanced || roster || selective || fileTree || folderLink ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
 const pageErrors = [];
@@ -321,6 +323,52 @@ async function selectiveImport() {
     }
 }
 
+async function folderLinkJoin() {
+    const field = id => `document.getElementById(${JSON.stringify(id)})`;
+    await until("join controls ready", `document.readyState === "complete" && !!${field("btn-add-folder")}`);
+    await evaluate(`(() => {
+        const fixture = ${JSON.stringify(folderLink)};
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+            if (args[0] !== '/api/v2/folders' || args[1]?.method !== 'POST') return original(...args);
+            window.fetch = original;
+            const request = JSON.parse(args[1].body);
+            const response = await original(...args);
+            window.folderLinkJoin = {
+                secret: request.secret, link: request.link ?? null,
+                known_hosts: request.known_hosts, status: response.status,
+            };
+            return response;
+        };
+        document.querySelector('#btn-add-folder').click();
+        document.querySelector('[data-add-mode="join"]').click();
+        for (const [element, value] of Object.entries({
+            'add-secret': fixture.link, 'add-path': fixture.path,
+        })) {
+            const control = document.getElementById(element);
+            control.value = value;
+            control.dispatchEvent(new Event('input'));
+        }
+        document.getElementById('add-hosts').value = '';
+        for (const flag of ['lan', 'dht', 'tracker', 'relay']) {
+            document.getElementById('add-' + flag).checked = false;
+        }
+        document.getElementById('form-add-folder').requestSubmit();
+    })()`);
+    await until("join response received", "window.folderLinkJoin && typeof window.folderLinkJoin.status === 'number'");
+    const posted = await evaluate("window.folderLinkJoin");
+    if (posted.secret !== folderLink.link || posted.link !== null) {
+        throw new Error("Join form did not send the pasted folder link in secret");
+    }
+    if (!Array.isArray(posted.known_hosts) || posted.known_hosts.length !== 0) {
+        throw new Error("Join form did not send an empty known_hosts list");
+    }
+    if (posted.status !== 200) {
+        throw new Error("Join by folder link returned HTTP " + posted.status);
+    }
+    await until("joined share listed", `[...document.querySelectorAll('.folder-name')].some(e => e.textContent === ${JSON.stringify(folderLink.name)})`);
+}
+
 async function fileTreeWorkflow() {
     const row = path => `[...document.querySelectorAll("#files-list tr")].find(e => e.dataset.filePath === ${JSON.stringify(path)})`;
     const action = (path, selector) => `${row(path)}?.querySelector(${JSON.stringify(selector)})`;
@@ -442,6 +490,7 @@ try {
         if (navigation.errorText) throw new Error(navigation.errorText);
         if (roster) await peerRosterWorkflow();
         if (selective) await selectiveImport();
+        if (folderLink) await folderLinkJoin();
         if (fileTree) await fileTreeWorkflow();
         while (Date.now() < deadline) {
             const evaluated = await call("Runtime.evaluate", {
