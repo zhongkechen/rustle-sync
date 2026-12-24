@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [master]
   workflow_call:
+    inputs:
+      platform:
+        description: Platform to verify (all, linux, or macos)
+        type: string
+        default: all
   workflow_dispatch:
 
 permissions:
@@ -19,12 +24,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-24.04, target: rust, peer: python}
-          - {os: ubuntu-24.04, target: python, peer: rust}
-          - {os: ubuntu-24.04, target: rust, peer: rust}
-          - {os: macos-15, target: rust, peer: python}
-          - {os: macos-15, target: python, peer: rust}
+        os: ${{ fromJSON(inputs.platform == 'linux' && '["ubuntu-24.04"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04","macos-15"]') }}
+        target: [rust, python]
+        peer: [rust, python]
+        exclude:
+          # Python -> Python is covered by Python CI; macOS uses the mixed pairs.
+          - {target: python, peer: python}
+          - {os: macos-15, target: rust, peer: rust}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

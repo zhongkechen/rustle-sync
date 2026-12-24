@@ -16,6 +16,8 @@ jobs:
   release-gate:
     if: github.event_name == 'release'
     uses: ./.github/workflows/release-gate.yml
+    with:
+      platform: macos
 
   build:
     name: Build Apple Silicon DMG (arm64)
