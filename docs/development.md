@@ -168,13 +168,22 @@ retain their normal polling policy.
 
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
-excludes known hosts, DHT, Tracker and Relay. Both backends attempt group
-multicast and, on explicitly selected loopback only, unicast to `::1` even
-when a multicast send succeeds. A successful send does not prove group
-delivery, and reused unicast sockets may deliver to only one listener;
-either peer can initiate the authenticated bidirectional session. Verbose
-logging distinguishes an unavailable path from a send accepted by the OS,
-without claiming delivery or symmetric discovery.
+excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
+discovery binds `::1`, so an IPv4 announcement cannot supply the peer
+address. Both backends attempt group multicast and, on explicitly selected
+loopback only, unicast to `::1` even when a multicast send succeeds. A
+successful send does not prove group delivery, and reused unicast sockets
+may deliver to only one listener; either peer can initiate the
+authenticated bidirectional session. Verbose logs report the multicast
+join or send result separately from the loopback unicast fallback, without
+claiming delivery or symmetric discovery. The case records the discovery
+destination, IPv6 peer address, connection direction and file result as
+separate observations. A control run keeps the same `::1` listeners and
+share settings but binds LAN discovery to `127.0.0.1`, which disables the
+IPv6 LAN socket; that control must not transfer the file or create an
+authenticated peer. Python records an outgoing peer as soon as the TCP
+session authenticates, matching incoming sessions and the Rust roster, so
+a completed transfer is visible together with the IPv6 contact.
 
 For outbound ordinary A/B TCP connections initiated from
 a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
