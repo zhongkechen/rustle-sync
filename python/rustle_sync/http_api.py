@@ -1224,7 +1224,12 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if len(path) == 2:
             fid, resource = path
             if resource == "invites" and self.command == "POST":
-                return service.invite(fid, params["ttl"]) if "ttl" in params else service.invite(fid)
+                kwargs = {}
+                if "ttl" in params:
+                    kwargs["ttl"] = params["ttl"]
+                if "max_uses" in params:
+                    kwargs["max_uses"] = params["max_uses"]
+                return service.invite(fid, **kwargs)
             if resource == "invites" and self.command == "GET":
                 return service.invites(fid)
             if resource == "requests" and self.command == "GET":

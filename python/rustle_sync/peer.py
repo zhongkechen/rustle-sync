@@ -207,9 +207,8 @@ class PeerSession:
             self.refresh_tree()
 
     def frame(self, opcode, channel_id, payload):
-        if self.advanced is not None and (self.advanced.revoked or not self.advanced.active(self.advanced.user)
-                                          or not self.advanced.active(self.tunnel.wire.sock.advanced_user)):
-            raise EOFError("Advanced peer access was revoked")
+        if self.advanced is not None and (self.advanced.revoked or not self.advanced.active(self.advanced.user)):
+            raise EOFError("Local advanced membership is revoked")
         if opcode == 1:
             if channel_id in self.channels or len(self.channels) >= 32:
                 self.tunnel.mux(4, channel_id)
@@ -265,6 +264,10 @@ class PeerSession:
             raise ValueError("File uploads are paused")
         if magic == V3 and self.folder.key.encrypted:
             raise ValueError("Encrypted sessions do not support direct torrents")
+        if isinstance(self.folder.key, AdvancedKey) and not self.folder.key.active(
+            self.tunnel.wire.sock.advanced_user
+        ):
+            raise EOFError("Advanced peer access was revoked")
         path = tuple(login[b"f"].split(b"/"))
         if not is_sync_path(path):
             raise ValueError("Invalid requested file path")
@@ -334,11 +337,15 @@ class PeerSession:
             entries = self.advanced.entries()
             result = [{b"main": entries[ident][b"main"], b"signature": entries[ident][b"signature"]}
                       for ident in message[b"list"]]
+            if len(encode({b"m": b"acl_entries", b"list": result})) > MAX_RECORD:
+                raise ValueError("Advanced ACL exceeds the wire record limit")
             send(channel_id, {b"m": b"acl_entries", b"list": result})
         elif kind == b"acl_entries" and self.advanced is not None:
             self.advanced.accept_entries(message[b"list"])
             send(channel_id, {b"m": b"acl_entries_accepted"})
         elif kind == b"get_nodes":
+            if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
+                raise EOFError("Advanced peer access was revoked")
             tree = channel.tree or self.tree
             paths = message[b"paths"]
             if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_QUERY_PATHS:
@@ -365,6 +372,8 @@ class PeerSession:
                 remaining -= len(nodes[key][b"children"])
             send(channel_id, {b"m": b"nodes", b"nodes": nodes})
         elif kind in (b"get_files", b"get_files_next"):
+            if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
+                raise EOFError("Advanced peer access was revoked")
             if kind == b"get_files":
                 paths = message[b"paths"]
                 if (not isinstance(paths, list) or len(paths) > MAX_QUERY_PATHS
@@ -376,6 +385,8 @@ class PeerSession:
             channel.offset += len(page)
             send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
         elif kind == b"get_have_pieces":
+            if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
+                raise EOFError("Advanced peer access was revoked")
             availability, bits = (channel.tree or self.tree).availability()
             response = {
                 b"m": b"have_pieces", b"hash": availability,

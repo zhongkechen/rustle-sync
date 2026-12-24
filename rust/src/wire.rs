@@ -403,6 +403,12 @@ pub(crate) struct Tunnel {
     pub(crate) local: PeerId,
     pub(crate) remote: PeerId,
     pub(crate) remote_user: Option<[u8; 32]>,
+    invite_binding: Option<[u8; 32]>,
+}
+
+fn invite_session_binding(session: &[u8; 40]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(session).into()
 }
 
 struct CompressionBuffer {
@@ -457,6 +463,11 @@ impl Tunnel {
             Stream::Utp(..) => "utp",
             _ => "tcp",
         }
+    }
+
+    pub(crate) fn invite_binding(&self) -> Result<[u8; 32]> {
+        self.invite_binding
+            .context("invitation tunnel binding is unavailable")
     }
 
     pub(crate) fn connect(
@@ -523,6 +534,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: Some(invite_session_binding(&session)),
         };
         let mut hello = tunnel.hello(b"tunnel_connect");
         if relayed {
@@ -592,6 +604,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: Some(invite_session_binding(&session)),
         };
         tunnel.receive_hello(b"tunnel_connect")?;
         tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
@@ -671,6 +684,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: None,
         };
         let mut hello = tunnel.hello(b"tunnel_connect");
         hello.put("a", bytes(socket_bytes(destination)));
@@ -699,6 +713,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: None,
         };
         tunnel.receive_hello(b"tunnel_connect")?;
         tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
@@ -728,6 +743,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: Some(user),
+            invite_binding: None,
         };
         if incoming {
             tunnel.receive_hello(b"tunnel_connect")?;
@@ -1134,6 +1150,7 @@ pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
         local,
         remote,
         remote_user: None,
+        invite_binding: None,
     };
     Ok((endpoint(a, [1; 20], [2; 20]), endpoint(b, [2; 20], [1; 20])))
 }
