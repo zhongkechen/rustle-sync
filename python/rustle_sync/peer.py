@@ -431,6 +431,12 @@ def apply_entries(folder, tunnel, verifier, entries):
         return group, order[folder.config.transferpriority] if group == 1 else 0, depth, path
 
     dir_mtimes = []
+    remote_live = []
+    for entry in entries:
+        logical = folder.logical_main(entry[b"main"])
+        if logical[b"state"] == 1:
+            remote_live.append(tuple(logical[b"path"]))
+    folder.set_remote_live(remote_live)
     for entry in sorted(entries, key=priority):
         main = entry[b"main"]
         wire_path = tuple(main[b"path"])
@@ -534,6 +540,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                 with folder.lock:
                     folder.last_sync = int(time.time())
 
+    folder.set_remote_live(None)
     for _, target, mtime in sorted(dir_mtimes, key=lambda item: len(item[0]), reverse=True):
         if target.is_dir() and not target.is_symlink():
             apply_metadata(target, mtime=mtime, is_dir=True)

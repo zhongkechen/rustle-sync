@@ -1269,6 +1269,11 @@ impl Node {
                                     self.diagnostics
                                         .observe_folder_error(id.into(), Some(error));
                                 }
+                            } else if let Some(message) = folder.name_conflict_message() {
+                                self.diagnostics.observe_folder_error(
+                                    id.into(),
+                                    Some(&anyhow::anyhow!(message)),
+                                );
                             } else if self.diagnostics.folder_error(id)
                                 == json!(crate::folder::RootUnavailable.to_string())
                             {

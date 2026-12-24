@@ -183,6 +183,8 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | Discovery and relay | Distinguish known addresses, LAN discovery, Tracker, DHT, and Relay. Verify the route actually used so fallback doesn't hide a failure. |
 | Third-party clients | Record the exact version, platform, share type, and direction. Report only what you observed. |
 
+If two live names differ only by case or Unicode canonical form, a destination volume that cannot store both keeps the existing local file, leaves the incoming bytes on the sender, and reports an equivalent-name conflict in the share error. Rename or remove one of the names on a volume that can represent both, then rescan. Case-only renames on a case-insensitive volume publish the new spelling and keep the original contents. Names that the destination can store separately, including on case-sensitive APFS, stay distinct. Reserved metadata names such as `.sync` are never replaced by an equivalent alias such as `.SYNC`.
+
 Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link. Unsupported links, such as absolute links, are not installed and do not prevent unrelated entries from syncing. Resilio's share-root ACL marker is not installed as a user file or used to change the receiver's share-root permissions.
 
 For files and directories, Rustle Sync prefers unambiguous POSIX permission bits from the verified version and falls back to the legacy `perm` field. By default, it never changes ownership based on a peer's account information.

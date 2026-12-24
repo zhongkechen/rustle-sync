@@ -896,11 +896,15 @@ impl Session {
         let folder = Arc::clone(&self.folder);
         let priority = folder.preferences().transferpriority;
         let mut sorted = Vec::new();
+        let mut remote_live = BTreeSet::new();
         for entry in entries {
             let logical = folder.key.logical(entry.field("main")?)?;
             let path = read_path(logical.field("path")?)?;
             let kind = logical.num("type")?;
             let state = logical.num("state")?;
+            if state == 1 {
+                remote_live.insert(path.clone());
+            }
             let order = if state == 2 {
                 (if kind == 5 { 3 } else { 4 }, -(path.len() as i32))
             } else if kind == 2 {
@@ -923,6 +927,7 @@ impl Session {
             );
             sorted.push((order, path, entry, logical));
         }
+        folder.set_remote_live(Some(remote_live));
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let split = sorted.partition_point(|(order, ..)| order.0 == 0);
         let rest = sorted.split_off(split);
@@ -1056,6 +1061,7 @@ impl Session {
                 self.file_error(error)?;
             }
         }
+        folder.set_remote_live(None);
         Ok(())
     }
 

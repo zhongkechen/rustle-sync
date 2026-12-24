@@ -39,6 +39,7 @@ sha2 = "0.10"
 sha3 = "0.10"
 subtle = "2"
 tempfile = "3"
+unicode-normalization = "0.1"
 ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 url = "2"
 zeroize = "1"
