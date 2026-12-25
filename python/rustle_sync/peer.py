@@ -257,6 +257,8 @@ class PeerSession:
             elif channel.kind == "state":
                 message, size = decode_record_sized(packet)
                 self.state(channel_id, channel, message, size)
+                if channel_id not in self.channels:
+                    return
 
     def start_upload(self, channel_id, channel, magic, login):
         limit = self.tunnel.wire.content_limit(uploading=True)
@@ -421,6 +423,13 @@ class PeerSession:
                         self.folder.logical_main(entry[b"main"])
             # File frames can arrive while another transfer holds the folder's receive lock.
             self.offers.push(verifier, files, record_size)
+            if message.get(b"more", 0) == 0:
+                # Native 3.1.3 can leave an outgoing merge channel open (holding
+                # FolderController busy) after sending its newer `files` batch;
+                # closing the completed substream unblocks subsequent merges.
+                channel.resources.close()
+                self.channels.pop(channel_id, None)
+                self.tunnel.mux(4, channel_id)
 
 
 def apply_entries(folder, tunnel, verifier, entries):
