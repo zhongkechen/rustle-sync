@@ -1680,8 +1680,8 @@ impl Folder {
             }
         }
         if unrepresentable {
-            let conflict = (logical.num("state")? == 1)
-                .then(|| volume::unrepresentable_message(&disk_path));
+            let conflict =
+                (logical.num("state")? == 1).then(|| volume::unrepresentable_message(&disk_path));
             return Ok(Some(ApplyPlan {
                 wire_path,
                 disk_path,

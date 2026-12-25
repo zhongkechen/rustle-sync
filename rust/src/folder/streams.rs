@@ -589,7 +589,12 @@ mod tests {
         fs::write(root.join("note"), b"file body")?;
         fs::write(root.join("sibling"), b"other file")?;
         let file = File::open(root.join("note"))?;
-        unix::fsetxattr(&file, OsStr::new("user.fixture"), b"small", XattrFlags::empty())?;
+        unix::fsetxattr(
+            &file,
+            OsStr::new("user.fixture"),
+            b"small",
+            XattrFlags::empty(),
+        )?;
         let key = ShareKey::generate(Some(2), None)?;
         let folder = Folder::new(
             root.clone(),
@@ -601,7 +606,9 @@ mod tests {
         )?;
         folder.scan()?;
         let small_path = vec![b"note".to_vec(), b"user.fixture".to_vec()];
-        let original = folder.index.lock().unwrap().entries[&small_path].entry.clone();
+        let original = folder.index.lock().unwrap().entries[&small_path]
+            .entry
+            .clone();
 
         // An attribute that grows past MAX_XATTR must not be reported as deleted.
         unix::fremovexattr(&file, OsStr::new("user.fixture"))?;
@@ -616,8 +623,20 @@ mod tests {
             "user.oversized"
         };
         let oversized = vec![b'R'; MAX_XATTR + 4096];
-        unix::fsetxattr(&file, OsStr::new("user.fixture"), b"small", XattrFlags::empty())?;
-        if unix::fsetxattr(&file, OsStr::new(large_name), &oversized, XattrFlags::empty()).is_ok() {
+        unix::fsetxattr(
+            &file,
+            OsStr::new("user.fixture"),
+            b"small",
+            XattrFlags::empty(),
+        )?;
+        if unix::fsetxattr(
+            &file,
+            OsStr::new(large_name),
+            &oversized,
+            XattrFlags::empty(),
+        )
+        .is_ok()
+        {
             folder.scan()?;
             let entries = &folder.index.lock().unwrap().entries;
             assert!(entries.contains_key(&vec![b"note".to_vec()]));
