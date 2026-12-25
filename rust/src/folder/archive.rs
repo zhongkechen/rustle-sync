@@ -305,8 +305,9 @@ impl Folder {
             ),
             Err(error) => return Err(error),
         };
-        let (temporary, hash) =
-            if let Some(mut cloned) = try_clone_temp(parent, name, &target, ".rustle-sync-") {
+        let (temporary, hash) = if let Some(mut cloned) =
+            try_clone_temp(parent, name, &target, ".rustle-sync-")
+        {
             let hash = self.archive_digest(cloned.as_file_mut(), original.size, io::sink())?;
             (cloned, hash)
         } else {
