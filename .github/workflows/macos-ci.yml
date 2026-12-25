@@ -5,28 +5,63 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_call:
+    inputs:
+      dmg_only:
+        description: Build and verify only the Apple Silicon DMG
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-ci-${{ github.event.pull_request.number || github.ref }}
+  group: macos-ci-${{ inputs.dmg_only && 'dmg' || 'all' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   python:
     name: Python
+    if: ${{ !inputs.dmg_only }}
     uses: ./.github/workflows/python-ci.yml
     with:
       platform: macos
 
   rust:
     name: Rust
+    if: ${{ !inputs.dmg_only }}
     uses: ./.github/workflows/rust-ci.yml
     with:
       platform: macos
 
   dmg:
-    name: DMG
-    uses: ./.github/workflows/macos-dmg.yml
+    name: Build Apple Silicon DMG (arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build Swift targets for default CodeQL discovery
+        run: swift build --scratch-path "$RUNNER_TEMP/swift-build"
+      - name: Ensure OpenSSL 3 static libraries are installed
+        shell: bash
+        run: |
+          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -f "$openssl_dir/lib/libssl.a" ]]; then
+            brew install openssl@3
+            openssl_dir="$(brew --prefix openssl@3)"
+          fi
+          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+      - name: Build and verify Apple Silicon DMG
+        shell: bash
+        run: bash packaging/macos/build-dmg.sh --output-dir "$RUNNER_TEMP/dmg-out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustle-sync-macos-arm64-dmg
+          path: |
+            ${{ runner.temp }}/dmg-out/*.dmg
+            ${{ runner.temp }}/dmg-out/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
