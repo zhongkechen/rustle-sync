@@ -30,6 +30,32 @@ with patch.object(sys, "path", [str(DIR), *sys.path]):
 
 
 class FeatureRunnerTests(unittest.TestCase):
+    def test_manifest_download_timeout_summary_is_target_only(self):
+        with TemporaryDirectory() as tmp:
+            share = Path(tmp)
+            (share / "exact").write_bytes(b"same")
+            (share / "different").write_bytes(b"wrong")
+            paths = {"exact": b"same", "different": b"expected", "missing": b"later"}
+            def http(method, route):
+                self.assertEqual(method, "GET")
+                if route == "folders/id/files":
+                    return {"files": [{"path": "exact", "progress": 100},
+                                      {"path": "different", "progress": 50},
+                                      {"path": "missing", "progress": 0}]}
+                self.assertEqual(route, "folders/id")
+                return {"synclevel": 2}
+            node = SimpleNamespace(share=share, http=http)
+            self.assertEqual(test_manifest_pages.manifest_download_summary(node, "id", paths), {
+                "exact": 1, "missing": 1, "different": 1, "unreadable": 0,
+                "indexed": 3, "partial": 1, "reported_complete": 1, "synclevel": 2,
+            })
+            def unavailable(*args):
+                raise TimeoutError("management timeout")
+            node.http = unavailable
+            summary = test_manifest_pages.manifest_download_summary(node, "id", paths)
+            self.assertEqual(summary["target_api"], "TimeoutError")
+            self.assertEqual(summary["exact"], 1)
+
     def test_standard_tls_fixture_child_failure_is_not_reported_as_success(self):
         # CI may run the implementation suite first in this interpreter.
         # Verify the fixture's isolation in a genuinely fresh runner process,
@@ -46,6 +72,33 @@ with check.assertRaisesRegex(AssertionError, r"Standard TLS peer failed \(exit [
     exchange({"operation": "invalid fixture operation"})
 check.assertFalse("rustle_sync" in sys.modules, "fixture runner imported implementation")
 """, str(DIR)], check=True, timeout=65)
+
+    def test_manifest_wire_fixture_failure_is_not_reported_as_success(self):
+        subprocess.run([sys.executable, "-c", r"""
+import sys
+import unittest
+sys.path.insert(0, sys.argv[1])
+check = unittest.TestCase()
+check.assertNotIn("rustle_sync", sys.modules)
+from manifest_wire_peer import exchange
+with check.assertRaisesRegex(AssertionError, "Wire fixture failed: KeyError"):
+    exchange("invalid fixture operation")
+check.assertNotIn("rustle_sync", sys.modules)
+""", str(DIR)], check=True, timeout=10)
+
+    def test_cli_runner_rejects_implementation_import(self):
+        # An actual CI runner is a fresh interpreter. Inject the forbidden
+        # module directly to verify that the command's exit status is nonzero.
+        result = subprocess.run([sys.executable, "-c", r"""
+import runpy
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.argv = [sys.argv[1] + "/run.py", "--list"]
+sys.modules["rustle_sync"] = object()
+runpy.run_path(sys.argv[0], run_name="__main__")
+""", str(DIR)], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The black-box runner imported the implementation", result.stderr)
 
     def test_stopped_index_rolls_back_only_a_copy_of_interrupted_work(self):
         with TemporaryDirectory() as tmp:
@@ -70,6 +123,27 @@ os._exit(0)
             self.assertIn(path.name + "-journal", before)
             with self.assertRaises(sqlite3.OperationalError):
                 data(node, "SELECT value FROM sample")
+            self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
+            self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
+
+    def test_stopped_index_reads_committed_wal_only_from_copy(self):
+        with TemporaryDirectory() as tmp:
+            node = SimpleNamespace(state=Path(tmp))
+            path = node.state / "rustle-sync.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("PRAGMA user_version=1; CREATE TABLE sample(value);")
+            # Commit a value into the WAL, then crash before its checkpoint.
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+db.executescript("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; INSERT INTO sample VALUES (42);")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE sample SET value=0")
+os._exit(0)
+""", str(path)], check=True, timeout=10)
+            before = {f.name: f.read_bytes() for f in node.state.iterdir()}
+            self.assertIn(path.name + "-wal", before)
             self.assertEqual(stopped_data(node, "SELECT value FROM sample"), [(42,)])
             self.assertEqual({f.name: f.read_bytes() for f in node.state.iterdir()}, before)
 
@@ -221,7 +295,6 @@ os._exit(0)
         extended = self.list_cases("--profile", "v3")
         for case in (
             "test_utp_only_transfers_both_directions",
-            "test_dht_discovers_peer_after_shared_utp_port_fallback",
             "test_tls_same_origin_management_update_and_rest_session",
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_background_bidirectional_updates_large_file_and_delete",
@@ -247,7 +320,7 @@ os._exit(0)
             "test_advanced_owner_denies_pending_enrollment",
             "test_browser_imports_and_reports_selective_sync",
             "test_tombstone_index_import_preserves_selective_state_after_restart",
-            "test_dht_only_discovery_transfers_without_known_hosts",
+            "test_http_api_dht_prefs_settings_and_zero_unsolicited_default",
             "link_join_contract",
             "test_advanced_reader_uses_second_known_host_after_restart",
             "test_advanced_member_pending_and_revoked_survive_restart",
@@ -258,6 +331,47 @@ os._exit(0)
         ):
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
+
+    def test_tunnel_compression_requires_the_rustle_profile(self):
+        compressed = "test_session_reports_and_resets_compressed_bytes"
+        uncompressed = "test_session_reports_and_resets_uncompressed_transfer"
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                diagnostics = self.list_cases("--profile", profile, "--feature", "diagnostics")
+                self.assertIn(uncompressed, diagnostics)
+                if profile in ("rustle", "all"):
+                    self.assertIn(compressed, diagnostics)
+                else:
+                    self.assertNotIn(compressed, diagnostics)
+
+    def test_ordinary_rsls_remote_names_require_the_rustle_profile(self):
+        managed = "test_cli_publish_never_transfers_managed_placeholders"
+        extension = {"ordinary_suffix_placeholder_contract",
+                     "test_cli_publish_preserves_ordinary_rsls_remote_name"}
+        v2 = self.list_cases("--profile", "v2")
+        v3 = self.list_cases("--profile", "v3")
+        self.assertIn(managed, v2)
+        self.assertNotIn("placeholder_contract", v2)
+        self.assertIn("placeholder_contract", v3)
+        self.assertFalse(extension & v3)
+        for profile in ("rustle", "all"):
+            self.assertLessEqual(extension, self.list_cases("--profile", profile))
+
+    def test_dht_peer_discovery_requires_the_rustle_profile(self):
+        cases = {
+            "test_daemon_discovers_peer_via_dht_sync_conf",
+            "test_dht_discovers_peer_on_shared_utp_socket",
+            "test_dht_discovers_peer_after_shared_utp_port_fallback",
+            "test_dht_announces_utp_port_with_explicit_udp_ports",
+            "test_dht_only_discovery_transfers_without_known_hosts",
+        }
+        for profile in ("v2", "v3", "rustle", "all"):
+            with self.subTest(profile=profile):
+                if profile in ("v2", "v3"):
+                    self.assertFalse(cases & self.list_cases("--profile", profile))
+                else:
+                    discovery = self.list_cases("--profile", profile, "--feature", "discovery")
+                    self.assertLessEqual(cases, discovery)
 
     def test_list_does_not_filter_by_implementation_name(self):
         for options in (

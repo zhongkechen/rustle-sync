@@ -1,10 +1,6 @@
 name: macOS DMG (Apple Silicon)
 
 on:
-  push:
-    branches: [master]
-  pull_request:
-    branches: [master]
   release:
     types: [published]
   workflow_dispatch:
@@ -12,41 +8,27 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: macos-dmg-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  release-gate:
+    if: github.event_name == 'release'
+    uses: ./.github/workflows/release-gate.yml
+    with:
+      platform: macos
+
   build:
     name: Build Apple Silicon DMG (arm64)
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build Swift targets for default CodeQL discovery
-        run: swift build --scratch-path "$RUNNER_TEMP/swift-build"
-      - name: Ensure OpenSSL 3 static libraries are installed
-        shell: bash
-        run: |
-          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -f "$openssl_dir/lib/libssl.a" ]]; then
-            brew install openssl@3
-            openssl_dir="$(brew --prefix openssl@3)"
-          fi
-          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
-      - name: Build and verify Apple Silicon DMG
-        shell: bash
-        run: bash packaging/macos/build-dmg.sh --output-dir "$RUNNER_TEMP/dmg-out"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rustle-sync-macos-arm64-dmg
-          path: |
-            ${{ runner.temp }}/dmg-out/*.dmg
-            ${{ runner.temp }}/dmg-out/*.dmg.sha256
-          if-no-files-found: error
-          retention-days: 14
+    uses: ./.github/workflows/macos-ci.yml
+    with:
+      dmg_only: true
 
   publish:
     name: Attach DMG to GitHub Release
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, release-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -62,11 +44,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          if [[ $GITHUB_REF != "refs/tags/$RELEASE_TAG" || ${#RELEASE_TAG} -gt 128 ||
-                ! $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo '::error::Expected a release tag such as v1.2.3 or v1.2.3-alpha.1.'
-            exit 1
-          fi
           gh release upload "$RELEASE_TAG" \
             "$RUNNER_TEMP"/dmg-out/*.dmg \
             "$RUNNER_TEMP"/dmg-out/*.dmg.sha256 \

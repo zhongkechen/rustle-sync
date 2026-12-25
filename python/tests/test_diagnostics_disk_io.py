@@ -2,21 +2,25 @@
 
 from collections import deque
 import ctypes
+import errno
 from pathlib import Path
 import os
 import struct
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Lock, RLock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from rustle_sync import diagnostics
+from rustle_sync.bandwidth import RateLimiter
+from rustle_sync.index import Folder
 
 
 def sampler(directory):
     diag = diagnostics.Diagnostics.__new__(diagnostics.Diagnostics)
     diag.store = SimpleNamespace(directory=directory)
+    diag.node = SimpleNamespace(download=RateLimiter(), upload=RateLimiter())
     diag.stats_lock = Lock()
     diag.samples = deque()
     diag.previous = None
@@ -34,13 +38,17 @@ class DiskIOTests(unittest.TestCase):
                 os.fsync(stream.fileno())
                 stream.seek(0)
                 stream.read()
+            diag.node.download.record(4096)
+            diag.node.upload.record(2048)
             diag.sample_metrics()
 
         first, second = diag.metrics()["samples"]
         self.assertEqual(set(second), {
             "time", "cpu_percent", "disk_read_bps", "disk_write_bps",
-            "disk_used_bytes", "disk_total_bytes",
+            "disk_used_bytes", "disk_total_bytes", "download_bps", "upload_bps",
         })
+        self.assertGreater(second["download_bps"], 0)
+        self.assertGreater(second["upload_bps"], 0)
         for key in ("disk_read_bps", "disk_write_bps"):
             self.assertIsNone(first[key])
             self.assertIsInstance(second[key], int)
@@ -93,3 +101,24 @@ class DiskIOTests(unittest.TestCase):
                     self.assertIsNone(sample[key])
                 else:
                     self.assertGreaterEqual(sample[key], 0)
+
+class BusyFileDiagnosticsTests(unittest.TestCase):
+    def test_actual_error_classification_and_bounded_state(self):
+        # Exercise the observation state machine, not an assertion that Unix
+        # advisory locks prevent atomic file replacement.
+        folder = Folder.__new__(Folder)
+        folder.lock = RLock()
+        folder.locked_files = {}
+        path = (b"busy",)
+        folder.observe_lock(path, error=OSError(errno.EACCES, "denied"))
+        self.assertEqual(folder.locked_files, {})
+        busy = OSError(errno.EBUSY, "busy")
+        folder.observe_lock(path, error=busy)
+        self.assertEqual(folder.locked_files, {path: errno.EBUSY})
+        folder.observe_lock(path)
+        self.assertEqual(folder.locked_files, {path: errno.EBUSY})
+        folder.observe_lock(path, completed=True)
+        self.assertEqual(folder.locked_files, {})
+        for n in range(1001):
+            folder.observe_lock((f"{n:04}".encode(),), error=busy)
+        self.assertEqual(len(folder.locked_files), 1000)

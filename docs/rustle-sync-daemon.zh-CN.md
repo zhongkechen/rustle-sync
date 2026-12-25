@@ -12,6 +12,12 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 对于可写共享，守护进程会记录配置路径实际对应的目录。若磁盘卸载，或同一路径下出现了另一个目录，守护进程会停止扫描该共享，不会传播删除。恢复原挂载后可继续同步。如果是有意将数据迁移到新目录或文件系统，请先确认文件完整，再断开共享并重新连接到新目录。
 
+## Linux 独立二进制与 systemd
+
+从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 x86_64 或 aarch64 的 `.tar.gz` 与对应的 `.sha256`。在下载目录中运行 `sha256sum -c <压缩包>.sha256` 校验，再用 `tar -xzf <压缩包>` 解压（替换为实际文件名）。支持基线为 glibc 2.35+、Linux 5.15+（Ubuntu 22.04+、Debian 12+；不支持 musl 和 RHEL/Rocky 9 的 glibc 2.34）。OpenSSL、SQLite 和管理界面资源已内置。
+
+长期运行时可参考随包附带的 [systemd 单元](../packaging/linux/rustle-sync.service)。把已校验的可执行文件安装至 `/usr/local/bin/rustle-sync`，创建专用非 root 用户及组 `rustle-sync`，并创建该账户及管理员可读的 `/etc/rustle-sync/config.json`（例如权限 0640）。将 `directory_root` 设为用户主目录之外的可写专用目录，例如 `/srv/rustle-sync`，仅授予必要访问权限。单元使用 `StateDirectory=rustle-sync` 并将管理端口保持在回环地址；如需跨主机同步可单独配置同步监听地址。审阅并安装示例至 `/etc/systemd/system/rustle-sync.service` 后，以管理员身份运行 `systemctl daemon-reload` 和 `systemctl enable --now rustle-sync.service`。通过 `journalctl -u rustle-sync.service` 查看日志。详见[安装包说明](../packaging/linux/README.md)。
+
 ## 启动配置
 
 使用 `rustle-sync serve --config /path/to/config.json` 加载 JSON。以下路径为占位符，请换成你有权访问的目录：
@@ -29,9 +35,11 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 }
 ```
 
+两种实现均在打开状态目录之前校验启动 JSON。标志使用 JSON 布尔值，端口及计数使用 JSON 整数，其余按文档使用字符串、对象或数组；可选字段应省略而非设置为 `null`。未知字段名（包括嵌套配置字段）、同时使用同一字段的两种别名及错误的字段类型都会被拒绝，并报告相应字段路径。合法的显式命令行选项仍优先于 JSON 设置。此校验仅针对启动配置，不涉及单独保存的共享状态或下载的 Hub 配置。
+
 若需要非回环监听，须配置管理认证。可配置 `webui.login` 与密码，或为 REST 使用 `webui.api_key`；跨主机管理应使用 TLS 或受控隧道。不要将真实凭据提交到仓库。
 
-管理请求的应用层处理有并发上限。在 Linux 上，Rust 管理接口接受的连接会继承监听套接字的写入超时。macOS 不继承此超时，但仍有应用层并发上限。套接字读取和 TLS 握手不受应用层并发上限约束。需要远程管理时，请使用受信网络或配置了限流的反向代理。
+管理请求有并发上限：每个守护进程最多同时接受 64 个管理连接，Rust 守护进程最多同时处理 16 个应用请求。已接受连接的读写空闲超时为 5 秒，TLS 握手在连接工作线程上执行，截止时间为 5 秒，而不是占用监听套接字。因此，停滞的客户端、未完成的上传或始终不开始的握手都不能卡住管理接口或优雅退出。长轮询事件请求会在解码查询参数和表单之后识别，包括经过百分号编码的 `action` 值。需要远程管理时，请使用受信网络或配置了限流的反向代理。
 
 ### 每个共享的并发出站连接
 
@@ -58,6 +66,10 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 - **同一网络：** 一端创建共享，另一端用密钥加入。可保留局域网发现，或在「已知对端」中填写可达的 IP 和同步端口。不要把 Web UI 的端口填成同步端口。
 - **跨网络：** 只要一端可达，就可以添加已知地址直连。否则可用[自托管 Hub](rustle-sync-hub.zh-CN.md)提供发现和中继。Tracker 和中继需要主动启用，普通同步不依赖 Hub。
 - **远程管理：** 让 Web UI 保持回环监听。从工作站运行 `ssh -N -L 8888:127.0.0.1:8888 user@node.example.com`，再访问本机的 `http://127.0.0.1:8888/gui/`。
+
+### 隧道压缩
+
+`tunnel_compress_stream` 是启动 JSON 的顶层选项，默认关闭。开启后本端可发送压缩隧道帧；双方不会协商是否支持，也不会自动回退到未压缩帧。如果任一对端不支持接收压缩帧，或无法确认其能力，请保持关闭。不支持的对端收到压缩帧时可能立即断开。遇到这种情况，可在 Rustle Sync 发送端设置 `"tunnel_compress_stream": false` 并重启。
 
 ### 在启动时加入共享
 

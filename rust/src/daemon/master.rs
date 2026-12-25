@@ -10,7 +10,7 @@ use crate::management_http::Method;
 use anyhow::{ensure, Context, Result};
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::SigningKey;
-use openssl::{pkey::PKey, rsa::Rsa};
+use openssl::rsa::Rsa;
 use serde_json::{json, Value as Json};
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value};
@@ -664,8 +664,8 @@ fn parse_device_id(id: &str) -> Result<String> {
 fn new_identity(name: &str) -> Result<Value> {
     let access = Rsa::generate(2048)?;
     let authority = Rsa::generate(2048)?;
-    let access_public = PKey::from_rsa(access.clone())?.public_key_to_der()?;
-    let authority_public = PKey::from_rsa(authority.clone())?.public_key_to_der()?;
+    let access_public = access.public_key_to_der_pkcs1()?;
+    let authority_public = authority.public_key_to_der_pkcs1()?;
     let seed = random::<32>();
     let file = SigningKey::from_bytes(&seed).verifying_key();
     Ok(dict([
@@ -737,6 +737,23 @@ fn write(directory: &OpenDirectory, name: &[u8], value: &Value, ignore: &[&str])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_rsa_public_keys_use_pkcs1() -> Result<()> {
+        let identity = new_identity("DER fixture")?;
+        let public = identity.field("public_keys")?;
+        let private = identity.field("private_keys")?;
+        for field in ["access", "authority"] {
+            let key = Rsa::private_key_from_der(private.data(field)?)?;
+            let observed = public.data(field)?;
+            let decoded = Rsa::public_key_from_der_pkcs1(observed)?;
+            assert_eq!(decoded.n(), key.n());
+            assert_eq!(decoded.e(), key.e());
+            assert_eq!(observed, key.public_key_to_der_pkcs1()?);
+            assert_ne!(observed, key.public_key_to_der()?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn linked_device_records_must_be_dictionaries() -> Result<()> {

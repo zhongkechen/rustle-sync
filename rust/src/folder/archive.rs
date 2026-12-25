@@ -16,8 +16,8 @@ use crate::crypto::{path_value, random, read_path, RelativePath};
 use crate::daemon::sqlite_store::{ArchiveRow, SqliteStore};
 
 use super::{
-    display_path, missing_parent, now, stamp, visible_name, EntryMeta, Folder, IgnoreRules,
-    OpenDirectory, Stamp,
+    display_path, missing_parent, now, stamp, visible_name, DirTempFile, EntryMeta, Folder,
+    IgnoreRules, OpenDirectory, Stamp,
 };
 
 const INDEX: &[u8] = b".rustle-sync-versions";
@@ -113,6 +113,96 @@ fn subdirectory(mut dir: OpenDirectory, parts: &[Vec<u8>], create: bool) -> Resu
         dir = dir.child(part, create)?;
     }
     Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn try_clone_temp(
+    src_dir: &OpenDirectory,
+    src_name: &[u8],
+    dst_dir: &OpenDirectory,
+    prefix: &str,
+) -> Option<DirTempFile> {
+    use rustix::fs::{self as unix, Mode, OFlags};
+    use std::ffi::{CString, OsStr, OsString};
+    use std::os::unix::io::AsRawFd;
+
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    extern "C" {
+        fn clonefileat(
+            src_dirfd: libc::c_int,
+            src: *const libc::c_char,
+            dst_dirfd: libc::c_int,
+            dst: *const libc::c_char,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+
+    let src_c = CString::new(src_name).ok()?;
+    for _ in 0..16 {
+        let name = OsString::from(format!("{prefix}{}.tmp", hex::encode(random::<12>())));
+        let dst_c = CString::new(name.as_os_str().as_bytes()).ok()?;
+        let rc = unsafe {
+            clonefileat(
+                src_dir.0.as_raw_fd(),
+                src_c.as_ptr(),
+                dst_dir.0.as_raw_fd(),
+                dst_c.as_ptr(),
+                CLONE_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            let file = match unix::openat(
+                &dst_dir.0,
+                OsStr::from_bytes(name.as_os_str().as_bytes()),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(_) => {
+                    let _ = unix::unlinkat(
+                        &dst_dir.0,
+                        OsStr::from_bytes(name.as_os_str().as_bytes()),
+                        unix::AtFlags::empty(),
+                    );
+                    return None;
+                }
+            };
+            let _ = unix::fchmod(&file, Mode::from_bits_truncate(0o600));
+            let dir = match dst_dir.0.try_clone() {
+                Ok(dir) => dir.into(),
+                Err(_) => {
+                    let _ = unix::unlinkat(
+                        &dst_dir.0,
+                        OsStr::from_bytes(name.as_os_str().as_bytes()),
+                        unix::AtFlags::empty(),
+                    );
+                    return None;
+                }
+            };
+            return Some(DirTempFile {
+                dir,
+                name,
+                file: Some(file),
+                persisted: false,
+            });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_clone_temp(
+    _src_dir: &OpenDirectory,
+    _src_name: &[u8],
+    _dst_dir: &OpenDirectory,
+    _prefix: &str,
+) -> Option<DirTempFile> {
+    None
 }
 
 impl Folder {
@@ -215,8 +305,16 @@ impl Folder {
             ),
             Err(error) => return Err(error),
         };
-        let mut temporary = target.create_temp(".rustle-sync-")?;
-        let hash = self.archive_digest(&mut source, original.size, temporary.as_file_mut())?;
+        let (temporary, hash) = if let Some(mut cloned) =
+            try_clone_temp(parent, name, &target, ".rustle-sync-")
+        {
+            let hash = self.archive_digest(cloned.as_file_mut(), original.size, io::sink())?;
+            (cloned, hash)
+        } else {
+            let mut temporary = target.create_temp(".rustle-sync-")?;
+            let hash = self.archive_digest(&mut source, original.size, temporary.as_file_mut())?;
+            (temporary, hash)
+        };
         ensure!(
             stamp(&source.metadata()?) == original
                 && parent.status(name)?.as_ref().map(stamp) == Some(original),
@@ -278,16 +376,17 @@ impl Folder {
     }
 
     pub(crate) fn archives(&self, filter: Option<&RelativePath>) -> Result<Vec<Json>> {
+        let archive = match archive_root(&self.root, false) {
+            Ok(archive) => archive,
+            Err(error) if missing_parent(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         let records = if self.stored.is_some() {
+            self.import_legacy_archive(&archive, None)?;
             self.stored_items()?
         } else {
-            let archive = match archive_root(&self.root, false) {
-                Ok(archive) => archive,
-                Err(error) if missing_parent(&error) => return Ok(Vec::new()),
-                Err(error) => return Err(error),
-            };
             let index = archive.child(INDEX, true)?;
-            self.import_legacy_archive(&archive, &index)?;
+            self.import_legacy_archive(&archive, Some(&index))?;
             let mut records = Vec::new();
             for name in index.read_dir()? {
                 if let Some(id) = std::str::from_utf8(&name)
@@ -337,20 +436,48 @@ impl Folder {
     fn import_legacy_archive(
         &self,
         root: &OpenDirectory,
-        destination: &OpenDirectory,
+        destination: Option<&OpenDirectory>,
     ) -> Result<()> {
         const IMPORTED: &[u8] = b"legacy-imported";
+        // Serialize imports against archive creation and retention. Reuse the
+        // Python v1 marker and *all* indexed paths, including stale rows: a
+        // restart/implementation handoff cannot relabel a managed copy as legacy.
         let records = self.index.lock().unwrap();
-        if destination.status(IMPORTED)?.is_some() {
-            return Ok(());
-        }
+        let root_bytes = self.root.as_os_str().as_bytes();
+        let mut backend = self
+            .stored
+            .as_ref()
+            .map(|p| {
+                let db = SqliteStore::open(&p.state)?;
+                let marker = format!("archive-index:{}:{}", p.id, hex::encode(root_bytes));
+                Ok::<_, anyhow::Error>((p, db, marker))
+            })
+            .transpose()?;
         let mut stored = BTreeSet::new();
-        for name in destination.read_dir()? {
-            if let Some(id) = std::str::from_utf8(&name)
-                .ok()
-                .and_then(|name| name.strip_suffix(".meta"))
-            {
-                stored.insert(Item::load(destination, id)?.stored);
+        if let Some((p, db, marker)) = &backend {
+            if db.setting::<bool>(marker)?.unwrap_or(false) {
+                return Ok(());
+            }
+            for row in db.archives(&p.id, root_bytes)? {
+                stored.insert(
+                    row.stored
+                        .split(|&b| b == b'/')
+                        .map(<[u8]>::to_vec)
+                        .collect(),
+                );
+            }
+        } else {
+            let destination = destination.context("missing archive index")?;
+            if destination.status(IMPORTED)?.is_some() {
+                return Ok(());
+            }
+            for name in destination.read_dir()? {
+                if let Some(id) = std::str::from_utf8(&name)
+                    .ok()
+                    .and_then(|name| name.strip_suffix(".meta"))
+                {
+                    stored.insert(Item::load(destination, id)?.stored);
+                }
             }
         }
         let known = records
@@ -392,7 +519,9 @@ impl Folder {
                     let mut archive = dir.open_file(name)?;
                     let snapshot = stamp(&archive.metadata()?);
                     let hash = self.archive_digest(&mut archive, snapshot.size, io::sink())?;
-                    if stamp(&archive.metadata()?) != snapshot {
+                    if stamp(&archive.metadata()?) != snapshot
+                        || dir.status(name)?.as_ref().map(stamp) != Some(snapshot)
+                    {
                         continue;
                     }
                     let live = if !known.contains(&path) {
@@ -418,11 +547,21 @@ impl Folder {
                         reason: "legacy".into(),
                         hash: Some(hash),
                     };
-                    item.save(destination)?;
+                    if backend.is_some() {
+                        self.put_stored_archive(&item)?;
+                    } else {
+                        item.save(destination.context("missing archive index")?)?;
+                    }
                 }
             }
         }
-        destination.save(IMPORTED, b"1")
+        if let Some((_, db, marker)) = &mut backend {
+            db.put_settings(&[(marker.as_str(), true)])
+        } else {
+            destination
+                .context("missing archive index")?
+                .save(IMPORTED, b"1")
+        }
     }
 
     pub(crate) fn expire_archive(&self, days: u64) -> Result<()> {
@@ -437,7 +576,7 @@ impl Folder {
             for item in self
                 .stored_items()?
                 .into_iter()
-                .filter(|item| item.at < cutoff)
+                .filter(|item| item.reason != "legacy" && item.at < cutoff)
             {
                 let (file, parents) = item
                     .stored
@@ -469,7 +608,7 @@ impl Folder {
                 continue;
             };
             let item = Item::load(&index, id)?;
-            if item.at >= cutoff {
+            if item.reason == "legacy" || item.at >= cutoff {
                 continue;
             }
             let (file, parents) = item

@@ -104,7 +104,7 @@ def parse_folder_link(value):
             or set(fields) - {"r", "s", "f", "h"} or "s" not in fields):
         raise ValueError("Expected a Rustle Sync folder link")
     key = StandardKey(fields["s"][0])
-    if key.is_master or key.is_ciphertext_only:
+    if key.is_ciphertext_only:
         raise ValueError("This key cannot join a folder link")
     hosts = []
     for item in fields.get("h", [""])[0].split(","):

@@ -5,15 +5,18 @@
 from contextlib import closing
 from hashlib import sha1, shake_256
 import json
+import os
 import sqlite3
 import subprocess
 
+from cli_helpers import cli_output, wait_for_cli_list
 from client_adapters import cli_invocation
 from client_adapters import LOOPBACK
 from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for, write
+from xattr_helpers import getxattr, listxattr, setxattr
 
 
 # A fixed, synthetic A key and its corresponding share ID.
@@ -97,11 +100,10 @@ def stopped_partial_fixture(original, share, *, share_local_index):
 class CLIWorkflowTests(DaemonTestCase):
     port_pairs = 4  # Two importer directions, each with and without a source ID.
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, polling=False, protected_keys=()):
         result = subprocess.run(cli_invocation(self.command, *map(str, args)), cwd=self.root,
                                 capture_output=True, text=True, timeout=40)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
+        return cli_output(result, polling=polling, protected_keys=protected_keys)
 
     @requires_version("v2", feature="management")
     def test_serve_parallel_peer_limit_uses_cli_override_and_validates_range(self):
@@ -127,6 +129,93 @@ class CLIWorkflowTests(DaemonTestCase):
                 self.assertIn("max_parallel_peers must be an integer from 1 to 16", result.stderr)
 
     @requires_version("v2", feature="sync")
+    def test_cli_publish_default_directory_preserves_source_basename(self):
+        daemon = self.start_node("cli-default-directory", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "directory.key"
+        key_file.write_text(owner["key"])
+        key_file.chmod(0o600)
+        peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+
+        source = self.root / "docs"
+        source.mkdir()
+        note = source / "note.txt"
+        note.write_bytes(b"original directory content")
+        self.run_cli(*peer, "publish", source.name)
+        nested = daemon.share / "docs" / note.name
+        root_note = daemon.share / note.name
+        # Distinguish a wrongly flattened publication from a missing transfer.
+        wait_for("published directory file", 15,
+                 lambda: nested.is_file() or root_note.is_file())
+        self.assertFalse(root_note.exists(), "Directory contents escaped to the share root")
+        self.assertEqual(nested.read_bytes(), note.read_bytes())
+
+        def root_file_visible(name):
+            listing = self.run_cli(*peer, "list", polling=True,
+                                   protected_keys=(owner["key"], owner["read_key"]))
+            return any(line.split("\t", 1)[0] in (name, repr(name))
+                       for line in listing.splitlines())
+
+        # A same-named root file is unrelated to the default directory: neither
+        # an ordinary publish nor an explicit --replace may clobber it.
+        sentinel = b"unrelated root-level file"
+        write(daemon, note.name, sentinel)
+        wait_for_cli_list("unrelated root file indexed", 15, lambda: root_file_visible(note.name))
+        other = self.root / "other-docs"
+        other.mkdir()
+        (other / note.name).write_bytes(b"independent directory")
+        self.run_cli(*peer, "publish", other)
+        other_remote = daemon.share / other.name / note.name
+        wait_for("independent directory despite root name", 15,
+                 lambda: other_remote.is_file() and other_remote.read_bytes() == b"independent directory")
+        self.assertEqual(root_note.read_bytes(), sentinel)
+        note.write_bytes(b"updated directory content")
+        refused = subprocess.run(cli_invocation(self.command, *map(str, (
+            *peer, "publish", source))), cwd=self.root, capture_output=True, text=True, timeout=40)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(nested.read_bytes(), b"original directory content")
+        self.assertEqual(root_note.read_bytes(), sentinel)
+
+        self.run_cli(*peer, "publish", source, "--replace")
+        wait_for("replacement in the directory", 15,
+                 lambda: nested.is_file() and nested.read_bytes() == note.read_bytes())
+        self.assertEqual(root_note.read_bytes(), sentinel)
+
+        # An empty directory is still a directory publication. Explicit
+        # destination overrides and standalone file defaults remain unchanged.
+        empty = self.root / "empty-dir"
+        empty.mkdir()
+        self.run_cli(*peer, "publish", empty)
+        wait_for("empty directory publication", 15, (daemon.share / empty.name).is_dir)
+        self.assertEqual(list((daemon.share / empty.name).iterdir()), [])
+        self.run_cli(*peer, "publish", source, "--remote-path", "explicit/renamed")
+        explicit = daemon.share / "explicit" / "renamed" / note.name
+        wait_for("explicit directory destination", 15,
+                 lambda: explicit.is_file() and explicit.read_bytes() == note.read_bytes())
+        self.assertFalse((explicit.parent / source.name).exists())
+        standalone = self.root / "standalone.dat"
+        standalone.write_bytes(b"standalone file")
+        self.run_cli(*peer, "publish", standalone)
+        remote = daemon.share / standalone.name
+        wait_for("standalone default destination", 15,
+                 lambda: remote.is_file() and remote.read_bytes() == standalone.read_bytes())
+
+        # Even --replace must reject a directory destination occupied by a
+        # regular file instead of dropping its children into the share root.
+        collision = self.root / "collision"
+        collision.mkdir()
+        (collision / "child.txt").write_bytes(b"must not be published")
+        write(daemon, collision.name, sentinel)
+        wait_for_cli_list("conflicting file indexed", 15, lambda: root_file_visible(collision.name))
+        refused = subprocess.run(cli_invocation(self.command, *map(str, (
+            *peer, "publish", collision, "--replace"))), cwd=self.root,
+            capture_output=True, text=True, timeout=40)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual((daemon.share / collision.name).read_bytes(), sentinel)
+        self.assertFalse((daemon.share / "child.txt").exists())
+        self.assertEqual(root_note.read_bytes(), sentinel)
+
+    @requires_version("v2", feature="sync")
     def test_direct_cli_generates_and_preserves_peer_id_file(self):
         daemon = self.start_node("cli-peer-id", command=self.peer_command)
         owner = daemon.add("ab")
@@ -149,6 +238,77 @@ class CLIWorkflowTests(DaemonTestCase):
             self.assertEqual(peer_id_file.read_bytes(), stored)
 
     @requires_version("v2", feature="sync")
+    def test_cli_list_has_exact_rows_and_symlink_target(self):
+        daemon = self.start_node("cli-list", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "read.key"
+        with open(key_file, "x", encoding="ascii",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+            out.write(owner["read_key"])
+        prefix = cli_invocation(self.command, "cli", "--peer",
+                                f"{LOOPBACK}:{daemon.peer_port}", "--key-file", str(key_file))
+
+        def listing(*args, polling=False):
+            result = subprocess.run([*prefix, "list", *args], cwd=self.root,
+                                    capture_output=True, text=True, timeout=40)
+            stdout = cli_output(result, polling=polling,
+                                protected_keys=(owner["key"], owner["read_key"]))
+            self.assertEqual(result.stderr, "")
+            return stdout
+
+        write(daemon, "a-z", b"one")
+        write(daemon, "a/nested.txt", b"two")
+        write(daemon, "empty.txt", b"")
+        write(daemon, "gone.txt", b"")
+        write(daemon, "note.txt", b"hello")
+        write(daemon, "quote'\t.txt", b"x")
+        write(daemon, "\u6587.txt", b"z")
+        (daemon.share / "empty-dir").mkdir()
+        (daemon.share / "alias").symlink_to("note.txt")
+
+        # Readiness uses the public signed listing, independently of format.
+        def all_live():
+            rows = listing("--all", polling=True)
+            return all(name in rows for name in (
+                "a-z", "a/nested.txt", "empty.txt", "gone.txt", "note.txt",
+                "alias", "empty-dir", "quote", ".txt"
+            )) and ("\u6587.txt" in rows)
+
+        wait_for_cli_list("all live entries indexed", 15, all_live)
+        (daemon.share / "gone.txt").unlink()
+
+        # A deleted row must still be visible with --all.
+        wait_for_cli_list("deletion tombstone indexed", 15,
+                          lambda: "gone.txt" not in listing(polling=True)
+                          and "gone.txt" in listing("--all", polling=True))
+
+        # Assert complete stdout, not matching a path anywhere in a line.
+        # Tabs/quotes remain escaped; printable UTF-8 names stay readable.
+        self.assertEqual(listing(), (
+            "'a-z'\t3\t1/1\n"
+            "'a/nested.txt'\t3\t1/1\n"
+            "'empty.txt'\t0\t0/0\n"
+            "'note.txt'\t5\t1/1\n"
+            '"quote\'\\t.txt"\t1\t1/1\n'
+            "'\u6587.txt'\t1\t1/1\n"
+        ))
+        self.assertEqual(listing("--all"), (
+            "dir\tlive\t'a'\t0\t0/0\n"
+            "file\tlive\t'a-z'\t3\t1/1\n"
+            "file\tlive\t'a/nested.txt'\t3\t1/1\n"
+            "symlink\tlive\t'alias'\t0\t0/0\t-> 'note.txt'\n"
+            "dir\tlive\t'empty-dir'\t0\t0/0\n"
+            "file\tlive\t'empty.txt'\t0\t0/0\n"
+            "file\tdeleted\t'gone.txt'\t0\t0/0\n"
+            "file\tlive\t'note.txt'\t5\t1/1\n"
+            'file\tlive\t"quote\'\\t.txt"\t1\t1/1\n'
+            "file\tlive\t'\u6587.txt'\t1\t1/1\n"
+        ))
+        self.assertTrue((daemon.share / "alias").is_symlink())
+        self.assertEqual(os.readlink(daemon.share / "alias"), "note.txt")
+        self.assertEqual((daemon.share / "note.txt").read_bytes(), b"hello")
+
+    @requires_version("v2", feature="sync")
     def test_cli_list_pull_resume_publish_and_delete_against_running_daemon(self):
         daemon = self.start_node("cli-peer", command=self.peer_command)
         fixture = shake_256(b"CLI streaming fixture").digest(2 * 1024 * 1024 + 17)
@@ -161,8 +321,9 @@ class CLIWorkflowTests(DaemonTestCase):
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
         # Readiness is the same wire-visible behavior the user sees, not an
         # index or management operation implemented by the assisting peer.
-        wait_for("CLI list to show the published fixture", 15,
-                 lambda: name in self.run_cli(*peer, "list", "--all"))
+        wait_for_cli_list("CLI list to show the published fixture", 15,
+                          lambda: name in self.run_cli(*peer, "list", "--all", polling=True,
+                                                      protected_keys=(owner["key"], owner["read_key"])))
         pulled = self.root / "pulled"
         self.run_cli(*peer, "pull", pulled)
         self.assertEqual((pulled / name).read_bytes(), fixture)
@@ -186,6 +347,144 @@ class CLIWorkflowTests(DaemonTestCase):
         self.run_cli(*peer, "pull", pulled, "--delete")
         self.assertFalse((pulled / uploaded).exists())
         self.assertEqual((pulled / name).read_bytes(), fixture)
+
+
+    @requires_version("v2", feature="metadata")
+    def test_cli_publish_directory_preserves_only_selected_extended_attributes(self):
+        daemon = self.start_node("cli-attributes", command=self.peer_command)
+        owner = daemon.add("ab")
+        # The receiver accepts all user attributes, so absence of an unlisted
+        # source attribute proves the publisher applied its own StreamsList.
+        # Register the empty directory first (also required by original peers),
+        # then prove the receiver has indexed the policy before publishing.
+        (daemon.share / ".sync").mkdir(exist_ok=True)
+        rules = daemon.share / ".sync" / "StreamsList"
+        rules.write_text("user.*\n")
+        policy_probe = daemon.share / "receiver-policy-probe.txt"
+        policy_probe.write_bytes(b"receiver policy readiness")
+        setxattr(policy_probe, "user.policy-probe", b"receiver policy active")
+        source = self.root / "docs"
+        (source / ".sync").mkdir(parents=True)
+        (source / ".sync" / "StreamsList").write_text(
+            "user.selected*\n!user.selected-excluded\n"
+        )
+        (source / "nested").mkdir()
+        note = source / "nested" / "note.txt"
+        note.write_bytes(b"file with attributes")
+        setxattr(note, "user.selected", b"exact\x00attribute\xff")
+        setxattr(note, "user.selected-excluded", b"excluded")
+        setxattr(note, "user.private", b"unlisted")
+        setxattr(note, "user.selected-empty", b"")
+        (source / "alias").symlink_to("nested/note.txt")
+        # Also make a rules file adjacent to the single-file source so the
+        # standalone publish cannot accidentally inherit the directory policy.
+        (note.parent / ".sync").mkdir()
+        (note.parent / ".sync" / "StreamsList").write_text("user.*\n")
+        key_file = self.root / "cli-attributes.key"
+        key_file.write_text(owner["key"])
+        key_file.chmod(0o600)
+        peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+        daemon.control("share_rescan", id=owner["id"])
+        wait_for_cli_list("receiver StreamsList policy to be indexed", 15,
+                          lambda: "receiver-policy-probe.txt/user.policy-probe" in self.run_cli(
+                              *peer, "list", "--all", polling=True,
+                              protected_keys=(owner["key"], owner["read_key"])))
+        self.assertEqual(rules.read_text(), "user.*\n")
+        self.run_cli(*peer, "publish", source, "--remote-path", "attrs")
+        received = daemon.share / "attrs" / "nested" / "note.txt"
+        wait_for("published file bytes", 15,
+                 lambda: received.is_file() and received.read_bytes() == note.read_bytes())
+        wait_for("selected attribute", 15,
+                 lambda: "user.selected" in listxattr(received))
+        self.assertEqual(getxattr(received, "user.selected"), b"exact\x00attribute\xff")
+        self.assertNotIn("user.selected-excluded", listxattr(received))
+        self.assertNotIn("user.private", listxattr(received))
+        self.assertNotIn("user.selected-empty", listxattr(received))
+        self.assertFalse((daemon.share / "attrs" / ".sync").exists())
+        self.assertFalse((received.parent / ".sync").exists())
+        alias = daemon.share / "attrs" / "alias"
+        wait_for("published relative symlink", 15, alias.is_symlink)
+        self.assertEqual(str(alias.readlink()), "nested/note.txt")
+        listing = self.run_cli(*peer, "list", "--all")
+        self.assertIn("attrs/nested/note.txt/user.selected", listing)
+        self.assertNotIn("attrs/alias/user.selected", listing)
+        self.assertNotIn("user.selected-excluded", listing)
+        self.assertNotIn("user.private", listing)
+        self.assertNotIn("user.selected-empty", listing)
+
+        # Explicit replacement publishes a newer attribute version even when
+        # the parent file's content is unchanged.
+        setxattr(note, "user.selected", b"updated attribute")
+        self.run_cli(*peer, "publish", source, "--remote-path", "attrs", "--replace")
+        wait_for("updated selected attribute", 15,
+                 lambda: received.is_file() and "user.selected" in listxattr(received)
+                 and getxattr(received, "user.selected") == b"updated attribute")
+        self.assertEqual(received.read_bytes(), note.read_bytes())
+
+        # Direct single-file publication does not implicitly adopt a directory
+        # StreamsList, matching the Python command's explicit semantics.
+        self.run_cli(*peer, "publish", note, "--remote-path", "plain.txt")
+        plain = daemon.share / "plain.txt"
+        wait_for("single-file publication", 15,
+                 lambda: plain.is_file() and plain.read_bytes() == note.read_bytes())
+        self.assertNotIn("user.selected", listxattr(plain))
+        self.assertEqual(policy_probe.read_bytes(), b"receiver policy readiness")
+        self.assertEqual(getxattr(policy_probe, "user.policy-probe"), b"receiver policy active")
+
+    @requires_version("v2", feature="sync")
+    def test_cli_publish_never_transfers_managed_placeholders(self):
+        self._exercise_cli_placeholder_publish(remote_suffix=False)
+
+    @requires_version("rustle", feature="sync")
+    def test_cli_publish_preserves_ordinary_rsls_remote_name(self):
+        self._exercise_cli_placeholder_publish(remote_suffix=True)
+
+    def _exercise_cli_placeholder_publish(self, *, remote_suffix):
+        daemon = self.start_node("cli-placeholder-peer", command=self.peer_command)
+        owner = daemon.add("ab")
+        key_file = self.root / "placeholder.key"
+        key_file.write_text(owner["key"])
+        key_file.chmod(0o600)
+        peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
+        source = self.root / "docs"
+        source.mkdir()
+        marker = (b"Rustle Sync placeholder v1\nThe file is not on this device. "
+                  b"Use Download in the Rustle Sync Web UI.\n" + b"a" * 64 + b"\n")
+        managed = source / "missing.rsls"
+        managed.write_bytes(marker)
+        legacy = source / "old.rustlelink"
+        legacy.write_bytes(marker)
+        # Keep the ordinary source for an explicit renamed publication in
+        # both tiers. Only the extension also offers its original name.
+        ordinary = (source if remote_suffix else self.root) / "ordinary.rsls"
+        ordinary.write_bytes(b"ordinary user file, not a managed placeholder")
+        (source / "note.txt").write_bytes(b"keep this file")
+
+        aliases = ("marker-copy-new", "marker-copy-old")
+        for path, alias in zip((managed, legacy), aliases):
+            with self.subTest(name=path.name):
+                result = subprocess.run(cli_invocation(self.command, *map(str, (
+                    *peer, "publish", path, "--remote-path", alias))), cwd=self.root,
+                    capture_output=True, text=True, timeout=40)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Download the file before publishing its placeholder", result.stderr)
+                self.assertFalse((daemon.share / alias).exists())
+        self.run_cli(*peer, "publish", source, "--remote-path", "published")
+        self.run_cli(*peer, "publish", ordinary, "--remote-path", "ordinary-copy")
+        remote = daemon.share / "published"
+        wait_for("ordinary publication", 15,
+                 lambda: (remote / "note.txt").is_file()
+                 and (not remote_suffix or (remote / ordinary.name).is_file())
+                 and (daemon.share / "ordinary-copy").is_file())
+        self.assertEqual((remote / "note.txt").read_bytes(), b"keep this file")
+        if remote_suffix:
+            self.assertEqual((remote / ordinary.name).read_bytes(), ordinary.read_bytes())
+        self.assertEqual((daemon.share / "ordinary-copy").read_bytes(), ordinary.read_bytes())
+        listing = self.run_cli(*peer, "list", "--all")
+        for name in (managed.name, legacy.name, *aliases):
+            self.assertNotIn(name, listing)
+        self.assertFalse((remote / managed.name).exists())
+        self.assertFalse((remote / legacy.name).exists())
 
 
     @requires_version("v2", feature="migration")
@@ -234,6 +533,67 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertIs(imported.pop("dry_run", None), False)
         self.assertEqual(preview["folders"], 1)
         self.assertEqual(preview, imported)
+
+    @requires_version("v2", feature="migration")
+    def test_migration_preserves_explicit_discovery_preferences(self):
+        cases = (
+            ("startup", {}, {"use_tracker": True, "use_relay_server": True}, (True, True)),
+            ("stopped", {b"folder_defaults.use_tracker": 1, b"folder_defaults.use_relay": 1},
+             {}, (True, True)),
+            ("omitted", {}, {}, (False, False)),
+            ("override", {b"folder_defaults.use_tracker": 1, b"folder_defaults.use_relay": 0},
+             {"use_tracker": False, "use_relay_server": True}, (False, True)),
+        )
+        for name, saved, startup, expected in cases:
+            with self.subTest(name=name):
+                node = self.make_node(name)
+                original = node.root / "old"
+                stopped_share_fixture(original, node.share)
+                state = {b"device": b"Migration source", b"folders": [{
+                    b"fc": {b"db_name": b"share.db"}, b"folder_id": 11,
+                    b"key": {b"secret": MIGRATION_KEY}, b"path": b"/old-share",
+                    b"ui_name": b"Imported share", b"sett": saved,
+                }]}
+                raw = encode(state)
+                (original / "sync.dat").write_bytes(
+                    b"d10:.fileguard40:" + sha1(raw).hexdigest().encode() + raw[1:])
+                config = node.root / "original.json"
+                config.write_text(json.dumps({"shared_folders": [{"dir": "/old-share", **startup}]}))
+                args = ("migrate", original, node.state, "--map",
+                        f"/old-share={node.share}", "--config", config)
+                source = original / "sync.dat"
+                original_bytes = source.read_bytes()
+                if name == "stopped":
+                    state[b"folders"][0][b"sett"] = {b"folder_defaults.use_tracker": b"invalid"}
+                    malformed = encode(state)
+                    source.write_bytes(b"d10:.fileguard40:" + sha1(malformed).hexdigest().encode()
+                                       + malformed[1:])
+                    for extra in (("--dry-run",), ()):
+                        failed = subprocess.run(
+                            cli_invocation(self.command, *map(str, (*args, *extra))),
+                            cwd=self.root, capture_output=True, text=True, timeout=40)
+                        self.assertNotEqual(failed.returncode, 0)
+                        self.assertIn("Folder 11: invalid discovery preference folder_defaults.use_tracker",
+                                      failed.stderr)
+                        self.assertFalse((node.state / "rustle-sync.sqlite3").exists())
+                    source.write_bytes(original_bytes)
+                preview = json.loads(self.run_cli(*args, "--dry-run"))
+                self.assertFalse((node.state / "rustle-sync.sqlite3").exists())
+                imported = json.loads(self.run_cli(*args))
+                self.assertTrue(preview.pop("dry_run"))
+                self.assertFalse(imported.pop("dry_run"))
+                self.assertEqual(preview, imported)
+                self.assertEqual(source.read_bytes(), original_bytes)
+                for _ in range(2):
+                    node.start(10)
+                    try:
+                        self.assertTrue(node.http("GET", "client")["paused"])
+                        folder, = node.http("GET", "folders")["folders"]
+                        prefs = node.http("GET", f"folders/{folder['id']}/prefs")
+                        self.assertIs(prefs["usetracker"], expected[0])
+                        self.assertIs(prefs["relay"], expected[1])
+                    finally:
+                        node.stop()
 
     @requires_version("v2", feature="migration")
     def test_migrate_resilio_stage_finishes_offline_with_stale_piece_bitmap(self):

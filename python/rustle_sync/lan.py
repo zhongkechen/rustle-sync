@@ -15,6 +15,7 @@ import sys
 import time
 
 from .codec import decode, encode
+from .nat import route_snapshot
 
 
 PREFIX = b"RESSN\x00"
@@ -365,6 +366,10 @@ def network_snapshot(bind_interface=None):
         pass
     for addr6, if_index in interfaces6(bind_interface=bind_interface):
         items.append((addr6, f"if6:{if_index}"))
+    if bind_interface is None:
+        route = route_snapshot()
+        if route is not None:
+            items.append(("route", "|".join(route)))
     return tuple(sorted(items))
 
 
@@ -464,9 +469,13 @@ def _open_ipv6_lan_socket(port, group6, bind_if, use_multicast):
             try:
                 mreq = packed_group + struct.pack("@I", if_index)
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, mreq)
-                multicast6.append((if_index, is_lo))
-            except OSError:
-                log.debug("Could not join the IPv6 LAN multicast group on if=%d", if_index, exc_info=True)
+                multicast6.append((if_index, is_lo, True))
+            except OSError as error:
+                log.debug("IPv6 LAN multicast join unavailable on if=%d: errno=%s", if_index, error.errno)
+                if is_lo:
+                    # Joining the group is not required for the loopback
+                    # unicast path.
+                    multicast6.append((if_index, is_lo, False))
         if not multicast6:
             sock.close()
             return None, []
@@ -474,6 +483,33 @@ def _open_ipv6_lan_socket(port, group6, bind_if, use_multicast):
     except OSError:
         sock.close()
         return None, []
+
+
+def _announce_ipv6(sock, group, port, interfaces, data, reported):
+    def send(destination, kind, index=None):
+        try:
+            if index is not None:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, struct.pack("@I", index))
+            sock.sendto(data, destination)
+            error = None
+        except OSError as exc:
+            error = exc
+        observation = (destination, error is None)
+        if observation not in reported:
+            reported.add(observation)
+            if error is None:
+                log.debug("IPv6 LAN %s send accepted (delivery unconfirmed)", kind)
+            else:
+                log.debug("IPv6 LAN %s send unavailable: errno=%s", kind, error.errno)
+
+    for index, loopback, joined in interfaces:
+        if joined:
+            send((group, port, 0, index), "multicast", index)
+        if loopback:
+            # A successful multicast send does not imply local delivery.
+            # Reuse-port unicast can reach only one listener; that peer can
+            # initiate the authenticated bidirectional TCP session.
+            send(("::1", port), "loopback unicast fallback")
 
 
 def discover(node):
@@ -494,8 +530,15 @@ def discover(node):
         sock4 = None
         sock6 = None
         try:
-            sock4, multicast4, broadcasts = _open_ipv4_lan_socket(port, group, bind_if, use_multicast, use_broadcast)
-            sock6, multicast6 = _open_ipv6_lan_socket(port, group6, bind_if, use_multicast)
+            listener = ipaddress.ip_address(node.peer_server.server_address[0].split("%", 1)[0])
+            # Match the listener family, including a dual-stack IPv6 wildcard.
+            # A concrete IPv6 listener cannot accept IPv4 discoveries.
+            multicast4, broadcasts, multicast6 = [], [], []
+            if listener.version == 4 or listener.is_unspecified:
+                sock4, multicast4, broadcasts = _open_ipv4_lan_socket(port, group, bind_if, use_multicast, use_broadcast)
+            if listener.version == 6:
+                sock6, multicast6 = _open_ipv6_lan_socket(port, group6, bind_if, use_multicast)
+            reported6 = set()
             active = [s for s in (sock4, sock6) if s is not None]
             if not active:
                 if reload_event is None:
@@ -529,18 +572,7 @@ def discover(node):
                                 except OSError:
                                     log.debug("Could not send a LAN broadcast announcement", exc_info=True)
                         if sock6 is not None and use_multicast:
-                            for if_index, is_lo in multicast6:
-                                try:
-                                    sock6.setsockopt(
-                                        socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, struct.pack("@I", if_index),
-                                    )
-                                    sock6.sendto(data, (group6, port, 0, if_index))
-                                except OSError:
-                                    if is_lo:
-                                        with suppress(OSError):
-                                            sock6.sendto(data, ("::1", port))
-                                    else:
-                                        log.debug("Could not send an IPv6 multicast announcement", exc_info=True)
+                            _announce_ipv6(sock6, group6, port, multicast6, data, reported6)
                     next_announce = now + 3
                 try:
                     readable, _, _ = select.select(active, [], [], 0.5)

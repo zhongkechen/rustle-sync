@@ -6,10 +6,19 @@ on:
   pull_request:
     branches: [master]
   workflow_call:
+    inputs:
+      platform:
+        description: Platform to verify (all, linux, or macos)
+        type: string
+        default: all
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: python-ci-${{ inputs.platform || 'linux' }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -19,19 +28,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-24.04, python-version: '3.13'}
-          - {os: ubuntu-24.04, python-version: '3.14'}
-          - {os: macos-15, python-version: '3.13'}
+        # macOS runs inside the dedicated macOS CI workflow unless requested via workflow_call.
+        os: ${{ fromJSON(inputs.platform == 'all' && '["ubuntu-24.04","macos-15"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04"]') }}
+        python-version: ['3.13', '3.14']
+        exclude:
+          - {os: macos-15, python-version: '3.14'}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+
+      - name: Check source versions
+        run: python packaging/check_release_version.py
 
       - name: Install Rustle Sync
         run: python -m pip install ./python
@@ -54,6 +68,8 @@ jobs:
           PY
 
   compatibility:
+    # The installed-wheel E2E cell is Linux-only in the regular matrix.
+    if: inputs.platform != 'macos'
     name: E2E / ${{ matrix.os }} / python → python (installed wheel)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -64,10 +80,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Check source versions
+        run: python packaging/check_release_version.py
       - name: Build and install the wheel in a fresh environment
         shell: bash
         run: |

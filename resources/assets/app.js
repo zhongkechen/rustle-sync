@@ -12,8 +12,11 @@
     M: "M · 身份主密钥",
   };
 
+  // Discard the credential left by older dashboards. Keep new keys in this
+  // page's memory only; reloads intentionally require authentication again.
+  sessionStorage.removeItem("rustle_sync_api_key");
   const state = {
-    apiKey: sessionStorage.getItem("rustle_sync_api_key") || "",
+    apiKey: "",
     client: null,
     settings: null,
     folders: [],
@@ -43,7 +46,8 @@
 
   async function api(method, path, body = null) {
     const headers = {};
-    if (state.apiKey) headers["X-Api-Key"] = state.apiKey;
+    const apiKey = state.apiKey;
+    if (apiKey) headers["X-Api-Key"] = apiKey;
     const opts = { method, headers, credentials: "same-origin" };
     if (body !== null) {
       headers["Content-Type"] = "application/json";
@@ -51,7 +55,11 @@
     }
     const resp = await fetch(path, opts);
     if (resp.status === 401) {
-      $("modal-auth").classList.remove("hidden");
+      // A late response from an older request must not clear a newer key.
+      if (state.apiKey === apiKey) {
+        state.apiKey = "";
+        $("modal-auth").classList.remove("hidden");
+      }
       throw new Error("需要认证");
     }
     const payload = await resp.json().catch(() => ({}));
@@ -1669,7 +1677,6 @@
         if (mode === "G") payload.version = 4;
         else if (mode === "A") payload.version = 2;
         else if (mode === "D") payload.encrypted = true;
-        else if (mode === "M") payload.master = true;
       }
       try {
         const created = await api("POST", "/api/v2/folders", payload);
@@ -1780,7 +1787,6 @@
     $("form-auth").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       state.apiKey = $("auth-apikey").value.trim();
-      sessionStorage.setItem("rustle_sync_api_key", state.apiKey);
       $("auth-apikey").value = "";
       await refreshAll();
     });

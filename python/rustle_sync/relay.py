@@ -295,11 +295,15 @@ class RelayConnection:
             with suppress(OSError):
                 app_sock.close()
             self._close_logical(key, notify_relay=True)
-            raise TimeoutError(f"Timed out waiting for Relay accept on {self.endpoint.addr}")
+            error = TimeoutError(f"Timed out waiting for Relay accept on {self.endpoint.addr}")
+            error.peer_transient_io = True
+            raise error
         if ch.rejected or ch.closed:
             with suppress(OSError):
                 app_sock.close()
-            raise ConnectionRefusedError(f"Relay rejected connection to {remote_peer_id.hex()}")
+            error = ConnectionRefusedError(f"Relay rejected connection to {remote_peer_id.hex()}")
+            error.peer_transient_io = True
+            raise error
         return app_sock
 
     def ensure_registered(self) -> None:
@@ -545,47 +549,75 @@ class RelayPool:
 RELAY_ROUTE_TTL = 15.0
 MAX_RELAY_ROUTES = 4096
 MAX_RELAY_ROUTES_PER_PEER = 128
+MAX_RELAY_ROUTES_PER_IP = 512
+
+
+def _unique_ips(ips):
+    first, second = ips
+    return (first,) if first == second else (first, second)
+
+
+def _connection_alive(sock):
+    try:
+        poller = select.poll()
+        poller.register(sock, select.POLLHUP | select.POLLERR | select.POLLNVAL)
+        return not poller.poll(0)
+    except (OSError, ValueError):
+        return False
 
 
 class _RouteBook:
     def __init__(self):
         self.entries = {}
         self.counts = {}
+        self.ip_counts = {}
 
-    def add(self, route, initiator, now):
+    def add(self, route, initiator, now, ips):
         if (route in self.entries or len(self.entries) >= MAX_RELAY_ROUTES
-                or any(self.counts.get(peer, 0) >= MAX_RELAY_ROUTES_PER_PEER for peer in route[:2])):
+                or any(self.counts.get(peer, 0) >= MAX_RELAY_ROUTES_PER_PEER for peer in route[:2])
+                or any(self.ip_counts.get(ip, 0) >= MAX_RELAY_ROUTES_PER_IP for ip in _unique_ips(ips))):
             return False
         for peer in route[:2]:
             self.counts[peer] = self.counts.get(peer, 0) + 1
-        self.entries[route] = initiator, now + RELAY_ROUTE_TTL
+        for ip in _unique_ips(ips):
+            self.ip_counts[ip] = self.ip_counts.get(ip, 0) + 1
+        self.entries[route] = initiator, now + RELAY_ROUTE_TTL, ips
         return True
 
     def accept(self, route, initiator, now):
         entry = self.entries.get(route)
         if entry is None or entry[0] != initiator or entry[1] is None or entry[1] <= now:
             return False
-        self.entries[route] = initiator, None
+        self.entries[route] = initiator, None, entry[2]
         return True
 
     def remove(self, route):
-        if self.entries.pop(route, None) is None:
+        entry = self.entries.pop(route, None)
+        if entry is None:
             return False
         for peer in route[:2]:
             self.counts[peer] -= 1
             if not self.counts[peer]:
                 del self.counts[peer]
+        for ip in _unique_ips(entry[2]):
+            self.ip_counts[ip] -= 1
+            if not self.ip_counts[ip]:
+                del self.ip_counts[ip]
         return True
 
     def expired(self, now):
-        return [route for route, (_, deadline) in self.entries.items()
+        return [route for route, (_, deadline, _) in self.entries.items()
                 if deadline is not None and deadline <= now]
 
 
 class _RelayClientSession:
-    def __init__(self, sock):
+    def __init__(self, sock, ip):
         self.output = Output(sock, 256)
         self.peer_id = None
+        self.ip = ip
+
+    def alive(self):
+        return not self.output.closed.is_set() and _connection_alive(self.output.sock)
 
     def send_frame(self, opcode, peer_id, conn_id, payload=b""):
         return self.output.send(pack_relay_frame(opcode, peer_id, conn_id, payload))
@@ -607,7 +639,7 @@ class _RelayServerHandler(socketserver.BaseRequestHandler):
         with suppress(OSError):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         keepalive(sock)
-        session = _RelayClientSession(sock)
+        session = _RelayClientSession(sock, server.budget.key(self.client_address[0]))
         try:
             for data in records(sock, server.stopping, session.output,
                                 RELAY_HEADER_SIZE, _relay_record_size):
@@ -657,10 +689,15 @@ class RelayServer(BoundedTCPServer):
         with self._lock:
             self._observed_frames.append((frame.opcode, frame.peer_id, frame.conn_id, len(frame.payload), frame.reserved))
             if sender.peer_id is None:
-                if frame.opcode != OP_REGISTER or frame.payload or frame.peer_id in self._peers:
+                if frame.opcode != OP_REGISTER or frame.payload:
                     raise ValueError("Expected an available Relay registration")
-                # Never replace an active owner; legacy registration does not
-                # authenticate a device that claims an unoccupied ID.
+                existing = self._peers.get(frame.peer_id)
+                if existing is not None:
+                    if existing.alive():
+                        raise ValueError("Expected an available Relay registration")
+                    existing.output.close()
+                    self._drop_peer(existing)
+                # Vacant IDs remain unauthenticated; a live owner is never replaced.
                 sender.peer_id = frame.peer_id
                 self._peers[frame.peer_id] = sender
                 return
@@ -670,7 +707,9 @@ class RelayServer(BoundedTCPServer):
             allowed = False
             if target is not None and local != remote:
                 if frame.opcode == OP_CONNECT:
-                    allowed = self._routes.add(route, local, time.monotonic())
+                    allowed = self._routes.add(
+                        route, local, time.monotonic(), (sender.ip, target.ip),
+                    )
                 elif frame.opcode == OP_ACCEPT:
                     allowed = self._routes.accept(route, remote, time.monotonic())
                 elif frame.opcode == OP_DATA:
@@ -694,19 +733,22 @@ class RelayServer(BoundedTCPServer):
                     if target is not None:
                         target.send_frame(OP_CLOSE, remote, conn_id)
 
+    def _drop_peer(self, session):
+        peer_id = session.peer_id
+        if peer_id is None or self._peers.get(peer_id) is not session:
+            return
+        del self._peers[peer_id]
+        for first, second, conn_id in list(self._routes.entries):
+            if peer_id not in (first, second):
+                continue
+            self._routes.remove((first, second, conn_id))
+            target = self._peers.get(second if peer_id == first else first)
+            if target is not None:
+                target.send_frame(OP_CLOSE, peer_id, conn_id)
+
     def unregister(self, session):
         with self._lock:
-            peer_id = session.peer_id
-            if peer_id is None or self._peers.get(peer_id) is not session:
-                return
-            del self._peers[peer_id]
-            for first, second, conn_id in list(self._routes.entries):
-                if peer_id not in (first, second):
-                    continue
-                self._routes.remove((first, second, conn_id))
-                target = self._peers.get(second if peer_id == first else first)
-                if target is not None:
-                    target.send_frame(OP_CLOSE, peer_id, conn_id)
+            self._drop_peer(session)
 
     def shutdown(self):
         self.stopping.set()

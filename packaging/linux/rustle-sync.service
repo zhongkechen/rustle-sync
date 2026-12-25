@@ -1,0 +1,22 @@
+[Unit]
+Description=Rustle Sync peer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rustle-sync
+Group=rustle-sync
+StateDirectory=rustle-sync
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/rustle-sync serve --storage /var/lib/rustle-sync --config /etc/rustle-sync/config.json --http 127.0.0.1:8888
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

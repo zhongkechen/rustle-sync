@@ -129,7 +129,7 @@ class DashboardTests(DaemonTestCase):
     def test_basic_auth_protects_webui_assets(self):
         node = self.start_node("ui-basic", api_key="fixture-api-key")
         port = node.http_port
-        for path in ("/gui/", "/gui/app.css", "/gui/app.js"):
+        for path in ("/gui/", "/gui/app.css", "/gui/app.js", "/api/v2/client", "/api/v2/token"):
             status, headers, _ = raw_request(port, "GET", path)
             self.assertEqual(status, 401)
             self.assertIn('Basic realm="Rustle Sync"', headers.get("WWW-Authenticate", ""))
@@ -138,6 +138,35 @@ class DashboardTests(DaemonTestCase):
         status, _, body = raw_request(port, "GET", "/gui/", headers={"Authorization": auth})
         self.assertEqual(status, 200)
         self.assertIn(b"/gui/app.js", body)
+
+    @requires_browser
+    @requires_version("v2", feature="web")
+    def test_browser_api_key_is_not_retained_in_web_storage(self):
+        key = secrets.token_urlsafe(32)
+        node = self.start_node(
+            "ui-api-key", device_name="ApiKeyBrowserFixture", api_key=key,
+            webui={"api_key": key},
+        )
+        # API-key-only mode must not offer a Basic login that the server
+        # cannot accept; full Chromium otherwise blocks fetch on its prompt.
+        for path in ("/api/v2/client", "/api/v2/client/settings", "/api/v2/folders", "/api/v2/token"):
+            status, headers, _ = raw_request(node.http_port, "GET", path)
+            self.assertEqual(status, 401)
+            self.assertEqual(headers.get("WWW-Authenticate"), 'Bearer realm="Rustle Sync"')
+        status, _, _ = raw_request(node.http_port, "GET", "/api/v2/client",
+                                   headers={"Authorization": "Bearer " + key})
+        self.assertEqual(status, 200)
+        self.assertEqual(node.http("GET", "client/settings")["devicename"], "ApiKeyBrowserFixture")
+        profile = self.root / "api-key-browser-profile"
+        profile.mkdir()
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             find_browser(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/"],
+            capture_output=True, text=True, timeout=55,
+            env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                 "XDG_CACHE_HOME": str(profile), "RUSTLE_API_KEY_BROWSER_CASE": key},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr.replace(key, "<fixture key>"))
 
     @requires_version("v2", feature="web")
     def test_webui_rest_workflow_create_prefs_rescan_hosts_and_settings(self):
@@ -317,6 +346,71 @@ class DashboardTests(DaemonTestCase):
         self.assertFalse(selective_file.exists())
         receiver.http("PATCH", f"folders/{folders['selective']}/files/{indexed_file()['id']}", {"download": True})
         self.assertTrue(wait_until(lambda: selective_file.is_file() and selective_file.read_bytes() == payload, timeout=15))
+
+    @requires_browser
+    @requires_version("v3", feature="web")
+    def test_browser_add_share_modes_match_created_key_types(self):
+        node = self.start_node("add-share-ui")
+        cases = []
+        for mode, name in (("D", "mode_d"), ("G", "mode_g"), ("A", "mode_a")):
+            path = node.root / name
+            path.mkdir()
+            cases.append({"mode": mode, "name": name, "path": str(path)})
+        profile = self.root / "add-share-browser-profile"
+        profile.mkdir()
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             find_browser(), str(profile), f"http://{LOOPBACK}:{node.http_port}/gui/"],
+            capture_output=True, text=True, timeout=85,
+            env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                 "XDG_CACHE_HOME": str(profile), "RUSTLE_ADD_SHARE_BROWSER_CASE": json.dumps(cases)},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        def registered_types():
+            listing = node.http("GET", "folders")
+            folders = listing["folders"] + listing["disconnectedfolders"]
+            return {folder["name"]: folder["secrettype"] for folder in folders}
+
+        expected = {"mode_d": "D", "mode_g": "G", "mode_a": "A"}
+        self.assertEqual(registered_types(), expected)
+        self.assertFalse(node.http("GET", "master")["active"])
+        node.stop()
+        node.start(10)
+        self.assertEqual(registered_types(), expected)
+        self.assertFalse(node.http("GET", "master")["active"])
+
+    @requires_browser
+    @requires_version("v3", feature="web")
+    def test_browser_joins_https_folder_link_and_keeps_embedded_known_host(self):
+        owner = self.start_node("link-owner", command=self.peer_command,
+                                link_url="https://links.example.invalid/sharing/open/")
+        receiver = self.start_node("link-receiver")
+        destination = receiver.root / "joined-from-link"
+        destination.mkdir()
+        share = owner.control("share_create", path=str(owner.share), name="browser-link-share",
+                              version=2, searchlan=False, searchdht=False, usetracker=False, relay=False)
+        link = owner.control("share_link", id=share["id"],
+                             hosts=[f"{LOOPBACK}:{owner.peer_port}"])["link"]
+        profile = self.root / "folder-link-browser-profile"
+        profile.mkdir()
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             find_browser(), str(profile), f"http://{LOOPBACK}:{receiver.http_port}/gui/"],
+            capture_output=True, text=True, timeout=85,
+            env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                 "XDG_CACHE_HOME": str(profile),
+                 "RUSTLE_FOLDER_LINK_BROWSER_CASE": json.dumps({
+                     "link": link, "path": str(destination), "name": "browser-link-share",
+                 })},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr.replace(link, "<folder link>"))
+        folders = receiver.http("GET", "folders")["folders"]
+        joined = next(folder for folder in folders if folder["name"] == "browser-link-share")
+        self.assertIs(joined.get("iswritable"), False)
+        hosts = receiver.http("GET", f"folders/{joined['id']}/knownhosts")["knownhosts"]
+        self.assertEqual([(item["host"], item["port"]) for item in hosts],
+                         [(LOOPBACK, owner.peer_port)])
 
     @requires_browser
     @requires_version("v2", feature="web")

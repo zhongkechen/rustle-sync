@@ -437,19 +437,132 @@ pub(super) fn default_gateway() -> Option<Ipv4Addr> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn default_gateway() -> Option<Ipv4Addr> {
-    let output = std::process::Command::new("/sbin/route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+mod darwin_route {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::net::Ipv4Addr;
+    use std::ptr;
+
+    type CFAllocatorRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFIndex = isize;
+    type CFTypeID = usize;
+
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFStringGetCString(
+            string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: CFTypeRef);
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("gateway:")?.trim();
-        rest.parse::<Ipv4Addr>().ok()
-    })
+
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    extern "C" {
+        fn SCDynamicStoreCopyValue(store: *const c_void, key: CFStringRef) -> CFTypeRef;
+    }
+
+    fn cf_string(text: &str) -> Option<CFStringRef> {
+        let bytes = text.as_bytes();
+        // SAFETY: bytes is a valid UTF-8 slice for the duration of the call.
+        let value = unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as CFIndex,
+                CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        (!value.is_null()).then_some(value)
+    }
+
+    fn dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
+        let cf_key = cf_string(key)?;
+        // SAFETY: dict is a validated CFDictionaryRef and cf_key is a valid CFStringRef.
+        let raw = unsafe { CFDictionaryGetValue(dict, cf_key) };
+        unsafe { CFRelease(cf_key) };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: raw is a non-null CFTypeRef borrowed from dict.
+        if unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            CFStringGetCString(
+                raw,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as CFIndex,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) };
+        cstr.to_str().ok().map(str::to_owned)
+    }
+
+    pub(super) fn ipv4_state() -> Option<(Option<Ipv4Addr>, Option<String>, Option<String>)> {
+        let key = cf_string("State:/Network/Global/IPv4")?;
+        // SAFETY: Passing NULL for store uses a temporary dynamic store session per Apple docs.
+        let value = unsafe { SCDynamicStoreCopyValue(ptr::null(), key) };
+        unsafe { CFRelease(key) };
+        if value.is_null() {
+            return None;
+        }
+        let result = if unsafe { CFGetTypeID(value) == CFDictionaryGetTypeID() } {
+            let router = dict_string(value, "Router").and_then(|s| s.parse::<Ipv4Addr>().ok());
+            let interface = dict_string(value, "PrimaryInterface");
+            let service = dict_string(value, "PrimaryService");
+            Some((router, interface, service))
+        } else {
+            None
+        };
+        unsafe { CFRelease(value) };
+        result
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn default_gateway() -> Option<Ipv4Addr> {
+    darwin_route::ipv4_state().and_then(|(router, _, _)| router)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn route_snapshot() -> Option<Vec<u8>> {
+    let (router, interface, service) = darwin_route::ipv4_state()?;
+    let mut out = Vec::new();
+    if let Some(ip) = router {
+        out.extend_from_slice(&ip.octets());
+    }
+    out.push(0);
+    if let Some(iface) = interface {
+        out.extend_from_slice(iface.as_bytes());
+    }
+    out.push(0);
+    if let Some(svc) = service {
+        out.extend_from_slice(svc.as_bytes());
+    }
+    Some(out)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

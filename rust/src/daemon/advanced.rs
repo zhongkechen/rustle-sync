@@ -14,8 +14,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
 
 use crate::advanced::{
-    entry_digest, entry_id, legacy_enrollment_denial, validate_identity, AclStorage, Advanced,
-    Identity, Invitation, TlsRole,
+    entry_digest, entry_id, legacy_enrollment_denial, validate_identity, verify_invite_proof,
+    AclStorage, Advanced, Identity, Invitation, TlsRole,
 };
 use crate::bencode::{bytes, dict, frame, int, Dict, Value};
 use crate::crypto::{random, sha1, ShareKey};
@@ -32,12 +32,21 @@ const MAX_INVITE_TTL: u64 = 7 * DEFAULT_INVITE_TTL;
 const MAX_ACTIVE_INVITES: usize = 256;
 const MAX_PENDING_REQUESTS: usize = 256;
 const MAX_ADVANCED_MEMBERS: usize = 4096;
+const MAX_INVITE_USES: u64 = 4096;
 
 struct LiveInvite<'a> {
     route: &'a Vec<u8>,
     secret: &'a [u8],
     management_id: &'a [u8],
     expires: i64,
+    remaining: Option<i64>,
+}
+
+fn invite_remaining(data: &Value, route: &[u8]) -> Option<i64> {
+    data.get("invite_uses")
+        .and_then(|value| value.map().ok())
+        .and_then(|uses| uses.get(route))
+        .and_then(|value| value.int().ok())
 }
 
 // Keep applicant-supplied fields separate from the owner's membership decisions.
@@ -98,9 +107,30 @@ impl Share {
         self.data.number_or("denied", 0).ok() == Some(1)
     }
 
+    fn pending_requests(&self) -> Result<Vec<Json>> {
+        Ok(self
+            .data
+            .field("members")?
+            .map()?
+            .iter()
+            .filter(|(_, value)| {
+                value.get("access_cert").is_none() && value.number_or("denied", 0).ok() != Some(1)
+            })
+            .map(|(user, record)| {
+                json!({
+                    "id": hex::encode(user),
+                    "name": String::from_utf8_lossy(record.data("name").unwrap_or_default()),
+                })
+            })
+            .collect())
+    }
+
     fn role(&self) -> &'static str {
         if self.denied() {
             return "denied";
+        }
+        if self.data.number_or("revoked", 0).ok() == Some(1) {
+            return "revoked";
         }
         self.key.as_ref().map_or("pending", |key| key.role())
     }
@@ -140,6 +170,7 @@ impl Share {
             secret: secret.bytes().ok()?,
             management_id,
             expires,
+            remaining: invite_remaining(&self.data, route),
         })
     }
 
@@ -150,6 +181,11 @@ impl Share {
             .into_iter()
             .flatten()
             .filter_map(move |(route, _)| self.live_invite(route, timestamp))
+    }
+
+    fn advertised_invites(&self, timestamp: i64) -> impl Iterator<Item = LiveInvite<'_>> {
+        self.live_invites(timestamp)
+            .filter(|invite| invite.remaining != Some(0))
     }
 
     fn pending_id(&self) -> Option<[u8; 20]> {
@@ -241,10 +277,12 @@ impl Shares {
                 ("invite", "secret"),
                 ("share", "share"),
                 ("denied", "denied"),
+                ("revoked", "revoked"),
                 ("members", "members"),
                 ("invites", "invites"),
                 ("invite_expiry", "invite_expiry"),
                 ("invite_ids", "invite_ids"),
+                ("invite_uses", "invite_uses"),
             ] {
                 if let Some(field) = row.get(disk) {
                     data.put(memory, field.clone());
@@ -440,6 +478,10 @@ impl Shares {
         }
     }
 
+    pub(super) fn mounted_folder(&self, id: &str) -> Option<Arc<Folder>> {
+        self.shares.get(id)?.folder.clone()
+    }
+
     pub(super) fn mounted(&self) -> impl Iterator<Item = Arc<Folder>> + '_ {
         self.shares
             .values()
@@ -455,7 +497,7 @@ impl Shares {
         {
             routes.extend(
                 share
-                    .live_invites(now())
+                    .advertised_invites(now())
                     .map(|invite| (invite.route.clone(), true)),
             );
             if let Some(folder) = &share.folder {
@@ -489,9 +531,11 @@ impl Shares {
             ("secret", "invite"),
             ("share", "share"),
             ("denied", "denied"),
+            ("revoked", "revoked"),
             ("invites", "invites"),
             ("invite_expiry", "invite_expiry"),
             ("invite_ids", "invite_ids"),
+            ("invite_uses", "invite_uses"),
             ("members", "members"),
         ] {
             if let Some(value) = state.get(memory) {
@@ -577,6 +621,28 @@ impl Node {
         }
     }
 
+    pub(super) fn legacy_pending_requests(&self) -> Result<Json> {
+        let shares = self.advanced.lock().unwrap();
+        let mut rows = Vec::new();
+        for (id, share) in &shares.shares {
+            if share.data.num("owner")? != 1 {
+                continue;
+            }
+            // The enrollment identity has no requested permission level.
+            // Approval must specify one explicitly.
+            for request in share.pending_requests()? {
+                rows.push(json!({
+                    "id": id,
+                    "user_identity": {
+                        "fingerprint": request["id"],
+                        "username": request["name"],
+                    },
+                }));
+            }
+        }
+        Ok(json!(rows))
+    }
+
     pub(super) fn advanced_route(
         &self,
         method: &Method,
@@ -627,14 +693,32 @@ impl Node {
                     (1..=MAX_INVITE_TTL).contains(&ttl),
                     "invalid advanced invitation lifetime"
                 );
+                let max_uses = match body.get("max_uses") {
+                    Some(value) => Some(
+                        value
+                            .as_u64()
+                            .context("invalid advanced invitation use limit")?,
+                    ),
+                    None => None,
+                };
+                if let Some(max_uses) = max_uses {
+                    ensure!(
+                        (1..=MAX_INVITE_USES).contains(&max_uses),
+                        "invalid advanced invitation use limit"
+                    );
+                }
                 let timestamp = now();
                 let mut invites = Dict::new();
                 let mut expiries = Dict::new();
                 let mut management_ids = Dict::new();
+                let mut uses = Dict::new();
                 for invite in share.live_invites(timestamp) {
                     invites.insert(invite.route.clone(), bytes(invite.secret));
                     expiries.insert(invite.route.clone(), Value::Int(invite.expires));
                     management_ids.insert(invite.route.clone(), bytes(invite.management_id));
+                    if let Some(remaining) = invite.remaining {
+                        uses.insert(invite.route.clone(), Value::Int(remaining));
+                    }
                 }
                 ensure!(
                     invites.len() < MAX_ACTIVE_INVITES,
@@ -662,20 +746,35 @@ impl Node {
                 invites.insert(route.to_vec(), bytes(invite.secret));
                 expiries.insert(route.to_vec(), Value::Int(expires));
                 management_ids.insert(route.to_vec(), bytes(management_id));
+                if let Some(max_uses) = max_uses {
+                    uses.insert(route.to_vec(), Value::Int(max_uses as i64));
+                }
                 let mut next = share.data.clone();
                 next.put("invites", Value::Dict(invites));
                 next.put("invite_expiry", Value::Dict(expiries));
                 next.put("invite_ids", Value::Dict(management_ids));
+                next.put("invite_uses", Value::Dict(uses));
                 shares.persist(id, &next)?;
                 shares.shares.get_mut(id).expect("registered share").data = next;
                 self.wake_sync();
-                Ok(json!({"invite": link, "id": hex::encode(management_id), "expires_at": expires}))
+                let mut response = json!({"invite": link, "id": hex::encode(management_id), "expires_at": expires});
+                if let Some(max_uses) = max_uses {
+                    response["max_uses"] = json!(max_uses);
+                    response["remaining_uses"] = json!(max_uses);
+                }
+                Ok(response)
             }
             (Method::Get, ["invites"]) => {
                 let mut active: Vec<_> = share.live_invites(now()).collect();
                 active.sort_unstable_by_key(|invite| invite.management_id);
                 let invites: Vec<_> = active.into_iter()
-                    .map(|invite| json!({"id": hex::encode(invite.management_id), "expires_at": invite.expires}))
+                    .map(|invite| {
+                        let mut record = json!({"id": hex::encode(invite.management_id), "expires_at": invite.expires});
+                        if let Some(remaining) = invite.remaining {
+                            record["remaining_uses"] = json!(remaining);
+                        }
+                        record
+                    })
                     .collect();
                 Ok(json!({"invites": invites}))
             }
@@ -709,32 +808,25 @@ impl Node {
                 }
                 expiries.remove(route.as_slice());
                 management_ids.remove(route.as_slice());
+                let mut uses = share
+                    .data
+                    .get("invite_uses")
+                    .map(Value::map)
+                    .transpose()?
+                    .cloned()
+                    .unwrap_or_default();
+                uses.remove(route.as_slice());
                 let mut next = share.data.clone();
                 next.put("invites", Value::Dict(invites));
                 next.put("invite_expiry", Value::Dict(expiries));
                 next.put("invite_ids", Value::Dict(management_ids));
+                next.put("invite_uses", Value::Dict(uses));
                 shares.persist(id, &next)?;
                 shares.shares.get_mut(id).expect("registered share").data = next;
                 self.wake_sync();
                 Ok(json!({"id": hex::encode(management_id)}))
             }
-            (Method::Get, ["requests"]) => {
-                let requests: Vec<_> = share
-                    .data
-                    .field("members")?
-                    .map()?
-                    .iter()
-                    .filter(|(_, value)| {
-                        value.get("access_cert").is_none()
-                            && value.number_or("denied", 0).ok() != Some(1)
-                    })
-                    .map(|(user, record)| json!({
-                        "id": hex::encode(user),
-                        "name": String::from_utf8_lossy(record.data("name").unwrap_or_default()),
-                    }))
-                    .collect();
-                Ok(json!({"requests": requests}))
-            }
+            (Method::Get, ["requests"]) => Ok(json!({"requests": share.pending_requests()?})),
             (Method::Get, ["members"]) => {
                 let members = share
                     .data
@@ -987,12 +1079,28 @@ impl Node {
             );
             let (user, mut member) = pending_invitation_member(&request)?;
             member.put("request_invite", bytes(&tunnel.share));
+            let binding = tunnel.invite_binding()?;
             let answer = {
                 let mut shares = self.advanced.lock().unwrap();
                 let (id, _) = shares.invite(&tunnel.share).context("invitation expired")?;
                 let id = id.to_owned();
                 let share = &shares.shares[&id];
                 let owner = share.key.as_ref().context("advanced owner unavailable")?;
+                let keys = request.field("identity")?.field("public_keys")?;
+                match request.get("proof") {
+                    Some(proof) => verify_invite_proof(
+                        keys,
+                        proof,
+                        &owner.share,
+                        &tunnel.share,
+                        &user,
+                        &binding,
+                    )?,
+                    None => ensure!(
+                        request.number_or("tunnel_revocation", 0)? != 1,
+                        "advanced invitation requires proof of possession"
+                    ),
+                }
                 ensure!(
                     user != owner.owner,
                     "cannot enroll the advanced share owner"
@@ -1019,20 +1127,30 @@ impl Node {
                     .and_then(|record| record.get("access_cert"))
                 {
                     let enrollment = share.data.field("enrollment")?;
-                    let status: &[u8] = if owner.active(&user) {
-                        b"approved"
+                    if owner.active(&user) {
+                        dict([
+                            ("m", bytes(b"access")),
+                            ("status", bytes(b"approved")),
+                            ("acl", Value::List(owner.records())),
+                            ("root_cert", enrollment.field("root_cert")?.clone()),
+                            ("access_cert", access.clone()),
+                        ])
                     } else {
-                        b"revoked"
-                    };
-                    dict([
-                        ("m", bytes(b"access")),
-                        ("status", bytes(status)),
-                        ("acl", Value::List(owner.records())),
-                        ("root_cert", enrollment.field("root_cert")?.clone()),
-                        ("access_cert", access.clone()),
-                    ])
+                        dict([
+                            ("m", bytes(b"access")),
+                            ("status", bytes(b"revoked")),
+                            ("root_cert", enrollment.field("root_cert")?.clone()),
+                            ("access_cert", access.clone()),
+                        ])
+                    }
                 } else {
                     if !members.contains_key(user.as_slice()) {
+                        ensure!(
+                            share
+                                .live_invite(&tunnel.share, now())
+                                .is_some_and(|invite| invite.remaining != Some(0)),
+                            "invitation expired"
+                        );
                         ensure!(
                             members.len() < MAX_ADVANCED_MEMBERS,
                             "advanced member limit reached"
@@ -1050,6 +1168,20 @@ impl Node {
                         members.insert(user.to_vec(), member);
                         let mut next = share.data.clone();
                         next.put("members", Value::Dict(members));
+                        if let Some(remaining) = invite_remaining(&share.data, &tunnel.share) {
+                            let mut uses = share
+                                .data
+                                .get("invite_uses")
+                                .map(Value::map)
+                                .transpose()?
+                                .cloned()
+                                .unwrap_or_default();
+                            uses.insert(
+                                tunnel.share.clone(),
+                                Value::Int(remaining.saturating_sub(1)),
+                            );
+                            next.put("invite_uses", Value::Dict(uses));
+                        }
                         shares.persist(&id, &next)?;
                         shares.shares.get_mut(&id).expect("registered share").data = next;
                     }
@@ -1086,16 +1218,10 @@ impl Node {
             .as_ref()
             .context("advanced credentials unavailable")?;
         let (tls, user) = key.tls(socket, TlsRole::Server(revoked))?;
-        let mut tunnel = Tunnel::secure(
-            tls,
-            self.peer,
-            &share,
-            user,
-            true,
-            !key.active(&user) || key.role() == "revoked",
-        )?;
+        let mut tunnel =
+            Tunnel::secure(tls, self.peer, &share, user, true, key.role() == "revoked")?;
         self.configure_tunnel(&mut tunnel);
-        self.sync_session(tunnel, folder, true)
+        self.sync_session(tunnel, folder, true).map(|_| ())
     }
 
     pub(super) fn connect_advanced(
@@ -1215,6 +1341,14 @@ impl Node {
                 ("version", int(0x03010003)),
                 ("tunnel_revocation", int(1)),
                 ("identity", identity.public()),
+                (
+                    "proof",
+                    identity.sign_invite_proof(
+                        data.data("share")?,
+                        &sha1(&[secret]),
+                        &tunnel.invite_binding()?,
+                    )?,
+                ),
             ]),
         )?;
         let mut reply = tunnel.read_record(channel)?;
@@ -1250,6 +1384,27 @@ impl Node {
                 && matches!(reply.data("status")?, b"approved" | b"revoked"),
             "advanced enrollment was refused"
         );
+        if reply.data("status")? == b"revoked" && reply.get("acl").is_none() {
+            let mut shares = self.advanced.lock().unwrap();
+            let registration = shares.shares.get(id).ok_or(NotFound)?;
+            if self.stopping.load(Ordering::Acquire)
+                || registration.key.is_some()
+                || registration.data.data("secret")? != secret
+                || registration.data.data("share")? != data.data("share")?
+                || !Arc::ptr_eq(&registration.identity, &identity)
+            {
+                return Ok(false);
+            }
+            let mut next = registration.data.clone();
+            next.put("revoked", int(1));
+            next.put("secret", bytes(b""));
+            shares.persist(id, &next)?;
+            let registration = shares.shares.get_mut(id).expect("registered share");
+            registration.data = next;
+            registration.candidates.clear();
+            self.wake_sync();
+            return Ok(true);
+        }
         let enrollment = dict([
             ("root_cert", reply.field("root_cert")?.clone()),
             ("access_cert", reply.field("access_cert")?.clone()),

@@ -11,17 +11,69 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs
 from urllib.request import Request
 
-from client_adapters import HTTP, LOOPBACK
+from client_adapters import AdapterHTTPError, HTTP, LOOPBACK
 from disk_contract import data
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from profiles import requires_version
+
+LINK_URL = "https://links.example.invalid/sharing/open/"
+DISCOVERY_OFF = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
 
 
 JOB_STATE_SEEDING = 7
 
 
 class LinkAndJobTests(DaemonTestCase):
+    @requires_version("rustle", feature="jobs")
+    def test_job_stages_only_indexable_files(self):
+        sender = self.start_node("sender")
+        receiver = self.start_node("receiver", command=self.peer_command)
+        source = self.root / "source"
+        source.mkdir()
+        marker = (b"Rustle Sync placeholder v1\n"
+                  b"The file is not on this device. Use Download in the Rustle Sync Web UI.\n"
+                  + b"a" * 64 + b"\n")
+        (source / ".sync").mkdir()
+        (source / ".sync" / "IgnoreList").write_bytes(b"*\n")
+        (source / "missing.rsls").write_bytes(marker)
+        (source / "old.rustlelink").write_bytes(marker)
+        (source / "pending.!sync").write_bytes(b"unfinished")
+        ordinary = {"report": b"hello", "ordinary.rsls": b"real file"}
+        for name, content in ordinary.items():
+            (source / name).write_bytes(content)
+
+        host = f"{LOOPBACK}:{sender.peer_port}"
+        request = {"paths": [str(source)], "known_hosts": [host], "searchlan": False}
+        sent = sender.http("POST", "jobs/send", request)
+        expected = len(ordinary), sum(map(len, ordinary.values()))
+        self.assertEqual((sent["files_count"], sent["size"]), expected)
+        parsed = sender.http("POST", "jobs/parse", {"link": sent["link"]})
+        self.assertEqual((parsed["files_count"], parsed["size"]), expected)
+        receiver.control("job_receive", link=sent["link"], path=str(receiver.share),
+                         searchlan=False)
+        dest = receiver.share / source.name
+        self.assertTrue(wait_until(
+            lambda: all((dest / name).is_file() and (dest / name).read_bytes() == content
+                        for name, content in ordinary.items()), timeout=45.0))
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), sorted(ordinary))
+        self.assertEqual((source / "missing.rsls").read_bytes(), marker)
+
+        empty = self.root / "empty"
+        empty.mkdir()
+        (empty / ".sync").mkdir()
+        (empty / ".sync" / "IgnoreList").write_bytes(b"*\n")
+        (empty / "missing.rsls").write_bytes(marker)
+        too_deep = empty.joinpath(*(["sub"] * 31))
+        too_deep.mkdir(parents=True)
+        (too_deep / "unindexable").write_bytes(b"beyond the 32-component index limit")
+        for path in (empty, source / "missing.rsls", source / "pending.!sync", source / ".sync"):
+            with self.subTest(path=path.name):
+                with self.assertRaises(AdapterHTTPError) as failure:
+                    sender.http("POST", "jobs/send", {**request, "paths": [str(path)]})
+                self.assertEqual(failure.exception.status, 400)
+        self.assertEqual([job["id"] for job in sender.http("GET", "jobs")["jobs"]], [sent["id"]])
+
     @requires_version("v3", feature="jobs")
     def test_receive_job_and_registration_persist_together(self):
         sender = self.start_node("job-owner", command=self.peer_command)
@@ -203,3 +255,36 @@ class LinkAndJobTests(DaemonTestCase):
                 HTTP.open(origin + "/link", timeout=3)
             with caught.exception as error:
                 self.assertEqual(error.code, 404)
+
+    @requires_version("v3", feature="links")
+    def test_folder_link_join_keeps_embedded_and_additional_known_hosts(self):
+        owner = self.start_node("link-owner", command=self.peer_command, link_url=LINK_URL)
+        receiver = self.start_node("link-receiver")
+        extra = ("127.0.0.1", 9)
+        cases = []
+        for field in ("link", "secret"):
+            cases.append((field, None, False))
+            cases.append((field, [], False))
+            cases.append((field, [f"{extra[0]}:{extra[1]}"], True))
+            cases.append((field, [f"{LOOPBACK}:{owner.peer_port}"], False))
+        for index, (field, hosts, expect_extra) in enumerate(cases):
+            with self.subTest(field=field, known_hosts=hosts):
+                source = owner.root / f"share-{index}"
+                source.mkdir()
+                created = owner.control("share_create", path=str(source), name=f"link-{index}",
+                                        version=2, **DISCOVERY_OFF)
+                link = owner.control("share_link", id=created["id"],
+                                     hosts=[f"{LOOPBACK}:{owner.peer_port}"])["link"]
+                dest = receiver.root / f"join-{index}"
+                dest.mkdir()
+                payload = {"path": str(dest), field: link, "force": True, **DISCOVERY_OFF}
+                if hosts is not None:
+                    payload["known_hosts"] = hosts
+                joined = receiver.http("POST", "folders", payload)
+                self.assertIs(joined.get("iswritable"), False)
+                expected = [(LOOPBACK, owner.peer_port)]
+                if expect_extra:
+                    expected.append(extra)
+                actual = [(item["host"], item["port"]) for item in
+                          receiver.http("GET", f"folders/{joined['id']}/knownhosts")["knownhosts"]]
+                self.assertEqual(actual, expected)

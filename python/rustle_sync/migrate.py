@@ -59,6 +59,20 @@ def _flag(value, default=False):
     return bool(value) if isinstance(value, (int, bool)) else default
 
 
+def _discovery_preference(startup, prefs, config_key, state_key, folder_id):
+    if config_key in startup:
+        value = startup[config_key]
+        if not isinstance(value, bool):
+            raise ValueError(f"Folder {folder_id}: invalid discovery preference {config_key}")
+        return value
+    if state_key in prefs:
+        value = prefs[state_key]
+        if not isinstance(value, int) or value not in (0, 1):
+            raise ValueError(f"Folder {folder_id}: invalid discovery preference {state_key.decode()}")
+        return bool(value)
+    return False
+
+
 def _layout(state, share, folder):
     settings = folder.get(b"fc", {})
     identifier = folder[b"folder_id"]
@@ -379,6 +393,10 @@ def migrate_state(source, output, *, maps=(), configuration=None, dry_run=False)
                               override=key.is_ciphertext_only or _flag(prefs.get(b"overwrite_changes")),
                               paused=_flag(folder.get(b"paused")) or _flag(folder.get(b"stopped")),
                               searchlan=_flag(startup.get("search_lan")), selective=selective,
+                              usetracker=_discovery_preference(startup, prefs, "use_tracker",
+                                                              b"folder_defaults.use_tracker", fid),
+                              relay=_discovery_preference(startup, prefs, "use_relay_server",
+                                                          b"folder_defaults.use_relay", fid),
                               legacy_placeholders=True)
         if selective:
             report["selective_folders_need_review"] += 1

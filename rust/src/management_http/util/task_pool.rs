@@ -68,11 +68,15 @@ impl TaskPool {
     /// If no thread is available, spawns a new one.
     pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
         let mut queue = self.sharing.todo.lock().unwrap();
-
-        if self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 {
-            self.add_thread(Some(code));
+        queue.push_back(code);
+        let waiting = self.sharing.waiting_tasks.load(Ordering::Acquire);
+        // A waiter can take this task, but a burst can queue more work than
+        // there are idle threads. Start another worker whenever queued tasks
+        // outnumber threads that are actually waiting.
+        if waiting == 0 || queue.len() > waiting {
+            drop(queue);
+            self.add_thread(None);
         } else {
-            queue.push_back(code);
             self.sharing.condvar.notify_one();
         }
     }
@@ -92,13 +96,11 @@ impl TaskPool {
                 let mut task: Box<dyn FnMut() + Send> = {
                     let mut todo = sharing.todo.lock().unwrap();
 
-                    let task;
                     loop {
                         if let Some(poped_task) = todo.pop_front() {
-                            task = poped_task;
-                            break;
+                            break poped_task;
                         }
-                        let _waiting_guard = Registration::new(&sharing.waiting_tasks);
+                        sharing.waiting_tasks.fetch_add(1, Ordering::Release);
 
                         let received =
                             if sharing.active_tasks.load(Ordering::Acquire) <= MIN_THREADS {
@@ -112,13 +114,12 @@ impl TaskPool {
                                 todo = new_lock;
                                 !waitres.timed_out()
                             };
+                        sharing.waiting_tasks.fetch_sub(1, Ordering::Release);
 
                         if !received && todo.is_empty() {
                             return;
                         }
                     }
-
-                    task
                 };
 
                 task();
@@ -133,5 +134,47 @@ impl Drop for TaskPool {
             .active_tasks
             .store(999_999_999, Ordering::Release);
         self.sharing.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    #[test]
+    fn blocked_workers_do_not_stall_later_tasks() {
+        let pool = TaskPool::new();
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        for _ in 0..8 {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            pool.spawn(Box::new(move || {
+                started.fetch_add(1, Ordering::AcqRel);
+                while !release.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while started.load(Ordering::Acquire) < 8 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(started.load(Ordering::Acquire), 8);
+        thread::sleep(Duration::from_millis(50));
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        pool.spawn(Box::new(move || {
+            flag.store(true, Ordering::Release);
+        }));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        release.store(true, Ordering::Release);
+        assert!(finished.load(Ordering::Acquire));
     }
 }

@@ -3,6 +3,7 @@
 """Observe a folder, sign local changes and safely apply remote versions."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import logging
 import os
@@ -28,13 +29,27 @@ from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .posix_acl import publication_acl, resolve_acl
-from .protocol import StandardKey
+from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
 from .store import FileRecord
-from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
+from .streams import (
+    MAX_XATTR, StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr,
+)
 from .tree import Tree, is_sync_path, newer
+from .volume import CASE_SENSITIVE, actual_name, conflict_message, detect_volume, unrepresentable_message
 
 
 log = logging.getLogger(__name__)
+
+
+MAX_IDLE_SECONDS = 12
+# Require sustained unchanged reconciliations before lengthening outbound polls.
+OUTBOUND_IDLE_WARMUP_SECONDS = 6
+PEER_RECENT_SECONDS = 5
+DIRECT_ROUTE_RECENT_SECONDS = 15
+
+
+def idle_poll_seconds(streak):
+    return min(MAX_IDLE_SECONDS, 3 * (2 ** min(streak, 2)))
 
 
 ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
@@ -68,7 +83,7 @@ def disk_stamp(path):
     return ()
 
 
-def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None, legacy_placeholders=False, markers=None):
+def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None, legacy_placeholders=False, markers=None, volume=CASE_SENSITIVE):
     if not root.is_dir() or root.is_symlink():
         raise OSError("Shared directory is unavailable")
 
@@ -79,7 +94,7 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
             for entry in entries:
                 part = os.fsencode(entry.name)
                 path = (*prefix, part)
-                if not is_sync_path(path):
+                if not is_sync_path(path) or any(volume.reserved_alias(part) for part in path):
                     continue
                 marker = read_marker(root, path)
                 if marker is not None:
@@ -122,6 +137,7 @@ class Folder:
     def __init__(
         self, config, store, peer_id, *,
         ignore_symlinks=False, sync_extended_attributes=True, key=None, posix_fs_acl_mode=0,
+        volume=None,
     ):
         self.config = config
         self.store = store
@@ -165,10 +181,135 @@ class Folder:
         self.lock = RLock()
         self.receive_lock = Lock()
         self.error = ""
+        self._volume_override = volume
+        self._volume = volume
+        self.name_conflicts = {}
+        self.remote_live = None
+        self.locked_files = {}
         self.last_sync = 0
         self.peers = {}
         self.peer_names = {}
         self.retired_peers = {}
+        self._peer_availability = {}
+        self._peer_reconciled = {}
+        self._active_peer_sessions = {}
+        self.sync_revision = 0
+        self._idle_contacts = {}
+
+    def notify_sync(self):
+        with self.lock:
+            self.sync_revision += 1
+
+    def idle_contact_waiting(self, endpoint, now):
+        with self.lock:
+            idle = self._idle_contacts.get(endpoint)
+            return idle is not None and idle[0] == self.sync_revision and now < idle[2]
+
+    def finish_contact(self, endpoint, idle, revision, now):
+        with self.lock:
+            previous = self._idle_contacts.pop(endpoint, None)
+            if idle and revision == self.sync_revision:
+                same = previous is not None and previous[0] == revision
+                first = previous[3] if same else now
+                if now - first < OUTBOUND_IDLE_WARMUP_SECONDS:
+                    # A single unchanged snapshot can occur in the middle of
+                    # a peer's publication burst. Keep the normal cadence.
+                    count, due = 0, now
+                else:
+                    count = min(2, previous[1] + 1) if same else 1
+                    due = now + idle_poll_seconds(count)
+                if len(self._idle_contacts) >= 4096:
+                    del self._idle_contacts[next(iter(self._idle_contacts))]
+                self._idle_contacts[endpoint] = (revision, count, due, first)
+
+    def peer_reconciled(self, peer_id):
+        with self.lock:
+            self._peer_reconciled.pop(peer_id, None)
+            if len(self._peer_reconciled) >= 4096:
+                del self._peer_reconciled[next(iter(self._peer_reconciled))]
+            self._peer_reconciled[peer_id] = time.monotonic()
+
+    def peer_session_started(self, peer):
+        with self.lock:
+            self._active_peer_sessions[peer] = self._active_peer_sessions.get(peer, 0) + 1
+
+    def peer_session_finished(self, peer):
+        with self.lock:
+            count = self._active_peer_sessions.get(peer, 0)
+            if count <= 1:
+                self._active_peer_sessions.pop(peer, None)
+            else:
+                self._active_peer_sessions[peer] = count - 1
+
+    def alternate_healthy_peer(self, peer):
+        # Match Rust: not the UI's online indicator. Require an actual
+        # successful reconcile, allow three missed idle polls and bound
+        # the additional grace for an authenticated in-flight operation.
+        with self.lock:
+            now = time.monotonic()
+            return any(
+                other != peer and now - last < 3 * MAX_IDLE_SECONDS + (
+                    OPERATION_TIMEOUT if self._active_peer_sessions.get(other) else IO_TIMEOUT
+                )
+                for other, last in self._peer_reconciled.items()
+            )
+
+    def redundant_peer_error(self, error, candidate=None):
+        if not getattr(error, "peer_transient_io", False):
+            return False
+        # Before a handshake completes, only the expected/previous
+        # identity is available. Never treat it as successful evidence.
+        peer = getattr(error, "reconcile_peer_id", candidate)
+        return self.alternate_healthy_peer(peer)
+
+    def availability_checkpoint(self, peer, root):
+        with self.lock:
+            checkpoint = self._peer_availability.get(peer)
+            if checkpoint is not None and checkpoint[0] == root:
+                return checkpoint[1:]
+            self._peer_availability.pop(peer, None)
+            return None, None, False
+
+    def remember_availability(self, peer, root, remote, settled, advertised):
+        with self.lock:
+            self._peer_availability.pop(peer, None)
+            if len(self._peer_availability) == 64:
+                del self._peer_availability[next(iter(self._peer_availability))]
+            self._peer_availability[peer] = (root, remote, settled, advertised)
+
+    def selective_idle(self, tree):
+        """A same-root checkpoint cannot hide a newly selected or missing file."""
+        with self.lock:
+            config = self.config
+            if not config.selective:
+                return False
+            if not config.selected:
+                return True
+
+            def candidates():
+                if self.key.enc_key is not None:
+                    # Preserve logical matching for encrypted remote paths.
+                    yield from tree.entries.items()
+                    return
+                prefixes = sorted(tuple(os.fsencode(name).split(b"/")) for name in config.selected)
+                covered = None
+                for prefix in prefixes:
+                    if covered is not None and prefix[:len(covered)] == covered:
+                        continue
+                    covered = prefix
+                    yield from tree.entries_under(prefix)
+
+            for path, entry in candidates():
+                main = entry[b"main"]
+                if main[b"state"] != 1 or not self.wanted(config, self.disk_path(path)):
+                    continue
+                if main[b"type"] in (1, 5) and entry.get(b"have", 0) < main.get(b"npieces", 0):
+                    return False
+                record = self.records.get(path)
+                if (record is None or record.stamp is None or self.present is None
+                        or self.present.get(path) != record.stamp):
+                    return False
+            return True
 
     def remember_peer_name(self, peer_id, raw):
         if not isinstance(raw, bytes) or len(raw) > 256 or peer_id == self.peer_id.hex():
@@ -212,7 +353,7 @@ class Folder:
                 status = {"address": endpoint, **record}
                 # Incoming peers can use short-lived poll sessions. Keep the same
                 # five-second continuity window as the Rust roster.
-                if endpoint.startswith("incoming:") and now - status["lastseen"] < 5:
+                if endpoint.startswith("incoming:") and now - status["lastseen"] < PEER_RECENT_SECONDS:
                     status["online"] = True
                 prior = devices.get(peer_id)
                 # Prefer the endpoint that's still active, then its freshest observation.
@@ -230,12 +371,16 @@ class Folder:
             self.store.put_folder(config, reset_observations=reset)
             previous = self.config
             self.config = config
+            if previous != config:
+                self.notify_sync()
             if previous.path and previous.placeholders and (
                 previous.path != config.path or not config.selective or not config.placeholders
             ):
                 root = Path(previous.path)
                 for path in self.records:
                     self._remove_placeholder(root, path)
+            if previous.path != config.path:
+                self.locked_files.clear()
             if reset:
                 for cached in self.partials.values():
                     cached.discard()
@@ -247,6 +392,16 @@ class Folder:
                 self.present = None
                 self.ignore = None
                 self.streams = StreamRules()
+
+    def volume(self):
+        if self._volume_override is not None:
+            return self._volume_override
+        if self._volume is None and self.config.path:
+            self._volume = detect_volume(self.config.path)
+        return self._volume or CASE_SENSITIVE
+
+    def set_remote_live(self, paths):
+        self.remote_live = None if paths is None else {tuple(path) for path in paths}
 
     def disk_path(self, wire_path):
         if self.key.enc_key is not None:
@@ -266,12 +421,76 @@ class Folder:
     def disk_paths(self):
         return {self.disk_path(path) for path in self.records.keys() | self.partials.keys()}
 
+    def _live_disk_paths(self, records):
+        live = []
+        for record in records.values():
+            logical = self.logical_main(record.entry[b"main"])
+            if logical[b"state"] == 1:
+                live.append(tuple(logical[b"path"]))
+        return live
+
+    def _preserve_wire_path(self, disk_path, live_paths, volume):
+        mapped = []
+        for depth, part in enumerate(disk_path):
+            prefix = tuple(mapped)
+            if any(len(path) > depth and path[:depth] == prefix and path[depth] == part for path in live_paths):
+                mapped.append(part)
+                continue
+            preserved = next((
+                path[depth] for path in live_paths
+                if len(path) > depth and path[:depth] == prefix and volume.normalization_only(path[depth], part)
+            ), None)
+            mapped.append(part if preserved is None else preserved)
+        return tuple(mapped)
+
+    def _actual_disk_path(self, root, disk_path, volume):
+        current = root
+        actual = []
+        for part in disk_path:
+            name = actual_name(current, part, volume)
+            if name is None:
+                return None
+            actual.append(name)
+            current = current / os.fsdecode(name)
+        return tuple(actual)
+
+    def _equivalent_live(self, disk_path, live_paths, volume):
+        for candidate in live_paths:
+            if (len(candidate) == len(disk_path) and candidate != disk_path
+                    and all(volume.equivalent(left, right) for left, right in zip(candidate, disk_path))
+                    and any(not volume.normalization_only(left, right) for left, right in zip(candidate, disk_path))):
+                return candidate
+        return None
+
+    def _classify_equivalent(self, root, disk_path, live_paths, volume, *, live=True):
+        actual = self._actual_disk_path(root, disk_path, volume)
+        if actual is None or actual == disk_path:
+            return None, None, actual
+        existing = self._equivalent_live(disk_path, live_paths, volume) or actual
+        remote_live = self.remote_live
+        remote_existing_live = remote_live is None or any(
+            path != disk_path and (
+                path == existing or (
+                    len(path) == len(existing)
+                    and all(volume.equivalent(left, right) for left, right in zip(path, existing))
+                )
+            )
+            for path in remote_live
+        )
+        local_existing_live = existing in live_paths
+        if live and local_existing_live and remote_existing_live and existing != disk_path:
+            return "conflict", existing, actual
+        if live and not all(volume.normalization_only(left, right) for left, right in zip(actual, disk_path)):
+            return "rename", existing, actual
+        return None, existing, actual
+
     def remember_public(self, public):
         if self.key.verify_public(public):
             with self.lock:
                 if self.public is None:
                     self.store.set_setting(f"public:{self.config.id}", public.hex())
                     self.public = public
+                    self.notify_sync()
 
     def sign(self, main):
         if isinstance(self.key, AdvancedKey):
@@ -355,14 +574,27 @@ class Folder:
         with self.lock:
             if self.config != config:
                 return
+            if self.ignore is None or self.ignore.rules != rules.rules or self.streams.rules != stream_rules.rules:
+                self.notify_sync()
             self.ignore = rules
             self.streams = stream_rules
         markers = {}
+        volume = self.volume()
+        self.remote_live = None
         present_disk = observe(
             root, rules, watch,
             ignore_symlinks=True if self.key.is_ciphertext_only else self.ignore_symlinks,
             stream_rules=stream_rules, legacy_placeholders=config.legacy_placeholders, markers=markers,
+            volume=volume,
         )
+        live_paths = self._live_disk_paths(records)
+        observed_disk = present_disk
+        present_disk = {}
+        actual_paths = {}
+        for path, value in observed_disk.items():
+            mapped = self._preserve_wire_path(path, live_paths, volume)
+            present_disk[mapped] = value
+            actual_paths[mapped] = path
         changes = {}
         enc_key = self.key.enc_key
         hash_fn = self.key.hash_fn
@@ -394,7 +626,7 @@ class Folder:
                 info = None
                 if kind == "file" and main.get(b"size", 0):
                     try:
-                        with open_source(root, disk_p) as file:
+                        with open_source(root, actual_paths.get(disk_p, disk_p)) as file:
                             src = FileSource(file, stamp)
                             if enc_key is not None:
                                 info = encrypt_piece_metadata(src.read_at, src.size, piece_length(src.size), enc_key)
@@ -454,11 +686,26 @@ class Folder:
                     continue
                 if not self.visible(disk_p):
                     continue
+                if self.wire_path(disk_p) in self.name_conflicts or disk_p in self.name_conflicts:
+                    continue
                 parent_replaced = any(
                     parent in present_disk and present_disk[parent][0] in ("file", "symlink")
                     for parent in (disk_p[:depth] for depth in range(1, len(disk_p)))
                 )
-                if not parent_replaced and disk_stamp(destination(root, disk_p)) is not None:
+                actual = self._actual_disk_path(root, disk_p, volume)
+                if not parent_replaced and actual is not None:
+                    if actual == disk_p or all(
+                        volume.normalization_only(left, right) for left, right in zip(actual, disk_p)
+                    ):
+                        continue
+                    if (self._equivalent_live(disk_p, live_paths, volume) is not None
+                            and any(
+                                present != disk_p and len(present) == len(disk_p)
+                                and all(volume.equivalent(left, right) for left, right in zip(present, disk_p))
+                                for present in present_disk
+                            )):
+                        continue
+                elif not parent_replaced and disk_stamp(destination(root, disk_p)) is not None and actual is None:
                     continue
                 main = self.local_version(disk_p, None, partials.get(wire_p, previous), deletion=True)
                 wire_main = encrypt_manifest_main(main, enc_key) if enc_key is not None else main
@@ -470,8 +717,13 @@ class Folder:
                         raise OSError(ROOT_UNAVAILABLE)
                     if expected is None:
                         self.store.bind_root_identity(config.id, identity)
-                self.present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                if self.present != present:
+                    self.notify_sync()
+                self.present = present
                 self.commit(changes)
+                if self.name_conflicts:
+                    self.error = next(iter(self.name_conflicts.values()))
                 if self._placeholders_enabled() or markers:
                     desired = {}
                     if self._placeholders_enabled():
@@ -491,13 +743,18 @@ class Folder:
                 and not self.key.is_ciphertext_only and not self.config.service)
 
     def _remove_placeholder(self, root, wire_path):
-        remove_marker(root, marker_path(self.disk_path(wire_path)), *self.marker_tags)
+        disk_p = self.disk_path(wire_path)
+        if self.volume().unrepresentable_path(disk_p):
+            return
+        remove_marker(root, marker_path(disk_p), *self.marker_tags)
 
     def _placeholder_for(self, root, wire_path, record):
         main = self.logical_main(record.entry[b"main"])
         if record.stamp is not None or main[b"state"] != 1 or main[b"type"] != 1:
             return None
         disk_path = tuple(main[b"path"])
+        if self.volume().unrepresentable_path(disk_path):
+            return None
         path = marker_path(disk_path)
         if not self.visible(disk_path) or not is_sync_path(path):
             return None
@@ -511,7 +768,7 @@ class Folder:
             pass
         return None
 
-    def commit(self, changes):
+    def commit(self, changes, *, config=None):
         if changes:
             finished = []
             for path, record in changes.items():
@@ -520,8 +777,11 @@ class Folder:
                                            newer(record.entry, cached.entry, hash_fn=self.key.hash_fn) or
                                            record.stamp is not None and record.entry[b"sig"] == cached.entry[b"sig"]):
                     finished.append(path)
-            self.store.put_files(self.config.id, changes, finished=finished)
+            self.store.put_files(self.config.id, changes, finished=finished, config=config)
+            if config is not None:
+                self.config = config
             self.records = {**self.records, **changes}
+            self.notify_sync()
             for path in finished:
                 self.partials.pop(path).discard()
             if self._placeholders_enabled():
@@ -533,13 +793,83 @@ class Folder:
                     else:
                         self._remove_placeholder(root, wire_path)
 
+    def remove_selected_file(self, path, config):
+        # This is an explicit signed deletion, never a selective eviction.
+        # A complete observed file is required; do not infer a deletion from
+        # a placeholder, an unfinished download or an inaccessible mount.
+        root = Path(self.config.path)
+        identity = self.store.root_identity(self.config.id)
+        wire = self.wire_path(path)
+        previous = self.records.get(wire)
+        if (identity is None or root_identity(root) != identity
+                or not self.visible(path) or IgnoreRules.read(root).excludes(path)
+                or previous is None or previous.stamp is None
+                or wire in self.partials):
+            raise ValueError("Removal requires a complete observed file")
+        logical = self.logical_main(previous.entry[b"main"])
+        if logical[b"state"] != 1 or logical[b"type"] != 1:
+            raise ValueError("Removal requires a complete observed regular file")
+        with open_directory(root, path[:-1]) as parent:
+            def matches():
+                status = os.stat(path[-1], dir_fd=parent, follow_symlinks=False)
+                return stat.S_ISREG(status.st_mode) and file_fingerprint(status) == previous.stamp
+
+            if not matches():
+                raise ValueError("Selected file changed before removal")
+            main = self.local_version(path, None, previous, deletion=True)
+            if self.key.enc_key is not None:
+                main = encrypt_manifest_main(main, self.key.enc_key)
+            record = FileRecord(self.sign(main))
+            if self.config.deletetotrash:
+                self.archive_file(root, path, previous.stamp, "delete")
+            if root_identity(root) != identity or not matches():
+                raise ValueError("Selected file changed before removal")
+            # Match Rust's same-directory hidden eviction backup. Keep the
+            # original bytes until the signed record and selection are durable.
+            backup = f".rustle-sync-{secrets.token_hex(12)}.evicted"
+            os.rename(path[-1], backup, src_dir_fd=parent, dst_dir_fd=parent)
+            try:
+                staged = os.stat(backup, dir_fd=parent, follow_symlinks=False)
+                # Renaming may update ctime; every other file fingerprint
+                # field must still match the observed version.
+                if (not stat.S_ISREG(staged.st_mode)
+                        or file_fingerprint(staged)[:-1] != previous.stamp[:-1]
+                        or root_identity(root) != identity):
+                    raise ValueError("Selected file changed during removal")
+                os.fsync(parent)
+                self.commit({wire: record}, config=config)
+            except Exception:
+                if self.records.get(wire) is not record:
+                    # Never replace a file recreated concurrently. If restore
+                    # fails, leave the hidden backup intact for recovery.
+                    try:
+                        os.link(backup, path[-1], src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        os.unlink(backup, dir_fd=parent)
+                        os.fsync(parent)
+                    except OSError:
+                        log.warning("Unable to restore staged removal; backup retained")
+                    raise
+                # The database commit succeeded; a post-commit marker cleanup
+                # failure is not a rejected deletion.
+                log.warning("Post-commit removal cleanup failed")
+            try:
+                if file_fingerprint(os.stat(backup, dir_fd=parent, follow_symlinks=False)) != file_fingerprint(staged):
+                    log.warning("Staged file changed during removal; backup retained")
+                else:
+                    os.unlink(backup, dir_fd=parent)
+                    os.fsync(parent)
+            except OSError:
+                log.warning("Unable to clean up committed removal backup")
+
     def visible(self, path):
         if self.config.legacy_placeholders and any(part.endswith(SUFFIX) for part in path):
             return False
         if self.key.is_ciphertext_only:
-            return is_sync_path(path)
+            return is_sync_path(path) and not any(self.volume().reserved_alias(part) for part in path)
         rules = self.ignore
-        return rules is not None and is_sync_path(path) and not rules.excludes(path)
+        volume = self.volume()
+        return (rules is not None and is_sync_path(path) and not rules.excludes(path)
+                and not any(volume.reserved_alias(part) for part in path))
 
     def visible_entry(self, path, entry_type=1):
         if entry_type == 5:
@@ -554,6 +884,9 @@ class Folder:
     def tree(self, *, allow_upload=True):
         with self.lock:
             entries = {}
+            unselected = set()
+            config = self.config
+            selected, excluded = set(config.selected), set(config.excluded)
             for wire_p, record in self.records.items():
                 if not self.entry_is_authorized(record.entry):
                     continue
@@ -575,17 +908,25 @@ class Folder:
                         self.present is not None and self.present.get(wire_p) == record.stamp
                     )
                     entry[b"have"] = main[b"npieces"] if available else 0
+                    if not self.wanted(config, disk_p, selected=selected, excluded=excluded):
+                        unselected.add(wire_p)
                 entries[wire_p] = entry
             partials = {}
             for wire_p, cached in self.partials.items():
                 disk_p = self.disk_path(wire_p)
                 if not self.visible(disk_p) or not self.entry_is_authorized(cached.entry):
                     continue
-                pieces = cached.available() if allow_upload and self.wanted(self.config, disk_p) else frozenset()
+                wanted = self.wanted(config, disk_p, selected=selected, excluded=excluded)
+                pieces = cached.available() if allow_upload and wanted else frozenset()
                 entries[wire_p] = {**cached.entry, b"have": len(pieces)}
+                if wanted:
+                    unselected.discard(wire_p)
+                else:
+                    unselected.add(wire_p)
                 if pieces:
                     partials[wire_p] = pieces
-        return Tree(entries, partials, hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
+        return Tree(entries, partials, unselected=unselected,
+                    hash_fn=self.key.hash_fn, digest_size=self.key.digest_size)
 
     def _piece_cache(self, config, entry, info, *, baseline=None, on_verified=None):
         if not config.path:
@@ -625,6 +966,7 @@ class Folder:
                     if self.partials.get(wire_p) is cache and cache.on_verified is not None:
                         self.store.put_partial_file(config.id, cache.entry, cache.info, baseline=cache.baseline)
                         cache.on_verified = None
+                        self.notify_sync()
 
             if previous is not None and not same_version:
                 # Both generations have the same raw filename: retire the old
@@ -698,23 +1040,31 @@ class Folder:
             yield src, record.info, None
 
     @staticmethod
-    def wanted(config, path):
+    def wanted(config, path, *, selected=None, excluded=None):
         if not config.selective:
             return True
-        decoded = os.fsdecode(b"/".join(path))
+        selected = config.selected if selected is None else selected
+        excluded = config.excluded if excluded is None else excluded
         # Longer component-aligned matches are more specific. Keep an
-        # exact tie excluded, matching the Rust daemon.
-        included = max((len(name) for name in config.selected
-                        if decoded == name or decoded.startswith(name + "/")), default=-1)
-        excluded = max((len(name) for name in config.excluded
-                        if decoded == name or decoded.startswith(name + "/")), default=-1)
-        return included > excluded
+        # exact tie excluded, matching the Rust daemon. Snapshot callers
+        # supply sets to avoid scanning every selected name per entry.
+        parts = [os.fsdecode(part) for part in path]
+        for length in range(len(parts), 0, -1):
+            prefix = "/".join(parts[:length])
+            if prefix in excluded:
+                return False
+            if prefix in selected:
+                return True
+        return False
 
     def remote_wins(self, entry):
         path = tuple(entry[b"main"][b"path"])
         disk_p = self.disk_path(path)
         with self.lock:
             if not self.entry_is_authorized(entry):
+                return False
+            logical = self.logical_main(entry[b"main"])
+            if logical[b"state"] == 1 and (path in self.name_conflicts or disk_p in self.name_conflicts):
                 return False
             cached = self.partials.get(path)
             if (cached is not None and self.entry_is_authorized(cached.entry)
@@ -744,14 +1094,32 @@ class Folder:
             if (config.path is None or config.paused or not self.visible(disk_p)
                     or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
                 return None
-            previous = self.records.get(wire_p)
+            volume = self.volume()
+            if volume.unrepresentable_path(disk_p):
+                self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+                self.error = self.name_conflicts[disk_p]
+                self.commit({wire_p: FileRecord(entry)})
+                return None
+            live_paths = self._live_disk_paths(self.records)
+            kind, existing, actual = self._classify_equivalent(
+                Path(config.path), disk_p, live_paths, volume, live=True,
+            )
+            if kind == "conflict":
+                self.name_conflicts[disk_p] = conflict_message(disk_p, existing)
+                self.error = self.name_conflicts[disk_p]
+                self.commit({wire_p: FileRecord(entry)})
+                return None
+            actual_wire = self.wire_path(actual) if kind == "rename" and actual is not None else wire_p
+            previous = self.records.get(actual_wire) or self.records.get(wire_p)
             root = Path(config.path)
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
                 remove_marker(root, disk_p, *self.marker_tags)
             expected = disk_stamp(target)
-            if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
-                return None
+            expected_present = (self.present or {}).get(actual_wire)
+            if self.key.signer is not None and expected != expected_present:
+                if not (kind == "rename" and expected is None):
+                    return None
             is_reg_or_link = target.is_symlink() or target.is_file()
             imported = self.partials.get(wire_p)
             baseline = imported.baseline if imported is not None else None
@@ -813,9 +1181,13 @@ class Folder:
         if self.key.is_ciphertext_only:
             return None
         parent_disk, attr_name = disk_p[:-1], disk_p[-1]
+        logical = self.logical_main(entry[b"main"])
+        if logical[b"state"] == 1 and logical.get(b"size", 0) > MAX_XATTR:
+            return None
         with self.lock:
             config = self.config
             if (config.path is None or config.paused or not self.sync_extended_attributes
+                    or self.volume().unrepresentable_path(parent_disk)
                     or not self.streams.includes(attr_name) or not self.visible_entry(disk_p, 5)
                     or not self.remote_wins(entry)):
                 return None
@@ -900,7 +1272,33 @@ class Folder:
                 self.present[wire_p] = stamp
         return True
 
+    def observe_lock(self, path, *, error=None, completed=False):
+        # Only explicit OS busy errors are lock observations; ordinary
+        # permission failures and advisory locks are not inferred to be busy.
+        with self.lock:
+            if error is not None and error.errno in (errno.EBUSY, errno.ETXTBSY):
+                if len(self.locked_files) >= 1000 and path not in self.locked_files:
+                    self.locked_files.pop(min(self.locked_files))
+                self.locked_files[path] = error.errno
+            elif completed:
+                self.locked_files.pop(path, None)
+
     def apply(self, entry, fetch):
+        try:
+            applied = self._apply(entry, fetch)
+        except OSError as error:
+            if error.errno in (errno.EBUSY, errno.ETXTBSY):
+                disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                self.observe_lock(disk, error=error)
+            raise
+        if applied:
+            with self.lock:
+                if self.locked_files:
+                    disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                    self.observe_lock(disk, completed=True)
+        return applied
+
+    def _apply(self, entry, fetch):
         """Apply one verified remote entry, guarding against edits during transfer."""
         main = entry[b"main"]
         wire_p = tuple(main[b"path"])
@@ -920,24 +1318,48 @@ class Folder:
                 return False
             previous = self.records.get(wire_p)
             root = Path(config.path)
+            volume = self.volume()
+            if volume.unrepresentable_path(disk_p):
+                if logical[b"state"] == 1:
+                    self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+                    self.error = self.name_conflicts[disk_p]
+                    self.commit({wire_p: FileRecord(entry)})
+                    return True
+                self.name_conflicts.pop(disk_p, None)
+                self.error = next(iter(self.name_conflicts.values()), "")
+                self.commit({wire_p: FileRecord(entry)})
+                return True
             if entry_type == 3 and logical[b"state"] == 1 and not safe_share_symlink(
                 root, disk_p, logical.get(b"link")
             ):
                 return False
+            live_paths = self._live_disk_paths(self.records)
+            kind, existing, actual = self._classify_equivalent(
+                root, disk_p, live_paths, volume, live=logical[b"state"] == 1,
+            )
+            if kind == "conflict":
+                self.name_conflicts[disk_p] = conflict_message(disk_p, existing)
+                self.error = self.name_conflicts[disk_p]
+                self.commit({wire_p: FileRecord(entry)})
+                return True
+            actual_wire = self.wire_path(actual) if kind == "rename" and actual is not None else wire_p
+            observed_previous = self.records.get(actual_wire) or previous
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
                 remove_marker(root, disk_p, *self.marker_tags)
             expected = disk_stamp(target)
-            if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
-                return False
+            expected_present = (self.present or {}).get(actual_wire)
+            if self.key.signer is not None and expected != expected_present:
+                if not (kind == "rename" and expected is None):
+                    return False
             is_reg_or_link = target.is_symlink() or target.is_file()
             imported = self.partials.get(wire_p)
             baseline = imported.baseline if imported is not None else None
             if baseline is not None and expected != baseline:
                 return False
             if expected == () or self.key.signer is None and not config.override and expected is not None and (
-                previous is None and is_reg_or_link and baseline is None
-                or previous is not None and previous.stamp != expected
+                observed_previous is None and is_reg_or_link and baseline is None
+                or observed_previous is not None and observed_previous.stamp != expected
             ):
                 return False
             if logical[b"state"] == 1 and entry_type == 1 and not self.wanted(config, disk_p):
@@ -964,6 +1386,8 @@ class Folder:
                     or (entry_type == 2 and (out_is_reg or out_is_link))
                 )
                 if not change_type:
+                    if kind == "rename" and actual is not None and entry_type != 2:
+                        destination(root, actual).rename(destination(root, disk_p))
                     yield
                     return
                 backup = out.with_name(f".rustle-sync-{secrets.token_hex(12)}.previous")
@@ -980,11 +1404,18 @@ class Folder:
 
         info = None
         if logical[b"state"] == 2:
-            with check_install(target):
-                if not target.is_symlink() and target.is_dir():
-                    target.rmdir()
-                else:
-                    target.unlink(missing_ok=True)
+            actual = self._actual_disk_path(root, disk_p, self.volume())
+            same_spelling = actual is not None and (
+                actual == disk_p or all(
+                    self.volume().normalization_only(left, right) for left, right in zip(actual, disk_p)
+                )
+            )
+            if same_spelling:
+                with check_install(target):
+                    if not target.is_symlink() and target.is_dir():
+                        target.rmdir()
+                    else:
+                        target.unlink(missing_ok=True)
         elif entry_type == 2:
             owner = resolve_acl(logical, self.posix_fs_acl_mode)
             with check_install(target):
@@ -999,6 +1430,8 @@ class Folder:
                 try:
                     apply_metadata(directory, perm=manifest_mode(logical), mtime=directory_mtime(logical),
                                    is_dir=True, owner=owner, expected_identity=None if created else expected[:2])
+                    if kind == "rename" and actual is not None:
+                        destination(root, actual).rename(destination(root, disk_p))
                 except BaseException:
                     if created:
                         directory.rmdir()
@@ -1028,6 +1461,8 @@ class Folder:
             if stamp is None:
                 self.present.pop(wire_p, None)
             else:
+                if kind == "rename" and actual is not None and actual_wire != wire_p:
+                    self.present.pop(actual_wire, None)
                 self.present[wire_p] = stamp
         diagnostic = getattr(self.store, "diagnostic_event", None)
         if diagnostic is not None and not config.service and entry_type == 1 and not self.key.is_ciphertext_only:

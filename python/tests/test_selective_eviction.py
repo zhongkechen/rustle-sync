@@ -97,3 +97,43 @@ class SelectiveEvictionTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "injected observation write failure"):
                 self.node.set_selective(self.folder.config.id, True, clear=True)
         self.assert_safe_partial_eviction()
+
+    def test_explicit_removal_does_not_lose_file_when_commit_fails(self):
+        self.prepare_folder(deletetotrash=True)
+        path = self.files[0]
+        target = self.share.joinpath(*map(os.fsdecode, path))
+        name = "/".join(map(os.fsdecode, path))
+        self.node.select_file(self.folder.config.id, name, True)
+        before = self.folder.config
+        with patch.object(self.store, "put_files", side_effect=OSError(errno.ENOSPC, "injected removal commit failure")):
+            with self.assertRaisesRegex(OSError, "injected removal commit failure"):
+                self.node.select_file(self.folder.config.id, name, False, remove=True)
+        self.assertEqual(target.read_bytes(), b"locally retained share contents")
+        self.assertEqual(self.folder.config, before)
+        reopened = Folder(self.folder.config, self.store, self.node.peer_id)
+        self.assertEqual(reopened.records[path].entry, self.original[path].entry)
+        self.assertEqual(reopened.records[path].entry[b"main"][b"state"], 1)
+        self.assertFalse(list(target.parent.glob(".rustle-sync-*.evicted")))
+
+    def test_explicit_removal_commit_failure_does_not_overwrite_new_file(self):
+        self.prepare_folder(deletetotrash=True)
+        path = self.files[0]
+        target = self.share.joinpath(*map(os.fsdecode, path))
+        name = "/".join(map(os.fsdecode, path))
+        self.node.select_file(self.folder.config.id, name, True)
+        before = self.folder.config
+
+        def fail_after_recreation(*args, **kwargs):
+            target.write_bytes(b"concurrent edit")
+            raise OSError(errno.ENOSPC, "injected removal commit failure")
+
+        with patch.object(self.store, "put_files", side_effect=fail_after_recreation):
+            with self.assertRaisesRegex(OSError, "injected removal commit failure"):
+                self.node.select_file(self.folder.config.id, name, False, remove=True)
+        self.assertEqual(target.read_bytes(), b"concurrent edit")
+        self.assertEqual(self.folder.config, before)
+        [backup] = list(target.parent.glob(".rustle-sync-*.evicted"))
+        self.assertEqual(backup.read_bytes(), b"locally retained share contents")
+        reopened = Folder(self.folder.config, self.store, self.node.peer_id)
+        self.assertEqual(reopened.records[path].entry, self.original[path].entry)
+        self.assertEqual(reopened.records[path].entry[b"main"][b"state"], 1)

@@ -9,6 +9,7 @@ import sys
 from disk_contract import data, decode, verify_ab_history
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session
+from manifest_wire_peer import exchange
 from rustle_adapter import rustle_spec
 from profiles import requires_version
 from sync_scenarios import wait_for
@@ -89,8 +90,85 @@ def signed_history_matches(node, fid, expected):
     return {path.decode(): decode(entry)[b"main"][b"state"] for path, entry in rows} == expected
 
 
+def manifest_download_summary(receiver, fid, paths):
+    """Read only the target at timeout; do not change the acceptance check."""
+    counts = {"exact": 0, "missing": 0, "different": 0, "unreadable": 0}
+    for path, payload in paths.items():
+        try:
+            if not (receiver.share / path).is_file():
+                counts["missing"] += 1
+            elif (receiver.share / path).read_bytes() == payload:
+                counts["exact"] += 1
+            else:
+                counts["different"] += 1
+        except OSError:
+            counts["unreadable"] += 1
+    try:
+        rows = receiver.http("GET", f"folders/{fid}/files")["files"]
+        wanted = [row for row in rows if row.get("path") in paths]
+        counts["indexed"] = len(wanted)
+        counts["partial"] = sum(0 < row.get("progress", 0) < 100 for row in wanted)
+        counts["reported_complete"] = sum(row.get("progress") == 100 for row in wanted)
+        counts["synclevel"] = receiver.http("GET", f"folders/{fid}").get("synclevel")
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+        # Keep the original timeout even if management is unresponsive.
+        counts["target_api"] = type(exc).__name__
+    return counts
+
+
 class ManifestPageTests(DaemonTestCase):
     port_pairs = 4
+
+    @requires_version("v2", feature="sync", peer_fixture="read-only directory wire client")
+    def test_directory_query_budget_and_manifest_path_limits(self):
+        # Real target daemon, disposable read-only wire client. Native peers
+        # need not expose a directory query API or internal storage.
+        owner = self.start_node("wide-directory")
+        dirs = [f"dir-{i:04d}" for i in range(1001)]
+        for directory in dirs:
+            (owner.share / directory).mkdir()
+        expected = set(dirs)
+        # Place holes before and between populated paths. One path alone
+        # exceeds the residual budget, exercising nonzero continuation.
+        counts = {dirs[1]: 300, dirs[998]: 1100, dirs[999]: 1}
+        for directory, count in counts.items():
+            for i in range(count):
+                name = f"{directory}/file-{i:04d}"
+                (owner.share / name).touch()
+                expected.add(name)
+        share = owner.add("ab")
+        read_key = share["read_key"]
+        wait_for("wide directory snapshot", 35,
+                 lambda: manifest_index_ready(owner, share["id"], len(expected)))
+        self.assertIs(exchange("directory_queries", port=owner.peer_port, read_key=read_key,
+                               dirs=dirs, counts=counts, expected=sorted(expected)), True)
+
+    @requires_version("v2", feature="sync", peer_fixture="read-only directory wire client")
+    def test_interleaved_state_channels_keep_independent_manifest_snapshots(self):
+        owner = self.start_node("channel-snapshots")
+        expected_a = {f"f{i:03d}".encode(): 1 for i in range(257)}
+        for name in expected_a:
+            (owner.share / name.decode()).write_bytes(b"a")
+        share = owner.add("ab")
+        route = f"folders/{share['id']}"
+        wait_for("initial signed manifest", 35,
+                 lambda: manifest_index_ready(owner, share["id"], len(expected_a)))
+        expected_b = {**expected_a, b"f256": 7, b"f257": 3}
+
+        def update():
+            (owner.share / "f256").write_bytes(b"changed")
+            (owner.share / "f257").write_bytes(b"new")
+            owner.control("share_rescan", id=share["id"])
+
+            def updated():
+                rows = owner.http("GET", route + "/files")["files"]
+                return {row["path"].encode(): row["size"] for row in rows} == expected_b
+
+            wait_for("new signed snapshot indexed", 35, updated)
+
+        self.assertIs(exchange("interleaved_channels", port=owner.peer_port,
+                               read_key=share["read_key"], update=update,
+                               expected_a={name.decode(): size for name, size in expected_a.items()}), True)
 
     @requires_version("v3", feature="selective-sync")
     def test_large_standard_share_index_from_peer(self):
@@ -106,6 +184,49 @@ class ManifestPageTests(DaemonTestCase):
 
         wait_for("paged index from the selected peer", 25, indexed)
         self.assertFalse(any((receiver.share / path).is_file() for path in paths))
+
+    @requires_version("v3", feature="selective-sync")
+    def test_incremental_nested_manifest_preserves_selective_demand(self):
+        owner = self.start_node("delta-owner", command=self.peer_command)
+        share = owner.add("ab")
+        (owner.share / "wide").mkdir()
+        (owner.share / "nested").mkdir()
+        wide = {f"wide/entry-{i:04d}" for i in range(1024)}
+        for name in sorted(wide):
+            (owner.share / name).write_bytes(b"unchanged")
+        chosen, deleted, added = "nested/chosen", "nested/deleted", "nested/added"
+        (owner.share / chosen).write_bytes(b"selected before update")
+        (owner.share / deleted).write_bytes(b"unselected before deletion")
+        target = self.make_node("delta-target")
+        fid = start_selective(target, owner, share["read_key"])
+        expected = dict.fromkeys(wide | {"wide", "nested", chosen, deleted}, 1)
+        wait_for("complete initial signed manifest", 35,
+                 lambda: signed_history_matches(target, fid, expected))
+        _, legacy = legacy_session(target)
+        status, _ = legacy("setfilemode", folderid=fid, path=chosen, selected=1)
+        self.assertEqual(status, 200)
+        destination = target.share / chosen
+        wait_for("initial selective download", 25,
+                 lambda: destination.is_file() and destination.read_bytes() == b"selected before update")
+
+        changed = b"selected file changed after initial manifest"
+        (owner.share / chosen).write_bytes(changed)
+        (owner.share / deleted).unlink()
+        (owner.share / added).write_bytes(b"unselected newly added file")
+        expected[deleted] = 2
+        expected[added] = 1
+        wait_for("nested add, modification and deletion in signed manifest", 35,
+                 lambda: signed_history_matches(target, fid, expected)
+                 and destination.is_file() and destination.read_bytes() == changed)
+        self.assertFalse((target.share / added).is_file())
+        self.assertFalse(any((target.share / name).is_file() for name in wide))
+        persisted = saved_index(target, fid)
+        owner.stop()
+        target.stop()
+        target.start(10)
+        self.assertEqual(saved_index(target, fid), persisted)
+        self.assertEqual(destination.read_bytes(), changed)
+        self.assertFalse((target.share / deleted).is_file())
 
     @requires_version("v3", feature="selective-sync", peer_fixture="signed-manifest page writer")
     def test_large_signed_manifest_pages(self):
@@ -162,10 +283,14 @@ class ManifestPageTests(DaemonTestCase):
                          lambda: destination.is_file() and destination.read_bytes() == paths[chosen])
                 self.assertFalse(any((receiver.share / path).is_file() for path in paths if path != chosen))
                 receiver.http("PATCH", route, {"synclevel": 2})
-                wait_for("full manifest download", 60, lambda: all(
-                    (receiver.share / path).is_file() and (receiver.share / path).read_bytes() == payload
-                    for path, payload in paths.items()
-                ))
+                try:
+                    wait_for("full manifest download", 60, lambda: all(
+                        (receiver.share / path).is_file() and (receiver.share / path).read_bytes() == payload
+                        for path, payload in paths.items()
+                    ))
+                except RuntimeError as error:
+                    error.add_note(f"Target manifest download status: {manifest_download_summary(receiver, fid, paths)}")
+                    raise
             receiver.stop()
 
     @requires_version("v3", feature="selective-sync")

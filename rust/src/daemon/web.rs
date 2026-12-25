@@ -78,7 +78,7 @@ impl Management {
         self.config.api_key.as_deref().filter(|key| !key.is_empty())
     }
 
-    fn has_basic(&self) -> bool {
+    pub(super) fn has_basic(&self) -> bool {
         self.config.login.is_some()
     }
 
@@ -160,7 +160,8 @@ impl Management {
     }
 
     pub(super) fn special(&self, request: Request, node: &Node) -> Option<Request> {
-        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        let url = request.url().to_owned();
+        let path = url.split_once('?').map_or(url.as_str(), |(path, _)| path);
         if !same_origin(
             header_values(&request, "Origin"),
             header(&request, "Host"),
@@ -169,6 +170,18 @@ impl Management {
             reply(request, 403, json!("cross-origin management request"));
             return None;
         }
+        let mut request = request;
+        let gui_fields = if path == "/gui/" {
+            match legacy_fields(&mut request) {
+                Ok(fields) => Some(fields),
+                Err(error) => {
+                    reply(request, 400, json!(error.to_string()));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let asset = match path {
             "/" | "/gui" => {
                 if request.method() == &Method::Get {
@@ -184,10 +197,16 @@ impl Management {
                 }
                 return None;
             }
-            "/gui/" if !query.split('&').any(|field| field.starts_with("action=")) => Some((
-                "text/html; charset=utf-8",
-                &include_bytes!("../../assets/index.html")[..],
-            )),
+            "/gui/"
+                if !gui_fields
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key("action")) =>
+            {
+                Some((
+                    "text/html; charset=utf-8",
+                    &include_bytes!("../../assets/index.html")[..],
+                ))
+            }
             "/gui/app.css" => Some((
                 "text/css; charset=utf-8",
                 &include_bytes!("../../assets/app.css")[..],
@@ -202,7 +221,7 @@ impl Management {
             if request.method() != &Method::Get {
                 reply(request, 405, json!("unsupported method"));
             } else if self.has_basic() && !self.basic(&request) {
-                unauthorized(request);
+                unauthorized(request, true);
             } else {
                 respond(
                     request,
@@ -232,12 +251,12 @@ impl Management {
             if authorized {
                 self.issue(request, legacy);
             } else {
-                unauthorized(request);
+                unauthorized(request, legacy || self.has_basic());
             }
             return None;
         }
         if path == "/gui/" {
-            self.legacy(request, node);
+            self.legacy(request, node, gui_fields.unwrap_or_default());
             return None;
         }
         Some(request)
@@ -330,31 +349,12 @@ impl Management {
         Ok(json!({"status": 200, "value": events}))
     }
 
-    fn legacy(&self, mut request: Request, node: &Node) {
+    fn legacy(&self, request: Request, node: &Node, values: BTreeMap<String, String>) {
         if !self.basic(&request) {
-            unauthorized(request);
+            unauthorized(request, true);
             return;
         }
         let result = (|| {
-            let query = request.url().split_once('?').map_or("", |(_, query)| query);
-            let mut values = parameters(query)?;
-            if request.method() == &Method::Post && request.body_length() != Some(0) {
-                let mut body = String::new();
-                request.as_reader().take(65537).read_to_string(&mut body)?;
-                if !body.is_empty() {
-                    ensure!(
-                        body.len() <= 65536
-                            && header(&request, "Content-Type").is_some_and(|kind| {
-                                kind.split(';').next().is_some_and(|name| {
-                                    name.trim()
-                                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                                })
-                            }),
-                        "invalid legacy management form"
-                    );
-                    values.extend(parameters(&body)?);
-                }
-            }
             let cookie = header(&request, "Cookie")
                 .and_then(|header| {
                     header.split(';').find_map(|piece| {
@@ -374,7 +374,7 @@ impl Management {
             {
                 return self.legacy_events(node, token, &values);
             }
-            legacy_action(node, request.method(), &values)
+            legacy_action(node, &self.config, request.method(), &values)
         })();
         match result {
             Ok(data) => respond(
@@ -397,14 +397,21 @@ impl Management {
     }
 }
 
-pub(super) fn unauthorized(request: Request) {
+pub(super) fn unauthorized(request: Request, basic: bool) {
+    // API-key-only REST clients use Bearer, not Basic. A Basic challenge
+    // would block dashboard fetch on Chromium's native login prompt.
+    let challenge = if basic {
+        "Basic realm=\"Rustle Sync\""
+    } else {
+        "Bearer realm=\"Rustle Sync\""
+    };
     let body = json!({"status": 401, "error": "Authentication required"}).to_string();
     respond(
         request,
         401,
         "application/json",
         body.into_bytes(),
-        &[("WWW-Authenticate", "Basic realm=\"Rustle Sync\"")],
+        &[("WWW-Authenticate", challenge)],
     );
 }
 
@@ -457,6 +464,29 @@ fn respond(request: Request, status: u16, mime: &str, body: Vec<u8>, headers: &[
     let _ = request.respond(response);
 }
 
+fn legacy_fields(request: &mut Request) -> Result<BTreeMap<String, String>> {
+    let query = request.url().split_once('?').map_or("", |(_, query)| query);
+    let mut values = parameters(query)?;
+    if request.method() == &Method::Post && request.body_length() != Some(0) {
+        let mut body = String::new();
+        request.as_reader().take(65537).read_to_string(&mut body)?;
+        if !body.is_empty() {
+            ensure!(
+                body.len() <= 65536
+                    && header(request, "Content-Type").is_some_and(|kind| {
+                        kind.split(';').next().is_some_and(|name| {
+                            name.trim()
+                                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                        })
+                    }),
+                "invalid legacy management form"
+            );
+            values.extend(parameters(&body)?);
+        }
+    }
+    Ok(values)
+}
+
 pub(super) fn parameters(query: &str) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     for pair in query.split('&').filter(|field| !field.is_empty()).take(129) {
@@ -470,7 +500,12 @@ pub(super) fn parameters(query: &str) -> Result<BTreeMap<String, String>> {
     Ok(values)
 }
 
-fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>) -> Result<Value> {
+fn legacy_action(
+    node: &Node,
+    web: &WebUi,
+    method: &Method,
+    fields: &BTreeMap<String, String>,
+) -> Result<Value> {
     let route = |method, path: &[&str], body| route_request(node, method, path, body, "");
     let flag = |name: &str| {
         fields
@@ -512,7 +547,99 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
                 .map(|event| &event["message"]).collect();
             return Ok(json!({"status": 200, "lines": lines}));
         }
+        "getsessionstats" | "resetsessionstats" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let reset = action == "resetsessionstats";
+            let result = node.diagnostics.traffic_statistics(node, reset);
+            if reset {
+                node.diagnostics.record("management", "Transfer counters reset", None);
+            }
+            result
+        }
+        "getchartdata" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            node.diagnostics.chart(fields)?
+        }
+        "getdisksinfo" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            json!(node.diagnostics.disks(node))
+        }
+        "getperformancewarnings" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let disks = node.diagnostics.disks(node);
+            json!(disks.iter().filter(|disk| disk["free"] == 0).map(|disk| json!({
+                "id": disk["id"], "path": disk["path"], "message": "No available disk space"
+            })).collect::<Vec<_>>())
+        }
+        "getpeersstat" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let folders = route(&Method::Get, &["folders"], json!({}))?;
+            let mut rows = Vec::new();
+            for folder in ["folders", "disconnectedfolders"].iter()
+                .flat_map(|key| folders[key].as_array().into_iter().flatten()) {
+                let fid = folder["id"].as_str().context("missing folder id")?;
+                let statuses = route(&Method::Get, &["folders", fid, "peers"], json!({}))?;
+                for peer in statuses["peers"].as_array().into_iter().flatten() {
+                    if peer["discovered"] == true { continue; }
+                    rows.push(json!({"transfer_id": fid, "id": peer["id"], "name": peer["name"],
+                        "online": peer["online"], "lastseen": peer["lastseen"],
+                        "transport": peer["transport"], "address": peer["address"]}));
+                }
+            }
+            rows.sort_by(|a, b| (a["transfer_id"].as_str(), a["id"].as_str())
+                .cmp(&(b["transfer_id"].as_str(), b["id"].as_str())));
+            json!(rows)
+        }
+        "getwarnings" | "getlockedfiles" => {
+            ensure!(matches!(method, Method::Get | Method::Post), "unsupported method");
+            let diagnostic_flag = |name: &str, default: bool| -> Result<bool> {
+                match fields.get(name).map(String::as_str) {
+                    None => Ok(default),
+                    Some("1" | "true") => Ok(true),
+                    Some("0" | "false") => Ok(false),
+                    _ => anyhow::bail!("Expected a boolean"),
+                }
+            };
+            ensure!(!id.is_empty() && diagnostic_flag("isfolder", true)?, "A folder id is required");
+            route(&Method::Get, &["folders", id], json!({})).map_err(|error| {
+                if error.is::<NotFound>() { RequestError(404, "Unknown folder").into() } else { error }
+            })?;
+            if action == "getwarnings" {
+                diagnostic_flag("all", false)?;
+                diagnostic_flag("full", false)?;
+                let alerts = route(&Method::Get, &["alerts"], json!({}))?;
+                json!(alerts["alerts"].as_array().into_iter().flatten()
+                    .filter(|warning| warning["folder"] == id).collect::<Vec<_>>())
+            } else {
+                let limit = fields.get("limit").map_or(Ok(100), |v| v.parse::<usize>())?;
+                ensure!((1..=1000).contains(&limit), "limit must be between 1 and 1000");
+                let mounted = {
+                    let registered = node.registered.lock().unwrap();
+                    let network = registered.persisted.folders.iter()
+                        .find(|(network, entry)| entry.local_id.as_deref().unwrap_or(network) == id)
+                        .map(|(network, _)| network.as_str());
+                    network.and_then(|network| registered.folders.get(network).cloned())
+                }.or_else(|| node.advanced.lock().unwrap().mounted_folder(id));
+                let rows = mounted.map_or_else(Vec::new, |folder| folder.locked_files(limit));
+                json!(rows.into_iter().map(|(path, error)| json!({"path": super::management_file_name(&path.join(&b'/')), "error": error, "type": "busy"})).collect::<Vec<_>>())
+            }
+        }
         "version" => json!(env!("CARGO_PKG_VERSION")),
+        "getwebuicontext" => {
+            return Ok(json!({"status": 200, "context": web.context.as_deref().unwrap_or("{}")}));
+        }
+        "getappinfo" => json!({
+            "branding": "Rustle Sync",
+            "install": "standalone",
+            "placeholders_enabled": true,
+        }),
+        "getsysteminfo" => {
+            use nix::unistd::{geteuid, gethostname, User};
+            let hostname = gethostname().ok().and_then(|name| name.into_string().ok()).unwrap_or_default();
+            let username = User::from_uid(geteuid()).ok().flatten().map(|user| user.name).unwrap_or_default();
+            json!({"os": std::env::consts::OS, "hostname": hostname,
+                   "language": "zh-CN", "username": username})
+        }
         "licenseagreed" => {
             json!({"usertermsagreed": true, "licenseagreed": true, "iswebuicredentialsset": true})
         }
@@ -592,8 +719,32 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
             let mut result = node.pause_status();
             if action == "getstatuses" {
                 result["loading"] = json!(false);
+                result["speed"] = json!({
+                    "downspeed": node.rates.download.speed(),
+                    "upspeed": node.rates.upload.speed(),
+                });
             }
             result
+        }
+        "getpendingrequests" => node.legacy_pending_requests()?,
+        "setrequeststatus" | "setuserpermission" => {
+            let pending = action == "setrequeststatus";
+            let level = fields.get(if pending { "status" } else { "access" })
+                .context("missing advanced access level")?.as_str();
+            let (change, role) = match (pending, level) {
+                (true, "1") => ("deny", None),
+                (false, "1") => ("revoke", None),
+                (true, "2") => ("approve", Some("read")),
+                (true, "3") => ("approve", Some("write")),
+                (false, "2") => ("role", Some("read")),
+                (false, "3") => ("role", Some("write")),
+                _ => anyhow::bail!("unsupported advanced access level"),
+            };
+            let folder = fields.get("folderid").context("missing advanced folder ID")?;
+            let member = fields.get(if pending { "fingerprint" } else { "userid" })
+                .context("missing advanced member ID")?;
+            route(&Method::Post, &["advanced", folder, "members"],
+                json!({"member": member, "action": change, "role": role}))?
         }
         "getmasterfolder" => route(&Method::Get, &["master"], json!({}))?,
         "setmfsecret" => {
@@ -621,6 +772,9 @@ fn legacy_action(node: &Node, method: &Method, fields: &BTreeMap<String, String>
         }
         "addsyncfolder" => {
             let mut body = preferences(fields);
+            if let Some(priority) = fields.get("transferpriority") {
+                body["transferpriority"] = json!(priority.parse::<u8>()?);
+            }
             for name in ["path", "secret", "link", "name", "known_hosts", "force"] {
                 if let Some(value) = fields.get(name) {
                     body[name] = json!(value);
@@ -940,6 +1094,16 @@ mod auth_tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn decoded_legacy_parameters_recognize_percent_encoded_actions() {
+        let values = parameters("action=event%73&token=abc").unwrap();
+        assert_eq!(values.get("action").map(String::as_str), Some("events"));
+        let values = parameters("token=abc").unwrap();
+        let mut form = parameters("action=events&timeout=0").unwrap();
+        form.extend(values);
+        assert_eq!(form.get("action").map(String::as_str), Some("events"));
     }
 
     #[test]
