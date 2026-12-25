@@ -1760,3 +1760,30 @@ class LanAndMultiSourceTests(unittest.TestCase):
             extra_peers=[("192.0.2.11", 36482), ("2001:db8::12", 36483)],
         )
 
+    def test_local_version_cycles_write_times_for_same_owner_edits(self):
+        target = self.folder / "status.dat"
+        target.write_bytes(b"status=0")
+        store = Store(self.folder / "store")
+        try:
+            config = FolderConfig("f1", WRITE_KEY.decode("ascii"), "test", str(self.folder))
+            folder = Folder(config, store, PEER)
+            status = target.stat()
+            first = folder.local_version((b"status.dat",), status, None, kind="file")
+            self.assertEqual(first[b"write_times"], 1)
+
+            def prev(main):
+                return type("Rec", (), {"entry": {b"main": main}})()
+
+            second = folder.local_version((b"status.dat",), status, prev(first), kind="file")
+            self.assertEqual(second[b"write_times"], 2)
+            third = folder.local_version((b"status.dat",), status, prev(second), kind="file")
+            self.assertEqual(third[b"write_times"], 3)
+            fourth = folder.local_version((b"status.dat",), status, prev(third), kind="file")
+            self.assertEqual(fourth[b"write_times"], 1)
+
+            other = {**second, b"owner": REMOTE_PEER}
+            reset = folder.local_version((b"status.dat",), status, prev(other), kind="file")
+            self.assertEqual(reset[b"write_times"], 1)
+        finally:
+            store.close()
+

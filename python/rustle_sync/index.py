@@ -520,9 +520,20 @@ class Folder:
                 b"time": version, b"otime": counter, b"owner": self.peer_id,
             }
         directory = kind == "dir" if kind is not None else stat.S_ISDIR(status.st_mode)
+        previous_write = old.get(b"write_times")
+        if (
+            old
+            and old.get(b"state") == 1
+            and old.get(b"owner") == self.peer_id
+            and type(previous_write) is int
+            and 1 <= previous_write <= 3
+        ):
+            write_times = (previous_write % 3) + 1
+        else:
+            write_times = 1
         main = {b"path": list(path), b"type": 2 if directory else 1, b"state": 1,
                 b"perm": stat.S_IMODE(status.st_mode) & 0o777, b"mtime": int(status.st_mtime),
-                b"time": version, b"otime": counter, b"owner": self.peer_id, b"write_times": 1}
+                b"time": version, b"otime": counter, b"owner": self.peer_id, b"write_times": write_times}
         if not directory:
             main[b"size"] = status.st_size
         if (acl := publication_acl(status, self.posix_fs_acl_mode)) is not None:
