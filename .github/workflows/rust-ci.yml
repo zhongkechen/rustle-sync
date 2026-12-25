@@ -3,8 +3,28 @@ name: Rust CI
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - 'packaging/macos/**'
+      - 'packaging/homebrew/**'
+      - '.github/workflows/macos-*.yml'
+      - '.github/workflows/crates-io.yml'
+      - '.github/workflows/pypi.yml'
   pull_request:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - 'packaging/macos/**'
+      - 'packaging/homebrew/**'
+      - '.github/workflows/macos-*.yml'
+      - '.github/workflows/crates-io.yml'
+      - '.github/workflows/pypi.yml'
   workflow_call:
     inputs:
       platform:
