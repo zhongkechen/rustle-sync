@@ -1361,7 +1361,8 @@ impl Session {
         for path in &wire_tree.unselected {
             if let Some(entry) = wire_tree.entries.get(path) {
                 let plain_main = decrypt_main(entry.field("main")?, key)?;
-                tree.unselected.insert(read_path(plain_main.field("path")?)?);
+                tree.unselected
+                    .insert(read_path(plain_main.field("path")?)?);
             }
         }
         Ok(Arc::new(tree))
@@ -3016,12 +3017,16 @@ mod tests {
         assert_eq!(&restored, wire_entry);
 
         // Ciphertext entry with epart is rejected on a verified 36-byte session.
-        assert!(session.verify_session_entry(Some(&public), wire_entry).is_err());
+        assert!(session
+            .verify_session_entry(Some(&public), wire_entry)
+            .is_err());
 
         // Tampered plaintext entry fails signature verification.
         let mut tampered = plain_entry.clone();
         tampered.field_mut("main")?.put("size", int(1));
-        assert!(session.verify_session_entry(Some(&public), &tampered).is_err());
+        assert!(session
+            .verify_session_entry(Some(&public), &tampered)
+            .is_err());
         Ok(())
     }
 }
