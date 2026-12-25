@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: rust-ci-${{ inputs.platform || 'linux' }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   rust-compatibility:
     name: E2E / ${{ matrix.os }} / ${{ matrix.target }} → ${{ matrix.peer }}
@@ -24,7 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.platform == 'linux' && '["ubuntu-24.04"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04","macos-15"]') }}
+        # macOS runs inside the dedicated macOS CI workflow unless requested via workflow_call.
+        os: ${{ fromJSON(inputs.platform == 'all' && '["ubuntu-24.04","macos-15"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04"]') }}
         target: [rust, python]
         peer: [rust, python]
         exclude:

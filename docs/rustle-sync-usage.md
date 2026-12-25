@@ -87,7 +87,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
-- Linux file notifications can trigger rescans. `folder_rescan_interval` controls periodic scans. Edit `.sync/IgnoreList` at the root of the share to filter files on this node. `.sync/StreamsList` controls syncing of supported Linux extended attributes. Test your rules on a small directory to make sure needed files aren't excluded.
+- OS file notifications (inotify on Linux and FSEvents on macOS) can trigger rescans. `folder_rescan_interval` controls periodic scans. Edit `.sync/IgnoreList` at the root of the share to filter files on this node; on macOS, consider ignoring Finder and Spotlight metadata such as `.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, and `.fseventsd` if you do not want to sync them. `.sync/StreamsList` controls syncing of supported Linux and macOS extended attributes (up to 64 KiB per attribute; larger values such as oversized macOS `com.apple.ResourceFork` streams are skipped without blocking sync). Test your rules on a small directory to make sure needed files aren't excluded.
 - `download_limit` and `upload_limit` set startup limits in KiB/s, where `0` means unlimited. You can change limits in global settings while the node is running or use a weekly schedule. Schedules use the node's local time. In a schedule, `-1` means unlimited and `0` pauses transfers in that direction.
 - After a download interruption, a node can reuse verified pieces. If another source has the same signed version, the node can fetch missing pieces from that source. Back up the state directory before moving or clearing it.
 
@@ -101,7 +101,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 Open **状态与诊断** (Status and diagnostics) in the Web UI. Filter history by kind or text, mark notifications as read, inspect and acknowledge alerts, or rescan an affected folder. Acknowledging an alert does not fix it; the alert clears after recovery. Resetting session counters does not disconnect shares or clear history.
 
-CPU usage measures the daemon process. Disk occupancy refers to the filesystem containing daemon state, not individual shares. On Linux the metrics API also provides process disk read/write rates when available. Structured history retains up to 4,096 events for seven days. Export and cleanup apply to this journal, not system logs. It does not record credentials or request bodies, but may include relative file paths, so review it before sharing.
+CPU usage measures the daemon process. Disk occupancy refers to the filesystem containing daemon state, not individual shares. On Linux and macOS the metrics API also provides process disk read/write rates when available. Structured history retains up to 4,096 events for seven days. Export and cleanup apply to this journal, not system logs. It does not record credentials or request bodies, but may include relative file paths, so review it before sharing.
 
 | Operation | Management API (`/api/v2`) |
 | --- | --- |
@@ -154,7 +154,7 @@ See the [management API source](../python/rustle_sync/http_api.py) for details. 
 
 ## Verify sync with two local nodes
 
-After installing Rustle Sync, open two terminals on the same Linux host. Run the A and B commands in their respective terminals. Use separate paths and ports, and make sure the example ports are free:
+After installing Rustle Sync, open two terminals on the same Linux or macOS host. Run the A and B commands in their respective terminals. Use separate paths and ports, and make sure the example ports are free:
 
 ```sh
 # Terminal A
@@ -183,7 +183,7 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | Discovery and relay | Distinguish known addresses, LAN discovery, Tracker, DHT, and Relay. Verify the route actually used so fallback doesn't hide a failure. |
 | Third-party clients | Record the exact version, platform, share type, and direction. Report only what you observed. |
 
-If two live names differ only by case or Unicode canonical form, a destination volume that cannot store both keeps the existing local file, leaves the incoming bytes on the sender, and reports an equivalent-name conflict in the share error. Rename or remove one of the names on a volume that can represent both, then rescan. Case-only renames on a case-insensitive volume publish the new spelling and keep the original contents. Names that the destination can store separately, including on case-sensitive APFS, stay distinct. Reserved metadata names such as `.sync` are never replaced by an equivalent alias such as `.SYNC`.
+If two live names differ only by case or Unicode canonical form, a destination volume that cannot store both keeps the existing local file, leaves the incoming bytes on the sender, and reports an equivalent-name conflict in the share error. Rename or remove one of the names on a volume that can represent both, then rescan. Case-only renames on a case-insensitive volume publish the new spelling and keep the original contents. Names that the destination can store separately, including on case-sensitive APFS, stay distinct. Reserved metadata names such as `.sync` are never replaced by an equivalent alias such as `.SYNC`. Likewise, if a volume requires valid UTF-8 filenames (such as macOS APFS) and a peer advertises a non-UTF-8 name, the unrepresentable entry is isolated with a share error without touching disk, publishing a false deletion, or blocking unrelated files.
 
 Rustle Sync transfers relative symbolic links that stay within the share. A link may refer to a parent directory inside the share, but cannot use `..` after a named path component. This keeps its meaning safe if that component later becomes a link. Unsupported links, such as absolute links, are not installed and do not prevent unrelated entries from syncing. Resilio's share-root ACL marker is not installed as a user file or used to change the receiver's share-root permissions.
 

@@ -276,6 +276,9 @@ impl Folder {
                 continue;
             }
             let path = read_path(logical.field("path")?)?;
+            if self.volume().unrepresentable_path(&path) {
+                continue;
+            }
             if !parent_present(&root, &mut parents, &path[..path.len() - 1]) {
                 continue;
             }
