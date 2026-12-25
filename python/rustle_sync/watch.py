@@ -67,6 +67,9 @@ def _match_fsevents(events, roots):
             changed.update(roots)
             continue
         path = _trim_slash(raw_path)
+        if not path and (flags & _FSEVENT_RESCAN_FLAGS):
+            changed.update(roots)
+            continue
         for fid, root in normalized:
             if fid in changed:
                 continue

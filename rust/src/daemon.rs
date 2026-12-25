@@ -3433,7 +3433,7 @@ fn route_snapshot() -> Option<Vec<u8>> {
     }
     #[cfg(target_os = "macos")]
     {
-        nat::default_gateway().map(|ip| ip.octets().to_vec())
+        nat::route_snapshot()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -3454,10 +3454,7 @@ mod management_io_tests {
             Stream::Relayed(socket, "127.0.0.1:12345".parse()?),
             crate::crypto::generate_peer_id(),
             &key.share,
-            crate::wire::Credential {
-                password: key.password.clone(),
-                encrypted: key.encrypted(),
-            },
+            crate::wire::Credential::plain(key.password.clone()),
         );
         let error = result.err().context("closed peer unexpectedly accepted")?;
         assert!(error.is::<crate::wire::PeerTransientIo>(), "{error:#}");

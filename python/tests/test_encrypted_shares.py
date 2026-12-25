@@ -87,6 +87,52 @@ class EncryptedCryptoAndKeyTests(unittest.TestCase):
                         self.assertEqual(opening[b"share"], writer.share)
                         self.assertEqual((opening.get(b"type"), offer.get(b"type")), expected_types)
 
+    def test_tunnel_negotiates_full_encryption_auth_or_ciphertext_only(self):
+        import ipaddress
+        from rustle_sync.protocol import Tunnel
+
+        writer = StandardKey("DAAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT")
+        reader = StandardKey(writer.read_key)
+        replica = StandardKey(writer.encrypt_key)
+
+        def run(initiator, responder):
+            client, server = socket.socketpair()
+            with client, server, ThreadPoolExecutor(max_workers=1) as executor:
+                def accept_side():
+                    try:
+                        return Tunnel.accept(
+                            SocketWire(server, timeout=5),
+                            lambda share: responder if share == writer.share else None,
+                            b"\x02" * 20,
+                        )
+                    except BaseException:
+                        server.close()
+                        raise
+
+                accepted = executor.submit(accept_side)
+                outbound = Tunnel(
+                    SocketWire(client, timeout=5),
+                    ipaddress.IPv4Address("127.0.0.1"),
+                    1234,
+                    initiator,
+                    peer_id=b"\x01" * 20,
+                )
+                inbound = accepted.result(timeout=5)
+                return outbound.full_encryption_auth, inbound.full_encryption_auth
+
+        self.assertEqual(run(writer, reader), (True, True))
+        self.assertEqual(run(reader, writer), (True, True))
+        self.assertEqual(run(writer, replica), (False, False))
+        self.assertEqual(run(replica, writer), (False, False))
+        self.assertEqual(run(reader, replica), (False, False))
+        self.assertEqual(run(replica, replica), (False, False))
+
+        # A peer that drops type=4 without proving enc_key must fail SRP authentication.
+        fake_plain = StandardKey(writer.read_key)
+        fake_plain.enc_key = None
+        with self.assertRaises((ValueError, EOFError)):
+            run(writer, fake_plain)
+
     def test_keccak256_and_known_def_key_vectors(self):
         self.assertEqual(
             keccak256(b"").hex(),
@@ -640,16 +686,30 @@ class EncryptedShareIntegrationTests(unittest.TestCase):
                     main = entry[b"main"]
                     info_hash = sha(tunnel.share + b"\0".join(wire_path) + main[b"hash"])
 
-                    # Both encrypted-path and plaintext-path v3 logins must close only the v3 substream.
-                    for requested_f in (b"/".join(wire_path), b"small.txt"):
-                        v3_ch = tunnel.open()
-                        v3_login = {
-                            b"f": requested_f, b"i": info_hash,
-                            b"p": tunnel.peer, b"s": tunnel.share, b"sig": entry[b"sig"],
-                        }
-                        tunnel.mux(3, v3_ch, V3 + frame(v3_login))
-                        op, ch, _ = tunnel.read_frame()
-                        self.assertEqual((op, ch), (4, v3_ch))
+                    # On a verified 36-byte D/E session, encrypted-path v3 is rejected,
+                    # while plaintext-path v3 (with ciphertext info_hash) returns plaintext data.
+                    cipher_v3_ch = tunnel.open()
+                    cipher_v3_login = {
+                        b"f": b"/".join(wire_path), b"i": info_hash,
+                        b"p": tunnel.peer, b"s": tunnel.share, b"sig": entry[b"sig"],
+                    }
+                    tunnel.mux(3, cipher_v3_ch, V3 + frame(cipher_v3_login))
+                    op, ch, _ = tunnel.read_frame()
+                    self.assertEqual((op, ch), (4, cipher_v3_ch))
+
+                    plain_v3_ch = tunnel.open()
+                    plain_v3_login = {
+                        b"f": b"small.txt", b"i": info_hash,
+                        b"p": tunnel.peer, b"s": tunnel.share, b"sig": entry[b"sig"],
+                    }
+                    tunnel.mux(3, plain_v3_ch, V3 + frame(plain_v3_login))
+                    op, ch, raw = tunnel.read_frame()
+                    self.assertEqual((op, ch), (3, plain_v3_ch))
+                    from rustle_sync.codec import decode
+                    reply = decode(raw[4:])
+                    self.assertEqual(reply[b"data"], payload)
+                    reply_info = decode(reply[b"meta"])[b"info"]
+                    self.assertEqual(reply_info[b"length"], len(payload))
 
                     # The same tunnel remains usable for v2 fallback.
                     logical = decrypt_manifest_main(main, key_e.enc_key)
@@ -659,6 +719,29 @@ class EncryptedShareIntegrationTests(unittest.TestCase):
                     )
                     self.assertIsNotNone(downloaded)
                     self.assertEqual((out_dir / "small.txt").read_bytes(), payload)
+
+                # On a type=4 ciphertext-only (F) session, BOTH encrypted-path and plaintext-path v3 must be refused.
+                key_f = StandardKey(key_d.encrypt_key)
+                with socket.create_connection(("127.0.0.1", node.peer_port), timeout=5) as conn:
+                    wire = SocketWire(conn, timeout=5)
+                    tunnel, state_ch, _, tree_hash = open_share(
+                        wire, ipaddress.ip_address("127.0.0.1"), node.peer_port, key_f.key,
+                    )
+                    self.assertFalse(tunnel.full_encryption_auth)
+                    tunnel.message(state_ch, {b"m": b"get_root", b"time": int(time.time()), b"extra": {}})
+                    self.assertEqual(tunnel.expect(state_ch, b"root")[b"hash"], tree_hash)
+                    children = node_children(tunnel, state_ch, (), tree_hash)
+                    wire_path, entry, _ = next(snapshot_entries(tunnel, state_ch, children))
+                    info_hash = sha(tunnel.share + b"\0".join(wire_path) + entry[b"main"][b"hash"])
+                    for requested_f in (b"/".join(wire_path), b"small.txt"):
+                        v3_ch = tunnel.open()
+                        v3_login = {
+                            b"f": requested_f, b"i": info_hash,
+                            b"p": tunnel.peer, b"s": tunnel.share, b"sig": entry[b"sig"],
+                        }
+                        tunnel.mux(3, v3_ch, V3 + frame(v3_login))
+                        op, ch, _ = tunnel.read_frame()
+                        self.assertEqual((op, ch), (4, v3_ch))
             finally:
                 node.close()
                 store.close()

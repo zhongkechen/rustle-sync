@@ -3,13 +3,13 @@
 """UPnP IGD and NAT-PMP (RFC 6886) automatic port mapping."""
 
 from contextlib import suppress
+import ctypes
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 import logging
 from pathlib import Path
 import socket
 import struct
-import subprocess
 import sys
 from threading import Event, RLock, Thread
 import time
@@ -61,27 +61,96 @@ def _local_ip_for_target(target_ip: str, target_port: int = 80) -> str:
         return "127.0.0.1"
 
 
-def default_gateway_ipv4(route_table: str | Path = "/proc/net/route") -> str | None:
-    """Return the default IPv4 gateway from Linux /proc/net/route or macOS routing table, or None."""
-    if sys.platform == "darwin" and str(route_table) == "/proc/net/route":
-        try:
-            result = subprocess.run(
-                ["/sbin/route", "-n", "get", "default"],
-                capture_output=True, text=True, timeout=2, check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("gateway:"):
-                candidate = stripped.split(":", 1)[1].strip()
-                try:
-                    return str(IPv4Address(candidate))
-                except ValueError:
-                    return None
+_CF_STRING_ENCODING_UTF8 = 0x08000100
+_DARWIN_SC_LIBS = None
+
+
+def _darwin_sc_libs():
+    global _DARWIN_SC_LIBS
+    if _DARWIN_SC_LIBS is not None:
+        return _DARWIN_SC_LIBS
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    sc = ctypes.CDLL("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration")
+    cf.CFStringCreateWithBytes.argtypes = (
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ssize_t, ctypes.c_uint32, ctypes.c_uint8,
+    )
+    cf.CFStringCreateWithBytes.restype = ctypes.c_void_p
+    cf.CFGetTypeID.argtypes = (ctypes.c_void_p,)
+    cf.CFGetTypeID.restype = ctypes.c_size_t
+    cf.CFDictionaryGetTypeID.argtypes = ()
+    cf.CFDictionaryGetTypeID.restype = ctypes.c_size_t
+    cf.CFStringGetTypeID.argtypes = ()
+    cf.CFStringGetTypeID.restype = ctypes.c_size_t
+    cf.CFDictionaryGetValue.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+    cf.CFStringGetCString.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ssize_t, ctypes.c_uint32)
+    cf.CFStringGetCString.restype = ctypes.c_uint8
+    cf.CFRelease.argtypes = (ctypes.c_void_p,)
+    cf.CFRelease.restype = None
+    sc.SCDynamicStoreCopyValue.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    sc.SCDynamicStoreCopyValue.restype = ctypes.c_void_p
+    _DARWIN_SC_LIBS = (cf, sc)
+    return _DARWIN_SC_LIBS
+
+
+def _darwin_ipv4_route_state():
+    """Return `(router_ip, primary_interface, primary_service)` via macOS SystemConfiguration."""
+    try:
+        cf, sc = _darwin_sc_libs()
+    except OSError:
         return None
+    raw_key = b"State:/Network/Global/IPv4"
+    cf_key = cf.CFStringCreateWithBytes(None, raw_key, len(raw_key), _CF_STRING_ENCODING_UTF8, 0)
+    if not cf_key:
+        return None
+    value = sc.SCDynamicStoreCopyValue(None, cf_key)
+    cf.CFRelease(cf_key)
+    if not value:
+        return None
+    try:
+        if cf.CFGetTypeID(value) != cf.CFDictionaryGetTypeID():
+            return None
+
+        def read_str(field_name: bytes) -> str | None:
+            fkey = cf.CFStringCreateWithBytes(None, field_name, len(field_name), _CF_STRING_ENCODING_UTF8, 0)
+            if not fkey:
+                return None
+            raw_val = cf.CFDictionaryGetValue(value, fkey)
+            cf.CFRelease(fkey)
+            if not raw_val or cf.CFGetTypeID(raw_val) != cf.CFStringGetTypeID():
+                return None
+            buf = ctypes.create_string_buffer(256)
+            if not cf.CFStringGetCString(raw_val, buf, len(buf), _CF_STRING_ENCODING_UTF8):
+                return None
+            return buf.value.decode("utf-8", errors="ignore")
+
+        router = read_str(b"Router")
+        if router is not None:
+            try:
+                router = str(IPv4Address(router))
+            except ValueError:
+                router = None
+        return (router, read_str(b"PrimaryInterface"), read_str(b"PrimaryService"))
+    finally:
+        cf.CFRelease(value)
+
+
+def route_snapshot() -> tuple[str, ...] | None:
+    """Return a compact snapshot of default IPv4 routing state without spawning subprocesses."""
+    if sys.platform == "darwin":
+        state = _darwin_ipv4_route_state()
+        if state is None:
+            return None
+        return tuple(part or "" for part in state)
+    gw = default_gateway_ipv4()
+    return (gw,) if gw is not None else None
+
+
+def default_gateway_ipv4(route_table: str | Path = "/proc/net/route") -> str | None:
+    """Return the default IPv4 gateway from Linux /proc/net/route or macOS SystemConfiguration, or None."""
+    if sys.platform == "darwin" and str(route_table) == "/proc/net/route":
+        state = _darwin_ipv4_route_state()
+        return state[0] if state is not None else None
     try:
         lines = Path(route_table).read_text(encoding="ascii", errors="ignore").splitlines()
     except OSError:

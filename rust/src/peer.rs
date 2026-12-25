@@ -533,7 +533,13 @@ impl Session {
                     Ok((path, upload)) => {
                         channel.served = Some(path);
                         if version == V3 {
-                            let reply = upload.v3_reply()?;
+                            let plain_encrypted =
+                                self.folder.key.encrypted() && self.tunnel.full_encryption_auth;
+                            let reply = if plain_encrypted {
+                                upload.v3_reply_plain()?
+                            } else {
+                                upload.v3_reply()?
+                            };
                             self.upload_bytes(id, &frame(&reply)?)?;
                             self.rates.upload.record(reply.data("data")?.len());
                         } else {
@@ -586,21 +592,31 @@ impl Session {
             "uploads are paused by the weekly schedule"
         );
         // Direct torrents on original encrypted sessions carry plaintext data
-        // only when both peers prove enc_key; type=4 ciphertext sessions refuse
-        // v3 so peers fall back to v2 without weakening F-key isolation.
+        // only when both peers prove enc_key via the 36-byte SRP handshake;
+        // type=4 ciphertext sessions refuse v3 so peers fall back to v2
+        // without weakening F-key isolation.
+        let plain_encrypted_v3 = version == V3
+            && self.folder.key.encrypted()
+            && self.tunnel.full_encryption_auth
+            && self.folder.key.encryption.is_some();
         ensure!(
-            !(version == V3 && self.folder.key.encrypted()),
+            !(version == V3 && self.folder.key.encrypted() && !plain_encrypted_v3),
             "encrypted sessions do not support direct torrents"
         );
-        let path: RelativePath = login
+        let requested: RelativePath = login
             .data("f")?
             .split(|&byte| byte == b'/')
             .map(<[u8]>::to_vec)
             .collect();
         ensure!(
-            (1..=32).contains(&path.len()) && path.iter().all(|part| visible_name(part)),
+            (1..=32).contains(&requested.len()) && requested.iter().all(|part| visible_name(part)),
             "invalid upload path"
         );
+        let path = if plain_encrypted_v3 {
+            self.folder.key.wire_path(&requested)
+        } else {
+            requested.clone()
+        };
         let tree = self.state_tree()?;
         let entry = tree.entries.get(&path).context("unknown file version")?;
         let peer = if version == V2 && login.get("p").is_none() && login.get("s").is_none() {
@@ -608,7 +624,10 @@ impl Session {
         } else {
             Some(self.tunnel.remote)
         };
-        let expected = transfer::login(entry, &self.folder.key, peer)?;
+        let mut expected = transfer::login(entry, &self.folder.key, peer)?;
+        if plain_encrypted_v3 {
+            expected.put("f", bytes(requested.join(&b'/')));
+        }
         ensure!(
             *login == expected,
             "file login does not match the signed version"
@@ -2820,6 +2839,49 @@ mod tests {
         assert!(session.upload(&plain_login, V3).is_err());
         let v2_login = transfer::login(entry, &session.folder.key, None)?;
         assert!(session.upload(&v2_login, V2).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_36_byte_encrypted_session_serves_plaintext_v3_uploads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share)?;
+        let payload = b"encrypted small payload";
+        std::fs::write(share.join("small.txt"), payload)?;
+        let key = ShareKey::generate(Some(3), Some(true))?;
+        let (mut tunnel, _peer) = crate::wire::test_tunnels(&key.share)?;
+        tunnel.full_encryption_auth = true;
+        let folder = Folder::new(
+            share,
+            key,
+            dir.path().join("index"),
+            tunnel.local,
+            false,
+            Default::default(),
+        )?;
+        folder.scan()?;
+        let session = Session::new(
+            tunnel,
+            Arc::new(folder),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Rates::new(0, 0)?),
+        );
+        let tree = session.state_tree()?;
+        let entry = tree
+            .entries
+            .values()
+            .next()
+            .context("expected encrypted file entry")?;
+        let cipher_login =
+            transfer::login(entry, &session.folder.key, Some(session.tunnel.remote))?;
+        assert!(session.upload(&cipher_login, V3).is_err());
+
+        let mut plain_login = cipher_login.clone();
+        plain_login.put("f", bytes(b"small.txt"));
+        let (_, upload) = session.upload(&plain_login, V3)?;
+        let reply = upload.v3_reply_plain()?;
+        assert_eq!(reply.data("data")?, payload);
         Ok(())
     }
 }
