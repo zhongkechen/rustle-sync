@@ -1,0 +1,41 @@
+name: Bug report
+description: Report incorrect or regressed existing behavior
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when existing behavior is incorrect or has regressed.
+        See [CONTRIBUTING.md](https://github.com/zhongkechen/rustle-sync/blob/master/CONTRIBUTING.md#github-issue-and-pr-labels) for auxiliary labels (`linux`/`macos`/`windows`, `rust`/`python`).
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe the actual behavior and include relevant logs or error messages.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, configuration, or steps to reproduce the issue.
+    validations:
+      required: false
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Affected scope
+      description: Help maintainers add the matching auxiliary labels.
+      options:
+        - label: Rust implementation (`rust`)
+        - label: Python implementation (`python`)
+        - label: Linux (`linux`)
+        - label: macOS (`macos`)
+        - label: Windows (`windows`)
