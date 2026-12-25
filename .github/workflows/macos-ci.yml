@@ -6,6 +6,8 @@ on:
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
       - 'packaging/linux/**'
       - 'packaging/homebrew/**'
       - '.github/workflows/container-*.yml'
@@ -17,6 +19,8 @@ on:
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
       - 'packaging/linux/**'
       - 'packaging/homebrew/**'
       - '.github/workflows/container-*.yml'
