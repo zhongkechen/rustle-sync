@@ -249,6 +249,12 @@ class MKeyIntegrationTests(unittest.TestCase):
                     timeout=15,
                 ))
 
+                owner_ids = {f.config.name: f.config.native_id for f in n_a.folders.values()}
+                self.assertTrue(all(value is not None for value in owner_ids.values()))
+                self.assertEqual({f.config.name: f.config.native_id for f in n_b.folders.values()}, owner_ids)
+                self.assertEqual({f.config.name: f.config.native_id for f in n_c.folders.values()}, owner_ids)
+                self.assertTrue(all(f.config.id != str(f.config.native_id) for f in n_b.folders.values()))
+
                 # 4. Rename Device B -> propagates to Device A
                 b_id = peer_id_base32(n_b.peer_id)
                 n_b.rename_master_device(b_id, "DevB-Laptop")
@@ -271,6 +277,23 @@ class MKeyIntegrationTests(unittest.TestCase):
                 self.assertEqual(st_b2["secret"], m_secret)
                 self.assertEqual(st_b2["defaultsynclevel"], 2)
                 self.assertEqual(st_b2["identity_name"], "Team Identity")
+                self.assertEqual({f.config.name: f.config.native_id for f in n_b.folders.values()}, owner_ids)
+
+                from rustle_sync.native_master_records import read_native_inventory
+                b_folder = next(f for f in n_b.folders.values() if f.config.name == "docs-gh")
+                n_b.update_folder(b_folder.config.id, path=None)
+                inventory = read_native_inventory(Path(n_b.master_folder.config.path), peer_id_base32(n_b.peer_id))
+                global_record, local_record = inventory[owner_ids["docs-gh"]]
+                self.assertFalse(global_record.removed)
+                self.assertFalse(local_record.added)
+                self.assertTrue(any(f.config.name == "docs-gh" for f in n_a.folders.values()))
+                a_folder = next(f for f in n_a.folders.values() if f.config.name == "docs-gh")
+                n_a.remove_folder_from_master(a_folder.config.id)
+                self.assertTrue(wait_until(lambda: all(
+                    {f.config.name for f in node.folders.values()} == {"vault-def"}
+                    for node in (n_a, n_b, n_c)), timeout=15))
+                self.assertEqual((dir_g / "plan.txt").read_bytes(), b"propagated G/H share content")
+                self.assertEqual((def_b / "docs-gh" / "plan.txt").read_bytes(), b"propagated G/H share content")
 
                 # 6. Disconnect Device C from master identity
                 disc = n_c.disconnect_master_folder()

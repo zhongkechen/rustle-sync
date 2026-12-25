@@ -363,6 +363,11 @@ class Tunnel:
         self.compressed_tx_raw_bytes = 0
         self.compressed_tx_wire_bytes = 0
         if secure_share is None:
+            if isinstance(password, StandardKey) and password.is_master:
+                # Native 3.1.3 sends plaintext manifests on 36-byte M-share SRP
+                # sessions while signing the encrypted wire_main; use type=4
+                # ciphertext transport until plaintext-manifest verification lands.
+                password = password.for_manifest_transport()
             self.share, self.tx, self.rx, session, self.full_encryption_auth = _authenticate(
                 wire, password, share=share,
             )
@@ -424,8 +429,13 @@ class Tunnel:
         tunnel.compressed_tx_raw_bytes = 0
         tunnel.compressed_tx_wire_bytes = 0
         if secure_share is None:
+            def transport_key(share):
+                key = get_password(share)
+                if isinstance(key, StandardKey) and key.is_master:
+                    return key.for_manifest_transport()
+                return key
             tunnel.share, tunnel.tx, tunnel.rx, session, tunnel.full_encryption_auth = _authenticate_responder(
-                wire, get_password,
+                wire, transport_key,
             )
             tunnel.invite_binding = sha256(session)
         else:

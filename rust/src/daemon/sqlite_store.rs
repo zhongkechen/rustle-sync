@@ -376,8 +376,38 @@ impl SqliteStore {
                 .iter()
                 .map(|host| KnownHost::parse(host))
                 .collect::<Result<_>>()?;
+            let native_link = match (
+                data.get("native_group").filter(|v| !v.is_null()),
+                data.get("native_id").filter(|v| !v.is_null()),
+            ) {
+                (Some(group), Some(id)) => {
+                    let group = group.as_str().context("invalid linked group mapping")?;
+                    ensure!(
+                        group.len() == 40
+                            && hex::decode(group).is_ok()
+                            && group.bytes().all(|b| !b.is_ascii_uppercase()),
+                        "invalid linked group mapping"
+                    );
+                    Some((
+                        group.to_owned(),
+                        id.as_i64().context("invalid linked folder ID")?,
+                    ))
+                }
+                (None, None) => None,
+                _ => anyhow::bail!("invalid linked group mapping"),
+            };
+            let native_pending = match data.get("native_pending") {
+                Some(v) => v.as_bool().context("invalid linked publication state")?,
+                None => false,
+            };
+            ensure!(
+                !native_pending || native_link.is_some(),
+                "invalid linked publication state"
+            );
             let entry = Registration {
                 path: root.unwrap_or_default().into(),
+                native_pending,
+                native_link,
                 local_id: Some(local_id.clone()),
                 secret: key.text,
                 name: data["name"].as_str().unwrap_or_default().into(),
@@ -467,6 +497,15 @@ impl SqliteStore {
         write_disk_preferences(&mut data, &entry.prefs);
         for (key, value) in [
             ("id", json!(id)),
+            ("native_pending", json!(entry.native_pending)),
+            (
+                "native_group",
+                json!(entry.native_link.as_ref().map(|(group, _)| group)),
+            ),
+            (
+                "native_id",
+                json!(entry.native_link.as_ref().map(|(_, id)| id)),
+            ),
             ("name", json!(entry.name)),
             ("service", json!(entry.master || entry.job.is_some())),
             ("key", json!(entry.secret)),
@@ -1102,6 +1141,17 @@ impl SqliteStore {
         Ok(Some(Self { db, storage: path }))
     }
 
+    fn non_neg_usize(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<usize> {
+        let value: i64 = row.get(idx)?;
+        usize::try_from(value).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                idx,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })
+    }
+
     pub(crate) fn stage_ranges(
         &self,
         folder: &str,
@@ -1112,7 +1162,7 @@ impl SqliteStore {
             "SELECT piece,length FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3",
         )?;
         let rows = stmt.query_map(params![folder, path, signature], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((Self::non_neg_usize(r, 0)?, Self::non_neg_usize(r, 1)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1124,9 +1174,10 @@ impl SqliteStore {
         signature: &[u8],
         piece: usize,
     ) -> Result<usize> {
+        let piece = i64::try_from(piece).context("piece index exceeds SQLite range")?;
         Ok(self.db.query_row(
             "SELECT length FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3 AND piece=?4",
-            params![folder, path, signature, piece], |r| r.get(0),
+            params![folder, path, signature, piece], |r| Self::non_neg_usize(r, 0),
         ).optional()?.unwrap_or(0))
     }
 
@@ -1138,12 +1189,14 @@ impl SqliteStore {
         piece: usize,
         length: usize,
     ) -> Result<()> {
+        let piece = i64::try_from(piece).context("piece index exceeds SQLite range")?;
         if length == 0 {
             self.db.execute(
                 "DELETE FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3 AND piece=?4",
                 params![folder,path,signature,piece],
             )?;
         } else {
+            let length = i64::try_from(length).context("piece length exceeds SQLite range")?;
             self.db.execute(
                 "INSERT INTO partial_stage_progress(folder,path,signature,piece,length) VALUES (?1,?2,?3,?4,?5)
                  ON CONFLICT(folder,path,piece) DO UPDATE SET signature=excluded.signature,length=excluded.length",
@@ -1394,6 +1447,8 @@ mod tests {
         let registration = Registration {
             path: stage,
             secret: key,
+            native_pending: false,
+            native_link: None,
             local_id: Some(format!("__job_{id}")),
             hosts: vec![],
             name: "test".into(),
@@ -1446,6 +1501,45 @@ mod tests {
             read_job(&store)?.context("missing updated job")?["future_extension"],
             json!({"kept": true})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_group_mapping_survives_v1_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = SqliteStore::initialize(tmp.path(), Some([9; 20]))?;
+        let key = ShareKey::parse(&format!("A{}", "A".repeat(32)))?;
+        let share = hex::encode(&key.share);
+        let scope = "ab".repeat(20);
+        let registration = Registration {
+            path: PathBuf::new(),
+            secret: key.text,
+            local_id: Some("42".into()),
+            native_link: Some((scope.clone(), i64::MIN)),
+            native_pending: true,
+            hosts: Vec::new(),
+            name: "linked".into(),
+            disconnected: true,
+            job: None,
+            master: false,
+            prefs: Preferences::default(),
+        };
+        let defaults = Settings::startup(&serde_json::from_value(json!({}))?)?;
+        store.save_v1(&State {
+            peer: [9; 20],
+            paused: false,
+            settings: Some(defaults.clone()),
+            folders: [(share.clone(), registration)].into(),
+            jobs: Default::default(),
+            master: None,
+        })?;
+        drop(store);
+        let store = SqliteStore::open(tmp.path())?;
+        let state = store.load_v1(defaults)?;
+        let restored = &state.folders[&share];
+        assert_eq!(restored.local_id.as_deref(), Some("42"));
+        assert_eq!(restored.native_link, Some((scope, i64::MIN)));
+        assert!(restored.native_pending);
         Ok(())
     }
 

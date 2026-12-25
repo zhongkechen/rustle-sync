@@ -2485,6 +2485,10 @@ impl OpenDirectory {
     }
 
     pub(crate) fn read_dir(&self) -> Result<Vec<Vec<u8>>> {
+        self.read_dir_bounded(usize::MAX)
+    }
+
+    pub(crate) fn read_dir_bounded(&self, limit: usize) -> Result<Vec<Vec<u8>>> {
         let fd = unix::openat(
             &self.0,
             ".",
@@ -2496,6 +2500,7 @@ impl OpenDirectory {
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if name != b"." && name != b".." {
+                ensure!(names.len() < limit, "directory inventory exceeds limit");
                 names.push(name.to_vec());
             }
         }

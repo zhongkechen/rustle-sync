@@ -121,7 +121,16 @@ impl Diagnostics {
             .query_row(
                 "SELECT seq FROM sqlite_sequence WHERE name='diagnostic_events'",
                 [],
-                |row| row.get(0),
+                |row| {
+                    let seq: i64 = row.get(0)?;
+                    u64::try_from(seq).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Integer,
+                            Box::new(e),
+                        )
+                    })
+                },
             )
             .optional()?
             .unwrap_or_default();
@@ -129,8 +138,15 @@ impl Diagnostics {
             let mut query = db.prepare("SELECT id,time,kind,level,folder,message,unread FROM diagnostic_events ORDER BY id")?;
             let rows = query
                 .query_map([], |row| {
+                    let id: i64 = row.get(0)?;
                     Ok(Event {
-                        id: row.get(0)?,
+                        id: u64::try_from(id).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Integer,
+                                Box::new(e),
+                            )
+                        })?,
                         time: row.get(1)?,
                         kind: row.get(2)?,
                         level: row.get(3)?,
@@ -319,8 +335,9 @@ impl Diagnostics {
             let mut event =
                 tx.prepare("INSERT INTO diagnostic_events VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
             for e in &journal.events {
+                let id = i64::try_from(e.id).context("diagnostic event id exceeds SQLite range")?;
                 event.execute(params![
-                    e.id, e.time, e.kind, e.level, e.folder, e.message, e.unread
+                    id, e.time, e.kind, e.level, e.folder, e.message, e.unread
                 ])?;
             }
             let mut alert = tx.prepare("INSERT INTO diagnostic_alerts VALUES (?1,?2,?3,?4,?5)")?;
@@ -334,14 +351,16 @@ impl Diagnostics {
                 ])?;
             }
         }
+        let sequence =
+            i64::try_from(journal.sequence).context("diagnostic sequence exceeds SQLite range")?;
         let n = tx.execute(
             "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name='diagnostic_events'",
-            [journal.sequence],
+            [sequence],
         )?;
         if n == 0 && journal.sequence > 0 {
             tx.execute(
                 "INSERT INTO sqlite_sequence(name,seq) VALUES ('diagnostic_events', ?1)",
-                [journal.sequence],
+                [sequence],
             )?;
         }
         tx.commit()?;
