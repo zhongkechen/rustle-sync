@@ -28,6 +28,7 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const READ_CHUNK: usize = 64 * 1024;
 pub(crate) const VERSION: &[u8] = b"3.1.3";
+const SRP_CIPHERTEXT_ONLY: usize = 4;
 
 pub(crate) type ChannelId = [u8; 4];
 pub(crate) type PeerId = [u8; 20];
@@ -57,7 +58,34 @@ fn peer_io(error: io::Error) -> anyhow::Error {
 
 pub(crate) struct Credential {
     pub(crate) password: Vec<u8>,
-    pub(crate) encrypted: bool,
+    pub(crate) encryption_key: Option<[u8; 16]>,
+    pub(crate) ciphertext_only: bool,
+}
+
+impl Credential {
+    pub(crate) fn plain(password: Vec<u8>) -> Self {
+        Self {
+            password,
+            encryption_key: None,
+            ciphertext_only: false,
+        }
+    }
+
+    fn srp_password(&self, peer_type: Option<i64>) -> (Vec<u8>, bool) {
+        if let Some(key) = &self.encryption_key {
+            if !self.ciphertext_only && peer_type != Some(SRP_CIPHERTEXT_ONLY as i64) {
+                return ([&self.password[..], &key[..]].concat(), true);
+            }
+        }
+        (self.password.clone(), false)
+    }
+}
+
+fn peer_type(message: &Value) -> Result<Option<i64>> {
+    match message.get("type") {
+        Some(_) => Ok(Some(message.num("type")?)),
+        None => Ok(None),
+    }
 }
 
 struct StreamCipher {
@@ -403,6 +431,7 @@ pub(crate) struct Tunnel {
     pub(crate) local: PeerId,
     pub(crate) remote: PeerId,
     pub(crate) remote_user: Option<[u8; 32]>,
+    pub(crate) full_encryption_auth: bool,
     invite_binding: Option<[u8; 32]>,
 }
 
@@ -481,8 +510,8 @@ impl Tunnel {
         let relayed = matches!(&stream, Stream::Relayed(..));
         let nonce = random::<16>();
         let mut hello = dict([("nonce", bytes(nonce)), ("share", bytes(share))]);
-        if credential.encrypted {
-            hello.put("type", int(4));
+        if credential.ciphertext_only {
+            hello.put("type", int(SRP_CIPHERTEXT_ONLY));
         }
         // Match the Python client. With TCP_NODELAY separate writes
         // can deliver the six-byte greeting before the opening record.
@@ -493,10 +522,11 @@ impl Tunnel {
         let salt = offer.data("salt")?;
         let remote_public = offer.data("pub")?;
         ensure!(salt.len() == 16, "invalid SRP salt");
+        let (password, full_encryption_auth) = credential.srp_password(peer_type(&offer)?);
         let srp = Srp::new();
         let remote_number = srp.public_value(remote_public)?;
         let public = srp.public_power.to_bytes_be();
-        let secret = srp.private_key(share, &credential.password, salt);
+        let secret = srp.private_key(share, &password, salt);
         let scramble = srp.scramble(&public, remote_public)?;
         let correction =
             (&srp.multiplier * srp.generator.modpow(&secret, &srp.modulus)) % &srp.modulus;
@@ -534,6 +564,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            full_encryption_auth,
             invite_binding: Some(invite_session_binding(&session)),
         };
         let mut hello = tunnel.hello(b"tunnel_connect");
@@ -562,17 +593,17 @@ impl Tunnel {
             "invalid SRP greeting"
         );
         let credential = lookup(share).context("share unavailable")?;
+        let (password, full_encryption_auth) = credential.srp_password(peer_type(&hello)?);
         let srp = Srp::new();
         let salt = random::<16>();
-        let verifier = srp.generator.modpow(
-            &srp.private_key(share, &credential.password, &salt),
-            &srp.modulus,
-        );
+        let verifier = srp
+            .generator
+            .modpow(&srp.private_key(share, &password, &salt), &srp.modulus);
         let public =
             ((&srp.multiplier * &verifier + &srp.public_power) % &srp.modulus).to_bytes_be();
         let mut offer = dict([("salt", bytes(salt)), ("pub", bytes(&public))]);
-        if credential.encrypted {
-            offer.put("type", int(4));
+        if credential.ciphertext_only {
+            offer.put("type", int(SRP_CIPHERTEXT_ONLY));
         }
         stream.write_all(&frame(&offer)?)?;
         let answer = receive_plain(&mut stream)?;
@@ -604,6 +635,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            full_encryption_auth,
             invite_binding: Some(invite_session_binding(&session)),
         };
         tunnel.receive_hello(b"tunnel_connect")?;
@@ -684,6 +716,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            full_encryption_auth: false,
             invite_binding: None,
         };
         let mut hello = tunnel.hello(b"tunnel_connect");
@@ -713,6 +746,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            full_encryption_auth: false,
             invite_binding: None,
         };
         tunnel.receive_hello(b"tunnel_connect")?;
@@ -743,6 +777,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: Some(user),
+            full_encryption_auth: false,
             invite_binding: None,
         };
         if incoming {
@@ -1150,6 +1185,7 @@ pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
         local,
         remote,
         remote_user: None,
+        full_encryption_auth: false,
         invite_binding: None,
     };
     Ok((endpoint(a, [1; 20], [2; 20]), endpoint(b, [2; 20], [1; 20])))
@@ -1286,5 +1322,53 @@ fn idle_heartbeat_preserves_next_frame_partial_compression_and_limit() -> Result
         .expect("heartbeat limit must be enforced")
         .to_string()
         .contains("too many consecutive tunnel heartbeats"));
+    Ok(())
+}
+
+#[test]
+fn encrypted_srp_negotiates_36_byte_or_ciphertext_only_credentials() -> Result<()> {
+    let run = |share: [u8; 20], client: Credential, server: Credential| -> Result<(bool, bool)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server_thread = std::thread::spawn(move || -> Result<bool> {
+            let (socket, _) = listener.accept()?;
+            let mut prefix = [0; 4];
+            let mut stream = Stream::Tcp(socket);
+            read_exact(&mut stream, &mut prefix)?;
+            ensure!(prefix == GREETING[..4], "unexpected greeting");
+            let tunnel = Tunnel::accept(stream, [2; 20], |_| Some(server))?;
+            Ok(tunnel.full_encryption_auth)
+        });
+        let socket = TcpStream::connect(addr)?;
+        let tunnel = Tunnel::connect(socket, [1; 20], &share, client)?;
+        let client_full = tunnel.full_encryption_auth;
+        let server_full = server_thread.join().expect("server thread must finish")?;
+        Ok((client_full, server_full))
+    };
+
+    let pw = random::<20>().to_vec();
+    let enc = random::<16>();
+    let share = random::<20>();
+    let full = || Credential {
+        password: pw.clone(),
+        encryption_key: Some(enc),
+        ciphertext_only: false,
+    };
+    let cipher_only = || Credential {
+        password: pw.clone(),
+        encryption_key: None,
+        ciphertext_only: true,
+    };
+    let fake_plain = || Credential {
+        password: pw.clone(),
+        encryption_key: None,
+        ciphertext_only: false,
+    };
+
+    assert_eq!(run(share, full(), full())?, (true, true));
+    assert_eq!(run(share, full(), cipher_only())?, (false, false));
+    assert_eq!(run(share, cipher_only(), full())?, (false, false));
+    assert_eq!(run(share, cipher_only(), cipher_only())?, (false, false));
+    assert!(run(share, full(), fake_plain()).is_err());
     Ok(())
 }
