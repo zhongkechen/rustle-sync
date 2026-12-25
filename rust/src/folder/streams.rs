@@ -151,24 +151,44 @@ fn unavailable(err: Errno) -> bool {
         )
 }
 
-fn attribute(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
+#[derive(PartialEq, Eq)]
+enum AttributeValue {
+    Missing,
+    Oversized,
+    Value(Vec<u8>),
+}
+
+fn read_attribute(file: &File, name: &[u8]) -> Result<AttributeValue> {
     let name = std::ffi::OsStr::from_bytes(name);
-    let count = match unix::fgetxattr_query(file, name) {
-        Ok(count) if count > 0 => count,
-        Ok(_) => return Ok(None),
-        Err(error) if unavailable(error) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(count <= MAX_XATTR, "extended attribute exceeds 64 KiB");
-    let mut data = vec![0; count];
-    match unix::fgetxattr(file, name, data.as_mut_slice()) {
-        Ok(actual) if actual > 0 => {
-            data.truncate(actual);
-            Ok(Some(data))
+    for _ in 0..3 {
+        let count = match unix::fgetxattr_query(file, name) {
+            Ok(count) if count > 0 => count,
+            Ok(_) => return Ok(AttributeValue::Missing),
+            Err(error) if unavailable(error) => return Ok(AttributeValue::Missing),
+            Err(error) => return Err(error.into()),
+        };
+        if count > MAX_XATTR {
+            return Ok(AttributeValue::Oversized);
         }
-        Ok(_) => Ok(None),
-        Err(error) if unavailable(error) => Ok(None),
-        Err(error) => Err(error.into()),
+        let mut data = vec![0; count];
+        match unix::fgetxattr(file, name, data.as_mut_slice()) {
+            Ok(actual) if actual > 0 => {
+                data.truncate(actual);
+                return Ok(AttributeValue::Value(data));
+            }
+            Ok(_) => return Ok(AttributeValue::Missing),
+            Err(Errno::RANGE) => continue,
+            Err(error) if unavailable(error) => return Ok(AttributeValue::Missing),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(AttributeValue::Oversized)
+}
+
+fn attribute(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    match read_attribute(file, name)? {
+        AttributeValue::Value(data) => Ok(Some(data)),
+        AttributeValue::Missing | AttributeValue::Oversized => Ok(None),
     }
 }
 
@@ -207,20 +227,31 @@ pub(super) fn confirms_attribute_absence(
 }
 
 fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>> {
-    let count = match unix::flistxattr_query(file) {
-        Ok(count) if count > 0 => count,
-        Ok(_) => return Ok(Vec::new()),
-        Err(error) if unavailable(error) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(count <= MAX_XATTR, "extended attribute names exceed 64 KiB");
-    let mut names = vec![0; count];
-    let count = unix::flistxattr(file, names.as_mut_slice())?;
-    Ok(names[..count]
-        .split(|&byte| byte == 0)
-        .filter(|name| !name.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect())
+    for _ in 0..3 {
+        let count = match unix::flistxattr_query(file) {
+            Ok(count) if count > 0 => count,
+            Ok(_) => return Ok(Vec::new()),
+            Err(error) if unavailable(error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        if count > MAX_XATTR {
+            return Ok(Vec::new());
+        }
+        let mut names = vec![0; count];
+        match unix::flistxattr(file, names.as_mut_slice()) {
+            Ok(actual) => {
+                return Ok(names[..actual]
+                    .split(|&byte| byte == 0)
+                    .filter(|name| !name.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect());
+            }
+            Err(Errno::RANGE) => continue,
+            Err(error) if unavailable(error) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Vec::new())
 }
 
 fn data_file(data: &[u8]) -> Result<(File, Stamp)> {
@@ -316,7 +347,7 @@ pub(crate) struct PendingAttribute {
     wire: RelativePath,
     parent: File,
     before: Stamp,
-    value: Option<Vec<u8>>,
+    value: AttributeValue,
     restoring: bool,
     name: Vec<u8>,
 }
@@ -356,6 +387,9 @@ impl Folder {
         }
         let wire = entry_path(entry, &self.key)?;
         let logical = self.key.logical(entry.field("main")?)?;
+        if logical.num("state")? == 1 && logical.num("size").unwrap_or(0) > MAX_XATTR as i64 {
+            return Ok(None);
+        }
         let path = read_path(logical.field("path")?)?;
         let mut restoring = false;
         if let Some(current) = index.entries.get(&wire) {
@@ -371,8 +405,8 @@ impl Folder {
             return Ok(None);
         };
         let before = stamp(&parent.metadata()?);
-        let value = attribute(&parent, &name)?;
-        if restoring && value.is_some() {
+        let value = read_attribute(&parent, &name)?;
+        if restoring && !matches!(value, AttributeValue::Missing) {
             return Ok(None);
         }
         Ok(Some(PendingAttribute {
@@ -418,6 +452,7 @@ impl Folder {
                     Some(info),
                     Some(AttributeStamp::observed(current.before, &bytes)),
                 ),
+                Err(Errno::EXIST) if current.restoring => return Ok(()),
                 Err(error) if unavailable(error) => return Ok(()),
                 Err(error) => return Err(error.into()),
             }
@@ -539,6 +574,57 @@ mod tests {
                 .num("state")?,
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_attribute_is_skipped_without_failing_scan_or_deleting() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("share");
+        fs::create_dir_all(root.join(".sync"))?;
+        fs::write(
+            root.join(".sync/StreamsList"),
+            b"user.fixture\nuser.oversized\ncom.apple.ResourceFork\n",
+        )?;
+        fs::write(root.join("note"), b"file body")?;
+        fs::write(root.join("sibling"), b"other file")?;
+        let file = File::open(root.join("note"))?;
+        unix::fsetxattr(&file, OsStr::new("user.fixture"), b"small", XattrFlags::empty())?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&key.text)?,
+            tmp.path().join("index"),
+            [43; 20],
+            true,
+            Preferences::default(),
+        )?;
+        folder.scan()?;
+        let small_path = vec![b"note".to_vec(), b"user.fixture".to_vec()];
+        let original = folder.index.lock().unwrap().entries[&small_path].entry.clone();
+
+        // An attribute that grows past MAX_XATTR must not be reported as deleted.
+        unix::fremovexattr(&file, OsStr::new("user.fixture"))?;
+        folder.scan_with_attribute_query(|_, _| Ok(MAX_XATTR + 1))?;
+        assert!(folder.index.lock().unwrap().entries[&small_path].entry == original);
+
+        // When the filesystem supports > 64 KiB xattrs (e.g. macOS APFS resource forks),
+        // scanning skips the oversized attribute while indexing normal files and small xattrs.
+        let large_name = if cfg!(target_os = "macos") {
+            "com.apple.ResourceFork"
+        } else {
+            "user.oversized"
+        };
+        let oversized = vec![b'R'; MAX_XATTR + 4096];
+        unix::fsetxattr(&file, OsStr::new("user.fixture"), b"small", XattrFlags::empty())?;
+        if unix::fsetxattr(&file, OsStr::new(large_name), &oversized, XattrFlags::empty()).is_ok() {
+            folder.scan()?;
+            let entries = &folder.index.lock().unwrap().entries;
+            assert!(entries.contains_key(&vec![b"note".to_vec()]));
+            assert!(entries.contains_key(&vec![b"sibling".to_vec()]));
+            assert!(entries.contains_key(&small_path));
+            assert!(!entries.contains_key(&vec![b"note".to_vec(), large_name.as_bytes().to_vec()]));
+        }
         Ok(())
     }
 }

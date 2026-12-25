@@ -31,9 +31,11 @@ from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remov
 from .posix_acl import publication_acl, resolve_acl
 from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
 from .store import FileRecord
-from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
+from .streams import (
+    MAX_XATTR, StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr,
+)
 from .tree import Tree, is_sync_path, newer
-from .volume import CASE_SENSITIVE, actual_name, conflict_message, detect_volume
+from .volume import CASE_SENSITIVE, actual_name, conflict_message, detect_volume, unrepresentable_message
 
 
 log = logging.getLogger(__name__)
@@ -739,13 +741,18 @@ class Folder:
                 and not self.key.is_ciphertext_only and not self.config.service)
 
     def _remove_placeholder(self, root, wire_path):
-        remove_marker(root, marker_path(self.disk_path(wire_path)), *self.marker_tags)
+        disk_p = self.disk_path(wire_path)
+        if self.volume().unrepresentable_path(disk_p):
+            return
+        remove_marker(root, marker_path(disk_p), *self.marker_tags)
 
     def _placeholder_for(self, root, wire_path, record):
         main = self.logical_main(record.entry[b"main"])
         if record.stamp is not None or main[b"state"] != 1 or main[b"type"] != 1:
             return None
         disk_path = tuple(main[b"path"])
+        if self.volume().unrepresentable_path(disk_path):
+            return None
         path = marker_path(disk_path)
         if not self.visible(disk_path) or not is_sync_path(path):
             return None
@@ -1054,7 +1061,8 @@ class Folder:
         with self.lock:
             if not self.entry_is_authorized(entry):
                 return False
-            if path in self.name_conflicts or disk_p in self.name_conflicts:
+            logical = self.logical_main(entry[b"main"])
+            if logical[b"state"] == 1 and (path in self.name_conflicts or disk_p in self.name_conflicts):
                 return False
             cached = self.partials.get(path)
             if (cached is not None and self.entry_is_authorized(cached.entry)
@@ -1084,9 +1092,15 @@ class Folder:
             if (config.path is None or config.paused or not self.visible(disk_p)
                     or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
                 return None
+            volume = self.volume()
+            if volume.unrepresentable_path(disk_p):
+                self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+                self.error = self.name_conflicts[disk_p]
+                self.commit({wire_p: FileRecord(entry)})
+                return None
             live_paths = self._live_disk_paths(self.records)
             kind, existing, _ = self._classify_equivalent(
-                Path(config.path), disk_p, live_paths, self.volume(), live=True,
+                Path(config.path), disk_p, live_paths, volume, live=True,
             )
             if kind == "conflict":
                 self.name_conflicts[disk_p] = conflict_message(disk_p, existing)
@@ -1162,9 +1176,13 @@ class Folder:
         if self.key.is_ciphertext_only:
             return None
         parent_disk, attr_name = disk_p[:-1], disk_p[-1]
+        logical = self.logical_main(entry[b"main"])
+        if logical[b"state"] == 1 and logical.get(b"size", 0) > MAX_XATTR:
+            return None
         with self.lock:
             config = self.config
             if (config.path is None or config.paused or not self.sync_extended_attributes
+                    or self.volume().unrepresentable_path(parent_disk)
                     or not self.streams.includes(attr_name) or not self.visible_entry(disk_p, 5)
                     or not self.remote_wins(entry)):
                 return None
@@ -1295,13 +1313,24 @@ class Folder:
                 return False
             previous = self.records.get(wire_p)
             root = Path(config.path)
+            volume = self.volume()
+            if volume.unrepresentable_path(disk_p):
+                if logical[b"state"] == 1:
+                    self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+                    self.error = self.name_conflicts[disk_p]
+                    self.commit({wire_p: FileRecord(entry)})
+                    return True
+                self.name_conflicts.pop(disk_p, None)
+                self.error = next(iter(self.name_conflicts.values()), None)
+                self.commit({wire_p: FileRecord(entry)})
+                return True
             if entry_type == 3 and logical[b"state"] == 1 and not safe_share_symlink(
                 root, disk_p, logical.get(b"link")
             ):
                 return False
             live_paths = self._live_disk_paths(self.records)
             kind, existing, actual = self._classify_equivalent(
-                root, disk_p, live_paths, self.volume(), live=logical[b"state"] == 1,
+                root, disk_p, live_paths, volume, live=logical[b"state"] == 1,
             )
             if kind == "conflict":
                 self.name_conflicts[disk_p] = conflict_message(disk_p, existing)

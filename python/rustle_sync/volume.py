@@ -3,6 +3,7 @@
 """Detect destination-volume name equivalence and preserve original wire names."""
 
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import secrets
@@ -29,6 +30,7 @@ def _ascii_lower(name):
 class VolumeBehavior:
     case_insensitive: bool = False
     unicode_normalizing: bool = False
+    utf8_only: bool = False
 
     @property
     def folds_names(self):
@@ -57,6 +59,9 @@ class VolumeBehavior:
             return False
         return unicodedata.normalize("NFC", left_text) == unicodedata.normalize("NFC", right_text)
 
+    def unrepresentable_path(self, path):
+        return self.utf8_only and any(_utf8(part) is None for part in path)
+
     def reserved_alias(self, name):
         if internal_name(name):
             return True
@@ -74,6 +79,7 @@ CASE_SENSITIVE = VolumeBehavior()
 CASE_INSENSITIVE = VolumeBehavior(case_insensitive=True)
 NORMALIZING = VolumeBehavior(unicode_normalizing=True)
 INSENSITIVE_NORMALIZING = VolumeBehavior(case_insensitive=True, unicode_normalizing=True)
+UTF8_ONLY = VolumeBehavior(utf8_only=True)
 
 
 def detect_volume(root):
@@ -82,6 +88,7 @@ def detect_volume(root):
     probe = root / f"{PROBE_PREFIX}{secrets.token_hex(8)}"
     case_insensitive = False
     unicode_normalizing = False
+    utf8_only = False
     try:
         probe.mkdir(mode=0o700)
         case_path = probe / "Aa"
@@ -97,7 +104,14 @@ def detect_volume(root):
             listed = {os.fsencode(entry.name) for entry in os.scandir(probe)}
             nfd_path = probe / os.fsdecode(nfd)
             unicode_normalizing = nfc in listed and nfd_path.exists() and nfd not in listed
-        return VolumeBehavior(case_insensitive, unicode_normalizing)
+        non_utf8 = os.path.join(os.fsencode(probe), b"utf8-\xff")
+        try:
+            fd = os.open(non_utf8, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+            os.unlink(non_utf8)
+        except OSError as error:
+            utf8_only = error.errno == getattr(errno, "EILSEQ", None)
+        return VolumeBehavior(case_insensitive, unicode_normalizing, utf8_only)
     except OSError:
         return CASE_SENSITIVE
     finally:
@@ -149,4 +163,11 @@ def conflict_message(incoming, existing):
     return (
         f"Cannot store equivalent names {display_path(incoming)!r} and "
         f"{display_path(existing)!r} on this volume; both versions were preserved"
+    )
+
+
+def unrepresentable_message(path):
+    return (
+        f"Cannot store non-UTF-8 name {display_path(path)!r} "
+        "on this volume; remote entry was left untouched"
     )

@@ -10,7 +10,7 @@ from rustle_sync.index import Folder
 from rustle_sync.protocol import StandardKey
 from rustle_sync.store import FolderConfig, Store
 from rustle_sync.volume import (
-    CASE_INSENSITIVE, CASE_SENSITIVE, INSENSITIVE_NORMALIZING, VolumeBehavior, detect_volume,
+    CASE_INSENSITIVE, CASE_SENSITIVE, INSENSITIVE_NORMALIZING, UTF8_ONLY, VolumeBehavior, detect_volume,
 )
 
 
@@ -58,6 +58,16 @@ class VolumeNameTests(unittest.TestCase):
                 listed = {os.fsencode(entry.name) for entry in os.scandir(root)}
                 normalizing = (root / os.fsdecode(nfd_name)).exists() and nfd_name not in listed
                 self.assertEqual(detected.unicode_normalizing, normalizing)
+            non_utf8 = os.path.join(os.fsencode(root), b"probe-\xff")
+            try:
+                fd = os.open(non_utf8, os.O_CREAT | os.O_WRONLY, 0o600)
+                os.close(fd)
+                os.unlink(non_utf8)
+                expected_utf8_only = False
+            except OSError as error:
+                import errno
+                expected_utf8_only = error.errno == getattr(errno, "EILSEQ", None)
+            self.assertEqual(detected.utf8_only, expected_utf8_only)
 
     def test_case_sensitive_volume_keeps_distinct_names(self):
         with TemporaryDirectory() as temp:
@@ -150,6 +160,45 @@ class VolumeNameTests(unittest.TestCase):
             self.assertFalse(folder.apply(incoming, lambda *args: None))
             self.assertEqual(marker.read_bytes(), b"keep-metadata")
             self.assertTrue((root / ".sync").is_dir())
+
+    def test_unrepresentable_non_utf8_path_is_isolated_on_utf8_only_volume(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            root, folder, store, config, key = self.make_folder(work, volume=UTF8_ONLY)
+            bad_name = b"non-utf8-\xff.txt"
+            non_empty_bad, _ = self.signed(folder, bad_name, b"remote-bytes")
+            self.assertIsNone(folder.can_download(non_empty_bad))
+            self.assertIn("non-UTF-8", folder.error)
+            self.assertIn((bad_name,), folder.name_conflicts)
+            self.assertFalse(folder.remote_wins(non_empty_bad))
+            self.assertFalse(os.path.exists(os.path.join(os.fsencode(root), bad_name)))
+
+            # Unrelated UTF-8 sibling files continue syncing cleanly.
+            sibling, _ = self.signed(folder, b"sibling.txt", b"")
+            self.assertTrue(folder.apply(sibling, lambda *args: None))
+            self.assertTrue((root / "sibling.txt").is_file())
+
+            # Rescanning and restarting never publish a false deletion.
+            folder.scan()
+            self.assertEqual(folder.records[(bad_name,)].entry[b"main"][b"state"], 1)
+            restarted = self.reopen(config, store, key, volume=UTF8_ONLY)
+            restarted.scan()
+            self.assertEqual(restarted.records[(bad_name,)].entry[b"main"][b"state"], 1)
+            self.assertIsNone(restarted.can_download(non_empty_bad))
+            self.assertIn("non-UTF-8", restarted.error)
+
+            # Remote deletion clears the conflict without touching disk.
+            deleted_main = {
+                b"path": [bad_name], b"state": 2, b"type": 1, b"size": 0,
+                b"perm": 0o644, b"mtime": 1_700_000_001, b"owner": folder.peer_id,
+                b"time": 201, b"otime": 2,
+            }
+            deleted = {b"main": deleted_main, b"sig": key.sign_manifest(deleted_main)}
+            self.assertTrue(restarted.remote_wins(deleted))
+            self.assertTrue(restarted.apply(deleted, lambda *args: None))
+            self.assertEqual(restarted.records[(bad_name,)].entry[b"main"][b"state"], 2)
+            self.assertNotIn((bad_name,), restarted.name_conflicts)
+            self.assertIsNone(restarted.error)
 
     def signed(self, folder, name, data):
         from rustle_sync.codec import encode, sha
