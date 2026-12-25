@@ -753,7 +753,7 @@ struct ApplyPlan {
     logical: Value,
     initial: Option<Stamp>,
     rename_from: Option<Vec<u8>>,
-    conflict_with: Option<RelativePath>,
+    conflict: Option<String>,
 }
 
 pub(crate) struct Incoming(ApplyPlan);
@@ -1154,6 +1154,7 @@ impl Folder {
             if rules.excludes(&path)
                 || logical.num("state")? != 1
                 || self.name_conflicts.lock().unwrap().contains_key(wire)
+                || self.name_conflicts.lock().unwrap().contains_key(&path)
                 || (is_attribute
                     && (!streams.includes(path.last().context("attribute name is missing")?)
                         || rules.excludes(&path[..path.len() - 1])
@@ -1632,11 +1633,14 @@ impl Folder {
         let wire_path = entry_path(entry, &self.key)?;
         let logical = self.key.logical(main)?;
         let disk_path = read_path(logical.field("path")?)?;
+        let volume = self.volume();
+        let unrepresentable = volume.unrepresentable_path(&disk_path);
         if !self.running()
             || !self.visible_on_volume(&disk_path)
             || logical.num("type")? == 5
             || (logical.num("type")? == 3 && self.preferences().ignore_symlinks)
-            || (logical.num("type")? == 3
+            || (!unrepresentable
+                && logical.num("type")? == 3
                 && logical.num("state")? == 1
                 && !safe_share_symlink(&self.root, &disk_path, logical.data("link")?)?)
         {
@@ -1660,8 +1664,10 @@ impl Folder {
         }
         let previous = index.entries.get(&wire_path);
         let read_only = !self.key.can_write();
+        let conflict_recorded = self.name_conflicts.lock().unwrap().contains_key(&disk_path);
         let can_restore = if let Some(previous) = previous {
-            (read_only || previous.stamp.is_none())
+            !conflict_recorded
+                && (read_only || previous.stamp.is_none())
                 && logical.num("state")? == 1
                 && self.wanted(index, &disk_path)
                 && entry.data("sig")? == previous.entry.data("sig")?
@@ -1673,10 +1679,23 @@ impl Folder {
                 return Ok(None);
             }
         }
+        if unrepresentable {
+            let conflict =
+                (logical.num("state")? == 1).then(|| volume::unrepresentable_message(&disk_path));
+            return Ok(Some(ApplyPlan {
+                wire_path,
+                disk_path,
+                entry: entry.clone(),
+                logical,
+                initial: None,
+                rename_from: None,
+                conflict,
+            }));
+        }
         self.remove_owned_marker(&disk_path)?;
-        let volume = self.volume();
         let mut rename_from = None;
-        let mut conflict_with = None;
+        let mut rename_existing = None;
+        let mut conflict = None;
         let lookup_name = disk_path.last().cloned();
         let parent_dir = volume::parent_directory(&self.root, &disk_path);
         let actual = lookup_name
@@ -1692,39 +1711,43 @@ impl Folder {
                         .flatten()
                         .is_some_and(|path| path == existing)
                 });
-                let remote_existing_live =
-                    self.remote_live
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_none_or(|live| {
-                            live.iter().any(|path| {
-                                path == &existing
+                let remote_existing_live = {
+                    let remote_live = self.remote_live.lock().unwrap();
+                    remote_live.as_ref().is_none_or(|live| {
+                        live.iter().any(|path| {
+                            path != &disk_path
+                                && (path == &existing
                                     || path.len() == existing.len()
                                         && path
                                             .iter()
                                             .zip(existing.iter())
-                                            .all(|(left, right)| volume.equivalent(left, right))
-                            })
-                        });
+                                            .all(|(left, right)| volume.equivalent(left, right)))
+                        })
+                    })
+                };
                 if logical.num("state")? == 1 && local_existing_live && remote_existing_live {
-                    conflict_with = Some(existing);
+                    conflict = Some(volume::conflict_message(&disk_path, &existing));
                 } else if logical.num("state")? == 1
                     && !volume.normalization_only(actual_name, wanted)
                 {
                     rename_from = Some(actual_name.clone());
+                    rename_existing = Some(existing);
                 }
             }
         }
+        let expected_record = rename_existing
+            .as_ref()
+            .and_then(|existing| index.entries.get(&self.key.wire_path(existing)))
+            .or(previous);
         let (status, previous_matches) = match self.parent(&disk_path, false) {
             Ok((parent, name)) => {
                 let status_name = actual.as_deref().unwrap_or(name);
-                let status = if conflict_with.is_some() {
+                let status = if conflict.is_some() {
                     None
                 } else {
                     parent.status(status_name)?
                 };
-                let matches = match (previous, status.as_ref()) {
+                let matches = match (expected_record, status.as_ref()) {
                     (Some(record), Some(status)) => {
                         self.matches_observation(record, &parent, status_name, status)?
                     }
@@ -1746,12 +1769,12 @@ impl Folder {
                 return Ok(None);
             }
         }
-        let matches_expected = if previous.and_then(|record| record.stamp).is_some() {
+        let matches_expected = if expected_record.and_then(|record| record.stamp).is_some() {
             previous_matches
         } else {
             initial == baseline
         };
-        if conflict_with.is_none()
+        if conflict.is_none()
             && (!read_only || initial.is_some() && !self.preferences().overwrite)
             && !matches_expected
             && !status.as_ref().is_some_and(EntryMeta::is_dir)
@@ -1765,7 +1788,7 @@ impl Folder {
             logical,
             initial,
             rename_from,
-            conflict_with,
+            conflict,
         }))
     }
 
@@ -1835,8 +1858,7 @@ impl Folder {
         let Some(plan) = self.plan(entry, &index)? else {
             return Ok(None);
         };
-        if let Some(existing) = plan.conflict_with.clone() {
-            let message = volume::conflict_message(&plan.disk_path, &existing);
+        if let Some(message) = plan.conflict.clone() {
             self.remember_conflict(plan.disk_path.clone(), message);
             self.record(&mut index, plan, None, None)?;
             return Ok(None);
@@ -1922,8 +1944,7 @@ impl Folder {
         if !self.current(&plan, &index)? {
             return Ok(false);
         }
-        if let Some(existing) = plan.conflict_with.clone() {
-            let message = volume::conflict_message(&plan.disk_path, &existing);
+        if let Some(message) = plan.conflict.clone() {
             self.remember_conflict(plan.disk_path.clone(), message);
             self.record(&mut index, plan, None, Some(info))?;
             return Ok(true);
@@ -2132,14 +2153,18 @@ impl Folder {
     fn apply_without_data_tracked(
         &self,
         index: &mut Index,
-        plan: ApplyPlan,
+        mut plan: ApplyPlan,
         refresh_placeholders: bool,
     ) -> Result<bool> {
         let deleted = plan.logical.num("state")? == 2;
         let kind = plan.logical.num("type")?;
-        if let Some(existing) = plan.conflict_with.clone() {
-            let message = volume::conflict_message(&plan.disk_path, &existing);
+        if let Some(message) = plan.conflict.clone() {
             self.remember_conflict(plan.disk_path.clone(), message);
+            self.record(index, plan, None, None)?;
+            return Ok(true);
+        }
+        if deleted && self.volume().unrepresentable_path(&plan.disk_path) {
+            self.clear_conflict(&plan.disk_path);
             self.record(index, plan, None, None)?;
             return Ok(true);
         }
@@ -2151,6 +2176,14 @@ impl Folder {
                 &parent.0,
                 OsStr::from_bytes(name),
             )?;
+            if let Some(after) = parent.status(name)?.as_ref().map(stamp) {
+                if plan
+                    .initial
+                    .is_some_and(|before| before.same_file_content(after))
+                {
+                    plan.initial = Some(after);
+                }
+            }
         } else {
             self.clear_conflict(&plan.disk_path);
         }
@@ -2476,6 +2509,7 @@ impl OpenDirectory {
         ) {
             Ok(stat) => Ok(Some(EntryMeta(stat))),
             Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) if error.raw_os_error() == libc::EILSEQ => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -3889,6 +3923,7 @@ mod volume_name_tests {
         let volume = VolumeBehavior {
             case_insensitive: true,
             unicode_normalizing: false,
+            utf8_only: false,
         };
         let key = ShareKey::generate(Some(2), None)?;
         let key_text = key.text.clone();
@@ -3951,6 +3986,7 @@ mod volume_name_tests {
         .with_volume_behavior(VolumeBehavior {
             case_insensitive: true,
             unicode_normalizing: false,
+            utf8_only: false,
         });
         fs::write(root.join("README.md"), b"destination")?;
         folder.scan()?;
@@ -3984,6 +4020,7 @@ mod volume_name_tests {
         .with_volume_behavior(VolumeBehavior {
             case_insensitive: true,
             unicode_normalizing: true,
+            utf8_only: false,
         });
         let local: String = "café.txt".nfc().collect();
         let remote: String = "café.txt".nfd().collect();
@@ -4017,6 +4054,7 @@ mod volume_name_tests {
         .with_volume_behavior(VolumeBehavior {
             case_insensitive: true,
             unicode_normalizing: false,
+            utf8_only: false,
         });
         fs::create_dir(root.join(".sync"))?;
         fs::write(root.join(".sync").join("ID"), b"keep-metadata")?;
@@ -4044,6 +4082,129 @@ mod volume_name_tests {
         let incoming = rw.sign(main)?;
         folder.apply_without_data(&incoming)?;
         assert_eq!(fs::read(root.join(".sync").join("ID"))?, b"keep-metadata");
+        Ok(())
+    }
+
+    #[test]
+    fn unrepresentable_non_utf8_path_is_isolated_on_utf8_only_volume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let storage = temp.path().join("index");
+        let rw = ShareKey::generate(Some(2), None)?;
+        let volume = VolumeBehavior {
+            case_insensitive: false,
+            unicode_normalizing: false,
+            utf8_only: true,
+        };
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            storage.clone(),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+
+        // Non-empty non-UTF-8 file via begin() is isolated and never written to disk.
+        let bad_bytes = b"non-utf8-\xff.txt";
+        let non_empty_bad = signed_file(&rw, &[bad_bytes], 12, 1)?;
+        assert!(folder.begin(&non_empty_bad)?.is_none());
+        let message = folder
+            .name_conflict_message()
+            .expect("expected unrepresentable name conflict");
+        assert!(message.contains("non-UTF-8"));
+        assert!(!root.join(OsStr::from_bytes(bad_bytes)).exists());
+        // Re-applying the same entry does not retry endlessly.
+        assert!(folder.begin(&non_empty_bad)?.is_none());
+
+        // Unrelated valid UTF-8 sibling files continue syncing cleanly.
+        let sibling = signed_file(&rw, &[b"sibling.txt"], 0, 0)?;
+        folder.apply_without_data(&sibling)?;
+        assert!(root.join("sibling.txt").is_file());
+
+        // Rescanning and restarting do not publish a false deletion for the isolated entry.
+        folder.scan()?;
+        let bad_wire = vec![bad_bytes.to_vec()];
+        assert_eq!(
+            folder.index.lock().unwrap().entries[&bad_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            1
+        );
+        drop(folder);
+        let restarted = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            storage,
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(volume);
+        restarted.scan()?;
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&bad_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            1
+        );
+        assert!(restarted.begin(&non_empty_bad)?.is_none());
+        assert!(restarted.name_conflict_message().is_some());
+
+        // Remote deletion clears the isolated conflict cleanly without touching disk.
+        let mut deleted_main = dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&bad_wire)),
+            ("time", int(20)),
+            ("otime", int(2)),
+            ("type", int(1)),
+            ("state", int(2)),
+            ("size", int(0)),
+            ("perm", int(0o644)),
+        ]);
+        deleted_main.put("mtime", int(20));
+        let deleted = rw.sign(deleted_main)?;
+        restarted.apply_without_data(&deleted)?;
+        assert!(restarted.name_conflict_message().is_none());
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&bad_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_case_only_rename_of_non_empty_file_does_not_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+            utf8_only: false,
+        });
+        fs::write(root.join("foo.txt"), b"rename-payload")?;
+        folder.scan()?;
+        let incoming = signed_file(&rw, &[b"Foo.txt"], 14, 1)?;
+        folder.set_remote_live(Some(BTreeSet::from([vec![b"Foo.txt".to_vec()]])));
+        assert!(folder.begin(&incoming)?.is_some());
+        assert!(folder.name_conflict_message().is_none());
         Ok(())
     }
 }
