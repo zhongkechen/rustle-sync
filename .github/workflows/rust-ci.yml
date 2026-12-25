@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: rust-ci-${{ inputs.platform || 'all' }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   rust-compatibility:
     name: E2E / ${{ matrix.os }} / ${{ matrix.target }} → ${{ matrix.peer }}
