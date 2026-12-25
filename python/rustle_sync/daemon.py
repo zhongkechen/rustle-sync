@@ -49,6 +49,10 @@ from .lan import (
     MODE_BOTH, PORT as LAN_PORT, discover, local_ipv4_addresses, local_ipv6_addresses,
     network_snapshot, resolve_bind_interface, resolve_bind_interface6, validate_bind_interface,
 )
+from .native_master_records import (
+    NativeFolderRecord, NativeDeviceFolderRecord, native_folder_id,
+    read_native_inventory, publish_native_record, remove_native_record,
+)
 from .master import (
     MASTER_FOLDER_ID, build_device_info, build_folder_advertisement,
     generate_identity, local_folder_label, peer_id_base32, peer_id_from_base32,
@@ -620,6 +624,9 @@ class Node:
                 log.warning("File notifications are unavailable; using periodic scans: %s", error)
 
     def start(self):
+        # Apply already-visible linked-folder tombstones before opening peer
+        # sessions. This also resumes a pending native publication.
+        self._reconcile_master_state()
         self.threads = [
             Thread(target=self.diagnostics.run, name="rustle-sync-diagnostics", daemon=True),
             Thread(target=self.peer_server.serve_forever, name="rustle-sync-peer", daemon=True),
@@ -1860,7 +1867,8 @@ class Node:
             if config.relay and not config.paused and self.relay_pool is not None and self.relay_pool.endpoints():
                 self.relay_pool.register_all()
             self.rescan(fid)
-            if self.master_folder is not None and (config.name != previous.name or config.path != previous.path):
+            if self.master_folder is not None and (config.name != previous.name or config.path != previous.path
+                                                    or config.selective != previous.selective):
                 self._publish_local_master_records()
                 self.rescan(MASTER_FOLDER_ID)
             return folder
@@ -1875,7 +1883,7 @@ class Node:
                 self.rescan(MASTER_FOLDER_ID)
         return level
 
-    def _add_disconnected_folder(self, key, *, name, hosts=(), searchlan=True, searchdht=None, usetracker=None, relay=None):
+    def _add_disconnected_folder(self, key, *, name, hosts=(), searchlan=True, searchdht=None, usetracker=None, relay=None, native_group=None, native_id=None):
         with self.lock:
             if any(folder.key.share == key.share for folder in self.folders.values()):
                 return None
@@ -1890,7 +1898,7 @@ class Node:
                 searchdht=self.default_use_dht if searchdht is None else bool(searchdht),
                 usetracker=self.default_use_tracker if usetracker is None else bool(usetracker),
                 relay=self.default_use_relay if relay is None else bool(relay),
-                override=key.is_ciphertext_only,
+                override=key.is_ciphertext_only, native_group=native_group, native_id=native_id,
             )
             self.store.put_folder(config)
             folder = Folder(
@@ -1901,6 +1909,106 @@ class Node:
             )
             self.folders[fid] = folder
             return folder
+
+    def _publish_native_master_records(self, master, root, self_b32):
+        if read_bencode_file(root / "identity.dat") is None:
+            return False
+        group = master.key.share.hex()
+        inventory = read_native_inventory(root, self_b32)
+        _, _, legacy = read_master_directory(root)
+        by_share = {}
+        for record, _ in inventory.values():
+            by_share.setdefault(StandardKey(record.secret).share, []).append(record)
+        changed = False
+        for folder in list(self.folders.values()):
+            cfg = folder.config
+            if not cfg.key or folder.key.is_master:
+                continue
+            if cfg.native_group is None and cfg.native_id is None and cfg.path:
+                if (by_share.get(folder.key.share)
+                        or any(peer != self_b32 for peer, _ in legacy.get(folder.key.share.hex(), ()))):
+                    continue
+                try:
+                    ident = native_folder_id(cfg.id)
+                except ValueError:
+                    continue
+                if ident in inventory:
+                    continue
+                cfg = replace(cfg, native_group=group, native_id=ident, native_pending=True)
+                folder.configure(cfg)
+            if cfg.native_group != group or cfg.native_id is None:
+                continue
+            record = inventory.get(cfg.native_id, (None, None))[0]
+            if record is None:
+                if not cfg.native_pending or not cfg.path:
+                    continue
+                record = NativeFolderRecord(cfg.native_id, int(time.time()), cfg.name.encode("utf-8"),
+                                            cfg.key.encode("ascii"), False)
+                create = True
+            else:
+                if record.removed or record.secret != cfg.key.encode("ascii"):
+                    continue
+                create = False
+            old_mode = inventory.get(record.ident, (None, None))[1]
+            mode = (1 if cfg.selective else 2) if cfg.path else (old_mode.mode if old_mode else 2)
+            if not cfg.path and old_mode is None and not cfg.native_pending:
+                continue
+            device = NativeDeviceFolderRecord(record.ident, bool(cfg.path), mode)
+            changed |= publish_native_record(root, self_b32, record, device, create=create)
+            if cfg.native_pending:
+                folder.configure(replace(cfg, native_pending=False))
+        return changed
+
+    def _reconcile_native_master_records(self, master, root, self_b32, removed):
+        if read_bencode_file(root / "identity.dat") is None:
+            return set()
+        inventory = read_native_inventory(root, self_b32)
+        grouped = {}
+        for record, device in inventory.values():
+            key = StandardKey(record.secret)
+            grouped.setdefault(key.share.hex(), []).append((record, device, key))
+        group = master.key.share.hex()
+        for folder in list(self.folders.values()):
+            cfg = folder.config
+            if cfg.native_group != group or cfg.native_id is None:
+                continue
+            record, _ = inventory.get(cfg.native_id, (None, None))
+            if record is None or not record.removed or record.secret != cfg.key.encode("ascii"):
+                continue
+            if len(grouped.get(folder.key.share.hex(), ())) == 1:
+                self._write_legacy_removal(root, self_b32, folder)
+            self._forget_master_shared_folder(folder)
+        for share_hex, records in grouped.items():
+            if len(records) != 1 or share_hex in removed:
+                continue
+            record, device, key = records[0]
+            if record.removed or (device is not None and not device.added):
+                continue
+            if any(f.key.share == key.share for f in self.folders.values()):
+                continue
+            try:
+                name = local_folder_label(record.name.decode("utf-8"))
+            except UnicodeError:
+                name = None
+            name = name or share_hex[:12]
+            mode = device.mode if device is not None else self.default_sync_level
+            cfg = master.config
+            options = dict(name=name, hosts=cfg.hosts, searchlan=cfg.searchlan,
+                           searchdht=cfg.searchdht, usetracker=cfg.usetracker, relay=cfg.relay,
+                           native_group=group, native_id=record.ident)
+            try:
+                target = self.available_folder_path(name, create=True) if mode else None
+            except (ManagementError, OSError, ValueError):
+                target = None
+            if target is not None:
+                try:
+                    self.add_folder(str(target), key, force=False,
+                                    selective=mode == 1 and not key.is_ciphertext_only, **options)
+                    continue
+                except (ManagementError, OSError, ValueError):
+                    pass
+            self._add_disconnected_folder(key, **options)
+        return set(grouped)
 
     def _publish_local_master_records(self):
         with self.lock:
@@ -1936,6 +2044,10 @@ class Node:
         with self.lock:
             if self.master_folder is not master:
                 return changed
+            try:
+                changed |= self._publish_native_master_records(master, root, self_b32)
+            except (OSError, ValueError) as exc:
+                log.debug("Linked group publication skipped: %s", type(exc).__name__)
             for uf in self.folders.values():
                 cfg = uf.config
                 if not cfg.path or not cfg.key or uf.key.is_master:
@@ -1945,6 +2057,8 @@ class Node:
                 if previous and previous.get(b"deleted") == 1:
                     continue
                 ad = build_folder_advertisement(cfg.name, cfg.key)
+                if cfg.native_group == master.key.share.hex() and cfg.native_id is not None:
+                    ad[b"native_id"] = cfg.native_id
                 if write_bencode_atomic(path, ad, ignore_keys=(b"time",)):
                     changed = True
         return changed
@@ -1973,8 +2087,10 @@ class Node:
         return key.share.hex() in self._removed_master_shares(ads)
 
     def _apply_master_removals(self, removed):
+        group = self.master_folder.key.share.hex() if self.master_folder else None
         for folder in list(self.folders.values()):
-            if folder.config.key and folder.key.share.hex() in removed:
+            if (folder.config.key and folder.key.share.hex() in removed
+                    and folder.config.native_group != group):
                 self._forget_master_shared_folder(folder)
 
     def _forget_master_shared_folder(self, folder):
@@ -1989,6 +2105,13 @@ class Node:
                         self.tracker_peers, self.dht_peers):
             mapping.pop(fid, None)
 
+    @staticmethod
+    def _write_legacy_removal(root, peer, folder):
+        path = root / "devices" / peer / "folders" / f"{folder.key.share.hex()}.dat"
+        write_bencode_atomic(path, build_folder_advertisement(
+            folder.config.name, folder.config.key, deleted=True,
+        ), ignore_keys=(b"time",))
+
     def remove_folder_from_master(self, fid):
         with self.lock:
             master = self.master_folder
@@ -1997,13 +2120,25 @@ class Node:
             folder = self.folder(fid)
             if not folder.config.key or folder.key.is_master:
                 raise ManagementError("Only ordinary shares can be removed from My Devices", status=400)
-            # Keep a durable advertisement that wins over stale live records
-            # from devices that were offline when the folder was removed.
-            path = (Path(master.config.path) / "devices" / peer_id_base32(self.peer_id)
-                    / "folders" / f"{folder.key.share.hex()}.dat")
-            write_bencode_atomic(path, build_folder_advertisement(
-                folder.config.name, folder.config.key, deleted=True,
-            ), ignore_keys=(b"time",))
+            root = Path(master.config.path)
+            peer = peer_id_base32(self.peer_id)
+            group = master.key.share.hex()
+            try:
+                inventory = read_native_inventory(root, peer)
+                matching = [r for r, _ in inventory.values()
+                            if StandardKey(r.secret).share == folder.key.share]
+                if folder.config.native_group == group:
+                    if not matching and folder.config.native_pending and folder.config.native_id not in inventory:
+                        pass
+                    elif len(matching) == 1 and matching[0].ident == folder.config.native_id and matching[0].secret == folder.config.key.encode("ascii"):
+                        remove_native_record(root, matching[0])
+                    else:
+                        raise ValueError("Conflicting linked folder mapping")
+                elif matching:
+                    raise ValueError("Ambiguous linked folder mapping")
+            except (OSError, ValueError) as exc:
+                raise ManagementError("Cannot verify the linked folder ID for global removal", status=409) from exc
+            self._write_legacy_removal(root, peer, folder)
             self._forget_master_shared_folder(folder)
             self.rescan(MASTER_FOLDER_ID)
             return {"id": fid, "removed": True}
@@ -2023,19 +2158,22 @@ class Node:
                 if self.master_folder is not master:
                     return
                 self._apply_master_removals(removed)
+                native_shares = self._reconcile_native_master_records(master, root, self_b32, removed)
                 self._publish_local_master_records()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log.debug("Master folder reconciliation skipped: %s", exc)
             return
         for share_hex, entries in folder_ads.items():
-            if share_hex in removed:
+            if share_hex in removed or share_hex in native_shares:
                 continue
             remote_entries = [(dev, rec) for dev, rec in entries if dev != self_b32]
             if not remote_entries:
                 continue
             remote_entries.sort(key=lambda item: int(item[1].get(b"time", 0)), reverse=True)
             _, latest = remote_entries[0]
-            if latest.get(b"deleted"):
+            if latest.get(b"deleted") or b"native_id" in latest:
+                # A native-bound advertisement can arrive before the global
+                # record. Wait for the authoritative ID, never create a second.
                 continue
             try:
                 key = StandardKey(latest[b"secret"])
