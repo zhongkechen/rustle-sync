@@ -3,8 +3,26 @@ name: macOS CI
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'packaging/linux/**'
+      - 'packaging/homebrew/**'
+      - '.github/workflows/container-*.yml'
+      - '.github/workflows/linux-release.yml'
+      - '.github/workflows/crates-io.yml'
+      - '.github/workflows/pypi.yml'
   pull_request:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'packaging/linux/**'
+      - 'packaging/homebrew/**'
+      - '.github/workflows/container-*.yml'
+      - '.github/workflows/linux-release.yml'
+      - '.github/workflows/crates-io.yml'
+      - '.github/workflows/pypi.yml'
   workflow_call:
     inputs:
       dmg_only:
@@ -18,22 +36,110 @@ permissions:
 
 concurrency:
   group: macos-ci-${{ inputs.dmg_only && 'dmg' || 'all' }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
-  python:
-    name: Python
+  # Run Python unit tests, Rust unit tests, and both mixed E2E pairs on a single
+  # macos-15 runner to halve arm64 queue demand and compile Rust only once.
+  verify:
+    name: Test & E2E (macos-15)
     if: ${{ !inputs.dmg_only }}
-    uses: ./.github/workflows/python-ci.yml
-    with:
-      platform: macos
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Check source versions
+        run: python packaging/check_release_version.py
+      - name: Configure OpenSSL on macOS
+        shell: bash
+        run: |
+          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -d "$openssl_dir/lib" ]]; then
+            brew install openssl@3
+            openssl_dir="$(brew --prefix openssl@3)"
+          fi
+          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: macos-ci-debug
+      - name: Install Python package and run implementation suites
+        shell: bash
+        run: |
+          python -m pip install ./python
+          python - <<'PY'
+          import unittest
 
-  rust:
-    name: Rust
-    if: ${{ !inputs.dmg_only }}
-    uses: ./.github/workflows/rust-ci.yml
-    with:
-      platform: macos
+          for start_dir in ("python/tests", "e2e/tests"):
+              suite = unittest.TestLoader().discover(start_dir)
+              if not suite.countTestCases():
+                  raise SystemExit(f"No tests were discovered in {start_dir}")
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.wasSuccessful():
+                  raise SystemExit(1)
+              if result.skipped:
+                  raise SystemExit("CI requires the full suite; see skipped tests above")
+          PY
+      - name: Run Rust implementation tests and build CLI
+        working-directory: rust
+        run: |
+          cargo +stable fmt --check
+          cargo +stable test --locked
+          cargo +stable build --locked
+      - name: Prepare Python wheel environment and browser prerequisites
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
+          python -m venv "$RUNNER_TEMP/rustle-peer"
+          "$RUNNER_TEMP/rustle-peer/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+          node --version
+          browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
+          if [[ -z "$browser" ]]; then
+            echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
+            exit 1
+          fi
+          "$browser" --version
+      - name: E2E / macos-15 / rust → python
+        shell: bash
+        run: |
+          py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+          rs="$PWD/rust/target/debug/rustle-sync"
+          adapter=rustle_adapter:RustleAdapter
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
+            --target-adapter "$adapter" --peer-adapter "$adapter" \
+            --target-command "$rs" --peer-command "$py" \
+            --report-json "$RUNNER_TEMP/e2e-rust-to-python.json"
+      - name: E2E / macos-15 / python → rust
+        shell: bash
+        run: |
+          py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+          rs="$PWD/rust/target/debug/rustle-sync"
+          adapter=rustle_adapter:RustleAdapter
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
+            --target-adapter "$adapter" --peer-adapter "$adapter" \
+            --target-command "$py" --peer-command "$rs" \
+            --report-json "$RUNNER_TEMP/e2e-python-to-rust.json"
+      - name: Verify signed split-replica recovery with D and E keys
+        env:
+          RUSTLE_SYNC_DECRYPT_TEST_COMMAND: rust/target/debug/rustle-sync
+        run: |
+          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_restore_split
+          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_e_requires
+      - name: Add E2E case results to job summary
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          for report in "$RUNNER_TEMP/e2e-rust-to-python.json" "$RUNNER_TEMP/e2e-python-to-rust.json"; do
+            if [[ -f "$report" ]]; then
+              python e2e/reporting.py "$report" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
   dmg:
     name: Build Apple Silicon DMG (arm64)
@@ -54,6 +160,10 @@ jobs:
             openssl_dir="$(brew --prefix openssl@3)"
           fi
           printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: macos-ci-dmg
       - name: Build and verify Apple Silicon DMG
         shell: bash
         run: bash packaging/macos/build-dmg.sh --output-dir "$RUNNER_TEMP/dmg-out"
