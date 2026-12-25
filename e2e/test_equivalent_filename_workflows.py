@@ -76,6 +76,8 @@ class VolumeNameWorkflowTests(DaemonTestCase):
         owner.connect(share["id"], peer)
         case_insensitive, unicode_normalizing = destination_behavior(owner.share)
         if case_insensitive:
+            (owner.share / ".sync").mkdir(exist_ok=True)
+            (owner.share / ".sync" / "IgnoreList").write_bytes(b"# keep\n")
             write(owner, "Readme.md", b"only-one-spelling")
             wait_for("single equivalent name reaches peer", 20, lambda: (
                 (peer.share / "Readme.md").is_file()
@@ -83,6 +85,7 @@ class VolumeNameWorkflowTests(DaemonTestCase):
             ))
             self.assertEqual(listed_names(owner.share) & {b"README.md", b"Readme.md"}, {b"Readme.md"})
             self.assertTrue((owner.share / ".sync").is_dir())
+            self.assertEqual((owner.share / ".sync" / "IgnoreList").read_bytes(), b"# keep\n")
             return
         write(owner, "README.md", b"upper-bytes")
         write(owner, "Readme.md", b"mixed-bytes")

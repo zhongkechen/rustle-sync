@@ -469,9 +469,11 @@ class Folder:
         existing = self._equivalent_live(disk_path, live_paths, volume) or actual
         remote_live = self.remote_live
         remote_existing_live = remote_live is None or any(
-            path == existing or (
-                len(path) == len(existing)
-                and all(volume.equivalent(left, right) for left, right in zip(path, existing))
+            path != disk_path and (
+                path == existing or (
+                    len(path) == len(existing)
+                    and all(volume.equivalent(left, right) for left, right in zip(path, existing))
+                )
             )
             for path in remote_live
         )
@@ -1099,7 +1101,7 @@ class Folder:
                 self.commit({wire_p: FileRecord(entry)})
                 return None
             live_paths = self._live_disk_paths(self.records)
-            kind, existing, _ = self._classify_equivalent(
+            kind, existing, actual = self._classify_equivalent(
                 Path(config.path), disk_p, live_paths, volume, live=True,
             )
             if kind == "conflict":
@@ -1107,14 +1109,17 @@ class Folder:
                 self.error = self.name_conflicts[disk_p]
                 self.commit({wire_p: FileRecord(entry)})
                 return None
-            previous = self.records.get(wire_p)
+            actual_wire = self.wire_path(actual) if kind == "rename" and actual is not None else wire_p
+            previous = self.records.get(actual_wire) or self.records.get(wire_p)
             root = Path(config.path)
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
                 remove_marker(root, disk_p, *self.marker_tags)
             expected = disk_stamp(target)
-            if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
-                return None
+            expected_present = (self.present or {}).get(actual_wire)
+            if self.key.signer is not None and expected != expected_present:
+                if not (kind == "rename" and expected is None):
+                    return None
             is_reg_or_link = target.is_symlink() or target.is_file()
             imported = self.partials.get(wire_p)
             baseline = imported.baseline if imported is not None else None
@@ -1321,7 +1326,7 @@ class Folder:
                     self.commit({wire_p: FileRecord(entry)})
                     return True
                 self.name_conflicts.pop(disk_p, None)
-                self.error = next(iter(self.name_conflicts.values()), None)
+                self.error = next(iter(self.name_conflicts.values()), "")
                 self.commit({wire_p: FileRecord(entry)})
                 return True
             if entry_type == 3 and logical[b"state"] == 1 and not safe_share_symlink(
@@ -1337,24 +1342,24 @@ class Folder:
                 self.error = self.name_conflicts[disk_p]
                 self.commit({wire_p: FileRecord(entry)})
                 return True
-            if kind == "rename" and actual is not None:
-                destination(root, actual).rename(destination(root, disk_p))
+            actual_wire = self.wire_path(actual) if kind == "rename" and actual is not None else wire_p
+            observed_previous = self.records.get(actual_wire) or previous
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
                 remove_marker(root, disk_p, *self.marker_tags)
             expected = disk_stamp(target)
-            if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
-                if kind != "rename":
+            expected_present = (self.present or {}).get(actual_wire)
+            if self.key.signer is not None and expected != expected_present:
+                if not (kind == "rename" and expected is None):
                     return False
-                self.present = {**(self.present or {}), wire_p: expected}
             is_reg_or_link = target.is_symlink() or target.is_file()
             imported = self.partials.get(wire_p)
             baseline = imported.baseline if imported is not None else None
             if baseline is not None and expected != baseline:
                 return False
             if expected == () or self.key.signer is None and not config.override and expected is not None and (
-                previous is None and is_reg_or_link and baseline is None
-                or previous is not None and previous.stamp != expected
+                observed_previous is None and is_reg_or_link and baseline is None
+                or observed_previous is not None and observed_previous.stamp != expected
             ):
                 return False
             if logical[b"state"] == 1 and entry_type == 1 and not self.wanted(config, disk_p):
@@ -1381,6 +1386,8 @@ class Folder:
                     or (entry_type == 2 and (out_is_reg or out_is_link))
                 )
                 if not change_type:
+                    if kind == "rename" and actual is not None and entry_type != 2:
+                        destination(root, actual).rename(destination(root, disk_p))
                     yield
                     return
                 backup = out.with_name(f".rustle-sync-{secrets.token_hex(12)}.previous")
@@ -1423,6 +1430,8 @@ class Folder:
                 try:
                     apply_metadata(directory, perm=manifest_mode(logical), mtime=directory_mtime(logical),
                                    is_dir=True, owner=owner, expected_identity=None if created else expected[:2])
+                    if kind == "rename" and actual is not None:
+                        destination(root, actual).rename(destination(root, disk_p))
                 except BaseException:
                     if created:
                         directory.rmdir()
@@ -1452,6 +1461,8 @@ class Folder:
             if stamp is None:
                 self.present.pop(wire_p, None)
             else:
+                if kind == "rename" and actual is not None and actual_wire != wire_p:
+                    self.present.pop(actual_wire, None)
                 self.present[wire_p] = stamp
         diagnostic = getattr(self.store, "diagnostic_event", None)
         if diagnostic is not None and not config.service and entry_type == 1 and not self.key.is_ciphertext_only:

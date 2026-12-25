@@ -198,7 +198,32 @@ class VolumeNameTests(unittest.TestCase):
             self.assertTrue(restarted.apply(deleted, lambda *args: None))
             self.assertEqual(restarted.records[(bad_name,)].entry[b"main"][b"state"], 2)
             self.assertNotIn((bad_name,), restarted.name_conflicts)
-            self.assertIsNone(restarted.error)
+            self.assertFalse(restarted.error)
+
+    def test_remote_case_only_rename_of_non_empty_file_converges(self):
+        from rustle_sync.filesystem import install_chunks
+        from rustle_sync.publish import metadata
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            root, folder, *_ = self.make_folder(work, volume=CASE_INSENSITIVE)
+            (root / "foo.txt").write_bytes(b"rename-payload")
+            folder.scan()
+            incoming, data = self.signed(folder, b"Foo.txt", b"rename-payload")
+            info = metadata(data)
+            folder.set_remote_live([(b"Foo.txt",)])
+            snapshot = folder.can_download(incoming, snapshot=True)
+            self.assertIsNotNone(snapshot)
+            self.assertFalse(folder.error)
+
+            def fetch(dest_root, check_install):
+                install_chunks(dest_root, (b"Foo.txt",), (data,), before_replace=check_install)
+                return info
+
+            self.assertTrue(folder.apply(incoming, fetch))
+            self.assertFalse(folder.error)
+            self.assertEqual((root / "Foo.txt").read_bytes(), b"rename-payload")
+            listed = {os.fsencode(entry.name) for entry in os.scandir(root)}
+            self.assertEqual(listed & {b"foo.txt", b"Foo.txt"}, {b"Foo.txt"})
 
     def signed(self, folder, name, data):
         from rustle_sync.codec import encode, sha

@@ -1694,6 +1694,7 @@ impl Folder {
         }
         self.remove_owned_marker(&disk_path)?;
         let mut rename_from = None;
+        let mut rename_existing = None;
         let mut conflict = None;
         let lookup_name = disk_path.last().cloned();
         let parent_dir = volume::parent_directory(&self.root, &disk_path);
@@ -1710,30 +1711,34 @@ impl Folder {
                         .flatten()
                         .is_some_and(|path| path == existing)
                 });
-                let remote_existing_live =
-                    self.remote_live
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_none_or(|live| {
-                            live.iter().any(|path| {
-                                path == &existing
+                let remote_existing_live = {
+                    let remote_live = self.remote_live.lock().unwrap();
+                    remote_live.as_ref().is_none_or(|live| {
+                        live.iter().any(|path| {
+                            path != &disk_path
+                                && (path == &existing
                                     || path.len() == existing.len()
                                         && path
                                             .iter()
                                             .zip(existing.iter())
-                                            .all(|(left, right)| volume.equivalent(left, right))
-                            })
-                        });
+                                            .all(|(left, right)| volume.equivalent(left, right)))
+                        })
+                    })
+                };
                 if logical.num("state")? == 1 && local_existing_live && remote_existing_live {
                     conflict = Some(volume::conflict_message(&disk_path, &existing));
                 } else if logical.num("state")? == 1
                     && !volume.normalization_only(actual_name, wanted)
                 {
                     rename_from = Some(actual_name.clone());
+                    rename_existing = Some(existing);
                 }
             }
         }
+        let expected_record = rename_existing
+            .as_ref()
+            .and_then(|existing| index.entries.get(&self.key.wire_path(existing)))
+            .or(previous);
         let (status, previous_matches) = match self.parent(&disk_path, false) {
             Ok((parent, name)) => {
                 let status_name = actual.as_deref().unwrap_or(name);
@@ -1742,7 +1747,7 @@ impl Folder {
                 } else {
                     parent.status(status_name)?
                 };
-                let matches = match (previous, status.as_ref()) {
+                let matches = match (expected_record, status.as_ref()) {
                     (Some(record), Some(status)) => {
                         self.matches_observation(record, &parent, status_name, status)?
                     }
@@ -1764,7 +1769,7 @@ impl Folder {
                 return Ok(None);
             }
         }
-        let matches_expected = if previous.and_then(|record| record.stamp).is_some() {
+        let matches_expected = if expected_record.and_then(|record| record.stamp).is_some() {
             previous_matches
         } else {
             initial == baseline
@@ -2148,7 +2153,7 @@ impl Folder {
     fn apply_without_data_tracked(
         &self,
         index: &mut Index,
-        plan: ApplyPlan,
+        mut plan: ApplyPlan,
         refresh_placeholders: bool,
     ) -> Result<bool> {
         let deleted = plan.logical.num("state")? == 2;
@@ -2171,6 +2176,14 @@ impl Folder {
                 &parent.0,
                 OsStr::from_bytes(name),
             )?;
+            if let Some(after) = parent.status(name)?.as_ref().map(stamp) {
+                if plan
+                    .initial
+                    .is_some_and(|before| before.same_file_content(after))
+                {
+                    plan.initial = Some(after);
+                }
+            }
         } else {
             self.clear_conflict(&plan.disk_path);
         }
@@ -4164,6 +4177,34 @@ mod volume_name_tests {
                 .num("state")?,
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_case_only_rename_of_non_empty_file_does_not_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let rw = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            ShareKey::parse(&rw.text)?,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?
+        .with_volume_behavior(VolumeBehavior {
+            case_insensitive: true,
+            unicode_normalizing: false,
+            utf8_only: false,
+        });
+        fs::write(root.join("foo.txt"), b"rename-payload")?;
+        folder.scan()?;
+        let incoming = signed_file(&rw, &[b"Foo.txt"], 14, 1)?;
+        folder.set_remote_live(Some(BTreeSet::from([vec![b"Foo.txt".to_vec()]])));
+        assert!(folder.begin(&incoming)?.is_some());
+        assert!(folder.name_conflict_message().is_none());
         Ok(())
     }
 }
