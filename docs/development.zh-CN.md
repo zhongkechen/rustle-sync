@@ -124,7 +124,7 @@ python3 -m unittest discover -s e2e/tests -v
 
 普通共享的出站连接保持正常轮询，直到经过认证且无变化的协调持续至少六秒，随后对同一联系地址的空闲间隔逐步延长至 6 秒、12 秒。连续发布中的单次无变化快照不足以进入退避。索引、选择、配置或对端状态通知变化，以及非空闲协调，都会重置安静期；失败重试仍独立处理。持续的入站会话保留自适应轮询，每隔至多 500 毫秒检查本地版本及通知提示。没有打开的隧道且远端未发送通知时，纯远端变化仍需等待下一次有界轮询（最多 12 秒加上调度与传输延迟）。近期经过认证的直连观察在空闲期间仍有效，防止误切换到中继；该路由宽限期与对端列表原有的五秒近期联系窗口分离，空闲对端在认证轮询间隙可能显示离线。共享测试测量 25 秒内完成的直连和出站中继隧道，并验证实际文件同步；保留原有中继升级为直连回归测试。高级共享和内部服务共享保持原轮询策略。
 
-IPv6 回环 LAN 用例以两种启动顺序使用全新对端，要求观察到经过认证且在线的 IPv6 TCP 对端及完全一致的文件内容，不使用已知对端地址、DHT、Tracker 或 Relay。两种实现均尝试组播；仅当显式选择回环接口时，无论组播发送成功与否，也尝试向 `::1` 单播。发送成功不代表组播已送达，复用端口的单播套接字也可能只有一个监听者收到报文；任一对端均可发起经过认证的双向会话。详细日志区分路径不可用与操作系统已接受发送，不据此宣称报文已送达或实现双向发现。
+IPv6 回环 LAN 用例以两种启动顺序使用全新对端，要求观察到经过认证且在线的 IPv6 TCP 对端及完全一致的文件内容，不使用已知对端地址、DHT、Tracker 或 Relay。监听地址与 LAN 发现均绑定 `::1`，因此 IPv4 公告不能提供对端地址。两种实现均尝试组播；仅当显式选择回环接口时，无论组播发送成功与否，也尝试向 `::1` 单播。发送成功不代表组播已送达，复用端口的单播套接字也可能只有一个监听者收到报文；任一对端均可发起经过认证的双向会话。详细日志分别报告组播加入或发送结果与回环单播回退，不据此宣称报文已送达或实现双向发现。用例将发现目的地址、IPv6 对端地址、连接方向和文件结果分开记录。对照运行保持相同的 `::1` 监听与共享设置，但把 LAN 发现绑定到 `127.0.0.1`，从而关闭 IPv6 LAN 套接字；该对照不得传输文件或建立经过认证的对端。Python 在 TCP 会话完成认证后立即记录出站对端，与入站会话及 Rust 对端列表一致，因此传输完成后即可同时看到该 IPv6 联系人。
 
 对于由新鲜 LAN 公告触发的普通 A/B 共享出站 TCP 连接，远端 Peer ID 首字节的高四位为 0–1 时选择 SRP，为 2–15 时选择 TLS 1.2 DHE-PSK AES-GCM。选择与本地 ID 无关；同步前核对隧道远端 ID 与公告一致，认证失败不改用 SRP 重试 TCP。没有 LAN ID 的已知地址、仅 Tracker/DHT 发现的对端、其他共享类型、高级共享证书 TLS、uTP 与 Relay 保留原分流。`test_outbound_lan_selects_handshake_from_remote_peer_id` 使用只发送 LAN 公告的被动监听夹具，覆盖边界、两种 PSK 套件、保留的旧本地 ID、错误凭据和远端 ID 不一致，验证守护进程主动建立的连接上签名文件的完整内容。
 
@@ -354,16 +354,25 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 首次上传前，为 `rustle-sync` 添加 [PyPI Pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。填写所有者 `zhongkechen`、仓库 `rustle-sync`、工作流 `pypi.yml`、环境 `pypi`。如果项目已存在且由你管理，请在该 PyPI 项目设置中添加发布者。无需在 GitHub 保存 PyPI Token。建议先建立 GitHub 的 `pypi` 环境，若仓库套餐支持，可设置审批人。
 
-所有 GitHub Release 统一使用 SemVer 标签：`vX.Y.Z`、`vX.Y.Z-alpha.N`、`vX.Y.Z-beta.N` 或 `vX.Y.Z-rc.N`。`rust/Cargo.toml` 中去掉开头的 `v`，`python/pyproject.toml` 和 `python/rustle_sync/__init__.py` 则使用对应的 PEP 440 版本（例如 `v0.5.0-alpha.1` 分别对应 `0.5.0-alpha.1` 和 `0.5.0a1`）。Beta 映射为 `bN`，候选版映射为 `rcN`。稳定版不得标记为预发布，alpha、beta 和 rc 必须标记为预发布。
+所有 GitHub Release 统一使用 SemVer 标签：`vX.Y.Z`、`vX.Y.Z-alpha.N`、`vX.Y.Z-beta.N` 或 `vX.Y.Z-rc.N`。`rust/Cargo.toml` 中去掉开头的 `v`，`python/pyproject.toml` 和 `python/rustle_sync/__init__.py` 则使用对应的 PEP 440 版本（例如 `v0.5.0-alpha.2` 分别对应 `0.5.0-alpha.2` 和 `0.5.0a2`）。Beta 映射为 `bN`，候选版映射为 `rcN`。稳定版不得标记为预发布，alpha、beta 和 rc 必须标记为预发布。
 
-公共发布检查会校验这三处源码版本、标签、ref 和 GitHub 预发布标志，然后针对同一发布提交运行现有 Python 与 Rust CI，包括 Rust 格式检查及混合实现端到端测试。任何检查失败都会阻止发布任务；若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。
+公共发布检查会校验这三处源码版本、标签、ref 和 GitHub 预发布标志，然后针对同一发布提交运行现有 Python 与 Rust CI，包括 Rust 格式检查及混合实现端到端测试。各发布工作流明确选择目标平台：
+
+| 发布渠道 | 必须通过的发布检查 |
+| --- | --- |
+| Linux 独立二进制包 | Linux Rust CI，以及 x86_64 和 ARM64 原生打包和冒烟测试 |
+| PyPI 和 crates.io | Linux Python 与 Rust CI，以及包检查或 crate 预发布检查 |
+| GHCR Python 和 Rust 镜像 | Linux Python 与 Rust CI，以及 amd64 和 arm64 原生镜像冒烟测试 |
+| macOS Apple Silicon DMG | macOS Python 实现测试和两个 Rust/Python 混合端到端测试组合（含 Rust 单测），以及 DMG 构建和验证 |
+
+常规 push 和 PR CI 仍运行完整的 Linux 和 macOS 矩阵。检查失败仅阻止依赖该检查的发布渠道；macOS 排队或测试失败不会阻止 Linux 安装包和软件包仓库的发布。若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。发布工作流按标签对应的源码运行，master 上的修改不会追溯改变已有标签的工作流。
 
 | 渠道 | 稳定版 | 预发布版 |
 | --- | --- | --- |
 | PyPI | 发布 | 发布（使用 `pip install --pre rustle-sync` 或指定版本安装） |
 | crates.io | 发布 | 发布（需显式选择预发布版本） |
 | GHCR | 发布带 SemVer 标签的 Python 和 Rust 镜像 | 发布带 SemVer 标签的 Python 和 Rust 镜像 |
-| GitHub Release | 附加经过验证的 macOS Apple Silicon DMG 和校验文件 | 附加经过验证的 macOS Apple Silicon DMG 和校验文件 |
+| GitHub Release | 附加经过验证的 Linux 二进制包、Apple Silicon DMG 和校验文件 | 附加经过验证的 Linux 二进制包、Apple Silicon DMG 和校验文件 |
 
 Alpha 阶段仍以 Linux 上的 Rust 部署为重点；预发布安装包不代表稳定版本兼容承诺。已有的 GHCR master 镜像构建不受发布检查影响。
 
@@ -371,10 +380,10 @@ Alpha 阶段仍以 Linux 上的 Rust 部署为重点；预发布安装包不代�
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.5.0-alpha.1 --ref refs/tags/v0.5.0-alpha.1 --prerelease true
+python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/v0.5.0-alpha.2 --prerelease true
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
-安装包预检时，在 **Actions → PyPI → Run workflow** 选择目标分支（完整 CI、构建包、Twine 严格检查、不上传），在 **Actions → Publish to crates.io → Run workflow** 选择目标分支（完整 CI，仅执行 `cargo publish --locked --registry crates-io --dry-run`）。两个工作流的手动运行及普通推送均不会发包。修改发布工作流或版本元数据的 PR 也会检查安装包但不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。原有 PyPI Trusted Publisher 与 crates.io Token 配置不变。注意容器工作流在 master 手动运行并非安装包预检，仍会发布 master 镜像。
+安装包预检时，在 **Actions → PyPI → Run workflow** 选择目标分支（Linux 发布 CI、构建包、Twine 严格检查、不上传），在 **Actions → Publish to crates.io → Run workflow** 选择目标分支（Linux 发布 CI，仅执行 `cargo publish --locked --registry crates-io --dry-run`）。两个工作流的手动运行及普通推送均不会发包。修改发布工作流或版本元数据的 PR 也会检查安装包但不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。原有 PyPI Trusted Publisher 与 crates.io Token 配置不变。注意容器工作流在 master 手动运行并非安装包预检，仍会发布 master 镜像。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

@@ -252,13 +252,13 @@ impl Session {
         self.rates.download.record(size);
         self.rates
             .download
-            .wait(size, || self.check_active().is_ok())
+            .wait(size, || self.check_peer_authorized().is_ok())
     }
 
     /// Guard the local durable portion only, never while waiting for a peer.
     pub(crate) fn download_commit(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
         let guard = self.rates.download_commit(&self.paused)?;
-        self.check_active()?;
+        self.check_peer_authorized()?;
         Ok(guard)
     }
 
@@ -266,7 +266,7 @@ impl Session {
         for part in data.chunks(self.rates.upload.chunk_size(MAX_RECORD)) {
             self.rates
                 .upload
-                .wait(part.len(), || self.check_active().is_ok())?;
+                .wait(part.len(), || self.check_peer_authorized().is_ok())?;
             self.send(channel, part)?;
         }
         Ok(())
@@ -277,6 +277,17 @@ impl Session {
             self.folder.running() && !self.paused.load(Ordering::Acquire),
             "folder is unavailable"
         );
+        if let Some(advanced) = &self.folder.key.advanced {
+            ensure!(
+                advanced.active(&advanced.identity.user),
+                "local advanced membership is revoked"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_peer_authorized(&self) -> Result<()> {
+        self.check_active()?;
         if let Some(advanced) = &self.folder.key.advanced {
             ensure!(
                 self.tunnel
@@ -740,10 +751,17 @@ impl Session {
                         .context("not an advanced share")?;
                     let ids = message.field("list")?.list()?;
                     ensure!(ids.len() <= 4096, "too many requested ACL records");
-                    dict([
-                        ("m", bytes(b"acl_entries")),
-                        ("list", Value::List(key.entries(ids)?)),
-                    ])
+                    let records = key.entries(ids)?;
+                    ensure!(
+                        encode(&dict([
+                            ("m", bytes(b"acl_entries")),
+                            ("list", Value::List(records.clone())),
+                        ]))
+                        .len()
+                            <= MAX_RECORD,
+                        "advanced ACL exceeds the wire record limit"
+                    );
+                    dict([("m", bytes(b"acl_entries")), ("list", Value::List(records))])
                 }
                 b"acl_entries" => {
                     self.folder
@@ -751,6 +769,7 @@ impl Session {
                     dict([("m", bytes(b"acl_entries_accepted"))])
                 }
                 b"get_nodes" => {
+                    self.check_peer_authorized()?;
                     let paths = message.field("paths")?.list()?;
                     ensure!(
                         !paths.is_empty() && paths.len() <= MAX_QUERY_PATHS,
@@ -792,6 +811,7 @@ impl Session {
                     dict([("m", bytes(b"nodes")), ("nodes", Value::Dict(nodes))])
                 }
                 b"get_files" | b"get_files_next" => {
+                    self.check_peer_authorized()?;
                     if kind == b"get_files" {
                         #[cfg(test)]
                         {
@@ -832,6 +852,7 @@ impl Session {
                     ])
                 }
                 b"get_have_pieces" => {
+                    self.check_peer_authorized()?;
                     let tree = state
                         .tree
                         .as_ref()
@@ -896,11 +917,15 @@ impl Session {
         let folder = Arc::clone(&self.folder);
         let priority = folder.preferences().transferpriority;
         let mut sorted = Vec::new();
+        let mut remote_live = BTreeSet::new();
         for entry in entries {
             let logical = folder.key.logical(entry.field("main")?)?;
             let path = read_path(logical.field("path")?)?;
             let kind = logical.num("type")?;
             let state = logical.num("state")?;
+            if state == 1 {
+                remote_live.insert(path.clone());
+            }
             let order = if state == 2 {
                 (if kind == 5 { 3 } else { 4 }, -(path.len() as i32))
             } else if kind == 2 {
@@ -923,12 +948,13 @@ impl Session {
             );
             sorted.push((order, path, entry, logical));
         }
+        folder.set_remote_live(Some(remote_live));
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let split = sorted.partition_point(|(order, ..)| order.0 == 0);
         let rest = sorted.split_off(split);
         let mut directories = Vec::new();
         for (_, path, entry, logical) in sorted {
-            self.check_active()?;
+            self.check_peer_authorized()?;
             match folder.apply_without_data_deferred(&entry) {
                 Ok(()) => {
                     if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
@@ -945,7 +971,7 @@ impl Session {
         }
         let mut unselected_handled = vec![false; rest.len()];
         if folder.preferences().selective {
-            self.check_active()?;
+            self.check_peer_authorized()?;
             let candidates: Vec<(usize, &Value)> = rest
                 .iter()
                 .enumerate()
@@ -967,7 +993,7 @@ impl Session {
         let mut pending = rest.into_iter();
         let mut handled = unselected_handled.into_iter();
         while !pending.as_slice().is_empty() {
-            self.check_active()?;
+            self.check_peer_authorized()?;
             if !self.strict && matches!(pending.as_slice().first(), Some(((4, _, _), ..))) {
                 let consumed = folder.apply_absent_tombstones(
                     pending.as_slice().iter().map(|(_, _, entry, _)| entry),
@@ -1056,6 +1082,7 @@ impl Session {
                 self.file_error(error)?;
             }
         }
+        folder.set_remote_live(None);
         Ok(())
     }
 
@@ -1373,36 +1400,93 @@ impl Session {
             )?;
             self.expect(channel, b"acl_entries_accepted")?;
         } else {
-            let mut missing = remote
+            let missing = remote
                 .iter()
                 .filter(|(id, hash)| local.get(*id) != Some(*hash))
                 .map(|(id, hash)| (id.clone(), *hash))
                 .collect::<BTreeMap<_, _>>();
-            let retained = remote
-                .keys()
-                .filter(|id| !missing.contains_key(*id))
-                .map(bytes)
-                .collect::<Vec<_>>();
-            let mut entries = key.entries(&retained)?;
-            if !missing.is_empty() {
-                let ids = missing.keys().map(bytes).collect();
+            let mut fetched = BTreeMap::new();
+            let ids: Vec<_> = missing.keys().cloned().collect();
+            for batch in ids.chunks(32) {
+                let request = batch.iter().map(bytes).collect();
                 self.tunnel.message(
                     channel,
-                    &dict([("m", bytes(b"get_acl_entries")), ("list", Value::List(ids))]),
+                    &dict([
+                        ("m", bytes(b"get_acl_entries")),
+                        ("list", Value::List(request)),
+                    ]),
                 )?;
                 let response = self.expect(channel, b"acl_entries")?;
-                for entry in response.field("list")?.list()? {
+                let list = response.field("list")?.list()?;
+                ensure!(
+                    list.len() == batch.len(),
+                    "peer omitted requested ACL entries"
+                );
+                for (id, entry) in batch.iter().zip(list) {
                     ensure!(
-                        missing.remove(&entry_id(entry)?) == Some(entry_digest(entry)?),
+                        entry_id(entry)? == *id && missing.get(id) == Some(&entry_digest(entry)?),
                         "ACL entry differs from its advertised digest"
                     );
-                    entries.push(entry.clone());
+                    fetched.insert(id.clone(), entry.clone());
                 }
-                ensure!(missing.is_empty(), "peer omitted requested ACL entries");
             }
-            self.folder.accept_acl(&entries, Some(announced))?;
+            let mut merged = Vec::new();
+            let mut push = Vec::new();
+            for (id, remote_hash) in &remote {
+                if let Some(entry) = fetched.get(id) {
+                    if local.get(id) == Some(remote_hash) {
+                        merged.push(key.entries(&[bytes(id)])?.remove(0));
+                        continue;
+                    }
+                    if let Some(local_hash) = local.get(id) {
+                        let local_entry = key.entries(&[bytes(id)])?.remove(0);
+                        let before = local_entry.field("main")?;
+                        let after = entry.field("main")?;
+                        if (after.num("time")?, after.num("otime")?)
+                            > (before.num("time")?, before.num("otime")?)
+                        {
+                            merged.push(entry.clone());
+                        } else if (before.num("time")?, before.num("otime")?)
+                            > (after.num("time")?, after.num("otime")?)
+                        {
+                            push.push(local_entry.clone());
+                            merged.push(local_entry);
+                        } else {
+                            ensure!(
+                                local_hash == remote_hash,
+                                "advanced ACL update is stale or changes the identity of a grant"
+                            );
+                            merged.push(local_entry);
+                        }
+                    } else {
+                        merged.push(entry.clone());
+                    }
+                } else {
+                    merged.push(key.entries(&[bytes(id)])?.remove(0));
+                }
+            }
+            for id in local.keys() {
+                if !remote.contains_key(id) {
+                    let entry = key.entries(&[bytes(id)])?.remove(0);
+                    push.push(entry.clone());
+                    merged.push(entry);
+                }
+            }
+            if !push.is_empty() {
+                self.tunnel.message(
+                    channel,
+                    &dict([("m", bytes(b"acl_entries")), ("list", Value::List(push))]),
+                )?;
+                self.expect(channel, b"acl_entries_accepted")?;
+            }
+            self.folder.accept_acl(&merged, None)?;
         }
-        self.check_active()?;
+        let _ = announced;
+        if !key.active(&key.identity.user) {
+            key.mark_revoked()?;
+            bail!("local advanced membership is revoked");
+        }
+        self.check_peer_authorized()?;
         let expected = key.hash();
         get_root.put("acl_hash", bytes(expected));
         self.tunnel.message(channel, &get_root)?;
@@ -1465,7 +1549,7 @@ impl Session {
         let deadline = Instant::now() + OPERATION_TIMEOUT;
         let mut attempted = true;
         while let Some(window) = windows.next() {
-            self.check_active()?;
+            self.check_peer_authorized()?;
             let paths = window
                 .iter()
                 .map(|entry| entry_path(entry, &self.folder.key))
@@ -1583,7 +1667,7 @@ impl Session {
         }
         let mut best = 0;
         loop {
-            self.check_active()?;
+            self.check_peer_authorized()?;
             let remote = self.snapshot()?;
             let mut confirmed = 0;
             for (entry, path) in window.iter().zip(paths) {

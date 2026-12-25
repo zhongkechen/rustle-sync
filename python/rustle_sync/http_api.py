@@ -178,7 +178,9 @@ def _management_credentials(config):
 
 
 class ManagementServer(ThreadingHTTPServer):
-    max_requests = 16
+    # Match PeerServer and the Rust management connection cap so a handful of
+    # stalled clients cannot occupy every request thread.
+    max_requests = 64
     handshake_timeout = 5
 
     def __init__(self, address, node, config):
@@ -259,7 +261,7 @@ class ManagementServer(ThreadingHTTPServer):
 
 class ManagementHandler(BaseHTTPRequestHandler):
     server_version = "rustle-sync"
-    timeout = 15
+    timeout = 5
 
     @property
     def node(self):
@@ -354,10 +356,29 @@ class ManagementHandler(BaseHTTPRequestHandler):
             raise ManagementError("Request body exceeds the limit", status=413)
         if not length:
             return {}
-        body = json.loads(self.rfile.read(length))
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete request body")
+        body = json.loads(raw)
         if not isinstance(body, dict):
             raise ValueError("Expected a JSON object")
         return body
+
+    def form(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if not 0 <= length <= 65536:
+            raise ManagementError("Request body exceeds the limit", status=413)
+        if not length:
+            return {}
+        kind = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if kind != "application/x-www-form-urlencoded":
+            raise ValueError("Invalid legacy management form")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete request body")
+        return {key: values[-1] for key, values in parse_qs(
+            raw.decode(), keep_blank_values=True, max_num_fields=128,
+        ).items()}
 
     def basic_required(self):
         return self.server.username is not None
@@ -379,6 +400,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
             params = {key: values[-1] for key, values in parse_qs(
                 url.query, keep_blank_values=True, max_num_fields=128,
             ).items()}
+            if url.path == "/gui/" and self.command == "POST":
+                params.update(self.form())
             if url.path in ("/", "/gui"):
                 if self.command != "GET":
                     self.respond(405, {"status": 405, "error": "Unsupported HTTP method"})
@@ -456,6 +479,9 @@ class ManagementHandler(BaseHTTPRequestHandler):
     def add_folder(self, params, *, legacy=False):
         if params.get("origin_id"):
             raise ManagementError("Advanced identity shares are unavailable", status=501)
+        req_type = str(params.get("type", "")).strip()
+        if flag(params.get("master", False)) or req_type in ("M", "m", "master"):
+            raise ManagementError("add identity keys through the master endpoint", status=400)
         encrypted = flag(params.get("encrypted", False))
         raw_secret = params.get("secret", "").strip()
         raw_link = params.get("link") or (raw_secret if raw_secret.startswith(("http://", "https://")) else "")
@@ -475,6 +501,8 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 raise ValueError("Expected an encrypted D, E, or F share key when encrypted=true")
         else:
             key = self._generate_key(params)
+        if key.is_master:
+            raise ManagementError("add identity keys through the master endpoint", status=400)
         # Parse before registration: paused/discovery flags and validation must
         # be effective before the daemon can advertise or reconcile the share.
         settings = self.pref_updates(params, legacy=legacy)
@@ -1196,7 +1224,12 @@ class ManagementHandler(BaseHTTPRequestHandler):
         if len(path) == 2:
             fid, resource = path
             if resource == "invites" and self.command == "POST":
-                return service.invite(fid, params["ttl"]) if "ttl" in params else service.invite(fid)
+                kwargs = {}
+                if "ttl" in params:
+                    kwargs["ttl"] = params["ttl"]
+                if "max_uses" in params:
+                    kwargs["max_uses"] = params["max_uses"]
+                return service.invite(fid, **kwargs)
             if resource == "invites" and self.command == "GET":
                 return service.invites(fid)
             if resource == "requests" and self.command == "GET":

@@ -604,7 +604,12 @@ protocol.
   entries. `invite_ids` maps the same wire routing IDs to separate random
   20-byte handles for the management API. Entries from development builds that
   recorded an expiry but no management handle are inactive and must be
-  reissued; the invitation link and wire identifier formats do not change. Revocation removes all three records without changing ACLs or
+  reissued; the invitation link and wire identifier formats do not change.
+  Optional `invite_uses` maps the same invitation IDs to the remaining
+  integer use count. A missing entry means the invitation is unlimited until
+  expiry. A zero remaining count stops new applicants while existing requests
+  for that invitation can still complete. Revocation removes the invitation,
+  expiry, management ID and remaining-use records without changing ACLs or
   membership records.
 - Owners index `invites` by SHA-1 of the raw invitation secret and `members`
   by Keccak-256 of the bencoded public-key dictionary. Each member has a

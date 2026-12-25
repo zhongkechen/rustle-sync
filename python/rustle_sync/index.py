@@ -33,6 +33,7 @@ from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
 from .store import FileRecord
 from .streams import StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr
 from .tree import Tree, is_sync_path, newer
+from .volume import CASE_SENSITIVE, actual_name, conflict_message, detect_volume
 
 
 log = logging.getLogger(__name__)
@@ -80,7 +81,7 @@ def disk_stamp(path):
     return ()
 
 
-def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None, legacy_placeholders=False, markers=None):
+def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None, legacy_placeholders=False, markers=None, volume=CASE_SENSITIVE):
     if not root.is_dir() or root.is_symlink():
         raise OSError("Shared directory is unavailable")
 
@@ -91,7 +92,7 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
             for entry in entries:
                 part = os.fsencode(entry.name)
                 path = (*prefix, part)
-                if not is_sync_path(path):
+                if not is_sync_path(path) or any(volume.reserved_alias(part) for part in path):
                     continue
                 marker = read_marker(root, path)
                 if marker is not None:
@@ -134,6 +135,7 @@ class Folder:
     def __init__(
         self, config, store, peer_id, *,
         ignore_symlinks=False, sync_extended_attributes=True, key=None, posix_fs_acl_mode=0,
+        volume=None,
     ):
         self.config = config
         self.store = store
@@ -177,6 +179,10 @@ class Folder:
         self.lock = RLock()
         self.receive_lock = Lock()
         self.error = ""
+        self._volume_override = volume
+        self._volume = volume
+        self.name_conflicts = {}
+        self.remote_live = None
         self.locked_files = {}
         self.last_sync = 0
         self.peers = {}
@@ -385,6 +391,16 @@ class Folder:
                 self.ignore = None
                 self.streams = StreamRules()
 
+    def volume(self):
+        if self._volume_override is not None:
+            return self._volume_override
+        if self._volume is None and self.config.path:
+            self._volume = detect_volume(self.config.path)
+        return self._volume or CASE_SENSITIVE
+
+    def set_remote_live(self, paths):
+        self.remote_live = None if paths is None else {tuple(path) for path in paths}
+
     def disk_path(self, wire_path):
         if self.key.enc_key is not None:
             return decrypt_path(wire_path, self.key.enc_key)
@@ -402,6 +418,67 @@ class Folder:
 
     def disk_paths(self):
         return {self.disk_path(path) for path in self.records.keys() | self.partials.keys()}
+
+    def _live_disk_paths(self, records):
+        live = []
+        for record in records.values():
+            logical = self.logical_main(record.entry[b"main"])
+            if logical[b"state"] == 1:
+                live.append(tuple(logical[b"path"]))
+        return live
+
+    def _preserve_wire_path(self, disk_path, live_paths, volume):
+        mapped = []
+        for depth, part in enumerate(disk_path):
+            prefix = tuple(mapped)
+            if any(len(path) > depth and path[:depth] == prefix and path[depth] == part for path in live_paths):
+                mapped.append(part)
+                continue
+            preserved = next((
+                path[depth] for path in live_paths
+                if len(path) > depth and path[:depth] == prefix and volume.normalization_only(path[depth], part)
+            ), None)
+            mapped.append(part if preserved is None else preserved)
+        return tuple(mapped)
+
+    def _actual_disk_path(self, root, disk_path, volume):
+        current = root
+        actual = []
+        for part in disk_path:
+            name = actual_name(current, part, volume)
+            if name is None:
+                return None
+            actual.append(name)
+            current = current / os.fsdecode(name)
+        return tuple(actual)
+
+    def _equivalent_live(self, disk_path, live_paths, volume):
+        for candidate in live_paths:
+            if (len(candidate) == len(disk_path) and candidate != disk_path
+                    and all(volume.equivalent(left, right) for left, right in zip(candidate, disk_path))
+                    and any(not volume.normalization_only(left, right) for left, right in zip(candidate, disk_path))):
+                return candidate
+        return None
+
+    def _classify_equivalent(self, root, disk_path, live_paths, volume, *, live=True):
+        actual = self._actual_disk_path(root, disk_path, volume)
+        if actual is None or actual == disk_path:
+            return None, None, actual
+        existing = self._equivalent_live(disk_path, live_paths, volume) or actual
+        remote_live = self.remote_live
+        remote_existing_live = remote_live is None or any(
+            path == existing or (
+                len(path) == len(existing)
+                and all(volume.equivalent(left, right) for left, right in zip(path, existing))
+            )
+            for path in remote_live
+        )
+        local_existing_live = existing in live_paths
+        if live and local_existing_live and remote_existing_live and existing != disk_path:
+            return "conflict", existing, actual
+        if live and not all(volume.normalization_only(left, right) for left, right in zip(actual, disk_path)):
+            return "rename", existing, actual
+        return None, existing, actual
 
     def remember_public(self, public):
         if self.key.verify_public(public):
@@ -498,11 +575,22 @@ class Folder:
             self.ignore = rules
             self.streams = stream_rules
         markers = {}
+        volume = self.volume()
+        self.remote_live = None
         present_disk = observe(
             root, rules, watch,
             ignore_symlinks=True if self.key.is_ciphertext_only else self.ignore_symlinks,
             stream_rules=stream_rules, legacy_placeholders=config.legacy_placeholders, markers=markers,
+            volume=volume,
         )
+        live_paths = self._live_disk_paths(records)
+        observed_disk = present_disk
+        present_disk = {}
+        actual_paths = {}
+        for path, value in observed_disk.items():
+            mapped = self._preserve_wire_path(path, live_paths, volume)
+            present_disk[mapped] = value
+            actual_paths[mapped] = path
         changes = {}
         enc_key = self.key.enc_key
         hash_fn = self.key.hash_fn
@@ -534,7 +622,7 @@ class Folder:
                 info = None
                 if kind == "file" and main.get(b"size", 0):
                     try:
-                        with open_source(root, disk_p) as file:
+                        with open_source(root, actual_paths.get(disk_p, disk_p)) as file:
                             src = FileSource(file, stamp)
                             if enc_key is not None:
                                 info = encrypt_piece_metadata(src.read_at, src.size, piece_length(src.size), enc_key)
@@ -594,11 +682,26 @@ class Folder:
                     continue
                 if not self.visible(disk_p):
                     continue
+                if self.wire_path(disk_p) in self.name_conflicts or disk_p in self.name_conflicts:
+                    continue
                 parent_replaced = any(
                     parent in present_disk and present_disk[parent][0] in ("file", "symlink")
                     for parent in (disk_p[:depth] for depth in range(1, len(disk_p)))
                 )
-                if not parent_replaced and disk_stamp(destination(root, disk_p)) is not None:
+                actual = self._actual_disk_path(root, disk_p, volume)
+                if not parent_replaced and actual is not None:
+                    if actual == disk_p or all(
+                        volume.normalization_only(left, right) for left, right in zip(actual, disk_p)
+                    ):
+                        continue
+                    if (self._equivalent_live(disk_p, live_paths, volume) is not None
+                            and any(
+                                present != disk_p and len(present) == len(disk_p)
+                                and all(volume.equivalent(left, right) for left, right in zip(present, disk_p))
+                                for present in present_disk
+                            )):
+                        continue
+                elif not parent_replaced and disk_stamp(destination(root, disk_p)) is not None and actual is None:
                     continue
                 main = self.local_version(disk_p, None, partials.get(wire_p, previous), deletion=True)
                 wire_main = encrypt_manifest_main(main, enc_key) if enc_key is not None else main
@@ -615,6 +718,8 @@ class Folder:
                     self.notify_sync()
                 self.present = present
                 self.commit(changes)
+                if self.name_conflicts:
+                    self.error = next(iter(self.name_conflicts.values()))
                 if self._placeholders_enabled() or markers:
                     desired = {}
                     if self._placeholders_enabled():
@@ -751,9 +856,11 @@ class Folder:
         if self.config.legacy_placeholders and any(part.endswith(SUFFIX) for part in path):
             return False
         if self.key.is_ciphertext_only:
-            return is_sync_path(path)
+            return is_sync_path(path) and not any(self.volume().reserved_alias(part) for part in path)
         rules = self.ignore
-        return rules is not None and is_sync_path(path) and not rules.excludes(path)
+        volume = self.volume()
+        return (rules is not None and is_sync_path(path) and not rules.excludes(path)
+                and not any(volume.reserved_alias(part) for part in path))
 
     def visible_entry(self, path, entry_type=1):
         if entry_type == 5:
@@ -947,6 +1054,8 @@ class Folder:
         with self.lock:
             if not self.entry_is_authorized(entry):
                 return False
+            if path in self.name_conflicts or disk_p in self.name_conflicts:
+                return False
             cached = self.partials.get(path)
             if (cached is not None and self.entry_is_authorized(cached.entry)
                     and cached.entry[b"sig"] != entry[b"sig"]
@@ -974,6 +1083,15 @@ class Folder:
             config = self.config
             if (config.path is None or config.paused or not self.visible(disk_p)
                     or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
+                return None
+            live_paths = self._live_disk_paths(self.records)
+            kind, existing, _ = self._classify_equivalent(
+                Path(config.path), disk_p, live_paths, self.volume(), live=True,
+            )
+            if kind == "conflict":
+                self.name_conflicts[disk_p] = conflict_message(disk_p, existing)
+                self.error = self.name_conflicts[disk_p]
+                self.commit({wire_p: FileRecord(entry)})
                 return None
             previous = self.records.get(wire_p)
             root = Path(config.path)
@@ -1181,12 +1299,25 @@ class Folder:
                 root, disk_p, logical.get(b"link")
             ):
                 return False
+            live_paths = self._live_disk_paths(self.records)
+            kind, existing, actual = self._classify_equivalent(
+                root, disk_p, live_paths, self.volume(), live=logical[b"state"] == 1,
+            )
+            if kind == "conflict":
+                self.name_conflicts[disk_p] = conflict_message(disk_p, existing)
+                self.error = self.name_conflicts[disk_p]
+                self.commit({wire_p: FileRecord(entry)})
+                return True
+            if kind == "rename" and actual is not None:
+                destination(root, actual).rename(destination(root, disk_p))
             target = destination(root, disk_p)
             if logical[b"state"] == 1:
                 remove_marker(root, disk_p, *self.marker_tags)
             expected = disk_stamp(target)
             if self.key.signer is not None and expected != (self.present or {}).get(wire_p):
-                return False
+                if kind != "rename":
+                    return False
+                self.present = {**(self.present or {}), wire_p: expected}
             is_reg_or_link = target.is_symlink() or target.is_file()
             imported = self.partials.get(wire_p)
             baseline = imported.baseline if imported is not None else None
@@ -1237,11 +1368,18 @@ class Folder:
 
         info = None
         if logical[b"state"] == 2:
-            with check_install(target):
-                if not target.is_symlink() and target.is_dir():
-                    target.rmdir()
-                else:
-                    target.unlink(missing_ok=True)
+            actual = self._actual_disk_path(root, disk_p, self.volume())
+            same_spelling = actual is not None and (
+                actual == disk_p or all(
+                    self.volume().normalization_only(left, right) for left, right in zip(actual, disk_p)
+                )
+            )
+            if same_spelling:
+                with check_install(target):
+                    if not target.is_symlink() and target.is_dir():
+                        target.rmdir()
+                    else:
+                        target.unlink(missing_ok=True)
         elif entry_type == 2:
             owner = resolve_acl(logical, self.posix_fs_acl_mode)
             with check_install(target):

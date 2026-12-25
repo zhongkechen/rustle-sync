@@ -211,7 +211,7 @@ def authenticate(wire, password, *, share=None):
         answer[b"resp"], sha(public + proof + session)
     ):
         raise ValueError("SRP responder proof did not verify")
-    return share, StreamCipher(session[:20], nonce), StreamCipher(session[20:], answer[b"nonce"])
+    return share, StreamCipher(session[:20], nonce), StreamCipher(session[20:], answer[b"nonce"]), session
 
 
 def authenticate_responder(wire, get_password):
@@ -253,7 +253,7 @@ def authenticate_responder(wire, get_password):
         raise ValueError("SRP initiator proof did not verify")
     nonce = secrets.token_bytes(16)
     wire.write(frame({b"nonce": nonce, b"resp": sha(peer_public + proof + session)}))
-    return share, StreamCipher(session[20:], nonce), StreamCipher(session[:20], initiator_nonce)
+    return share, StreamCipher(session[20:], nonce), StreamCipher(session[:20], initiator_nonce), session
 
 
 def read_dictionary(read, *, limit):
@@ -329,11 +329,13 @@ class Tunnel:
         if secure_share is None:
             if isinstance(password, StandardKey):
                 password = password.for_manifest_transport()
-            self.share, self.tx, self.rx = authenticate(wire, password, share=share)
+            self.share, self.tx, self.rx, session = authenticate(wire, password, share=share)
+            self.invite_binding = sha256(session)
             if verbose:
                 print("SRP proof verified", flush=True)
         else:
             self.share, self.tx, self.rx = secure_share, None, None
+            self.invite_binding = None
         self.peer = generate_peer_id() if peer_id is None else peer_id
         self.last_tx = time.monotonic()
         wire_addr = getattr(address, "ipv4_mapped", None) or address
@@ -390,9 +392,11 @@ class Tunnel:
             return key.for_manifest_transport() if isinstance(key, StandardKey) else key
 
         if secure_share is None:
-            tunnel.share, tunnel.tx, tunnel.rx = authenticate_responder(wire, transport_key)
+            tunnel.share, tunnel.tx, tunnel.rx, session = authenticate_responder(wire, transport_key)
+            tunnel.invite_binding = sha256(session)
         else:
             tunnel.share, tunnel.tx, tunnel.rx = secure_share, None, None
+            tunnel.invite_binding = None
         hello = read_dictionary(tunnel.read, limit=4096)
         if hello[b"m"] != b"tunnel_connect" or len(hello[b"p"]) != 20 or hello[b"p"] == peer_id:
             raise ValueError("Invalid tunnel_connect")

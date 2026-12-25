@@ -78,7 +78,7 @@ class EncryptedCryptoAndKeyTests(unittest.TestCase):
                             authenticate_responder, SocketWire(server, timeout=5),
                             lambda share: responder if share == writer.share else None,
                         )
-                        share, _, _ = authenticate(
+                        share, _, _, _ = authenticate(
                             SocketWire(client, timeout=5), initiator,
                             share=writer.share if isinstance(initiator, bytes) else None,
                         )

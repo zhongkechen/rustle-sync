@@ -181,28 +181,28 @@ fn session_secret(secret: BigUint) -> [u8; 40] {
     session
 }
 
-fn read_exact(stream: &mut Stream, data: &mut [u8]) -> io::Result<()> {
+fn read_exact(stream: &mut Stream, data: &mut [u8]) -> Result<()> {
     read_exact_until(stream, data, Instant::now() + IO_TIMEOUT)
 }
 
-fn read_exact_until(stream: &mut Stream, data: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_exact_until(stream: &mut Stream, data: &mut [u8], deadline: Instant) -> Result<()> {
     let mut remaining = data;
     while !remaining.is_empty() {
         let timeout = deadline
             .saturating_duration_since(Instant::now())
             .min(IO_TIMEOUT);
         if timeout.is_zero() {
-            return Err(io::Error::new(
+            return Err(peer_io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "peer read timed out",
-            ));
+            )));
         }
         stream.set_read_timeout(Some(timeout))?;
         match stream.read(remaining) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
             Ok(size) => remaining = &mut remaining[size..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(peer_io(error)),
         }
     }
     Ok(())
@@ -219,7 +219,7 @@ fn read_message(mut read: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Value> 
 }
 
 fn receive_plain(stream: &mut Stream) -> Result<Value> {
-    read_message(|data| read_exact(stream, data).map_err(peer_io))
+    read_message(|data| read_exact(stream, data))
 }
 
 pub(crate) enum Stream {
@@ -237,19 +237,47 @@ impl From<TcpStream> for Stream {
 }
 
 impl Stream {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    // Darwin rejects setsockopt on a fully closed socket with EINVAL,
+    // before a write can report EPIPE. Do not treat arbitrary InvalidInput
+    // as a peer failure: corroborate the OS error with nonblocking EOF.
+    // The one-byte MSG_PEEK never consumes an unread protocol frame.
+    fn socket_option_error(&self, error: io::Error) -> anyhow::Error {
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            use rustix::net::{recv, RecvFlags};
+            let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
+            let mut probe = [0u8; 1];
+            let closed = match self {
+                Self::Tcp(stream) => recv(stream, &mut probe[..], flags),
+                Self::Relayed(stream, _) | Self::Utp(stream, _) => {
+                    recv(stream, &mut probe[..], flags)
+                }
+                Self::Docker(stream) => recv(&stream.socket, &mut probe[..], flags),
+                Self::Tls(stream) => recv(stream.get_ref(), &mut probe[..], flags),
+            };
+            if matches!(closed, Ok((_, 0))) {
+                let context = PeerTransientIo(error.to_string());
+                return anyhow::Error::new(error).context(context);
+            }
+        }
+        peer_io(error)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.set_read_timeout(timeout),
             Self::Docker(stream) => stream.socket.set_read_timeout(timeout),
             Self::Tls(stream) => stream.get_ref().set_read_timeout(timeout),
         }
+        .map_err(|error| self.socket_option_error(error))
     }
 
-    fn prepare(&self) -> io::Result<()> {
+    fn prepare(&self) -> Result<()> {
         match self {
             Self::Tcp(stream) => {
-                stream.set_nodelay(true)?;
+                stream
+                    .set_nodelay(true)
+                    .map_err(|error| self.socket_option_error(error))?;
                 stream.set_write_timeout(Some(IO_TIMEOUT))
             }
             Self::Relayed(stream, _) | Self::Utp(stream, _) => {
@@ -258,6 +286,7 @@ impl Stream {
             Self::Docker(stream) => stream.socket.set_write_timeout(Some(IO_TIMEOUT)),
             Self::Tls(stream) => stream.get_ref().set_write_timeout(Some(IO_TIMEOUT)),
         }
+        .map_err(|error| self.socket_option_error(error))
     }
 
     fn peer_addr(&self) -> io::Result<SocketAddr> {
@@ -295,7 +324,7 @@ impl Stream {
         let Self::Tcp(socket) = self else {
             return Ok(false);
         };
-        socket.set_read_timeout(Some(IO_TIMEOUT))?;
+        self.set_read_timeout(Some(IO_TIMEOUT))?;
         let mut first = [0];
         ensure!(socket.peek(&mut first)? == 1, "peer closed before opening");
         Ok(first[0] == 0x16)
@@ -374,6 +403,12 @@ pub(crate) struct Tunnel {
     pub(crate) local: PeerId,
     pub(crate) remote: PeerId,
     pub(crate) remote_user: Option<[u8; 32]>,
+    invite_binding: Option<[u8; 32]>,
+}
+
+fn invite_session_binding(session: &[u8; 40]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(session).into()
 }
 
 struct CompressionBuffer {
@@ -430,6 +465,11 @@ impl Tunnel {
         }
     }
 
+    pub(crate) fn invite_binding(&self) -> Result<[u8; 32]> {
+        self.invite_binding
+            .context("invitation tunnel binding is unavailable")
+    }
+
     pub(crate) fn connect(
         stream: impl Into<Stream>,
         local: PeerId,
@@ -437,7 +477,7 @@ impl Tunnel {
         credential: Credential,
     ) -> Result<Self> {
         let mut stream = stream.into();
-        stream.prepare().map_err(peer_io)?;
+        stream.prepare()?;
         let relayed = matches!(&stream, Stream::Relayed(..));
         let nonce = random::<16>();
         let mut hello = dict([("nonce", bytes(nonce)), ("share", bytes(share))]);
@@ -494,6 +534,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: Some(invite_session_binding(&session)),
         };
         let mut hello = tunnel.hello(b"tunnel_connect");
         if relayed {
@@ -563,6 +604,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: Some(invite_session_binding(&session)),
         };
         tunnel.receive_hello(b"tunnel_connect")?;
         tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
@@ -642,6 +684,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: None,
         };
         let mut hello = tunnel.hello(b"tunnel_connect");
         hello.put("a", bytes(socket_bytes(destination)));
@@ -670,6 +713,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: None,
+            invite_binding: None,
         };
         tunnel.receive_hello(b"tunnel_connect")?;
         tunnel.send(&frame(&tunnel.hello(b"tunnel_accept"))?)?;
@@ -699,6 +743,7 @@ impl Tunnel {
             local,
             remote: [0; 20],
             remote_user: Some(user),
+            invite_binding: None,
         };
         if incoming {
             tunnel.receive_hello(b"tunnel_connect")?;
@@ -762,7 +807,7 @@ impl Tunnel {
     }
 
     fn read_until(&mut self, data: &mut [u8], deadline: Instant) -> Result<()> {
-        read_exact_until(&mut self.stream, data, deadline).map_err(peer_io)?;
+        read_exact_until(&mut self.stream, data, deadline)?;
         if let Some(rx) = &mut self.rx {
             rx.xor(data);
         }
@@ -862,8 +907,7 @@ impl Tunnel {
             return Ok(true);
         }
         self.stream
-            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
-            .map_err(peer_io)?;
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
         match self.stream.peek() {
             Ok(0) => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
             Ok(_) => Ok(true),
@@ -1106,8 +1150,44 @@ pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
         local,
         remote,
         remote_user: None,
+        invite_binding: None,
     };
     Ok((endpoint(a, [1; 20], [2; 20]), endpoint(b, [2; 20], [1; 20])))
+}
+
+#[test]
+fn invalid_socket_option_is_transient_only_after_confirmed_eof() -> Result<()> {
+    let (socket, mut remote) = UnixStream::pair()?;
+    let stream = Stream::Relayed(socket, "127.0.0.1:1".parse()?);
+    let invalid_option = || io::Error::from_raw_os_error(libc::EINVAL);
+    let live = stream.socket_option_error(invalid_option());
+    assert!(!live.is::<PeerTransientIo>());
+    assert_eq!(
+        live.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    // A bad timeout value is invalid even on a closed socket. A local
+    // validation error has no OS errno and must never acquire peer context.
+    let bad_timeout = stream.set_read_timeout(Some(Duration::ZERO)).unwrap_err();
+    assert!(!bad_timeout.is::<PeerTransientIo>());
+    // An unread byte must not be mistaken for EOF or consumed by the probe.
+    remote.write_all(b"x")?;
+    let pending = stream.socket_option_error(invalid_option());
+    assert!(!pending.is::<PeerTransientIo>());
+    let mut stream = stream;
+    let mut byte = [0];
+    stream.read_exact(&mut byte)?;
+    assert_eq!(byte, [b'x']);
+    drop(remote);
+    let closed = stream.socket_option_error(invalid_option());
+    assert!(closed.is::<PeerTransientIo>());
+    assert_eq!(
+        closed.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    let bad_timeout = stream.set_read_timeout(Some(Duration::ZERO)).unwrap_err();
+    assert!(!bad_timeout.is::<PeerTransientIo>());
+    Ok(())
 }
 
 #[test]

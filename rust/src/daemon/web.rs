@@ -160,7 +160,8 @@ impl Management {
     }
 
     pub(super) fn special(&self, request: Request, node: &Node) -> Option<Request> {
-        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        let url = request.url().to_owned();
+        let path = url.split_once('?').map_or(url.as_str(), |(path, _)| path);
         if !same_origin(
             header_values(&request, "Origin"),
             header(&request, "Host"),
@@ -169,6 +170,18 @@ impl Management {
             reply(request, 403, json!("cross-origin management request"));
             return None;
         }
+        let mut request = request;
+        let gui_fields = if path == "/gui/" {
+            match legacy_fields(&mut request) {
+                Ok(fields) => Some(fields),
+                Err(error) => {
+                    reply(request, 400, json!(error.to_string()));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let asset = match path {
             "/" | "/gui" => {
                 if request.method() == &Method::Get {
@@ -184,10 +197,16 @@ impl Management {
                 }
                 return None;
             }
-            "/gui/" if !query.split('&').any(|field| field.starts_with("action=")) => Some((
-                "text/html; charset=utf-8",
-                &include_bytes!("../../assets/index.html")[..],
-            )),
+            "/gui/"
+                if !gui_fields
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains_key("action")) =>
+            {
+                Some((
+                    "text/html; charset=utf-8",
+                    &include_bytes!("../../assets/index.html")[..],
+                ))
+            }
             "/gui/app.css" => Some((
                 "text/css; charset=utf-8",
                 &include_bytes!("../../assets/app.css")[..],
@@ -237,7 +256,7 @@ impl Management {
             return None;
         }
         if path == "/gui/" {
-            self.legacy(request, node);
+            self.legacy(request, node, gui_fields.unwrap_or_default());
             return None;
         }
         Some(request)
@@ -330,31 +349,12 @@ impl Management {
         Ok(json!({"status": 200, "value": events}))
     }
 
-    fn legacy(&self, mut request: Request, node: &Node) {
+    fn legacy(&self, request: Request, node: &Node, values: BTreeMap<String, String>) {
         if !self.basic(&request) {
             unauthorized(request, true);
             return;
         }
         let result = (|| {
-            let query = request.url().split_once('?').map_or("", |(_, query)| query);
-            let mut values = parameters(query)?;
-            if request.method() == &Method::Post && request.body_length() != Some(0) {
-                let mut body = String::new();
-                request.as_reader().take(65537).read_to_string(&mut body)?;
-                if !body.is_empty() {
-                    ensure!(
-                        body.len() <= 65536
-                            && header(&request, "Content-Type").is_some_and(|kind| {
-                                kind.split(';').next().is_some_and(|name| {
-                                    name.trim()
-                                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                                })
-                            }),
-                        "invalid legacy management form"
-                    );
-                    values.extend(parameters(&body)?);
-                }
-            }
             let cookie = header(&request, "Cookie")
                 .and_then(|header| {
                     header.split(';').find_map(|piece| {
@@ -462,6 +462,29 @@ fn respond(request: Request, status: u16, mime: &str, body: Vec<u8>, headers: &[
         }
     }
     let _ = request.respond(response);
+}
+
+fn legacy_fields(request: &mut Request) -> Result<BTreeMap<String, String>> {
+    let query = request.url().split_once('?').map_or("", |(_, query)| query);
+    let mut values = parameters(query)?;
+    if request.method() == &Method::Post && request.body_length() != Some(0) {
+        let mut body = String::new();
+        request.as_reader().take(65537).read_to_string(&mut body)?;
+        if !body.is_empty() {
+            ensure!(
+                body.len() <= 65536
+                    && header(request, "Content-Type").is_some_and(|kind| {
+                        kind.split(';').next().is_some_and(|name| {
+                            name.trim()
+                                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                        })
+                    }),
+                "invalid legacy management form"
+            );
+            values.extend(parameters(&body)?);
+        }
+    }
+    Ok(values)
 }
 
 pub(super) fn parameters(query: &str) -> Result<BTreeMap<String, String>> {
@@ -1071,6 +1094,16 @@ mod auth_tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn decoded_legacy_parameters_recognize_percent_encoded_actions() {
+        let values = parameters("action=event%73&token=abc").unwrap();
+        assert_eq!(values.get("action").map(String::as_str), Some("events"));
+        let values = parameters("token=abc").unwrap();
+        let mut form = parameters("action=events&timeout=0").unwrap();
+        form.extend(values);
+        assert_eq!(form.get("action").map(String::as_str), Some("events"));
     }
 
     #[test]

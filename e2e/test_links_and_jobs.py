@@ -17,6 +17,9 @@ from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from profiles import requires_version
 
+LINK_URL = "https://links.example.invalid/sharing/open/"
+DISCOVERY_OFF = {"searchlan": False, "searchdht": False, "usetracker": False, "relay": False}
+
 
 JOB_STATE_SEEDING = 7
 
@@ -252,3 +255,36 @@ class LinkAndJobTests(DaemonTestCase):
                 HTTP.open(origin + "/link", timeout=3)
             with caught.exception as error:
                 self.assertEqual(error.code, 404)
+
+    @requires_version("v3", feature="links")
+    def test_folder_link_join_keeps_embedded_and_additional_known_hosts(self):
+        owner = self.start_node("link-owner", command=self.peer_command, link_url=LINK_URL)
+        receiver = self.start_node("link-receiver")
+        extra = ("127.0.0.1", 9)
+        cases = []
+        for field in ("link", "secret"):
+            cases.append((field, None, False))
+            cases.append((field, [], False))
+            cases.append((field, [f"{extra[0]}:{extra[1]}"], True))
+            cases.append((field, [f"{LOOPBACK}:{owner.peer_port}"], False))
+        for index, (field, hosts, expect_extra) in enumerate(cases):
+            with self.subTest(field=field, known_hosts=hosts):
+                source = owner.root / f"share-{index}"
+                source.mkdir()
+                created = owner.control("share_create", path=str(source), name=f"link-{index}",
+                                        version=2, **DISCOVERY_OFF)
+                link = owner.control("share_link", id=created["id"],
+                                     hosts=[f"{LOOPBACK}:{owner.peer_port}"])["link"]
+                dest = receiver.root / f"join-{index}"
+                dest.mkdir()
+                payload = {"path": str(dest), field: link, "force": True, **DISCOVERY_OFF}
+                if hosts is not None:
+                    payload["known_hosts"] = hosts
+                joined = receiver.http("POST", "folders", payload)
+                self.assertIs(joined.get("iswritable"), False)
+                expected = [(LOOPBACK, owner.peer_port)]
+                if expect_extra:
+                    expected.append(extra)
+                actual = [(item["host"], item["port"]) for item in
+                          receiver.http("GET", f"folders/{joined['id']}/knownhosts")["knownhosts"]]
+                self.assertEqual(actual, expected)

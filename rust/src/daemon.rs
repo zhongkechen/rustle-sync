@@ -783,15 +783,31 @@ impl Node {
             !root.starts_with(&self.storage) && !self.storage.starts_with(&root),
             "folder and daemon storage must be separate"
         );
-        let link = input.link.as_deref().map(links::parse_folder).transpose()?;
         ensure!(
-            link.is_none() || input.secret.is_none(),
-            "provide a link or a key"
+            input.master != Some(true),
+            "add identity keys through the master endpoint"
         );
+        let secret = input
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let explicit_link = input
+            .link
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let secret_is_link = secret
+            .is_some_and(|value| value.starts_with("http://") || value.starts_with("https://"));
+        let link_text = explicit_link.or(secret.filter(|_| secret_is_link));
+        if let (Some(link), Some(secret)) = (link_text, secret) {
+            ensure!(secret == link, "provide a link or a key");
+        }
+        let link = link_text.map(links::parse_folder).transpose()?;
         let (key, link_name, link_hosts) = match link {
             Some(link) => (link.key, link.name, link.hosts),
             None => (
-                match input.secret.as_deref().filter(|key| !key.is_empty()) {
+                match secret {
                     Some(secret) => ShareKey::parse(secret)?,
                     None => ShareKey::generate(input.version, input.encrypted)?,
                 },
@@ -874,15 +890,28 @@ impl Node {
             path: root.clone(),
             secret: key.text.clone(),
             name,
-            hosts: if let Some(hosts) = &input.known_hosts {
-                master::known_hosts(hosts)?
-            } else if link_hosts.is_empty() {
-                previous.map(|old| old.hosts.clone()).unwrap_or_default()
-            } else {
-                link_hosts
+            hosts: {
+                let supplied = input
+                    .known_hosts
+                    .as_ref()
+                    .map(master::known_hosts)
+                    .transpose()?;
+                let mut hosts = link_hosts
                     .iter()
                     .map(|text| KnownHost::parse(text))
-                    .collect::<Result<_>>()?
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(supplied) = supplied {
+                    for host in supplied {
+                        if !hosts.iter().any(|existing| existing.id() == host.id()) {
+                            hosts.push(host);
+                        }
+                    }
+                    hosts
+                } else if hosts.is_empty() {
+                    previous.map(|old| old.hosts.clone()).unwrap_or_default()
+                } else {
+                    hosts
+                }
             },
             disconnected: false,
             job: None,
@@ -930,6 +959,7 @@ impl Node {
                 link: None,
                 version: None,
                 encrypted: None,
+                master: None,
                 name: None,
                 selective: share.selective_sync,
                 // Explicit startup configuration intentionally registers existing data.
@@ -1253,6 +1283,11 @@ impl Node {
                                     self.diagnostics
                                         .observe_folder_error(id.into(), Some(error));
                                 }
+                            } else if let Some(message) = folder.name_conflict_message() {
+                                self.diagnostics.observe_folder_error(
+                                    id.into(),
+                                    Some(&anyhow::anyhow!(message)),
+                                );
                             } else if self.diagnostics.folder_error(id)
                                 == json!(crate::folder::RootUnavailable.to_string())
                             {
@@ -1882,6 +1917,7 @@ struct AddFolder {
     known_hosts: Option<Value>,
     version: Option<u8>,
     encrypted: Option<bool>,
+    master: Option<bool>,
     name: Option<String>,
     #[serde(rename = "selectivesync", alias = "selective_sync")]
     selective: Option<bool>,
@@ -3424,10 +3460,29 @@ mod management_io_tests {
             },
         );
         let error = result.err().context("closed peer unexpectedly accepted")?;
-        assert!(error.is::<crate::wire::PeerTransientIo>());
+        assert!(error.is::<crate::wire::PeerTransientIo>(), "{error:#}");
+        let underlying = error
+            .downcast_ref::<io::Error>()
+            .context("closed peer must retain the underlying I/O error")?;
+        // On macOS the kernel may reject setsockopt on a closed socket
+        // before the greeting write. Compare the actual OS error with an
+        // independent, identical socket setup rather than relaxing it.
+        let (mut control, closed) = std::os::unix::net::UnixStream::pair()?;
+        drop(closed);
+        let expected = control
+            .set_write_timeout(Some(crate::wire::IO_TIMEOUT))
+            .and_then(|()| std::io::Write::write_all(&mut control, b"RESSN\0"))
+            .expect_err("control socket has no peer");
+        assert!(
+            expected.kind() == io::ErrorKind::BrokenPipe
+                || (cfg!(target_os = "macos") && expected.raw_os_error() == Some(libc::EINVAL)),
+            "unexpected OS error from control: {expected:?}"
+        );
+        assert_eq!(underlying.kind(), expected.kind(), "{error:#}");
         assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::BrokenPipe
+            underlying.raw_os_error(),
+            expected.raw_os_error(),
+            "{error:#}"
         );
         Ok(())
     }

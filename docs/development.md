@@ -168,13 +168,22 @@ retain their normal polling policy.
 
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
-excludes known hosts, DHT, Tracker and Relay. Both backends attempt group
-multicast and, on explicitly selected loopback only, unicast to `::1` even
-when a multicast send succeeds. A successful send does not prove group
-delivery, and reused unicast sockets may deliver to only one listener;
-either peer can initiate the authenticated bidirectional session. Verbose
-logging distinguishes an unavailable path from a send accepted by the OS,
-without claiming delivery or symmetric discovery.
+excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
+discovery binds `::1`, so an IPv4 announcement cannot supply the peer
+address. Both backends attempt group multicast and, on explicitly selected
+loopback only, unicast to `::1` even when a multicast send succeeds. A
+successful send does not prove group delivery, and reused unicast sockets
+may deliver to only one listener; either peer can initiate the
+authenticated bidirectional session. Verbose logs report the multicast
+join or send result separately from the loopback unicast fallback, without
+claiming delivery or symmetric discovery. The case records the discovery
+destination, IPv6 peer address, connection direction and file result as
+separate observations. A control run keeps the same `::1` listeners and
+share settings but binds LAN discovery to `127.0.0.1`, which disables the
+IPv6 LAN socket; that control must not transfer the file or create an
+authenticated peer. Python records an outgoing peer as soon as the TCP
+session authenticates, matching incoming sessions and the Rust roster, so
+a completed transfer is visible together with the IPv6 contact.
 
 For outbound ordinary A/B TCP connections initiated from
 a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
@@ -611,16 +620,25 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
 
 Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `pypi.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
 
-Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.1` maps to `0.5.0-alpha.1` and `0.5.0a1`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
+Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.2` maps to `0.5.0-alpha.2` and `0.5.0a2`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
 
-The shared release gate checks all three source versions, the tag/ref and the GitHub prerelease flag and runs both existing Python and Rust CI workflows on the exact release commit, including Rust formatting and mixed-implementation E2E tests. A failed check blocks every release publishing job; a release is not rolled back if another distribution job fails after a successful publication.
+The shared release gate checks all three source versions, the tag/ref and the GitHub prerelease flag and runs the existing Python and Rust CI workflows on the exact release commit, including Rust formatting and mixed-implementation E2E tests. Release workflows select the test platform explicitly:
+
+| Distribution | Required release checks |
+| --- | --- |
+| Standalone Linux binaries | Linux Rust CI, native packaging and smoke tests on x86_64 and ARM64 |
+| PyPI and crates.io | Linux Python and Rust CI, plus distribution checks or the crate dry-run |
+| GHCR Python and Rust images | Linux Python and Rust CI, plus native image smoke tests on amd64 and arm64 |
+| macOS Apple Silicon DMG | macOS Python implementation tests and both mixed Rust/Python E2E cells (including Rust tests), plus DMG build and verification |
+
+Regular push and PR CI still run the complete Linux and macOS matrices. A failed check blocks publishing only for channels that depend on it; a macOS runner delay or test failure does not block Linux distributions or package registries. A release is not rolled back if another distribution job fails after a successful publication. Reusable release workflows operate on the tagged source; changes on master do not retroactively replace the workflows for an existing tag.
 
 | Channel | Stable release | Prerelease |
 | --- | --- | --- |
 | PyPI | Publishes to PyPI | Publishes to PyPI (opt in with `pip install --pre rustle-sync` or an exact version) |
 | crates.io | Publishes crate | Publishes prerelease crate (opt in to the prerelease version) |
 | GHCR | Publishes SemVer-tagged Python and Rust images | Publishes SemVer-tagged Python and Rust images |
-| GitHub Release | Attaches verified macOS Apple Silicon DMG and checksum | Attaches verified macOS Apple Silicon DMG and checksum |
+| GitHub Release | Attaches verified Linux binaries and Apple Silicon DMG with checksums | Attaches verified Linux binaries and Apple Silicon DMG with checksums |
 
 Rust on Linux remains the alpha deployment focus; prerelease packages do not imply stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
 
@@ -628,10 +646,10 @@ Before a release, verify the proposed event locally without creating a tag or up
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.5.0-alpha.1 --ref refs/tags/v0.5.0-alpha.1 --prerelease true
+python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/v0.5.0-alpha.2 --prerelease true
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
-For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (full CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (full CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
+For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (Linux release CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (Linux release CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
 
 [Back to the documentation index](../README.md#more-documentation)

@@ -207,9 +207,8 @@ class PeerSession:
             self.refresh_tree()
 
     def frame(self, opcode, channel_id, payload):
-        if self.advanced is not None and (self.advanced.revoked or not self.advanced.active(self.advanced.user)
-                                          or not self.advanced.active(self.tunnel.wire.sock.advanced_user)):
-            raise EOFError("Advanced peer access was revoked")
+        if self.advanced is not None and (self.advanced.revoked or not self.advanced.active(self.advanced.user)):
+            raise EOFError("Local advanced membership is revoked")
         if opcode == 1:
             if channel_id in self.channels or len(self.channels) >= 32:
                 self.tunnel.mux(4, channel_id)
@@ -265,6 +264,10 @@ class PeerSession:
             raise ValueError("File uploads are paused")
         if magic == V3 and self.folder.key.encrypted:
             raise ValueError("Encrypted sessions do not support direct torrents")
+        if isinstance(self.folder.key, AdvancedKey) and not self.folder.key.active(
+            self.tunnel.wire.sock.advanced_user
+        ):
+            raise EOFError("Advanced peer access was revoked")
         path = tuple(login[b"f"].split(b"/"))
         if not is_sync_path(path):
             raise ValueError("Invalid requested file path")
@@ -334,11 +337,15 @@ class PeerSession:
             entries = self.advanced.entries()
             result = [{b"main": entries[ident][b"main"], b"signature": entries[ident][b"signature"]}
                       for ident in message[b"list"]]
+            if len(encode({b"m": b"acl_entries", b"list": result})) > MAX_RECORD:
+                raise ValueError("Advanced ACL exceeds the wire record limit")
             send(channel_id, {b"m": b"acl_entries", b"list": result})
         elif kind == b"acl_entries" and self.advanced is not None:
             self.advanced.accept_entries(message[b"list"])
             send(channel_id, {b"m": b"acl_entries_accepted"})
         elif kind == b"get_nodes":
+            if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
+                raise EOFError("Advanced peer access was revoked")
             tree = channel.tree or self.tree
             paths = message[b"paths"]
             if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_QUERY_PATHS:
@@ -365,6 +372,8 @@ class PeerSession:
                 remaining -= len(nodes[key][b"children"])
             send(channel_id, {b"m": b"nodes", b"nodes": nodes})
         elif kind in (b"get_files", b"get_files_next"):
+            if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
+                raise EOFError("Advanced peer access was revoked")
             if kind == b"get_files":
                 paths = message[b"paths"]
                 if (not isinstance(paths, list) or len(paths) > MAX_QUERY_PATHS
@@ -376,6 +385,8 @@ class PeerSession:
             channel.offset += len(page)
             send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
         elif kind == b"get_have_pieces":
+            if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
+                raise EOFError("Advanced peer access was revoked")
             availability, bits = (channel.tree or self.tree).availability()
             response = {
                 b"m": b"have_pieces", b"hash": availability,
@@ -431,6 +442,12 @@ def apply_entries(folder, tunnel, verifier, entries):
         return group, order[folder.config.transferpriority] if group == 1 else 0, depth, path
 
     dir_mtimes = []
+    remote_live = []
+    for entry in entries:
+        logical = folder.logical_main(entry[b"main"])
+        if logical[b"state"] == 1:
+            remote_live.append(tuple(logical[b"path"]))
+    folder.set_remote_live(remote_live)
     for entry in sorted(entries, key=priority):
         main = entry[b"main"]
         wire_path = tuple(main[b"path"])
@@ -534,6 +551,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                 with folder.lock:
                     folder.last_sync = int(time.time())
 
+    folder.set_remote_live(None)
     for _, target, mtime in sorted(dir_mtimes, key=lambda item: len(item[0]), reverse=True):
         if target.is_dir() and not target.is_symlink():
             apply_metadata(target, mtime=mtime, is_dir=True)
@@ -830,7 +848,7 @@ def sync_peer_connection(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None, lan_peer_id=None,
+    on_tunnel_stats=None, lan_peer_id=None, on_authenticated=None,
 ):
     advanced = folder.key if isinstance(folder.key, AdvancedKey) else None
     standard_lan = (lan_peer_id is not None and isinstance(folder.key, StandardKey)
@@ -884,6 +902,10 @@ def sync_peer_connection(
         wire.authenticated = True
         if tunnel.remote_peer == folder.peer_id:
             raise ValueError("Cannot sync with the local peer ID")
+        # Record the outgoing contact before reconciliation so the roster
+        # matches incoming sessions and the file that transfer writes.
+        if on_authenticated is not None:
+            on_authenticated(tunnel.remote_peer.hex())
         try:
             with PeerSession(tunnel, folder, name, incoming=False, max_time_diff=max_time_diff) as session:
                 try:
@@ -909,7 +931,7 @@ def sync_peer(
     compress_stream=False,
     compress_delay_size=DEFAULT_COMPRESS_DELAY_SIZE,
     compress_delay_time=DEFAULT_COMPRESS_DELAY_TIME,
-    on_tunnel_stats=None, lan_peer_id=None,
+    on_tunnel_stats=None, lan_peer_id=None, on_authenticated=None,
 ):
     connection = socket_io(socket.create_connection, (address, port), 5)
     endpoint = _canonical_ip(connection.getpeername()[0])
@@ -920,6 +942,7 @@ def sync_peer(
         compress_delay_size=compress_delay_size,
         compress_delay_time=compress_delay_time,
         on_tunnel_stats=on_tunnel_stats, lan_peer_id=lan_peer_id,
+        on_authenticated=on_authenticated,
     )
 
 
