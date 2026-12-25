@@ -423,7 +423,7 @@ class PeerSession:
                         self.folder.logical_main(entry[b"main"])
             # File frames can arrive while another transfer holds the folder's receive lock.
             self.offers.push(verifier, files, record_size)
-            if message.get(b"more", 0) == 0:
+            if channel is not None and message.get(b"more", 0) == 0:
                 # Native 3.1.3 can leave an outgoing merge channel open (holding
                 # FolderController busy) after sending its newer `files` batch;
                 # closing the completed substream unblocks subsequent merges.
