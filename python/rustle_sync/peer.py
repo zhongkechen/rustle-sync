@@ -21,6 +21,7 @@ from .advanced import AdvancedKey
 from .bandwidth import record_content
 from .codec import decode, encode, sha, uint
 from .download import download_file
+from .encrypted import decrypt_file_data, encrypt_path
 from .filesystem import (
     apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, safe_name, validate_metadata,
 )
@@ -262,19 +263,29 @@ class PeerSession:
         limit = self.tunnel.wire.content_limit(uploading=True)
         if limit == 0:
             raise ValueError("File uploads are paused")
-        if magic == V3 and self.folder.key.encrypted:
+        plain_encrypted_v3 = (
+            magic == V3
+            and self.folder.key.encrypted
+            and getattr(self.tunnel, "full_encryption_auth", False)
+            and self.folder.key.enc_key is not None
+        )
+        if magic == V3 and self.folder.key.encrypted and not plain_encrypted_v3:
             raise ValueError("Encrypted sessions do not support direct torrents")
         if isinstance(self.folder.key, AdvancedKey) and not self.folder.key.active(
             self.tunnel.wire.sock.advanced_user
         ):
             raise EOFError("Advanced peer access was revoked")
-        path = tuple(login[b"f"].split(b"/"))
-        if not is_sync_path(path):
+        requested = tuple(login[b"f"].split(b"/"))
+        if not is_sync_path(requested):
             raise ValueError("Invalid requested file path")
+        if plain_encrypted_v3:
+            path = encrypt_path(requested, self.folder.key.enc_key)
+        else:
+            path = requested
         entry = self.tree.entries[path]
         main = entry[b"main"]
         expected = {
-            b"f": b"/".join(path), b"sig": entry[b"sig"],
+            b"f": b"/".join(requested), b"sig": entry[b"sig"],
             b"i": self.folder.key.hash_fn(self.tunnel.share + b"\0".join(path) + main[b"hash"]),
         }
         modern = {**expected, b"p": self.tunnel.remote_peer, b"s": self.tunnel.share}
@@ -287,6 +298,11 @@ class PeerSession:
             if pieces is not None:
                 raise ValueError("Partial sources require a v2 data stream")
             reply = v3_reply(source, info)
+            if plain_encrypted_v3:
+                reply = {
+                    b"data": decrypt_file_data(reply[b"data"], info, self.folder.key.enc_key),
+                    b"meta": reply[b"meta"],
+                }
             self.tunnel.message(channel_id, reply)
             record_content(self.tunnel, len(reply[b"data"]), uploading=True)
             channel.sent_v3 = True

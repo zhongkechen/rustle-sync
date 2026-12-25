@@ -48,7 +48,10 @@ class DaemonTestCase(unittest.TestCase):
         return node
 
     def stop_node(self, node):
-        node.stop()
+        if self.logs is not None:
+            node.stop()
+        else:
+            getattr(node, "close", node.stop)()
         if self.logs is not None and node.log.is_file():
             case = self.id().rsplit(".", 1)[-1]
             destination = self.logs / f"{case}-{node.role}-{uuid4().hex}.log"

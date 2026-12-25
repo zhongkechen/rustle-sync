@@ -294,6 +294,36 @@ impl Upload {
         ]))
     }
 
+    pub(crate) fn v3_reply_plain(&self) -> Result<Value> {
+        let Some(key) = &self.encryption else {
+            return self.v3_reply();
+        };
+        ensure!(
+            matches!(self.source, Source::File(..)),
+            "partial encrypted sources require a v2 data stream"
+        );
+        ensure!(
+            self.size + self.metadata.len() + 64 <= MAX_RECORD,
+            "file exceeds the v3 size limit"
+        );
+        let mut data = Vec::with_capacity(self.size);
+        for (index, start) in (0..self.size).step_by(self.length).enumerate() {
+            let amount = self.length.min(self.size - start);
+            let mut piece = self.read_block(index, 0, amount)?;
+            let digest = &self.plain_digests[20 * index..20 * (index + 1)];
+            crypt_piece(&mut piece, key, digest, start as u64, 0);
+            ensure!(
+                sha1(&[&piece]) == digest,
+                "decrypted v3 piece hash mismatch"
+            );
+            data.extend(piece);
+        }
+        Ok(dict([
+            ("data", bytes(data)),
+            ("meta", bytes(encode(&dict([("info", self.info.clone())])))),
+        ]))
+    }
+
     pub(crate) fn v2_greeting(&self, login: &Value) -> Result<Vec<Vec<u8>>> {
         let mut handshake = vec![0];
         handshake.extend(encode(&dict([
