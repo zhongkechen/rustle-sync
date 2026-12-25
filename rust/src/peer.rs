@@ -893,7 +893,8 @@ impl Session {
                     if !bits.is_empty() && previous.bytes()? != hash {
                         #[cfg(test)]
                         if self.omit_availability_bitlist {
-                            return self.tunnel.message(id, &result);
+                            self.tunnel.message(id, &result)?;
+                            return Ok(true);
                         }
                         result.put("bitlist", bytes(bits));
                     }
