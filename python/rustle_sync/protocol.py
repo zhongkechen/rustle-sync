@@ -166,7 +166,7 @@ class StreamCipher:
         return result
 
 
-def authenticate(wire, password, *, share=None):
+def _authenticate(wire, password, *, share=None):
     key = password if isinstance(password, StandardKey) else None
     if share is None:
         share = key.share if key is not None else sha(password)
@@ -180,8 +180,15 @@ def authenticate(wire, password, *, share=None):
     size, modulus = len(MODULUS), uint(MODULUS)
     if len(server_pub) > size or not 0 < uint(server_pub) < modulus or len(salt) != 16:
         raise ValueError("Invalid SRP offer")
+    full_encryption_auth = False
     if key is not None:
-        password = key.srp_password(offer.get(b"type"))
+        peer_type = offer.get(b"type")
+        password = key.srp_password(peer_type)
+        full_encryption_auth = (
+            key.enc_key is not None
+            and not key.is_ciphertext_only
+            and peer_type != _SRP_CIPHERTEXT_ONLY
+        )
     private = secrets.randbits(256) + modulus.bit_length()
     public = number(pow(2, private, modulus))
     multiplier = uint(sha(MODULUS + (2).to_bytes(size, "big")))
@@ -200,10 +207,20 @@ def authenticate(wire, password, *, share=None):
         answer[b"resp"], sha(public + proof + session)
     ):
         raise ValueError("SRP responder proof did not verify")
-    return share, StreamCipher(session[:20], nonce), StreamCipher(session[20:], answer[b"nonce"])
+    return (
+        share,
+        StreamCipher(session[:20], nonce),
+        StreamCipher(session[20:], answer[b"nonce"]),
+        full_encryption_auth,
+    )
 
 
-def authenticate_responder(wire, get_password):
+def authenticate(wire, password, *, share=None):
+    share, tx, rx, _ = _authenticate(wire, password, share=share)
+    return share, tx, rx
+
+
+def _authenticate_responder(wire, get_password):
     if wire.read(6) != b"RESSN\x00":
         raise ValueError("Expected the standard-share SRP greeting")
     opening = read_dictionary(wire.read, limit=4096)
@@ -216,11 +233,18 @@ def authenticate_responder(wire, get_password):
     size, modulus = len(MODULUS), uint(MODULUS)
     salt = secrets.token_bytes(16)
     offer = {b"salt": salt}
+    full_encryption_auth = False
     if isinstance(password, StandardKey):
         key = password
         if key.is_ciphertext_only:
             offer[b"type"] = _SRP_CIPHERTEXT_ONLY
-        password = key.srp_password(opening.get(b"type"))
+        peer_type = opening.get(b"type")
+        password = key.srp_password(peer_type)
+        full_encryption_auth = (
+            key.enc_key is not None
+            and not key.is_ciphertext_only
+            and peer_type != _SRP_CIPHERTEXT_ONLY
+        )
     private = secrets.randbits(256) + modulus.bit_length()
     multiplier = uint(sha(MODULUS + (2).to_bytes(size, "big")))
     verifier = pow(2, uint(sha(salt + sha(share + b":" + password))), modulus)
@@ -242,7 +266,17 @@ def authenticate_responder(wire, get_password):
         raise ValueError("SRP initiator proof did not verify")
     nonce = secrets.token_bytes(16)
     wire.write(frame({b"nonce": nonce, b"resp": sha(peer_public + proof + session)}))
-    return share, StreamCipher(session[20:], nonce), StreamCipher(session[:20], initiator_nonce)
+    return (
+        share,
+        StreamCipher(session[20:], nonce),
+        StreamCipher(session[:20], initiator_nonce),
+        full_encryption_auth,
+    )
+
+
+def authenticate_responder(wire, get_password):
+    share, tx, rx, _ = _authenticate_responder(wire, get_password)
+    return share, tx, rx
 
 
 def read_dictionary(read, *, limit):
@@ -316,13 +350,13 @@ class Tunnel:
         self.compressed_tx_raw_bytes = 0
         self.compressed_tx_wire_bytes = 0
         if secure_share is None:
-            if isinstance(password, StandardKey):
-                password = password.for_manifest_transport()
-            self.share, self.tx, self.rx = authenticate(wire, password, share=share)
+            self.share, self.tx, self.rx, self.full_encryption_auth = _authenticate(
+                wire, password, share=share,
+            )
             if verbose:
                 print("SRP proof verified", flush=True)
         else:
-            self.share, self.tx, self.rx = secure_share, None, None
+            self.share, self.tx, self.rx, self.full_encryption_auth = secure_share, None, None, False
         self.peer = generate_peer_id() if peer_id is None else peer_id
         self.last_tx = time.monotonic()
         wire_addr = getattr(address, "ipv4_mapped", None) or address
@@ -374,14 +408,12 @@ class Tunnel:
         tunnel.compressed_rx_frames = 0
         tunnel.compressed_tx_raw_bytes = 0
         tunnel.compressed_tx_wire_bytes = 0
-        def transport_key(share):
-            key = get_password(share)
-            return key.for_manifest_transport() if isinstance(key, StandardKey) else key
-
         if secure_share is None:
-            tunnel.share, tunnel.tx, tunnel.rx = authenticate_responder(wire, transport_key)
+            tunnel.share, tunnel.tx, tunnel.rx, tunnel.full_encryption_auth = _authenticate_responder(
+                wire, get_password,
+            )
         else:
-            tunnel.share, tunnel.tx, tunnel.rx = secure_share, None, None
+            tunnel.share, tunnel.tx, tunnel.rx, tunnel.full_encryption_auth = secure_share, None, None, False
         hello = read_dictionary(tunnel.read, limit=4096)
         if hello[b"m"] != b"tunnel_connect" or len(hello[b"p"]) != 20 or hello[b"p"] == peer_id:
             raise ValueError("Invalid tunnel_connect")

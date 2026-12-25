@@ -788,7 +788,8 @@ impl Folder {
     pub(crate) fn credential(&self) -> Credential {
         Credential {
             password: self.key.password.clone(),
-            encrypted: self.key.encrypted(),
+            encryption_key: self.key.encryption,
+            ciphertext_only: self.key.kind == b'F',
         }
     }
 

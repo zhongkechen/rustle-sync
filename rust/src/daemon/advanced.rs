@@ -962,10 +962,7 @@ impl Node {
     pub(super) fn invitation_credential(&self, share: &[u8]) -> Option<Credential> {
         let shares = self.advanced.lock().unwrap();
         let (_, secret) = shares.invite(share)?;
-        Some(Credential {
-            password: secret.to_vec(),
-            encrypted: false,
-        })
+        Some(Credential::plain(secret.to_vec()))
     }
 
     pub(super) fn serve_invitation(&self, mut tunnel: Tunnel) -> Result<()> {
@@ -1202,10 +1199,7 @@ impl Node {
             Stream::Tcp(socket),
             self.peer,
             &sha1(&[secret]),
-            Credential {
-                password: secret.to_vec(),
-                encrypted: false,
-            },
+            Credential::plain(secret.to_vec()),
         )?;
         let channel = random::<4>();
         tunnel.mux(1, channel, &[])?;

@@ -87,6 +87,52 @@ class EncryptedCryptoAndKeyTests(unittest.TestCase):
                         self.assertEqual(opening[b"share"], writer.share)
                         self.assertEqual((opening.get(b"type"), offer.get(b"type")), expected_types)
 
+    def test_tunnel_negotiates_full_encryption_auth_or_ciphertext_only(self):
+        import ipaddress
+        from rustle_sync.protocol import Tunnel
+
+        writer = StandardKey("DAAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT")
+        reader = StandardKey(writer.read_key)
+        replica = StandardKey(writer.encrypt_key)
+
+        def run(initiator, responder):
+            client, server = socket.socketpair()
+            with client, server, ThreadPoolExecutor(max_workers=1) as executor:
+                def accept_side():
+                    try:
+                        return Tunnel.accept(
+                            SocketWire(server, timeout=5),
+                            lambda share: responder if share == writer.share else None,
+                            b"\x02" * 20,
+                        )
+                    except BaseException:
+                        server.close()
+                        raise
+
+                accepted = executor.submit(accept_side)
+                outbound = Tunnel(
+                    SocketWire(client, timeout=5),
+                    ipaddress.IPv4Address("127.0.0.1"),
+                    1234,
+                    initiator,
+                    peer_id=b"\x01" * 20,
+                )
+                inbound = accepted.result(timeout=5)
+                return outbound.full_encryption_auth, inbound.full_encryption_auth
+
+        self.assertEqual(run(writer, reader), (True, True))
+        self.assertEqual(run(reader, writer), (True, True))
+        self.assertEqual(run(writer, replica), (False, False))
+        self.assertEqual(run(replica, writer), (False, False))
+        self.assertEqual(run(reader, replica), (False, False))
+        self.assertEqual(run(replica, replica), (False, False))
+
+        # A peer that drops type=4 without proving enc_key must fail SRP authentication.
+        fake_plain = StandardKey(writer.read_key)
+        fake_plain.enc_key = None
+        with self.assertRaises((ValueError, EOFError)):
+            run(writer, fake_plain)
+
     def test_keccak256_and_known_def_key_vectors(self):
         self.assertEqual(
             keccak256(b"").hex(),
