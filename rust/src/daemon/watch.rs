@@ -735,11 +735,12 @@ mod tests {
         assert!(!retry.record_failure(t0 + Duration::from_millis(200)));
         assert!(!retry.due(t0 + Duration::from_millis(500)));
         assert!(retry.due(t0 + Duration::from_millis(600)));
-        for step in 0..8 {
-            let now = t0 + Duration::from_secs(10 * (step + 1));
+        // Exponential delays: 800ms, 1600ms, 3200ms, then capped at 5s.
+        for expected_ms in [800_u64, 1600, 3200, 5000, 5000, 5000] {
+            let now = t0 + Duration::from_secs(10) + Duration::from_millis(expected_ms);
             assert!(!retry.record_failure(now));
-            assert!(!retry.due(now + Duration::from_secs(4)));
-            assert!(retry.due(now + Duration::from_secs(5)));
+            assert!(!retry.due(now + Duration::from_millis(expected_ms - 1)));
+            assert!(retry.due(now + Duration::from_millis(expected_ms)));
         }
         assert!(retry.record_success());
         assert!(!retry.record_success());

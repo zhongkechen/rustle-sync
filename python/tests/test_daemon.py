@@ -277,11 +277,15 @@ class DaemonTests(unittest.TestCase):
             {"f1"},
         )
         self.assertEqual(
-            _match_fsevents([(b"/private/tmp/other", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            _match_fsevents([(b"/private/tmp", FSEVENT_FLAG_ROOT_CHANGED)], roots),
             {"f1"},
         )
         self.assertEqual(
-            _match_fsevents([(b"/Volumes/Disk", FSEVENT_FLAG_MOUNT)], roots),
+            _match_fsevents([(b"/private/tmp/other", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            set(),
+        )
+        self.assertEqual(
+            _match_fsevents([(b"", FSEVENT_FLAG_MOUNT)], roots),
             {"f1"},
         )
         self.assertEqual(
