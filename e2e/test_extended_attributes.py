@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MPL-2.0
 """Canonical extended attributes and local-copy safety."""
 
+import errno
 from hashlib import sha1
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 
 from disk_contract import data, decode
@@ -226,3 +228,76 @@ class ExtendedAttributeTests(DaemonTestCase):
     @requires_version("v2", feature="metadata")
     def test_remount_local_copy_recovers_attributes(self):
         exercise_local_copy(self.command, self.peer_command, remount=True)
+
+    @requires_version("v2", feature="metadata")
+    def test_oversized_extended_attribute_does_not_block_sync(self):
+        with TemporaryDirectory(prefix="rustle-xattr-oversized-") as tmp:
+            peer_port, http_port, other_peer, other_http = allocate_ports(4)
+            writer = self.command.make("writer", Path(tmp) / "writer", peer_port, http_port)
+            reader = self.peer_command.make("reader", Path(tmp) / "reader", other_peer, other_http)
+            if sys.platform == "darwin":
+                small_attrs = {
+                    "com.apple.metadata:_kMDItemUserTags": b"bplist00\xa1\x01_\x10\x05Green\x08\x0a\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12",
+                    "com.apple.FinderInfo": b"TEXTttxt" + b"\x00" * 24,
+                }
+                large_name = "com.apple.ResourceFork"
+            else:
+                small_attrs = {"user.rustle-small": b"small-xattr-value"}
+                large_name = "user.rustle-oversized"
+            streams_list = "\n".join([*small_attrs.keys(), large_name]) + "\n"
+            payload = b"file carrying bounded and oversized xattrs"
+            sibling_payload = b"unrelated sibling must still sync"
+            oversized = b"R" * (65536 + 4096)
+
+            def enable(root):
+                (root / ".sync").mkdir(parents=True, exist_ok=True)
+                (root / ".sync" / "StreamsList").write_text(streams_list)
+
+            try:
+                writer.start(10)
+                reader.start(10)
+                enable(writer.share)
+                owner = writer.add("ab")
+                joined = reader.add("ab", owner["read_key"])
+                enable(reader.share)
+                reader.connect(joined["id"], writer)
+                writer.connect(owner["id"], reader)
+
+                staged = writer.root / "staged-oversized"
+                staged.write_bytes(payload)
+                for attr_name, attr_value in small_attrs.items():
+                    setxattr(staged, attr_name, attr_value)
+                wrote_oversized = False
+                try:
+                    setxattr(staged, large_name, oversized)
+                    wrote_oversized = True
+                except OSError as error:
+                    if sys.platform == "darwin" or error.errno not in (
+                        errno.ENOSPC, errno.E2BIG, errno.EOPNOTSUPP,
+                    ):
+                        raise
+                staged.rename(writer.share / "tagged.bin")
+                (writer.share / "sibling.txt").write_bytes(sibling_payload)
+                writer.http("POST", f"folders/{owner['id']}/rescan")
+
+                replica = reader.share / "tagged.bin"
+                sibling_replica = reader.share / "sibling.txt"
+
+                def synced():
+                    if not replica.is_file() or replica.read_bytes() != payload:
+                        return False
+                    if not sibling_replica.is_file() or sibling_replica.read_bytes() != sibling_payload:
+                        return False
+                    names = set(listxattr(replica))
+                    return all(
+                        name in names and getxattr(replica, name) == val
+                        for name, val in small_attrs.items()
+                    )
+
+                wait_for("small xattrs and sibling file synced", 20, synced)
+                assert large_name not in listxattr(replica)
+                if wrote_oversized:
+                    assert getxattr(writer.share / "tagged.bin", large_name) == oversized
+            finally:
+                reader.stop()
+                writer.stop()
