@@ -15,6 +15,7 @@ import sys
 import time
 
 from .codec import decode, encode
+from .nat import route_snapshot
 
 
 PREFIX = b"RESSN\x00"
@@ -365,6 +366,10 @@ def network_snapshot(bind_interface=None):
         pass
     for addr6, if_index in interfaces6(bind_interface=bind_interface):
         items.append((addr6, f"if6:{if_index}"))
+    if bind_interface is None:
+        route = route_snapshot()
+        if route is not None:
+            items.append(("route", "|".join(route)))
     return tuple(sorted(items))
 
 

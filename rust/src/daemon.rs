@@ -3422,7 +3422,7 @@ fn route_snapshot() -> Option<Vec<u8>> {
     }
     #[cfg(target_os = "macos")]
     {
-        nat::default_gateway().map(|ip| ip.octets().to_vec())
+        nat::route_snapshot()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
