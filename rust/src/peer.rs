@@ -1377,7 +1377,16 @@ impl Session {
         let (channel, public, root) = self.open_state(&local_root)?;
         let tree = self.fetch_tree(channel, public, &root)?;
         self.close(channel)?;
-        Ok(tree)
+        if !self.plain_manifest() {
+            return Ok(tree);
+        }
+        let mut entries = BTreeMap::new();
+        for entry in tree.entries.values() {
+            let wire = self.session_to_wire_entry(entry)?;
+            let path = entry_path(&wire, &self.folder.key)?;
+            entries.insert(path, wire);
+        }
+        Tree::new(entries, &self.folder.key)
     }
 
     pub(crate) fn publish(&mut self, entries: BTreeMap<RelativePath, Published>) -> Result<()> {
