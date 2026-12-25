@@ -567,7 +567,9 @@ impl Session {
             };
             if let Some(state) = &mut channel.state {
                 let (message, record_size) = decode_record_sized(&data)?;
-                self.state_sized(id, state, message, record_size)?;
+                if !self.state_sized(id, state, message, record_size)? {
+                    return Ok(false);
+                }
             } else if let Some(upload) = &mut channel.source {
                 if let Some(reply) = upload.handle(&data)? {
                     if reply.get(4) == Some(&7) {
@@ -690,7 +692,7 @@ impl Session {
     }
 
     #[cfg(test)]
-    fn state(&mut self, id: ChannelId, state: &mut State, message: Value) -> Result<()> {
+    fn state(&mut self, id: ChannelId, state: &mut State, message: Value) -> Result<bool> {
         self.state_sized(id, state, message, 0)
     }
 
@@ -700,7 +702,7 @@ impl Session {
         state: &mut State,
         message: Value,
         record_size: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let kind = message.data("m")?;
         // A separate notification stream can precede the merge stream.
         // Periodic reconciliation handles the hint. It grants no access.
@@ -708,7 +710,7 @@ impl Session {
             if !self.reconciling {
                 self.folder.notify_sync();
             }
-            return Ok(());
+            return Ok(true);
         }
         let response = if kind == b"id" {
             self.check_identity(&message)?;
@@ -900,7 +902,7 @@ impl Session {
                 b"have_pieces" => {
                     // Original peers push their own availability after
                     // get_have_pieces during outgoing state sync.
-                    return Ok(());
+                    return Ok(true);
                 }
                 b"files" => {
                     let items = message.field("files")?.list()?;
@@ -916,12 +918,20 @@ impl Session {
                         self.offered_entries += items.len();
                     }
                     self.offered.push(items, record_size)?;
-                    return Ok(());
+                    if message.number_or("more", 0)? == 0 {
+                        // Native 3.1.3 can leave an outgoing merge channel open (holding
+                        // FolderController busy) after sending its final `files` batch;
+                        // closing the completed substream unblocks subsequent merges.
+                        self.tunnel.mux(4, id, &[])?;
+                        return Ok(false);
+                    }
+                    return Ok(true);
                 }
                 _ => bail!("unsupported state request"),
             }
         };
-        self.tunnel.message(id, &response)
+        self.tunnel.message(id, &response)?;
+        Ok(true)
     }
 
     fn apply_offers(&mut self) -> Result<()> {
@@ -2800,6 +2810,37 @@ mod tests {
         session.state([1; 4], &mut state, identity)?;
         assert!(state.seen_identity);
         session.state([1; 4], &mut state, update)?;
+        Ok(())
+    }
+
+    #[test]
+    fn offered_files_closes_channel_only_when_more_is_zero() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let (mut session, mut peer) = session(dir.path(), key)?;
+        let public = session
+            .folder
+            .public()
+            .context("standard write key has public key")?;
+        let mut state = State::default();
+        let mut identity = peer_identity(&session);
+        identity.put("pk", bytes(public.to_bytes()));
+        assert!(session.state([1; 4], &mut state, identity)?);
+        let id_reply = peer.receive()?;
+        assert_eq!((id_reply.op, id_reply.channel), (3, [1; 4]));
+
+        let partial = dict([
+            ("m", bytes(b"files")),
+            ("files", Value::List(vec![])),
+            ("more", int(1)),
+        ]);
+        assert!(session.state([1; 4], &mut state, partial)?);
+
+        let final_batch = dict([("m", bytes(b"files")), ("files", Value::List(vec![]))]);
+        assert!(!session.state([1; 4], &mut state, final_batch)?);
+        let close = peer.receive()?;
+        assert_eq!((close.op, close.channel), (4, [1; 4]));
+        assert!(close.payload.is_empty());
         Ok(())
     }
 
