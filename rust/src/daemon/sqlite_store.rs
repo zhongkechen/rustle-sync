@@ -1141,6 +1141,17 @@ impl SqliteStore {
         Ok(Some(Self { db, storage: path }))
     }
 
+    fn non_neg_usize(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<usize> {
+        let value: i64 = row.get(idx)?;
+        usize::try_from(value).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                idx,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })
+    }
+
     pub(crate) fn stage_ranges(
         &self,
         folder: &str,
@@ -1151,7 +1162,7 @@ impl SqliteStore {
             "SELECT piece,length FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3",
         )?;
         let rows = stmt.query_map(params![folder, path, signature], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((Self::non_neg_usize(r, 0)?, Self::non_neg_usize(r, 1)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1163,9 +1174,10 @@ impl SqliteStore {
         signature: &[u8],
         piece: usize,
     ) -> Result<usize> {
+        let piece = i64::try_from(piece).context("piece index exceeds SQLite range")?;
         Ok(self.db.query_row(
             "SELECT length FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3 AND piece=?4",
-            params![folder, path, signature, piece], |r| r.get(0),
+            params![folder, path, signature, piece], |r| Self::non_neg_usize(r, 0),
         ).optional()?.unwrap_or(0))
     }
 
@@ -1177,12 +1189,14 @@ impl SqliteStore {
         piece: usize,
         length: usize,
     ) -> Result<()> {
+        let piece = i64::try_from(piece).context("piece index exceeds SQLite range")?;
         if length == 0 {
             self.db.execute(
                 "DELETE FROM partial_stage_progress WHERE folder=?1 AND path=?2 AND signature=?3 AND piece=?4",
                 params![folder,path,signature,piece],
             )?;
         } else {
+            let length = i64::try_from(length).context("piece length exceeds SQLite range")?;
             self.db.execute(
                 "INSERT INTO partial_stage_progress(folder,path,signature,piece,length) VALUES (?1,?2,?3,?4,?5)
                  ON CONFLICT(folder,path,piece) DO UPDATE SET signature=excluded.signature,length=excluded.length",
