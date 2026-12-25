@@ -28,7 +28,7 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const READ_CHUNK: usize = 64 * 1024;
 pub(crate) const VERSION: &[u8] = b"3.1.3";
-const SRP_CIPHERTEXT_ONLY: i64 = 4;
+const SRP_CIPHERTEXT_ONLY: usize = 4;
 
 pub(crate) type ChannelId = [u8; 4];
 pub(crate) type PeerId = [u8; 20];
@@ -73,7 +73,7 @@ impl Credential {
 
     fn srp_password(&self, peer_type: Option<i64>) -> (Vec<u8>, bool) {
         if let Some(key) = &self.encryption_key {
-            if !self.ciphertext_only && peer_type != Some(SRP_CIPHERTEXT_ONLY) {
+            if !self.ciphertext_only && peer_type != Some(SRP_CIPHERTEXT_ONLY as i64) {
                 return ([&self.password[..], &key[..]].concat(), true);
             }
         }
@@ -83,7 +83,7 @@ impl Credential {
 
 fn peer_type(message: &Value) -> Result<Option<i64>> {
     match message.get("type") {
-        Some(value) => Ok(Some(value.num()?)),
+        Some(_) => Ok(Some(message.num("type")?)),
         None => Ok(None),
     }
 }
@@ -596,10 +596,9 @@ impl Tunnel {
         let (password, full_encryption_auth) = credential.srp_password(peer_type(&hello)?);
         let srp = Srp::new();
         let salt = random::<16>();
-        let verifier = srp.generator.modpow(
-            &srp.private_key(share, &password, &salt),
-            &srp.modulus,
-        );
+        let verifier = srp
+            .generator
+            .modpow(&srp.private_key(share, &password, &salt), &srp.modulus);
         let public =
             ((&srp.multiplier * &verifier + &srp.public_power) % &srp.modulus).to_bytes_be();
         let mut offer = dict([("salt", bytes(salt)), ("pub", bytes(&public))]);
