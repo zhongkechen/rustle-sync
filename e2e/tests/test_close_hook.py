@@ -3,13 +3,15 @@
 """Unit tests for the optional adapter close() final-teardown hook."""
 
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import cli_cases
-from fixtures import DaemonTestCase
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import cli_cases
+    from fixtures import DaemonTestCase
 
 
 class CloseHookTests(unittest.TestCase):
