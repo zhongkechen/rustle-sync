@@ -446,12 +446,21 @@ def resume(
     parts = safe_path(name)
     wire_parts = encrypt_path(parts, material.enc_key) if material.enc_key is not None else parts
     tunnel, state, verifier, _ = open_share(wire, address, port, key, peer_id=peer_id)
-    tunnel.message(state, {b"m": b"get_files", b"paths": [b"/" + b"/".join(wire_parts) + b"//"]})
+    plain_manifest = (
+        material.encrypted and tunnel.full_encryption_auth and material.enc_key is not None
+    )
+    query_parts = parts if plain_manifest else wire_parts
+    tunnel.message(state, {b"m": b"get_files", b"paths": [b"/" + b"/".join(query_parts) + b"//"]})
     manifest = tunnel.expect(state, b"files")
-    matches = [entry for entry in manifest[b"files"] if entry[b"main"][b"path"] == list(wire_parts)]
+    matches = [entry for entry in manifest[b"files"] if entry[b"main"][b"path"] == list(query_parts)]
     if len(matches) != 1:
         raise ValueError("Expected exactly one manifest for the requested file")
     entry = matches[0]
+    if plain_manifest:
+        from .encrypted import encrypt_manifest_main
+        if b"epart" in entry[b"main"]:
+            raise ValueError("Plaintext D/E session offer must not contain epart")
+        entry = {**entry, b"main": encrypt_manifest_main(entry[b"main"], material.enc_key)}
     material.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
     result = download_v2(
         tunnel, entry, output, cache, max_new=max_new, max_blocks=max_blocks,

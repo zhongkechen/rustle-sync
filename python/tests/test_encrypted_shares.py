@@ -682,9 +682,12 @@ class EncryptedShareIntegrationTests(unittest.TestCase):
                     children = node_children(tunnel, state_ch, (), tree_hash)
                     entries = list(snapshot_entries(tunnel, state_ch, children))
                     self.assertEqual(len(entries), 1)
-                    wire_path, entry, _ = entries[0]
+                    plain_path, entry, _ = entries[0]
                     main = entry[b"main"]
+                    wire_path = encrypt_path(plain_path, key_e.enc_key) if tunnel.full_encryption_auth else plain_path
                     info_hash = sha(tunnel.share + b"\0".join(wire_path) + main[b"hash"])
+                    self.assertTrue(tunnel.full_encryption_auth)
+                    self.assertNotIn(b"epart", main)
 
                     # On a verified 36-byte D/E session, encrypted-path v3 is rejected,
                     # while plaintext-path v3 (with ciphertext info_hash) returns plaintext data.
@@ -712,10 +715,10 @@ class EncryptedShareIntegrationTests(unittest.TestCase):
                     self.assertEqual(reply_info[b"length"], len(payload))
 
                     # The same tunnel remains usable for v2 fallback.
-                    logical = decrypt_manifest_main(main, key_e.enc_key)
+                    wire_entry = {**entry, b"main": encrypt_manifest_main(main, key_e.enc_key)}
                     downloaded = download_v2(
-                        tunnel, entry, out_dir, cache_dir,
-                        enc_key=key_e.enc_key, disk_path=tuple(logical[b"path"]), logical_main=logical,
+                        tunnel, wire_entry, out_dir, cache_dir,
+                        enc_key=key_e.enc_key, disk_path=plain_path, logical_main=main,
                     )
                     self.assertIsNotNone(downloaded)
                     self.assertEqual((out_dir / "small.txt").read_bytes(), payload)

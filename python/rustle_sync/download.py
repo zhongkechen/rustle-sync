@@ -90,11 +90,22 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
         include_dirs=True, include_deleted=delete, include_symlinks=True, include_xattrs=True,
         hash_fn=material.hash_fn, digest_size=material.digest_size,
     ):
-        verify_entry(entry, verifier, digest, hash_fn=material.hash_fn, sign_raw=material.sign_raw)
+        verify_entry(
+            entry, verifier, digest, hash_fn=material.hash_fn, sign_raw=material.sign_raw,
+            enc_key=material.enc_key if tunnel.full_encryption_auth else None,
+        )
         main = entry[b"main"]
         if material.enc_key is not None:
-            logical = decrypt_manifest_main(main, material.enc_key)
-            path = tuple(logical[b"path"])
+            if b"epart" in main:
+                logical = decrypt_manifest_main(main, material.enc_key)
+                path = tuple(logical[b"path"])
+            else:
+                from .encrypted import encrypt_manifest_main
+                logical = main
+                path = tuple(logical[b"path"])
+                wire_main = encrypt_manifest_main(main, material.enc_key)
+                entry = {**entry, b"main": wire_main}
+                wire_path = tuple(wire_main[b"path"])
         else:
             logical = main
             path = wire_path

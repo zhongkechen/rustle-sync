@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::bencode::{bytes, decode, dict, encode, frame, int, Dict, Value, MAX_RECORD};
-use crate::crypto::{random, read_path, safe_component, RelativePath};
+use crate::crypto::{decrypt_main, encrypt_main, random, read_path, safe_component, RelativePath};
 use crate::folder::{entry_path, newer, now, visible_name, Folder, Stamp, Tree};
 use crate::rate::Rates;
 use crate::transfer::{self, read_u32, Upload, V2, V3};
@@ -617,7 +617,7 @@ impl Session {
         } else {
             requested.clone()
         };
-        let tree = self.state_tree()?;
+        let tree = self.wire_tree()?;
         let entry = tree.entries.get(&path).context("unknown file version")?;
         let peer = if version == V2 && login.get("p").is_none() && login.get("s").is_none() {
             None
@@ -907,15 +907,15 @@ impl Session {
                     ensure!(items.len() <= FILE_PAGE * 2, "oversized offer page");
                     self.offered.check_capacity(items.len(), record_size)?;
                     let public = self.folder.public();
+                    let mut verified = Vec::with_capacity(items.len());
                     for entry in items {
-                        entry_path(entry, &self.folder.key)?;
-                        self.folder.key.verify_entry(public.as_ref(), entry)?;
+                        verified.push(self.verify_session_entry(public.as_ref(), entry)?);
                     }
                     #[cfg(test)]
                     {
-                        self.offered_entries += items.len();
+                        self.offered_entries += verified.len();
                     }
-                    self.offered.push(items, record_size)?;
+                    self.offered.push(&verified, record_size)?;
                     return Ok(());
                 }
                 _ => bail!("unsupported state request"),
@@ -1201,7 +1201,16 @@ impl Session {
         } else {
             self.fetch_tree(channel, public, &root)?
         };
-        self.apply(remote.entries.values().cloned())?;
+        let wire_remote: Vec<Value> = if self.plain_manifest() {
+            remote
+                .entries
+                .values()
+                .map(|entry| self.session_to_wire_entry(entry))
+                .collect::<Result<_>>()?
+        } else {
+            remote.entries.values().cloned().collect()
+        };
+        self.apply(wire_remote)?;
         self.apply_offers()?;
         let local = self.state_tree()?;
         self.served.clear();
@@ -1261,7 +1270,49 @@ impl Session {
         Ok(())
     }
 
-    fn state_tree(&self) -> Result<Arc<Tree>> {
+    fn plain_manifest(&self) -> bool {
+        self.folder.key.encrypted()
+            && self.tunnel.full_encryption_auth
+            && self.folder.key.encryption.is_some()
+    }
+
+    fn session_to_wire_entry(&self, entry: &Value) -> Result<Value> {
+        if !self.plain_manifest() {
+            return Ok(entry.clone());
+        }
+        let key = self
+            .folder
+            .key
+            .encryption
+            .as_ref()
+            .context("missing encryption key")?;
+        let main = entry.field("main")?;
+        ensure!(
+            main.get("epart").is_none(),
+            "plaintext D/E session offer must not contain epart"
+        );
+        let mut wire = entry.clone();
+        wire.put("main", encrypt_main(main.clone(), key)?);
+        Ok(wire)
+    }
+
+    fn verify_session_entry(
+        &self,
+        public: Option<&ed25519_dalek::VerifyingKey>,
+        entry: &Value,
+    ) -> Result<Value> {
+        if self.plain_manifest() {
+            let wire = self.session_to_wire_entry(entry)?;
+            entry_path(&wire, &self.folder.key)?;
+            self.folder.key.verify_entry(public, &wire)?;
+            return Ok(wire);
+        }
+        entry_path(entry, &self.folder.key)?;
+        self.folder.key.verify_entry(public, entry)?;
+        Ok(entry.clone())
+    }
+
+    fn wire_tree(&self) -> Result<Arc<Tree>> {
         if let Some(published) = &self.published {
             Ok(Arc::new(Tree::new(
                 published
@@ -1285,6 +1336,35 @@ impl Session {
             unavailable.unselected = tree.unselected.clone();
             Ok(Arc::new(unavailable))
         }
+    }
+
+    fn state_tree(&self) -> Result<Arc<Tree>> {
+        let wire_tree = self.wire_tree()?;
+        if !self.plain_manifest() {
+            return Ok(wire_tree);
+        }
+        let key = self
+            .folder
+            .key
+            .encryption
+            .as_ref()
+            .context("missing encryption key")?;
+        let mut entries = BTreeMap::new();
+        for entry in wire_tree.entries.values() {
+            let plain_main = decrypt_main(entry.field("main")?, key)?;
+            let plain_path = read_path(plain_main.field("path")?)?;
+            let mut plain_entry = entry.clone();
+            plain_entry.put("main", plain_main);
+            entries.insert(plain_path, plain_entry);
+        }
+        let mut tree = Tree::new(entries, &self.folder.key)?;
+        for path in &wire_tree.unselected {
+            if let Some(entry) = wire_tree.entries.get(path) {
+                let plain_main = decrypt_main(entry.field("main")?, key)?;
+                tree.unselected.insert(read_path(plain_main.field("path")?)?);
+            }
+        }
+        Ok(Arc::new(tree))
     }
 
     pub(crate) fn one_shot(&mut self) {
@@ -1919,8 +1999,12 @@ impl Session {
                 manifest_bytes += encode(&response).len();
                 check_manifest_budget(entries.len() + files.len(), manifest_bytes)?;
                 for entry in files {
-                    let key = &self.folder.key;
-                    let path = entry_path(entry, key)?;
+                    let wire = self.verify_session_entry(public, entry)?;
+                    let path = if self.plain_manifest() {
+                        read_path(entry.field("main")?.field("path")?)?
+                    } else {
+                        entry_path(&wire, &self.folder.key)?
+                    };
                     ensure!(
                         (1..=path.len()).any(|depth| batch
                             .binary_search_by(|prefix| prefix.as_slice().cmp(&path[..depth]))
@@ -1928,7 +2012,6 @@ impl Session {
                             && !entries.contains_key(&path),
                         "unexpected entry in incremental manifest"
                     );
-                    key.verify_entry(public, entry)?;
                     fetched.insert(path.clone());
                     entries.insert(path, entry.clone());
                 }
@@ -1962,7 +2045,7 @@ impl Session {
                     "manifest and availability page disagree"
                 );
             } else if entry.number_or("have", 0)? != have {
-                key.verify_entry(public, entry)?;
+                self.verify_session_entry(public, entry)?;
                 entry.put("have", Value::Int(have));
             }
         }
@@ -2001,9 +2084,12 @@ impl Session {
                 let more = response.number_or("more", 0)?;
                 ensure!(more >= 0, "invalid manifest page count");
                 for entry in files {
-                    let key = &self.folder.key;
-                    let path = entry_path(entry, key)?;
-                    key.verify_entry(public.as_ref(), entry)?;
+                    let wire = self.verify_session_entry(public.as_ref(), entry)?;
+                    let path = if self.plain_manifest() {
+                        read_path(entry.field("main")?.field("path")?)?
+                    } else {
+                        entry_path(&wire, &self.folder.key)?
+                    };
                     ensure!(
                         entries.insert(path, entry.clone()).is_none(),
                         "duplicate path in remote snapshot"
@@ -2826,7 +2912,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Rates::new(0, 0)?),
         );
-        let tree = session.state_tree()?;
+        let tree = session.wire_tree()?;
         let entry = tree
             .entries
             .values()
@@ -2867,7 +2953,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Rates::new(0, 0)?),
         );
-        let tree = session.state_tree()?;
+        let tree = session.wire_tree()?;
         let entry = tree
             .entries
             .values()
@@ -2882,6 +2968,60 @@ mod tests {
         let (_, upload) = session.upload(&plain_login, V3)?;
         let reply = upload.v3_reply_plain()?;
         assert_eq!(reply.data("data")?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_36_byte_encrypted_session_uses_plaintext_manifest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let share = dir.path().join("share");
+        std::fs::create_dir(&share)?;
+        std::fs::write(share.join("plain.txt"), b"plaintext manifest payload")?;
+        let key = ShareKey::generate(Some(3), Some(true))?;
+        let public = key.signer.as_ref().unwrap().verifying_key();
+        let (mut tunnel, _peer) = crate::wire::test_tunnels(&key.share)?;
+        tunnel.full_encryption_auth = true;
+        let folder = Folder::new(
+            share,
+            key,
+            dir.path().join("index"),
+            tunnel.local,
+            false,
+            Default::default(),
+        )?;
+        folder.scan()?;
+        let session = Session::new(
+            tunnel,
+            Arc::new(folder),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Rates::new(0, 0)?),
+        );
+        let wire_tree = session.wire_tree()?;
+        let wire_entry = wire_tree
+            .entries
+            .values()
+            .next()
+            .context("expected encrypted file entry")?;
+        let plain_tree = session.state_tree()?;
+        let (plain_path, plain_entry) = plain_tree
+            .entries
+            .iter()
+            .next()
+            .context("expected plaintext manifest entry")?;
+        assert_eq!(plain_path, &vec![b"plain.txt".to_vec()]);
+        assert!(plain_entry.field("main")?.get("epart").is_none());
+
+        // Plaintext entry round-trips back to the exact signed wire entry.
+        let restored = session.verify_session_entry(Some(&public), plain_entry)?;
+        assert_eq!(&restored, wire_entry);
+
+        // Ciphertext entry with epart is rejected on a verified 36-byte session.
+        assert!(session.verify_session_entry(Some(&public), wire_entry).is_err());
+
+        // Tampered plaintext entry fails signature verification.
+        let mut tampered = plain_entry.clone();
+        tampered.field_mut("main")?.put("size", int(1));
+        assert!(session.verify_session_entry(Some(&public), &tampered).is_err());
         Ok(())
     }
 }

@@ -77,10 +77,13 @@ class Client:
             for path, entry, digest in file_entries(
                 tunnel, channel, root, hash_fn=mat.hash_fn, digest_size=mat.digest_size,
             ):
-                verify_entry(entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw)
+                verify_entry(
+                    entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw,
+                    enc_key=mat.enc_key if tunnel.full_encryption_auth else None,
+                )
                 main = entry[b"main"]
                 if mat.enc_key is not None:
-                    logical = decrypt_manifest_main(main, mat.enc_key)
+                    logical = decrypt_manifest_main(main, mat.enc_key) if b"epart" in main else main
                     if logical[b"type"] != 1:
                         continue
                     display_path = tuple(logical[b"path"])
@@ -112,10 +115,13 @@ class Client:
                 include_symlinks=True, include_xattrs=True,
                 hash_fn=mat.hash_fn, digest_size=mat.digest_size,
             ):
-                verify_entry(entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw)
+                verify_entry(
+                    entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw,
+                    enc_key=mat.enc_key if tunnel.full_encryption_auth else None,
+                )
                 main = entry[b"main"]
                 if self._material.enc_key is not None:
-                    logical = decrypt_manifest_main(main, self._material.enc_key)
+                    logical = decrypt_manifest_main(main, self._material.enc_key) if b"epart" in main else main
                     display_path = tuple(logical[b"path"])
                 else:
                     logical = main

@@ -354,8 +354,12 @@ def serve_files(tunnel, items, *, hash_fn=sha, digest_size=20):
 
 def _inspect_remote_branch(
     tunnel, channel, verifier, root_children, top_name, *, hash_fn=sha, digest_size=20, sign_raw=False,
+    enc_key=None,
 ):
     """Fetch and verify all existing manifests under one root entry `top_name`."""
+    plain_manifest = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
+    if plain_manifest:
+        from .encrypted import encrypt_manifest_main
     if top_name not in root_children:
         return {}
     directories = {(): root_children}
@@ -372,6 +376,7 @@ def _inspect_remote_branch(
                 )
         expected = directories[path[:-1]][path[-1]]
         leaf = hash_fn(encode(main))
+        verify_key = enc_key if plain_manifest else None
         if main[b"type"] in (1, 2):
             if leaf != expected:
                 summary, children = node_summary_and_children(
@@ -380,10 +385,16 @@ def _inspect_remote_branch(
                 if summary != leaf:
                     raise ValueError("Node summary does not match its signed manifest")
                 directories[path] = children
-            verify_entry(entry, verifier, leaf, hash_fn=hash_fn, sign_raw=sign_raw)
+            verify_entry(entry, verifier, leaf, hash_fn=hash_fn, sign_raw=sign_raw, enc_key=verify_key)
         else:
-            verify_entry(entry, verifier, expected, hash_fn=hash_fn, sign_raw=sign_raw)
-        entries[path] = entry
+            verify_entry(entry, verifier, expected, hash_fn=hash_fn, sign_raw=sign_raw, enc_key=verify_key)
+        if plain_manifest:
+            if b"epart" in main:
+                raise ValueError("Plaintext D/E session offer must not contain epart")
+            wire_main = encrypt_manifest_main(main, enc_key)
+            entries[tuple(wire_main[b"path"])] = {**entry, b"main": wire_main}
+        else:
+            entries[path] = entry
     return entries
 
 
@@ -522,7 +533,13 @@ def _build_xattr_manifest(
     return _sign_manifest(signing, main, have=count, enc_key=enc_key, hash_fn=hash_fn, sign_raw=sign_raw)
 
 
-def _send_manifests(tunnel, state, manifests):
+def _send_manifests(tunnel, state, manifests, *, enc_key=None):
+    if enc_key is not None and getattr(tunnel, "full_encryption_auth", False):
+        manifests = [
+            {**entry, b"main": decrypt_manifest_main(entry[b"main"], enc_key)}
+            if b"epart" in entry[b"main"] else entry
+            for entry in manifests
+        ]
     for start in range(0, len(manifests), MANIFEST_BATCH_SIZE):
         tunnel.message(state, {b"m": b"files", b"files": manifests[start:start + MANIFEST_BATCH_SIZE]})
 
@@ -553,9 +570,10 @@ def _publish_on_tunnel(tunnel, material, parts, data, length, *, replace=False, 
         tunnel, public, password, bytes(digest_size), verify_public=material.verify_public,
     )
     children = node_children(tunnel, preflight, (), remote_root, hash_fn=hash_fn, digest_size=digest_size)
+    plain_manifest = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
     existing = _inspect_remote_branch(
-        tunnel, preflight, verifier, children, wire_path[0],
-        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+        tunnel, preflight, verifier, children, parts[0] if plain_manifest else wire_path[0],
+        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw, enc_key=enc_key,
     )
     tunnel.mux(4, preflight)
 
@@ -593,7 +611,7 @@ def _publish_on_tunnel(tunnel, material, parts, data, length, *, replace=False, 
     state, _, _ = open_state(
         tunnel, public, password, local_root, verify_public=material.verify_public,
     )
-    _send_manifests(tunnel, state, manifests)
+    _send_manifests(tunnel, state, manifests, enc_key=enc_key)
     print("Sent signed files on the merge substream", flush=True)
     if length > 0:
         serve_file(
@@ -622,9 +640,10 @@ def publish_symlink(wire, address, port, key, name, target, *, replace=False, pe
         tunnel, public, password, bytes(digest_size), verify_public=material.verify_public,
     )
     children = node_children(tunnel, preflight, (), remote_root, hash_fn=hash_fn, digest_size=digest_size)
+    plain_manifest = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
     existing = _inspect_remote_branch(
-        tunnel, preflight, verifier, children, wire_path[0],
-        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+        tunnel, preflight, verifier, children, parts[0] if plain_manifest else wire_path[0],
+        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw, enc_key=enc_key,
     )
     tunnel.mux(4, preflight)
 
@@ -655,7 +674,7 @@ def publish_symlink(wire, address, port, key, name, target, *, replace=False, pe
     state, _, _ = open_state(
         tunnel, public, password, local_root, verify_public=material.verify_public,
     )
-    _send_manifests(tunnel, state, manifests)
+    _send_manifests(tunnel, state, manifests, enc_key=enc_key)
     print("Sent signed symlink on the merge substream", flush=True)
     tunnel.mux(4, state)
     return True
@@ -664,7 +683,12 @@ def publish_symlink(wire, address, port, key, name, target, *, replace=False, pe
 def _confirm_publish_window(tunnel, material, local_root, manifests):
     """Fence a one-shot offer with the receiver's verified signed snapshot."""
     expected = {tuple(entry[b"main"][b"path"]): entry[b"sig"] for entry in manifests}
-    tops = {path[0] for path in expected}
+    plain_manifest = material.enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
+    tops = {
+        tuple(decrypt_manifest_main(entry[b"main"], material.enc_key)[b"path"])[0]
+        if plain_manifest else path[0]
+        for path, entry in ((tuple(e[b"main"][b"path"]), e) for e in manifests)
+    }
     deadline = time.monotonic() + PUBLISH_OFFER_IDLE
     best = 0
     while True:
@@ -683,7 +707,7 @@ def _confirm_publish_window(tunnel, material, local_root, manifests):
                 observed.update(_inspect_remote_branch(
                     tunnel, channel, verifier, children, top,
                     hash_fn=material.hash_fn, digest_size=material.digest_size,
-                    sign_raw=material.sign_raw,
+                    sign_raw=material.sign_raw, enc_key=material.enc_key,
                 ))
         except SubstreamClosed:
             # A native peer may close a state probe while applying the previous
@@ -722,7 +746,7 @@ def _publish_directory_windows(wire_factory, address, port, peer_id, material, l
             items = [by_path[path] for entry in window
                      if (path := tuple(entry[b"main"][b"path"])) in by_path]
             try:
-                _send_manifests(tunnel, channel, window)
+                _send_manifests(tunnel, channel, window, enc_key=enc_key)
                 if items:
                     serve_files(tunnel, items, hash_fn=material.hash_fn, digest_size=material.digest_size)
             finally:
@@ -805,9 +829,10 @@ def publish_directory(
             tunnel, public, password, bytes(digest_size), verify_public=material.verify_public,
         )
         children = node_children(tunnel, preflight, (), remote_root, hash_fn=hash_fn, digest_size=digest_size)
+        plain_manifest = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
         existing = _inspect_remote_branch(
-            tunnel, preflight, verifier, children, wire_base[0],
-            hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+            tunnel, preflight, verifier, children, base_parts[0] if plain_manifest else wire_base[0],
+            hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw, enc_key=enc_key,
         )
         tunnel.mux(4, preflight)
         publication_peer = tunnel.peer
@@ -912,9 +937,10 @@ def delete_remote(wire, address, port, key, remote_path, *, recursive=False, pee
         tunnel, public, password, bytes(digest_size), verify_public=material.verify_public,
     )
     children = node_children(tunnel, preflight, (), remote_root, hash_fn=hash_fn, digest_size=digest_size)
+    plain_manifest = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
     existing = _inspect_remote_branch(
-        tunnel, preflight, verifier, children, wire_parts[0],
-        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
+        tunnel, preflight, verifier, children, parts[0] if plain_manifest else wire_parts[0],
+        hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw, enc_key=enc_key,
     )
     tunnel.mux(4, preflight)
 
@@ -960,7 +986,7 @@ def delete_remote(wire, address, port, key, remote_path, *, recursive=False, pee
     state, _, _ = open_state(
         tunnel, public, password, local_root, verify_public=material.verify_public,
     )
-    _send_manifests(tunnel, state, tombstones)
+    _send_manifests(tunnel, state, tombstones, enc_key=enc_key)
     print(f"Sent {len(tombstones)} signed tombstone(s) on the merge substream", flush=True)
     tunnel.mux(4, state)
     return len(tombstones)
