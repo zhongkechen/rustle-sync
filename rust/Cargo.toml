@@ -9,6 +9,9 @@ repository = "https://github.com/zhongkechen/rustle-sync"
 readme = "README.md"
 include = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "src/**", "assets/**"]
 
+[features]
+protected-db = ["rusqlite/bundled-sqlcipher"]
+
 [dependencies]
 aes = "0.9"
 anyhow = "1"

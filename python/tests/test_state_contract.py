@@ -35,6 +35,41 @@ class DiskContractTests(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_legacy_stage_upgrade_validates_before_enabling_wal(self):
+        for valid in (False, True):
+            with self.subTest(valid=valid), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "rustle-sync.sqlite3"
+                store = Store(tmp)
+                store.close()
+                with sqlite3.connect(path) as db:
+                    db.execute("PRAGMA journal_mode = DELETE")
+                    db.execute("DROP TABLE partial_stage_progress")
+                    if not valid:
+                        db.execute("UPDATE settings SET value='null' WHERE name='peer_id'")
+                db.close()
+                previous = path.read_bytes()
+                if not valid:
+                    with self.assertRaisesRegex(ValueError, "Invalid persisted peer ID"):
+                        Store(tmp)
+                    self.assertEqual(path.read_bytes(), previous)
+                    with sqlite3.connect(path) as db:
+                        self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+                        self.assertIsNone(db.execute(
+                            "SELECT 1 FROM sqlite_schema WHERE name='partial_stage_progress'"
+                        ).fetchone())
+                    db.close()
+                else:
+                    upgraded = Store(tmp)
+                    try:
+                        with upgraded.transaction() as db:
+                            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+                            self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (2,))
+                            self.assertEqual(db.execute(
+                                "SELECT 1 FROM sqlite_schema WHERE name='partial_stage_progress'"
+                            ).fetchone(), (1,))
+                    finally:
+                        upgraded.close()
+
     def test_folder_update_keeps_extension_fields(self):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)
@@ -146,9 +181,11 @@ class DiskContractTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)
             try:
-                stage = str(Path(tmp) / ".TransferJobs" / "fixture-a" / "recv")
-                key = StandardKey.generate(version=2).key.decode()
-                job = {"id": "fixture-a", "key": key, "staging_path": stage}
+                stage = str(store.directory / ".TransferJobs" / "fixture-a" / "recv")
+                key = StandardKey.generate(version=2).read_key
+                job = {"id": "fixture-a", "key": key, "staging_path": stage, "master": False,
+                       "name": "fixture", "job_type": 5, "state": 3, "created_at": 42,
+                       "dest_path": str(Path(tmp).parent / "dest")}
                 wrong = FolderConfig("__job_fixture-a", key, "fixture", "/wrong", service=True)
                 with self.assertRaisesRegex(ValueError, "registration does not match"):
                     store.put_job("fixture-a", job, folder=wrong)

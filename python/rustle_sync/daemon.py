@@ -42,7 +42,7 @@ from .jobs import (
     JOB_STATE_SEEDING, JOB_STATE_VERSION, JOB_STATE_WAITING_COMMIT, JOB_STATE_WORKING,
     JOB_TYPE_MASTER_SHARE_FILES, JOB_TYPE_SLAVE_SHARE_FILES, MAX_SHARE_FILE_TTL,
     DeliveryError, TransferJobRecord, deliver_received_files, encode_job_link, is_job_folder_id,
-    job_folder_id, job_id_from_folder_id, parse_job_link as parse_transfer_link,
+    job_folder_id, job_id_from_folder_id, parse_job_link as parse_transfer_link, validate_job_registrations,
     source_files_modified, stage_source_paths, verify_downloaded_file,
 )
 from .lan import (
@@ -436,14 +436,15 @@ class Node:
         self.default_sync_level = int(store.setting("default_sync_level", 0))
         if self.default_sync_level not in (0, 1, 2):
             self.default_sync_level = 0
+        # Validate the entire job and service registration set before opening
+        # folders or doing startup writes/cleanup.
         for raw_job in store.jobs():
-            try:
-                rec = TransferJobRecord.from_dict(raw_job)
-                self.transfer_jobs[rec.id] = rec
-            except (TypeError, KeyError, ValueError):
-                log.warning("Skipping corrupt transfer job record")
+            rec = TransferJobRecord.from_disk(raw_job, store.directory)
+            self.transfer_jobs[rec.id] = rec
+        configs = {config.id: config for config in store.folders()}
+        validate_job_registrations(self.transfer_jobs, configs)
         stale_job_folders = []
-        for folder_cfg in store.folders():
+        for folder_cfg in configs.values():
             if not folder_cfg.key:
                 folder_obj = self.advanced.load(folder_cfg)
                 if folder_obj is not None:
@@ -3147,7 +3148,8 @@ def serve_main(args):
     elif args.link_domain is not None:
         config["link_url"] = args.link_domain
     require_standard_tls_psk()
-    store = Store(args.storage or config.get("storage_path", ".rustle-sync"))
+    store = Store(args.storage or config.get("storage_path", ".rustle-sync"),
+                  protection=getattr(args, "storage_protection", "auto"))
     node = None
     try:
         node = Node(store, config)

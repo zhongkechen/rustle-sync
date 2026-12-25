@@ -12,6 +12,9 @@ license = "MPL-2.0"
 license-files = ["LICENSE"]
 dependencies = ["cryptography>=40"]
 
+[project.optional-dependencies]
+protected-db = ["sqlcipher3>=0.6.2,<0.7"]
+
 [project.scripts]
 rustle-sync = "rustle_sync.__main__:main"
 
@@ -19,4 +22,4 @@ rustle-sync = "rustle_sync.__main__:main"
 packages = ["rustle_sync"]
 
 [tool.setuptools.package-data]
-rustle_sync = ["assets/*", "state_schema.sql", "ffdhe2048.pem"]
+rustle_sync = ["assets/*", "state_schema.sql", "protected_schema.sql", "protected_preflight.sql", "ffdhe2048.pem"]

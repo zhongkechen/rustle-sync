@@ -73,6 +73,8 @@ class InvitationLifecycleTests(DaemonTestCase):
             key for key, value in persisted[b"invite_ids"].items() if value == public_id
         ]
         self.assertIn(wire_route, persisted[b"invites"])
+        self.assertEqual(len(public_id), 20)
+        self.assertEqual(persisted[b"invite_expiry"][wire_route], retained["expires_at"])
         self.assertNotEqual(public_id, wire_route)
         self.assertNotEqual(public_id, persisted[b"invites"][wire_route])
         owner.start(10)
@@ -99,6 +101,12 @@ class InvitationLifecycleTests(DaemonTestCase):
         owner.http("DELETE", f"{route}/{retained['id']}")
         self.assertEqual(active(), {})
         publish("after-revocation.dat", b"approved member after invitation revocation")
+        owner.stop()
+        [(raw,)] = data(owner, "SELECT data FROM advanced_shares WHERE folder = ?", (fid,))
+        persisted = decode(raw)
+        for field in (b"invites", b"invite_expiry", b"invite_ids"):
+            with self.subTest(field=field):
+                self.assertNotIn(wire_route, persisted.get(field, {}))
 
     @requires_version("v3", feature="advanced", peer_fixture="legacy invitation applicant")
     def test_owner_redelivers_denial_on_new_substream(self):

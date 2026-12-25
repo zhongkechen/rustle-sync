@@ -225,6 +225,151 @@ pub(crate) struct ArchiveRow {
     pub(crate) stamp: Vec<u8>,
 }
 
+pub(crate) fn decode_legacy_advanced_record(raw: &[u8]) -> Result<BValue> {
+    let record = decode(raw)?;
+    check_advanced_tags(&record)?;
+    Ok(record)
+}
+
+fn check_advanced_tags(record: &BValue) -> Result<()> {
+    record
+        .map()
+        .context("Invalid stored advanced share record")?;
+    ensure!(
+        record.data("protocol").ok() == Some(b"advanced".as_slice())
+            && record.num("version").ok() == Some(1),
+        "Unsupported stored advanced share protocol or version"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_advanced_rows(db: &Connection, storage: &Path) -> Result<()> {
+    use crate::advanced::{AclStorage, Advanced, Identity};
+    let mut shares = std::collections::BTreeSet::new();
+    let mut query = db.prepare("SELECT data, folder FROM advanced_shares")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let record = decode_legacy_advanced_record(&row.get::<_, Vec<u8>>(0)?)?;
+        for field in [
+            "descriptor",
+            "share_id",
+            "keypairs",
+            "device_credential",
+            "acl_tip",
+            "cutoffs",
+            "reservations",
+        ] {
+            ensure!(
+                record.get(field).is_none(),
+                "mixed advanced share protocols"
+            );
+        }
+        let owner = record.num("owner")?;
+        ensure!(matches!(owner, 0 | 1), "invalid advanced owner");
+        for field in ["revoked", "denied"] {
+            ensure!(
+                matches!(record.number_or(field, 0)?, 0 | 1),
+                "invalid advanced flag"
+            );
+        }
+        let keys = record.field("identity")?;
+        std::str::from_utf8(keys.data("name")?)?;
+        let identity = std::sync::Arc::new(Identity::load_pkcs8(keys)?);
+        let denied = record.number_or("denied", 0)? == 1;
+        if record.get("root").is_none() {
+            ensure!(
+                owner == 0
+                    && record.get("access").is_none()
+                    && record.get("acl").is_none()
+                    && record.data("share")?.len() == 32
+                    && record.number_or("revoked", 0)? == 0
+                    && record.data("invite")?.len() == if denied { 0 } else { 20 },
+                "invalid pending or denied advanced enrollment"
+            );
+            ensure!(
+                shares.insert(record.data("share")?.to_vec()),
+                "duplicate advanced registration"
+            );
+            continue;
+        }
+        ensure!(
+            !denied && (record.get("invite").is_none() || record.data("invite")?.is_empty()),
+            "enrolled share has an outstanding invitation or denial"
+        );
+        let acl = record.field("acl")?;
+        let enrollment = dict([
+            ("root_cert", record.field("root")?.clone()),
+            ("access_cert", record.field("access")?.clone()),
+            ("acl", acl.field("entries")?.clone()),
+        ]);
+        let pinned = record
+            .get("share")
+            .map(|v| Ok::<[u8; 32], anyhow::Error>(v.bytes()?.try_into()?))
+            .transpose()?;
+        let advanced = Advanced::load(
+            identity.clone(),
+            &enrollment,
+            pinned,
+            AclStorage {
+                volume: storage.to_owned(),
+                folder: row.get(1)?,
+            },
+            Some((acl.data("hash")?, record.number_or("revoked", 0)? == 1)),
+        )?;
+        ensure!(
+            shares.insert(advanced.share.to_vec()),
+            "duplicate advanced registration"
+        );
+        ensure!(
+            (advanced.owner == identity.user) == (owner == 1),
+            "stored owner differs from authority"
+        );
+    }
+    Ok(())
+}
+
+// Match records by their path within their parent, never by array position.
+// Keep unknown values opaque, including nested values written by newer clients.
+fn merge_job_items(old: &Value, current: &mut Value, id: &str) -> Result<()> {
+    let mut prior = std::collections::BTreeMap::new();
+    for item in old.as_array().into_iter().flatten() {
+        let path = item[id].as_str().context("missing persisted job path")?;
+        ensure!(
+            prior.insert(path, item).is_none(),
+            "ambiguous persisted job path"
+        );
+    }
+    for item in current.as_array_mut().context("expected transfer array")? {
+        let path = item[id].as_str().context("missing job path")?;
+        let Some(saved) = prior.remove(path) else {
+            continue;
+        };
+        if id == "src_path" {
+            merge_job_items(&saved["files"], &mut item["files"], "path")?;
+        }
+        let fields = item.as_object_mut().context("invalid job item")?;
+        for (key, value) in saved.as_object().context("invalid stored job item")? {
+            if !(id == "path" && key == "ino") && !fields.contains_key(key) {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_master_path(root: Option<&str>, storage: &Path) -> Result<()> {
+    let path = Path::new(root.context("missing device-link directory")?);
+    ensure!(
+        path.parent() == Some(storage)
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".SyncUser")),
+        "invalid device-link directory"
+    );
+    Ok(())
+}
+
 pub(crate) struct SqliteStore {
     db: Connection,
     storage: PathBuf,
@@ -236,7 +381,16 @@ fn database_path(storage: &Path) -> PathBuf {
 }
 
 impl SqliteStore {
+    fn reject_protected_volume(storage: &Path) -> Result<()> {
+        match fs::symlink_metadata(storage.join("volume.key")) {
+            Ok(_) => anyhow::bail!("Protected volume requires an encrypted storage backend"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("checking for volume protection"),
+        }
+    }
+
     pub(super) fn initialize(storage: &Path, initial_peer: Option<PeerId>) -> Result<Self> {
+        Self::reject_protected_volume(storage)?;
         use std::os::unix::fs::OpenOptionsExt;
         let path = database_path(storage);
         if !path.exists() {
@@ -257,11 +411,16 @@ impl SqliteStore {
             )?;
         }
         let store = Self::open(storage)?;
+        validate_advanced_rows(&store.db, storage)?;
+        store.read_jobs()?;
         if store
             .db
             .prepare("SELECT length FROM partial_stage_progress LIMIT 0")
             .is_err()
         {
+            store
+                .peer_id()?
+                .context("missing peer ID in existing shared volume")?;
             let (_, schema) = SCHEMA
                 .split_once("-- BEGIN partial stage tables")
                 .context("missing partial-stage schema")?;
@@ -273,21 +432,148 @@ impl SqliteStore {
         Ok(store)
     }
 
+    fn read_jobs(&self) -> Result<std::collections::BTreeMap<String, Job>> {
+        Self::read_jobs_from(&self.db, &self.storage)
+    }
+
+    #[cfg(feature = "protected-db")]
+    pub(crate) fn validate_registrations(db: &Connection, storage: &Path) -> Result<()> {
+        let mut shares = std::collections::BTreeSet::new();
+        let mut query = db.prepare(
+            "SELECT f.id, f.config, a.folder IS NOT NULL FROM folders f
+            LEFT JOIN advanced_shares a ON a.folder=f.id",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let cfg: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            let advanced: bool = row.get(2)?;
+            ensure!(
+                valid_folder_id(&id)
+                    && cfg["id"] == id
+                    && cfg["name"].is_string()
+                    && cfg
+                        .get("path")
+                        .is_some_and(|p| p.is_null()
+                            || p.as_str().is_some_and(|s| Path::new(s).is_absolute())),
+                "invalid protected folder registration"
+            );
+            let key = cfg["key"].as_str().context("missing folder key")?;
+            ensure!(key.is_empty() == advanced, "invalid advanced registration");
+            let service = cfg
+                .get("service")
+                .map_or(Some(false), Value::as_bool)
+                .context("invalid service flag")?;
+            let master = id == MASTER_ID;
+            ensure!(
+                service == (master || id.starts_with("__job_"))
+                    && !(service && advanced)
+                    && master == key.starts_with('M'),
+                "invalid protected service registration"
+            );
+            if master {
+                validate_master_path(cfg["path"].as_str(), storage)?;
+            }
+            let format = if advanced {
+                "advanced"
+            } else {
+                ensure!(
+                    {
+                        let parsed = ShareKey::parse(key)?;
+                        parsed.text == key && shares.insert(parsed.share)
+                    },
+                    "invalid or duplicate protected folder key"
+                );
+                &key[..1]
+            };
+            ensure!(
+                cfg["format"] == format,
+                "unsupported protected folder format"
+            );
+        }
+        Self::read_jobs_from(db, storage)?;
+        // Check wire paths even for disconnected roots. Share-level signature
+        // checks still run before use.
+        let mut index = db.prepare(
+            "SELECT path, entry, info, stamp, folder FROM files UNION ALL
+            SELECT path, entry, info, baseline, folder FROM partial_files",
+        )?;
+        let mut entries = index.query([])?;
+        while let Some(row) = entries.next()? {
+            row.get_ref(4)?.as_str()?;
+            let entry = decode(row.get_ref(1)?.as_blob()?)?;
+            let main = entry.field("main")?;
+            let path = crate::crypto::read_path(main.field("path")?)?;
+            ensure!(
+                path.join(&b'/') == row.get_ref(0)?.as_blob()?
+                    && entry.data("sig")?.len() == 64
+                    && main.data("owner")?.len() == 20
+                    && matches!(main.num("type")?, 1 | 2 | 3 | 5)
+                    && matches!(main.num("state")?, 1 | 2),
+                "invalid protected file index"
+            );
+            main.num("time")?;
+            if let Some(info) = row.get_ref(2)?.as_blob_or_null()? {
+                decode(info)?.map()?;
+            }
+            if let Some(stamp) = row.get_ref(3)?.as_blob_or_null()? {
+                decode(stamp)?.list()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_jobs_from(
+        db: &Connection,
+        storage: &Path,
+    ) -> Result<std::collections::BTreeMap<String, Job>> {
+        let mut jobs = std::collections::BTreeMap::new();
+        let mut query = db.prepare("SELECT id,data FROM transfer_jobs")?;
+        for result in query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (id, raw) = result?;
+            let job = Job::from_disk_state(storage, &id, &serde_json::from_str(&raw)?)?;
+            jobs.insert(id, job);
+        }
+        let mut registered = std::collections::BTreeSet::new();
+        for (id, data) in Self::folders_from::<Value>(db)? {
+            let Some(job_id) = id.strip_prefix("__job_") else {
+                continue;
+            };
+            let job = jobs.get(job_id).context("missing persisted transfer job")?;
+            ensure!(
+                data["id"].as_str() == Some(&id)
+                    && data["service"] == true
+                    && data["key"].as_str() == Some(job.disk_key()),
+                "unsupported transfer job registration"
+            );
+            if job.active_on_disk() {
+                let stage = job.disk_stage(storage);
+                ensure!(
+                    stage
+                        .to_str()
+                        .is_some_and(|stage| data["path"].as_str() == Some(stage)),
+                    "stored job folder path mismatch"
+                );
+                registered.insert(job_id.to_owned());
+            }
+        }
+        ensure!(
+            jobs.iter()
+                .all(|(id, job)| !job.active_on_disk() || registered.contains(id)),
+            "active transfer job has no service registration"
+        );
+        Ok(jobs)
+    }
+
     pub(super) fn load_v1(&self, defaults: Settings) -> Result<State> {
         let advanced_ids: std::collections::BTreeSet<_> = self
             .advanced_rows()?
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        let mut jobs = std::collections::BTreeMap::new();
-        let mut query = self.db.prepare("SELECT id,data FROM transfer_jobs")?;
-        for result in query.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (id, raw) = result?;
-            let job = Job::from_disk_state(&self.storage, &id, &serde_json::from_str(&raw)?)?;
-            jobs.insert(id, job);
-        }
+        let jobs = self.read_jobs()?;
         let mut folders = std::collections::BTreeMap::new();
         let mut master = None;
         for (local_id, data) in self.folders::<Value>()? {
@@ -361,15 +647,7 @@ impl SqliteStore {
                 );
             }
             if is_master {
-                let path = Path::new(root.context("missing device-link directory")?);
-                ensure!(
-                    path.parent() == Some(self.storage.as_path())
-                        && path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with(".SyncUser")),
-                    "invalid device-link directory"
-                );
+                validate_master_path(root, &self.storage)?;
             }
             let hosts = data.get("hosts").cloned().unwrap_or_else(|| json!([]));
             let hosts = serde_json::from_value::<Vec<String>>(hosts)?
@@ -570,13 +848,24 @@ impl SqliteStore {
                 .map(|value| serde_json::from_str(value))
                 .transpose()?
                 .unwrap_or_default();
-            let current = job.to_disk_state(&self.storage)?;
-            row.extend(
-                current
-                    .as_object()
-                    .context("invalid transfer job record")?
-                    .clone(),
-            );
+            let mut current = job.to_disk_state(&self.storage)?;
+            for (field, identity) in [("sources", "src_path"), ("delivered_files", "dest_path")] {
+                if let Some(old) = row.get(field) {
+                    merge_job_items(old, &mut current[field], identity)?;
+                }
+            }
+            let Value::Object(fields) = current else {
+                anyhow::bail!("invalid transfer job record")
+            };
+            if fields
+                .iter()
+                .all(|(name, value)| row.get(name) == Some(value))
+            {
+                continue;
+            }
+            row.extend(fields);
+            let row = Value::Object(row);
+            Job::from_disk_state(&self.storage, id, &row)?;
             tx.execute(
                 "INSERT INTO transfer_jobs VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                 params![id, serde_json::to_string(&row)?],
@@ -605,7 +894,11 @@ impl SqliteStore {
         })?;
         rows.map(|row| {
             let (id, config, data) = row?;
-            Ok((id, serde_json::from_str(&config)?, decode(&data)?))
+            Ok((
+                id,
+                serde_json::from_str(&config)?,
+                decode_legacy_advanced_record(&data)?,
+            ))
         })
         .collect()
     }
@@ -621,6 +914,12 @@ impl SqliteStore {
             valid_folder_id(id) && id != MASTER_ID && !id.starts_with("__job_"),
             "invalid advanced registration ID"
         );
+        data.map().context("Invalid stored advanced share record")?;
+        if data.get("protocol").is_some() || data.get("version").is_some() {
+            check_advanced_tags(&data)?;
+        }
+        data.put("protocol", bytes("advanced"));
+        data.put("version", int(1));
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -632,7 +931,7 @@ impl SqliteStore {
             )
             .optional()?;
         if let Some(prior) = prior.as_deref() {
-            let saved = decode(prior)?;
+            let saved = decode_legacy_advanced_record(prior)?;
             let mut merged = saved.map()?.clone();
             merged.extend(data.map()?.clone());
             if let Some(acl) = saved.get("acl") {
@@ -705,7 +1004,7 @@ impl SqliteStore {
             [id],
             |row| row.get(0),
         )?;
-        let mut saved = decode(&raw)?;
+        let mut saved = decode_legacy_advanced_record(&raw)?;
         saved.put("acl", dict([("entries", entries), ("hash", bytes(hash))]));
         if revoked {
             saved.put("revoked", int(1));
@@ -737,6 +1036,7 @@ impl SqliteStore {
     /// Called only under the daemon's existing exclusive volume lock.
     /// Never silently creates a second or empty volume at this path.
     pub(crate) fn open(storage: &Path) -> Result<Self> {
+        Self::reject_protected_volume(storage)?;
         let path = database_path(storage);
         let metadata = fs::symlink_metadata(&path).context("opening shared state database")?;
         ensure!(
@@ -930,9 +1230,11 @@ impl SqliteStore {
     }
 
     pub(crate) fn folders<T: DeserializeOwned>(&self) -> Result<Vec<(String, T)>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT id, config FROM folders ORDER BY id")?;
+        Self::folders_from(&self.db)
+    }
+
+    fn folders_from<T: DeserializeOwned>(db: &Connection) -> Result<Vec<(String, T)>> {
+        let mut stmt = db.prepare("SELECT id, config FROM folders ORDER BY id")?;
         let mut rows = stmt.query([])?;
         let mut configs = Vec::new();
         while let Some(row) = rows.next()? {
@@ -1391,6 +1693,11 @@ mod tests {
             "staging_path": stage, "created_at": 42,
         });
         let job = Job::from_disk_state(tmp.path(), id, &raw)?;
+        assert_eq!(job.to_disk_state(tmp.path())?["ttl"], 3 * 86400);
+        let mut unlimited = raw.clone();
+        unlimited["ttl"] = json!(0);
+        let unlimited = Job::from_disk_state(tmp.path(), id, &unlimited)?;
+        assert_eq!(unlimited.to_disk_state(tmp.path())?["ttl"], 0);
         let registration = Registration {
             path: stage,
             secret: key,

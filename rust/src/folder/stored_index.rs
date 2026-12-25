@@ -327,10 +327,14 @@ mod tests {
         let writer = Arc::new(Identity::create(b"Fixture writer")?);
         let writer_id = writer.user;
         let enrollment = owner.enroll_owner(local_peer)?;
-        let owner_record = dict([(
-            "members",
-            Value::Dict(Dict::from([(writer_id.to_vec(), writer.public())])),
-        )]);
+        let owner_record = dict([
+            ("protocol", bytes("advanced")),
+            ("version", int(1)),
+            (
+                "members",
+                Value::Dict(Dict::from([(writer_id.to_vec(), writer.public())])),
+            ),
+        ]);
         db.execute(
             "INSERT INTO advanced_shares VALUES (?1,?2)",
             params![id, encode(&owner_record)],

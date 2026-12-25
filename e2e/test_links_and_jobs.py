@@ -93,6 +93,14 @@ class LinkAndJobTests(DaemonTestCase):
             self.assertEqual(data(receiver, "SELECT id FROM folders WHERE id GLOB '__job_*'"), [])
 
         check_empty()
+        # A failed import must not create a task that prevents the next restart.
+        legacy = "rslsync://s=B" + "A" * 32 + "&fc=1"
+        for suffix in ("&e=9223372036854775808", "&f=first&f=second", "&sz=9223372036854775808"):
+            status, _, _ = raw_request(receiver.http_port, "POST", "/api/v2/jobs/receive",
+                                       headers={"Content-Type": "application/json"},
+                                       body=json.dumps({**request, "link": legacy + suffix}))
+            self.assertEqual(status, 400)
+            check_empty()
         job = receiver.http("POST", "jobs/receive", request)
         jid = job["id"]
         route = f"jobs/{jid}"

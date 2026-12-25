@@ -101,18 +101,21 @@ class DaemonTests(unittest.TestCase):
     def test_serve_rejects_missing_tls_psk_before_opening_storage(self):
         from rustle_sync.__main__ import main
 
-        storage = self.root / "unsupported-psk"
-        stderr = StringIO()
-        with (patch("rustle_sync.daemon.ssl.HAS_PSK", False),
-              patch("rustle_sync.daemon.Store", side_effect=AssertionError("opened storage")),
-              patch("sys.argv", ["rustle-sync", "serve", "--storage", str(storage)]),
-              redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped):
-            main()
-        self.assertEqual(stopped.exception.code, 1)
-        self.assertIn("Python 3.13+", stderr.getvalue())
-        self.assertIn("OpenSSL", stderr.getvalue())
-        self.assertIn("ssl.HAS_PSK", stderr.getvalue())
-        self.assertFalse(storage.exists())
+        for protection in ("auto", "plain", "encrypted"):
+            with self.subTest(protection=protection):
+                storage = self.root / f"unsupported-psk-{protection}"
+                stderr = StringIO()
+                with (patch("rustle_sync.daemon.ssl.HAS_PSK", False),
+                      patch("rustle_sync.daemon.Store", side_effect=AssertionError("opened storage")),
+                      patch("sys.argv", ["rustle-sync", "serve", "--storage", str(storage),
+                                         "--storage-protection", protection]),
+                      redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped):
+                    main()
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertIn("Python 3.13+", stderr.getvalue())
+                self.assertIn("OpenSSL", stderr.getvalue())
+                self.assertIn("ssl.HAS_PSK", stderr.getvalue())
+                self.assertFalse(storage.exists())
 
     def test_node_rejects_missing_tls_psk_before_reading_peer_identity(self):
         store = Mock(spec=Store)

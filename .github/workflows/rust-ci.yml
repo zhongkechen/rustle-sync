@@ -100,3 +100,20 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"
+
+  protected-storage-contract:
+    name: Protected storage component conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install './python[protected-db]'
+      - name: Verify encrypted SQLite and object exchange in both directions
+        run: |
+          RUSTLE_SQLCIPHER_PYTHON="$(command -v python)" \
+            cargo +stable test --locked --manifest-path rust/Cargo.toml --features protected-db --test protected_db
