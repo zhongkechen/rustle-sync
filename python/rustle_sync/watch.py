@@ -63,10 +63,14 @@ def _match_fsevents(events, roots):
     for raw_path, flags in events:
         if flags & FSEVENT_FLAG_HISTORY_DONE:
             continue
-        if flags & (FSEVENT_FLAG_USER_DROPPED | FSEVENT_FLAG_KERNEL_DROPPED):
+        if flags & (FSEVENT_FLAG_USER_DROPPED | FSEVENT_FLAG_KERNEL_DROPPED
+                    | FSEVENT_FLAG_ROOT_CHANGED | FSEVENT_FLAG_MOUNT | FSEVENT_FLAG_UNMOUNT):
             changed.update(roots)
             continue
         path = _trim_slash(raw_path)
+        if not path and (flags & FSEVENT_FLAG_MUST_SCAN_SUBDIRS):
+            changed.update(roots)
+            continue
         for fid, root in normalized:
             if fid in changed:
                 continue

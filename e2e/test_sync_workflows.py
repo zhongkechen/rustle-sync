@@ -492,3 +492,42 @@ class SyncWorkflowTests(DaemonTestCase):
 
         (source / name).unlink()
         wait_until(lambda: not (target.share / name).exists(), timeout=15)
+
+    @requires_version("v2", feature="sync")
+    def test_filesystem_notifications_drive_sync_without_periodic_scan(self):
+        sender = self.start_node("notify-sender", folder_rescan_interval=3600)
+        receiver = self.start_node("notify-receiver", command=self.peer_command, folder_rescan_interval=3600)
+        write(sender, "seed.txt", b"initial seed")
+        created = sender.add("ab")
+        joined = receiver.add("ab", created["read_key"])
+        receiver.connect(joined["id"], sender)
+        wait_for("initial seed file sync", 20,
+                 lambda: (receiver.share / "seed.txt").is_file()
+                 and (receiver.share / "seed.txt").read_bytes() == b"initial seed")
+
+        # All subsequent mutations must propagate via OS notifications (inotify / FSEvents),
+        # far sooner than the 3600s periodic rescan interval.
+        live = sender.share / "nested" / "live.txt"
+        live.parent.mkdir()
+        live.write_bytes(b"created-via-notification")
+        peer_live = receiver.share / "nested" / "live.txt"
+        wait_for("created file synced via OS notification", 15,
+                 lambda: peer_live.is_file() and peer_live.read_bytes() == b"created-via-notification")
+
+        live.write_bytes(b"updated-via-notification")
+        wait_for("updated file synced via OS notification", 15,
+                 lambda: peer_live.is_file() and peer_live.read_bytes() == b"updated-via-notification")
+
+        live.unlink()
+        wait_for("deleted file synced via OS notification", 15,
+                 lambda: not peer_live.exists())
+
+        ignore_list = sender.share / ".sync" / "IgnoreList"
+        ignore_list.parent.mkdir(exist_ok=True)
+        ignore_list.write_text("*.ignored\n", encoding="utf-8")
+        (sender.share / "skip.ignored").write_bytes(b"must stay local")
+        (sender.share / "after-rule.txt").write_bytes(b"visible after rule")
+        wait_for("post-rule file synced via OS notification", 15,
+                 lambda: (receiver.share / "after-rule.txt").is_file()
+                 and (receiver.share / "after-rule.txt").read_bytes() == b"visible after rule")
+        self.assertFalse((receiver.share / "skip.ignored").exists())

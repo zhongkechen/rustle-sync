@@ -26,7 +26,13 @@ from rustle_sync.publish import metadata
 from rustle_sync.resume import PieceStream
 from rustle_sync.store import Store
 from rustle_sync.streams import _listxattr, _setxattr
-from rustle_sync.watch import FSEVENT_FLAG_HISTORY_DONE, FSEVENT_FLAG_ROOT_CHANGED, _match_fsevents
+from rustle_sync.watch import (
+    FSEVENT_FLAG_HISTORY_DONE,
+    FSEVENT_FLAG_MOUNT,
+    FSEVENT_FLAG_MUST_SCAN_SUBDIRS,
+    FSEVENT_FLAG_ROOT_CHANGED,
+    _match_fsevents,
+)
 
 
 class DiscoveredRosterTests(unittest.TestCase):
@@ -268,6 +274,18 @@ class DaemonTests(unittest.TestCase):
         )
         self.assertEqual(
             _match_fsevents([(b"/private/tmp/share", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            {"f1"},
+        )
+        self.assertEqual(
+            _match_fsevents([(b"/private/tmp/other", FSEVENT_FLAG_ROOT_CHANGED)], roots),
+            {"f1"},
+        )
+        self.assertEqual(
+            _match_fsevents([(b"/Volumes/Disk", FSEVENT_FLAG_MOUNT)], roots),
+            {"f1"},
+        )
+        self.assertEqual(
+            _match_fsevents([(b"", FSEVENT_FLAG_MUST_SCAN_SUBDIRS)], roots),
             {"f1"},
         )
 

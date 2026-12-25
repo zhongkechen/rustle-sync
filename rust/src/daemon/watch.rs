@@ -147,7 +147,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{relevant_fsevent, FseventPending};
+    use super::{relevant_fsevent, FseventPending, StreamRetry};
     #[cfg(test)]
     use super::{FSEVENT_HISTORY_DONE, FSEVENT_REPLACE_STREAM};
     use std::collections::{BTreeMap, BTreeSet};
@@ -159,7 +159,7 @@ mod platform {
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     type CFAllocatorRef = *const c_void;
     type CFTypeRef = *const c_void;
@@ -329,6 +329,7 @@ mod platform {
         stream: FSEventStreamRef,
         roots: BTreeMap<PathBuf, PathBuf>,
         signal: Arc<(Mutex<FseventPending>, Condvar)>,
+        retry: StreamRetry,
     }
 
     impl Watch {
@@ -344,7 +345,14 @@ mod platform {
                 stream: ptr::null_mut(),
                 roots: BTreeMap::new(),
                 signal: Arc::new((Mutex::new(FseventPending::default()), Condvar::new())),
+                retry: StreamRetry::new(),
             })
+        }
+
+        fn note_failure(&mut self, now: Instant) {
+            if self.retry.record_failure(now) {
+                eprintln!("FSEvents stream unavailable; periodic scans continue while retrying");
+            }
         }
 
         fn stop_stream(&mut self) {
@@ -373,19 +381,25 @@ mod platform {
                 .lock()
                 .map(|mut pending| pending.take_stream_replacement())
                 .unwrap_or(false);
-            if !replace_stream
-                && resolved == self.roots
-                && (!self.stream.is_null() || self.roots.is_empty())
-            {
-                return;
+            let now = Instant::now();
+            let roots_changed = resolved != self.roots;
+            if !replace_stream && !roots_changed {
+                if !self.stream.is_null() || self.roots.is_empty() {
+                    return;
+                }
+                if !self.retry.due(now) {
+                    return;
+                }
             }
             self.stop_stream();
             self.roots = resolved;
             if self.roots.is_empty() {
+                self.retry.reset();
                 return;
             }
             let canonical: BTreeSet<_> = self.roots.values().collect();
-            let mut cf_strings = Vec::with_capacity(canonical.len());
+            let expected = canonical.len();
+            let mut cf_strings = Vec::with_capacity(expected);
             for path in canonical {
                 let raw = path.as_os_str().as_bytes();
                 // SAFETY: raw points to valid UTF-8/path bytes for the duration of the call.
@@ -402,7 +416,11 @@ mod platform {
                     cf_strings.push(cf);
                 }
             }
-            if cf_strings.is_empty() {
+            if cf_strings.len() != expected || cf_strings.is_empty() {
+                for cf in cf_strings {
+                    unsafe { CFRelease(cf) };
+                }
+                self.note_failure(now);
                 return;
             }
             // SAFETY: cf_strings contains valid retained CFStringRef pointers.
@@ -418,6 +436,7 @@ mod platform {
                 unsafe { CFRelease(cf) };
             }
             if array.is_null() {
+                self.note_failure(now);
                 return;
             }
             let state = Box::into_raw(Box::new(CallbackState {
@@ -453,6 +472,7 @@ mod platform {
             unsafe { CFRelease(array) };
             if stream.is_null() {
                 unsafe { release_state(state as *const c_void) };
+                self.note_failure(now);
                 return;
             }
             unsafe {
@@ -460,10 +480,14 @@ mod platform {
                 if FSEventStreamStart(stream) == 0 {
                     FSEventStreamInvalidate(stream);
                     FSEventStreamRelease(stream);
+                    self.note_failure(now);
                     return;
                 }
             }
             self.stream = stream;
+            if self.retry.record_success() {
+                eprintln!("FSEvents monitoring recovered");
+            }
             // SINCE_NOW does not replay writes made during stream replacement.
             let (lock, condvar) = &*self.signal;
             if let Ok(mut pending) = lock.lock() {
@@ -566,6 +590,53 @@ impl Watch {
 }
 
 #[cfg(any(target_os = "macos", test))]
+struct StreamRetry {
+    retry_at: Option<std::time::Instant>,
+    delay: Duration,
+    degraded: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl StreamRetry {
+    const INITIAL: Duration = Duration::from_millis(200);
+    const MAXIMUM: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        Self {
+            retry_at: None,
+            delay: Self::INITIAL,
+            degraded: false,
+        }
+    }
+
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|deadline| now >= deadline)
+    }
+
+    /// Returns true on the initial transition into degraded operation.
+    fn record_failure(&mut self, now: std::time::Instant) -> bool {
+        let first = !self.degraded;
+        self.degraded = true;
+        self.retry_at = Some(now + self.delay);
+        self.delay = (self.delay * 2).min(Self::MAXIMUM);
+        first
+    }
+
+    /// Returns true when recovering from a degraded state.
+    fn record_success(&mut self) -> bool {
+        let recovered = self.degraded;
+        self.reset();
+        recovered
+    }
+
+    fn reset(&mut self) {
+        self.retry_at = None;
+        self.delay = Self::INITIAL;
+        self.degraded = false;
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 struct FseventPending {
     roots: BTreeSet<PathBuf>,
@@ -652,6 +723,28 @@ fn relevant_fsevent(path: &[u8], flags: u32, root: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fsevent_retry_backoff_is_bounded_and_recovers() {
+        let mut retry = StreamRetry::new();
+        let t0 = std::time::Instant::now();
+        assert!(retry.due(t0));
+        assert!(retry.record_failure(t0));
+        assert!(!retry.due(t0 + Duration::from_millis(100)));
+        assert!(retry.due(t0 + Duration::from_millis(200)));
+        assert!(!retry.record_failure(t0 + Duration::from_millis(200)));
+        assert!(!retry.due(t0 + Duration::from_millis(500)));
+        assert!(retry.due(t0 + Duration::from_millis(600)));
+        for step in 0..8 {
+            let now = t0 + Duration::from_secs(10 * (step + 1));
+            assert!(!retry.record_failure(now));
+            assert!(!retry.due(now + Duration::from_secs(4)));
+            assert!(retry.due(now + Duration::from_secs(5)));
+        }
+        assert!(retry.record_success());
+        assert!(!retry.record_success());
+        assert!(retry.due(t0));
+    }
 
     #[test]
     fn root_lifecycle_notifications_survive_pending_scan_drain() {
