@@ -24,6 +24,7 @@ const INTERNAL_NAMES: [&[u8]; 6] = [
 pub(crate) struct VolumeBehavior {
     pub(crate) case_insensitive: bool,
     pub(crate) unicode_normalizing: bool,
+    pub(crate) utf8_only: bool,
 }
 
 impl VolumeBehavior {
@@ -73,6 +74,10 @@ impl VolumeBehavior {
             return false;
         };
         left.nfc().eq(right.nfc())
+    }
+
+    pub(crate) fn unrepresentable_path(self, path: &[Vec<u8>]) -> bool {
+        self.utf8_only && path.iter().any(|part| std::str::from_utf8(part).is_err())
     }
 
     pub(crate) fn reserved_alias(self, name: &[u8]) -> bool {
@@ -127,9 +132,14 @@ fn probe_volume(probe: &Path) -> Result<VolumeBehavior> {
             && probe.join(&nfd).exists()
             && !listed.iter().any(|name| name == nfd.as_bytes());
     }
+    let utf8_only = match fs::write(probe.join(OsStr::from_bytes(b"utf8-\xff")), b"utf8") {
+        Ok(()) => false,
+        Err(error) => error.raw_os_error() == Some(libc::EILSEQ),
+    };
     Ok(VolumeBehavior {
         case_insensitive,
         unicode_normalizing,
+        utf8_only,
     })
 }
 
@@ -186,6 +196,13 @@ pub(crate) fn conflict_message(incoming: &[Vec<u8>], existing: &[Vec<u8>]) -> St
     )
 }
 
+pub(crate) fn unrepresentable_message(path: &[Vec<u8>]) -> String {
+    format!(
+        "Cannot store non-UTF-8 name '{}' on this volume; remote entry was left untouched",
+        display_path(path)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +214,7 @@ mod tests {
         let insensitive = VolumeBehavior {
             case_insensitive: true,
             unicode_normalizing: false,
+            utf8_only: false,
         };
         assert!(insensitive.equivalent(b"README.md", b"Readme.md"));
         assert!(!insensitive.normalization_only(
@@ -206,6 +224,7 @@ mod tests {
         let normalizing = VolumeBehavior {
             case_insensitive: true,
             unicode_normalizing: true,
+            utf8_only: true,
         };
         let nfc = "café.txt".nfc().collect::<String>();
         let nfd = "café.txt".nfd().collect::<String>();
@@ -214,5 +233,8 @@ mod tests {
         assert!(normalizing.reserved_alias(b".SYNC"));
         assert!(!sensitive.reserved_alias(b".SYNC"));
         assert!(sensitive.reserved_alias(b".sync"));
+        assert!(normalizing.unrepresentable_path(&[b"bad-\xff.txt".to_vec()]));
+        assert!(!normalizing.unrepresentable_path(&[b"good.txt".to_vec()]));
+        assert!(!sensitive.unrepresentable_path(&[b"bad-\xff.txt".to_vec()]));
     }
 }
