@@ -3023,7 +3023,9 @@ mod tests {
 
         // Tampered plaintext entry fails signature verification.
         let mut tampered = plain_entry.clone();
-        tampered.field_mut("main")?.put("size", int(1));
+        let mut tampered_main = plain_entry.field("main")?.clone();
+        tampered_main.put("size", int(1));
+        tampered.put("main", tampered_main);
         assert!(session
             .verify_session_entry(Some(&public), &tampered)
             .is_err());

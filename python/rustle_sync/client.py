@@ -79,7 +79,7 @@ class Client:
             ):
                 verify_entry(
                     entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw,
-                    enc_key=mat.enc_key if tunnel.full_encryption_auth else None,
+                    enc_key=mat.enc_key if getattr(tunnel, "full_encryption_auth", False) else None,
                 )
                 main = entry[b"main"]
                 if mat.enc_key is not None:
@@ -117,7 +117,7 @@ class Client:
             ):
                 verify_entry(
                     entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw,
-                    enc_key=mat.enc_key if tunnel.full_encryption_auth else None,
+                    enc_key=mat.enc_key if getattr(tunnel, "full_encryption_auth", False) else None,
                 )
                 main = entry[b"main"]
                 if self._material.enc_key is not None:

@@ -92,7 +92,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
     ):
         verify_entry(
             entry, verifier, digest, hash_fn=material.hash_fn, sign_raw=material.sign_raw,
-            enc_key=material.enc_key if tunnel.full_encryption_auth else None,
+            enc_key=material.enc_key if getattr(tunnel, "full_encryption_auth", False) else None,
         )
         main = entry[b"main"]
         if material.enc_key is not None:

@@ -746,7 +746,7 @@ def _publish_directory_windows(wire_factory, address, port, peer_id, material, l
             items = [by_path[path] for entry in window
                      if (path := tuple(entry[b"main"][b"path"])) in by_path]
             try:
-                _send_manifests(tunnel, channel, window, enc_key=enc_key)
+                _send_manifests(tunnel, channel, window, enc_key=material.enc_key)
                 if items:
                     serve_files(tunnel, items, hash_fn=material.hash_fn, digest_size=material.digest_size)
             finally:

@@ -447,7 +447,7 @@ def resume(
     wire_parts = encrypt_path(parts, material.enc_key) if material.enc_key is not None else parts
     tunnel, state, verifier, _ = open_share(wire, address, port, key, peer_id=peer_id)
     plain_manifest = (
-        material.encrypted and tunnel.full_encryption_auth and material.enc_key is not None
+        material.encrypted and getattr(tunnel, "full_encryption_auth", False) and material.enc_key is not None
     )
     query_parts = parts if plain_manifest else wire_parts
     tunnel.message(state, {b"m": b"get_files", b"paths": [b"/" + b"/".join(query_parts) + b"//"]})
