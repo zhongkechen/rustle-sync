@@ -533,6 +533,17 @@ def _build_xattr_manifest(
     return _sign_manifest(signing, main, have=count, enc_key=enc_key, hash_fn=hash_fn, sign_raw=sign_raw)
 
 
+def _session_root(tree_entries, *, enc_key, plain_manifest, hash_fn, digest_size):
+    if not plain_manifest or enc_key is None:
+        return Tree(tree_entries, hash_fn=hash_fn, digest_size=digest_size).root
+    plain_entries = {}
+    for entry in tree_entries.values():
+        main = entry[b"main"]
+        plain_main = decrypt_manifest_main(main, enc_key) if b"epart" in main else main
+        plain_entries[tuple(plain_main[b"path"])] = {**entry, b"main": plain_main}
+    return Tree(plain_entries, hash_fn=hash_fn, digest_size=digest_size).root
+
+
 def _send_manifests(tunnel, state, manifests, *, enc_key=None):
     if enc_key is not None and getattr(tunnel, "full_encryption_auth", False):
         manifests = [
@@ -607,7 +618,10 @@ def _publish_on_tunnel(tunnel, material, parts, data, length, *, replace=False, 
     manifests.append(file_manifest)
     tree_entries[wire_path] = file_manifest
 
-    local_root = Tree(tree_entries, hash_fn=hash_fn, digest_size=digest_size).root
+    local_root = _session_root(
+        tree_entries, enc_key=enc_key, plain_manifest=plain_manifest,
+        hash_fn=hash_fn, digest_size=digest_size,
+    )
     state, _, _ = open_state(
         tunnel, public, password, local_root, verify_public=material.verify_public,
     )
@@ -670,7 +684,10 @@ def publish_symlink(wire, address, port, key, name, target, *, replace=False, pe
     manifests.append(link_manifest)
     tree_entries[wire_path] = link_manifest
 
-    local_root = Tree(tree_entries, hash_fn=hash_fn, digest_size=digest_size).root
+    local_root = _session_root(
+        tree_entries, enc_key=enc_key, plain_manifest=plain_manifest,
+        hash_fn=hash_fn, digest_size=digest_size,
+    )
     state, _, _ = open_state(
         tunnel, public, password, local_root, verify_public=material.verify_public,
     )
@@ -916,7 +933,10 @@ def publish_directory(
 
         if not manifests:
             return 0
-        local_root = Tree(tree_entries, hash_fn=hash_fn, digest_size=digest_size).root
+        local_root = _session_root(
+            tree_entries, enc_key=enc_key, plain_manifest=plain_manifest,
+            hash_fn=hash_fn, digest_size=digest_size,
+        )
         _publish_directory_windows(wire_factory, address, port, publication_peer, material, local_root, manifests, to_serve)
         print(f"Sent {len(manifests)} signed manifest(s) on the merge substream", flush=True)
         return len(manifests)
@@ -982,7 +1002,10 @@ def delete_remote(wire, address, port, key, remote_path, *, recursive=False, pee
         tombstones.append(manifest)
         tree_entries[path] = manifest
 
-    local_root = Tree(tree_entries, hash_fn=hash_fn, digest_size=digest_size).root
+    local_root = _session_root(
+        tree_entries, enc_key=enc_key, plain_manifest=plain_manifest,
+        hash_fn=hash_fn, digest_size=digest_size,
+    )
     state, _, _ = open_state(
         tunnel, public, password, local_root, verify_public=material.verify_public,
     )

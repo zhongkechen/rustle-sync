@@ -183,16 +183,30 @@ def _session_tree(key, wire_tree, plain_manifest):
     if not plain_manifest:
         return wire_tree
     plain_entries = {}
-    for entry in wire_tree.entries.values():
+    plain_partials = {}
+    plain_unselected = set()
+    for wire_path, entry in wire_tree.entries.items():
         plain = _wire_to_session_entry(key, entry, True)
-        plain_entries[tuple(plain[b"main"][b"path"])] = plain
-    tree = Tree(plain_entries, hash_fn=key.hash_fn, digest_size=key.digest_size)
-    tree.unselected = {
-        tuple(decrypt_manifest_main(wire_tree.entries[path][b"main"], key.enc_key)[b"path"])
-        for path in wire_tree.unselected
-        if path in wire_tree.entries
-    }
-    return tree
+        plain_path = tuple(plain[b"main"][b"path"])
+        plain_entries[plain_path] = plain
+        if wire_path in wire_tree.partials:
+            plain_partials[plain_path] = wire_tree.partials[wire_path]
+        if wire_path in wire_tree.unselected:
+            plain_unselected.add(plain_path)
+    return Tree(
+        plain_entries, plain_partials, unselected=plain_unselected,
+        hash_fn=key.hash_fn, digest_size=key.digest_size,
+    )
+
+
+def _session_tree_to_wire_tree(key, session_tree, plain_manifest):
+    if not plain_manifest:
+        return session_tree
+    wire_entries = {}
+    for entry in session_tree.entries.values():
+        wire = _session_to_wire_entry(key, entry, True)
+        wire_entries[tuple(wire[b"main"][b"path"])] = wire
+    return Tree(wire_entries, hash_fn=key.hash_fn, digest_size=key.digest_size)
 
 
 class PeerSession:
@@ -773,7 +787,7 @@ def reconcile_inner(session):
         if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
             observed = remote_hash
         same_settled_state = observed is not None and observed == previous and settled == availability
-        if remote_hash == availability or (same_settled_state and folder.selective_idle(session.tree)):
+        if remote_hash == availability or (same_settled_state and folder.selective_idle(session.wire_tree)):
             tunnel.mux(4, channel)
             session.channels.pop(channel, None)
             advertised = remote_hash != availability and advertised
@@ -808,24 +822,22 @@ def reconcile_inner(session):
             hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
             key=folder.key, plain_manifest=session.plain_manifest,
         )
-    wire_remote_entries = [
-        _session_to_wire_entry(folder.key, entry, session.plain_manifest)
-        for entry in remote.entries.values()
-    ]
-    apply_entries(folder, tunnel, verifier, wire_remote_entries)
+    remote_wire = _session_tree_to_wire_tree(folder.key, remote, session.plain_manifest)
+    apply_entries(folder, tunnel, verifier, remote_wire.entries.values())
     session.refresh_tree()
-    if folder.key.signer is None and not session.tree.entries:
+    if folder.key.signer is None and not session.wire_tree.entries:
         tunnel.mux(4, channel)
         session.channels.pop(channel, None)
         return False
 
     # Keep the immutable snapshot whose availability is actually offered.
     # Incoming offers can refresh session.tree while files are being served.
-    local = session.tree
+    local_wire = session.wire_tree
+    local_session = session.tree
     offers = []
     pending = set()
-    for path, entry in local.entries.items():
-        previous = remote.entries.get(path)
+    for path, entry in local_wire.entries.items():
+        previous = remote_wire.entries.get(path)
         main = entry[b"main"]
         available = entry.get(b"have", 0)
         count = main.get(b"npieces", 0)
@@ -841,8 +853,8 @@ def reconcile_inner(session):
                 pending.add(path)
     offers.sort(key=apply_order)
     availability_only = (
-        observed is not None and root == local.root
-        and all(remote.entries.get(entry_path(entry, digest_size=digest_size), {}).get(b"sig") == entry[b"sig"] for entry in offers)
+        observed is not None and root == local_session.root
+        and all(remote_wire.entries.get(entry_path(entry, digest_size=digest_size), {}).get(b"sig") == entry[b"sig"] for entry in offers)
     )
 
     # Metadata-changing offers retain their ordinary flow. For an identical
@@ -861,17 +873,18 @@ def reconcile_inner(session):
                     channel = None
                     break
                 channel, _, advertised = open_state(
-                    tunnel, public, folder.key.password, local.root,
+                    tunnel, public, folder.key.password, local_session.root,
                     share_public=folder.public, verify_public=folder.key.verify_public,
                     name=session.name, max_time_diff=session.max_time_diff,
                     on_identity=session.remember_identity,
                 )
                 session.channels[channel] = Channel(kind="state")
-                if advertised != local.root:
+                if advertised != local_session.root:
                     attempted = False
                     break
             page = offers[start:start + 128]
-            tunnel.message(channel, {b"m": b"files", b"files": page})
+            outbound = [_wire_to_session_entry(folder.key, entry, session.plain_manifest) for entry in page]
+            tunnel.message(channel, {b"m": b"files", b"files": outbound})
             if not serve_offered(session, pending.intersection(
                 entry_path(entry, digest_size=digest_size) for entry in page
             ), hard_deadline=deadline):
@@ -879,14 +892,18 @@ def reconcile_inner(session):
                 break
     else:
         for start in range(0, len(offers), 128):
-            tunnel.message(channel, {b"m": b"files", b"files": offers[start:start + 128]})
+            outbound = [
+                _wire_to_session_entry(folder.key, entry, session.plain_manifest)
+                for entry in offers[start:start + 128]
+            ]
+            tunnel.message(channel, {b"m": b"files", b"files": outbound})
         serve_offered(session, pending)
     if channel is not None:
         tunnel.mux(4, channel)
         tunnel.flush_compressed()
         session.channels.pop(channel, None)
-    if observed is not None and root == local.root:
-        settled = local.availability()[0] if attempted and availability_only else None
+    if observed is not None and root == local_session.root:
+        settled = local_session.availability()[0] if attempted and availability_only else None
         folder.remember_availability(peer, root, observed, settled, settled is not None and bool(offers))
     return False
 

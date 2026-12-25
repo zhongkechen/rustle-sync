@@ -425,11 +425,10 @@ pub(crate) fn decrypt_main(wire: &Value, key: &Key) -> Result<Value> {
         "inconsistent encrypted manifest type"
     );
     let mut logical = dict([("path", path_value(&path)), ("type", Value::Int(kind))]);
-    copy_fields(
-        wire,
-        &mut logical,
-        &["otime", "owner", "state", "time", "hash", "npieces", "size"],
-    );
+    copy_fields(wire, &mut logical, &["otime", "owner", "state", "time"]);
+    if matches!(kind, 1 | 5) {
+        copy_fields(wire, &mut logical, &["hash", "npieces", "size"]);
+    }
     copy_fields(
         &inner,
         &mut logical,

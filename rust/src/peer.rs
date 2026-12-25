@@ -1121,7 +1121,8 @@ impl Session {
     fn reconcile_inner(&mut self) -> Result<bool> {
         self.check_active()?;
         self.folder.scan_for_reconcile()?;
-        let tree = self.state_tree()?;
+        let wire_tree = self.wire_tree()?;
+        let tree = self.state_tree_from(&wire_tree)?;
         let (mut channel, mut public, mut root) = self.open_state(tree.root())?;
         let checkpoint_enabled = self.folder.preferences().selective
             && matches!(self.folder.key.kind, b'B' | b'E' | b'H');
@@ -1158,7 +1159,9 @@ impl Session {
                 && checkpoint.as_ref().is_some_and(|state| {
                     state.remote == remote_hash && state.settled.as_deref() == Some(hash)
                 });
-            if remote_hash == hash || (same_settled_state && self.folder.selective_idle(&tree)?) {
+            if remote_hash == hash
+                || (same_settled_state && self.folder.selective_idle(&wire_tree)?)
+            {
                 self.close(channel)?;
                 self.apply_offers()?;
                 let advertised = remote_hash != hash
@@ -1182,7 +1185,7 @@ impl Session {
             }
         }
 
-        let remote = if self.folder.key.advanced.is_none()
+        let remote_session = if self.folder.key.advanced.is_none()
             && !tree.entries.is_empty()
             && root != tree.root()
             && root.iter().any(|&byte| byte != 0)
@@ -1201,18 +1204,11 @@ impl Session {
         } else {
             self.fetch_tree(channel, public, &root)?
         };
-        let wire_remote: Vec<Value> = if self.plain_manifest() {
-            remote
-                .entries
-                .values()
-                .map(|entry| self.session_to_wire_entry(entry))
-                .collect::<Result<_>>()?
-        } else {
-            remote.entries.values().cloned().collect()
-        };
-        self.apply(wire_remote)?;
+        let remote = self.session_tree_to_wire_tree(remote_session)?;
+        self.apply(remote.entries.values().cloned())?;
         self.apply_offers()?;
-        let local = self.state_tree()?;
+        let local = self.wire_tree()?;
+        let local_session = self.state_tree_from(&local)?;
         self.served.clear();
         let mut offers = Vec::new();
         let mut pending = HashSet::new();
@@ -1238,7 +1234,7 @@ impl Session {
         // decline every advertised piece. Cache the exact attempted snapshot,
         // not an assumption that the remote actually downloaded anything.
         let availability_only = observed.is_some()
-            && root == local.root()
+            && root == local_session.root()
             && offers.iter().all(|entry| {
                 entry_path(entry, &self.folder.key).is_ok_and(|path| {
                     remote
@@ -1248,10 +1244,10 @@ impl Session {
                 })
             });
         let attempted =
-            self.send_offers(channel, local.root(), &offers, pending, availability_only)?;
-        if let Some(observed) = observed.filter(|_| root == local.root()) {
+            self.send_offers(channel, local_session.root(), &offers, pending, availability_only)?;
+        if let Some(observed) = observed.filter(|_| root == local_session.root()) {
             let settled = if attempted && availability_only {
-                Some(local.availability(&self.folder.key)?.0.to_vec())
+                Some(local_session.availability(&self.folder.key)?.0.to_vec())
             } else {
                 None
             };
@@ -1276,6 +1272,22 @@ impl Session {
             && self.folder.key.encryption.is_some()
     }
 
+    fn wire_to_session_entry(&self, wire: &Value) -> Result<Value> {
+        if !self.plain_manifest() {
+            return Ok(wire.clone());
+        }
+        let key = self
+            .folder
+            .key
+            .encryption
+            .as_ref()
+            .context("missing encryption key")?;
+        let plain_main = decrypt_main(wire.field("main")?, key)?;
+        let mut plain = wire.clone();
+        plain.put("main", plain_main);
+        Ok(plain)
+    }
+
     fn session_to_wire_entry(&self, entry: &Value) -> Result<Value> {
         if !self.plain_manifest() {
             return Ok(entry.clone());
@@ -1294,6 +1306,19 @@ impl Session {
         let mut wire = entry.clone();
         wire.put("main", encrypt_main(main.clone(), key)?);
         Ok(wire)
+    }
+
+    fn session_tree_to_wire_tree(&self, session_tree: Tree) -> Result<Tree> {
+        if !self.plain_manifest() {
+            return Ok(session_tree);
+        }
+        let mut entries = BTreeMap::new();
+        for entry in session_tree.entries.values() {
+            let wire = self.session_to_wire_entry(entry)?;
+            let path = entry_path(&wire, &self.folder.key)?;
+            entries.insert(path, wire);
+        }
+        Tree::new(entries, &self.folder.key)
     }
 
     fn verify_session_entry(
@@ -1338,34 +1363,33 @@ impl Session {
         }
     }
 
-    fn state_tree(&self) -> Result<Arc<Tree>> {
-        let wire_tree = self.wire_tree()?;
+    fn state_tree_from(&self, wire_tree: &Arc<Tree>) -> Result<Arc<Tree>> {
         if !self.plain_manifest() {
-            return Ok(wire_tree);
+            return Ok(Arc::clone(wire_tree));
         }
-        let key = self
-            .folder
-            .key
-            .encryption
-            .as_ref()
-            .context("missing encryption key")?;
         let mut entries = BTreeMap::new();
-        for entry in wire_tree.entries.values() {
-            let plain_main = decrypt_main(entry.field("main")?, key)?;
-            let plain_path = read_path(plain_main.field("path")?)?;
-            let mut plain_entry = entry.clone();
-            plain_entry.put("main", plain_main);
+        let mut partials = BTreeMap::new();
+        let mut unselected = BTreeSet::new();
+        for (wire_path, entry) in &wire_tree.entries {
+            let plain_entry = self.wire_to_session_entry(entry)?;
+            let plain_path = read_path(plain_entry.field("main")?.field("path")?)?;
+            if let Some(have) = wire_tree.partials.get(wire_path) {
+                partials.insert(plain_path.clone(), have.clone());
+            }
+            if wire_tree.unselected.contains(wire_path) {
+                unselected.insert(plain_path.clone());
+            }
             entries.insert(plain_path, plain_entry);
         }
         let mut tree = Tree::new(entries, &self.folder.key)?;
-        for path in &wire_tree.unselected {
-            if let Some(entry) = wire_tree.entries.get(path) {
-                let plain_main = decrypt_main(entry.field("main")?, key)?;
-                tree.unselected
-                    .insert(read_path(plain_main.field("path")?)?);
-            }
-        }
+        tree.partials = partials;
+        tree.unselected = unselected;
         Ok(Arc::new(tree))
+    }
+
+    fn state_tree(&self) -> Result<Arc<Tree>> {
+        let wire_tree = self.wire_tree()?;
+        self.state_tree_from(&wire_tree)
     }
 
     pub(crate) fn one_shot(&mut self) {
@@ -1377,16 +1401,7 @@ impl Session {
         let (channel, public, root) = self.open_state(&local_root)?;
         let tree = self.fetch_tree(channel, public, &root)?;
         self.close(channel)?;
-        if !self.plain_manifest() {
-            return Ok(tree);
-        }
-        let mut entries = BTreeMap::new();
-        for entry in tree.entries.values() {
-            let wire = self.session_to_wire_entry(entry)?;
-            let path = entry_path(&wire, &self.folder.key)?;
-            entries.insert(path, wire);
-        }
-        Tree::new(entries, &self.folder.key)
+        self.session_tree_to_wire_tree(tree)
     }
 
     pub(crate) fn publish(&mut self, entries: BTreeMap<RelativePath, Published>) -> Result<()> {
@@ -1394,9 +1409,10 @@ impl Session {
             return Ok(());
         }
         self.published = Some(entries);
-        let tree = self.state_tree()?;
-        let (channel, _, _) = self.open_state(tree.root())?;
-        let pending = tree
+        let wire_tree = self.wire_tree()?;
+        let session_tree = self.state_tree_from(&wire_tree)?;
+        let (channel, _, _) = self.open_state(session_tree.root())?;
+        let pending = wire_tree
             .entries
             .iter()
             .filter(|(_, entry)| {
@@ -1406,13 +1422,13 @@ impl Session {
             })
             .map(|(path, _)| path.clone())
             .collect();
-        let offers: Vec<_> = tree.entries.values().cloned().collect();
-        self.send_offers(channel, tree.root(), &offers, pending, false)?;
+        let offers: Vec<_> = wire_tree.entries.values().cloned().collect();
+        self.send_offers(channel, session_tree.root(), &offers, pending, false)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let remote = self.snapshot()?;
             let mut confirmed = true;
-            for (path, entry) in &tree.entries {
+            for (path, entry) in &wire_tree.entries {
                 if !publication_confirmed(entry, remote.entries.get(path))? {
                     confirmed = false;
                     break;
@@ -1664,12 +1680,13 @@ impl Session {
                 .map(|entry| entry_path(entry, &self.folder.key))
                 .collect::<Result<Vec<_>>>()?;
             for group in window.chunks(OFFER_PAGE) {
+                let outbound: Vec<Value> = group
+                    .iter()
+                    .map(|entry| self.wire_to_session_entry(entry))
+                    .collect::<Result<_>>()?;
                 self.tunnel.message(
                     channel,
-                    &dict([
-                        ("m", bytes(b"files")),
-                        ("files", Value::List(group.to_vec())),
-                    ]),
+                    &dict([("m", bytes(b"files")), ("files", Value::List(outbound))]),
                 )?;
             }
             let offered =
@@ -3022,13 +3039,36 @@ mod tests {
         assert!(plain_entry.field("main")?.get("epart").is_none());
 
         // Plaintext entry round-trips back to the exact signed wire entry.
+        assert_eq!(&session.wire_to_session_entry(wire_entry)?, plain_entry);
         let restored = session.verify_session_entry(Some(&public), plain_entry)?;
         assert_eq!(&restored, wire_entry);
+        let plain_copy = Tree::new(plain_tree.entries.clone(), &session.folder.key)?;
+        let restored_tree = session.session_tree_to_wire_tree(plain_copy)?;
+        assert_eq!(restored_tree.root(), wire_tree.root());
+        assert_eq!(restored_tree.entries, wire_tree.entries);
 
         // Ciphertext entry with epart is rejected on a verified 36-byte session.
         assert!(session
             .verify_session_entry(Some(&public), wire_entry)
             .is_err());
+
+        // Symlink plaintext entries omit the disguised outer size=0 field and
+        // round-trip cleanly back to the exact signed wire entry.
+        let wire_link = session.folder.key.sign(dict([
+            ("link", bytes(b"plain.txt")),
+            ("otime", int(1)),
+            ("owner", bytes(session.tunnel.local)),
+            ("path", Value::List(vec![bytes(b"link.txt")])),
+            ("state", int(1)),
+            ("time", int(10)),
+            ("type", int(3)),
+            ("write_times", int(1)),
+        ]))?;
+        let plain_link = session.wire_to_session_entry(&wire_link)?;
+        assert_eq!(plain_link.field("main")?.num("type")?, 3);
+        assert!(plain_link.field("main")?.get("size").is_none());
+        let restored_link = session.verify_session_entry(Some(&public), &plain_link)?;
+        assert_eq!(restored_link, wire_link);
 
         // Tampered plaintext entry fails signature verification.
         let mut tampered = plain_entry.clone();

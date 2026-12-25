@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .bandwidth import record_content
-from .codec import decode, frame, rolling_checksum, sha
+from .codec import decode, encode, frame, rolling_checksum, sha
 from .encrypted import decrypt_file_data, decrypt_manifest_main
 from .filesystem import (
     apply_metadata, destination, ensure_directory, manifest_mode, remove_entry, safe_name,
@@ -85,6 +85,11 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
     deleted_symlinks = []
     deleted_dirs = []
 
+    plain_manifest = (
+        material.encrypted
+        and getattr(tunnel, "full_encryption_auth", False)
+        and material.enc_key is not None
+    )
     for wire_path, entry, digest in snapshot_entries(
         tunnel, channel, root,
         include_dirs=True, include_deleted=delete, include_symlinks=True, include_xattrs=True,
@@ -92,20 +97,23 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
     ):
         verify_entry(
             entry, verifier, digest, hash_fn=material.hash_fn, sign_raw=material.sign_raw,
-            enc_key=material.enc_key if getattr(tunnel, "full_encryption_auth", False) else None,
+            enc_key=material.enc_key if plain_manifest else None,
         )
         main = entry[b"main"]
         if material.enc_key is not None:
-            if b"epart" in main:
-                logical = decrypt_manifest_main(main, material.enc_key)
-                path = tuple(logical[b"path"])
-            else:
+            if plain_manifest:
+                if b"epart" in main:
+                    raise ValueError("Plaintext D/E session offer must not contain epart")
                 from .encrypted import encrypt_manifest_main
                 logical = main
                 path = tuple(logical[b"path"])
                 wire_main = encrypt_manifest_main(main, material.enc_key)
                 entry = {**entry, b"main": wire_main}
                 wire_path = tuple(wire_main[b"path"])
+                digest = material.hash_fn(encode(wire_main))
+            else:
+                logical = decrypt_manifest_main(main, material.enc_key)
+                path = tuple(logical[b"path"])
         else:
             logical = main
             path = wire_path
