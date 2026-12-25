@@ -1,0 +1,20 @@
+[
+  ["initial", 1, 1, null, null, {}, false, "advance"],
+  ["missing initial", 2, 2, 1, null, {}, false, "need-history"],
+  ["initial carries a predecessor", 1, 2, 1, null, {}, false, "invalid"],
+  ["missing predecessor", 2, 2, null, [1, 1], {}, false, "invalid"],
+  ["zero epoch", 0, 2, 1, [1, 1], {}, false, "invalid"],
+  ["negative epoch", -1, 2, 1, [1, 1], {}, false, "invalid"],
+  ["self predecessor", 2, 2, 2, [1, 1], {}, false, "invalid"],
+  ["valid successor", 2, 2, 1, [1, 1], {}, false, "advance"],
+  ["gap even with same predecessor", 3, 3, 1, [1, 1], {}, false, "need-history"],
+  ["competing successor needs signed predecessor", 3, 3, 8, [2, 2], {"1": 1}, false, "need-history"],
+  ["tip replay", 2, 2, 1, [2, 2], {"1": 1}, false, "replay"],
+  ["old replay", 1, 1, null, [2, 2], {"1": 1}, false, "replay"],
+  ["old unavailable", 1, 1, null, [2, 2], {}, false, "need-history"],
+  ["equal epoch fork", 2, 8, 1, [2, 2], {"1": 1}, false, "fork"],
+  ["older accepted epoch fork", 1, 8, null, [2, 2], {"1": 1}, false, "fork"],
+  ["cannot clear a fork by going ahead", 3, 3, 2, [2, 2], {"1": 1}, true, "paused"],
+  ["cannot clear a fork by replay", 2, 2, 1, [2, 2], {"1": 1}, true, "paused"],
+  ["highest persisted epoch is valid", 9223372036854775807, 2, 1, [9223372036854775806, 1], {}, false, "advance"]
+]

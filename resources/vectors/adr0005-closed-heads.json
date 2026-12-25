@@ -1,0 +1,14 @@
+[
+  ["demotion-preserves-offline-branch", [3], [2], {"1":[],"2":[1],"3":[1]}, 8, 8, "preserve-conflict"],
+  ["all-retained-heads-in-cutoff", [1,2], [2], {"1":[],"2":[1]}, 8, 8, "no-conflict"],
+  ["one-accepted-one-excluded", [2,3], [2], {"1":[],"2":[1],"3":[1]}, 8, 8, "preserve-conflict"],
+  ["missing-ancestor-does-not-exclude", [3], [2], {"2":[1],"3":[1]}, 8, 8, "defer"],
+  ["unverified-cutoff-head", [2], [2], {"1":[]}, 8, 8, "defer"],
+  ["zero-local-heads", [], [2], {}, 8, 8, "no-conflict"],
+  ["empty-cutoff-excludes-existing-head", [2], [], {"2":[]}, 8, 8, "preserve-conflict"],
+  ["node-limit-defer", [1,2], [2], {"1":[],"2":[1]}, 1, 8, "defer"],
+  ["ancestry-node-limit-defer", [1], [3], {"1":[],"2":[1],"3":[2]}, 2, 8, "defer"],
+  ["shared-edge-budget", [1,4], [2,5], {"1":[],"2":[1],"4":[],"5":[4]}, 8, 1, "defer"],
+  ["shared-ancestry-visited-once", [1,3], [4,5], {"1":[],"2":[1],"3":[2],"4":[3],"5":[3]}, 8, 3, "no-conflict"],
+  ["all-local-proofs-known-other-history-missing", [1], [3,4], {"1":[],"3":[1]}, 8, 8, "no-conflict"]
+]

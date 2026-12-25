@@ -3,6 +3,8 @@
 //! Native Rustle Sync daemon for standard shares over direct TCP.
 
 mod advanced;
+pub mod advanced_pq_history;
+pub mod advanced_pq_invitation;
 mod bencode;
 pub mod cli;
 mod crypto;
