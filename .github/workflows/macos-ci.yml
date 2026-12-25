@@ -1,0 +1,32 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    name: Python
+    uses: ./.github/workflows/python-ci.yml
+    with:
+      platform: macos
+
+  rust:
+    name: Rust
+    uses: ./.github/workflows/rust-ci.yml
+    with:
+      platform: macos
+
+  dmg:
+    name: DMG
+    uses: ./.github/workflows/macos-dmg.yml
