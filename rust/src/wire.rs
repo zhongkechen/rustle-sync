@@ -1219,8 +1219,7 @@ fn idle_heartbeat_preserves_next_frame_partial_compression_and_limit() -> Result
 
 #[test]
 fn encrypted_srp_negotiates_36_byte_or_ciphertext_only_credentials() -> Result<()> {
-    let run = |client: Credential, server: Credential| -> Result<(bool, bool)> {
-        let share = [0x42; 20];
+    let run = |share: [u8; 20], client: Credential, server: Credential| -> Result<(bool, bool)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let server_thread = std::thread::spawn(move || -> Result<bool> {
@@ -1239,8 +1238,9 @@ fn encrypted_srp_negotiates_36_byte_or_ciphertext_only_credentials() -> Result<(
         Ok((client_full, server_full))
     };
 
-    let pw = vec![0x11; 20];
-    let enc = [0x22; 16];
+    let pw = random::<20>().to_vec();
+    let enc = random::<16>();
+    let share = random::<20>();
     let full = || Credential {
         password: pw.clone(),
         encryption_key: Some(enc),
@@ -1257,10 +1257,10 @@ fn encrypted_srp_negotiates_36_byte_or_ciphertext_only_credentials() -> Result<(
         ciphertext_only: false,
     };
 
-    assert_eq!(run(full(), full())?, (true, true));
-    assert_eq!(run(full(), cipher_only())?, (false, false));
-    assert_eq!(run(cipher_only(), full())?, (false, false));
-    assert_eq!(run(cipher_only(), cipher_only())?, (false, false));
-    assert!(run(full(), fake_plain()).is_err());
+    assert_eq!(run(share, full(), full())?, (true, true));
+    assert_eq!(run(share, full(), cipher_only())?, (false, false));
+    assert_eq!(run(share, cipher_only(), full())?, (false, false));
+    assert_eq!(run(share, cipher_only(), cipher_only())?, (false, false));
+    assert!(run(share, full(), fake_plain()).is_err());
     Ok(())
 }
