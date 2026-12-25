@@ -904,8 +904,10 @@ private func runLauncherChecks() throws {
     rotator.close()
     precondition(FileManager.default.fileExists(atPath: checkLog.path))
     precondition(FileManager.default.fileExists(atPath: rotator.backupFile.path))
-    precondition((try Data(contentsOf: checkLog)).count == 24)
-    precondition((try Data(contentsOf: rotator.backupFile)).count == 24)
+    let activeLogData = try Data(contentsOf: checkLog)
+    let backupLogData = try Data(contentsOf: rotator.backupFile)
+    precondition(activeLogData.count == 24)
+    precondition(backupLogData.count == 24)
 }
 
 try runLauncherChecks()
