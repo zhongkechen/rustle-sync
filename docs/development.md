@@ -529,6 +529,28 @@ to combine network and applicable format checks. Restart the same target
 where testing persistence; do not swap daemons for every feature.
 Use disposable data only.
 
+The portable recovery component tests exercise the selected index and the exact length and SHA-256 digest of an immutable ciphertext block. The caller still has to authenticate the reference and reverify bytes used for restore. These checks do not verify an inventory or publish a generation.
+
+The ADR 0003 recovery generation component test exercises immutable index staging and the real selector commit. It streams and verifies the new index, rechecks the expected selector immediately before publishing the final name, and does not overwrite an existing index; staging cannot change or repair a selected generation. It then verifies and syncs the staged index and ciphertext before replacing `CURRENT`. A missing block, mismatched index or stale selector must leave the old generation selected. The fixture uses synthetic, already authenticated references; it does not exercise signing, live recovery or actual power failure.
+
+Publication and selected-generation verification now share the same caller-supplied reference count and declared byte budgets (including the index and every repeated ciphertext reference). Both reject exhausted or malformed budgets before opening any recovery path; publication leaves the prior selector intact. The existing shared recovery budget vectors exercise both paths. These are component limits, not a protocol limit or an authentication of the inventory.
+
+The read-only recovery preflight binds the selected generation to the exact
+index bytes authenticated by the caller and verifies the caller's complete,
+ciphertext reference list. Caller-selected count and declared-byte limits (index plus every reference, including repeats) are checked before any filesystem access. It checks the selector before and after
+verification, rejects substitutions, invalid blocks and a changed selection,
+and neither writes output nor searches older generations. The caller must
+still authenticate the index and its inventory and verify the block bytes
+again when consuming them; this is not a restore or freshness decision.
+
+The selected-piece reader rechecks the selector around a bounded block read and authenticates the exact bytes it consumes with AES-GCM, rejecting tampered, missing or substituted data and a replica secret. It returns one in-memory piece to a caller that already authenticated the inventory, without installing output.
+
+The content staging component tests reconstruct an ordered object from bounded authenticated pieces into an anonymous temporary file outside the replica. They recheck the authenticated index before and after reconstruction and reject an incorrect total, missing/reordered/tampered pieces, a changed index or selector, and a replica secret even for an authenticated empty piece. No named plaintext file or replacement is installed. The caller must still verify the descriptor, signed inventory and authorization, supply a trusted staging directory and validate decrypted paths before any installation; the helper does not establish the final v5 encoding or expose recovery through the daemon.
+
+The v5 decrypted-path preflight validates the authenticated inventory’s live byte-component paths before staging. It reuses the existing safe-name and internal-name rules, rejects ASCII case variants of .sync, duplicate paths, and descendants of non-directories even in an unordered inventory. Caller-selected entry and raw component-byte budgets are checked before sorting. Shared vectors cover empty inventories, raw non-UTF-8 names, nested paths, conflicting entries and exhausted budgets. This is lexical validation only, not the final v5 metadata encoding or a restore; the installer must still check filesystem aliases, symlink targets, destination identity and races.
+
+The ciphertext staging test verifies bytes before making the digest-named block visible. Short, oversized and corrupt input never publishes a block. A repeat keeps the verified file, and an invalid existing file is not overwritten. The selector is unchanged.
+
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
