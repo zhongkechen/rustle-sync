@@ -12,12 +12,15 @@ mod dht;
 mod folder;
 pub mod hub;
 mod hub_io;
+pub mod install_evidence;
 mod lan;
 mod links;
 mod management_http;
 mod peer;
 mod rate;
 mod relay;
+#[doc(hidden)]
+pub mod snapshot_history;
 mod tracker;
 mod transfer;
 mod udp_limits;
