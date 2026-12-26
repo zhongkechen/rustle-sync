@@ -543,7 +543,7 @@ pub(crate) struct Tree {
     pub(crate) entries: BTreeMap<RelativePath, Value>,
     root: Node,
     digest_size: usize,
-    partials: BTreeMap<RelativePath, Vec<bool>>,
+    pub(crate) partials: BTreeMap<RelativePath, Vec<bool>>,
     pub(crate) unselected: BTreeSet<RelativePath>,
     availability: OnceLock<(Vec<u8>, Vec<u8>)>,
 }

@@ -21,7 +21,7 @@ from .advanced import AdvancedKey
 from .bandwidth import record_content
 from .codec import decode, encode, sha, uint
 from .download import download_file
-from .encrypted import decrypt_file_data, encrypt_path
+from .encrypted import decrypt_file_data, decrypt_manifest_main, encrypt_manifest_main, encrypt_path
 from .filesystem import (
     apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, safe_name, validate_metadata,
 )
@@ -153,6 +153,62 @@ class PendingOffers:
         return bool(self.batches)
 
 
+def _wire_to_session_entry(key, entry, plain_manifest):
+    if not plain_manifest:
+        return entry
+    return {**entry, b"main": decrypt_manifest_main(entry[b"main"], key.enc_key)}
+
+
+def _session_to_wire_entry(key, entry, plain_manifest):
+    if not plain_manifest:
+        return entry
+    main = entry[b"main"]
+    if b"epart" in main:
+        raise ValueError("Plaintext D/E session offer must not contain epart")
+    return {**entry, b"main": encrypt_manifest_main(main, key.enc_key)}
+
+
+def _verify_session_entry(key, verifier, entry, plain_manifest):
+    if plain_manifest:
+        wire_entry = _session_to_wire_entry(key, entry, True)
+        key.verify_manifest(verifier, wire_entry[b"sig"], wire_entry[b"main"])
+        return wire_entry
+    key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
+    if key.encrypted and not isinstance(entry[b"main"].get(b"epart"), bytes):
+        raise ValueError("Encrypted share offer is missing epart")
+    return entry
+
+
+def _session_tree(key, wire_tree, plain_manifest):
+    if not plain_manifest:
+        return wire_tree
+    plain_entries = {}
+    plain_partials = {}
+    plain_unselected = set()
+    for wire_path, entry in wire_tree.entries.items():
+        plain = _wire_to_session_entry(key, entry, True)
+        plain_path = tuple(plain[b"main"][b"path"])
+        plain_entries[plain_path] = plain
+        if wire_path in wire_tree.partials:
+            plain_partials[plain_path] = wire_tree.partials[wire_path]
+        if wire_path in wire_tree.unselected:
+            plain_unselected.add(plain_path)
+    return Tree(
+        plain_entries, plain_partials, unselected=plain_unselected,
+        hash_fn=key.hash_fn, digest_size=key.digest_size,
+    )
+
+
+def _session_tree_to_wire_tree(key, session_tree, plain_manifest):
+    if not plain_manifest:
+        return session_tree
+    wire_entries = {}
+    for entry in session_tree.entries.values():
+        wire = _session_to_wire_entry(key, entry, True)
+        wire_entries[tuple(wire[b"main"][b"path"])] = wire
+    return Tree(wire_entries, hash_fn=key.hash_fn, digest_size=key.digest_size)
+
+
 class PeerSession:
     def __init__(self, tunnel, folder, name, *, incoming, max_time_diff=0):
         self.tunnel = tunnel
@@ -194,7 +250,14 @@ class PeerSession:
         self.folder.remember_peer_name(self.tunnel.remote_peer.hex(), record.get(b"name"))
 
     def refresh_tree(self):
-        self.tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
+        plain_manifest = (
+            self.folder.key.encrypted
+            and getattr(self.tunnel, "full_encryption_auth", False)
+            and self.folder.key.enc_key is not None
+        )
+        self.plain_manifest = plain_manifest
+        self.wire_tree = self.folder.tree(allow_upload=self.tunnel.wire.content_limit(uploading=True) != 0)
+        self.tree = _session_tree(self.folder.key, self.wire_tree, plain_manifest)
 
     def receive(self, *, deadline=None, yield_heartbeat=False):
         if self.folder.config != self.config:
@@ -284,7 +347,7 @@ class PeerSession:
             path = encrypt_path(requested, self.folder.key.enc_key)
         else:
             path = requested
-        entry = self.tree.entries[path]
+        entry = self.wire_tree.entries[path]
         main = entry[b"main"]
         expected = {
             b"f": b"/".join(requested), b"sig": entry[b"sig"],
@@ -428,17 +491,18 @@ class PeerSession:
                 raise ValueError("Oversized offer page")
             self.offers.check_capacity(len(files), record_size)
             verifier = self.advanced or Ed25519PublicKey.from_public_bytes(self.folder.public)
+            verified_files = []
             for entry in files:
                 entry_path(entry, digest_size=self.folder.key.digest_size)
                 # Authenticate all ciphertext fields before interpreting encrypted metadata.
-                self.folder.key.verify_manifest(verifier, entry[b"sig"], entry[b"main"])
-                if self.folder.key.encrypted:
-                    if not isinstance(entry[b"main"].get(b"epart"), bytes):
-                        raise ValueError("Encrypted share offer is missing epart")
-                    if self.folder.key.enc_key is not None:
-                        self.folder.logical_main(entry[b"main"])
+                wire_entry = _verify_session_entry(
+                    self.folder.key, verifier, entry, getattr(self, "plain_manifest", False),
+                )
+                if self.folder.key.encrypted and self.folder.key.enc_key is not None:
+                    self.folder.logical_main(wire_entry[b"main"])
+                verified_files.append(wire_entry)
             # File frames can arrive while another transfer holds the folder's receive lock.
-            self.offers.push(verifier, files, record_size)
+            self.offers.push(verifier, verified_files, record_size)
             if channel is not None and message.get(b"more", 0) == 0:
                 # Native 3.1.3 can leave an outgoing merge channel open (holding
                 # FolderController busy) after sending its newer `files` batch;
@@ -582,7 +646,8 @@ def apply_entries(folder, tunnel, verifier, entries):
             apply_metadata(target, mtime=mtime, is_dir=True)
 
 
-def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20, sign_raw=False):
+def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20, sign_raw=False,
+                key=None, plain_manifest=False):
     names = sorted(node_children(tunnel, channel, (), root, hash_fn=hash_fn, digest_size=digest_size))
     entries = {}
     budget = ManifestBudget()
@@ -593,12 +658,18 @@ def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20,
                 raise ValueError("Duplicate path in the peer manifest")
             entries[path] = entry
     tree = Tree(entries, hash_fn=hash_fn, digest_size=digest_size)
-    tree.verify(verifier, root, sign_raw=sign_raw)
+    if plain_manifest:
+        if tree.root != root:
+            raise ValueError("Peer manifest differs from the advertised folder root")
+        for entry in tree.entries.values():
+            _verify_session_entry(key, verifier, entry, True)
+    else:
+        tree.verify(verifier, root, sign_raw=sign_raw)
     return tree
 
 
 def incremental_remote_tree(tunnel, channel, verifier, root, local, *, hash_fn=sha,
-                            digest_size=20, sign_raw=False):
+                            digest_size=20, sign_raw=False, key=None, plain_manifest=False):
     """Reconstruct the remote snapshot, not the union with our local tree."""
     if len(local.entries) > MAX_MANIFEST_ENTRIES:
         raise ValueError("Local manifest exceeds incremental snapshot budget")
@@ -642,8 +713,11 @@ def incremental_remote_tree(tunnel, channel, verifier, root, local, *, hash_fn=s
         path = entry_path(entry, digest_size=digest_size)
         if path in entries or not any(path[:depth] in prefixes for depth in range(1, len(path) + 1)):
             raise ValueError("Unexpected entry in incremental manifest")
-        raw = encode(entry[b"main"])
-        verifier.verify(entry[b"sig"], raw if sign_raw else hash_fn(raw))
+        if plain_manifest:
+            _verify_session_entry(key, verifier, entry, True)
+        else:
+            raw = encode(entry[b"main"])
+            verifier.verify(entry[b"sig"], raw if sign_raw else hash_fn(raw))
         entries[path] = entry
         fetched.add(path)
         if len(entries) > MAX_MANIFEST_ENTRIES:
@@ -663,8 +737,11 @@ def incremental_remote_tree(tunnel, channel, verifier, root, local, *, hash_fn=s
         elif entry.get(b"have", 0) != have:
             # Availability is remote, not local. Recheck the reused signature
             # before advertising newly available pieces of this record.
-            raw = encode(entry[b"main"])
-            verifier.verify(entry[b"sig"], raw if sign_raw else hash_fn(raw))
+            if plain_manifest:
+                _verify_session_entry(key, verifier, entry, True)
+            else:
+                raw = encode(entry[b"main"])
+                verifier.verify(entry[b"sig"], raw if sign_raw else hash_fn(raw))
             entries[path] = {**entry, b"have": have}
     return tree
 
@@ -710,7 +787,7 @@ def reconcile_inner(session):
         if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
             observed = remote_hash
         same_settled_state = observed is not None and observed == previous and settled == availability
-        if remote_hash == availability or (same_settled_state and folder.selective_idle(session.tree)):
+        if remote_hash == availability or (same_settled_state and folder.selective_idle(session.wire_tree)):
             tunnel.mux(4, channel)
             session.channels.pop(channel, None)
             advertised = remote_hash != availability and advertised
@@ -730,6 +807,7 @@ def reconcile_inner(session):
             remote = incremental_remote_tree(
                 tunnel, channel, verifier, root, session.tree,
                 hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
+                key=folder.key, plain_manifest=session.plain_manifest,
             )
         except (ValueError, KeyError, TypeError, EOFError, InvalidSignature):
             # Older peers may reject nested node queries or omit the bitlist.
@@ -742,21 +820,24 @@ def reconcile_inner(session):
         remote = remote_tree(
             tunnel, channel, verifier, root,
             hash_fn=folder.key.hash_fn, digest_size=folder.key.digest_size, sign_raw=folder.key.sign_raw,
+            key=folder.key, plain_manifest=session.plain_manifest,
         )
-    apply_entries(folder, tunnel, verifier, remote.entries.values())
+    remote_wire = _session_tree_to_wire_tree(folder.key, remote, session.plain_manifest)
+    apply_entries(folder, tunnel, verifier, remote_wire.entries.values())
     session.refresh_tree()
-    if folder.key.signer is None and not session.tree.entries:
+    if folder.key.signer is None and not session.wire_tree.entries:
         tunnel.mux(4, channel)
         session.channels.pop(channel, None)
         return False
 
     # Keep the immutable snapshot whose availability is actually offered.
     # Incoming offers can refresh session.tree while files are being served.
-    local = session.tree
+    local_wire = session.wire_tree
+    local_session = session.tree
     offers = []
     pending = set()
-    for path, entry in local.entries.items():
-        previous = remote.entries.get(path)
+    for path, entry in local_wire.entries.items():
+        previous = remote_wire.entries.get(path)
         main = entry[b"main"]
         available = entry.get(b"have", 0)
         count = main.get(b"npieces", 0)
@@ -772,8 +853,8 @@ def reconcile_inner(session):
                 pending.add(path)
     offers.sort(key=apply_order)
     availability_only = (
-        observed is not None and root == local.root
-        and all(remote.entries.get(entry_path(entry, digest_size=digest_size), {}).get(b"sig") == entry[b"sig"] for entry in offers)
+        observed is not None and root == local_session.root
+        and all(remote_wire.entries.get(entry_path(entry, digest_size=digest_size), {}).get(b"sig") == entry[b"sig"] for entry in offers)
     )
 
     # Metadata-changing offers retain their ordinary flow. For an identical
@@ -792,17 +873,18 @@ def reconcile_inner(session):
                     channel = None
                     break
                 channel, _, advertised = open_state(
-                    tunnel, public, folder.key.password, local.root,
+                    tunnel, public, folder.key.password, local_session.root,
                     share_public=folder.public, verify_public=folder.key.verify_public,
                     name=session.name, max_time_diff=session.max_time_diff,
                     on_identity=session.remember_identity,
                 )
                 session.channels[channel] = Channel(kind="state")
-                if advertised != local.root:
+                if advertised != local_session.root:
                     attempted = False
                     break
             page = offers[start:start + 128]
-            tunnel.message(channel, {b"m": b"files", b"files": page})
+            outbound = [_wire_to_session_entry(folder.key, entry, session.plain_manifest) for entry in page]
+            tunnel.message(channel, {b"m": b"files", b"files": outbound})
             if not serve_offered(session, pending.intersection(
                 entry_path(entry, digest_size=digest_size) for entry in page
             ), hard_deadline=deadline):
@@ -810,14 +892,18 @@ def reconcile_inner(session):
                 break
     else:
         for start in range(0, len(offers), 128):
-            tunnel.message(channel, {b"m": b"files", b"files": offers[start:start + 128]})
+            outbound = [
+                _wire_to_session_entry(folder.key, entry, session.plain_manifest)
+                for entry in offers[start:start + 128]
+            ]
+            tunnel.message(channel, {b"m": b"files", b"files": outbound})
         serve_offered(session, pending)
     if channel is not None:
         tunnel.mux(4, channel)
         tunnel.flush_compressed()
         session.channels.pop(channel, None)
-    if observed is not None and root == local.root:
-        settled = local.availability()[0] if attempted and availability_only else None
+    if observed is not None and root == local_session.root:
+        settled = local_session.availability()[0] if attempted and availability_only else None
         folder.remember_availability(peer, root, observed, settled, settled is not None and bool(offers))
     return False
 
