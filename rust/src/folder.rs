@@ -2355,6 +2355,21 @@ pub(super) fn sync_file_digest(root: &OpenDirectory, name: &[u8]) -> Result<Opti
     Ok(Some(crate::crypto::sha1(&[&content])))
 }
 
+fn next_write_times(previous: Option<&Value>, peer: &PeerId) -> i64 {
+    match previous {
+        Some(entry)
+            if entry.number_or("state", 0).ok() == Some(1)
+                && entry.data("owner").ok() == Some(peer.as_slice()) =>
+        {
+            match entry.get("write_times") {
+                Some(Value::Int(value)) if (1..=3).contains(value) => (value % 3) + 1,
+                _ => 1,
+            }
+        }
+        _ => 1,
+    }
+}
+
 fn missing_parent(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<rustix::io::Errno>()
@@ -2780,10 +2795,17 @@ impl Scan<'_> {
                 return Ok(());
             }
         }
+        let write_times = match previous {
+            Some(record) => {
+                let old = self.folder.key.logical(record.entry.field("main")?)?;
+                next_write_times(Some(&old), &self.folder.peer)
+            }
+            None => 1,
+        };
         let mut main = dict([
             ("path", path_value(&mapped)),
             ("state", int(1)),
-            ("write_times", int(1)),
+            ("write_times", Value::Int(write_times)),
         ]);
         self.folder.version(&mut main, previous, status.mtime())?;
         let mut info = None;
@@ -4211,6 +4233,49 @@ mod volume_name_tests {
         folder.set_remote_live(Some(BTreeSet::from([vec![b"Foo.txt".to_vec()]])));
         assert!(folder.begin(&incoming)?.is_some());
         assert!(folder.name_conflict_message().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn same_owner_edits_cycle_write_times() -> Result<()> {
+        let peer = [2_u8; 20];
+        let other = [3_u8; 20];
+        assert_eq!(next_write_times(None, &peer), 1);
+
+        let first = dict([
+            ("state", int(1)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(1)),
+        ]);
+        assert_eq!(next_write_times(Some(&first), &peer), 2);
+
+        let second = dict([
+            ("state", int(1)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(2)),
+        ]);
+        assert_eq!(next_write_times(Some(&second), &peer), 3);
+
+        let third = dict([
+            ("state", int(1)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(3)),
+        ]);
+        assert_eq!(next_write_times(Some(&third), &peer), 1);
+
+        let foreign = dict([
+            ("state", int(1)),
+            ("owner", bytes(other)),
+            ("write_times", Value::Int(2)),
+        ]);
+        assert_eq!(next_write_times(Some(&foreign), &peer), 1);
+
+        let deleted = dict([
+            ("state", int(2)),
+            ("owner", bytes(peer)),
+            ("write_times", Value::Int(2)),
+        ]);
+        assert_eq!(next_write_times(Some(&deleted), &peer), 1);
         Ok(())
     }
 }
