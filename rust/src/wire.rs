@@ -264,6 +264,27 @@ impl From<TcpStream> for Stream {
     }
 }
 
+pub(crate) fn is_tls_eof(error: &openssl::ssl::Error) -> bool {
+    error.code() == ErrorCode::ZERO_RETURN
+        || (error.code() == ErrorCode::SYSCALL
+            && error.io_error().is_none()
+            && error.ssl_error().is_none())
+        || (error.code() == ErrorCode::SSL
+            && error.ssl_error().is_some_and(|stack| {
+                stack
+                    .errors()
+                    .iter()
+                    .any(|err| err.reason() == Some("unexpected eof while reading"))
+            }))
+}
+
+fn is_tls_eof_io(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<openssl::ssl::Error>())
+        .is_some_and(is_tls_eof)
+}
+
 impl Stream {
     // Darwin rejects setsockopt on a fully closed socket with EINVAL,
     // before a write can report EPIPE. Do not treat arbitrary InvalidInput
@@ -339,10 +360,16 @@ impl Stream {
                     .map(|(_, length)| length)
                     .map_err(Into::into)
             }
-            Self::Tls(stream) => match stream.ssl_peek(&mut [0]) {
-                Ok(length) => Ok(length),
-                Err(error) if error.code() == ErrorCode::ZERO_RETURN => Ok(0),
-                Err(error) => Err(error.into_io_error().unwrap_or_else(io::Error::other)),
+            Self::Tls(stream) => loop {
+                match stream.ssl_peek(&mut [0]) {
+                    Ok(length) => return Ok(length),
+                    Err(error) if is_tls_eof(&error) => return Ok(0),
+                    Err(error)
+                        if error.code() == ErrorCode::WANT_READ && error.io_error().is_none() => {}
+                    Err(error) => {
+                        return Err(error.into_io_error().unwrap_or_else(io::Error::other));
+                    }
+                }
             },
         }
     }
@@ -393,7 +420,11 @@ impl Read for Stream {
             Self::Tcp(stream) => stream.read(out),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.read(out),
             Self::Docker(stream) => stream.socket.read(out),
-            Self::Tls(stream) => stream.read(out),
+            Self::Tls(stream) => match stream.read(out) {
+                Ok(size) => Ok(size),
+                Err(error) if is_tls_eof_io(&error) => Ok(0),
+                Err(error) => Err(error),
+            },
         }
     }
 }
@@ -404,7 +435,13 @@ impl Write for Stream {
             Self::Tcp(stream) => stream.write(data),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.write(data),
             Self::Docker(stream) => stream.socket.write(data),
-            Self::Tls(stream) => stream.write(data),
+            Self::Tls(stream) => match stream.write(data) {
+                Ok(size) => Ok(size),
+                Err(error) if is_tls_eof_io(&error) => {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, error))
+                }
+                Err(error) => Err(error),
+            },
         }
     }
 
@@ -1370,5 +1407,86 @@ fn encrypted_srp_negotiates_36_byte_or_ciphertext_only_credentials() -> Result<(
     assert_eq!(run(share, cipher_only(), full())?, (false, false));
     assert_eq!(run(share, cipher_only(), cipher_only())?, (false, false));
     assert!(run(share, full(), fake_plain()).is_err());
+    Ok(())
+}
+
+#[test]
+fn standard_tls_abrupt_tcp_close_maps_to_unexpected_eof() -> Result<()> {
+    use data_encoding::BASE32_NOPAD;
+    use openssl::dh::Dh;
+    use openssl::ssl::{
+        ErrorCode, Ssl, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode, SslStream,
+        SslVerifyMode, SslVersion,
+    };
+
+    let share = random::<20>();
+    let password = random::<20>();
+    let expected_identity = BASE32_NOPAD.encode(&share);
+    let server_password = password;
+
+    let open_pair = || -> Result<Tunnel> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let identity = expected_identity.clone();
+        let server_thread = std::thread::spawn(move || -> Result<()> {
+            let (socket, _) = listener.accept()?;
+            let mut context = SslContextBuilder::new(SslMethod::tls_server())?;
+            context.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+            context.set_max_proto_version(Some(SslVersion::TLS1_2))?;
+            context.set_cipher_list("DHE-PSK-AES128-GCM-SHA256:DHE-PSK-AES256-GCM-SHA384")?;
+            context.set_verify(SslVerifyMode::NONE);
+            context.set_options(SslOptions::NO_TICKET | SslOptions::NO_RENEGOTIATION);
+            context.set_session_cache_mode(SslSessionCacheMode::OFF);
+            let dh = Dh::get_2048_256()?;
+            context.set_tmp_dh(&dh)?;
+            context.set_psk_server_callback(move |_, client_id, psk| {
+                if client_id != Some(identity.as_bytes()) || psk.len() < server_password.len() {
+                    return Ok(0);
+                }
+                psk[..server_password.len()].copy_from_slice(&server_password);
+                Ok(server_password.len())
+            });
+            let mut tls = SslStream::new(Ssl::new(&context.build())?, socket)?;
+            loop {
+                match tls.accept() {
+                    Ok(()) => break,
+                    Err(error)
+                        if matches!(error.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) => {
+                    }
+                    Err(error) => bail!("server TLS accept failed: {error}"),
+                }
+            }
+            let server_tunnel = Tunnel::accept_standard_tls(tls, [2; 20], &share)?;
+            // Drop the underlying socket without sending a TLS close_notify alert.
+            drop(server_tunnel);
+            Ok(())
+        });
+
+        let socket = TcpStream::connect(addr)?;
+        let client_tunnel = Tunnel::connect_standard_tls(socket, [1; 20], &share, &password)?;
+        server_thread.join().expect("server thread must finish")?;
+        Ok(client_tunnel)
+    };
+
+    let mut ready_tunnel = open_pair()?;
+    let ready_err = ready_tunnel
+        .ready(Duration::from_secs(2))
+        .expect_err("abrupt TLS close must report EOF on ready()");
+    assert_eq!(
+        ready_err.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::UnexpectedEof),
+        "unexpected ready() error: {ready_err:#}"
+    );
+
+    let mut read_tunnel = open_pair()?;
+    let read_err = read_tunnel
+        .receive()
+        .err()
+        .expect("abrupt TLS close must report EOF on receive()");
+    assert_eq!(
+        read_err.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::UnexpectedEof),
+        "unexpected receive() error: {read_err:#}"
+    );
     Ok(())
 }
