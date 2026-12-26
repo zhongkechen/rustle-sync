@@ -550,6 +550,9 @@ impl Contacts {
     }
 }
 
+const MAX_CONTACT_BACKOFF_SECS: u64 = 300;
+const MAX_DIRECT_UPGRADE_SHIFT: u32 = 5;
+
 struct ContactAttempt {
     started: Instant,
     failures: u32,
@@ -573,10 +576,21 @@ impl ContactAttempt {
             self.failures = 0;
             self.retry_at = None;
         } else {
-            self.failures = (self.failures + 1).min(6);
-            // Match the existing Python direct-contact retry range.
-            self.retry_at = Some(now + Duration::from_secs((1u64 << self.failures).min(60)));
+            self.failures = (self.failures + 1).min(9);
+            // Match the Python direct-contact retry range (capped at 5 minutes).
+            self.retry_at = Some(
+                now + Duration::from_secs((1u64 << self.failures).min(MAX_CONTACT_BACKOFF_SECS)),
+            );
         }
+    }
+
+    fn direct_upgrade_delay(&self, base: Duration) -> Duration {
+        if base.is_zero() || self.failures == 0 {
+            return base;
+        }
+        let scale = 1u32 << self.failures.min(MAX_DIRECT_UPGRADE_SHIFT);
+        let ceiling = Duration::from_secs(MAX_CONTACT_BACKOFF_SECS).max(base);
+        base.saturating_mul(scale).min(ceiling)
     }
 
     fn finish_idle(&mut self, now: Instant, revision: ContactRevision) {
@@ -1471,11 +1485,13 @@ impl Node {
         let now = Instant::now();
         let attempt = contacts.started.get(&key);
         let defer = if active {
-            // Keep direct upgrades on their configured cadence while a relay
+            // Back off direct upgrades on repeated failures while a relay
             // session is already serving the peer.
             !relaying
-                || attempt
-                    .is_some_and(|a| now.duration_since(a.started) < self.direct_upgrade_interval)
+                || attempt.is_some_and(|a| {
+                    now.duration_since(a.started)
+                        < a.direct_upgrade_delay(self.direct_upgrade_interval)
+                })
         } else {
             attempt.is_some_and(|a| a.waiting(now) || a.idle_waiting(now, revision))
         };
@@ -3655,10 +3671,10 @@ mod management_io_tests {
         let mut now = Instant::now();
         let mut attempt = ContactAttempt::new(now);
         assert!(!attempt.waiting(now));
-        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+        for seconds in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
             // A connection may take longer than its retry delay; wait after
             // completion rather than spending the interval in the handshake.
-            now += Duration::from_secs(70);
+            now += Duration::from_secs(310);
             attempt.finish(now, false);
             let due = now + Duration::from_secs(seconds);
             assert!(attempt.waiting(due - Duration::from_millis(1)));
@@ -3669,6 +3685,25 @@ mod management_io_tests {
         assert!(!attempt.waiting(now));
         attempt.finish(now, false);
         assert_eq!(attempt.retry_at, Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn direct_upgrade_delay_backs_off_and_resets_on_success() {
+        let mut now = Instant::now();
+        let base = Duration::from_secs(10);
+        let mut attempt = ContactAttempt::new(now);
+        assert_eq!(attempt.direct_upgrade_delay(base), Duration::from_secs(10));
+        for seconds in [20, 40, 80, 160, 300, 300] {
+            now += Duration::from_secs(seconds);
+            attempt.finish(now, false);
+            assert_eq!(
+                attempt.direct_upgrade_delay(base),
+                Duration::from_secs(seconds)
+            );
+        }
+        attempt.finish(now, true);
+        assert_eq!(attempt.direct_upgrade_delay(base), base);
+        assert_eq!(attempt.direct_upgrade_delay(Duration::ZERO), Duration::ZERO);
     }
 
     #[test]
