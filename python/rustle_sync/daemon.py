@@ -1313,6 +1313,12 @@ class Node:
             self._check_transfer_jobs()
             self.changed.wait(wait)
 
+    def _direct_upgrade_delay(self, failures: int) -> float:
+        if self.direct_upgrade_interval <= 0:
+            return 0.0
+        scaled = self.direct_upgrade_interval * (2 ** min(max(failures, 0), 5))
+        return min(scaled, max(300.0, self.direct_upgrade_interval))
+
     def sync_folder(self, folder, *, scan=True):
         advanced = isinstance(folder.key, AdvancedKey)
         if advanced and (folder.key.revoked or not folder.key.active(folder.key.user)):
@@ -1377,8 +1383,9 @@ class Node:
                 for host in addresses:
                     previous = folder.peers.get(host, {})
                     retry_at = previous.get("retry_at", 0)
-                    if has_relayed_peer and self.direct_upgrade_interval > 0 and retry_at > now + self.direct_upgrade_interval:
-                        retry_at = now + self.direct_upgrade_interval
+                    upgrade_delay = self._direct_upgrade_delay(previous.get("failures", 0))
+                    if has_relayed_peer and upgrade_delay > 0 and retry_at > now + upgrade_delay:
+                        retry_at = now + upgrade_delay
                         previous["retry_at"] = retry_at
                     if retry_at <= now:
                         if not has_relayed_peer and folder.idle_contact_waiting(host, now) and previous.get("id"):
@@ -1416,9 +1423,10 @@ class Node:
             except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                 err = str(exc) or type(exc).__name__
                 count = previous.get("failures", 0) + 1
-                backoff = min(60, 2 ** min(count, 6))
-                if has_relayed_peer and self.direct_upgrade_interval > 0:
-                    backoff = min(backoff, self.direct_upgrade_interval)
+                backoff = min(300, 2 ** min(count, 9))
+                upgrade_delay = self._direct_upgrade_delay(count)
+                if has_relayed_peer and upgrade_delay > 0:
+                    backoff = min(backoff, upgrade_delay)
                 with folder.lock:
                     folder.finish_contact(host, False, revision, time.monotonic())
                     folder.peers[host] = {**previous, "online": False, "error": err, "failures": count,
@@ -1521,8 +1529,9 @@ class Node:
                         connected = True
                         continue
                     retry_at = previous.get("retry_at", 0)
-                    if has_relayed_peer and self.direct_upgrade_interval > 0 and retry_at > now + self.direct_upgrade_interval:
-                        retry_at = now + self.direct_upgrade_interval
+                    upgrade_delay = self._direct_upgrade_delay(previous.get("failures", 0))
+                    if has_relayed_peer and upgrade_delay > 0 and retry_at > now + upgrade_delay:
+                        retry_at = now + upgrade_delay
                         previous["retry_at"] = retry_at
                 if retry_at > now:
                     continue
@@ -1553,9 +1562,10 @@ class Node:
                 except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                     err = str(exc) or type(exc).__name__
                     count = previous.get("failures", 0) + 1
-                    backoff = min(60, 2 ** min(count, 6))
-                    if has_relayed_peer and self.direct_upgrade_interval > 0:
-                        backoff = min(backoff, self.direct_upgrade_interval)
+                    backoff = min(300, 2 ** min(count, 9))
+                    upgrade_delay = self._direct_upgrade_delay(count)
+                    if has_relayed_peer and upgrade_delay > 0:
+                        backoff = min(backoff, upgrade_delay)
                     with folder.lock:
                         folder.finish_contact(utp_key, False, revision, time.monotonic())
                         folder.peers[utp_key] = {
