@@ -7,7 +7,9 @@ use std::os::unix::fs::FileExt;
 use anyhow::{bail, ensure, Context, Result};
 
 use crate::bencode::{bytes, decode, decode_prefix, dict, encode, frame, int, Value, MAX_RECORD};
-use crate::crypto::{crypt_piece, decrypt_piece_hashes, encrypt_piece_hashes, sha1, ShareKey};
+use crate::crypto::{
+    crypt_piece, decrypt_path, decrypt_piece_hashes, encrypt_piece_hashes, sha1, ShareKey,
+};
 use crate::folder::{stamp, verified_range, Pieces, Stamp};
 use crate::peer::Session;
 use crate::wire::{ChannelId, PeerId};
@@ -150,6 +152,7 @@ pub(crate) struct Upload {
     length: usize,
     encryption: Option<[u8; 16]>,
     plain_digests: Vec<u8>,
+    plain_pieces: bool,
     extension: Option<u8>,
 }
 
@@ -186,6 +189,7 @@ impl Upload {
             info,
             encryption: key.encryption,
             plain_digests,
+            plain_pieces: false,
             extension: None,
         })
     }
@@ -222,8 +226,14 @@ impl Upload {
             length,
             encryption: key.encryption,
             plain_digests,
+            plain_pieces: false,
             extension: None,
         })
+    }
+
+    pub(crate) fn with_plain_pieces(mut self, plain_pieces: bool) -> Self {
+        self.plain_pieces = plain_pieces;
+        self
     }
 
     fn read_block(&self, index: usize, offset: usize, amount: usize) -> Result<Vec<u8>> {
@@ -388,7 +398,16 @@ impl Upload {
                 "piece request exceeds the upload limit"
             );
             let result = match self.read_block(index, offset, size) {
-                Ok(block) => packet(7, &[&request[..8], &block].concat()),
+                Ok(mut block) => {
+                    if self.plain_pieces {
+                        if let Some(key) = &self.encryption {
+                            let start = index * self.length;
+                            let digest = &self.plain_digests[20 * index..20 * (index + 1)];
+                            crypt_piece(&mut block, key, digest, start as u64, offset);
+                        }
+                    }
+                    packet(7, &[&request[..8], &block].concat())
+                }
                 Err(_) => packet(16, request),
             };
             return Ok(Some(result));
@@ -572,7 +591,15 @@ fn download_from(
     mut output: impl Write,
 ) -> Result<Option<Value>> {
     // Python's v2 downloader sends only the fields tied to the signed manifest.
-    let login = login(entry, key, None)?;
+    let plain_encrypted = session.plain_manifest();
+    let mut login = login(entry, key, None)?;
+    if plain_encrypted {
+        if let Some(enc_key) = &key.encryption {
+            let wire_path = crate::crypto::read_path(entry.field("main")?.field("path")?)?;
+            let plain_path = decrypt_path(&wire_path, enc_key)?;
+            login.put("f", bytes(plain_path.join(&b'/')));
+        }
+    }
     let mut channel = session.open()?;
     let result = (|| {
         session.start_file_login(&mut channel, &[V2, &frame(&login)?].concat())?;
@@ -646,22 +673,43 @@ fn download_from(
             } else {
                 None
             };
+            let plain_digest = if plain_encrypted {
+                checked
+                    .plain
+                    .as_deref()
+                    .map(|hashes| &hashes[index * 20..(index + 1) * 20])
+            } else {
+                None
+            };
+            let plain_crypt = if plain_encrypted {
+                key.encryption.as_ref().zip(plain_digest)
+            } else {
+                None
+            };
             let mut piece = cache
                 .map(|cache| cache.prefix(index, amount))
                 .transpose()?
                 .unwrap_or_default();
+            if let Some((enc_key, pd)) = plain_crypt {
+                if !piece.is_empty() {
+                    crypt_piece(&mut piece, enc_key, pd, start as u64, 0);
+                }
+            }
+            let expected_piece_digest = plain_digest.unwrap_or(digest);
             let resumed = !piece.is_empty();
             receive_blocks(
                 session,
                 channel,
                 index,
+                start,
                 amount,
                 max,
                 &mut available,
                 cache,
+                plain_crypt,
                 &mut piece,
             )?;
-            if key.hash(&piece) != digest && resumed {
+            if key.hash(&piece) != expected_piece_digest && resumed {
                 if let Some(cache) = cache {
                     let _commit = session.download_commit()?;
                     cache.clear_prefix(index)?;
@@ -671,14 +719,16 @@ fn download_from(
                     session,
                     channel,
                     index,
+                    start,
                     amount,
                     max,
                     &mut available,
                     cache,
+                    plain_crypt,
                     &mut piece,
                 )?;
             }
-            if key.hash(&piece) != digest {
+            if key.hash(&piece) != expected_piece_digest {
                 if let Some(cache) = cache {
                     let _commit = session.download_commit()?;
                     cache.clear_prefix(index)?;
@@ -686,10 +736,16 @@ fn download_from(
                 bail!("piece hash mismatch");
             }
             if let Some(cache) = cache {
+                if let Some((enc_key, pd)) = plain_crypt {
+                    crypt_piece(&mut piece, enc_key, pd, start as u64, 0);
+                    ensure!(key.hash(&piece) == digest, "piece hash mismatch");
+                }
                 let _commit = session.download_commit()?;
                 cache.put(index, &piece)?;
             } else {
-                checked.decrypt(&mut piece, index, start)?;
+                if !plain_encrypted {
+                    checked.decrypt(&mut piece, index, start)?;
+                }
                 output.write_all(&piece)?;
             }
         }
@@ -722,14 +778,17 @@ fn download_from(
     Ok(info)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn receive_blocks(
     session: &mut Session,
     channel: ChannelId,
     index: usize,
+    start: usize,
     amount: usize,
     max: usize,
     available: &mut Availability,
     cache: Option<&Pieces>,
+    plain_crypt: Option<(&[u8; 16], &[u8])>,
     piece: &mut Vec<u8>,
 ) -> Result<()> {
     let initial = piece.len();
@@ -759,7 +818,13 @@ fn receive_blocks(
             // A network error may preserve a received prefix, but never
             // publish new progress after a successful pause acknowledgement.
             if let Ok(_commit) = session.download_commit() {
-                let _ = cache.append(index, initial, &piece[initial..]);
+                if let Some((enc_key, pd)) = plain_crypt {
+                    let mut staged = piece[initial..].to_vec();
+                    crypt_piece(&mut staged, enc_key, pd, start as u64, initial);
+                    let _ = cache.append(index, initial, &staged);
+                } else {
+                    let _ = cache.append(index, initial, &piece[initial..]);
+                }
             }
         }
     }

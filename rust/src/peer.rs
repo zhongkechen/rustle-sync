@@ -532,9 +532,8 @@ impl Session {
                 match self.upload(&login, &version) {
                     Ok((path, upload)) => {
                         channel.served = Some(path);
+                        let plain_encrypted = self.plain_manifest();
                         if version == V3 {
-                            let plain_encrypted =
-                                self.folder.key.encrypted() && self.tunnel.full_encryption_auth;
                             let reply = if plain_encrypted {
                                 upload.v3_reply_plain()?
                             } else {
@@ -543,6 +542,7 @@ impl Session {
                             self.upload_bytes(id, &frame(&reply)?)?;
                             self.rates.upload.record(reply.data("data")?.len());
                         } else {
+                            let upload = upload.with_plain_pieces(plain_encrypted);
                             for payload in upload.v2_greeting(&login)? {
                                 self.send(id, &payload)?;
                             }
@@ -593,16 +593,13 @@ impl Session {
             self.rates.upload.enabled(),
             "uploads are paused by the weekly schedule"
         );
-        // Direct torrents on original encrypted sessions carry plaintext data
-        // only when both peers prove enc_key via the 36-byte SRP handshake;
-        // type=4 ciphertext sessions refuse v3 so peers fall back to v2
-        // without weakening F-key isolation.
-        let plain_encrypted_v3 = version == V3
-            && self.folder.key.encrypted()
-            && self.tunnel.full_encryption_auth
-            && self.folder.key.encryption.is_some();
+        // On verified 36-byte sessions both peers prove enc_key via SRP and
+        // exchange plaintext paths/payloads on both v2 and v3. type=4
+        // ciphertext sessions keep encrypted v2 paths/pieces and refuse v3 so
+        // F-key isolation is preserved.
+        let plain_encrypted = self.plain_manifest();
         ensure!(
-            !(version == V3 && self.folder.key.encrypted() && !plain_encrypted_v3),
+            !(version == V3 && self.folder.key.encrypted() && !plain_encrypted),
             "encrypted sessions do not support direct torrents"
         );
         let requested: RelativePath = login
@@ -614,7 +611,7 @@ impl Session {
             (1..=32).contains(&requested.len()) && requested.iter().all(|part| visible_name(part)),
             "invalid upload path"
         );
-        let path = if plain_encrypted_v3 {
+        let path = if plain_encrypted {
             self.folder.key.wire_path(&requested)
         } else {
             requested.clone()
@@ -627,7 +624,7 @@ impl Session {
             Some(self.tunnel.remote)
         };
         let mut expected = transfer::login(entry, &self.folder.key, peer)?;
-        if plain_encrypted_v3 {
+        if plain_encrypted {
             expected.put("f", bytes(requested.join(&b'/')));
         }
         ensure!(
@@ -1282,7 +1279,7 @@ impl Session {
         Ok(())
     }
 
-    fn plain_manifest(&self) -> bool {
+    pub(crate) fn plain_manifest(&self) -> bool {
         self.folder.key.encrypted()
             && self.tunnel.full_encryption_auth
             && self.folder.key.encryption.is_some()
@@ -3042,6 +3039,20 @@ mod tests {
         let (_, upload) = session.upload(&plain_login, V3)?;
         let reply = upload.v3_reply_plain()?;
         assert_eq!(reply.data("data")?, payload);
+
+        // Verified 36-byte sessions also use plaintext paths and pieces on v2.
+        let mut plain_v2_login = transfer::login(entry, &session.folder.key, None)?;
+        assert!(session.upload(&plain_v2_login, V2).is_err());
+        plain_v2_login.put("f", bytes(b"small.txt"));
+        let (_, v2_upload) = session.upload(&plain_v2_login, V2)?;
+        let mut v2_upload = v2_upload.with_plain_pieces(true);
+        let mut request = Vec::with_capacity(13);
+        request.push(6);
+        request.extend(0_u32.to_be_bytes());
+        request.extend(0_u32.to_be_bytes());
+        request.extend((payload.len() as u32).to_be_bytes());
+        let packet = v2_upload.handle(&request)?.context("expected v2 piece")?;
+        assert_eq!(&packet[13..], payload);
         Ok(())
     }
 

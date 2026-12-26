@@ -8,7 +8,9 @@ import time
 
 from .bandwidth import record_content
 from .codec import decode, decode_prefix, encode, frame, pack, rolling_checksum, sha, uint
-from .encrypted import decrypt_file_data, decrypt_path, encrypt_path
+from .encrypted import (
+    crypt_piece, crypt_piece_slice, decrypt_epieces, decrypt_file_data, decrypt_path, encrypt_path,
+)
 from .filesystem import safe_name, safe_path
 from .manifest import verify_entry
 from .pieces import PieceCache, validate_metadata
@@ -242,8 +244,11 @@ def download_v2_bytes(
     if not path or any(not safe_name(part) for part in path) or length <= 0 or length > MAX_RECORD:
         raise ValueError("Unsupported v2 payload path or size")
     root_hash = main[b"hash"]
+    plain_encrypted = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
+    login_path = decrypt_path(path, enc_key) if plain_encrypted else path
+    pt_hashes = None
     stream = PieceStream(tunnel, {
-        b"f": b"/".join(path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
+        b"f": b"/".join(login_path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
     }, main[b"npieces"], retry_closed=retry_closed)
     stream.verbose = verbose
     stream.request_size = 32768 if request_size is None else request_size
@@ -252,6 +257,9 @@ def download_v2_bytes(
         validate_metadata(main, info, encrypted=encrypted, hash_fn=hash_fn, digest_size=digest_size)
         piece_len = info[b"piece length"]
         hashes = info[b"pieces"]
+        if plain_encrypted and b"epieces" in info:
+            pt_hashes = decrypt_epieces(info, enc_key)
+            hashes = pt_hashes
         rp = info.get(b"rp")
         result = bytearray()
         for index in range(main[b"npieces"]):
@@ -273,7 +281,7 @@ def download_v2_bytes(
             result.extend(raw)
             stream.send(4, pack(index))
         payload = bytes(result)
-        if enc_key is not None:
+        if enc_key is not None and not plain_encrypted:
             payload = decrypt_file_data(payload, info, enc_key)
         return payload, info
     finally:
@@ -298,8 +306,12 @@ def download_v2(
     if main[b"state"] != 1 or main[b"type"] != 1 or length <= 0:
         raise ValueError("Unsupported file type or size")
     root_hash = main[b"hash"]
+    plain_encrypted = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
+    login_path = (
+        disk_path if disk_path is not None else decrypt_path(path, enc_key)
+    ) if plain_encrypted else path
     stream = PieceStream(tunnel, {
-        b"f": b"/".join(path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
+        b"f": b"/".join(login_path), b"i": hash_fn(tunnel.share + b"\0".join(path) + root_hash), b"sig": entry[b"sig"],
     }, main[b"npieces"], retry_closed=retry_closed)
     stream.verbose = verbose
     if request_size is not None:
@@ -324,6 +336,7 @@ def download_v2(
             complete = save_pieces(
                 stream, entry, cached, max_new, max_blocks,
                 peer_id=remote_peer, fail_on_bad_piece=fail_on_bad_piece,
+                plain_pieces=plain_encrypted,
             )
             if not install:
                 return cached if complete else None
@@ -346,7 +359,7 @@ def download_v2(
 
 def save_pieces(
     stream, entry, cached, max_new, max_blocks, *,
-    peer_id=None, fail_on_bad_piece=True, max_bad_pieces=3,
+    peer_id=None, fail_on_bad_piece=True, max_bad_pieces=3, plain_pieces=False,
 ):
     local = cached.available()
     if len(local) == cached.count:
@@ -371,6 +384,10 @@ def save_pieces(
         try:
             size = cached.piece_size(index)
             prefix = cached.prefix(index)
+            plain_active = plain_pieces and cached.pt_hashes is not None
+            pt_hash = cached.pt_hashes[20 * index:20 * (index + 1)] if plain_active else None
+            if plain_active and prefix:
+                prefix = crypt_piece(prefix, cached.enc_key, pt_hash, index * cached.length)
             if prefix and stream.verbose:
                 print(f"Continuing piece {index} at {len(prefix)} unverified bytes", flush=True)
             saved = False
@@ -380,7 +397,11 @@ def save_pieces(
                     if getattr(type(stream), "block", None) is _UNPATCHED_BLOCK:
                         remaining = None if max_blocks is None else max(0, max_blocks - blocks)
                         if remaining == 0 and len(data) < size:
-                            cached.save_prefix(index, data)
+                            staged = (
+                                crypt_piece(bytes(data), cached.enc_key, pt_hash, index * cached.length)
+                                if plain_active else data
+                            )
+                            cached.save_prefix(index, staged)
                             print("Stopped after saving received blocks", flush=True)
                             return False
                         try:
@@ -388,25 +409,45 @@ def save_pieces(
                                 data.extend(chunk)
                                 blocks += 1
                         except (EOFError, OSError):
-                            cached.save_prefix(index, data)
+                            staged = (
+                                crypt_piece(bytes(data), cached.enc_key, pt_hash, index * cached.length)
+                                if plain_active else data
+                            )
+                            cached.save_prefix(index, staged)
                             raise
                         if len(data) < size:
-                            cached.save_prefix(index, data)
+                            staged = (
+                                crypt_piece(bytes(data), cached.enc_key, pt_hash, index * cached.length)
+                                if plain_active else data
+                            )
+                            cached.save_prefix(index, staged)
                             print("Stopped after saving received blocks", flush=True)
                             return False
                     else:
                         while len(data) < size:
                             if max_blocks is not None and blocks >= max_blocks:
-                                cached.save_prefix(index, data)
+                                staged = (
+                                    crypt_piece(bytes(data), cached.enc_key, pt_hash, index * cached.length)
+                                    if plain_active else data
+                                )
+                                cached.save_prefix(index, staged)
                                 print("Stopped after saving received blocks", flush=True)
                                 return False
                             try:
                                 data.extend(stream.block(index, len(data), size))
                             except (EOFError, OSError):
-                                cached.save_prefix(index, data)
+                                staged = (
+                                    crypt_piece(bytes(data), cached.enc_key, pt_hash, index * cached.length)
+                                    if plain_active else data
+                                )
+                                cached.save_prefix(index, staged)
                                 raise
                             blocks += 1
-                    if cached.save(index, data):
+                    wire_data = (
+                        crypt_piece(bytes(data), cached.enc_key, pt_hash, index * cached.length)
+                        if plain_active else data
+                    )
+                    if cached.save(index, wire_data):
                         saved = True
                         break
                     if not candidate:
