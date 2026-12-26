@@ -4,6 +4,13 @@ import Cocoa
 import Darwin
 import Security
 
+private func ensureDefaultConfigFile(at url: URL, generator: () -> Data?) {
+    guard !FileManager.default.fileExists(atPath: url.path) else { return }
+    guard let data = generator(), !data.isEmpty else { return }
+    try? data.write(to: url, options: .atomic)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+}
+
 private struct ManagementEndpoint {
     let port: Int
     let https: Bool
@@ -384,8 +391,37 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         return LaunchAgentStore(label: label, launchAgentsDirectory: dir)
     }
 
+    private func runDaemonHelper(arguments: [String]) -> Data? {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = daemonBinaryURL
+        process.arguments = arguments
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return process.terminationStatus == 0 && !data.isEmpty ? data : nil
+        } catch {
+            return nil
+        }
+    }
+
+    private func dumpSampleConfig() -> Data? {
+        runDaemonHelper(arguments: ["serve", "--dump-sample-config"])
+    }
+
     private func managementEndpoint() -> ManagementEndpoint {
-        ManagementEndpoint(config: try? Data(contentsOf: configFile), configDirectory: storageDirectory)
+        let data: Data?
+        if FileManager.default.fileExists(atPath: configFile.path) {
+            data = runDaemonHelper(arguments: ["serve", "--config", configFile.path, "--print-config"])
+                ?? (try? Data(contentsOf: configFile))
+        } else {
+            data = nil
+        }
+        return ManagementEndpoint(config: data, configDirectory: storageDirectory)
     }
 
     private var webUIURL: URL {
@@ -561,6 +597,9 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         do {
             try ensurePrivateDirectory(storageDirectory)
             try ensurePrivateDirectory(logDirectory)
+            ensureDefaultConfigFile(at: configFile) { [weak self] in
+                self?.dumpSampleConfig()
+            }
             try writer.open { [weak self] hint in
                 guard let self, !self.permissionHintShown else { return }
                 self.permissionHintShown = true
@@ -908,6 +947,14 @@ private func runLauncherChecks() throws {
     let backupLogData = try Data(contentsOf: rotator.backupFile)
     precondition(activeLogData.count == 24)
     precondition(backupLogData.count == 24)
+
+    let defaultConfigURL = checkTemp.appendingPathComponent("config.json")
+    ensureDefaultConfigFile(at: defaultConfigURL) { Data("// sample\n{}\n".utf8) }
+    let createdConfig = try Data(contentsOf: defaultConfigURL)
+    precondition(createdConfig == Data("// sample\n{}\n".utf8))
+    ensureDefaultConfigFile(at: defaultConfigURL) { Data("// overwrite\n".utf8) }
+    let preservedConfig = try Data(contentsOf: defaultConfigURL)
+    precondition(preservedConfig == Data("// sample\n{}\n".utf8))
 }
 
 try runLauncherChecks()
