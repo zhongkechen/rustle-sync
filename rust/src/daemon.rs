@@ -3482,7 +3482,7 @@ pub fn serve(options: Options) -> Result<()> {
     }
     node.paused.store(true, Ordering::Release);
     let _ = diagnostic_sampler.join();
-    node.diagnostics.flush();
+    node.diagnostics.flush_shutdown();
     if let Some(mapping) = mapping {
         let _ = mapping.join();
     }
