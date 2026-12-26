@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use rustle_sync::daemon::{migrate_state, serve, Migration, Options, SAMPLE_CONFIG};
+use rustle_sync::daemon::{migrate_state, print_config, serve, Migration, Options, SAMPLE_CONFIG};
 use rustle_sync::{cli, decrypt, hub};
 
 #[derive(Parser)]
@@ -42,6 +42,9 @@ enum Command {
         /// Print a commented sample configuration JSONC file and exit.
         #[arg(long)]
         dump_sample_config: bool,
+        /// Parse and validate --config (stripping JSONC comments), print standard JSON, and exit.
+        #[arg(long)]
+        print_config: bool,
         #[arg(long)]
         verbose: bool,
     },
@@ -99,10 +102,15 @@ fn main() -> Result<()> {
             interval,
             max_parallel_peers,
             dump_sample_config,
+            print_config: should_print_config,
             verbose,
         } => {
             if dump_sample_config {
                 print!("{SAMPLE_CONFIG}");
+                Ok(())
+            } else if should_print_config {
+                let value = print_config(config.as_deref())?;
+                println!("{value}");
                 Ok(())
             } else {
                 serve(Options {

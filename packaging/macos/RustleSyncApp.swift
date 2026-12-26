@@ -4,57 +4,6 @@ import Cocoa
 import Darwin
 import Security
 
-private func stripJSONComments(from data: Data) -> Data? {
-    let bytes = [UInt8](data)
-    var out: [UInt8] = []
-    out.reserveCapacity(bytes.count)
-    var i = 0
-    var quoted = false
-    while i < bytes.count {
-        let byte = bytes[i]
-        let next: UInt8? = (i + 1 < bytes.count) ? bytes[i + 1] : nil
-        if quoted && byte == 0x5C, let escaped = next { // backslash escape inside string
-            out.append(byte)
-            out.append(escaped)
-            i += 2
-            continue
-        }
-        if byte == 0x22 { // '"'
-            quoted.toggle()
-            out.append(byte)
-            i += 1
-            continue
-        }
-        if !quoted && byte == 0x2F && next == 0x2F { // '//'
-            while i < bytes.count && bytes[i] != 0x0A {
-                i += 1
-            }
-            out.append(0x20)
-            continue
-        }
-        if !quoted && byte == 0x2F && next == 0x2A { // '/*'
-            i += 2
-            var closed = false
-            while i + 1 < bytes.count {
-                if bytes[i] == 0x2A && bytes[i + 1] == 0x2F {
-                    i += 2
-                    closed = true
-                    break
-                }
-                i += 1
-            }
-            if !closed {
-                return nil
-            }
-            out.append(0x20)
-            continue
-        }
-        out.append(byte)
-        i += 1
-    }
-    return Data(out)
-}
-
 private func ensureDefaultConfigFile(at url: URL, generator: () -> Data?) {
     guard !FileManager.default.fileExists(atPath: url.path) else { return }
     guard let data = generator(), !data.isEmpty else { return }
@@ -70,8 +19,7 @@ private struct ManagementEndpoint {
     let sslCertificateURL: URL?
 
     init(config: Data?, configDirectory: URL? = nil) {
-        let stripped = config.flatMap { stripJSONComments(from: $0) }
-        let json = stripped.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        let json = config.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
         let web = json?["webui"] as? [String: Any]
         let listen = web?["listen"] as? String
         let parsed = listen.flatMap { URLComponents(string: "http://\($0)")?.port }
@@ -443,11 +391,11 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         return LaunchAgentStore(label: label, launchAgentsDirectory: dir)
     }
 
-    private func dumpSampleConfig() -> Data? {
+    private func runDaemonHelper(arguments: [String]) -> Data? {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = daemonBinaryURL
-        process.arguments = ["serve", "--dump-sample-config"]
+        process.arguments = arguments
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
@@ -461,8 +409,19 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func dumpSampleConfig() -> Data? {
+        runDaemonHelper(arguments: ["serve", "--dump-sample-config"])
+    }
+
     private func managementEndpoint() -> ManagementEndpoint {
-        ManagementEndpoint(config: try? Data(contentsOf: configFile), configDirectory: storageDirectory)
+        let data: Data?
+        if FileManager.default.fileExists(atPath: configFile.path) {
+            data = runDaemonHelper(arguments: ["serve", "--config", configFile.path, "--print-config"])
+                ?? (try? Data(contentsOf: configFile))
+        } else {
+            data = nil
+        }
+        return ManagementEndpoint(config: data, configDirectory: storageDirectory)
     }
 
     private var webUIURL: URL {
@@ -988,24 +947,6 @@ private func runLauncherChecks() throws {
     let backupLogData = try Data(contentsOf: rotator.backupFile)
     precondition(activeLogData.count == 24)
     precondition(backupLogData.count == 24)
-
-    let commented = Data("""
-    // top comment
-    {
-      /* block comment */
-      "listening_port": 40001,
-      "sync_conf_url": "https://config.example.com/sync.conf",
-      "webui": {
-        "listen": "127.0.0.1:9123", // trailing comment
-        "force_https": true
-      }
-    }
-    """.utf8)
-    let parsedCommented = ManagementEndpoint(config: commented)
-    precondition(parsedCommented.peerBind == "0.0.0.0:40001")
-    precondition(parsedCommented.port == 9123)
-    precondition(parsedCommented.https)
-    precondition(stripJSONComments(from: Data("/* unterminated".utf8)) == nil)
 
     let defaultConfigURL = checkTemp.appendingPathComponent("config.json")
     ensureDefaultConfigFile(at: defaultConfigURL) { Data("// sample\n{}\n".utf8) }

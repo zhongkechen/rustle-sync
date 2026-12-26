@@ -100,6 +100,8 @@ def _build_parser():
                        help="Maximum concurrent outgoing peers per share (1-16; default: 10)")
     serve.add_argument("--dump-sample-config", action="store_true",
                        help="Print a commented sample configuration JSONC file and exit")
+    serve.add_argument("--print-config", action="store_true",
+                       help="Parse and validate --config (stripping JSONC comments), print standard JSON, and exit")
     serve.add_argument("--verbose", action="store_true")
 
     cli = top.add_parser("cli", help="Run one-shot direct share commands", description=__doc__)
@@ -197,6 +199,21 @@ def main():
             from .startup_config import SAMPLE_CONFIG
 
             print(SAMPLE_CONFIG, end="")
+            return
+        if args.print_config:
+            import json
+            from .daemon import CONFIG_COMMENT
+            from .startup_config import validate_startup_config
+
+            config = {}
+            if args.config:
+                try:
+                    content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
+                    config = json.loads(content)
+                    validate_startup_config(config)
+                except (OSError, ValueError) as error:
+                    subparsers["serve"].exit(1, f"{error}\n")
+            print(json.dumps(config))
             return
         from .daemon import serve_main
 

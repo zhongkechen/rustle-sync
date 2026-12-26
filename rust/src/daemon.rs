@@ -2930,6 +2930,17 @@ fn decode_query(value: &str) -> Result<Vec<u8>> {
     Ok(result)
 }
 
+pub fn print_config(path: Option<&Path>) -> Result<Value> {
+    match path {
+        Some(path) => {
+            let value = read_config(path)?;
+            startup_config::validate(&value)?;
+            Ok(value)
+        }
+        None => Ok(json!({})),
+    }
+}
+
 fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(path) => {
