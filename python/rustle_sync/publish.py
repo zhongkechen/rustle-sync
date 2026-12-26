@@ -14,8 +14,9 @@ from .bandwidth import record_content
 from .codec import decode, encode, frame, pack, sha, uint
 from .download import V3_MAX_SIZE
 from .encrypted import (
-    EncryptedFileSource, decrypt_manifest_main, encrypt_file_data, encrypt_manifest_main,
-    encrypt_path, encrypt_piece_metadata, encrypted_meta_hash,
+    EncryptedFileSource, crypt_piece_slice, decrypt_epieces, decrypt_manifest_main,
+    encrypt_file_data, encrypt_manifest_main, encrypt_path, encrypt_piece_metadata,
+    encrypted_meta_hash,
 )
 from .filedata import FileSource, PIECE_SIZE, piece_length, piece_metadata
 from .filesystem import safe_name, safe_path, safe_symlink_target
@@ -62,7 +63,10 @@ def v3_reply(source, info):
 
 
 class V2Upload:
-    def __init__(self, tunnel, channel, login, source, info, pieces=None, *, max_request=131072, digest_size=20):
+    def __init__(
+        self, tunnel, channel, login, source, info, pieces=None, *,
+        max_request=131072, digest_size=20, plain_enc_key=None,
+    ):
         self.tunnel = tunnel
         self.channel = channel
         self.source = source
@@ -70,6 +74,11 @@ class V2Upload:
         self.size = info[b"length"]
         self.pieces = pieces
         self.count = len(info[b"pieces"]) // digest_size
+        self.plain_enc_key = plain_enc_key
+        self.pt_hashes = (
+            decrypt_epieces(info, plain_enc_key)
+            if plain_enc_key is not None and b"epieces" in info else None
+        )
         self.extension = None
         self.sent_data = False
         self.meta = encode(info)
@@ -123,6 +132,11 @@ class V2Upload:
             except (OSError, ValueError):
                 self.send(16, packet[1:])
                 return None
+            if self.pt_hashes is not None:
+                data = crypt_piece_slice(
+                    data, self.plain_enc_key, self.pt_hashes[20 * index:20 * (index + 1)],
+                    index * self.length, offset,
+                )
             self.send(7, packet[1:9] + data)
             record_content(self.tunnel, len(data), uploading=True)
             self.sent_data = True
@@ -130,8 +144,11 @@ class V2Upload:
         return None
 
 
-def serve_v2(tunnel, channel, login, buf, data, info, pieces=None, *, digest_size=20):
-    upload = V2Upload(tunnel, channel, login, data, info, pieces, digest_size=digest_size)
+def serve_v2(tunnel, channel, login, buf, data, info, pieces=None, *, digest_size=20, plain_enc_key=None):
+    upload = V2Upload(
+        tunnel, channel, login, data, info, pieces,
+        digest_size=digest_size, plain_enc_key=plain_enc_key,
+    )
     offsets = {}
     complete = set()
     while True:
@@ -163,12 +180,21 @@ def serve_v2(tunnel, channel, login, buf, data, info, pieces=None, *, digest_siz
                 return
 
 
-def serve_file(tunnel, name, manifest, data, info, pieces=None, *, v2_server=serve_v2, hash_fn=sha, digest_size=20):
+def serve_file(
+    tunnel, name, manifest, data, info, pieces=None, *,
+    v2_server=serve_v2, hash_fn=sha, digest_size=20, enc_key=None,
+):
     path = manifest[b"main"][b"path"]
     if name != b"/".join(path):
         raise ValueError("File name differs from the signed path")
+    plain_enc_key = (
+        enc_key
+        if enc_key is not None and getattr(tunnel, "full_encryption_auth", False) and b"epart" in manifest[b"main"]
+        else None
+    )
+    login_name = b"/".join(decrypt_manifest_main(manifest[b"main"], plain_enc_key)[b"path"]) if plain_enc_key else name
     common = {
-        b"f": name, b"i": hash_fn(tunnel.share + b"\0".join(path) + manifest[b"main"][b"hash"]),
+        b"f": login_name, b"i": hash_fn(tunnel.share + b"\0".join(path) + manifest[b"main"][b"hash"]),
         b"sig": manifest[b"sig"],
     }
     pending = {}
@@ -205,7 +231,10 @@ def serve_file(tunnel, name, manifest, data, info, pieces=None, *, v2_server=ser
                     if login != common:
                         raise ValueError("v2 request does not match the signed manifest")
                     if v2_server is serve_v2:
-                        v2_server(tunnel, channel, login, buf[end:], data, info, pieces, digest_size=digest_size)
+                        v2_server(
+                            tunnel, channel, login, buf[end:], data, info, pieces,
+                            digest_size=digest_size, plain_enc_key=plain_enc_key,
+                        )
                     else:
                         v2_server(tunnel, channel, login, buf[end:], data, info, pieces)
                     return 2
@@ -231,16 +260,19 @@ def serve_file(tunnel, name, manifest, data, info, pieces=None, *, v2_server=ser
     raise ValueError("No completed file transfer")
 
 
-def serve_files(tunnel, items, *, hash_fn=sha, digest_size=20):
+def serve_files(tunnel, items, *, hash_fn=sha, digest_size=20, enc_key=None):
     """Concurrently serve multiple published files across interleaved v2 and v3 substreams."""
     by_info_hash = {}
     remaining = set()
+    plain_encrypted = enc_key is not None and getattr(tunnel, "full_encryption_auth", False)
     for name, manifest, source, info in items:
         path = manifest[b"main"][b"path"]
         if name != b"/".join(path):
             raise ValueError("File name differs from the signed path")
         info_hash = hash_fn(tunnel.share + b"\0".join(path) + manifest[b"main"][b"hash"])
-        by_info_hash[info_hash] = (name, manifest, source, info)
+        plain_enc_key = enc_key if plain_encrypted and b"epart" in manifest[b"main"] else None
+        login_name = b"/".join(decrypt_manifest_main(manifest[b"main"], plain_enc_key)[b"path"]) if plain_enc_key else name
+        by_info_hash[info_hash] = (login_name, manifest, source, info, plain_enc_key)
         remaining.add(info_hash)
 
     pending = {}
@@ -318,13 +350,16 @@ def serve_files(tunnel, items, *, hash_fn=sha, digest_size=20):
             info_hash = login.get(b"i")
             if info_hash not in by_info_hash:
                 raise ValueError("File request does not match any published manifest")
-            name, manifest, source, info = by_info_hash[info_hash]
+            name, manifest, source, info, plain_enc_key = by_info_hash[info_hash]
             common = {b"f": name, b"i": info_hash, b"sig": manifest[b"sig"]}
             if magic == V2:
                 if login != common:
                     raise ValueError("v2 request does not match the signed manifest")
                 del pending[channel]
-                upload = V2Upload(tunnel, channel, login, source, info, digest_size=digest_size)
+                upload = V2Upload(
+                    tunnel, channel, login, source, info,
+                    digest_size=digest_size, plain_enc_key=plain_enc_key,
+                )
                 rest = bytearray(buf[end:])
                 drain_v2(upload, rest)
                 v2_uploads[channel] = (info_hash, upload, rest)
@@ -630,7 +665,7 @@ def _publish_on_tunnel(tunnel, material, parts, data, length, *, replace=False, 
     if length > 0:
         serve_file(
             tunnel, b"/".join(wire_path), file_manifest, _wrap_payload(data, info, enc_key), info,
-            hash_fn=hash_fn, digest_size=digest_size,
+            hash_fn=hash_fn, digest_size=digest_size, enc_key=enc_key,
         )
     tunnel.mux(4, state)
     return True
@@ -765,7 +800,10 @@ def _publish_directory_windows(wire_factory, address, port, peer_id, material, l
             try:
                 _send_manifests(tunnel, channel, window, enc_key=material.enc_key)
                 if items:
-                    serve_files(tunnel, items, hash_fn=material.hash_fn, digest_size=material.digest_size)
+                    serve_files(
+                        tunnel, items, hash_fn=material.hash_fn, digest_size=material.digest_size,
+                        enc_key=material.enc_key,
+                    )
             finally:
                 tunnel.mux(4, channel)
             if len(manifests) > PUBLISH_OFFER_PAGE:

@@ -328,13 +328,12 @@ class PeerSession:
         limit = self.tunnel.wire.content_limit(uploading=True)
         if limit == 0:
             raise ValueError("File uploads are paused")
-        plain_encrypted_v3 = (
-            magic == V3
-            and self.folder.key.encrypted
+        plain_encrypted = (
+            self.folder.key.encrypted
             and getattr(self.tunnel, "full_encryption_auth", False)
             and self.folder.key.enc_key is not None
         )
-        if magic == V3 and self.folder.key.encrypted and not plain_encrypted_v3:
+        if magic == V3 and self.folder.key.encrypted and not plain_encrypted:
             raise ValueError("Encrypted sessions do not support direct torrents")
         if isinstance(self.folder.key, AdvancedKey) and not self.folder.key.active(
             self.tunnel.wire.sock.advanced_user
@@ -343,7 +342,7 @@ class PeerSession:
         requested = tuple(login[b"f"].split(b"/"))
         if not is_sync_path(requested):
             raise ValueError("Invalid requested file path")
-        if plain_encrypted_v3:
+        if plain_encrypted:
             path = encrypt_path(requested, self.folder.key.enc_key)
         else:
             path = requested
@@ -363,7 +362,7 @@ class PeerSession:
             if pieces is not None:
                 raise ValueError("Partial sources require a v2 data stream")
             reply = v3_reply(source, info)
-            if plain_encrypted_v3:
+            if plain_encrypted:
                 reply = {
                     b"data": decrypt_file_data(reply[b"data"], info, self.folder.key.enc_key),
                     b"meta": reply[b"meta"],
@@ -376,6 +375,7 @@ class PeerSession:
             channel.upload = V2Upload(
                 self.tunnel, channel_id, login, source, info, pieces,
                 max_request=request_size(limit, 131072), digest_size=self.folder.key.digest_size,
+                plain_enc_key=self.folder.key.enc_key if plain_encrypted else None,
             )
 
     def state(self, channel_id, channel, message, record_size):
