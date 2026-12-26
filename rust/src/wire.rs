@@ -285,6 +285,10 @@ fn is_tls_eof_io(error: &io::Error) -> bool {
         .is_some_and(is_tls_eof)
 }
 
+pub(crate) fn is_bittorrent_opening(prefix: &[u8; 4]) -> bool {
+    prefix == b"\x13Bit"
+}
+
 impl Stream {
     // Darwin rejects setsockopt on a fully closed socket with EINVAL,
     // before a write can report EPIPE. Do not treat arbitrary InvalidInput
@@ -1489,4 +1493,13 @@ fn standard_tls_abrupt_tcp_close_maps_to_unexpected_eof() -> Result<()> {
         "unexpected receive() error: {read_err:#}"
     );
     Ok(())
+}
+
+#[test]
+fn bittorrent_opening_matches_only_bt_handshake_prefix() {
+    assert!(is_bittorrent_opening(b"\x13Bit"));
+    assert!(!is_bittorrent_opening(b"RESS"));
+    assert!(!is_bittorrent_opening(&44u32.to_be_bytes()));
+    assert!(!is_bittorrent_opening(&45u32.to_be_bytes()));
+    assert!(!is_bittorrent_opening(b"\x16\x03\x01\x00"));
 }
