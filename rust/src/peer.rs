@@ -1254,8 +1254,13 @@ impl Session {
                         .is_some_and(|previous| previous.get("sig") == entry.get("sig"))
                 })
             });
-        let attempted =
-            self.send_offers(channel, local_session.root(), &offers, pending, availability_only)?;
+        let attempted = self.send_offers(
+            channel,
+            local_session.root(),
+            &offers,
+            pending,
+            availability_only,
+        )?;
         if let Some(observed) = observed.filter(|_| root == local_session.root()) {
             let settled = if attempted && availability_only {
                 Some(local_session.availability(&self.folder.key)?.0.to_vec())
