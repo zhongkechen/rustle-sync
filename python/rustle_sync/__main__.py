@@ -98,6 +98,8 @@ def _build_parser():
     serve.add_argument("--interval", type=float, help="Seconds between periodic folder scans (default: 600)")
     serve.add_argument("--max-parallel-peers", type=int, metavar="N",
                        help="Maximum concurrent outgoing peers per share (1-16; default: 10)")
+    serve.add_argument("--dump-sample-config", action="store_true",
+                       help="Print a commented sample configuration JSONC file and exit")
     serve.add_argument("--verbose", action="store_true")
 
     cli = top.add_parser("cli", help="Run one-shot direct share commands", description=__doc__)
@@ -191,6 +193,11 @@ def main():
     args = parser.parse_args()
 
     if args.command == "serve":
+        if args.dump_sample_config:
+            from .startup_config import SAMPLE_CONFIG
+
+            print(SAMPLE_CONFIG, end="")
+            return
         from .daemon import serve_main
 
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
