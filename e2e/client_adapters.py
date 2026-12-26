@@ -47,7 +47,7 @@ class PeerProxy:
 
     __slots__ = ("__node", "spec")
     _surface = frozenset({
-        "start", "stop", "alive", "ready", "after_approval", "mark_case_failed",
+        "start", "stop", "close", "alive", "ready", "after_approval", "mark_case_failed",
         "role", "root", "share", "peer_port", "log", "config", "add", "connect", "rescan_read_only",
     })
 

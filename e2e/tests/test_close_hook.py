@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import cli_cases
+    from client_adapters import PeerProxy
     from fixtures import DaemonTestCase
 
 
@@ -67,3 +68,15 @@ class CloseHookTests(unittest.TestCase):
             case.logs = None
             case.stop_node(fallback)
             fallback.stop.assert_called_once_with()
+
+    def test_peer_proxy_forwards_optional_close_hook(self):
+        with_close = Mock(spec=["stop", "close"])
+        proxy_with = PeerProxy(with_close, spec=None)
+        getattr(proxy_with, "close", proxy_with.stop)()
+        with_close.close.assert_called_once_with()
+        with_close.stop.assert_not_called()
+
+        without_close = Mock(spec=["stop"])
+        proxy_without = PeerProxy(without_close, spec=None)
+        getattr(proxy_without, "close", proxy_without.stop)()
+        without_close.stop.assert_called_once_with()
