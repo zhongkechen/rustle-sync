@@ -197,6 +197,7 @@ def _import_cache(store, config, root, row, entry, path, info, key, report, base
         candidates = [stage, path[:-1] + (path[-1] + b".rsls",)]
     else:
         candidates = [stage]
+    verified = 0
     with _first_source(root, candidates) as (source_path, src):
         if src is not None:
             fd = src.fileno()
@@ -222,6 +223,7 @@ def _import_cache(store, config, root, row, entry, path, info, key, report, base
             indices = range(limit) if bitmap is None else _marked_pieces(bitmap, limit)
             for i in indices:
                 if save_piece(i):
+                    verified += 1
                     report["verified_pieces"] += 1
                 else:
                     report["rejected_pieces"] += 1
@@ -234,10 +236,16 @@ def _import_cache(store, config, root, row, entry, path, info, key, report, base
                     if byte < len(bitmap) and bitmap[byte] & (1 << bit):
                         continue
                     if save_piece(i):
+                        verified += 1
                         report["verified_pieces"] += 1
                         report["recovered_unmarked_pieces"] += 1
-    store.put_partial_file(config.id, entry, info, baseline=baseline)
-    report["partial_files"] += 1
+    # Only an actual reusable range or a verified local predecessor needs
+    # the transfer cache. Signed metadata for a remote-only file belongs
+    # in the live index with no local observation.
+    if verified or baseline is not None:
+        store.put_partial_file(config.id, entry, info, baseline=baseline)
+        report["partial_files"] += 1
+    return verified
 
 
 @contextmanager
@@ -304,9 +312,17 @@ def _import_index(store, config, root, db_path, key, verifier, report):
                         if not _file_matches(root, path, key, prior) or stamp != disk_stamp(target):
                             raise ValueError("Existing destination differs from the indexed predecessor")
                         baseline = stamp
-                    _import_cache(store, config, root, row, entry, path, info, key, report, baseline)
-                    if config.selective and row.get(0x0E):
+                    reported_pieces = row.get(0x0E, 0)
+                    if not isinstance(reported_pieces, int):
+                        raise ValueError("Invalid source piece count")
+                    verified = _import_cache(store, config, root, row, entry, path, info, key, report, baseline)
+                    if not verified and baseline is None:
+                        changes[wire_path] = FileRecord(entry, None, info)
+                        report["indexed_unhydrated_files"] += 1
+                    if config.selective and (reported_pieces or verified):
                         selected.add(os.fsdecode(b"/".join(path)))
+                        if not verified:
+                            report["selective_pending_without_verified_pieces"] += 1
                 else:
                     if kind == 2:
                         valid = stamp is not None and stat.S_ISDIR(target.lstat().st_mode)
@@ -385,7 +401,10 @@ def migrate_state(source, output, *, maps=(), configuration=None, dry_run=False)
         if startup_key is not None and startup_key.share != key.share:
             raise ValueError("Startup config and stopped state disagree on a share")
         prefs = folder.get(b"sett", {})
-        selective = _flag(folder.get(b"selective_sync")) and not key.is_ciphertext_only
+        source_selective = _flag(folder.get(b"selective_sync"))
+        selective = source_selective and not key.is_ciphertext_only
+        if source_selective and key.is_ciphertext_only:
+            report["ciphertext_selective_folders_unsupported"] += 1
         config = FolderConfig(fid, key.key.decode(), os.fsdecode(folder.get(b"ui_name") or os.fsencode(root.name)),
                               str(root), host_list(startup.get("known_hosts", ())),
                               usehosts=_flag(folder.get(b"use_known_hosts"), True),

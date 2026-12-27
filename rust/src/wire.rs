@@ -489,17 +489,6 @@ struct CompressionBuffer {
 }
 
 #[derive(Debug)]
-pub(crate) struct LocalPeer;
-
-impl std::fmt::Display for LocalPeer {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        output.write_str("cannot sync with the local peer ID")
-    }
-}
-
-impl std::error::Error for LocalPeer {}
-
-#[derive(Debug)]
 pub(crate) struct AccessRevoked;
 
 impl std::fmt::Display for AccessRevoked {
@@ -532,6 +521,17 @@ pub(crate) struct MuxFrame {
     pub(crate) channel: ChannelId,
     pub(crate) payload: Vec<u8>,
 }
+
+#[derive(Debug)]
+pub(crate) struct LocalPeerError;
+
+impl std::fmt::Display for LocalPeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot sync with the local peer ID")
+    }
+}
+
+impl std::error::Error for LocalPeerError {}
 
 impl Tunnel {
     pub(crate) fn address(&self) -> Option<SocketAddr> {
@@ -873,7 +873,7 @@ impl Tunnel {
             && response.data("m")? == b"error"
             && response.data("p").ok() == Some(&self.local[..])
         {
-            return Err(LocalPeer.into());
+            return Err(LocalPeerError.into());
         }
         ensure!(response.data("m")? == kind, "unexpected tunnel greeting");
         self.remote = response.data("p")?.try_into().context("invalid peer ID")?;
@@ -886,7 +886,7 @@ impl Tunnel {
                     ("p", bytes(self.local)),
                 ]))?)?;
             }
-            return Err(LocalPeer.into());
+            return Err(LocalPeerError.into());
         }
         Ok(())
     }

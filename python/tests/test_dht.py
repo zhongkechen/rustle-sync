@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 import unittest
 
-from rustle_sync.daemon import MAX_SELF_ENDPOINTS, SELF_ENDPOINT_TTL, Node
+from rustle_sync.daemon import MAX_SELF_ENDPOINTS, OBSERVATION_TTL, Node
 from rustle_sync.dht import (
     K_BUCKET_SIZE,
     PUBLIC_BOOTSTRAP_NODES,
@@ -261,12 +261,12 @@ class DhtDaemonIntegrationTests(unittest.TestCase):
             self.assertTrue(node._is_self_endpoint("[::ffff:192.0.2.42]:4444", now))
             self.assertFalse(node._is_self_endpoint("192.0.2.42:1235", now))
             self.assertFalse(node._is_self_endpoint("192.0.2.43:4444", now))
-            self.assertFalse(node._is_self_endpoint("192.0.2.42:1234", now + SELF_ENDPOINT_TTL))
+            self.assertFalse(node._is_self_endpoint("192.0.2.42:1234", now + OBSERVATION_TTL))
             for invalid in (("::", 1), ("0.0.0.0", 1), ("ff02::1", 1), ("192.0.2.43", 0)):
                 node._observe_external(invalid)
             self.assertEqual(len(node._self_endpoints), 2)
             for port in range(1, MAX_SELF_ENDPOINTS + 1):
-                node._remember_self_endpoint(("2001:db8::1", port))
+                node._record_self_endpoint(("2001:db8::1", port))
             self.assertEqual(len(node._self_endpoints), MAX_SELF_ENDPOINTS)
             self.assertFalse(node._is_self_endpoint("192.0.2.42:1234", now))
             self.assertTrue(node._is_self_endpoint("[2001:db8::1]:1", time.monotonic()))

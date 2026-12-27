@@ -20,14 +20,15 @@ use super::{Config, Contact, KnownHost, Node, Preferences, Registered};
 type PeerAddresses = (String, Option<PeerId>, SocketAddr, bool);
 pub(super) type Discovered = HashMap<PeerAddresses, Observation>;
 
-const SELF_TTL: Duration = Duration::from_secs(600);
-const MAX_SELF_ENDPOINTS: usize = 128;
+const OBSERVATION_TTL: Duration = Duration::from_secs(600);
+const SELF_DIAL_TTL: Duration = Duration::from_secs(3600);
+const MAX_SELF_ENDPOINTS: usize = 256;
 
 #[derive(Default)]
 pub(super) struct SelfEndpoints(HashMap<SocketAddr, Instant>);
 
 impl SelfEndpoints {
-    fn remember(&mut self, address: SocketAddr, now: Instant) {
+    fn remember(&mut self, address: SocketAddr, expires: Instant) {
         let address = tracker::canonical_address(address);
         if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
             return;
@@ -37,7 +38,10 @@ impl SelfEndpoints {
                 self.0.remove(&oldest);
             }
         }
-        self.0.insert(address, now + SELF_TTL);
+        self.0
+            .entry(address)
+            .and_modify(|old| *old = (*old).max(expires))
+            .or_insert(expires);
     }
 
     fn contains(&self, address: SocketAddr, now: Instant) -> bool {
@@ -463,21 +467,26 @@ impl Node {
     pub(super) fn observe_external(&self, address: SocketAddr) {
         let address = tracker::canonical_address(address);
         let (announced, _) = self.dht_announcement(false);
-        let now = Instant::now();
+        let expires = Instant::now() + OBSERVATION_TTL;
         let mut endpoints = self.self_endpoints.lock().unwrap();
-        endpoints.remember(address, now);
+        endpoints.remember(address, expires);
         // The observed source and the announced listener can have different
         // ports. Other devices behind the same NAT still need to be reachable.
         for port in [announced, self.external_port] {
-            endpoints.remember(SocketAddr::new(address.ip(), port), now);
+            endpoints.remember(SocketAddr::new(address.ip(), port), expires);
         }
     }
 
-    pub(super) fn remember_self_dial(&self, address: SocketAddr) {
+    pub(super) fn record_self_endpoint(&self, address: SocketAddr) {
+        let address = tracker::canonical_address(address);
         self.self_endpoints
             .lock()
             .unwrap()
-            .remember(address, Instant::now());
+            .remember(address, Instant::now() + SELF_DIAL_TTL);
+        self.discovered_peers
+            .lock()
+            .unwrap()
+            .retain(|(_, peer, addr, _), _| !(peer.is_none() && *addr == address));
     }
 
     fn is_self_endpoint(&self, address: SocketAddr, now: Instant) -> bool {
@@ -654,21 +663,22 @@ mod roster_tests {
     fn self_endpoints_are_exact_canonical_bounded_and_temporary() {
         let mut endpoints = SelfEndpoints::default();
         let now = Instant::now();
+        let expires = now + OBSERVATION_TTL;
         let local = "192.0.2.42:1234".parse().unwrap();
-        endpoints.remember("[::ffff:192.0.2.42]:1234".parse().unwrap(), now);
+        endpoints.remember("[::ffff:192.0.2.42]:1234".parse().unwrap(), expires);
         assert!(endpoints.contains(local, now));
         assert!(!endpoints.contains("192.0.2.42:1235".parse().unwrap(), now));
         assert!(!endpoints.contains("192.0.2.43:1234".parse().unwrap(), now));
-        assert!(!endpoints.contains(local, now + SELF_TTL));
+        assert!(!endpoints.contains(local, expires));
         for invalid in ["[::]:1", "0.0.0.0:1", "[ff02::1]:1", "192.0.2.42:0"] {
-            endpoints.remember(invalid.parse().unwrap(), now);
+            endpoints.remember(invalid.parse().unwrap(), expires);
         }
         assert_eq!(endpoints.0.len(), 1);
         let later = now + Duration::from_secs(1);
         for port in 1..=MAX_SELF_ENDPOINTS {
             endpoints.remember(
                 SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], port as u16)),
-                later,
+                later + SELF_DIAL_TTL,
             );
         }
         assert_eq!(endpoints.0.len(), MAX_SELF_ENDPOINTS);

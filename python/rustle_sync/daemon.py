@@ -81,8 +81,9 @@ log = logging.getLogger(__name__)
 CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
 DEFAULT_RESCAN_INTERVAL = 600.0
 MAX_SYNC_INTERVAL = 3.0
-SELF_ENDPOINT_TTL = 600
-MAX_SELF_ENDPOINTS = 128
+OBSERVATION_TTL = 600
+SELF_DIAL_TTL = 3600
+MAX_SELF_ENDPOINTS = 256
 
 
 class ManagementError(ValueError):
@@ -759,13 +760,13 @@ class Node:
             return self.advertised_port
         return self.udp_port if "utp" in self.tunnel_protocols else 0
 
-    def _remember_self_endpoint(self, address, *, external=False):
+    def _record_self_endpoint(self, address, *, external=False):
         if not is_usable_peer_addr(*address):
             return
         ip, port = address
         ip = str(canonical_ip(ip))
         with self.lock:
-            expires = time.monotonic() + SELF_ENDPOINT_TTL
+            expires = time.monotonic() + (OBSERVATION_TTL if external else SELF_DIAL_TTL)
             # A Tracker or DHT observation also identifies our advertised IP.
             # A rejected self dial only identifies the exact destination.
             ports = (port, self._dht_announce_port(), self.external_port) if external else (port,)
@@ -773,13 +774,16 @@ class Node:
                 if not value:
                     continue
                 key = (ip, value)
-                self._self_endpoints.pop(key, None)
-                if len(self._self_endpoints) >= MAX_SELF_ENDPOINTS:
-                    self._self_endpoints.pop(next(iter(self._self_endpoints)))
-                self._self_endpoints[key] = expires
+                if key not in self._self_endpoints and len(self._self_endpoints) >= MAX_SELF_ENDPOINTS:
+                    oldest = min(self._self_endpoints, key=self._self_endpoints.get)
+                    del self._self_endpoints[oldest]
+                self._self_endpoints[key] = max(self._self_endpoints.get(key, 0), expires)
+                host = format_host_port(ip, value)
+                for bucket in self.dht_peers.values():
+                    bucket.pop(host, None)
 
     def _observe_external(self, address):
-        self._remember_self_endpoint(address, external=True)
+        self._record_self_endpoint(address, external=True)
 
     def _is_self_endpoint(self, address, now=None):
         if now is None:
@@ -1467,7 +1471,7 @@ class Node:
                 return False, None, None
             except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                 if isinstance(exc, LocalPeerError):
-                    self._remember_self_endpoint(exc.endpoint)
+                    self._record_self_endpoint(exc.endpoint)
                     if host in dht_only:
                         return False, "", None
                 err = str(exc) or type(exc).__name__
@@ -1614,7 +1618,7 @@ class Node:
                     break
                 except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                     if isinstance(exc, LocalPeerError):
-                        self._remember_self_endpoint(exc.endpoint)
+                        self._record_self_endpoint(exc.endpoint)
                         if target in dht_only:
                             continue
                     err = str(exc) or type(exc).__name__
@@ -1920,9 +1924,13 @@ class Node:
                 settings["path"] = str(self.folder_path(settings["path"], fid))
             if "hosts" in settings:
                 settings["hosts"] = host_list(settings["hosts"])
-            previous = folder.config
-            config = replace(previous, **settings)
-            folder.configure(config)
+            with folder.lock:
+                previous = folder.config
+                config = replace(previous, **settings)
+                if (not previous.selective and config.selective and config.path is not None
+                        and config.path == previous.path):
+                    config = replace(config, selected=self._observed_selection(folder), excluded=())
+                folder.configure(config)
             if self.watcher is not None and (config.path != previous.path or config.paused):
                 self.watcher.forget(fid)
             if config.searchlan and not config.paused:
@@ -3303,6 +3311,19 @@ class Node:
                 raise OSError("File changed before local eviction")
             target.unlink()
 
+    @staticmethod
+    def _observed_selection(folder):
+        """Select already downloaded, live regular files, not future children."""
+        selected = []
+        for record in folder.records.values():
+            if record.stamp is None:
+                continue
+            logical = folder.logical_main(record.entry[b"main"])
+            disk_p = tuple(logical[b"path"])
+            if logical[b"type"] == 1 and logical[b"state"] == 1 and folder.visible(disk_p):
+                selected.append(os.fsdecode(b"/".join(disk_p)))
+        return tuple(sorted(selected))
+
     def set_selective(self, fid, enabled, *, clear=False):
         folder = self.folder(fid)
         if enabled and folder.key.is_ciphertext_only:
@@ -3316,15 +3337,8 @@ class Node:
                 self.evict(folder)
                 selected = ()
             elif enabled and not config.selective:
-                selected_paths = []
-                for record in folder.records.values():
-                    if record.stamp is None:
-                        continue
-                    logical = folder.logical_main(record.entry[b"main"])
-                    disk_p = tuple(logical[b"path"])
-                    if logical[b"type"] == 1 and folder.visible(disk_p):
-                        selected_paths.append(os.fsdecode(b"/".join(disk_p)))
-                selected = tuple(sorted(selected_paths))
+                selected = self._observed_selection(folder)
+                config = replace(config, excluded=())
             folder.configure(replace(config, selective=enabled, selected=selected))
         self.rescan(fid)
 

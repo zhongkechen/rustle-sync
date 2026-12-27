@@ -294,6 +294,8 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 停机迁移将 Resilio 的共享索引转换为 Rustle SQLite。对支持的共享，`migrate` 按最终偏移读取 `.!sync` 的完整分片，仅复用与签名版本摘要吻合的数据。位图滞后不会阻止校验后的复用；报告中的 `recovered_unmarked_pieces` 已包含在 `verified_pieces` 内。未收完或无法校验的分片仍需下载。迁移命令不改写原版索引和已有暂存文件。恢复运行后，Rustle 接管共享的暂存文件；下载并安装成功后清理暂存文件。
 
+迁移选择性同步共享时，已下载的普通文件和原索引记录有分片或实际校验出暂存分片的条目保持选中；其余尚未下载的签名文件保留在索引中，但没有本地观测记录，也不会作为零进度的传输缓存（`indexed_unhydrated_files`）。旧版 `.rsls` 占位文件不会被当作普通文件。选择状态是根据停机索引推断的，并不保证完全复原原客户端的选择意图；恢复同步前应检查 `selective_folders_need_review`，尤其是 `selective_pending_without_verified_pieces`（保持选中但无可复用的已校验分片的条目数）。F 密文副本不支持选择性同步；不兼容的源设置计入 `ciphertext_selective_folders_unsupported`，导入的 F 共享仍为完整密文副本。共享测试 `test_migration_preserves_encrypted_selective_state` 生成带有已下载、部分暂存、无缓存的待下载、占位和缺失文件的合成签名 D/E/F 停机索引，检查预览与导入报告、v1 SQLite 状态及暂停状态下重启后的守护进程。这是停机索引测试夹具，不代表已验证真实 Resilio 快照的互操作性。
+
 导入共享时，启动配置中显式的 `shared_folders[].use_tracker` 和 `use_relay_server` 优先于停机状态的相应逐共享偏好（`sett.folder_defaults.use_tracker` 和 `sett.folder_defaults.use_relay`）。缺失值保持关闭；迁移不会推断厂商默认值或导入外部服务地址。目标启动时仍保持暂停。无效的显式持久化值会导致迁移失败，而不是被静默丢弃。
 
 ### 双向切换验收清单

@@ -1629,8 +1629,8 @@ impl Node {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(Some)
                             }
-                            Err(error) if error.is::<crate::wire::LocalPeer>() => {
-                                self.remember_self_dial(address);
+                            Err(error) if error.is::<crate::wire::LocalPeerError>() => {
+                                self.record_self_endpoint(address);
                                 self_dial = Some(address);
                             }
                             Err(error) => self.log(Err(error)),
@@ -1659,8 +1659,8 @@ impl Node {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(Some)
                             }
-                            Err(error) if error.is::<crate::wire::LocalPeer>() => {
-                                self.remember_self_dial(address);
+                            Err(error) if error.is::<crate::wire::LocalPeerError>() => {
+                                self.record_self_endpoint(address);
                             }
                             Err(error) => self.log(Err(error)),
                         }
@@ -2691,7 +2691,7 @@ fn folder_request(
                 && replacement.prefs.selective
                 && !replacement.disconnected
                 && old.root == replacement.path
-                && body["clear"] == false
+                && body["clear"] != true
         }) {
             old.seed_selection_from_observations(&replacement.prefs)?;
         }

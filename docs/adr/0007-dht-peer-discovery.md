@@ -53,7 +53,7 @@ With TCP enabled, the node advertises its TCP port regardless of socket sharing.
 
 The daemon checks anonymous DHT candidates against its local listeners and current UPnP or NAT-PMP mapping. The Rustle Sync Hub returns the requester's UDP endpoint in the top-level `ip` field of `get_peers` replies. The daemon reads this optional field only from replies matching its query and the responding node. A Tracker reply can report its observed endpoint in `ea`. The daemon checks both the observed port and the advertised or configured external port on that IP. Other ports on the same IP remain eligible.
 
-An unknown forwarding address can still lead back to the daemon. When the authenticated tunnel greeting contains the local peer ID, the responder rejects it with an `error` carrying its peer ID. The dialer remembers the destination of that socket. The daemon keeps at most 128 learned endpoints in memory for ten minutes after each observation and rechecks cached DHT candidates before listing or dialing them. If neither an address observation nor a handshake identifies an endpoint, it remains a candidate.
+An unknown forwarding address can still lead back to the daemon. When the authenticated tunnel greeting contains the local peer ID, the responder rejects it with an `error` carrying its peer ID. The dialer remembers the destination of that socket. The daemon keeps up to 256 endpoints in memory. A confirmed self connection is remembered for one hour and each DHT or Tracker observation for ten minutes. The daemon rechecks cached DHT candidates before listing or dialing them. If neither an address observation nor a handshake identifies an endpoint, it remains a candidate.
 
 ## Verification
 

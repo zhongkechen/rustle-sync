@@ -771,8 +771,14 @@ class DaemonTests(unittest.TestCase):
         (source / "nested").mkdir()
         original = source / "nested" / "file.txt"
         active = output / "nested" / "file.txt"
+        # Publish exactly three complete versions. A create or truncating write
+        # exposes a transient empty file to the live scanner before write_bytes()
+        # writes the payload, and that legitimate version can also be archived.
+        # Stage outside the share, on the same filesystem, then replace atomically.
+        staged = self.root / "next-archive-version"
         for content in (b"first contents", b"second contents", b"third contents"):
-            original.write_bytes(content)
+            staged.write_bytes(content)
+            staged.replace(original)
             self.eventually(lambda: active.is_file() and active.read_bytes() == content)
         original.unlink()
         (source / "nested").rmdir()
