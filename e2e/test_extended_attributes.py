@@ -291,7 +291,9 @@ class ExtendedAttributeTests(DaemonTestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((output / "one").read_bytes(), payload)
 
+        reader.stop()
         replica.stop()
+        self.assertEqual(replica.process.returncode, 0, "F fixture must stop cleanly before offline recovery")
         output = self.root / "restored-attribute"
         offline(output)
         self.assertEqual(getxattr(output / "one", name), updated)
@@ -308,7 +310,6 @@ class ExtendedAttributeTests(DaemonTestCase):
         self.assertFalse(corrupt.exists())
         sidecar.write_bytes(saved)
 
-        reader.stop()
         writer.start(10)
         replica.start(10)
         removexattr(source, name)
@@ -321,7 +322,9 @@ class ExtendedAttributeTests(DaemonTestCase):
         reader.connect(joined["id"], replica)
         wait_for("E removes attribute from F tombstone", 25,
                  lambda: received.is_file() and name not in listxattr(received))
+        reader.stop()
         replica.stop()
+        self.assertEqual(replica.process.returncode, 0, "F fixture must stop cleanly before offline recovery")
         deleted_output = self.root / "restored-without-attribute"
         offline(deleted_output)
         self.assertNotIn(name, listxattr(deleted_output / "one"))
