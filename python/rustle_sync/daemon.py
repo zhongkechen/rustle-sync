@@ -158,6 +158,8 @@ class PeerHandler(socketserver.BaseRequestHandler):
                     accept_peer(wire, node.get_share, node.peer_id, node.name.encode(),
                                 invitations=node.advanced, **options)
                     return
+                if prefix == b"\x13Bit":
+                    return
                 if uint(prefix) != 44:
                     raise ValueError("Invalid advanced TLS opening length")
                 hello = decode(wire.read(44))

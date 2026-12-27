@@ -1037,6 +1037,9 @@ impl Node {
         let prefix = stream.prefix()?;
         if prefix != *b"RESS" {
             ensure!(expected.is_none(), "advanced shares require direct TCP");
+            if crate::wire::is_bittorrent_opening(&prefix) {
+                return Ok(());
+            }
             let (socket, share) = stream.advanced_opening(prefix)?;
             return self.accept_advanced(socket, share);
         }

@@ -911,3 +911,41 @@ class DaemonTests(unittest.TestCase):
                         and (output / "late.txt").read_bytes() == b"arrived via decoupled sync")
         # Periodic peer sync pulled the remote file without triggering extra full directory scans.
         self.assertEqual(scan_count, initial_scans)
+
+    def test_incoming_bittorrent_handshake_closes_without_error_log(self):
+        import socket
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from rustle_sync.daemon import PeerHandler
+        from rustle_sync.protocol import SocketWire
+
+        def run_opening(payload):
+            server_sock, client_sock = socket.socketpair()
+            try:
+                client_sock.sendall(payload)
+                client_sock.shutdown(socket.SHUT_WR)
+                node = SimpleNamespace(
+                    sync_max_time_diff=600,
+                    _on_incoming_authenticated=lambda *a, **kw: None,
+                    _on_incoming_closed=lambda *a, **kw: None,
+                    _tunnel_compression_kwargs=lambda: {},
+                    track_socket=lambda sock, timeout=30: nullcontext(SocketWire(sock, timeout=timeout)),
+                    get_share=lambda share: None,
+                    peer_id=b"\x20" + bytes(19),
+                    name="test",
+                    advanced=None,
+                )
+                server = SimpleNamespace(node=node)
+                with self.assertLogs("rustle_sync.daemon", level="DEBUG") if payload[:4] != b"\x13Bit" else nullcontext() as cm:
+                    PeerHandler(server_sock, ("127.0.0.1", 12345), server)
+                return cm.output if payload[:4] != b"\x13Bit" else []
+            finally:
+                server_sock.close()
+                client_sock.close()
+
+        with patch("rustle_sync.daemon.log.debug") as debug_log:
+            run_opening(b"\x13BitTorrent protocol" + bytes(48))
+            debug_log.assert_not_called()
+
+        logs = run_opening((45).to_bytes(4, "big"))
+        self.assertTrue(any("Invalid advanced TLS opening length" in line for line in logs), logs)
