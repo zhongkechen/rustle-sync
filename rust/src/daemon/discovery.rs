@@ -431,8 +431,41 @@ impl Node {
             .collect()
     }
 
+    pub(super) fn record_self_endpoint(&self, address: SocketAddr) {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(3600);
+        {
+            let mut self_eps = self.self_endpoints.lock().unwrap();
+            self_eps.retain(|_, exp| *exp > now);
+            if self_eps.len() < 256 || self_eps.contains_key(&address) {
+                self_eps.insert(address, expires);
+            }
+        }
+        self.discovered_peers
+            .lock()
+            .unwrap()
+            .retain(|(_, peer, addr, _), _| !(peer.is_none() && *addr == address));
+    }
+
+    pub(super) fn is_self_endpoint(&self, address: SocketAddr) -> bool {
+        if address == self.peer_endpoint || self.mapped_address() == Some(address) {
+            return true;
+        }
+        let port = address.port();
+        if (address.ip().is_loopback() || address.ip() == self.peer_endpoint.ip())
+            && (port == self.peer_endpoint.port()
+                || port == self.advertised_port(self.mapped_address()))
+        {
+            return true;
+        }
+        let now = Instant::now();
+        let mut self_eps = self.self_endpoints.lock().unwrap();
+        self_eps.retain(|_, exp| *exp > now);
+        self_eps.contains_key(&address)
+    }
+
     pub(super) fn dht_found(&self, hash: [u8; 20], address: SocketAddr) {
-        if address.port() == self.peer_endpoint.port() && address.ip() == self.peer_endpoint.ip() {
+        if self.is_self_endpoint(address) {
             return;
         }
         let state = self.registered.lock().unwrap();
@@ -479,7 +512,11 @@ impl Node {
                 } else {
                     prefs.searchdht
                 };
-                if enabled && id == share && observation.expires > now {
+                if enabled
+                    && id == share
+                    && observation.expires > now
+                    && (peer.is_some() || !self.is_self_endpoint(*address))
+                {
                     candidates.push((*peer, *address, observation.last_seen));
                 }
             }
@@ -500,7 +537,7 @@ impl Node {
             if !(if peer.is_some() {
                 prefs.usetracker
             } else {
-                prefs.searchdht
+                prefs.searchdht && !self.is_self_endpoint(*address)
             }) || !folder.running()
             {
                 continue;

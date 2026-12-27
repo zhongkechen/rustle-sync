@@ -480,6 +480,8 @@ class Node:
         self.discovery_peer_ids = {}
         self.tracker_peers = {}
         self.dht_peers = {}
+        self._self_endpoints = {}
+        self._self_ips = {}
         self.next_scan = {}
         self.next_sync = {}
         self.jobs = {}
@@ -755,7 +757,44 @@ class Node:
             return self.advertised_port
         return self.udp_port if "utp" in self.tunnel_protocols else 0
 
+    def _record_self_endpoint(self, address):
+        now = time.monotonic()
+        with self.lock:
+            self._self_endpoints = {
+                addr: exp for addr, exp in self._self_endpoints.items() if exp > now
+            }
+            if len(self._self_endpoints) < 256 or address in self._self_endpoints:
+                self._self_endpoints[address] = now + 3600.0
+            for bucket in self.dht_peers.values():
+                bucket.pop(address, None)
+
+    def _record_self_ip(self, ip_text):
+        if not ip_text:
+            return
+        with suppress(ValueError):
+            normalized = str(ip_address(ip_text.split("%", 1)[0]))
+            now = time.monotonic()
+            with self.lock:
+                self._self_ips = {ip: exp for ip, exp in self._self_ips.items() if exp > now}
+                if len(self._self_ips) < 64 or normalized in self._self_ips:
+                    self._self_ips[normalized] = now + 3600.0
+                candidates = {addr for bucket in self.dht_peers.values() for addr in bucket}
+            self_addrs = {addr for addr in candidates if self._is_self_endpoint(addr)}
+            if self_addrs:
+                with self.lock:
+                    for bucket in self.dht_peers.values():
+                        for addr in self_addrs:
+                            bucket.pop(addr, None)
+
     def _is_self_endpoint(self, address):
+        now = time.monotonic()
+        with self.lock:
+            exp = self._self_endpoints.get(address)
+            if exp is not None:
+                if exp > now:
+                    return True
+                self._self_endpoints.pop(address, None)
+            known_ips = {ip for ip, ip_exp in self._self_ips.items() if ip_exp > now}
         with suppress(ValueError):
             host, port = parse_host_port(address)
             own_ports = {p for p in (self.peer_port, self.advertised_port, self.udp_port) if p > 0}
@@ -765,7 +804,8 @@ class Node:
             ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
             if ip_obj.is_loopback:
                 return True
-            if str(ip_obj) in local_ipv4_addresses() or str(ip_obj) in local_ipv6_addresses():
+            ip_text = str(ip_obj)
+            if ip_text in known_ips or ip_text in local_ipv4_addresses() or ip_text in local_ipv6_addresses():
                 return True
         return False
 
@@ -1075,6 +1115,8 @@ class Node:
         return cleared
 
     def tracker_discovered(self, share, peers, external_addr=None):
+        if external_addr is not None:
+            self._record_self_ip(external_addr[0])
         self.advanced.record_discovery(share, tuple(
             address for item in peers if item.peer_id != self.peer_id for address in item.candidate_hosts
         ), tracker=True)
@@ -1424,6 +1466,8 @@ class Node:
                 return False, None, None
             except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                 err = str(exc) or type(exc).__name__
+                if "cannot sync with the local peer ID" in err:
+                    self._record_self_endpoint(host)
                 count = previous.get("failures", 0) + 1
                 backoff = min(300, 2 ** min(count, 9))
                 upgrade_delay = self._direct_upgrade_delay(count)
@@ -1563,6 +1607,8 @@ class Node:
                     break
                 except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                     err = str(exc) or type(exc).__name__
+                    if "cannot sync with the local peer ID" in err:
+                        self._record_self_endpoint(target)
                     count = previous.get("failures", 0) + 1
                     backoff = min(300, 2 ** min(count, 9))
                     upgrade_delay = self._direct_upgrade_delay(count)
@@ -1668,6 +1714,8 @@ class Node:
                     break
                 except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
                     err = str(exc) or type(exc).__name__
+                    if "cannot sync with the local peer ID" in err:
+                        self._record_self_endpoint(target)
                     count = previous.get("failures", 0) + 1
                     with folder.lock:
                         folder.finish_contact(relay_key, False, revision, time.monotonic())
