@@ -17,7 +17,7 @@ from .advanced import AdvancedKey
 from .archive import ARCHIVE, Archive
 from .codec import encode, sha
 from .encrypted import (
-    EncryptedFileSource, decrypt_manifest_main, decrypt_path, encrypt_file_data,
+    EncryptedFileSource, ciphertext_stream_path, decrypt_manifest_main, decrypt_path, encrypt_file_data,
     encrypt_manifest_main, encrypt_path, encrypt_piece_metadata, encrypted_meta_hash,
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
@@ -729,6 +729,15 @@ class Folder:
                     if expected is None:
                         self.store.bind_root_identity(config.id, identity)
                 present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                if self.key.is_ciphertext_only:
+                    # The reserved sidecar directory is not part of the share's
+                    # ordinary scan. Only observe signed type-5 records here.
+                    for wire, record in records.items():
+                        main = record.entry[b"main"]
+                        if main[b"type"] == 5 and main[b"state"] == 1:
+                            observed = self._ciphertext_stream_stamp(root, wire)
+                            if observed is not None:
+                                present[wire] = observed
                 if self.present != present:
                     self.notify_sync()
                 self.present = present
@@ -1031,7 +1040,7 @@ class Folder:
             return
         if record is None or record.entry[b"sig"] != signature or record.stamp is None or record.info is None:
             raise ValueError("Requested signed file is unavailable")
-        if entry_type == 5:
+        if entry_type == 5 and not self.key.is_ciphertext_only:
             if not self.sync_extended_attributes or not streams.includes(disk_p[-1]):
                 raise ValueError("Extended attribute is not enabled for upload")
             parent_target = destination(Path(config.path), disk_p[:-1])
@@ -1044,7 +1053,8 @@ class Folder:
                 data = encrypt_file_data(data, record.info, self.key.enc_key)
             yield data, record.info, None
             return
-        with open_source(Path(config.path), disk_p) as file:
+        source_path = ciphertext_stream_path(path) if entry_type == 5 else disk_p
+        with open_source(Path(config.path), source_path) as file:
             src = FileSource(file, record.stamp)
             if self.key.enc_key is not None:
                 src = EncryptedFileSource(src, self.key.enc_key, record.info)
@@ -1218,7 +1228,75 @@ class Folder:
                 return None
             return config, root, parent_target, parent_status, parent_before, previous, restoring
 
+    @staticmethod
+    def _ciphertext_stream_stamp(root, wire):
+        try:
+            with open_source(root, ciphertext_stream_path(wire)) as file:
+                return file_fingerprint(os.fstat(file.fileno()))
+        except (OSError, ValueError):
+            # Missing, inaccessible or non-regular sidecars are unavailable,
+            # not a reason to lose the remainder of a replica's scan.
+            return None
+
+    def _ciphertext_stream_snapshot(self, entry):
+        main = entry[b"main"]
+        wire = tuple(main[b"path"])
+        with self.lock:
+            config = self.config
+            if (not config.path or config.paused or not self.visible_entry(wire, 5)
+                    or not self.remote_wins(entry)
+                    or (main[b"state"] == 1 and not 0 < main.get(b"size", 0) <= MAX_XATTR)):
+                return None
+            root = Path(config.path)
+            return config, self._ciphertext_stream_stamp(root, wire), self.records.get(wire)
+
+    def _apply_ciphertext_stream(self, entry, fetch):
+        main = entry[b"main"]
+        wire = tuple(main[b"path"])
+        snapshot = self._ciphertext_stream_snapshot(entry)
+        if snapshot is None:
+            return False
+        config, _, _ = snapshot
+        root = Path(config.path)
+        storage_path = ciphertext_stream_path(wire)
+        with self.lock:
+            if self._ciphertext_stream_snapshot(entry) != snapshot:
+                return False
+            if main[b"state"] == 2:
+                try:
+                    with open_directory(root, storage_path[:-1]) as fd:
+                        status = os.stat(storage_path[-1], dir_fd=fd, follow_symlinks=False)
+                        if not stat.S_ISREG(status.st_mode):
+                            raise ValueError("Ciphertext stream is not a regular file")
+                        os.unlink(storage_path[-1], dir_fd=fd)
+                        os.fsync(fd)
+                except FileNotFoundError:
+                    pass
+                record = FileRecord(entry)
+            else:
+                payload = fetch(root, None)
+                if payload is None or self._ciphertext_stream_snapshot(entry) != snapshot:
+                    return False
+                value, info = payload
+                if len(value) != main[b"size"]:
+                    raise ValueError("Invalid ciphertext stream length")
+                install_chunks(root, storage_path, (value,), mode=0o600)
+                with open_directory(root, storage_path[:-1]) as fd:
+                    os.fsync(fd)
+                stamp = self._ciphertext_stream_stamp(root, wire)
+                record = FileRecord(entry, stamp, info)
+            self.commit({wire: record})
+            if self.present is None:
+                self.present = {}
+            if record.stamp is None:
+                self.present.pop(wire, None)
+            else:
+                self.present[wire] = record.stamp
+        return True
+
     def xattr_download_snapshot(self, entry):
+        if self.key.is_ciphertext_only:
+            return self._ciphertext_stream_snapshot(entry)
         main = entry[b"main"]
         logical = self.logical_main(main)
         plan = self._plan_xattr(entry, tuple(main[b"path"]), tuple(logical[b"path"]))
@@ -1318,6 +1396,8 @@ class Folder:
         entry_type = logical[b"type"]
         validate_metadata(logical.get(b"perm"), logical.get(b"mtime"))
         if entry_type == 5:
+            if self.key.is_ciphertext_only:
+                return self._apply_ciphertext_stream(entry, fetch)
             return self._apply_xattr(entry, fetch)
         if entry_type not in (1, 2, 3):
             return False

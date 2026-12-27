@@ -2,13 +2,15 @@
 """Canonical extended attributes and local-copy safety."""
 
 import errno
-from hashlib import sha1
+from hashlib import sha1, sha256
 import os
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 
-from disk_contract import data, decode
+from disk_contract import data, decode, encode
+from client_adapters import cli_invocation
 
 from compat import allocate_ports
 from sync_scenarios import wait_for
@@ -209,6 +211,121 @@ def exercise_local_copy(target_command, peer_command, *, remount):
             writer.stop()
 
 class ExtendedAttributeTests(DaemonTestCase):
+    @requires_version("rustle", feature="encrypted-replicas")
+    def test_encrypted_replica_preserves_attributes_and_tombstones(self):
+        writer = self.start_node("attribute-writer", command=self.peer_command)
+        replica = self.start_node("attribute-ciphertext")
+        reader = self.start_node("attribute-reader", command=self.peer_command)
+        name = "user.rustle-private"
+        payload = b"regular file with separate metadata"
+        original = b"secret attribute\x00original"
+        updated = b"secret attribute\xffupdated"
+
+        def enable(node):
+            metadata = node.share / ".sync"
+            metadata.mkdir(exist_ok=True)
+            (metadata / "StreamsList").write_text(name + "\n")
+
+        owner = writer.control("share_create", path=str(writer.share), force=True,
+                               encrypted=True, searchlan=False, searchdht=False,
+                               usetracker=False, relay=False)
+        enable(writer)
+        stage = writer.root / "staged"
+        stage.write_bytes(payload)
+        setxattr(stage, name, original)
+        source = writer.share / "one"
+        stage.rename(source)
+        ciphertext = replica.add("def", owner["encryptsecret"])["id"]
+        replica.connect(ciphertext, writer)
+
+        def replica_attribute():
+            return next(((decode(raw), stamp) for _, raw, stamp in records(replica, ciphertext)
+                         if decode(raw)[b"main"][b"type"] == 5), None)
+
+        def committed(state, prior=None):
+            match = replica_attribute()
+            if match is None or match[0][b"main"][b"state"] != state:
+                return False
+            if prior is not None and match[0][b"sig"] == prior:
+                return False
+            if state == 1:
+                return match[1] is not None and any(
+                    decode(raw)[b"main"][b"type"] == 1 and stamp is not None
+                    for _, raw, stamp in records(replica, ciphertext))
+            return match[1] is None
+
+        wait_for("F replica commits encrypted attribute", 25, lambda: committed(1))
+        first, _ = replica_attribute()
+        wire = first[b"main"][b"path"]
+        self.assertNotIn(name.encode(), wire)
+        sidecar = replica.share / ".sync" / "EncryptedStreams" / sha256(encode(wire)).hexdigest()
+        self.assertEqual(sidecar.stat().st_size, len(original))
+        self.assertNotEqual(sidecar.read_bytes(), original)
+        setxattr(source, name, updated)
+        writer.control("share_rescan", id=owner["id"])
+        wait_for("F replica commits updated ciphertext attribute", 25,
+                 lambda: committed(1, first[b"sig"]))
+        second, _ = replica_attribute()
+        self.assertEqual(sidecar.stat().st_size, len(updated))
+        self.assertNotEqual(sidecar.read_bytes(), updated)
+
+        # Remove the writer and restart the F endpoint before recovery.
+        writer.stop()
+        replica.stop()
+        replica.start(10)
+        joined = reader.add("def", owner["rosecret"])
+        enable(reader)
+        reader.connect(joined["id"], replica)
+        received = reader.share / "one"
+        wait_for("E recovers content and updated attribute from F alone", 25,
+                 lambda: received.is_file() and received.read_bytes() == payload
+                 and name in listxattr(received) and getxattr(received, name) == updated)
+
+        def offline(output):
+            key = self.root / "attribute.key"
+            key.write_text(owner["rosecret"])
+            key.chmod(0o600)
+            result = subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", str(key),
+                                    str(replica.state), str(replica.share), str(output)),
+                                    cwd=self.root, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((output / "one").read_bytes(), payload)
+
+        replica.stop()
+        output = self.root / "restored-attribute"
+        offline(output)
+        self.assertEqual(getxattr(output / "one", name), updated)
+        # A corrupted ciphertext stream is not silently skipped by offline
+        # restoration. The original snapshot remains intact after the probe.
+        saved = sidecar.read_bytes()
+        sidecar.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+        corrupt = self.root / "corrupt-attribute"
+        key = self.root / "attribute.key"
+        rejected = subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", str(key),
+                                  str(replica.state), str(replica.share), str(corrupt)),
+                                  cwd=self.root, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertFalse(corrupt.exists())
+        sidecar.write_bytes(saved)
+
+        reader.stop()
+        writer.start(10)
+        replica.start(10)
+        removexattr(source, name)
+        writer.control("share_rescan", id=owner["id"])
+        wait_for("F replica commits signed attribute tombstone", 25,
+                 lambda: committed(2, second[b"sig"]))
+        self.assertFalse(sidecar.exists())
+        writer.stop()
+        reader.start(10)
+        reader.connect(joined["id"], replica)
+        wait_for("E removes attribute from F tombstone", 25,
+                 lambda: received.is_file() and name not in listxattr(received))
+        replica.stop()
+        deleted_output = self.root / "restored-without-attribute"
+        offline(deleted_output)
+        self.assertNotIn(name, listxattr(deleted_output / "one"))
+
     @requires_version("v2", feature="metadata")
     def test_ab_attribute_fingerprint_and_signed_deletion(self):
         exercise(self.command, "ab")
@@ -278,7 +395,7 @@ class ExtendedAttributeTests(DaemonTestCase):
                         raise
                 staged.rename(writer.share / "tagged.bin")
                 (writer.share / "sibling.txt").write_bytes(sibling_payload)
-                writer.http("POST", f"folders/{owner['id']}/rescan")
+                writer.control("share_rescan", id=owner["id"])
 
                 replica = reader.share / "tagged.bin"
                 sibling_replica = reader.share / "sibling.txt"

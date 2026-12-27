@@ -400,6 +400,7 @@ fn split(
             wire,
             logical,
             info,
+            external: true,
         })?;
     }
     ensure_stopped(&index_path)

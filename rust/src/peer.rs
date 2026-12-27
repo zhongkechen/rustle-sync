@@ -1054,6 +1054,26 @@ impl Session {
                 continue;
             }
             if kind == 5 {
+                if folder.key.kind == b'F' {
+                    if !folder.begin_ciphertext_stream(&entry)? {
+                        continue;
+                    }
+                    let payload = if deleted {
+                        None
+                    } else if (1..=65536).contains(&size)
+                        && entry.number_or("have", 0)? == main.num("npieces")?
+                    {
+                        let mut bytes = Vec::with_capacity(size as usize);
+                        let info = transfer::download(self, &entry, &folder.key, &mut bytes)?;
+                        Some((bytes, info))
+                    } else {
+                        continue;
+                    };
+                    if let Err(error) = folder.finish_ciphertext_stream(&entry, payload) {
+                        self.file_error(error)?;
+                    }
+                    continue;
+                }
                 let Some(attribute) = folder.begin_attribute(&entry)? else {
                     continue;
                 };
