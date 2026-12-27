@@ -348,6 +348,79 @@ class DashboardTests(DaemonTestCase):
         self.assertTrue(wait_until(lambda: selective_file.is_file() and selective_file.read_bytes() == payload, timeout=15))
 
     @requires_browser
+    @requires_version("v3", feature="selective-sync")
+    def test_browser_changes_selective_sync_mode_without_evicting_files(self):
+        receiver = self.start_node("mode-receiver")
+        payload = b"keep these downloaded bytes"
+        modes = []
+        for name, selective in (("enable-selective", False), ("disable-selective", True)):
+            owner = self.start_node(name + "-owner", command=self.peer_command)
+            owned = owner.add("ab")
+            (owner.share / "original.txt").write_bytes(payload)
+            destination = receiver.share / name
+            destination.mkdir()
+            joined = receiver.http("POST", "folders", {
+                "name": name, "path": str(destination), "secret": owned["read_key"],
+                "selectivesync": selective, "searchlan": False, "searchdht": False,
+                "usetracker": False, "relay": False,
+            })
+            receiver.connect(joined["id"], owner)
+            modes.append((joined["id"], name, selective, destination, owner))
+
+        def file_info(fid, name):
+            return next((row for row in receiver.http("GET", f"folders/{fid}/files")["files"]
+                         if row["path"] == name), None)
+
+        for fid, name, selective, destination, owner in modes:
+            wait_until(lambda: file_info(fid, "original.txt"), timeout=15)
+            if selective:
+                self.assertFalse((destination / "original.txt").exists())
+            else:
+                wait_until(lambda: (destination / "original.txt").is_file()
+                           and file_info(fid, "original.txt")["progress"] == 100, timeout=15)
+
+        profile = self.root / "selective-mode-profile"
+        profile.mkdir()
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
+             find_browser(), str(profile), f"http://{LOOPBACK}:{receiver.http_port}/gui/"],
+            capture_output=True, text=True, timeout=85,
+            env={**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
+                 "XDG_CACHE_HOME": str(profile), "RUSTLE_SELECTIVE_MODE_BROWSER_CASE": json.dumps([
+                     {"name": name, "enabled": not selective} for _, name, selective, _, _ in modes
+                 ])},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for fid, name, selective, destination, owner in modes:
+            detail = receiver.http("GET", f"folders/{fid}")
+            self.assertIs(detail["selectivesync"], not selective)
+            self.assertEqual(detail["synclevel"], 2 if selective else 1)
+            self.assertEqual(receiver.http("GET", f"folders/{fid}/prefs")["transferpriority"], 2)
+            wait_until(lambda: (destination / "original.txt").is_file()
+                       and (destination / "original.txt").read_bytes() == payload, timeout=15)
+            self.assertTrue(file_info(fid, "original.txt")["selectedfordownload"])
+            (owner.share / "new.txt").write_bytes(b"new bytes")
+            wait_until(lambda: file_info(fid, "new.txt"), timeout=15)
+            if not selective:
+                self.assertFalse(file_info(fid, "new.txt")["selectedfordownload"])
+                self.assertFalse((destination / "new.txt").exists())
+            else:
+                wait_until(lambda: (destination / "new.txt").is_file()
+                           and (destination / "new.txt").read_bytes() == b"new bytes", timeout=15)
+        receiver.stop()
+        receiver.start(10)
+        for fid, name, selective, destination, owner in modes:
+            detail = receiver.http("GET", f"folders/{fid}")
+            self.assertIs(detail["selectivesync"], not selective)
+            self.assertEqual(detail["synclevel"], 2 if selective else 1)
+            self.assertEqual(receiver.http("GET", f"folders/{fid}/prefs")["transferpriority"], 2)
+            self.assertTrue(file_info(fid, "original.txt")["selectedfordownload"])
+            self.assertEqual((destination / "original.txt").read_bytes(), payload)
+            if not selective:
+                self.assertFalse(file_info(fid, "new.txt")["selectedfordownload"])
+                self.assertFalse((destination / "new.txt").exists())
+
+    @requires_browser
     @requires_version("v3", feature="web")
     def test_browser_add_share_modes_match_created_key_types(self):
         node = self.start_node("add-share-ui")

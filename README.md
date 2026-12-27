@@ -75,6 +75,50 @@ Drag `Rustle Sync.app` to `Applications` and launch it. The menu bar app keeps m
 - **Startup and recovery:** Use **Launch at Login** in the menu bar to manage a per-user LaunchAgent (`~/Library/LaunchAgents/io.github.zhongkechen.rustle-sync.plist`). Unexpected daemon exits are retried with bounded backoff and checked again after system sleep/wake.
 - **macOS permissions:** If macOS blocks access to `Desktop`, `Documents`, `Downloads`, removable volumes, or LAN discovery, enable Rustle Sync under **System Settings → Privacy & Security** (**Files & Folders** / **Full Disk Access** and **Local Network**), then select **Restart Daemon**. Existing files and sync history are preserved while a folder is inaccessible.
 
+#### Homebrew (planned stable-release channel)
+
+These commands apply **only after** the project tap has published a verified
+stable release; the tap is not available yet. For prereleases, use the direct
+download/package instructions above and below.
+
+```sh
+# Apple Silicon macOS app (optional)
+brew install --cask zhongkechen/tap/rustle-sync
+
+# Standalone Rust CLI on Apple Silicon macOS or Linux (optional)
+brew install --formula zhongkechen/tap/rustle-sync-cli
+rustle-sync --version
+rustle-sync cli --help
+brew services start zhongkechen/tap/rustle-sync-cli  # only if you want a background peer
+brew services list
+brew services stop zhongkechen/tap/rustle-sync-cli
+```
+
+The formula installs `rustle-sync`; the app keeps using its own bundled CLI.
+Run `command -v rustle-sync` or use `$(brew --prefix)/bin/rustle-sync` explicitly if a
+Python installation also provides it. The service state is
+`$(brew --prefix)/var/rustle-sync-cli`, configuration is
+`$(brew --prefix)/etc/rustle-sync-cli/config.json`, and logs are
+`$(brew --prefix)/var/log/rustle-sync-cli.log`. The default management
+endpoint is [127.0.0.1:8889](http://127.0.0.1:8889/gui/) and the peer listener
+is port 36482, separate from the app's default ports 8888/36481. Keep
+management on loopback; adjust the service config and restart as needed.
+Use distinct state directories and listener ports if running both daemons.
+Do not start the same share/volume in two daemons concurrently.
+
+Upgrade with `brew upgrade --cask zhongkechen/tap/rustle-sync` or
+`brew upgrade --formula zhongkechen/tap/rustle-sync-cli`. Stop the service
+before its upgrade and start it again only if desired. Quit the app and turn
+off its Launch at Login setting before permanently uninstalling the cask;
+use `brew uninstall --cask zhongkechen/tap/rustle-sync`. For the formula,
+stop its service first, then use
+`brew uninstall --formula zhongkechen/tap/rustle-sync-cli`. Normal uninstall
+does not intentionally remove configuration, state or synced files. Back up
+state before upgrades and do not delete either volume to uninstall the app.
+
+See the [maintainer guide](packaging/homebrew/README.md) for release gates and
+remaining acceptance checks.
+
 #### Python package (PyPI)
 
 On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, install the published package in a virtual environment. The equivalent Python version for the example alpha is `0.5.0a2` (PEP 440):

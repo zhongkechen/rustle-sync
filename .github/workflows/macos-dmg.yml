@@ -13,6 +13,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  homebrew:
+    name: Prepare stable Homebrew tap definitions
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ github.event.release.tag_name }}
+
   release-gate:
     if: github.event_name == 'release'
     uses: ./.github/workflows/release-gate.yml

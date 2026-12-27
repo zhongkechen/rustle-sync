@@ -75,6 +75,45 @@ shasum -a 256 -c rustle-sync-0.5.0-alpha.2-macos-arm64.dmg.sha256
 - **开机自启与异常恢复：** 可通过菜单栏 **Launch at Login** 开关按用户配置 LaunchAgent（`~/Library/LaunchAgents/io.github.zhongkechen.rustle-sync.plist`）。守护进程异常退出时会自动按退避间隔有限重试，系统休眠唤醒后也会重新检查并恢复。
 - **macOS 权限指引：** 如系统拦截对「桌面」「文稿」「下载」、外置磁盘或局域网发现的访问，请在「系统设置 → 隐私与安全性」中为 Rustle Sync 开启「文件和文件夹」（或「完全磁盘访问权限」）与「本地网络」，然后点击 **Restart Daemon**。目录暂时不可访问时，已有文件与同步历史不会被删除。
 
+#### Homebrew（计划中的稳定版渠道）
+
+以下命令仅在项目 tap 发布**已验证的稳定版之后**适用，目前 tap 尚不可用。
+预发布请继续使用上下文中的直接下载或软件包安装方式。
+
+```sh
+# Apple Silicon macOS 应用（可选）
+brew install --cask zhongkechen/tap/rustle-sync
+
+# Apple Silicon macOS 或 Linux 独立 Rust CLI（可选）
+brew install --formula zhongkechen/tap/rustle-sync-cli
+rustle-sync --version
+rustle-sync cli --help
+brew services start zhongkechen/tap/rustle-sync-cli  # 仅在需要后台守护进程时执行
+brew services list
+brew services stop zhongkechen/tap/rustle-sync-cli
+```
+
+Formula 安装 `rustle-sync`，菜单栏应用继续使用其内置 CLI。若已有
+Python CLI，使用 `command -v rustle-sync` 检查 PATH，或显式调用
+`$(brew --prefix)/bin/rustle-sync`。独立服务的状态目录为
+`$(brew --prefix)/var/rustle-sync-cli`，配置文件为
+`$(brew --prefix)/etc/rustle-sync-cli/config.json`，日志位于
+`$(brew --prefix)/var/log/rustle-sync-cli.log`。默认管理地址为
+[127.0.0.1:8889](http://127.0.0.1:8889/gui/)，同步监听端口为 36482，与应用
+默认端口 8888/36481 分开。管理地址应保持为回环地址；按需修改服务配置并重启。
+如同时运行两个守护进程，应使用不同状态目录及监听端口，不得同时使用同一共享
+或状态卷。
+
+使用 `brew upgrade --cask zhongkechen/tap/rustle-sync` 或
+`brew upgrade --formula zhongkechen/tap/rustle-sync-cli` 升级。升级独立服务前
+先停止它，升级后按需启动。永久卸载应用前退出应用并关闭登录时启动，
+执行 `brew uninstall --cask zhongkechen/tap/rustle-sync`。独立 CLI 须先停止
+服务，再执行 `brew uninstall --formula zhongkechen/tap/rustle-sync-cli`。
+正常卸载不会主动删除配置、设备状态或同步文件；升级前应备份状态，
+无需为卸载而删除状态卷。
+
+发布门控及剩余验收参见[维护者指南](packaging/homebrew/README.zh-CN.md)。
+
 #### Python 包（PyPI）
 
 在 Linux 或 macOS 上使用 Python 3.13 或更新版本及支持 PSK 的 OpenSSL 构建，在虚拟环境中安装已发布的包。示例 Alpha 对应的 Python 版本号为 `0.5.0a2`（PEP 440）：

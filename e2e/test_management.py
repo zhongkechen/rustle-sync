@@ -638,6 +638,10 @@ class ManagementTests(DaemonTestCase):
         current = status()
         self.assertTrue(current["paused"])
         self.assertTrue(current["selectivesync"])
+        files = receiver.http("GET", f"folders/{fid}/files")["files"]
+        downloaded = next(file for file in files if file["path"] == "status.txt")
+        self.assertTrue(downloaded["selectedfordownload"])
+        self.assertEqual((receiver.share / "status.txt").read_bytes(), b"observable status")
 
     @requires_version("v2", feature="management")
     def test_initial_folder_preferences_are_persisted_before_sync(self):
