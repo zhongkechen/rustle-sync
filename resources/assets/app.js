@@ -2145,6 +2145,9 @@
     [/^最近同步: (.+)$/, "Last synced: $1"],
     [/^流压缩: 开启$/, "Compression: On"],
     [/^流压缩: 关闭$/, "Compression: Off"],
+    [/流压缩: 开启/g, "Compression: On"],
+    [/流压缩: 关闭/g, "Compression: Off"],
+    [/\((\d+) 节点\)/g, "($1 nodes)"],
     [/^DHT :(\d+) \((\d+) 节点\)$/, "DHT :$1 ($2 nodes)"],
     [/^映射 :(\d+)/, "Mapped :$1"],
     [/^错误: (.+)$/, "Error: $1"],
@@ -2173,7 +2176,9 @@
   const savedLang = (() => {
     try { return localStorage.getItem(LANG_KEY); } catch { return null; }
   })();
-  let currentLang = savedLang === "en" ? "en" : "zh-CN";
+  let currentLang = savedLang === "en" || savedLang === "zh-CN"
+    ? savedLang
+    : ((navigator.language || "").toLowerCase().startsWith("en") ? "en" : "zh-CN");
   const origText = new WeakMap();
   const origAttrs = new WeakMap();
   const I18N_ATTRS = ["placeholder", "title", "aria-label"];
@@ -2186,12 +2191,13 @@
     if (trimmed && Object.prototype.hasOwnProperty.call(I18N_EN, trimmed)) {
       return text.replace(trimmed, I18N_EN[trimmed]);
     }
+    // Apply every pattern: some labels join several translated fragments
+    // into one text node (e.g. "DHT :36481 (0 节点) · 流压缩: 关闭").
+    let out = trimmed;
     for (const [pattern, replacement] of I18N_EN_PATTERNS) {
-      if (pattern.test(trimmed)) {
-        return text.replace(trimmed, trimmed.replace(pattern, replacement));
-      }
+      out = out.replace(pattern, replacement);
     }
-    return text;
+    return out === trimmed ? text : text.replace(trimmed, out);
   }
 
   function translateTextNode(node) {
