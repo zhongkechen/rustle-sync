@@ -49,8 +49,14 @@ DHT 参与者可以将查找键与网络地址关联起来。查询和公告中�
 
 启用 TCP 时，无论是否复用套接字，节点都公告 TCP 端口。可通过 `GET /api/v2/client/settings` 对比 `dht_port` 和 `udp_port`，核对实际绑定的端口。
 
+## 避免 NAT 后的节点连接自己
+
+守护进程会从匿名 DHT 候选中排除本机监听地址和当前的 UPnP 或 NAT-PMP 映射地址。Rustle Sync Hub 在 `get_peers` 应答的顶层 `ip` 字段中返回查询方的 UDP 源地址。守护进程仅在事务和应答节点都与已发查询匹配时读取这个可选字段。Tracker 应答可通过 `ea` 报告它观察到的地址。守护进程会检查该 IP 上观察到的源端口、公告端口和配置的外部端口。同一 IP 上的其他端口仍可用于发现对端。
+
+未知的转发地址仍可能把连接送回本机。若隧道认证后的握手消息携带本机对端 ID，接收端会返回带有本机对端 ID 的 `error` 并拒绝连接。发起端会记住这次连接的实际目标地址。守护进程在内存中最多保留 128 个学到的地址，每次观察后有效期为十分钟。列出或连接已缓存的 DHT 对端前，守护进程会重新检查这些地址。若地址信息和握手都无法确认某个地址属于本机，该地址仍会保留为候选。
+
 ## 验证
 
 [发现用例](../../e2e/test_discovery.py)覆盖 A/B 共享通过 Hub 引导、复用 UDP 套接字、端口冲突后回退以及显式指定端口时的传输。使用独立套接字的用例会在第二个对端加入前查询 Hub，避免反向连接掩盖端口公告错误。[G/G 用例](../../e2e/test_transports.py)双向核对文件内容。[Python 测试](../../python/tests/test_dht.py)还覆盖 G/H、D/E、多跳查找和 IPv6。
 
-为[端到端测试](../development.zh-CN.md#端到端测试)指定 `--profile rustle --feature discovery --case '*dht*'`，在 Python 和 Rust 的四种配对上各运行五个发现用例。使用全新的节点状态，关闭 LAN 发现、Tracker 和中继，清空已知地址列表。`v3` 的[管理接口用例](../../e2e/test_management.py)只检查本机文件夹与关联设备的偏好设置。
+为[端到端测试](../development.zh-CN.md#端到端测试)指定 `--profile rustle --feature discovery --case '*dht*'`，在 Python 和 Rust 的四种配对上运行发现用例。传输用例关闭 LAN 发现、Tracker 和中继，清空已知地址列表。其中一个用例把 TCP 端口转发回本机，验证守护进程只拨号一次，同时能从同一 IP 上的另一个对端接收文件。另一个用例在发现候选后启用本地 Tracker，验证迟到的 `ea` 能移除已缓存的本机地址。`v3` 的[管理接口用例](../../e2e/test_management.py)只检查本机文件夹与关联设备的偏好设置。

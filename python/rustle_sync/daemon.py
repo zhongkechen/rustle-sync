@@ -31,7 +31,7 @@ from .bandwidth import RateLimiter, TransferInterrupted
 from .codec import decode, uint
 from .dht import (
     DEFAULT_REFRESH_INTERVAL as DHT_REFRESH_INTERVAL,
-    DhtNode, dht_info_hash, expand_bootstrap_nodes,
+    DhtNode, canonical_ip, dht_info_hash, expand_bootstrap_nodes, is_usable_peer_addr,
 )
 from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
@@ -62,7 +62,7 @@ from .nat import DEFAULT_LEASE_DURATION, NATPMP_PORT, PortMapper, SSDP_MULTICAST
 from .peer import accept_peer, sync_peer, sync_peer_connection
 from .protocol import (
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
-    SocketWire, StandardKey,
+    LocalPeerError, SocketWire, StandardKey,
 )
 from .relay import RelayPool
 from .schedule import rate, schedule_rules
@@ -81,6 +81,8 @@ log = logging.getLogger(__name__)
 CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
 DEFAULT_RESCAN_INTERVAL = 600.0
 MAX_SYNC_INTERVAL = 3.0
+SELF_ENDPOINT_TTL = 600
+MAX_SELF_ENDPOINTS = 128
 
 
 class ManagementError(ValueError):
@@ -480,6 +482,7 @@ class Node:
         self.discovery_peer_ids = {}
         self.tracker_peers = {}
         self.dht_peers = {}
+        self._self_endpoints = {}
         self.next_scan = {}
         self.next_sync = {}
         self.jobs = {}
@@ -567,6 +570,7 @@ class Node:
                 bootstrap_nodes=self._dht_bootstrap_nodes,
                 shares_provider=self.dht_shares,
                 on_peers=self.dht_discovered,
+                on_external=self._observe_external,
                 announce_port_provider=self._dht_announce_port,
                 # BEP 5 implied_port advertises the source of the DHT datagram.
                 implied_port=shared_udp and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols,
@@ -755,19 +759,54 @@ class Node:
             return self.advertised_port
         return self.udp_port if "utp" in self.tunnel_protocols else 0
 
-    def _is_self_endpoint(self, address):
-        with suppress(ValueError):
-            host, port = parse_host_port(address)
-            own_ports = {p for p in (self.peer_port, self.advertised_port, self.udp_port) if p > 0}
-            if port not in own_ports:
-                return False
-            ip_obj = ip_address(host.split("%", 1)[0])
-            ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
-            if ip_obj.is_loopback:
-                return True
-            if str(ip_obj) in local_ipv4_addresses() or str(ip_obj) in local_ipv6_addresses():
-                return True
-        return False
+    def _remember_self_endpoint(self, address, *, external=False):
+        if not is_usable_peer_addr(*address):
+            return
+        ip, port = address
+        ip = str(canonical_ip(ip))
+        with self.lock:
+            expires = time.monotonic() + SELF_ENDPOINT_TTL
+            # A Tracker or DHT observation also identifies our advertised IP.
+            # A rejected self dial only identifies the exact destination.
+            ports = (port, self._dht_announce_port(), self.external_port) if external else (port,)
+            for value in ports:
+                if not value:
+                    continue
+                key = (ip, value)
+                self._self_endpoints.pop(key, None)
+                if len(self._self_endpoints) >= MAX_SELF_ENDPOINTS:
+                    self._self_endpoints.pop(next(iter(self._self_endpoints)))
+                self._self_endpoints[key] = expires
+
+    def _observe_external(self, address):
+        self._remember_self_endpoint(address, external=True)
+
+    def _is_self_endpoint(self, address, now=None):
+        if now is None:
+            now = time.monotonic()
+        host, port = parse_host_port(address)
+        ip = canonical_ip(host)
+        if self._self_endpoints.get((str(ip), port), 0) > now:
+            return True
+        mapping = self.port_mapper.mapping if self.port_mapper is not None else None
+        mapped_ip = mapping is not None and mapping.external_ip == str(ip)
+        if mapped_ip and port in (mapping.external_port, self.external_port, self._dht_announce_port()):
+            return True
+        utp_port = self.udp_port if "utp" in self.tunnel_protocols else 0
+        if port not in (self.peer_port, self.external_port, utp_port):
+            return False
+        bound = canonical_ip(self.peer_server.server_address[0])
+        if not bound.is_unspecified:
+            return ip == bound
+        return ip.is_loopback or any(item[0] == str(ip) for item in self._network_snapshot)
+
+    def _dht_candidates(self, folder_id, now):
+        # An external observation can arrive after the candidate was cached.
+        peers = self.dht_peers.get(folder_id, {})
+        for host, seen in list(peers.items()):
+            if now - seen >= 1800 or self._is_self_endpoint(host, now):
+                del peers[host]
+        return peers
 
     def dht_discovered(self, info_hash, addresses):
         if not addresses:
@@ -780,17 +819,16 @@ class Node:
                 if folder.config.path and folder.config.searchdht and not folder.config.paused
                 and dht_info_hash(folder.key.share) == info_hash
             ]
-        if not matching:
-            return
-        filtered = [addr for addr in dict.fromkeys(addresses) if not self._is_self_endpoint(addr)]
-        if not filtered:
-            return
-        now = time.monotonic()
+            if not matching:
+                return
+            now = time.monotonic()
+            filtered = [addr for addr in dict.fromkeys(addresses) if not self._is_self_endpoint(addr, now)]
+            if not filtered:
+                return
         for folder in matching:
             should_rescan = False
             with self.lock:
-                peers = self.dht_peers.setdefault(folder.config.id, {})
-                peers = {host: seen for host, seen in peers.items() if now - seen < 1800}
+                peers = self._dht_candidates(folder.config.id, now)
                 self.dht_peers[folder.config.id] = peers
                 for addr in filtered:
                     prev = peers.get(addr, 0.0)
@@ -1075,6 +1113,8 @@ class Node:
         return cleared
 
     def tracker_discovered(self, share, peers, external_addr=None):
+        if external_addr is not None:
+            self._observe_external(external_addr)
         self.advanced.record_discovery(share, tuple(
             address for item in peers if item.peer_id != self.peer_id for address in item.candidate_hosts
         ), tracker=True)
@@ -1237,7 +1277,7 @@ class Node:
                                   for address in (*info["hosts"], *info["utp_hosts"]))
             if config.searchdht:
                 candidates.extend((None, address, seen)
-                                  for address, seen in self.dht_peers.get(config.id, {}).items()
+                                  for address, seen in self._dht_candidates(config.id, now).items()
                                   if now - seen < 600)
         known = {row["id"] for row in rows}
         addresses = {a.removeprefix("utp:") for row in rows if (a := row.get("address"))}
@@ -1358,9 +1398,11 @@ class Node:
                 addresses.update(discovered)
                 lan_peer_ids = {host: pid for host, pid in self.discovery_peer_ids.get(config.id, {}).items()
                                 if host in discovered}
+            dht_only = set()
             if config.searchdht:
-                addresses.update(dict.fromkeys(host for host, seen in self.dht_peers.get(config.id, {}).items()
-                                               if now - seen < 1800))
+                dht = self._dht_candidates(config.id, now)
+                dht_only = dht.keys() - addresses.keys()
+                addresses.update(dict.fromkeys(dht))
             tracker_snapshot = {}
             host_owner = {}
             if config.usetracker:
@@ -1371,6 +1413,7 @@ class Node:
                         for h in info["hosts"]:
                             host_owner.setdefault(h, pid_hex)
                         addresses.update(dict.fromkeys(info["hosts"]))
+                dht_only.difference_update(host_owner)
         eligible = []
         idle_direct = set()
         now = time.monotonic()
@@ -1423,6 +1466,10 @@ class Node:
             except TransferInterrupted:
                 return False, None, None
             except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
+                if isinstance(exc, LocalPeerError):
+                    self._remember_self_endpoint(exc.endpoint)
+                    if host in dht_only:
+                        return False, "", None
                 err = str(exc) or type(exc).__name__
                 count = previous.get("failures", 0) + 1
                 backoff = min(300, 2 ** min(count, 9))
@@ -1508,6 +1555,10 @@ class Node:
                     utp_owner.setdefault(u_host, pid_hex)
             extra_utp = addresses if not allow_tcp else tcp_failed_hosts
             for host in extra_utp:
+                if host in dht_only:
+                    with self.lock:
+                        if self._is_self_endpoint(host):
+                            continue
                 owner_pid = host_owner.get(host)
                 if owner_pid and owner_pid in direct_peer_ids:
                     continue
@@ -1562,6 +1613,10 @@ class Node:
                 except TransferInterrupted:
                     break
                 except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
+                    if isinstance(exc, LocalPeerError):
+                        self._remember_self_endpoint(exc.endpoint)
+                        if target in dht_only:
+                            continue
                     err = str(exc) or type(exc).__name__
                     count = previous.get("failures", 0) + 1
                     backoff = min(300, 2 ** min(count, 9))

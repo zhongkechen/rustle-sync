@@ -489,6 +489,17 @@ struct CompressionBuffer {
 }
 
 #[derive(Debug)]
+pub(crate) struct LocalPeer;
+
+impl std::fmt::Display for LocalPeer {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("cannot sync with the local peer ID")
+    }
+}
+
+impl std::error::Error for LocalPeer {}
+
+#[derive(Debug)]
 pub(crate) struct AccessRevoked;
 
 impl std::fmt::Display for AccessRevoked {
@@ -854,16 +865,29 @@ impl Tunnel {
         let response = read_message(|data| self.read(data))?;
         if self.remote_user.is_some()
             && response.data("m")? == b"error"
-            && matches!(response.num("code")?, 0x8010 | 0x800F)
+            && matches!(response.num("code").ok(), Some(0x8010 | 0x800F))
         {
             return Err(AccessRevoked.into());
         }
+        if kind == b"tunnel_accept"
+            && response.data("m")? == b"error"
+            && response.data("p").ok() == Some(&self.local[..])
+        {
+            return Err(LocalPeer.into());
+        }
         ensure!(response.data("m")? == kind, "unexpected tunnel greeting");
         self.remote = response.data("p")?.try_into().context("invalid peer ID")?;
-        ensure!(
-            self.remote != self.local,
-            "cannot sync with the local peer ID"
-        );
+        if self.remote == self.local {
+            // A hairpin reaches our own responder first. Reject it explicitly
+            // so the dialer can identify its socket without trusting a supplied address.
+            if kind == b"tunnel_connect" {
+                self.send(&frame(&dict([
+                    ("m", bytes(b"error")),
+                    ("p", bytes(self.local)),
+                ]))?)?;
+            }
+            return Err(LocalPeer.into());
+        }
         Ok(())
     }
 

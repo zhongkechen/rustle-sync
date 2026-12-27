@@ -396,6 +396,7 @@ struct Node {
     direct_upgrade_interval: Duration,
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
+    self_endpoints: Mutex<discovery::SelfEndpoints>,
     lan_discovered_peers: Mutex<Discovered>,
     peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
@@ -747,6 +748,7 @@ impl Node {
             direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
+            self_endpoints: Mutex::default(),
             lan_discovered_peers: Mutex::new(Discovered::new()),
             peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
@@ -1617,6 +1619,7 @@ impl Node {
         tracker_seen: Option<Instant>,
         standard_lan: bool,
     ) -> Result<Option<bool>> {
+        let mut self_dial = None;
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
@@ -1625,6 +1628,10 @@ impl Node {
                         match self.connect_tunnel(stream.into(), &folder, expected, standard_lan) {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(Some)
+                            }
+                            Err(error) if error.is::<crate::wire::LocalPeer>() => {
+                                self.remember_self_dial(address);
+                                self_dial = Some(address);
                             }
                             Err(error) => self.log(Err(error)),
                         }
@@ -1639,6 +1646,9 @@ impl Node {
         {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
+                    if self_dial == Some(address) {
+                        continue;
+                    }
                     if let Ok(stream) = endpoint.connect(address) {
                         match self.connect_tunnel(
                             Stream::Utp(stream, address),
@@ -1648,6 +1658,9 @@ impl Node {
                         ) {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(Some)
+                            }
+                            Err(error) if error.is::<crate::wire::LocalPeer>() => {
+                                self.remember_self_dial(address);
                             }
                             Err(error) => self.log(Err(error)),
                         }
@@ -3395,6 +3408,7 @@ pub fn serve(options: Options) -> Result<()> {
                 || state.dht_announcement(shared_udp),
                 || state.dht_shares(),
                 || state.dht_configured.lock().unwrap().clone(),
+                |address| state.observe_external(address),
                 |hash, address| state.dht_found(hash, address),
             );
             state.log(result);

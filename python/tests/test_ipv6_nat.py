@@ -558,6 +558,7 @@ class Ipv6AndNatTests(unittest.TestCase):
                 self.assertEqual(mapping.protocol, "upnp")
                 self.assertEqual(mapping.external_ip, "203.0.113.42")
                 self.assertEqual(mapping.external_port, 44321)
+                self.assertTrue(node._is_self_endpoint("203.0.113.42:44321"))
                 self.assertEqual(mapping.internal_port, node.peer_port)
                 self.assertTrue(any(ext == 44321 and proto == "TCP" for _, _, ext, proto in igd.added))
 
@@ -607,6 +608,8 @@ class Ipv6AndNatTests(unittest.TestCase):
                 self.assertEqual(mapping.external_port, 45678)
                 self.assertEqual(mapping.lease_duration, 1800)
                 self.assertEqual(node.advertised_port, 45678)
+                self.assertTrue(node._is_self_endpoint("198.51.100.7:45678"))
+                self.assertFalse(node._is_self_endpoint("198.51.100.7:45679"))
             finally:
                 internal_port = node.peer_port
                 node.close()

@@ -1011,8 +1011,6 @@ def sync_peer_connection(
         if standard_lan and tunnel.remote_peer != lan_peer_id:
             raise ValueError("Peer ID differs from the LAN announcement")
         wire.authenticated = True
-        if tunnel.remote_peer == folder.peer_id:
-            raise ValueError("Cannot sync with the local peer ID")
         # Record the outgoing contact before reconciliation so the roster
         # matches incoming sessions and the file that transfer writes.
         if on_authenticated is not None:

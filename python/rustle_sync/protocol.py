@@ -322,6 +322,14 @@ class SubstreamClosed(EOFError):
     """The peer explicitly closed a single channel of the active tunnel."""
 
 
+class LocalPeerError(ValueError):
+    """A direct dial reached a peer with our own ID."""
+
+    def __init__(self, address, port):
+        super().__init__("Cannot sync with the local peer ID")
+        self.endpoint = (str(address), port)
+
+
 class Tunnel:
     compress_stream = False
     compress_delay_size = DEFAULT_COMPRESS_DELAY_SIZE
@@ -389,11 +397,15 @@ class Tunnel:
             code = hello.get(b"code")
             if secure_share is not None and code in (ADVANCED_ACCESS_REVOKED, 0x800F):
                 raise AdvancedAccessRevoked("Advanced access revoked by the authenticated peer")
+            if hello.get(b"p") == self.peer:
+                raise LocalPeerError(wire_addr, port)
             detail = hello.get(b"message", b"").decode("utf-8", "replace")
             raise ValueError(f"Peer rejected tunnel_connect (code={code}): {detail}")
         if hello.get(b"m") != b"tunnel_accept" or len(hello[b"p"]) != 20:
             raise ValueError("Expected tunnel_accept")
         self.remote_peer = hello[b"p"]
+        if self.remote_peer == self.peer:
+            raise LocalPeerError(wire_addr, port)
         self.pending = {}
         self.extra_buffered = None
         if verbose:
@@ -442,7 +454,12 @@ class Tunnel:
             tunnel.share, tunnel.tx, tunnel.rx, tunnel.full_encryption_auth = secure_share, None, None, False
             tunnel.invite_binding = None
         hello = read_dictionary(tunnel.read, limit=4096)
-        if hello[b"m"] != b"tunnel_connect" or len(hello[b"p"]) != 20 or hello[b"p"] == peer_id:
+        if hello[b"m"] != b"tunnel_connect" or len(hello[b"p"]) != 20:
+            raise ValueError("Invalid tunnel_connect")
+        if hello[b"p"] == peer_id:
+            # The dialer knows the actual destination of a hairpin connection.
+            # Reject explicitly so it can recognize itself instead of seeing EOF.
+            tunnel.send(frame({b"m": b"error", b"p": peer_id}))
             raise ValueError("Invalid tunnel_connect")
         if reject_revoked:
             tunnel.send(frame({b"m": b"error", b"code": ADVANCED_ACCESS_REVOKED,
