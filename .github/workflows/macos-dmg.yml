@@ -19,11 +19,21 @@ jobs:
     with:
       platform: macos
 
-  build:
-    name: Build Apple Silicon DMG (arm64)
+  development:
+    name: Build ad-hoc signed development DMG (arm64)
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/macos-ci.yml
     with:
       dmg_only: true
+
+  build:
+    name: Build Developer ID signed and notarized release DMG (arm64)
+    if: github.event_name == 'release'
+    needs: release-gate
+    uses: ./.github/workflows/macos-ci.yml
+    with:
+      dmg_only: true
+      release_signing: true
 
   publish:
     name: Attach DMG to GitHub Release
@@ -44,8 +54,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "$RELEASE_TAG" \
-            "$RUNNER_TEMP"/dmg-out/*.dmg \
-            "$RUNNER_TEMP"/dmg-out/*.dmg.sha256 \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]
+          cd "$RUNNER_TEMP/dmg-out"
+          dmg="rustle-sync-${RELEASE_TAG#v}-macos-arm64.dmg"
+          [[ -f "$dmg" && -f "$dmg.sha256" ]]
+          [[ "$(cat "$dmg.sha256")" == "$(sha256sum "$dmg")" ]]
+          existing="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          if grep -Fxq "$dmg" <<<"$existing" || grep -Fxq "$dmg.sha256" <<<"$existing"; then
+            echo "::error::A release DMG or checksum already exists. Inspect the release before any manual repair."
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "$dmg" "$dmg.sha256" --repo "$GITHUB_REPOSITORY"

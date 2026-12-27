@@ -67,6 +67,8 @@ Download `rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` file from [Gi
 shasum -a 256 -c rustle-sync-0.5.0-alpha.2-macos-arm64.dmg.sha256
 ```
 
+New public DMGs built by the [protected release signing workflow](packaging/macos/README.md) must pass Developer ID signing, Apple notarization and Gatekeeper verification. Older published alpha DMGs and ordinary CI/development DMGs may be ad-hoc signed rather than notarized; do not assume they are notarized because their checksum matches. To verify a new public DMG on macOS, run `spctl --assess --type open --context context:primary-signature --verbose=4 <downloaded-dmg>` (replace the placeholder with the actual downloaded filename). If Gatekeeper does not accept it, stop rather than disabling or bypassing macOS protections.
+
 Drag `Rustle Sync.app` to `Applications` and launch it. The menu bar app keeps management on loopback; the bundled CLI is `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`.
 
 - **Configuration and logs:** State and `config.json` live in `~/Library/Application Support/Rustle Sync`; logs are written to `~/Library/Logs/Rustle Sync/daemon.log` (automatically rotated at 5 MiB to `daemon.log.1`). Set a custom port or `webui.force_https` (including a local self-signed `ssl_certificate`) in `config.json`, then restart the daemon from the menu.

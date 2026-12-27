@@ -67,6 +67,8 @@ sha256sum -c "$archive.sha256" &&
 shasum -a 256 -c rustle-sync-0.5.0-alpha.2-macos-arm64.dmg.sha256
 ```
 
+通过[受保护的发布签名工作流](packaging/macos/README.zh-CN.md) 构建的新公开 DMG 必须通过 Developer ID 签名、Apple 公证与 Gatekeeper 校验。先前发布的 Alpha DMG 及日常 CI/开发构建可能仅使用临时签名，校验和匹配不代表已公证。在 macOS 上可通过 `spctl --assess --type open --context context:primary-signature --verbose=4 <下载的-dmg>` 检查新公开 DMG（将占位符替换为实际文件名）。若 Gatekeeper 未通过，请停止安装，不要关闭或绕过 macOS 安全保护。
+
 将 `Rustle Sync.app` 拖入「应用程序」并启动。菜单栏应用的管理端口只绑定回环地址，内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。
 
 - **配置与日志：** 状态数据与 `config.json` 位于 `~/Library/Application Support/Rustle Sync`；日志位于 `~/Library/Logs/Rustle Sync/daemon.log`（超过 5 MiB 自动轮转到 `daemon.log.1`）。如需自定义端口或启用 `webui.force_https`（支持本地自签名 `ssl_certificate`），修改 `config.json` 后从菜单重启守护进程。
