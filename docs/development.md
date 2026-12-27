@@ -99,6 +99,15 @@ The selective availability probe also uses the configured assisting peer.
 Install `./python` for these protocol fixtures even when testing the Rust target.
 Fixture failures fail the selected case and are not filtered.
 
+The offline split-index recovery cases also use an isolated Python subprocess
+to generate a synthetic signed D/E/F replica and key files. They run
+`decrypt` with the selected target CLI, never initialize a network peer,
+and check successful recovery, key and corruption rejection, and unchanged
+inputs. Select them with `--profile v2 --feature encrypted-replicas --case '*split_index*'`
+and inspect the ordinary JSON report or CI Summary. They test an index format
+contract, not interoperability with a running Resilio client or an actual
+Resilio snapshot.
+
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
 
