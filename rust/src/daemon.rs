@@ -1856,6 +1856,7 @@ impl Node {
         );
         session.policy(device, self.sync_max_time_diff);
         session.idle_backoff(local_id.is_some());
+        session.verbose(self.verbose);
         let history = Arc::clone(&self.peer_history);
         let peer_key = id.clone();
         session.on_peer_name(Box::new(move |name| {
