@@ -154,8 +154,12 @@ requires an authenticated online IPv6 TCP peer and exact file bytes, and
 excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
 discovery binds `::1`, so an IPv4 announcement cannot supply the peer
 address. Both backends attempt group multicast and, on explicitly selected
-loopback only, unicast to `::1` even when a multicast send succeeds. A
-successful send does not prove group delivery, and reused unicast sockets
+loopback only, unicast to `::1` even when a multicast send succeeds.
+Each loopback unicast tries a fresh UDP source port so that repeated
+announcements can reach different listeners sharing the discovery port.
+If binding fails, it uses the existing socket. The ping still advertises
+the same TCP port. A successful send does not prove group delivery,
+and reused unicast sockets
 may deliver to only one listener; either peer can initiate the
 authenticated bidirectional session. Verbose logs report the multicast
 join or send result separately from the loopback unicast fallback, without
