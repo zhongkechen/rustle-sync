@@ -45,9 +45,18 @@ def _rustle_entries(db, key, replica, public):
     folders = []
     for folder_id, raw in db.execute("SELECT id, config FROM folders"):
         config = json.loads(raw)
-        folder_key = StandardKey(config["key"])
-        if config.get("path") and folder_key.is_ciphertext_only and folder_key.share == key.share:
-            folders.append((folder_id, Path(config["path"]).resolve() == replica))
+        secret, directory = config.get("key"), config.get("path")
+        # Advanced shares have an empty key, not a StandardKey. Only F
+        # folders are recovery candidates; unrelated rows must not block
+        # restoring a matching replica. Match Rust's candidate selection.
+        if not isinstance(secret, str) or not secret.startswith("F") or not isinstance(directory, str) or not directory:
+            continue
+        try:
+            folder_key = StandardKey(secret)
+        except (UnicodeError, ValueError):
+            continue
+        if folder_key.share == key.share:
+            folders.append((folder_id, Path(directory).resolve() == replica))
     exact = [folder for folder, matches in folders if matches]
     choices = exact or [folder for folder, _ in folders]
     if len(choices) != 1:
