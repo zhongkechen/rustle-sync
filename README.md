@@ -2,6 +2,33 @@
 
 English | [简体中文](README.zh-CN.md)
 
+**Resilio-style share keys, without vendor servers.** Create a share, paste a read-only or read-write key on another device, and sync — no device pairing first, no cloud account, and discovery/relay you can self-host.
+
+![Rustle Sync demo: create a share, join with a key, files sync both ways](docs/assets/demo.gif)
+
+- **Join with a key, not device pairing.** The key itself grants read-only or read-write access; advanced shares add per-member approval and revocation.
+- **No vendor servers required.** LAN or known addresses direct; tracker and relay via an optional self-hosted Hub; per-folder opt-in DHT with no default public seeds.
+- **Interoperates with some Resilio Sync standard shares**, and adds selective sync, ciphertext-only replicas, resumable transfers, and one-time file sends — fully open source (MPL-2.0).
+
+## Try it in 30 seconds (Linux x86_64)
+
+```sh
+version=0.5.0-alpha.2
+archive="rustle-sync-$version-linux-x86_64.tar.gz"
+# Download $archive and $archive.sha256 from GitHub Releases, then:
+sha256sum -c "$archive.sha256" && tar -xzf "$archive"
+./rustle-sync-$version-linux-x86_64/rustle-sync serve --storage ./.rustle-sync --listen 127.0.0.1:36481 --http 127.0.0.1:8888
+# Open http://127.0.0.1:8888/gui/ and create a share.
+# On the second device, run the same command with different ports,
+# then Add folder -> Join by key or link and paste the share key.
+```
+
+macOS (Apple Silicon): download the `.dmg` from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), verify its `.sha256`, drag the app to Applications, and launch it.
+
+> **Alpha status:** the alpha releases focus on Linux and A/B standard-share interoperability with Resilio Sync 3.1.3. Other features and platforms remain experimental; use disposable test data or backed-up directories. Prereleases do not establish stable compatibility guarantees.
+
+![Rustle Sync Web UI with a synced share and one peer online](docs/assets/webui-screenshot-en.png)
+
 ## Project Overview
 
 Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface for setting up and managing sync.

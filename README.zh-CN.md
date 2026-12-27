@@ -2,6 +2,33 @@
 
 [English](README.md) | 简体中文
 
+**Resilio 式的共享密钥，不依赖厂商服务器。** 创建共享，在另一台设备粘贴只读或读写密钥即可同步——不用先配对设备，不用云账号，发现与中继可以自托管。
+
+![Rustle Sync 演示：创建共享、用密钥加入、文件双向同步](docs/assets/demo-zh.gif)
+
+- **用密钥加入，不用先配对设备。** 密钥本身决定只读或读写权限；高级共享支持逐成员审批与撤销。
+- **无需厂商服务器。** 局域网或已知地址直连；Tracker 与中继可用可选的自托管 Hub；DHT 按文件夹启用，默认无公共引导节点。
+- **与 Resilio Sync 的部分标准共享互操作**，并支持选择性同步、密文副本、断点续传和一次性发文件——完全开源（MPL-2.0）。
+
+## 30 秒试用（Linux x86_64）
+
+```sh
+version=0.5.0-alpha.2
+archive="rustle-sync-$version-linux-x86_64.tar.gz"
+# 从 GitHub Releases 下载 $archive 与 $archive.sha256 后：
+sha256sum -c "$archive.sha256" && tar -xzf "$archive"
+./rustle-sync-$version-linux-x86_64/rustle-sync serve --storage ./.rustle-sync --listen 127.0.0.1:36481 --http 127.0.0.1:8888
+# 打开 http://127.0.0.1:8888/gui/ 创建共享。
+# 在第二台设备用不同端口运行同一命令，
+# 再通过「添加共享 -> 用密钥或链接加入」粘贴共享密钥。
+```
+
+macOS（Apple Silicon）：从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 `.dmg`，校验 `.sha256` 后拖入「应用程序」并启动。
+
+> **Alpha 状态：** alpha 版主要聚焦 Linux 与 Resilio Sync 3.1.3 的 A/B 标准共享互通，其他功能和平台仍属实验性；请使用可丢弃的测试数据或已备份的目录。预发布版不承诺稳定的兼容性保证。
+
+![Rustle Sync Web UI：一个已同步共享与一个在线对端](docs/assets/webui-screenshot-zh.png)
+
 ## 项目概述
 
 Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它能在多台设备之间同步文件夹，无需中心服务器或云盘账号，还可以通过内置网页界面配置和管理同步。
