@@ -27,6 +27,7 @@ const addShare = process.env.RUSTLE_ADD_SHARE_BROWSER_CASE
 const folderLink = process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE) : null;
 const apiKeyCase = process.env.RUSTLE_API_KEY_BROWSER_CASE || "";
+const checkLanguage = process.env.RUSTLE_BROWSER_CHECK_LANGUAGE === "1";
 const authStatuses = [];
 const deadline = Date.now() + (advanced || roster || selective || selectiveMode || fileTree || addShare || folderLink ? 75_000 : 45_000);
 let acceptedDialogs = 0;
@@ -536,12 +537,45 @@ async function apiKeyWorkflow() {
     await until("dashboard reauthenticated", `(${loaded}) && !(${visible})`);
 }
 
+async function setBrowserLanguage(language) {
+    // Chromium may inherit an English or a Chinese system locale on CI.
+    // Explicitly set the browser language, rather than the application's preference.
+    await call("Network.setUserAgentOverride", {
+        userAgent: await evaluate("navigator.userAgent"), acceptLanguage: language,
+    }, sessionId);
+}
+
+async function languageWorkflow() {
+    const state = lang => `document.documentElement?.lang === ${JSON.stringify(lang)} && ` +
+        `document.querySelector('#lang-select')?.value === ${JSON.stringify(lang)}`;
+    const net = "document.querySelector('#stat-net-extra')?.textContent";
+    const englishLabel = String.raw`/^DHT :\d+ \(0 nodes\) · Compression: Off$/.test(${net})`;
+    const chineseLabel = String.raw`/^DHT :\d+ \(0 节点\) · 流压缩: 关闭$/.test(${net})`;
+    const select = async lang => evaluate(`(() => {
+        const control = document.querySelector('#lang-select');
+        control.value = ${JSON.stringify(lang)};
+        control.dispatchEvent(new Event('change'));
+    })()`);
+    await until("fresh English browser uses English and translates both status fragments",
+        `navigator.language.toLowerCase().startsWith('en') && ${state('en')} && ${englishLabel}`);
+    await select("zh-CN");
+    await until("language selector restores Chinese", `${state('zh-CN')} && ${chineseLabel}`);
+    const destination = url + "?language=reload";
+    const result = await call("Page.navigate", {url: destination}, sessionId);
+    if (result.errorText) throw new Error(result.errorText);
+    await until("stored Chinese preference overrides browser English after reload",
+        `location.href === ${JSON.stringify(destination)} && navigator.language.toLowerCase().startsWith('en') && ${state('zh-CN')} && ${chineseLabel}`);
+}
+
 let lastText = "";
 try {
     const {targetId} = await call("Target.createTarget", {url: "about:blank"});
     ({sessionId} = await call("Target.attachToTarget", {targetId, flatten: true}));
     await call("Runtime.enable", {}, sessionId);
     await call("Log.enable", {}, sessionId);
+    // Existing workflows assert the original Chinese labels. Keep their browser
+    // locale deterministic; the smoke workflow separately exercises English.
+    await setBrowserLanguage(checkLanguage ? "en-US" : "zh-CN");
     if (advanced) {
         await call("Page.enable", {}, sessionId);
         await advancedWorkflow();
@@ -554,6 +588,7 @@ try {
     } else {
         const navigation = await call("Page.navigate", {url}, sessionId);
         if (navigation.errorText) throw new Error(navigation.errorText);
+        if (checkLanguage) await languageWorkflow();
         if (roster) await peerRosterWorkflow();
         if (selective) await selectiveImport();
         if (selectiveMode) await selectiveModeWorkflow();
