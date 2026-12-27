@@ -1,0 +1,82 @@
+class RustleSyncCli < Formula
+  desc "Peer-to-peer file synchronization daemon and CLI"
+  homepage "https://github.com/zhongkechen/rustle-sync"
+  url "https://github.com/zhongkechen/rustle-sync/archive/refs/tags/v@VERSION@.tar.gz"
+  sha256 "@SOURCE_SHA256@"
+  license "MPL-2.0"
+
+  depends_on "pkgconf" => :build
+  depends_on "rust" => :build
+  depends_on "openssl@3"
+
+  def install
+    ENV["OPENSSL_DIR"] = Formula["openssl@3"].opt_prefix
+    system "cargo", "build", "--release", "--locked", "--manifest-path", "rust/Cargo.toml",
+           "--target-dir", "target"
+    bin.install "target/release/rustle-sync"
+  end
+
+  def post_install
+    config_dir = etc/"rustle-sync-cli"
+    config_dir.mkpath
+    config = config_dir/"config.json"
+    unless config.exist?
+      config.write <<~JSON
+        {
+          "listening_address": "0.0.0.0",
+          "listening_port": 36482,
+          "webui": {"listen": "127.0.0.1:8889"}
+        }
+      JSON
+      config.chmod 0600
+    end
+    (var/"log").mkpath
+  end
+
+  service do
+    run [opt_bin/"rustle-sync", "serve", "--storage", var/"rustle-sync-cli",
+         "--config", etc/"rustle-sync-cli/config.json"]
+    keep_alive crashed: true
+    working_dir var
+    log_path var/"log/rustle-sync-cli.log"
+    error_log_path var/"log/rustle-sync-cli.log"
+  end
+
+  test do
+    require "net/http"
+
+    assert_equal "rustle-sync #{version}", shell_output("#{bin}/rustle-sync --version").strip
+    assert_match "Usage:", shell_output("#{bin}/rustle-sync cli --help")
+    sync_port = free_port
+    http_port = free_port
+    http_port = free_port while http_port == sync_port
+    pid = fork do
+      exec bin/"rustle-sync", "serve", "--storage", testpath/"state", "--listen", "127.0.0.1:#{sync_port}",
+           "--http", "127.0.0.1:#{http_port}", out: testpath/"daemon.log", err: [:child, :out]
+    end
+    begin
+      uri = URI("http://127.0.0.1:#{http_port}/gui/")
+      response = nil
+      40.times do
+        begin
+          response = Net::HTTP.start(uri.host, uri.port, nil, open_timeout: 0.5, read_timeout: 0.5) do |http|
+            http.get(uri.request_uri)
+          end
+          break if response.code == "200"
+        rescue Errno::ECONNREFUSED, Net::OpenTimeout, Net::ReadTimeout
+          # The daemon may still be starting.
+        end
+        sleep 0.25
+      end
+      assert_equal "200", response&.code
+      assert_match "<title>Rustle Sync</title>", response.body
+    ensure
+      begin
+        Process.kill("TERM", pid)
+      rescue Errno::ESRCH
+        # Already exited.
+      end
+      Process.wait(pid)
+    end
+  end
+end
