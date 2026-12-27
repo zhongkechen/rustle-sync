@@ -3125,8 +3125,18 @@ mod tests {
             .is_err());
 
         // Symlink plaintext entries omit the disguised outer size=0 field and
-        // round-trip cleanly back to the exact signed wire entry.
+        // preserve ACL records inside epart, round-tripping cleanly to the
+        // exact signed wire entry.
+        let acl = Value::List(vec![dict([
+            ("gid", int(1000)),
+            ("gn", bytes(b"group")),
+            ("perm", int(0o777)),
+            ("type", int(0)),
+            ("uid", int(1000)),
+            ("un", bytes(b"user")),
+        ])]);
         let wire_link = session.folder.key.sign(dict([
+            ("acl", acl.clone()),
             ("link", bytes(b"plain.txt")),
             ("otime", int(1)),
             ("owner", bytes(session.tunnel.local)),
@@ -3139,6 +3149,7 @@ mod tests {
         let plain_link = session.wire_to_session_entry(&wire_link)?;
         assert_eq!(plain_link.field("main")?.num("type")?, 3);
         assert!(plain_link.field("main")?.get("size").is_none());
+        assert_eq!(plain_link.field("main")?.field("acl")?, &acl);
         let restored_link = session.verify_session_entry(Some(&public), &plain_link)?;
         assert_eq!(restored_link, wire_link);
 
