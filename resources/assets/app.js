@@ -394,6 +394,9 @@
     state.activeFolderId = folderId;
     state.peerRequest = null;
     $("detail-sync-mode").textContent = "—";
+    $("pref-selective").disabled = true;
+    $("pref-selective").checked = false;
+    $("form-prefs").querySelector('button[type="submit"]').disabled = true;
     $("peers-list").replaceChildren();
     $("peers-error").classList.add("hidden");
     $("btn-remove-linked-folder").classList.add("hidden");
@@ -414,8 +417,7 @@
       }).catch(() => {});
       $("detail-title").textContent = detail.name || detail.id;
       $("detail-subtitle").textContent = detail.path || "(已断开)";
-      $("detail-sync-mode").textContent = !detail.path ? "已断开"
-        : detail.selectivesync ? "选择性同步" : "完整同步";
+      renderSyncMode(detail);
       $("key-type-label").textContent = KEY_LABELS[detail.type] || detail.type || "—";
       $("key-secret").textContent = detail.secret || "—";
       $("folder-link-options").classList.toggle("hidden",
@@ -444,6 +446,7 @@
       $("pref-override").checked = Boolean(prefs.override);
       $("pref-placeholders").checked = Boolean(prefs.placeholders);
       $("pref-priority").value = String(prefs.transferpriority ?? 0);
+      $("form-prefs").querySelector('button[type="submit"]').disabled = false;
 
       if (tab !== "keys") {
         await loadDetailTab(tab);
@@ -451,6 +454,13 @@
     } catch (err) {
       toast(`读取详情失败: ${err.message}`, true);
     }
+  }
+
+  function renderSyncMode(detail) {
+    $("detail-sync-mode").textContent = !detail.path ? "已断开"
+      : detail.selectivesync ? "选择性同步" : "完整同步";
+    $("pref-selective").checked = Boolean(detail.selectivesync);
+    $("pref-selective").disabled = !detail.path || detail.type === "F" || detail.type === "M";
   }
 
   function setDetailTab(tab) {
@@ -1691,9 +1701,13 @@
 
     $("form-prefs").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      if (!state.activeFolderId) return;
+      const fid = state.activeFolderId;
+      const detail = state.activeFolderDetail;
+      const submit = ev.currentTarget.querySelector('button[type="submit"]');
+      if (!fid || !detail || detail.id !== fid || submit.disabled) return;
+      submit.disabled = true;
       try {
-        await api("PATCH", `/api/v2/folders/${encodeURIComponent(state.activeFolderId)}/prefs`, {
+        const payload = {
           paused: $("pref-paused").checked,
           searchlan: $("pref-searchlan").checked,
           searchdht: $("pref-searchdht").checked,
@@ -1704,11 +1718,29 @@
           override: $("pref-override").checked,
           placeholders: $("pref-placeholders").checked,
           transferpriority: Number($("pref-priority").value),
-        });
+        };
+        const selective = $("pref-selective");
+        const route = `/api/v2/folders/${encodeURIComponent(fid)}`;
+        if (!selective.disabled && selective.checked !== Boolean(detail.selectivesync)) {
+          // Use the folder mode transition rather than just persisting a flag.
+          // Switching to selective mode must not evict downloaded content.
+          const updated = await api("PATCH", route, {
+            ...payload, synclevel: selective.checked ? 1 : 2, clear: false,
+          });
+          if (state.activeFolderId === fid) {
+            state.activeFolderDetail = updated;
+            renderSyncMode(updated);
+            if (state.activeDetailTab === "files") await loadDetailTab("files");
+          }
+        } else {
+          await api("PATCH", route + "/prefs", payload);
+        }
         toast("偏好设置已保存");
         await refreshAll();
       } catch (err) {
         toast(err.message, true);
+      } finally {
+        if (state.activeFolderId === fid) submit.disabled = false;
       }
     });
 
@@ -1792,10 +1824,481 @@
     });
   }
 
+  const LANG_KEY = "rustle_sync_lang";
+  const I18N_EN = {
+    "+ 添加共享": "+ Add Share",
+    "+ 添加第一个共享": "+ Add First Share",
+    "0 — 已断开": "0 — Disconnected",
+    "0 — 已断开（手动连接目录）": "0 — Disconnected (connect directory manually)",
+    "0 — 默认顺序": "0 — Default order",
+    "1 — 小文件优先": "1 — Smallest files first",
+    "1 — 选择性同步": "1 — Selective sync",
+    "1 天": "1 day",
+    "1 小时": "1 hour",
+    "2 — 全量同步": "2 — Full sync",
+    "2 — 大文件优先": "2 — Largest files first",
+    "3 — 较旧修改优先": "3 — Oldest modified first",
+    "3 天（默认）": "3 days (default)",
+    "4 — 最新修改优先": "4 — Newest modified first",
+    "7 天": "7 days",
+    "A / B — 经典标准共享（v2，33 字符）": "A / B — Classic standard share (v2, 33 chars)",
+    "A · 标准读写": "A · Standard RW",
+    "B · 标准只读": "B · Standard RO",
+    "CPU 与磁盘（最近 15 分钟）": "CPU & Disk (last 15 min)",
+    "CPU 和磁盘占用曲线": "CPU and disk usage chart",
+    "D / E / F — 加密共享（v3，默认，支持 F 密文副本）": "D / E / F — Encrypted share (v3, default, supports F replica)",
+    "D · 加密读写": "D · Encrypted RW",
+    "DHT 分布式发现": "DHT discovery",
+    "E · 加密只读": "E · Encrypted RO",
+    "F · 零知识密文": "F · Ciphertext replica",
+    "G / H — SHA-256 标准共享（v4，53 字符）": "G / H — SHA-256 standard share (v4, 53 chars)",
+    "G · SHA-256 读写": "G · SHA-256 RW",
+    "H · SHA-256 只读": "H · SHA-256 RO",
+    "LAN 局域网发现": "LAN discovery",
+    "M 主密钥（用于关联其他设备）": "M master key (for linking devices)",
+    "M 密钥（33 字符）": "M key (33 chars)",
+    "M · 身份主密钥": "M · Master identity key",
+    "Relay 中继": "Relay",
+    "Relay 中继回退": "Relay fallback",
+    "Tracker 发现": "Tracker discovery",
+    "host:port 或 [IPv6]:port": "host:port or [IPv6]:port",
+    "一次性分享链接（只读密钥 · 过期或源文件改动自动失效）": "One-time share link (RO · expires or invalidates if source changes)",
+    "一次性文件发送 / 接收": "One-time File Send / Receive",
+    "一次性发送任务已创建": "One-time send job created",
+    "上传限速 (KiB/s，0 或 -1 不限)": "Upload limit (KiB/s, 0 or -1 unlimited)",
+    "下载": "Download",
+    "下载限速 (KiB/s，0 或 -1 不限)": "Download limit (KiB/s, 0 or -1 unlimited)",
+    "不可用": "Unavailable",
+    "不支持的密钥前缀": "Unsupported key prefix",
+    "不限": "Unlimited",
+    "仅保留配置与密钥，未挂载本地目录": "Config and keys only; no local directory mounted",
+    "从所有关联设备移除": "Remove from My Devices",
+    "以连接节点。": "to connect to this node.",
+    "任务名称（可选）": "Job name (optional)",
+    "传输": "Transfer",
+    "传输任务 (": "Transfer Jobs (",
+    "传输中": "Transferring",
+    "传输优先级": "Transfer priority",
+    "使用 M 主密钥在多台设备间同步身份与共享目录": "Sync identity and shares across devices using an M master key",
+    "使用已知主机": "Use known hosts",
+    "使用邀请加入": "Join with invitation",
+    "例如 My Sync Identity": "e.g. My Sync Identity",
+    "供接收端直连的地址（可选，每行一个 IP:端口）": "Direct address for receiver (optional, one IP:port per line)",
+    "保存": "Save",
+    "保存偏好": "Save Preferences",
+    "保存设置": "Save Settings",
+    "信息": "Info",
+    "偏好设置已保存": "Preferences saved",
+    "允许非空目录 (force)": "Allow non-empty directory (force)",
+    "全局已暂停": "Globally paused",
+    "全部": "All",
+    "全量": "Full",
+    "共享": "Share",
+    "共享密钥或链接": "Share key or link",
+    "共享模式": "Share mode",
+    "共享目录": "Shares",
+    "共享详情": "Share Details",
+    "关闭": "Close",
+    "分享链接": "Share link",
+    "分享链接（rslsync:// 或 btsync://）": "Share link (rslsync:// or btsync://)",
+    "切换主题": "Toggle theme",
+    "切换浅色/深色主题": "Toggle light/dark theme",
+    "创建一个新的 G/H、A/B 或加密 D/E/F 共享，或使用已有密钥加入同步。": "Create a new G/H, A/B, or encrypted D/E/F share, or join with an existing key.",
+    "创建并添加": "Create & Add",
+    "创建新身份 (生成 M 密钥)": "Create new identity (generate M key)",
+    "创建高级共享": "Create Advanced Share",
+    "删除 24 小时前的日志": "Prune logs >24h",
+    "删除/替换时归档": "Archive on delete/replace",
+    "刷新": "Refresh",
+    "刷新任务": "Refresh Jobs",
+    "刷新列表": "Refresh List",
+    "刷新状态": "Refresh Status",
+    "加入时使用空目录。地址留空时通过局域网或已配置的 Tracker 查找所有者。手填时使用同步地址，不是 Web UI 地址；IPv6 地址请加方括号。": "Use an empty directory when joining. Leave address blank to discover via LAN or Tracker. Enter the sync address (not Web UI); wrap IPv6 in brackets.",
+    "加密副本密钥 (F · 零知识密文)": "Encrypted replica key (F · ciphertext)",
+    "原因": "Reason",
+    "历史": "History",
+    "历史归档": "Archive",
+    "发送": "Send",
+    "发送文件": "Send Files",
+    "发送邀请即可申请加入。若无法自动发现，可另外提供成员可访问的 TCP 同步地址。": "Send the invitation to request access. Provide a reachable TCP sync address if automatic discovery is unavailable.",
+    "取消": "Cancel",
+    "取消下载": "Deselect",
+    "只读": "Read-only",
+    "只读密钥 (RO)": "Read-only key (RO)",
+    "只读端覆盖本地改动": "Overwrite local changes (RO)",
+    "同步中": "Syncing",
+    "同步偏好": "Preferences",
+    "同步服务运行中": "Sync service running",
+    "同步模式：": "Sync mode: ",
+    "名称": "Name",
+    "启用身份关联": "Enable identity link",
+    "告警": "Alert",
+    "告警与通知": "Alerts & Notifications",
+    "在线": "Online",
+    "在线对端": "Online Peers",
+    "地址": "Address",
+    "复制": "Copy",
+    "复制失败，请手动选中复制": "Copy failed; select and copy manually",
+    "复制邀请": "Copy Invite",
+    "复制链接": "Copy Link",
+    "大小": "Size",
+    "大小 / 进度": "Size / Progress",
+    "完整同步": "Full sync",
+    "密钥": "Key",
+    "密钥与设置": "Keys & Settings",
+    "对端": "Peers",
+    "导出日志": "Export Logs",
+    "尚未同步": "Not synced yet",
+    "尚未配置已知主机": "No known hosts configured",
+    "已关联设备": "Linked Devices",
+    "已创建或加入的共享": "Created or joined shares",
+    "已加入下载": "Selected for download",
+    "已发现": "Discovered",
+    "已取消选择": "Deselected",
+    "已复制到剪贴板": "Copied to clipboard",
+    "已完成": "Completed",
+    "已开始接收文件": "Started receiving files",
+    "已恢复全局同步": "Global sync resumed",
+    "已撤销": "Revoked",
+    "已断开": "Disconnected",
+    "已断开 0": "Disconnected 0",
+    "已断开的共享": "Disconnected Shares",
+    "已暂停": "Paused",
+    "已暂停全局同步": "Global sync paused",
+    "已更新设备名称": "Device name updated",
+    "已添加已知主机": "Known host added",
+    "已知主机": "Known Hosts",
+    "已知主机（可选，每行一个 host:port 或 [IPv6]:port）": "Known hosts (optional, one host:port or [IPv6]:port per line)",
+    "已知关联设备地址（可选，每行一个 host:port）": "Known linked device address (optional, one host:port per line)",
+    "已移除主机": "Host removed",
+    "已移除传输任务": "Transfer job removed",
+    "已解除设备关联": "Device unlinked",
+    "已过期": "Expired",
+    "已连接": "Connected",
+    "带宽限制": "Rate Limits",
+    "开始接收文件": "Receive Files",
+    "归档保留 30 天": "Archive 30 days",
+    "归档保留天数 (sync_trash_ttl，0 表示关闭自动清理)": "Archive retention days (sync_trash_ttl, 0 disables)",
+    "归档时间": "Archived at",
+    "归档自动清理已关闭": "Archive auto-prune disabled",
+    "当前密钥 (": "Current key (",
+    "当前管理接口启用了访问保护，请输入": "This management interface requires authentication; enter",
+    "待发送的文件或目录绝对路径（每行一个）": "Absolute paths of files or directories to send (one per line)",
+    "待审批": "Pending",
+    "待审批请求": "Pending Requests",
+    "恢复": "Restore",
+    "恢复全局同步": "Resume Sync",
+    "成员权限": "Members",
+    "所有者": "Owner",
+    "我的设备": "My Devices",
+    "我的设备（M 密钥身份关联）": "My Devices (M-key identity link)",
+    "所有者的 TCP 同步地址（可选）": "Owner TCP sync address (optional)",
+    "批准为只读": "Approve RO",
+    "批准为读写": "Approve RW",
+    "拒绝申请": "Deny",
+    "接收": "Receive",
+    "接收关联设备新共享的默认模式": "Default mode for new shares from linked devices",
+    "接收文件": "Receive Files",
+    "接收目标目录（留空使用默认接收目录，重名文件自动序号防覆盖）": "Destination directory (blank uses default; duplicates auto-numbered)",
+    "提供数据": "Serving",
+    "搜索": "Search",
+    "搜索中": "Searching",
+    "搜索文件或目录…": "Search files or folders…",
+    "搜索首选项": "Filter preferences",
+    "撤销访问": "Revoke",
+    "操作": "Actions",
+    "支持标准共享（A/B、SHA-256 G/H）、端到端加密共享（D/E/F）及身份主密钥（M）": "Supports standard (A/B, SHA-256 G/H), encrypted (D/E/F), and master identity (M) shares",
+    "改为只读": "Set RO",
+    "改为读写": "Set RW",
+    "改名": "Rename",
+    "无匹配历史": "No matching history",
+    "无匹配首选项": "No matching preferences",
+    "无当前告警": "No active alerts",
+    "无效": "Invalid",
+    "无未读通知": "No unread notifications",
+    "文件": "Files",
+    "文件发送": "Send Files",
+    "断开": "Disconnect",
+    "断开共享": "Disconnect Share",
+    "新共享默认模式": "Default mode for new shares",
+    "新建共享": "Create Share",
+    "显示 .rsls 占位符（仅影响占位文件）": "Show .rsls placeholders (placeholder files only)",
+    "显示名称（可选）": "Display name (optional)",
+    "暂停": "Pause",
+    "暂停同步": "Pause Sync",
+    "暂停此共享": "Pause this share",
+    "暂无一次性文件传输任务": "No one-time transfer jobs",
+    "暂无已关联设备记录": "No linked devices yet",
+    "暂无已批准的成员": "No approved members",
+    "暂无已知对端记录": "No known peers yet",
+    "暂无已索引文件": "No indexed files",
+    "暂无归档版本": "No archived versions",
+    "暂无待审批请求": "No pending requests",
+    "最近活跃": "Last seen",
+    "有效期": "Expiration",
+    "本地目录": "Local directory",
+    "本地目录绝对路径": "Absolute local directory path",
+    "未命名设备": "Unnamed device",
+    "未知设备": "Unknown device",
+    "标为已读": "Mark read",
+    "永不过期": "Never expires",
+    "没有匹配的共享目录": "No matching shares",
+    "活跃共享": "Active Shares",
+    "浏览器链接": "Browser link",
+    "浏览器分享链接": "Browser share link",
+    "添加主机": "Add Host",
+    "添加共享目录": "Add Share",
+    "点击复制节点 Peer ID": "Click to copy Peer ID",
+    "状态": "Status",
+    "状态与诊断": "Diagnostics",
+    "生成一次性发送链接": "Create one-time send link",
+    "生成只读链接": "Create RO link",
+    "生成带有效期的一次性只读链接，接收完成后自动校验并安全落盘": "Generate an expiring one-time read-only link with verified delivery",
+    "生成读写链接": "Create RW link",
+    "生成邀请": "Create Invite",
+    "申请加入": "Request Join",
+    "申请已拒绝": "Denied",
+    "留空则使用目录名": "Leave blank to use directory name",
+    "留空自动使用文件名": "Leave blank to use file name",
+    "监听与网络": "Listener & Network",
+    "目录": "Directory",
+    "确认告警": "Acknowledge",
+    "磁盘读写速率曲线": "Disk I/O chart",
+    "离线": "Offline",
+    "移除": "Remove",
+    "符号链接": "Symlink",
+    "等待提交": "Waiting",
+    "筛选": "Filter",
+    "筛选名称、路径或类型…": "Filter name, path, or type…",
+    "管理": "Manage",
+    "类型": "Type",
+    "粘贴 M 开头的 33 字符主密钥": "Paste 33-char M master key",
+    "粘贴共享密钥或文件夹链接": "Paste share key or folder link",
+    "粘贴发送方生成的 rslsync://... 链接": "Paste sender's rslsync://... link",
+    "系统": "System",
+    "级别": "Level",
+    "节点": "Node",
+    "节点概览": "Node overview",
+    "节点设置": "Node Settings",
+    "节点设置已保存": "Node settings saved",
+    "角色": "Role",
+    "解析预览": "Preview",
+    "解除关联": "Unlink",
+    "警告": "Warning",
+    "设备": "Device",
+    "设备 ID": "Device ID",
+    "设备名称": "Device name",
+    "设置": "Settings",
+    "请先粘贴分享链接": "Paste a share link first",
+    "请粘贴共享密钥或链接": "Paste a share key or link",
+    "请粘贴分享链接": "Paste a share link",
+    "请输入 M 密钥": "Enter an M key",
+    "请输入合法的 [IPv6]:port": "Enter a valid [IPv6]:port",
+    "请输入合法的 host:port": "Enter a valid host:port",
+    "请输入至少一个文件或目录路径": "Enter at least one file or directory path",
+    "读写": "Read/Write",
+    "路径": "Path",
+    "身份主共享已启用": "Master identity share enabled",
+    "身份名称": "Identity name",
+    "身份名称与状态": "Identity name and status",
+    "输入 M 密钥关联设备": "Link device with M key",
+    "运行中": "Running",
+    "还没有共享目录": "No shares yet",
+    "还没有采样数据": "No samples yet",
+    "还没有高级共享": "No advanced shares yet",
+    "连接": "Connect",
+    "连接目录": "Connect directory",
+    "进度": "Progress",
+    "选择性": "Selective",
+    "选择性同步": "Selective sync",
+    "启用选择性同步会保留已下载的文件；关闭后将下载全部可用文件。": "Enabling selective sync keeps downloaded files; disabling it downloads all available files.",
+    "通过密钥或链接加入": "Join with key or link",
+    "采样中": "Sampling",
+    "重扫": "Rescan",
+    "重置": "Reset",
+    "重置会话统计": "Reset Session Stats",
+    "邀请只允许申请访问。所有者审批后，成员才能同步文件。": "Invitations only request access. Members can sync after owner approval.",
+    "邀请链接": "Invite link",
+    "链接有效期 (TTL)": "Link TTL",
+    "链接附带的直连地址（可选，每行一个 host:port）": "Direct address embedded in link (optional, one host:port per line)",
+    "错误": "Error",
+    "需要 API Key 认证": "API Key Required",
+    "需要认证": "Auth required",
+    "隧道压缩: 关闭": "Compression: Off",
+    "额外已知发送端地址（可选，每行一个 host:port）": "Extra known sender address (optional, one host:port per line)",
+    "高级共享": "Advanced Shares",
+    "高级共享列表": "Advanced shares list",
+    "高级首选项": "Advanced Preferences",
+    "默认同步模式已保存": "Default sync mode saved",
+    "默认存储目录": "Default storage directory",
+    "默认模式": "Default mode",
+    "(已断开)": "(Disconnected)",
+    "(未挂载本地目录)": "(No local directory)",
+    "(正在同步身份…)": "(Syncing identity…)",
+    " (本机)": " (this device)",
+  };
+
+  const I18N_EN_PATTERNS = [
+    [/^已断开 (\d+)$/, "Disconnected $1"],
+    [/^归档保留 (\d+) 天$/, "Archive $1 days"],
+    [/^在线对端: (\d+)$/, "Online peers: $1"],
+    [/^最近同步: (.+)$/, "Last synced: $1"],
+    [/^流压缩: 开启$/, "Compression: On"],
+    [/^流压缩: 关闭$/, "Compression: Off"],
+    [/流压缩: 开启/g, "Compression: On"],
+    [/流压缩: 关闭/g, "Compression: Off"],
+    [/\((\d+) 节点\)/g, "($1 nodes)"],
+    [/^DHT :(\d+) \((\d+) 节点\)$/, "DHT :$1 ($2 nodes)"],
+    [/^映射 :(\d+)/, "Mapped :$1"],
+    [/^错误: (.+)$/, "Error: $1"],
+    [/^加载失败: (.+)$/, "Load failed: $1"],
+    [/^加载文件传输任务失败: (.+)$/, "Failed to load transfer jobs: $1"],
+    [/^加载设备关联状态失败: (.+)$/, "Failed to load linked devices: $1"],
+    [/^读取对端失败: (.+)$/, "Failed to load peers: $1"],
+    [/^读取详情失败: (.+)$/, "Failed to load details: $1"],
+    [/^解析失败: (.+)$/, "Parse failed: $1"],
+    [/^默认接收目录: (.+)$/, "Default receive directory: $1"],
+    [/^已恢复: (.+)$/, "Restored: $1"],
+    [/^已暂停: (.+)$/, "Paused: $1"],
+    [/^已触发重扫: (.+)$/, "Rescan started: $1"],
+    [/^已连接目录: (.+)$/, "Connected directory: $1"],
+    [/^已添加共享: (.+)$/, "Added share: $1"],
+    [/^已断开共享: (.+)$/, "Disconnected share: $1"],
+    [/^已从关联设备的同步列表移除：(.+)$/, "Removed from linked devices: $1"],
+    [/^([A-Z]) 密钥应为 (\d+) 字符（当前 (\d+)）$/, "$1 key must be $2 chars (got $3)"],
+    [/^会话统计起点：(.+)；已结束的同步隧道：(\d+)$/, "Session start: $1; completed tunnels: $2"],
+    [/^CPU（蓝）：(.+)；磁盘占用（绿）：(.+)$/, "CPU (blue): $1; Disk used (green): $2"],
+    [/^磁盘读取（蓝）：(.+)；写入（橙）：(.+)$/, "Disk read (blue): $1; Write (orange): $2"],
+    [/^已确认 · /, "Acknowledged · "],
+    [/^告警 · /, "Alert · "],
+  ];
+
+  const savedLang = (() => {
+    try { return localStorage.getItem(LANG_KEY); } catch { return null; }
+  })();
+  let currentLang = savedLang === "en" || savedLang === "zh-CN"
+    ? savedLang
+    : ((navigator.language || "").toLowerCase().startsWith("en") ? "en" : "zh-CN");
+  const origText = new WeakMap();
+  const origAttrs = new WeakMap();
+  const I18N_ATTRS = ["placeholder", "title", "aria-label"];
+  let translating = false;
+
+  function tr(text) {
+    if (currentLang !== "en" || typeof text !== "string" || !text) return text;
+    if (Object.prototype.hasOwnProperty.call(I18N_EN, text)) return I18N_EN[text];
+    const trimmed = text.trim();
+    if (trimmed && Object.prototype.hasOwnProperty.call(I18N_EN, trimmed)) {
+      return text.replace(trimmed, I18N_EN[trimmed]);
+    }
+    // Apply every pattern: some labels join several translated fragments
+    // into one text node (e.g. "DHT :36481 (0 节点) · 流压缩: 关闭").
+    let out = trimmed;
+    for (const [pattern, replacement] of I18N_EN_PATTERNS) {
+      out = out.replace(pattern, replacement);
+    }
+    return out === trimmed ? text : text.replace(trimmed, out);
+  }
+
+  function translateTextNode(node) {
+    const parent = node.parentElement;
+    if (!parent || parent.tagName === "SCRIPT" || parent.tagName === "STYLE" ||
+        parent.tagName === "CODE" || parent.tagName === "PRE" || parent.tagName === "TEXTAREA") {
+      return;
+    }
+    const raw = node.nodeValue;
+    if (!raw || !raw.trim()) return;
+    const prev = origText.get(node);
+    const source = prev !== undefined && raw === tr(prev) ? prev : raw;
+    if (currentLang === "en") {
+      const next = tr(source);
+      if (next !== source) {
+        origText.set(node, source);
+        if (node.nodeValue !== next) node.nodeValue = next;
+      }
+    } else if (prev !== undefined) {
+      if (node.nodeValue !== prev) node.nodeValue = prev;
+      origText.delete(node);
+    }
+  }
+
+  function translateAttrs(el) {
+    if (!el || el.nodeType !== 1 || el.id === "lang-select") return;
+    let map = origAttrs.get(el);
+    for (const attr of I18N_ATTRS) {
+      if (!el.hasAttribute(attr)) continue;
+      const cur = el.getAttribute(attr);
+      const prev = map ? map[attr] : undefined;
+      const source = prev !== undefined && cur === tr(prev) ? prev : cur;
+      if (currentLang === "en") {
+        const next = tr(source);
+        if (next !== source) {
+          if (!map) { map = {}; origAttrs.set(el, map); }
+          map[attr] = source;
+          if (cur !== next) el.setAttribute(attr, next);
+        }
+      } else if (prev !== undefined) {
+        if (cur !== prev) el.setAttribute(attr, prev);
+        delete map[attr];
+      }
+    }
+  }
+
+  function applyLanguageTree(root) {
+    if (translating || !root) return;
+    translating = true;
+    try {
+      if (root.nodeType === 3) {
+        translateTextNode(root);
+        return;
+      }
+      if (root.nodeType === 1) translateAttrs(root);
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.nodeType === 3) translateTextNode(node);
+        else if (node.nodeType === 1) translateAttrs(node);
+      }
+    } finally {
+      translating = false;
+    }
+  }
+
+  function setLanguage(lang) {
+    currentLang = lang === "en" ? "en" : "zh-CN";
+    document.documentElement.lang = currentLang;
+    try { localStorage.setItem(LANG_KEY, currentLang); } catch {}
+    const sel = $("lang-select");
+    if (sel && sel.value !== currentLang) sel.value = currentLang;
+    applyLanguageTree(document.body);
+  }
+
   const savedTheme = localStorage.getItem("rustle_sync_theme");
   if (savedTheme === "dark" || savedTheme === "light") {
     document.documentElement.dataset.theme = savedTheme;
   }
+
+  const langSelect = $("lang-select");
+  if (langSelect) {
+    langSelect.value = currentLang;
+    langSelect.addEventListener("change", (ev) => setLanguage(ev.target.value));
+  }
+  const i18nObserver = new MutationObserver((mutations) => {
+    if (translating || currentLang !== "en") return;
+    for (const m of mutations) {
+      if (m.type === "characterData") {
+        applyLanguageTree(m.target);
+      } else if (m.type === "childList") {
+        for (const added of m.addedNodes) applyLanguageTree(added);
+      } else if (m.type === "attributes") {
+        translateAttrs(m.target);
+      }
+    }
+  });
+  i18nObserver.observe(document.body, {
+    childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: I18N_ATTRS,
+  });
+  setLanguage(currentLang);
 
   bindEvents();
   bindDiagnostics();

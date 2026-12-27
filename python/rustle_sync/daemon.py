@@ -1913,9 +1913,13 @@ class Node:
                 settings["path"] = str(self.folder_path(settings["path"], fid))
             if "hosts" in settings:
                 settings["hosts"] = host_list(settings["hosts"])
-            previous = folder.config
-            config = replace(previous, **settings)
-            folder.configure(config)
+            with folder.lock:
+                previous = folder.config
+                config = replace(previous, **settings)
+                if (not previous.selective and config.selective and config.path is not None
+                        and config.path == previous.path):
+                    config = replace(config, selected=self._observed_selection(folder), excluded=())
+                folder.configure(config)
             if self.watcher is not None and (config.path != previous.path or config.paused):
                 self.watcher.forget(fid)
             if config.searchlan and not config.paused:
@@ -3296,6 +3300,19 @@ class Node:
                 raise OSError("File changed before local eviction")
             target.unlink()
 
+    @staticmethod
+    def _observed_selection(folder):
+        """Select already downloaded, live regular files, not future children."""
+        selected = []
+        for record in folder.records.values():
+            if record.stamp is None:
+                continue
+            logical = folder.logical_main(record.entry[b"main"])
+            disk_p = tuple(logical[b"path"])
+            if logical[b"type"] == 1 and logical[b"state"] == 1 and folder.visible(disk_p):
+                selected.append(os.fsdecode(b"/".join(disk_p)))
+        return tuple(sorted(selected))
+
     def set_selective(self, fid, enabled, *, clear=False):
         folder = self.folder(fid)
         if enabled and folder.key.is_ciphertext_only:
@@ -3309,15 +3326,8 @@ class Node:
                 self.evict(folder)
                 selected = ()
             elif enabled and not config.selective:
-                selected_paths = []
-                for record in folder.records.values():
-                    if record.stamp is None:
-                        continue
-                    logical = folder.logical_main(record.entry[b"main"])
-                    disk_p = tuple(logical[b"path"])
-                    if logical[b"type"] == 1 and folder.visible(disk_p):
-                        selected_paths.append(os.fsdecode(b"/".join(disk_p)))
-                selected = tuple(sorted(selected_paths))
+                selected = self._observed_selection(folder)
+                config = replace(config, excluded=())
             folder.configure(replace(config, selective=enabled, selected=selected))
         self.rescan(fid)
 
