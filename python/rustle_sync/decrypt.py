@@ -16,6 +16,7 @@ from .codec import decode, sha
 from .encrypted import crypt_piece_slice, decrypt_epart, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash
 from .filesystem import link_destination, open_source, safe_path, safe_share_symlink, safe_symlink_target
 from .protocol import MAX_RECORD, StandardKey
+from .portable_recovery import is_portable, PortableReplica
 from .tree import is_sync_path
 
 
@@ -172,9 +173,11 @@ def _reference_entries(db, db_path, key, replica, public):
             yield wire, logical, info
 
 
-def _plaintext(src, logical, info, enc_key):
+def _plaintext(src, logical, info, enc_key, *, source_size=None):
     size = logical.get(b"size", 0)
-    if type(size) is not int or size < 0 or os.fstat(src.fileno()).st_size != size:
+    if source_size is None:
+        source_size = os.fstat(src.fileno()).st_size
+    if type(size) is not int or size < 0 or source_size != size:
         raise ValueError("Ciphertext length does not match the manifest")
     if size:
         if not isinstance(info, dict) or encrypted_meta_hash(info) != logical[b"hash"]:
@@ -209,7 +212,7 @@ def _plaintext(src, logical, info, enc_key):
         raise ValueError("Encrypted file grew during recovery")
 
 
-def _export(entries, key, replica, stage):
+def _export(entries, key, replica, stage, *, source=None):
     count = 0
     skipped_attrs = 0
     directories = []
@@ -238,9 +241,10 @@ def _export(entries, key, replica, stage):
                 raise ValueError("Decrypted symbolic link would point outside the restored directory")
             links.append((path, target, link))
         elif kind == 1:
-            with open_source(replica, wire) as src, target.open("xb") as dst:
+            with (open_source(replica, wire) if source is None else source(wire)) as src, target.open("xb") as dst:
                 os.fchmod(dst.fileno(), 0o600)
-                for chunk in _plaintext(src, logical, info, key.enc_key):
+                for chunk in _plaintext(src, logical, info, key.enc_key,
+                                        source_size=logical.get(b"size", 0) if source else None):
                     dst.write(chunk)
             _mtime(target, logical.get(b"mtime"))
             count += 1
@@ -273,9 +277,10 @@ def decrypt_replica(secret, database, encrypted_folder, output, *, public_key=No
         raise ValueError("Public signing key does not match the replica share key")
     public = key.public or public_key
     database = Path(database).resolve()
-    if database.is_dir():
-        database = (database / "rustle-sync.sqlite3").resolve()
     replica = Path(encrypted_folder).resolve(strict=True)
+    portable = is_portable(database, replica)
+    if database.is_dir() and not portable:
+        database = (database / "rustle-sync.sqlite3").resolve()
     output = Path(output)
     if output.is_symlink():
         raise ValueError("Output must not be a symbolic link")
@@ -284,19 +289,23 @@ def decrypt_replica(secret, database, encrypted_folder, output, *, public_key=No
         raise ValueError("Choose an output directory separate from the encrypted replica and database")
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError("Output directory must be new or empty")
-    with closing(_read_database(database)) as db:
-        if _has_table(db, "folders") and _has_table(db, "files"):
-            entries = _rustle_entries(db, key, replica, public)
-        elif _has_table(db, "meta"):
-            entries = _reference_entries(db, database, key, replica, public)
-        else:
-            raise ValueError("Unrecognized encrypted replica database")
+    def restore(entries, source=None):
         with TemporaryDirectory(prefix=".rustle-restore-", dir=output.parent) as scratch:
             stage = Path(scratch) / "data"
             stage.mkdir(mode=0o700)
             with closing(entries):
-                report = _export(entries, key, replica, stage)
+                report = _export(entries, key, replica, stage, source=source)
             if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
                 raise ValueError("Output directory changed during recovery")
             stage.rename(output)
-    return report
+        return report
+
+    if portable:
+        recovery = PortableReplica(replica, key, public)
+        return restore(recovery.entries(), recovery.open)
+    with closing(_read_database(database)) as db:
+        if _has_table(db, "folders") and _has_table(db, "files"):
+            return restore(_rustle_entries(db, key, replica, public))
+        if _has_table(db, "meta"):
+            return restore(_reference_entries(db, database, key, replica, public))
+        raise ValueError("Unrecognized encrypted replica database")
