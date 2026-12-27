@@ -8,6 +8,8 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
+from pathlib import Path
 
 from cli_helpers import cli_output, wait_for_cli_list
 from client_adapters import cli_invocation
@@ -533,6 +535,90 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertIs(imported.pop("dry_run", None), False)
         self.assertEqual(preview["folders"], 1)
         self.assertEqual(preview, imported)
+
+    @requires_version("v3", feature="migration", peer_fixture="synthetic stopped D/E/F index")
+    def test_migration_preserves_encrypted_selective_state(self):
+        # Use a generated, signed stopped-state fixture, not an actual Resilio
+        # snapshot. Signing happens outside the black-box runner.
+        for kind in ("D", "E", "F"):
+            with self.subTest(kind=kind):
+                node = self.make_node("migrate-selective-" + kind)
+                original = node.root / "old"
+                result = subprocess.run([sys.executable, str(Path(__file__).with_name("encrypted_migration_fixture.py"))],
+                                        input=json.dumps({"original": str(original), "share": str(node.share),
+                                                          "kind": kind}),
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, "Synthetic encrypted migration fixture generation failed")
+                entries = json.loads(result.stdout)
+                before = {path: path.read_bytes() for directory in (original, node.share)
+                          for path in directory.rglob("*") if path.is_file()}
+                args = ("migrate", original, node.state, "--map", f"/old-share={node.share}")
+                preview = json.loads(self.run_cli(*args, "--dry-run"))
+                self.assertEqual(list(node.state.iterdir()), [])
+                for path, raw in before.items():
+                    self.assertEqual(path.read_bytes(), raw)
+                imported = json.loads(self.run_cli(*args))
+                self.assertTrue(preview.pop("dry_run"))
+                self.assertFalse(imported.pop("dry_run"))
+                self.assertEqual(preview, imported)
+                self.assertEqual(imported["folders"], 1)
+                self.assertEqual(imported["indexed_files"], 1)
+                self.assertEqual(imported["indexed_entries"], 1)
+                self.assertEqual(imported["partial_files"], 1)
+                self.assertEqual(imported["verified_pieces"], 1)
+                self.assertEqual(imported["indexed_unhydrated_files"], 3)
+                self.assertEqual(imported.get("selective_folders_need_review", 0), int(kind != "F"))
+                self.assertEqual(imported.get("ciphertext_selective_folders_unsupported", 0), int(kind == "F"))
+                self.assertEqual(imported.get("selective_pending_without_verified_pieces", 0), int(kind != "F"))
+                self.assertEqual(imported.get("unverified_index_rows", 0), 0)
+                self.assertEqual(imported.get("unavailable_or_changed_rows", 0), 0)
+                for path, raw in before.items():
+                    self.assertEqual(path.read_bytes(), raw)
+
+                db_path = node.state / "rustle-sync.sqlite3"
+                with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                    config, = db.execute("SELECT config FROM folders").fetchone()
+                    config = json.loads(config)
+                    expected = {"hydrated", "empty", "pending", "queued"} if kind != "F" else set()
+                    self.assertEqual(set(config.get("selected", [])), {
+                        entries[status]["path"].encode().hex() for status in expected
+                    })
+                    indexed = {path.decode(): decode(entry)[b"sig"].hex()
+                               for path, entry in db.execute("SELECT path,entry FROM files")}
+                    partial = {path.decode(): decode(entry)[b"sig"].hex()
+                               for path, entry in db.execute("SELECT path,entry FROM partial_files")}
+                    expected_index = {entry["wire"]: entry["sig"] for status, entry in entries.items()
+                                      if status != "pending"}
+                    self.assertEqual(indexed, expected_index)
+                    self.assertEqual(partial, {entries["pending"]["wire"]: entries["pending"]["sig"]})
+                    self.assertEqual(db.execute("SELECT piece,length FROM partial_stage_progress").fetchall(),
+                                     [(0, 32768)])
+
+                def check_mode():
+                    folder, = node.http("GET", "folders")["folders"]
+                    self.assertIs(folder["selectivesync"], kind != "F")
+                    files = {entry["path"]: entry for entry in node.http(
+                        "GET", f"folders/{folder['id']}/files")["files"]}
+                    self.assertEqual(set(files), {entry["path"] for entry in entries.values()})
+                    for status, entry in entries.items():
+                        info = files[entry["path"]]
+                        self.assertEqual(info["size"], entry["size"])
+                        self.assertEqual(info["progress"], {"hydrated": 100, "empty": 100, "pending": 33,
+                                                            "queued": 0, "placeholder": 0, "remote": 0}[status])
+                        self.assertIs(info["selectedfordownload"], kind == "F" or status in expected)
+                    for status in ("pending", "queued", "placeholder", "remote"):
+                        self.assertFalse((node.share / entries[status]["path"]).exists())
+                    for path, raw in before.items():
+                        if path.parent == node.share:
+                            self.assertEqual(path.read_bytes(), raw)
+
+                for _ in range(2):
+                    node.start(10)
+                    try:
+                        self.assertTrue(node.http("GET", "client")["paused"])
+                        check_mode()
+                    finally:
+                        node.stop()
 
     @requires_version("v2", feature="migration")
     def test_migration_preserves_explicit_discovery_preferences(self):
