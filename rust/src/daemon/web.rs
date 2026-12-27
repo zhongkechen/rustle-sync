@@ -746,7 +746,14 @@ fn legacy_action(
             route(&Method::Post, &["advanced", folder, "members"],
                 json!({"member": member, "action": change, "role": role}))?
         }
-        "getmasterfolder" => route(&Method::Get, &["master"], json!({}))?,
+        "getmasterfolder" => {
+            let status = route(&Method::Get, &["master"], json!({}))?;
+            if status.get("active").and_then(Value::as_bool) == Some(false) {
+                json!({"secret": ""})
+            } else {
+                status
+            }
+        }
         "setmfsecret" => {
             let mut input = preferences(fields);
             for key in ["secret", "username", "name", "known_hosts"] {

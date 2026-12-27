@@ -805,7 +805,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
                 params["folderid"], params["fingerprint" if pending else "userid"], change, role,
             ))
         if action == "getmasterfolder":
-            return value(node.master_status())
+            status = node.master_status()
+            if not status.get("active"):
+                return value({"secret": ""})
+            return value(status)
         if action == "getmfdevices":
             return value(node.master_devices())
         if action == "setmfsecret":
