@@ -37,7 +37,19 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
-      - run: bash -n packaging/homebrew/verify_dmg.sh
+      - run: |
+          bash -n packaging/homebrew/verify_dmg.sh
+          bash -n packaging/homebrew/test_verify_dmg.sh
+
+  verify-dmg:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash packaging/homebrew/test_verify_dmg.sh
 
   prepare:
     if: github.event_name != 'pull_request'
@@ -84,7 +96,9 @@ jobs:
           cp "$RUNNER_TEMP/homebrew-update/Casks/rustle-sync.rb" "$tap/Casks/"
           cp "$RUNNER_TEMP/homebrew-update/Formula/rustle-sync-cli.rb" "$tap/Formula/"
           brew style "$tap/Casks/rustle-sync.rb" "$tap/Formula/rustle-sync-cli.rb"
-          brew audit --cask --online rustle-ci/packaging/rustle-sync
+          # The project tap accepts ad-hoc signed apps. Verify code seals separately
+          # rather than requiring the official cask Gatekeeper signing audit.
+          brew audit --cask --online --except=signing rustle-ci/packaging/rustle-sync
           brew audit --formula --online rustle-ci/packaging/rustle-sync-cli
           brew install --formula --build-from-source rustle-ci/packaging/rustle-sync-cli
           brew test rustle-ci/packaging/rustle-sync-cli
@@ -98,9 +112,14 @@ jobs:
           brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
           app="$appdir/Rustle Sync.app"
           cli="$(brew --prefix rustle-ci/packaging/rustle-sync-cli)/bin/rustle-sync"
-          [[ "$("$app/Contents/MacOS/rustle-sync" --version)" == "rustle-sync $version" ]]
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
+          # The downloaded bundled CLI was exercised before installation.
+          # Do not launch quarantined app code or change Gatekeeper policy in CI.
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
+          [[ -x "$app/Contents/MacOS/rustle-sync" ]]
           [[ "$("$cli" --version)" == "rustle-sync $version" ]]
-          spctl --assess --type execute --verbose=4 "$app"
           brew uninstall --cask rustle-ci/packaging/rustle-sync
           [[ ! -e "$app" ]]
           [[ "$("$cli" --version)" == "rustle-sync $version" ]]

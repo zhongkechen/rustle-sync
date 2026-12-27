@@ -91,6 +91,11 @@ brew services list
 brew services stop zhongkechen/tap/rustle-sync-cli
 ```
 
+项目 cask 可分发未经 Apple 公证的 ad-hoc 签名应用。若 macOS 阻止首次启动，
+请核对官方发布来源和 SHA-256，仅在确认可信后通过「隐私与安全性」中的「仍要打开」
+单独授权应用。不要全局关闭 Gatekeeper。参见
+[Apple 官方说明](https://support.apple.com/zh-cn/102445)。
+
 Formula 安装 `rustle-sync`，菜单栏应用继续使用其内置 CLI。若已有
 Python CLI，使用 `command -v rustle-sync` 检查 PATH，或显式调用
 `$(brew --prefix)/bin/rustle-sync`。独立服务的状态目录为
