@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import base64
-from contextlib import ExitStack, redirect_stderr
+from contextlib import closing, ExitStack, redirect_stderr
 from datetime import datetime
 from hashlib import sha256, shake_256
 from io import StringIO
@@ -37,7 +37,6 @@ from rustle_sync.watch import (
 
 class DiscoveredRosterTests(unittest.TestCase):
     def test_unconnected_candidates_remain_offline_deduplicate_and_expire(self):
-        from threading import RLock
         from types import SimpleNamespace
 
         local, recorded, tracker, lan = (bytes([i]) * 20 for i in range(1, 5))
@@ -48,19 +47,21 @@ class DiscoveredRosterTests(unittest.TestCase):
                                    usetracker=True, searchdht=True),
             peer_statuses=lambda **kw: history,
         )
-        node = SimpleNamespace(
-            lock=RLock(), paused=False, peer_id=local,
-            discoveries={"folder": {c: 99.0, "127.0.0.1:6005": 30.0}},
-            discovery_peer_ids={"folder": {c: lan}},
-            tracker_peers={"folder": {
-                recorded: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
-                tracker: {"seen": 98.0, "hosts": (b,), "utp_hosts": (b,)},
-                lan: {"seen": 96.0, "hosts": (c,), "utp_hosts": ()},
-                local: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
-            }},
-            dht_peers={"folder": {a: 97.0, b: 99.0, d: 99.0,
-                                  "127.0.0.1:6006": -700.0}},
-        )
+        root = self.enterContext(TemporaryDirectory())
+        store = self.enterContext(closing(Store(Path(root))))
+        node = self.enterContext(closing(Node(store, {
+            "listening_address": "127.0.0.1", "enable_dht": False, "enable_utp": False,
+        })))
+        node.peer_id = local
+        node.discoveries = {"folder": {c: 99.0, "127.0.0.1:6005": 30.0}}
+        node.discovery_peer_ids = {"folder": {c: lan}}
+        node.tracker_peers = {"folder": {
+            recorded: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+            tracker: {"seen": 98.0, "hosts": (b,), "utp_hosts": (b,)},
+            lan: {"seen": 96.0, "hosts": (c,), "utp_hosts": ()},
+            local: {"seen": 99.0, "hosts": (a,), "utp_hosts": ()},
+        }}
+        node.dht_peers = {"folder": {a: 97.0, b: 99.0, d: 99.0, "127.0.0.1:6006": -700.0}}
         with patch("rustle_sync.daemon.time.monotonic", return_value=100.0), \
                 patch("rustle_sync.daemon.time.time", return_value=1000.0):
             rows = Node.folder_peer_statuses(node, folder)
