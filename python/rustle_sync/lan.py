@@ -2,7 +2,7 @@
 
 """IPv4 and IPv6 LAN announcements for standard shares."""
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import ctypes
 import fcntl
 import ipaddress
@@ -485,12 +485,33 @@ def _open_ipv6_lan_socket(port, group6, bind_if, use_multicast):
         return None, []
 
 
+@contextmanager
+def _loopback_sender(listener):
+    try:
+        sender = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    except OSError:
+        yield listener
+        return
+    with sender:
+        try:
+            sender.bind(("::1", 0))
+        except OSError:
+            yield listener
+        else:
+            yield sender
+
+
 def _announce_ipv6(sock, group, port, interfaces, data, reported):
     def send(destination, kind, index=None):
         try:
             if index is not None:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, struct.pack("@I", index))
-            sock.sendto(data, destination)
+                sock.sendto(data, destination)
+            else:
+                # A fixed UDP flow may always reach our own SO_REUSEPORT
+                # listener. The peer TCP port is carried in the ping.
+                with _loopback_sender(sock) as sender:
+                    sender.sendto(data, destination)
             error = None
         except OSError as exc:
             error = exc
