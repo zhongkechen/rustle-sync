@@ -397,6 +397,7 @@ struct Node {
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
     lan_discovered_peers: Mutex<Discovered>,
+    self_endpoints: Mutex<HashMap<SocketAddr, Instant>>,
     peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
     sync_max_time_diff: u64,
@@ -748,6 +749,7 @@ impl Node {
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
             lan_discovered_peers: Mutex::new(Discovered::new()),
+            self_endpoints: Mutex::new(HashMap::new()),
             peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
             relay_clients: Mutex::new(Vec::new()),
@@ -1626,7 +1628,12 @@ impl Node {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(Some)
                             }
-                            Err(error) => self.log(Err(error)),
+                            Err(error) => {
+                                if error.is::<crate::wire::LocalPeerError>() {
+                                    self.record_self_endpoint(address);
+                                }
+                                self.log(Err(error));
+                            }
                         }
                     }
                 }
@@ -1649,7 +1656,12 @@ impl Node {
                             Ok(tunnel) => {
                                 return self.sync_session(tunnel, folder, false).map(Some)
                             }
-                            Err(error) => self.log(Err(error)),
+                            Err(error) => {
+                                if error.is::<crate::wire::LocalPeerError>() {
+                                    self.record_self_endpoint(address);
+                                }
+                                self.log(Err(error));
+                            }
                         }
                     }
                 }

@@ -522,6 +522,17 @@ pub(crate) struct MuxFrame {
     pub(crate) payload: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(crate) struct LocalPeerError;
+
+impl std::fmt::Display for LocalPeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot sync with the local peer ID")
+    }
+}
+
+impl std::error::Error for LocalPeerError {}
+
 impl Tunnel {
     pub(crate) fn address(&self) -> Option<SocketAddr> {
         self.stream.peer_addr().ok()
@@ -860,10 +871,9 @@ impl Tunnel {
         }
         ensure!(response.data("m")? == kind, "unexpected tunnel greeting");
         self.remote = response.data("p")?.try_into().context("invalid peer ID")?;
-        ensure!(
-            self.remote != self.local,
-            "cannot sync with the local peer ID"
-        );
+        if self.remote == self.local {
+            return Err(LocalPeerError.into());
+        }
         Ok(())
     }
 
