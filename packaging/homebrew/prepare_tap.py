@@ -108,7 +108,7 @@ def prepare(tag, release, downloads, output):
         path.parent.mkdir()
         path.write_text(content, encoding="utf-8")
     print(f"Prepared {tag} (DMG SHA-256 {dmg_digest}, source SHA-256 {source_digest}).")
-    print("Verify macOS signing/notarization and Homebrew audits before proposing the tap PR.")
+    print("Verify macOS DMG integrity, app code signatures and Homebrew audits before proposing the tap PR.")
 
 
 def main():

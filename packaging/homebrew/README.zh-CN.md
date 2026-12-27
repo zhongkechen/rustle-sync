@@ -4,9 +4,10 @@
 
 项目计划采用 `zhongkechen/homebrew-tap`（#93、#94），本仓库不直接发布该
 tap。仅接受已发布的 **稳定版** `vX.Y.Z`；Alpha、Beta、RC 仍使用
-[README 中的直接安装渠道](../../README.zh-CN.md#安装)。Cask 还依赖 #85
-跟踪的 Developer ID 签名及公证工作。不得绕过 Gatekeeper，也不得使用未校验的
-DMG。
+[README 中的直接安装渠道](../../README.zh-CN.md#安装)。项目 tap 接受现有的 ad-hoc 签名应用，
+Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包的发布前提。
+本 tap 不是 Homebrew 官方 cask 仓库。不得关闭 Gatekeeper、自动移除隔离属性
+或使用未校验的 DMG。ad-hoc 签名只提供完整性校验，不能证明开发者身份。
 
 两个 `.rb.in` 文件是模板，**不能直接安装**。准备好的 tap 中包含：
 
@@ -21,12 +22,15 @@ DMG。
 稳定版的 macOS 发布工作流附加最终 DMG 与校验文件后，
 [Homebrew 工作流](../../.github/workflows/homebrew.yml) 生成只读更新产物。它会拒绝
 预发布、缺失或不完整下载、SHA-256 不匹配、源码与标签或锁文件版本不一致、
-资源缺失、签名不可信、公证缺失或测试失败的情况。源码 SHA-256 独立计算自
+资源缺失、应用代码签名无效或测试失败的情况。源码 SHA-256 独立计算自
 固定版本标签的 GitHub 源码压缩包，不使用 DMG 的摘要；已固定标签的源码压缩包
-不得变更。macOS runner 校验 DMG 公证票据、Gatekeeper、应用标识、版本、
-架构及最低系统版本；macOS 和 Linux 执行样式检查、在线审计及 formula 构建和
-测试。macOS 任务还并行安装两个软件包、验证两处可执行文件和安装后的应用安全性，
-再卸载 cask 检查独立 CLI。所有检查期间不修改 tap。
+不得变更。macOS runner 校验 DMG 镜像完整性、应用代码签名（ad-hoc 或
+Developer ID）、应用标识、版本、架构、最低系统版本和内置 CLI 版本；macOS 和 Linux
+执行样式检查、在线审计及 formula 构建和测试。Cask 审计只排除官方 tap 的
+Gatekeeper 签名审计（`--except=signing`），仍强制校验应用代码签名。
+macOS 任务同时安装两个软件包，校验安装后的应用代码签名及独立 CLI，
+再卸载 cask 检查独立 CLI；不会启动带隔离属性的应用代码或修改 Gatekeeper 设置。
+所有检查期间不修改 tap。
 
 创建并初始化公开 tap 后，在本仓库配置 `homebrew-tap` environment（建议要求
 维护者审批），设置只允许该 tap 的 contents 与 pull-request 写入权限的
@@ -57,12 +61,14 @@ macOS。请将示例替换为已发布的实际稳定版本。
 
 ## 真实平台剩余验收
 
-tap 已创建且符合条件的签名稳定版发布后，使用新账号和临时状态数据进行测试，
+tap 已创建且符合条件的稳定版发布后，使用新账号和临时状态数据进行测试，
 macOS 保持正常安全保护：
 
-- 执行 `brew style` 与 `brew audit --cask --online`，在 Apple Silicon 上以完整
-  包名安装 cask、启动菜单栏应用、确认内置守护进程与 Web UI；验证不支持架构
-  被拒绝。
+- 执行 `brew style` 与 `brew audit --cask --online --except=signing`，在 Apple Silicon
+  上以完整包名安装 cask、启动菜单栏应用、确认内置守护进程与 Web UI；验证不支持架构
+  被拒绝。如首次启动被 Gatekeeper 拦截，确认下载来源及发布校验和，
+  仅在信任版本的情况下通过「隐私与安全性」的「仍要打开」单独授权该应用。
+  不得全局关闭 Gatekeeper。参见 [Apple 官方说明](https://support.apple.com/zh-cn/102445)。
 - 在 Linux 和 Apple Silicon macOS 执行 `brew audit --formula --online` 与
   `brew test`。验证安装不会自动启动后台服务，并分别通过 launchd、systemd
   验证启动、停止、重启。

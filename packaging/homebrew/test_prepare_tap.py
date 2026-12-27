@@ -97,6 +97,8 @@ class PrepareTapTests(unittest.TestCase):
         self.assertIn(f'sha256 "{sha256(self.archive)}"', formula)
         self.assertNotIn("sha256 :no_check", cask)
         self.assertNotIn("xattr", cask)
+        self.assertIn("not notarized by Apple", cask)
+        self.assertIn("Open Anyway", cask)
         self.assertNotIn("zap ", cask)
         self.assertNotIn("\n  binary ", cask)
         self.assertIn('uninstall quit: "io.github.zhongkechen.rustle-sync"', cask)

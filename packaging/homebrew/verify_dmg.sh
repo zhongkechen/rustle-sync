@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
-# Only verified, notarized stable macOS artifacts may be used in the tap.
+# Verify disk image integrity and app code seals, including ad-hoc signatures.
+# Apple Developer ID and notarization are optional for the project tap.
 set -euo pipefail
 export LC_ALL=C
 
@@ -12,9 +13,9 @@ dmg="$1"
 version="$2"
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
 [[ "$(basename "$dmg")" == "rustle-sync-${version}-macos-arm64.dmg" ]]
-codesign --verify --strict --verbose=2 "$dmg"
-xcrun stapler validate "$dmg"
-spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+# The release builder signs the app, not necessarily the DMG container.
+# The caller separately checks the published SHA-256 before mounting.
+hdiutil verify "$dmg"
 
 mount="$(mktemp -d)"
 cleanup() {
@@ -34,8 +35,7 @@ plist="$app/Contents/Info.plist"
 [[ "$(lipo -archs "$app/Contents/MacOS/RustleSync")" == arm64 ]]
 [[ "$(lipo -archs "$app/Contents/MacOS/rustle-sync")" == arm64 ]]
 codesign --verify --deep --strict --verbose=2 "$app"
-signature="$(codesign -dv --verbose=4 "$app" 2>&1)"
-grep -q '^Authority=Developer ID Application:' <<<"$signature"
-assessment="$(spctl --assess --type execute --verbose=4 "$app" 2>&1)"
-echo "$assessment"
-grep -q 'source=Notarized Developer ID' <<<"$assessment"
+codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
+codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
+# Exercise the verified downloaded executable before Homebrew adds quarantine.
+[[ "$("$app/Contents/MacOS/rustle-sync" --version)" == "rustle-sync $version" ]]
