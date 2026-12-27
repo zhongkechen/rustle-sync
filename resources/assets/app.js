@@ -2142,6 +2142,7 @@
     [/^已断开 (\d+)$/, "Disconnected $1"],
     [/^归档保留 (\d+) 天$/, "Archive $1 days"],
     [/^在线对端: (\d+)$/, "Online peers: $1"],
+    [/^最近同步: 尚未同步$/, "Last synced: not yet"],
     [/^最近同步: (.+)$/, "Last synced: $1"],
     [/^流压缩: 开启$/, "Compression: On"],
     [/^流压缩: 关闭$/, "Compression: Off"],
