@@ -1085,15 +1085,22 @@ impl Folder {
     }
 
     fn publish_recovery(&self, index: &Index) -> Result<()> {
-        let stored = self.stored.as_ref().context("missing F replica registration")?;
+        let stored = self
+            .stored
+            .as_ref()
+            .context("missing F replica registration")?;
         let mut store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
         let identity = root.identity()?;
-        let expected = store.folder_config(&stored.id)?
+        let expected = store
+            .folder_config(&stored.id)?
             .and_then(|config| config.get("root_identity").cloned())
             .map(serde_json::from_value::<[u64; 2]>)
             .transpose()?;
-        ensure!(expected.is_none_or(|prior| prior == identity), RootUnavailable);
+        ensure!(
+            expected.is_none_or(|prior| prior == identity),
+            RootUnavailable
+        );
         if expected.is_none() {
             let mut witness = index.entries.is_empty();
             for (path, record) in &index.entries {
@@ -1103,31 +1110,50 @@ impl Folder {
                     continue;
                 }
                 let disk = crate::decrypt::portable::wire_source(path, main)?;
-                if share_file_status(&self.root, &disk).ok().flatten().is_some_and(|status| {
-                    let status = status.to_stamp();
-                    status.dev == identity[0] && status.dev == stamp.dev && status.ino == stamp.ino
-                }) {
+                if share_file_status(&self.root, &disk)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|status| {
+                        let status = status.to_stamp();
+                        status.dev == identity[0]
+                            && status.dev == stamp.dev
+                            && status.ino == stamp.ino
+                    })
+                {
                     witness = true;
                     break;
                 }
             }
-            ensure!(witness && OpenDirectory::root(&self.root)?.identity()? == identity, RootUnavailable);
+            ensure!(
+                witness && OpenDirectory::root(&self.root)?.identity()? == identity,
+                RootUnavailable
+            );
             store.bind_root_identity(&stored.id, identity)?;
         }
-        let Some(public) = index.public.as_ref() else { return Ok(()) };
+        let Some(public) = index.public.as_ref() else {
+            return Ok(());
+        };
         let mut previous = self.published_recovery.lock().unwrap();
-        if index.entries.is_empty() || *previous == Some(index.generation)
+        if index.entries.is_empty()
+            || *previous == Some(index.generation)
             || index.entries.values().any(|record| {
                 record.entry.get("main").and_then(|main| main.get("state")) == Some(&int(1))
-                    && record.stamp.is_none() && record.attribute_stamp.is_none()
+                    && record.stamp.is_none()
+                    && record.attribute_stamp.is_none()
             })
             || !self.partial_sources(index)?.is_empty()
         {
             return Ok(());
         }
         crate::decrypt::portable::publish(
-            &self.root, &self.key, public, identity,
-            index.entries.iter().map(|(path, record)| (path, &record.entry, record.info.as_ref())),
+            &self.root,
+            &self.key,
+            public,
+            identity,
+            index
+                .entries
+                .iter()
+                .map(|(path, record)| (path, &record.entry, record.info.as_ref())),
         )?;
         *previous = Some(index.generation);
         Ok(())

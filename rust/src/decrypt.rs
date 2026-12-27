@@ -106,19 +106,23 @@ pub fn offline_with_public_key(
         .parent()
         .context("missing state directory")?
         .join("daemon.lock");
-    let _guard = if portable { None } else { match OpenOptions::new()
-        .read(true)
-        .custom_flags(unix::OFlags::NOFOLLOW.bits() as i32)
-        .open(lock_path)
-    {
-        Ok(file) => {
-            fs2::FileExt::try_lock_shared(&file)
-                .context("stop the replica daemon before restoring")?;
-            Some(file)
+    let _guard = if portable {
+        None
+    } else {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(unix::OFlags::NOFOLLOW.bits() as i32)
+            .open(lock_path)
+        {
+            Ok(file) => {
+                fs2::FileExt::try_lock_shared(&file)
+                    .context("stop the replica daemon before restoring")?;
+                Some(file)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    } };
+    };
     let stage = tempfile::Builder::new()
         .prefix(".rustle-restore-")
         .tempdir_in(&parent)?;
@@ -207,7 +211,11 @@ impl<'a> Export<'a> {
         self.add_with_source(entry, None)
     }
 
-    fn add_with_source(&mut self, entry: ReplicaEntry, source: Option<&mut dyn Read>) -> Result<()> {
+    fn add_with_source(
+        &mut self,
+        entry: ReplicaEntry,
+        source: Option<&mut dyn Read>,
+    ) -> Result<()> {
         let path = read_path(entry.logical.field("path")?)?;
         ensure!(
             path.iter().all(|part| visible_name(part)) && self.seen.insert(path.clone()),
@@ -231,7 +239,8 @@ impl<'a> Export<'a> {
                 } else {
                     file = open_share_file(self.replica, &entry.wire)?;
                     ensure!(
-                        u64::try_from(entry.logical.number_or("size", 0)?)? == file.metadata()?.len(),
+                        u64::try_from(entry.logical.number_or("size", 0)?)?
+                            == file.metadata()?.len(),
                         "ciphertext length differs from the manifest"
                     );
                     &mut file

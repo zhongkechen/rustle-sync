@@ -144,7 +144,9 @@ fn main() -> Result<()> {
                 report.files, report.directories, report.symlinks
             );
             if report.portable {
-                println!("Portable F recovery cannot establish inventory completeness or freshness.");
+                println!(
+                    "Portable F recovery cannot establish inventory completeness or freshness."
+                );
             }
             if report.skipped_xattrs > 0 {
                 println!("Skipped {} extended attribute(s).", report.skipped_xattrs);

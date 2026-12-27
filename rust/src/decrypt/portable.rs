@@ -34,7 +34,10 @@ fn bounded_read(directory: &OpenDirectory, name: &[u8], maximum: usize) -> Resul
     );
     let mut result = Vec::new();
     file.take(maximum as u64 + 1).read_to_end(&mut result)?;
-    ensure!(result.len() <= maximum, "portable recovery object exceeds size limit");
+    ensure!(
+        result.len() <= maximum,
+        "portable recovery object exceeds size limit"
+    );
     Ok(result)
 }
 
@@ -77,7 +80,10 @@ fn check_entry(
             })
             .collect();
     }
-    ensure!(info.is_none(), "unexpected piece metadata for empty or deleted recovery entry");
+    ensure!(
+        info.is_none(),
+        "unexpected piece metadata for empty or deleted recovery entry"
+    );
     Ok(Vec::new())
 }
 
@@ -120,7 +126,10 @@ pub(crate) fn publish<'a>(
         "portable publication requires an F key and its verification key"
     );
     let root_dir = OpenDirectory::root(root)?;
-    ensure!(root_dir.identity()? == expected_identity, "F recovery share root changed");
+    ensure!(
+        root_dir.identity()? == expected_identity,
+        "F recovery share root changed"
+    );
     let sync = root_dir.child(b".sync", true)?;
     let recovery = sync.child(b"Recovery", true)?;
     let block_dir = recovery.child(b"blocks", true)?;
@@ -151,7 +160,10 @@ pub(crate) fn publish<'a>(
                 );
                 blocks.push(save_block(&block_dir, &data)?);
             }
-            ensure!(input.read(&mut [0])? == 0, "ciphertext grew during recovery publication");
+            ensure!(
+                input.read(&mut [0])? == 0,
+                "ciphertext grew during recovery publication"
+            );
         }
         let mut row = dict([
             ("path", path_value(path)),
@@ -163,18 +175,26 @@ pub(crate) fn publish<'a>(
         }
         rows.push(row);
     }
-    ensure!(!rows.is_empty(), "portable F recovery requires at least one signed record");
+    ensure!(
+        !rows.is_empty(),
+        "portable F recovery requires at least one signed record"
+    );
     let raw = encode(&dict([
         ("format", bytes(b"F")),
         ("share_id", bytes(&key.share)),
         ("public", bytes(public.as_bytes())),
         ("entries", Value::List(rows)),
     ]));
-    ensure!(raw.len() <= MAX_RECORD, "portable recovery index exceeds size limit");
+    ensure!(
+        raw.len() <= MAX_RECORD,
+        "portable recovery index exceeds size limit"
+    );
     decode(&raw)?;
     block_dir.sync_all()?;
     let generation = hex::encode(Sha256::digest(&raw));
-    recovery.child(generation.as_bytes(), true)?.save(b"index", &raw)?;
+    recovery
+        .child(generation.as_bytes(), true)?
+        .save(b"index", &raw)?;
     recovery.sync_all()?;
     sync.sync_all()?;
     root_dir.sync_all()?;
@@ -188,14 +208,23 @@ pub(crate) fn publish<'a>(
 
 fn parse_blocks(row: &Value, pieces: Vec<Piece>) -> Result<Vec<Block>> {
     let refs = row.field("blocks")?.list()?;
-    ensure!(refs.len() == pieces.len(), "recovery blocks differ from signed piece metadata");
+    ensure!(
+        refs.len() == pieces.len(),
+        "recovery blocks differ from signed piece metadata"
+    );
     pieces
         .into_iter()
         .zip(refs)
         .map(|(piece, reference)| {
             let pair = reference.list()?;
-            ensure!(pair.len() == 2 && pair[0].size()? == piece.length, "invalid recovery block reference");
-            Ok(Block { piece, digest: pair[1].bytes()?.try_into()? })
+            ensure!(
+                pair.len() == 2 && pair[0].size()? == piece.length,
+                "invalid recovery block reference"
+            );
+            Ok(Block {
+                piece,
+                digest: pair[1].bytes()?.try_into()?,
+            })
         })
         .collect()
 }
@@ -213,7 +242,9 @@ impl Read for Blocks<'_> {
             return Ok(0);
         }
         if self.offset == self.buffer.len() {
-            let Some(block) = self.blocks.next() else { return Ok(0) };
+            let Some(block) = self.blocks.next() else {
+                return Ok(0);
+            };
             let data = bounded_read(
                 self.directory,
                 hex::encode(block.digest).as_bytes(),
@@ -224,7 +255,10 @@ impl Read for Blocks<'_> {
                 || Sha256::digest(&data).as_slice() != block.digest
                 || sha1(&[&data]) != block.piece.signed
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "portable ciphertext failed verification"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "portable ciphertext failed verification",
+                ));
             }
             self.buffer = data;
             self.offset = 0;
@@ -242,37 +276,64 @@ pub(super) fn restore(
     explicit_public: Option<VerifyingKey>,
     mut export: impl FnMut(ReplicaEntry, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
-    let recovery = OpenDirectory::root(replica)?.child(b".sync", false)?.child(b"Recovery", false)?;
+    let recovery = OpenDirectory::root(replica)?
+        .child(b".sync", false)?
+        .child(b"Recovery", false)?;
     let selector = bounded_read(&recovery, b"CURRENT", 65)?;
     ensure!(
-        selector.len() == 65 && selector[64] == b'\n'
-            && selector[..64].iter().all(|byte| b"0123456789abcdef".contains(byte)),
+        selector.len() == 65
+            && selector[64] == b'\n'
+            && selector[..64]
+                .iter()
+                .all(|byte| b"0123456789abcdef".contains(byte)),
         "invalid portable recovery CURRENT selector"
     );
-    let raw = bounded_read(&recovery.child(&selector[..64], false)?, b"index", MAX_RECORD)?;
+    let raw = bounded_read(
+        &recovery.child(&selector[..64], false)?,
+        b"index",
+        MAX_RECORD,
+    )?;
     ensure!(
         hex::encode(Sha256::digest(&raw)).as_bytes() == &selector[..64],
         "portable recovery index differs from selected generation"
     );
     let index = decode(&raw)?;
-    ensure!(encode(&index) == raw, "noncanonical portable recovery index");
     ensure!(
-        index.map()?.len() == 4 && index.data("format")? == b"F" && index.data("share_id")? == key.share,
+        encode(&index) == raw,
+        "noncanonical portable recovery index"
+    );
+    ensure!(
+        index.map()?.len() == 4
+            && index.data("format")? == b"F"
+            && index.data("share_id")? == key.share,
         "portable recovery index differs from share identity"
     );
-    let public = key.verify_public(index.data("public")?).context("invalid portable recovery signing key")?;
-    ensure!(explicit_public.is_none_or(|expected| expected == public), "wrong portable recovery signing key");
+    let public = key
+        .verify_public(index.data("public")?)
+        .context("invalid portable recovery signing key")?;
+    ensure!(
+        explicit_public.is_none_or(|expected| expected == public),
+        "wrong portable recovery signing key"
+    );
     let block_dir = recovery.child(b"blocks", false)?;
     let mut previous: Option<RelativePath> = None;
     let rows = index.field("entries")?.list()?;
-    ensure!(!rows.is_empty(), "portable F recovery requires at least one signed record");
+    ensure!(
+        !rows.is_empty(),
+        "portable F recovery requires at least one signed record"
+    );
     for row in rows {
         ensure!(
-            row.map()?.keys().all(|key| matches!(key.as_slice(), b"path" | b"entry" | b"info" | b"blocks")),
+            row.map()?
+                .keys()
+                .all(|key| matches!(key.as_slice(), b"path" | b"entry" | b"info" | b"blocks")),
             "malformed portable recovery row"
         );
         let path = read_path(row.field("path")?)?;
-        ensure!(previous.as_ref().is_none_or(|old| old < &path), "duplicate or unsorted recovery wire path");
+        ensure!(
+            previous.as_ref().is_none_or(|old| old < &path),
+            "duplicate or unsorted recovery wire path"
+        );
         let signed = row.field("entry")?;
         let info = row.get("info");
         let pieces = check_entry(key, &public, &path, signed, info)?;
@@ -285,7 +346,11 @@ pub(super) fn restore(
             "nonempty encrypted symbolic link"
         );
         if main.num("state")? == 1 {
-            let entry = ReplicaEntry { wire: path, logical, info: info.cloned() };
+            let entry = ReplicaEntry {
+                wire: path,
+                logical,
+                info: info.cloned(),
+            };
             let mut source = Blocks {
                 directory: &block_dir,
                 blocks: blocks.into_iter(),
@@ -298,7 +363,10 @@ pub(super) fn restore(
                 io::copy(&mut source, &mut io::sink())?;
             }
             export(entry, &mut source)?;
-            ensure!(source.read(&mut [0])? == 0, "unconsumed portable recovery ciphertext");
+            ensure!(
+                source.read(&mut [0])? == 0,
+                "unconsumed portable recovery ciphertext"
+            );
         }
     }
     Ok(())
