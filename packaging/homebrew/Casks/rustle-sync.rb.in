@@ -1,0 +1,16 @@
+cask "rustle-sync" do
+  version "@VERSION@"
+  sha256 "@DMG_SHA256@"
+
+  url "https://github.com/zhongkechen/rustle-sync/releases/download/v#{version}/rustle-sync-#{version}-macos-arm64.dmg"
+  name "Rustle Sync"
+  desc "Peer-to-peer file synchronization menu bar app"
+  homepage "https://github.com/zhongkechen/rustle-sync"
+
+  depends_on arch: :arm64
+  depends_on macos: :big_sur
+
+  app "Rustle Sync.app"
+
+  uninstall quit: "io.github.zhongkechen.rustle-sync"
+end
