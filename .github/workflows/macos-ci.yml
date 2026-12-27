@@ -148,7 +148,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Build Swift targets for default CodeQL discovery
+      - name: Build Swift targets for CodeQL discovery
         run: swift build --scratch-path "$RUNNER_TEMP/swift-build"
       - name: Ensure OpenSSL 3 static libraries are installed
         shell: bash
