@@ -30,12 +30,23 @@ mounted=1
 app="$mount/Rustle Sync.app"
 plist="$app/Contents/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" == io.github.zhongkechen.rustle-sync ]]
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "$version" ]]
+actual_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+if [[ "$actual_version" != "$version" ]]; then
+    echo "Bundle version mismatch: expected $version, got $actual_version" >&2
+    exit 1
+fi
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" == 11.0 ]]
 [[ "$(lipo -archs "$app/Contents/MacOS/RustleSync")" == arm64 ]]
 [[ "$(lipo -archs "$app/Contents/MacOS/rustle-sync")" == arm64 ]]
-codesign --verify --deep --strict --verbose=2 "$app"
+if ! codesign --verify --deep --strict --verbose=2 "$app"; then
+    echo "App code signature verification failed" >&2
+    exit 1
+fi
 codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
 codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
 # Exercise the verified downloaded executable before Homebrew adds quarantine.
-[[ "$("$app/Contents/MacOS/rustle-sync" --version)" == "rustle-sync $version" ]]
+actual_cli_version="$("$app/Contents/MacOS/rustle-sync" --version)"
+if [[ "$actual_cli_version" != "rustle-sync $version" ]]; then
+    echo "CLI version mismatch: expected rustle-sync $version, got $actual_cli_version" >&2
+    exit 1
+fi
