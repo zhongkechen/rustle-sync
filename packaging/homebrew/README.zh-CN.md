@@ -59,6 +59,12 @@ python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
 压缩包。仅 Python 校验不足以确认 DMG 可信；第二个命令要求 Apple Silicon
 macOS。请将示例替换为已发布的实际稳定版本。
 
+稳定版流水线还会在可用的 launchd/systemd 用户服务管理器上测试实际
+formula 服务生命周期：安装不自动启动、启动、重启、停止、卸载重装，并验证
+临时共享、设备身份和修改后的配置仍保留。Cask 则会在保留 formula 的情况下
+安装、卸载、重装。若 CI runner 未提供可用的用户服务管理器，将明确提示跳过，
+仍需人工验收。测试仅限临时 CI runner，不能代替两版实际升级与交互式 Gatekeeper 验收。
+
 ## 真实平台剩余验收
 
 tap 已创建且符合条件的稳定版发布后，使用新账号和临时状态数据进行测试，

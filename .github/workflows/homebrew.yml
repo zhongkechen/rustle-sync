@@ -55,7 +55,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: offline
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -120,9 +120,18 @@ jobs:
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
           [[ -x "$app/Contents/MacOS/rustle-sync" ]]
           [[ "$("$cli" --version)" == "rustle-sync $version" ]]
+          # Exercise service lifecycle while the independent cask stays installed.
+          python3 packaging/homebrew/verify_formula_lifecycle.py
+          codesign --verify --deep --strict "$app"
           brew uninstall --cask rustle-ci/packaging/rustle-sync
           [[ ! -e "$app" ]]
           [[ "$("$cli" --version)" == "rustle-sync $version" ]]
+          brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
+          codesign --verify --deep --strict "$app"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
+          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
+          brew uninstall --cask rustle-ci/packaging/rustle-sync
+          [[ ! -e "$app" ]]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-homebrew-update
@@ -133,10 +142,13 @@ jobs:
   linux:
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stable-homebrew-update
@@ -154,6 +166,7 @@ jobs:
           brew audit --formula --online rustle-ci/packaging/rustle-sync-cli
           brew install --formula --build-from-source rustle-ci/packaging/rustle-sync-cli
           brew test rustle-ci/packaging/rustle-sync-cli
+          python3 packaging/homebrew/verify_formula_lifecycle.py
 
   propose:
     # Release-driven runs are read-only. A maintainer can later dispatch this

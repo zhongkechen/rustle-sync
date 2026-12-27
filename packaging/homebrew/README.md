@@ -40,6 +40,16 @@ verification remains mandatory. The macOS job also installs and uninstalls
 the cask alongside the formula, verifies the installed app's code seals and
 the independent formula CLI, without launching quarantined app code or
 changing Gatekeeper settings.
+The stable-release runner also tests the formula's actual service lifecycle
+where a per-user launchd/systemd manager is available: install without starting,
+start, restart, stop, uninstall/reinstall, and check that a disposable share,
+peer identity and edited configuration survive. The cask is installed,
+removed and reinstalled while keeping the formula usable. If a hosted runner
+has no usable service manager, the job emits an explicit warning; this
+acceptance remains manual. The fixture is restricted to disposable CI runners.
+It does not establish real two-release upgrades or interactive Gatekeeper
+approval; those still require the separate live tap acceptance below.
+
 No tap content is changed during these checks.
 
 After creating an appropriately initialized public tap, configure the
