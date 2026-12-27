@@ -19,6 +19,8 @@ const roster = process.env.RUSTLE_PEER_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_PEER_BROWSER_CASE) : null;
 const selective = process.env.RUSTLE_SELECTIVE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_SELECTIVE_BROWSER_CASE) : null;
+const selectiveMode = process.env.RUSTLE_SELECTIVE_MODE_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_SELECTIVE_MODE_BROWSER_CASE) : null;
 const fileTree = process.env.RUSTLE_FILE_TREE_BROWSER_CASE === "1";
 const addShare = process.env.RUSTLE_ADD_SHARE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_ADD_SHARE_BROWSER_CASE) : null;
@@ -26,7 +28,7 @@ const folderLink = process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE) : null;
 const apiKeyCase = process.env.RUSTLE_API_KEY_BROWSER_CASE || "";
 const authStatuses = [];
-const deadline = Date.now() + (advanced || roster || selective || fileTree || addShare || folderLink ? 75_000 : 45_000);
+const deadline = Date.now() + (advanced || roster || selective || selectiveMode || fileTree || addShare || folderLink ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
 const pageErrors = [];
@@ -355,6 +357,38 @@ async function selectiveImport() {
     }
 }
 
+async function selectiveModeWorkflow() {
+    for (const entry of selectiveMode) {
+        const english = !entry.enabled;
+        await until("language selector ready", "!!document.querySelector('#lang-select')");
+        await evaluate(`(() => {
+            const control = document.querySelector('#lang-select');
+            control.value = "${english ? "en" : "zh-CN"}";
+            control.dispatchEvent(new Event("change"));
+        })()`);
+        const name = JSON.stringify(entry.name);
+        const row = `[...document.querySelectorAll('.folder-name')].find(e => e.textContent === ${name})`;
+        await until("share listed", `!!${row}`);
+        await evaluate(`${row}.closest('.folder-row').querySelector('.folder-actions button:last-child').click()`);
+        const mode = "document.querySelector('#pref-selective')";
+        const ready = `document.querySelector('#detail-title').textContent === ${name} && ${mode} && !${mode}.disabled`;
+        await until("editable share mode", ready);
+        const initial = await evaluate(`${mode}.checked`);
+        if (initial === entry.enabled) throw new Error("Initial selective sync mode is incorrect");
+        await evaluate(`${mode}.click(); document.querySelector('#pref-priority').value = '2'; document.querySelector('#form-prefs').requestSubmit()`);
+        const expected = JSON.stringify(entry.enabled ? "选择性同步" : "Full sync");
+        const confirmed = `${ready} && ${mode}.checked === ${entry.enabled} && document.querySelector('#detail-sync-mode').textContent === ${expected}`;
+        await until("updated sync mode shown", confirmed);
+        await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+        const navigation = await call("Page.navigate", {url: url + "?mode=" + encodeURIComponent(entry.name)}, sessionId);
+        if (navigation.errorText) throw new Error(navigation.errorText);
+        await until("share listed after reload", `!!${row}`);
+        await evaluate(`${row}.closest('.folder-row').querySelector('.folder-actions button:last-child').click()`);
+        await until("updated sync mode restored after reload", confirmed);
+        await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+    }
+}
+
 async function folderLinkJoin() {
     const field = id => `document.getElementById(${JSON.stringify(id)})`;
     await until("join controls ready", `document.readyState === "complete" && !!${field("btn-add-folder")}`);
@@ -522,6 +556,7 @@ try {
         if (navigation.errorText) throw new Error(navigation.errorText);
         if (roster) await peerRosterWorkflow();
         if (selective) await selectiveImport();
+        if (selectiveMode) await selectiveModeWorkflow();
         if (folderLink) await folderLinkJoin();
         if (fileTree) await fileTreeWorkflow();
         if (addShare) await addShareWorkflow();
