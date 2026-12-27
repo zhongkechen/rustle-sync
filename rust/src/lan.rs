@@ -118,6 +118,18 @@ pub(crate) struct Lan {
     targets: Vec<(SocketAddr, Option<u32>)>,
 }
 
+// With SO_REUSEPORT, every unicast from a fixed address pair can go
+// back to our own receiver. Only the local fallback needs a fresh flow.
+// The announced TCP port is carried in the ping, independent of UDP.
+fn send_announcement(tx: &UdpSocket, data: &[u8], target: SocketAddr) -> io::Result<usize> {
+    if target.is_ipv6() && target.ip().is_loopback() {
+        if let Ok(local) = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
+            return local.send_to(data, target);
+        }
+    }
+    tx.send_to(data, target)
+}
+
 impl Lan {
     pub(crate) fn open(
         mode: u8,
@@ -255,7 +267,7 @@ impl Lan {
                             if let Some(index) = multicast_if {
                                 sockopt::set_ipv6_multicast_if(&self.tx, index)?;
                             }
-                            self.tx.send_to(&datagram, target)
+                            send_announcement(&self.tx, &datagram, target)
                         })();
                         if verbose && target.is_ipv6() && reported.insert((target, result.is_ok()))
                         {
@@ -334,4 +346,25 @@ fn announcement(ping: &Value, local: PeerId) -> Option<(PeerId, u16, &[Value])> 
         None => std::slice::from_ref(ping.get("share")?),
     };
     (shares.len() <= 39).then_some((remote, port, shares))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_announcement_does_not_reuse_the_discovery_port() -> io::Result<()> {
+        let sender = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))?;
+        let receiver = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))?;
+        receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut buf = [0; 16];
+        for _ in 0..2 {
+            send_announcement(&sender, b"fixture", receiver.local_addr()?)?;
+            let (n, from) = receiver.recv_from(&mut buf)?;
+            assert_eq!(&buf[..n], b"fixture");
+            assert_eq!(from.ip(), Ipv6Addr::LOCALHOST);
+            assert_ne!(from.port(), sender.local_addr()?.port());
+        }
+        Ok(())
+    }
 }
