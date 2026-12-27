@@ -416,7 +416,11 @@ Use `--logs /private/directory` to inspect local daemon logs.
 
 An adapter may implement `suite_context(options)` for suite-scoped resources or
 `after_approval(timeout)` for member-specific lifecycle actions before the
-shared role and file assertions. An optional `mark_case_failed()` hook lets catalog
+shared role and file assertions. The ACL persistence case checks the pending
+request after the owner restarts, then waits for the approved member to report
+write access before creating the file. The member hook may reconnect using
+existing state, so the case alone does not prove automatic reconnection.
+An optional `mark_case_failed()` hook lets catalog
 adapters retain local diagnostics during cleanup after a failed scenario.
 
 #### Advanced membership actions
