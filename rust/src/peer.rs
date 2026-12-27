@@ -929,6 +929,15 @@ impl Session {
             }
         };
         self.tunnel.message(id, &response)?;
+        // The responder in a one-shot outbound reconcile usually never
+        // reaches its own reconcile poll before the initiator disconnects,
+        // so serving state is its evidence of a completed sync exchange.
+        if matches!(
+            kind,
+            b"get_root" | b"get_nodes" | b"get_files" | b"get_files_next" | b"get_have_pieces"
+        ) {
+            self.folder.last_sync.store(now(), Ordering::Relaxed);
+        }
         Ok(true)
     }
 
@@ -945,7 +954,9 @@ impl Session {
         let priority = folder.preferences().transferpriority;
         let mut sorted = Vec::new();
         let mut remote_live = BTreeSet::new();
+        let mut entry_count = 0usize;
         for entry in entries {
+            entry_count += 1;
             let logical = folder.key.logical(entry.field("main")?)?;
             let path = read_path(logical.field("path")?)?;
             let kind = logical.num("type")?;
@@ -1110,6 +1121,9 @@ impl Session {
             }
         }
         folder.set_remote_live(None);
+        if entry_count > 0 {
+            folder.last_sync.store(now(), Ordering::Relaxed);
+        }
         Ok(())
     }
 

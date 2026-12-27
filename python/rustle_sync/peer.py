@@ -264,6 +264,13 @@ class PeerSession:
             raise EOFError("Folder settings changed")
         self.frame(*self.tunnel.read_frame(deadline=deadline, yield_heartbeat=yield_heartbeat))
 
+    def mark_last_sync(self):
+        # The responder in a one-shot outbound reconcile usually never
+        # reaches its own reconcile poll before the initiator disconnects,
+        # so serving state is its evidence of a completed sync exchange.
+        with self.folder.lock:
+            self.folder.last_sync = int(time.time())
+
     def apply_offers(self):
         while self.offers:
             verifier, entries = self.offers.pop()
@@ -410,6 +417,7 @@ class PeerSession:
             if self.advanced is not None:
                 root[b"acl_hash"] = self.advanced.acl[b"hash"]
             send(channel_id, root)
+            self.mark_last_sync()
         elif kind == b"get_acl_nodes" and self.advanced is not None:
             nodes = [{b"id": ident, b"hash": entry[b"hash"]}
                      for ident, entry in self.advanced.entries().items()]
@@ -452,6 +460,7 @@ class PeerSession:
                 nodes[key] = tree.node(path, offset, limit)
                 remaining -= len(nodes[key][b"children"])
             send(channel_id, {b"m": b"nodes", b"nodes": nodes})
+            self.mark_last_sync()
         elif kind in (b"get_files", b"get_files_next"):
             if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
                 raise EOFError("Advanced peer access was revoked")
@@ -465,6 +474,7 @@ class PeerSession:
             page = channel.files[channel.offset:channel.offset + FILE_PAGE]
             channel.offset += len(page)
             send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
+            self.mark_last_sync()
         elif kind == b"get_have_pieces":
             if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
                 raise EOFError("Advanced peer access was revoked")
@@ -476,6 +486,7 @@ class PeerSession:
             if bits and availability != message.get(b"prev_hash"):
                 response[b"bitlist"] = bits
             send(channel_id, response)
+            self.mark_last_sync()
         elif kind == b"state_notify":
             # A notification is only a scheduling hint, never authority.
             if not self.reconciling:
@@ -644,6 +655,9 @@ def apply_entries(folder, tunnel, verifier, entries):
     for _, target, mtime in sorted(dir_mtimes, key=lambda item: len(item[0]), reverse=True):
         if target.is_dir() and not target.is_symlink():
             apply_metadata(target, mtime=mtime, is_dir=True)
+    if entries:
+        with folder.lock:
+            folder.last_sync = int(time.time())
 
 
 def remote_tree(tunnel, channel, verifier, root, *, hash_fn=sha, digest_size=20, sign_raw=False,
