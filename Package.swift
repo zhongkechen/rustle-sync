@@ -3,7 +3,7 @@
 
 import PackageDescription
 
-// Gives default Swift CodeQL autobuild a project to discover. The macOS
+// Gives Swift CodeQL autobuild a project to discover. The macOS
 // distribution and bundling entry point remains packaging/macos/build-dmg.sh.
 let package = Package(
     name: "RustleSyncMacOSTools",
