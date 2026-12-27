@@ -2605,6 +2605,69 @@ pub(crate) struct DirTempFile {
     persisted: bool,
 }
 
+/// Publish a fully prepared entry without replacing any existing name.
+/// Exclusive rename works on filesystems without hard links (e.g. exFAT on
+/// implementations supporting RENAME_EXCL/RENAME_NOREPLACE). Older kernels
+/// or volumes may only support linkat. Never use a check-then-rename fallback.
+fn rename_file_noclobber(
+    source_dir: &impl std::os::fd::AsFd,
+    source: &OsStr,
+    target_dir: &impl std::os::fd::AsFd,
+    target: &OsStr,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    match unix::renameat_with(
+        source_dir,
+        source,
+        target_dir,
+        target,
+        unix::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(error)
+            if [
+                Errno::INVAL,
+                Errno::NOTSUP,
+                Errno::OPNOTSUPP,
+                Errno::NOSYS,
+                Errno::PERM,
+            ]
+            .contains(&error) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match unix::linkat(
+        source_dir,
+        source,
+        target_dir,
+        target,
+        unix::AtFlags::empty(),
+    ) {
+        Ok(()) => {
+            let _ = unix::unlinkat(source_dir, source, unix::AtFlags::empty());
+            Ok(())
+        }
+        Err(error)
+            if [
+                Errno::INVAL,
+                Errno::NOTSUP,
+                Errno::OPNOTSUPP,
+                Errno::NOSYS,
+                Errno::PERM,
+                Errno::MLINK,
+            ]
+            .contains(&error) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "destination volume cannot safely install a file without overwriting: {error}"
+                ),
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl DirTempFile {
     pub(crate) fn as_file(&self) -> &File {
         self.file.as_ref().expect("temporary file active")
@@ -2631,22 +2694,12 @@ impl DirTempFile {
         target: &[u8],
     ) -> std::result::Result<File, DirPersistError> {
         let target = OsStr::from_bytes(target);
-        match unix::linkat(
-            &self.dir,
-            &self.name,
-            &target_dir.0,
-            target,
-            unix::AtFlags::empty(),
-        ) {
+        match rename_file_noclobber(&self.dir, &self.name, &target_dir.0, target) {
             Ok(()) => {
-                let _ = unix::unlinkat(&self.dir, &self.name, unix::AtFlags::empty());
                 self.persisted = true;
                 Ok(self.file.take().expect("temporary file active"))
             }
-            Err(error) => Err(DirPersistError {
-                file: self,
-                error: io::Error::from(error),
-            }),
+            Err(error) => Err(DirPersistError { file: self, error }),
         }
     }
 }
@@ -2983,6 +3036,54 @@ pub(crate) fn display_path(path: RelativePath) -> String {
     OsString::from_vec(path.join(&b'/'))
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod noclobber_tests {
+    use super::*;
+
+    #[test]
+    fn no_clobber_keeps_concurrent_local_file_and_cleans_temporary() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
+        temporary.write_all(b"incoming")?;
+        temporary.as_file().sync_all()?;
+        fs::write(directory.path().join("target"), b"local edit")?;
+
+        let error = temporary.persist_noclobber(&parent, b"target").unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(directory.path().join("target"))?, b"local edit");
+        drop(error);
+        assert_eq!(parent.read_dir()?, vec![b"target".to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_staging_leaves_no_final_or_temporary_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        {
+            let mut temporary = parent.create_temp(".rustle-sync-")?;
+            temporary.write_all(b"partial")?;
+            assert!(!directory.path().join("target").exists());
+        }
+        assert!(parent.read_dir()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn no_clobber_publishes_complete_regular_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
+        temporary.write_all(b"incoming")?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&parent, b"target")?;
+        assert_eq!(fs::read(directory.path().join("target"))?, b"incoming");
+        assert_eq!(parent.read_dir()?, vec![b"target".to_vec()]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
