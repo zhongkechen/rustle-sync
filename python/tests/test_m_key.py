@@ -366,6 +366,58 @@ class FolderApiMasterRejectionTests(unittest.TestCase):
                 node.close()
                 store.close()
 
+    def test_legacy_getmasterfolder_matches_unlinked_shape(self):
+        import base64
+        from urllib.parse import urlencode
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "state")
+            node = Node(store, {
+                "device_name": "legacy-api",
+                "listening_address": "127.0.0.1",
+                "listening_port": 0,
+                "directory_root": str(root),
+                "folder_rescan_interval": 0.2,
+                "enable_utp": False,
+            })
+            node.start()
+            server = ManagementServer(("127.0.0.1", 0), node, {"login": "admin", "password": "pw"})
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            basic = "Basic " + base64.b64encode(b"admin:pw").decode("ascii")
+            try:
+                token_req = Request(base + "/gui/token.html", headers={"Authorization": basic})
+                with urlopen(token_req, timeout=5) as resp:
+                    cookie = resp.headers.get("Set-Cookie", "").split(";", 1)[0]
+                    raw_token = resp.read().decode()
+                token = raw_token.split("</div>", 1)[0].rsplit(">", 1)[-1]
+
+                def legacy(action, **params):
+                    query = urlencode({"token": token, "action": action, **params})
+                    req = Request(
+                        f"{base}/gui/?{query}",
+                        headers={"Authorization": basic, "Cookie": cookie},
+                    )
+                    with urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode())
+
+                self.assertEqual(legacy("getmasterfolder"), {"status": 200, "value": {"secret": ""}})
+                legacy("setmfsecret", username="LegacyTest", searchlan="false")
+                active = legacy("getmasterfolder")
+                self.assertEqual(active["status"], 200)
+                self.assertEqual(active["value"]["identity_name"], "LegacyTest")
+                self.assertEqual(active["value"]["status"], 2)
+                legacy("disconnectmf")
+                self.assertEqual(legacy("getmasterfolder"), {"status": 200, "value": {"secret": ""}})
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                node.close()
+                store.close()
+
 
 class LocalFolderLabelTests(unittest.TestCase):
     def test_local_folder_labels_are_safe_components(self):
