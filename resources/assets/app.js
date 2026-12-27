@@ -394,6 +394,9 @@
     state.activeFolderId = folderId;
     state.peerRequest = null;
     $("detail-sync-mode").textContent = "—";
+    $("pref-selective").disabled = true;
+    $("pref-selective").checked = false;
+    $("form-prefs").querySelector('button[type="submit"]').disabled = true;
     $("peers-list").replaceChildren();
     $("peers-error").classList.add("hidden");
     $("btn-remove-linked-folder").classList.add("hidden");
@@ -414,8 +417,7 @@
       }).catch(() => {});
       $("detail-title").textContent = detail.name || detail.id;
       $("detail-subtitle").textContent = detail.path || "(已断开)";
-      $("detail-sync-mode").textContent = !detail.path ? "已断开"
-        : detail.selectivesync ? "选择性同步" : "完整同步";
+      renderSyncMode(detail);
       $("key-type-label").textContent = KEY_LABELS[detail.type] || detail.type || "—";
       $("key-secret").textContent = detail.secret || "—";
       $("folder-link-options").classList.toggle("hidden",
@@ -444,6 +446,7 @@
       $("pref-override").checked = Boolean(prefs.override);
       $("pref-placeholders").checked = Boolean(prefs.placeholders);
       $("pref-priority").value = String(prefs.transferpriority ?? 0);
+      $("form-prefs").querySelector('button[type="submit"]').disabled = false;
 
       if (tab !== "keys") {
         await loadDetailTab(tab);
@@ -451,6 +454,13 @@
     } catch (err) {
       toast(`读取详情失败: ${err.message}`, true);
     }
+  }
+
+  function renderSyncMode(detail) {
+    $("detail-sync-mode").textContent = !detail.path ? "已断开"
+      : detail.selectivesync ? "选择性同步" : "完整同步";
+    $("pref-selective").checked = Boolean(detail.selectivesync);
+    $("pref-selective").disabled = !detail.path || detail.type === "F" || detail.type === "M";
   }
 
   function setDetailTab(tab) {
@@ -1691,9 +1701,13 @@
 
     $("form-prefs").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      if (!state.activeFolderId) return;
+      const fid = state.activeFolderId;
+      const detail = state.activeFolderDetail;
+      const submit = ev.currentTarget.querySelector('button[type="submit"]');
+      if (!fid || !detail || detail.id !== fid || submit.disabled) return;
+      submit.disabled = true;
       try {
-        await api("PATCH", `/api/v2/folders/${encodeURIComponent(state.activeFolderId)}/prefs`, {
+        const payload = {
           paused: $("pref-paused").checked,
           searchlan: $("pref-searchlan").checked,
           searchdht: $("pref-searchdht").checked,
@@ -1704,11 +1718,29 @@
           override: $("pref-override").checked,
           placeholders: $("pref-placeholders").checked,
           transferpriority: Number($("pref-priority").value),
-        });
+        };
+        const selective = $("pref-selective");
+        const route = `/api/v2/folders/${encodeURIComponent(fid)}`;
+        if (!selective.disabled && selective.checked !== Boolean(detail.selectivesync)) {
+          // Use the folder mode transition rather than just persisting a flag.
+          // Switching to selective mode must not evict downloaded content.
+          const updated = await api("PATCH", route, {
+            ...payload, synclevel: selective.checked ? 1 : 2, clear: false,
+          });
+          if (state.activeFolderId === fid) {
+            state.activeFolderDetail = updated;
+            renderSyncMode(updated);
+            if (state.activeDetailTab === "files") await loadDetailTab("files");
+          }
+        } else {
+          await api("PATCH", route + "/prefs", payload);
+        }
         toast("偏好设置已保存");
         await refreshAll();
       } catch (err) {
         toast(err.message, true);
+      } finally {
+        if (state.activeFolderId === fid) submit.disabled = false;
       }
     });
 
@@ -2079,6 +2111,7 @@
     "进度": "Progress",
     "选择性": "Selective",
     "选择性同步": "Selective sync",
+    "启用选择性同步会保留已下载的文件；关闭后将下载全部可用文件。": "Enabling selective sync keeps downloaded files; disabling it downloads all available files.",
     "通过密钥或链接加入": "Join with key or link",
     "采样中": "Sampling",
     "重扫": "Rescan",

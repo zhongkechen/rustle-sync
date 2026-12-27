@@ -206,6 +206,7 @@
             <h4>同步偏好</h4>
             <p class="small muted">同步模式：<strong id="detail-sync-mode" role="status">—</strong></p>
             <div class="checkbox-grid">
+              <label class="check"><input id="pref-selective" type="checkbox" disabled> 选择性同步</label>
               <label class="check"><input id="pref-paused" type="checkbox"> 暂停此共享</label>
               <label class="check"><input id="pref-searchlan" type="checkbox"> LAN 局域网发现</label>
               <label class="check"><input id="pref-searchdht" type="checkbox"> DHT 分布式发现</label>
@@ -216,6 +217,7 @@
               <label class="check"><input id="pref-placeholders" type="checkbox"> 显示 .rsls 占位符（仅影响占位文件）</label>
               <label class="check"><input id="pref-override" type="checkbox"> 只读端覆盖本地改动</label>
             </div>
+            <p class="small muted">启用选择性同步会保留已下载的文件；关闭后将下载全部可用文件。</p>
             <label class="field inline-field">
               <span>传输优先级</span>
               <select id="pref-priority" class="input compact">

@@ -2678,7 +2678,7 @@ fn folder_request(
                 && replacement.prefs.selective
                 && !replacement.disconnected
                 && old.root == replacement.path
-                && body["clear"] == false
+                && body["clear"] != true
         }) {
             old.seed_selection_from_observations(&replacement.prefs)?;
         }
