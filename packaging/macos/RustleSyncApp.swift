@@ -340,6 +340,50 @@ private struct MenuFolder: Decodable {
     }
 }
 
+private func matchingShare(
+    for placeholderURL: URL,
+    in folders: [MenuFolder]
+) -> (folder: MenuFolder, relativePath: String)? {
+    guard placeholderURL.isFileURL,
+          placeholderURL.pathExtension.lowercased() == "rsls" else {
+        return nil
+    }
+    let resolvedFile = placeholderURL.standardizedFileURL.resolvingSymlinksInPath().path
+    var bestMatch: (folder: MenuFolder, rootLength: Int, relativePath: String)?
+    for folder in folders {
+        guard let rawPath = folder.path, rawPath.hasPrefix("/") else { continue }
+        let resolvedRoot = URL(fileURLWithPath: rawPath, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+        let prefix = resolvedRoot == "/" ? "/" : resolvedRoot + "/"
+        guard resolvedFile.hasPrefix(prefix) else { continue }
+        let relativeWithExt = String(resolvedFile.dropFirst(prefix.count))
+        guard !relativeWithExt.isEmpty else { continue }
+        let relative = String(relativeWithExt.dropLast(5)) // strip ".rsls"
+        guard !relative.isEmpty else { continue }
+        if bestMatch == nil || resolvedRoot.count > bestMatch!.rootLength {
+            bestMatch = (folder, resolvedRoot.count, relative)
+        }
+    }
+    return bestMatch.map { ($0.folder, $0.relativePath) }
+}
+
+private func placeholderWebUIURL(
+    baseURL: URL,
+    match: (folder: MenuFolder, relativePath: String)?
+) -> URL {
+    guard let match, var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+        return baseURL
+    }
+    var fragment = "folder=\(match.folder.id)"
+    if let encodedPath = match.relativePath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+        fragment += "&file=\(encodedPath)"
+    }
+    components.fragment = fragment
+    return components.url ?? baseURL
+}
+
 private struct MenuFolders: Decodable {
     let folders: [MenuFolder]
     let disconnectedfolders: [MenuFolder]
@@ -731,6 +775,7 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private var menuMutating = false
     private var menuTracking = false
     private var menuShareRefreshPending = false
+    private var pendingPlaceholderURLs: [URL] = []
     private var daemon: Process?
     private var daemonStartDate: Date?
     private var daemonPipe: Pipe?
@@ -850,6 +895,41 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openWebUI()
         return false
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let placeholders = urls.filter {
+            $0.isFileURL && $0.pathExtension.lowercased() == "rsls"
+        }
+        guard !placeholders.isEmpty else { return }
+        if let snapshot = menuSnapshot {
+            openPlaceholders(placeholders, snapshot: snapshot)
+        } else {
+            pendingPlaceholderURLs.append(contentsOf: placeholders)
+            if daemon == nil || daemon?.isRunning == false {
+                startDaemon(openBrowserOnReady: false)
+            }
+        }
+    }
+
+    private func openPlaceholders(_ urls: [URL], snapshot: MenuSnapshot) {
+        guard !suppressBrowser else { return }
+        let baseURL = (activeEndpoint ?? managementEndpoint()).url
+        for url in urls {
+            let match = matchingShare(for: url, in: snapshot.folders.folders)
+            NSWorkspace.shared.open(placeholderWebUIURL(baseURL: baseURL, match: match))
+        }
+    }
+
+    private func drainPendingPlaceholders(snapshot: MenuSnapshot?) {
+        guard !pendingPlaceholderURLs.isEmpty else { return }
+        let urls = pendingPlaceholderURLs
+        pendingPlaceholderURLs.removeAll()
+        if let snapshot {
+            openPlaceholders(urls, snapshot: snapshot)
+        } else if !suppressBrowser {
+            NSWorkspace.shared.open((activeEndpoint ?? managementEndpoint()).url)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1273,6 +1353,7 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             let previous = menuSnapshot
             menuSnapshot = snapshot
             renderMenuSnapshot(snapshot, previous: previous)
+            drainPendingPlaceholders(snapshot: snapshot)
         case .failure(let error):
             menuSnapshot = nil
             menuShareRefreshPending = false
@@ -1281,6 +1362,7 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             let title = auth ? "Authentication required" : "Management unavailable"
             updateStatus("Rustle Sync: \(title)", symbol: auth ? "lock.circle" : "exclamationmark.triangle")
             writeMenuSmokeStatus(title)
+            drainPendingPlaceholders(snapshot: nil)
         }
     }
 
@@ -1658,6 +1740,32 @@ private func runLauncherChecks() throws {
     ensureDefaultConfigFile(at: defaultConfigURL) { Data("// overwrite\n".utf8) }
     let preservedConfig = try Data(contentsOf: defaultConfigURL)
     precondition(preservedConfig == Data("// sample\n{}\n".utf8))
+
+    let rootShare = checkTemp.appendingPathComponent("share-root", isDirectory: true)
+    let nestedShare = rootShare.appendingPathComponent("subshare", isDirectory: true)
+    try FileManager.default.createDirectory(at: nestedShare, withIntermediateDirectories: true)
+    let rootFolderJSON = Data("""
+    {"id":"root-id","name":"Root","path":"\(rootShare.path)","secrettype":"rw","paused":false,"onlinepeerscount":0,"lastsync":0,"error":0}
+    """.utf8)
+    let nestedFolderJSON = Data("""
+    {"id":"nested-id","name":"Nested","path":"\(nestedShare.path)","secrettype":"rw","paused":false,"onlinepeerscount":0,"lastsync":0,"error":0}
+    """.utf8)
+    let rootFolder = try JSONDecoder().decode(MenuFolder.self, from: rootFolderJSON)
+    let nestedFolder = try JSONDecoder().decode(MenuFolder.self, from: nestedFolderJSON)
+    let topPlaceholder = rootShare.appendingPathComponent("reports/budget.pdf.rsls")
+    let topMatch = matchingShare(for: topPlaceholder, in: [rootFolder, nestedFolder])
+    precondition(topMatch?.folder.id == "root-id")
+    precondition(topMatch?.relativePath == "reports/budget.pdf")
+    let nestedPlaceholder = nestedShare.appendingPathComponent("notes.txt.rsls")
+    let nestedMatch = matchingShare(for: nestedPlaceholder, in: [rootFolder, nestedFolder])
+    precondition(nestedMatch?.folder.id == "nested-id")
+    precondition(nestedMatch?.relativePath == "notes.txt")
+    precondition(matchingShare(for: rootShare.appendingPathComponent("plain.txt"), in: [rootFolder]) == nil)
+    precondition(matchingShare(for: checkTemp.appendingPathComponent("outside.rsls"), in: [rootFolder]) == nil)
+    let placeholderURL = placeholderWebUIURL(baseURL: URL(string: "http://127.0.0.1:8888/gui/")!, match: topMatch)
+    precondition(placeholderURL.absoluteString == "http://127.0.0.1:8888/gui/#folder=root-id&file=reports/budget.pdf")
+    let unmatchedURL = placeholderWebUIURL(baseURL: URL(string: "http://127.0.0.1:8888/gui/")!, match: nil)
+    precondition(unmatchedURL.absoluteString == "http://127.0.0.1:8888/gui/")
 }
 
 private func runLiveMenuChecks(configURL: URL, statusURL: URL) throws {
