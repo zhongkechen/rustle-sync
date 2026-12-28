@@ -13,10 +13,11 @@ from tempfile import TemporaryDirectory
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .codec import decode, sha
-from .encrypted import crypt_piece_slice, decrypt_epart, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash
+from .encrypted import ciphertext_stream_path, crypt_piece_slice, decrypt_epart, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash
 from .filesystem import link_destination, open_source, safe_path, safe_share_symlink, safe_symlink_target
 from .protocol import MAX_RECORD, StandardKey
 from .tree import is_sync_path
+from .streams import MAX_XATTR, write_xattr
 
 
 def _read_database(path):
@@ -209,11 +210,12 @@ def _plaintext(src, logical, info, enc_key):
         raise ValueError("Encrypted file grew during recovery")
 
 
-def _export(entries, key, replica, stage):
+def _export(entries, key, replica, stage, *, restore_xattrs=True):
     count = 0
     skipped_attrs = 0
     directories = []
     links = []
+    attributes = []
     seen = set()
     for wire, logical, info in entries:
         safe_path(wire)
@@ -224,7 +226,14 @@ def _export(entries, key, replica, stage):
         target = stage.joinpath(*(os.fsdecode(part) for part in path))
         kind = logical[b"type"]
         if kind == 5:
-            skipped_attrs += 1
+            if restore_xattrs:
+                if len(path) < 2 or not 0 < logical.get(b"size", 0) <= MAX_XATTR:
+                    raise ValueError("Invalid encrypted stream entry")
+                # The parent may occur later in a database iteration. Verify and
+                # install its attributes only after all regular files exist.
+                attributes.append((wire, path, logical, info))
+            else:
+                skipped_attrs += 1
             continue
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if kind == 2:
@@ -246,6 +255,14 @@ def _export(entries, key, replica, stage):
             count += 1
         else:
             raise ValueError("Unsupported decrypted entry")
+    for wire, path, logical, info in attributes:
+        parent = stage.joinpath(*(os.fsdecode(part) for part in path[:-1]))
+        if not parent.is_file() or parent.is_symlink():
+            raise ValueError("Missing regular parent for restored extended attribute")
+        with open_source(replica, ciphertext_stream_path(wire)) as src:
+            value = b"".join(_plaintext(src, logical, info, key.enc_key))
+        if not write_xattr(parent, path[-1], value):
+            skipped_attrs += 1
     for _, target, link in links:
         target.symlink_to(os.fsdecode(link))
     for path, _, link in links:
@@ -285,7 +302,8 @@ def decrypt_replica(secret, database, encrypted_folder, output, *, public_key=No
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError("Output directory must be new or empty")
     with closing(_read_database(database)) as db:
-        if _has_table(db, "folders") and _has_table(db, "files"):
+        restore_xattrs = _has_table(db, "folders") and _has_table(db, "files")
+        if restore_xattrs:
             entries = _rustle_entries(db, key, replica, public)
         elif _has_table(db, "meta"):
             entries = _reference_entries(db, database, key, replica, public)
@@ -295,7 +313,7 @@ def decrypt_replica(secret, database, encrypted_folder, output, *, public_key=No
             stage = Path(scratch) / "data"
             stage.mkdir(mode=0o700)
             with closing(entries):
-                report = _export(entries, key, replica, stage)
+                report = _export(entries, key, replica, stage, restore_xattrs=restore_xattrs)
             if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
                 raise ValueError("Output directory changed during recovery")
             stage.rename(output)

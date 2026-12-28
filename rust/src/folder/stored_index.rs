@@ -62,11 +62,16 @@ impl StoredIndex {
             );
             let logical = key.logical(entry.field("main")?)?;
             let kind = logical.num("type")?;
-            let disk_path = crate::crypto::read_path(logical.field("path")?)?;
+            let ciphertext_stream = kind == 5 && key.kind == b'F';
+            let disk_path = if ciphertext_stream {
+                crate::crypto::ciphertext_stream_path(&path)
+            } else {
+                crate::crypto::read_path(logical.field("path")?)?
+            };
             let stamp = row
                 .stamp
                 .as_deref()
-                .filter(|_| kind != 5)
+                .filter(|_| kind != 5 || ciphertext_stream)
                 .map(|raw| -> Result<_> {
                     if kind == 2 || kind == 3 {
                         let value = decode(raw)?;
@@ -110,7 +115,7 @@ impl StoredIndex {
                     })
                 })
                 .transpose()?;
-            let attribute_stamp = if kind == 5 {
+            let attribute_stamp = if kind == 5 && !ciphertext_stream {
                 row.stamp
                     .as_deref()
                     .map(|raw| -> Result<_> {

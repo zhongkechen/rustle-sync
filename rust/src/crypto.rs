@@ -254,6 +254,17 @@ impl ShareKey {
     }
 }
 
+/// Opaque sidecar for a signed type-5 wire path on an F replica. The
+/// attribute's parent is a regular file, so the wire path cannot be used
+/// as a filesystem path. Hash only the already encrypted path.
+pub(crate) fn ciphertext_stream_path(path: &RelativePath) -> RelativePath {
+    vec![
+        b".sync".to_vec(),
+        b"EncryptedStreams".to_vec(),
+        hex::encode(<Sha256 as DigestV10>::digest(encode(&path_value(path)))).into_bytes(),
+    ]
+}
+
 pub(crate) fn path_value(path: &RelativePath) -> Value {
     Value::List(path.iter().map(bytes).collect())
 }
