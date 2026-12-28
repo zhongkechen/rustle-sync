@@ -826,14 +826,16 @@ class Node:
             if not matching:
                 return
             now = time.monotonic()
-            filtered = [addr for addr in dict.fromkeys(addresses) if not self._is_self_endpoint(addr, now)]
-            if not filtered:
-                return
         for folder in matching:
             should_rescan = False
             with self.lock:
                 peers = self._dht_candidates(folder.config.id, now)
                 self.dht_peers[folder.config.id] = peers
+                # The Tracker may identify a self endpoint between matching
+                # the share and acquiring the lock to update its candidates.
+                # Filter and insert in the same critical section.
+                filtered = [addr for addr in dict.fromkeys(addresses)
+                            if not self._is_self_endpoint(addr, now)]
                 for addr in filtered:
                     prev = peers.get(addr, 0.0)
                     if len(peers) < 256 or addr in peers:
@@ -844,6 +846,9 @@ class Node:
                 should_rescan = True
             if self.utp is not None and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols:
                 for addr in filtered:
+                    with self.lock:
+                        if self._is_self_endpoint(addr):
+                            continue
                     with suppress(ValueError):
                         u_host, u_port = parse_host_port(addr)
                         self.utp.punch(u_host, u_port)
@@ -1453,6 +1458,14 @@ class Node:
                 previous = folder.peers.get(host, {})
                 revision = folder.sync_revision
             try:
+                # The worker may have snapshotted this address before a
+                # Tracker observation pruned it. Recheck at the dial boundary
+                # without holding the node lock across blocking network I/O.
+                if host in dht_only:
+                    with self.lock:
+                        if self._is_self_endpoint(host):
+                            return False, "", None
+
                 def mark_tcp_authenticated(peer_id, endpoint=host):
                     with folder.lock:
                         folder.set_peer_endpoint(endpoint, {
@@ -1594,6 +1607,12 @@ class Node:
                     continue
                 try:
                     u_host, u_port = parse_host_port(target)
+                    # The uTP candidate list and retry checks also predate
+                    # late self-address observations.
+                    if target in dht_only and target not in utp_owner:
+                        with self.lock:
+                            if self._is_self_endpoint(target):
+                                continue
                     utp_sock = self.utp.connect(u_host, u_port, timeout=3.0)
                     try:
                         u_addr = ip_address(u_host.split("%", 1)[0])

@@ -1091,6 +1091,18 @@ impl Folder {
         self.set_remote_live(None);
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
+            if self.key.kind == b'F' {
+                // Recover warnings from the signed index even when the
+                // writer is unavailable after restart.
+                let volume = self.volume();
+                for (wire, record) in &index.entries {
+                    if record.entry.field("main")?.num("state")? == 1 {
+                        if let Some(message) = volume.encrypted_name_error(wire) {
+                            self.remember_conflict(wire.clone(), message);
+                        }
+                    }
+                }
+            }
             return self.reconcile_scan_markers(&index);
         }
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
@@ -1441,7 +1453,13 @@ impl Folder {
                 continue;
             }
             let disk_path = read_path(logical.field("path")?)?;
-            let is_attribute = logical.num("type")? == 5;
+            let ciphertext_stream = logical.num("type")? == 5 && self.key.kind == b'F';
+            let is_attribute = logical.num("type")? == 5 && !ciphertext_stream;
+            let observed_path = if ciphertext_stream {
+                crate::crypto::ciphertext_stream_path(path)
+            } else {
+                disk_path.clone()
+            };
             if !rules.excludes(&disk_path)
                 && (!is_attribute
                     || streams.includes(disk_path.last().context("attribute name is missing")?))
@@ -1457,14 +1475,14 @@ impl Folder {
                     entry.put("have", int(0));
                 } else if !self.key.can_write() && entry.number_or("have", 0)? > 0 {
                     let actual = self
-                        .parent(&disk_path, false)
+                        .parent(&observed_path, false)
                         .and_then(|(parent, name)| {
                             parent.status(name)?.as_ref().map_or(Ok(false), |status| {
                                 self.matches_observation(item, &parent, name, status)
                             })
                         })
                         .unwrap_or(false);
-                    ro_checked.push((path.clone(), disk_path.clone(), actual));
+                    ro_checked.push((path.clone(), observed_path, actual));
                     if !actual {
                         entry.put("have", int(0));
                     }
@@ -1545,9 +1563,14 @@ impl Folder {
         };
         let logical = self.key.logical(record.entry.field("main")?)?;
         let path = read_path(logical.field("path")?)?;
-        if logical.num("type")? == 5 {
-            return self.attribute_upload(&path, record);
-        }
+        let path = if logical.num("type")? == 5 {
+            if self.key.kind != b'F' {
+                return self.attribute_upload(&path, record);
+            }
+            crate::crypto::ciphertext_stream_path(&path)
+        } else {
+            path
+        };
         let expected = record.stamp.context("file version is unavailable")?;
         let (parent, name) = self.parent(&path, false)?;
         let file = parent.open_file(name)?;
@@ -1635,7 +1658,12 @@ impl Folder {
         let logical = self.key.logical(main)?;
         let disk_path = read_path(logical.field("path")?)?;
         let volume = self.volume();
-        let unrepresentable = volume.unrepresentable_path(&disk_path);
+        let length_error = if self.key.kind == b'F' {
+            volume.encrypted_name_error(&disk_path)
+        } else {
+            None
+        };
+        let unrepresentable = length_error.is_some() || volume.unrepresentable_path(&disk_path);
         if !self.running()
             || !self.visible_on_volume(&disk_path)
             || logical.num("type")? == 5
@@ -1681,8 +1709,9 @@ impl Folder {
             }
         }
         if unrepresentable {
-            let conflict =
-                (logical.num("state")? == 1).then(|| volume::unrepresentable_message(&disk_path));
+            let conflict = (logical.num("state")? == 1).then(|| {
+                length_error.unwrap_or_else(|| volume::unrepresentable_message(&disk_path))
+            });
             return Ok(Some(ApplyPlan {
                 wire_path,
                 disk_path,
@@ -1848,6 +1877,9 @@ impl Folder {
                 .logical(record.entry.field("main")?)?
                 .field("path")?,
         )?;
+        if self.key.kind == b'F' && self.volume().encrypted_name_error(&disk).is_some() {
+            return Ok(false);
+        }
         let (parent, name) = self.parent(&disk, false)?;
         parent.status(name)?.as_ref().map_or(Ok(false), |status| {
             self.matches_observation(record, &parent, name, status)
@@ -2080,6 +2112,7 @@ impl Folder {
         for path in affected {
             // The file is absent and its signed record is now a tombstone.
             // Only its owned placeholder needs to be removed.
+            self.clear_conflict(&path);
             self.remove_deleted_placeholder(&path);
         }
         Ok(consumed)
@@ -2164,7 +2197,14 @@ impl Folder {
             self.record(index, plan, None, None)?;
             return Ok(true);
         }
-        if deleted && self.volume().unrepresentable_path(&plan.disk_path) {
+        if deleted
+            && (self.volume().unrepresentable_path(&plan.disk_path)
+                || self.key.kind == b'F'
+                    && self
+                        .volume()
+                        .encrypted_name_error(&plan.disk_path)
+                        .is_some())
+        {
             self.clear_conflict(&plan.disk_path);
             self.record(index, plan, None, None)?;
             return Ok(true);
@@ -3952,6 +3992,7 @@ mod volume_name_tests {
             case_insensitive: true,
             unicode_normalizing: false,
             utf8_only: false,
+            name_max: None,
         };
         let key = ShareKey::generate(Some(2), None)?;
         let key_text = key.text.clone();
@@ -4015,6 +4056,7 @@ mod volume_name_tests {
             case_insensitive: true,
             unicode_normalizing: false,
             utf8_only: false,
+            name_max: None,
         });
         fs::write(root.join("README.md"), b"destination")?;
         folder.scan()?;
@@ -4049,6 +4091,7 @@ mod volume_name_tests {
             case_insensitive: true,
             unicode_normalizing: true,
             utf8_only: false,
+            name_max: None,
         });
         let local: String = "café.txt".nfc().collect();
         let remote: String = "café.txt".nfd().collect();
@@ -4083,6 +4126,7 @@ mod volume_name_tests {
             case_insensitive: true,
             unicode_normalizing: false,
             utf8_only: false,
+            name_max: None,
         });
         fs::create_dir(root.join(".sync"))?;
         fs::write(root.join(".sync").join("ID"), b"keep-metadata")?;
@@ -4114,6 +4158,94 @@ mod volume_name_tests {
     }
 
     #[test]
+    fn oversized_f_replica_paths_preserve_signed_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let storage = temp.path().join("index");
+        let writer = ShareKey::generate(Some(3), Some(true))?;
+        let replica_key = writer.cipher_key().unwrap();
+        let volume = VolumeBehavior {
+            name_max: Some(255),
+            ..VolumeBehavior::default()
+        };
+        let open = || -> Result<Folder> {
+            Ok(Folder::new(
+                root.clone(),
+                ShareKey::parse(&replica_key)?,
+                storage.clone(),
+                [2; 20],
+                false,
+                Preferences::default(),
+            )?
+            .with_volume_behavior(volume))
+        };
+        let folder = open()?;
+        folder.remember_public(writer.signer.as_ref().unwrap().verifying_key().as_bytes())?;
+        let accepted = vec![b'a'; 143];
+        let rejected = vec![b'b'; 144];
+        let accepted_entry = signed_file(&writer, &[&accepted], 0, 0)?;
+        let rejected_entry = signed_file(&writer, &[&rejected], 10, 1)?;
+        let accepted_wire = writer.wire_path(&vec![accepted]);
+        let rejected_wire = writer.wire_path(&vec![rejected.clone()]);
+        assert_eq!(accepted_wire[0].len(), 244);
+        assert_eq!(rejected_wire[0].len(), 269);
+        let child = "界".repeat(48).into_bytes();
+        let nested_wire = writer.wire_path(&vec![b"nested".to_vec(), child]);
+        assert_eq!(nested_wire[1].len(), 256);
+        assert!(volume
+            .encrypted_name_error(&nested_wire)
+            .unwrap()
+            .contains("component 2"));
+
+        assert!(folder.begin(&rejected_entry)?.is_none());
+        assert!(folder
+            .name_conflict_message()
+            .unwrap()
+            .contains("NAME_MAX=255"));
+        assert!(folder.begin(&rejected_entry)?.is_none());
+        assert_eq!(
+            folder.tree()?.entries[&rejected_wire].number_or("have", 0)?,
+            0
+        );
+        folder.apply_without_data(&accepted_entry)?;
+        assert!(root.join(OsStr::from_bytes(&accepted_wire[0])).is_file());
+        assert!(!folder.materialized(&rejected_wire, rejected_entry.data("sig")?)?);
+        drop(folder);
+        let restarted = open()?;
+        restarted.scan()?;
+        assert!(restarted
+            .name_conflict_message()
+            .unwrap()
+            .contains("NAME_MAX=255"));
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&rejected_wire]
+                .entry
+                .data("sig")?,
+            rejected_entry.data("sig")?
+        );
+        let deleted = writer.sign(dict([
+            ("owner", bytes([1; 20])),
+            ("path", path_value(&vec![rejected])),
+            ("time", int(20)),
+            ("otime", int(2)),
+            ("type", int(1)),
+            ("state", int(2)),
+            ("size", int(0)),
+        ]))?;
+        restarted.apply_without_data(&deleted)?;
+        assert!(restarted.name_conflict_message().is_none());
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&rejected_wire]
+                .entry
+                .field("main")?
+                .num("state")?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unrepresentable_non_utf8_path_is_isolated_on_utf8_only_volume() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("share");
@@ -4124,6 +4256,7 @@ mod volume_name_tests {
             case_insensitive: false,
             unicode_normalizing: false,
             utf8_only: true,
+            name_max: None,
         };
         let folder = Folder::new(
             root.clone(),
@@ -4226,6 +4359,7 @@ mod volume_name_tests {
             case_insensitive: true,
             unicode_normalizing: false,
             utf8_only: false,
+            name_max: None,
         });
         fs::write(root.join("foo.txt"), b"rename-payload")?;
         folder.scan()?;

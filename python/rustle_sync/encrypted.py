@@ -3,6 +3,7 @@
 """Cryptographic primitives and manifest/content helpers for D/E/F encrypted shares."""
 
 import base64
+from hashlib import sha256
 import struct
 from secrets import compare_digest
 
@@ -333,6 +334,15 @@ def decrypt_epart(epart: bytes, entry_time: int, enc_key: bytes) -> dict:
     if not isinstance(inner, dict):
         raise ValueError("Expected bencode dictionary inside epart")
     return inner
+
+
+def ciphertext_stream_path(wire_path):
+    """Opaque storage location for a type-5 payload on a ciphertext-only F peer.
+
+    A wire attribute path is a child of a regular file, so it cannot be
+    materialized at the wire path itself. Hash only the already encrypted path.
+    """
+    return (b".sync", b"EncryptedStreams", sha256(encode(list(wire_path))).hexdigest().encode("ascii"))
 
 
 def encrypt_manifest_main(plain_main: dict, enc_key: bytes) -> dict:

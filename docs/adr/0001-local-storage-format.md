@@ -76,6 +76,7 @@ With separate files, writers must order payload and metadata updates carefully.
   .sync/<path-hash>.!sync
   .sync/Archive/
   .sync/Recovery/
+  .sync/EncryptedStreams/<path-hash>
 ```
 
 `daemon.lock` is the process lock. `volume.key` unlocks the database with
@@ -459,7 +460,7 @@ A fingerprint is a bencoded list used to detect local changes.
 | Regular file | `[device, inode, size, mtime_ns, ctime_ns]` |
 | Directory | `[device, inode, mode]` |
 | Symlink | `[device, inode, target_bytes]` |
-| Extended attribute | Uses `[b"xattr", device, inode, SHA-1(value)]` |
+| Extended attribute | Uses `[b"xattr", device, inode, SHA-1(value)]`; an F replica ciphertext stream uses the regular file fingerprint. |
 
 Device, inode and size are nonnegative integers. Both times are signed
 nanoseconds since the Unix epoch. A missing or changed fingerprint calls
@@ -565,6 +566,21 @@ in the index and the backing files under their wire ciphertext names.
 Reopen them in place. Never reconstruct a missing version by scanning the
 payloads as plaintext. A D or E key can restore data from the F index and
 payloads. An F key alone cannot decrypt them.
+
+A type-5 wire path names an attribute beneath a regular file, so it cannot
+be stored directly at that path. An F replica stores the verified ciphertext
+attribute value as a regular file under `.sync/EncryptedStreams/<path-hash>`.
+The lowercase 64-character hexadecimal name is SHA-256 of the canonical
+bencoded list of already encrypted wire path components. Keep the original
+signed path and piece metadata in the index, with the regular file
+fingerprint of this ciphertext stream. A verified update atomically replaces
+the ciphertext value; a signed tombstone removes the sidecar but retains its
+index record. Never store plaintext attribute names or values on the F peer.
+D/E offline recovery verifies both ciphertext and plaintext pieces, then
+sets attributes on restored regular files. Unsupported output filesystems
+report skipped attributes. Existing F replicas must resynchronize with an
+authorized source that still holds the attributes to recover data omitted by
+older versions.
 
 In a mixed volume, select the credential parser by `format` and check the
 service flag and associated record. An advanced registration

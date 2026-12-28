@@ -1,0 +1,52 @@
+name: "CodeQL Swift"
+
+on:
+  push:
+    branches: [ "master" ]
+    paths:
+      - 'Package.swift'
+      - 'packaging/macos/**'
+      - '.github/workflows/codeql-swift.yml'
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - 'Package.swift'
+      - 'packaging/macos/**'
+      - '.github/workflows/codeql-swift.yml'
+  schedule:
+    - cron: '42 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (swift)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write
+      packages: read
+      contents: read
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        languages: swift
+        build-mode: autobuild
+
+    - name: Perform CodeQL Analysis
+      uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        category: "/language:swift"
