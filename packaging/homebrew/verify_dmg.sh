@@ -58,7 +58,10 @@ if [[ "$(lipo -archs "$app/Contents/MacOS/rustle-sync")" != arm64 ]]; then
     echo "rustle-sync is not arm64" >&2
     exit 1
 fi
-codesign --verify --deep --strict --verbose=2 "$app"
+if ! codesign --verify --deep --strict --verbose=2 "$app"; then
+    echo "App code signature verification failed" >&2
+    exit 1
+fi
 codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
 codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
 # Exercise the verified downloaded executable before Homebrew adds quarantine.
