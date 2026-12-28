@@ -489,7 +489,7 @@ impl Node {
             .retain(|(_, peer, addr, _), _| !(peer.is_none() && *addr == address));
     }
 
-    fn is_self_endpoint(&self, address: SocketAddr, now: Instant) -> bool {
+    pub(super) fn is_self_endpoint(&self, address: SocketAddr, now: Instant) -> bool {
         if self.self_endpoints.lock().unwrap().contains(address, now) {
             return true;
         }
@@ -529,6 +529,10 @@ impl Node {
         }
         let state = self.registered.lock().unwrap();
         let mut peers = self.discovered_peers.lock().unwrap();
+        // A late external observation can race with the first filter.
+        if self.is_self_endpoint(address, Instant::now()) {
+            return;
+        }
         for (id, folder) in &state.folders {
             if state.persisted.folders[id].prefs.searchdht && folder.key.share[..20] == hash {
                 Observation::observe(
@@ -614,6 +618,7 @@ impl Node {
                 utp_only: *utp,
                 tracker_seen: peer.map(|_| observation.first_seen),
                 standard_lan: false,
+                dht_only: peer.is_none(),
             });
         }
         contacts

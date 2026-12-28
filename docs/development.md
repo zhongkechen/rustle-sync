@@ -22,7 +22,7 @@ bash packaging/macos/build-dmg.sh
 
 The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [Quick Start](../README.md#installation).
 
-Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
+Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds under [`packaging/containers/`](../packaging/containers/) copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
 | Area | Source |
 | --- | --- |
@@ -99,6 +99,15 @@ The selective availability probe also uses the configured assisting peer.
 Install `./python` for these protocol fixtures even when testing the Rust target.
 Fixture failures fail the selected case and are not filtered.
 
+The offline split-index recovery cases also use an isolated Python subprocess
+to generate a synthetic signed D/E/F replica and key files. They run
+`decrypt` with the selected target CLI, never initialize a network peer,
+and check successful recovery, key and corruption rejection, and unchanged
+inputs. Select them with `--profile v2 --feature encrypted-replicas --case '*split_index*'`
+and inspect the ordinary JSON report or CI Summary. They test an index format
+contract, not interoperability with a running Resilio client or an actual
+Resilio snapshot.
+
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
 
@@ -154,8 +163,12 @@ requires an authenticated online IPv6 TCP peer and exact file bytes, and
 excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
 discovery binds `::1`, so an IPv4 announcement cannot supply the peer
 address. Both backends attempt group multicast and, on explicitly selected
-loopback only, unicast to `::1` even when a multicast send succeeds. A
-successful send does not prove group delivery, and reused unicast sockets
+loopback only, unicast to `::1` even when a multicast send succeeds.
+Each loopback unicast tries a fresh UDP source port so that repeated
+announcements can reach different listeners sharing the discovery port.
+If binding fails, it uses the existing socket. The ping still advertises
+the same TCP port. A successful send does not prove group delivery,
+and reused unicast sockets
 may deliver to only one listener; either peer can initiate the
 authenticated bidirectional session. Verbose logs report the multicast
 join or send result separately from the loopback unicast fallback, without
@@ -412,7 +425,11 @@ Use `--logs /private/directory` to inspect local daemon logs.
 
 An adapter may implement `suite_context(options)` for suite-scoped resources or
 `after_approval(timeout)` for member-specific lifecycle actions before the
-shared role and file assertions. An optional `mark_case_failed()` hook lets catalog
+shared role and file assertions. The ACL persistence case checks the pending
+request after the owner restarts, then waits for the approved member to report
+write access before creating the file. The member hook may reconnect using
+existing state, so the case alone does not prove automatic reconnection.
+An optional `mark_case_failed()` hook lets catalog
 adapters retain local diagnostics during cleanup after a failed scenario.
 
 #### Advanced membership actions

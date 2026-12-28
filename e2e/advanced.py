@@ -80,8 +80,7 @@ def run_advanced(owner, member, *, timeout, quiet_time):
     approval = change("approve", "read", ident=pending_request())
     member.after_approval(timeout)
     member_id = field(approval, "member")
-    if not owner_is_target:
-        wait_for("member role to become read-only", timeout, lambda: role_is("read"))
+    wait_for("member role to become read-only", timeout, lambda: role_is("read"))
     wait_for("member to receive exact bytes after approval", timeout,
              lambda: equal_file(member, "approved.txt", before))
 
