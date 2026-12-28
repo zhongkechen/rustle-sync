@@ -109,6 +109,10 @@ class DiscoveryTests(DaemonTestCase):
     def test_dht_rechecks_cached_candidates_after_tracker_observation(self):
         with socket.socket() as mapped:
             mapped.bind((LOOPBACK, 0))
+            # Listen before advertising the endpoint. On macOS a TCP connect
+            # started while a socket is bound but not listening may complete
+            # later, when listen() is called. That is not a new DHT dial.
+            mapped.listen()
             port = mapped.getsockname()[1]
 
             class Tracker(socketserver.StreamRequestHandler):
@@ -122,7 +126,8 @@ class DiscoveryTests(DaemonTestCase):
             tracker = self.serve_fixture(socketserver.TCPServer((LOOPBACK, 0), Tracker))
             target = self.start_node("target", enable_dht=True, dht_refresh_interval=0.5,
                                      dht_bootstrap_nodes=[self.dht_seed([port])],
-                                     trackers=[f"{LOOPBACK}:{tracker}"], tracker_protocols=["tcp"])
+                                     trackers=[f"{LOOPBACK}:{tracker}"], tracker_protocols=["tcp"],
+                                     tracker_refresh_interval=0.5, tunnel_protocols=["tcp"])
             folder = target.http("POST", "folders", {
                 "version": 2, "path": str(target.share), "searchdht": True,
                 "searchlan": False, "usetracker": False, "relay": False,
@@ -133,9 +138,18 @@ class DiscoveryTests(DaemonTestCase):
                 return [row["address"] for row in target.http("GET", route + "/peers")["peers"]]
 
             wait_for("unidentified DHT endpoint", 10, lambda: candidates() == [f"{LOOPBACK}:{port}"])
-            target.http("PATCH", route + "/prefs", {"usetracker": True})
-            wait_for("Tracker identifies the cached endpoint as local", 10, lambda: not candidates())
-            mapped.listen()
+            # Accept the initial, legitimate DHT dial and keep its handshake
+            # outstanding until the Tracker has identified the endpoint. This
+            # establishes a causal boundary: no delayed pre-observation TCP
+            # handshake can be mistaken for a subsequent redial.
+            wait_for("initial DHT connection", 10, lambda: select([mapped], [], [], 0)[0])
+            initial, _ = mapped.accept()
+            with initial:
+                target.http("PATCH", route + "/prefs", {"usetracker": True})
+                wait_for("Tracker identifies the cached endpoint as local", 10, lambda: not candidates())
+                self.assertFalse(select([mapped], [], [], 0)[0], "duplicate in-flight DHT dial")
+            # Closing the pending handshake now allows the worker to finish
+            # and retry, which must not create another connection.
 
             def check():
                 self.assertFalse(candidates())

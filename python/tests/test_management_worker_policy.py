@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Semaphore, Thread
 import base64
 import http.client
 import socket
@@ -174,15 +174,31 @@ class ManagementStallTests(unittest.TestCase):
     def test_connection_cap_rejects_excess_clients_cleanly(self):
         server = self.start_api("cap", {})
         port = server.server_port
-        held = [socket.create_connection(("127.0.0.1", port), timeout=2)
-                for _ in range(ManagementServer.max_requests)]
-        try:
-            time.sleep(0.2)
-            with self.assertRaises(OSError):
-                self.status(port, timeout=1)
-        finally:
-            for sock in held:
-                sock.close()
+        held = []
+        admitted = Semaphore(0)
+        worker = server.process_request_thread
+
+        def counted_worker(request, address):
+            admitted.release()
+            worker(request, address)
+
+        # A successful TCP connect does not mean the server has accepted the
+        # connection and claimed a worker slot. Filling the small listen
+        # backlog in a burst can take longer than the idle handler timeout.
+        # Synchronize on actual worker admission and keep fixture sockets open
+        # long enough to verify the real default 64-slot cap; the normal
+        # five-second timeout is covered by the separate stall tests.
+        with (patch.object(server, "process_request_thread", new=counted_worker),
+              patch.object(ManagementHandler, "timeout", 30)):
+            try:
+                for _ in range(ManagementServer.max_requests):
+                    held.append(socket.create_connection(("127.0.0.1", port), timeout=2))
+                    self.assertTrue(admitted.acquire(timeout=2), "management worker was not admitted")
+                with self.assertRaises(OSError):
+                    self.status(port, timeout=1)
+            finally:
+                for sock in held:
+                    sock.close()
         deadline = time.monotonic() + 6
         while True:
             try:

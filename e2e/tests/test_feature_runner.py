@@ -332,6 +332,18 @@ os._exit(0)
             self.assertNotIn(case, baseline)
             self.assertIn(case, extended)
 
+    def test_split_index_recovery_is_shared_v2_encrypted_replica_coverage(self):
+        expected = {
+            "test_restore_split_index_with_d_and_e",
+            "test_split_index_requires_share_bound_public_key_for_e",
+            "test_split_index_rejects_wrong_keys_and_corrupted_ciphertext",
+            "test_split_index_rejects_nonempty_output_pending_wal_and_escaping_link",
+        }
+        for profile in ("v2", "v3", "all"):
+            with self.subTest(profile=profile):
+                self.assertEqual(self.list_cases("--profile", profile, "--feature", "encrypted-replicas",
+                                                 "--case", "*split_index*"), expected)
+
     def test_tunnel_compression_requires_the_rustle_profile(self):
         compressed = "test_session_reports_and_resets_compressed_bytes"
         uncompressed = "test_session_reports_and_resets_uncompressed_transfer"
