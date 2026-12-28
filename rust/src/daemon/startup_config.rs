@@ -140,6 +140,7 @@ fn web(value: &Value, path: &str) -> Result<()> {
         &[],
         |name, value, path| match name {
             "listen"
+            | "context"
             | "api_key"
             | "login"
             | "password"

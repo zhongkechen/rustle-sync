@@ -107,10 +107,14 @@ class PosixAclTests(unittest.TestCase):
 
     def test_encrypted_acl_stays_inside_epart(self):
         key = bytes(range(16))
-        for kind in (1, 2):
+        for kind in (1, 2, 3):
             main = {b"path": [b"item"], b"time": 10, b"otime": 1, b"owner": bytes(20),
-                    b"state": 1, b"type": kind, b"perm": 0o644, b"size": 0,
+                    b"state": 1, b"type": kind, b"perm": 0o644,
                     b"acl": [{b"type": 0, b"perm": 0o640}]}
+            if kind == 3:
+                main[b"link"] = b""
+            else:
+                main[b"size"] = 0
             wire = encrypt_manifest_main(main, key)
             self.assertNotIn(b"acl", wire)
             self.assertEqual(decrypt_manifest_main(wire, key)[b"acl"], main[b"acl"])

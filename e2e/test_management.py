@@ -7,6 +7,8 @@ from contextlib import closing
 from hashlib import sha1, shake_256
 import json
 import os
+import pwd
+import socket
 import sqlite3
 import sys
 import time
@@ -17,11 +19,61 @@ from fixtures import DaemonTestCase
 from http_helpers import legacy_session, raw_request, wait_until
 from disk_contract import stopped_data
 from profiles import requires_version
+from rustle_adapter import rustle_spec
 from sync_scenarios import observe_for, wait_for, write
 from wait_policy import quiet_window
 
 
 class ManagementTests(DaemonTestCase):
+    @requires_version("v2", feature="management")
+    def test_legacy_webui_context_default(self):
+        node = self.start_node("default-context")
+        _, call = legacy_session(node)
+        self.assertEqual(call("getwebuicontext"), (200, {"status": 200, "context": "{}"}))
+
+    @requires_version("v2", feature="management")
+    def test_legacy_webui_context_and_info_authenticated_restart(self):
+        context = ' { "layout": ["列表", 1], "flag": true } '
+        node = self.make_node("configured-context", api_key="test-info-api-key")
+        node.config["webui"] = {"login": "fixture", "password": node.http_password,
+                                "api_key": node.api_key, "context": context}
+        node.start(10)
+        auth = "Basic " + base64.b64encode(f"fixture:{node.http_password}".encode()).decode()
+
+        def check():
+            token, call = legacy_session(node, auth=auth)
+            for action in ("getwebuicontext", "getappinfo", "getsysteminfo"):
+                path = f"/gui/?action={action}&token={token}"
+                self.assertEqual(raw_request(node.http_port, "GET", path)[0], 401)
+                self.assertEqual(raw_request(node.http_port, "GET", path,
+                                             headers={"Authorization": auth})[0], 400)
+            self.assertEqual(call("getwebuicontext"),
+                             (200, {"status": 200, "context": context}))
+            code, app = call("getappinfo")
+            self.assertEqual(code, 200)
+            self.assertEqual(app, {"status": 200, "value": {"branding": "Rustle Sync",
+                             "install": "standalone", "placeholders_enabled": True}})
+            code, system = call("getsysteminfo")
+            self.assertEqual(code, 200)
+            try:
+                username = pwd.getpwuid(os.geteuid()).pw_name
+            except KeyError:
+                username = ""
+            self.assertEqual(system, {"status": 200, "value": {
+                "os": "macos" if sys.platform == "darwin" else sys.platform,
+                "hostname": socket.gethostname(), "language": "zh-CN", "username": username}})
+            # These are allowlisted metadata, not the full startup configuration.
+            self.assertNotIn(node.http_password, json.dumps([app, system]))
+            self.assertNotIn(node.api_key, json.dumps([app, system]))
+            self.assertNotIn(str(node.root), json.dumps([app, system]))
+            return call
+
+        old_call = check()
+        node.stop()
+        node.start(10)
+        self.assertEqual(old_call("getwebuicontext")[0], 400)
+        check()
+
     @requires_version("v2", feature="management")
     def test_file_listing_preserves_distinct_byte_paths(self):
         node = self.start_node("raw-file-list")
@@ -76,24 +128,25 @@ class ManagementTests(DaemonTestCase):
         node.start(10)
         check()
 
-    @requires_version("v3", feature="selective-sync")
-    def test_byte_path_selection_and_exclusion_survive_restart(self):
-        target = self.start_node("raw-path-target")
-        source = self.start_node("raw-path-source", command=self.peer_command)
-        owner = source.add("ab")
+    @staticmethod
+    def byte_path_fixture_names(*, raw_bytes):
         names = [
             ("nested/a-\ufffd".encode(), "nested/a-\ufffd"),
             ("nested/a-一".encode(), "nested/a-一"),
             (b"ff", "ff"),
         ]
-        if sys.platform == "linux":
+        if raw_bytes and sys.platform == "linux":
             names.extend([
                 (b"nested/a-\xfe", r"nested/a-\xfe"),
                 (b"nested/a-\xff", r"nested/a-\xff"),
                 (b"\xff", r"\xff"),
             ])
-        # The source includes the three lossy-UTF-8 collisions together and a
-        # filename whose literal spelling (ff) is also an encoded raw byte.
+        return names
+
+    @staticmethod
+    def write_byte_path_fixture(source, names):
+        # Keep the literal spelling ff and, when the protocol fixture is used,
+        # the three filenames that collide under lossy UTF-8 conversion.
         records = {}
         for index, (raw, display) in enumerate(names, 1):
             content = bytes([index]) * index
@@ -102,6 +155,33 @@ class ManagementTests(DaemonTestCase):
             with path.open("xb") as stream:
                 stream.write(content)
             records[raw] = (sha1(raw).hexdigest(), display, content)
+        return records
+
+    @requires_version("v3", feature="selective-sync")
+    def test_utf8_path_selection_and_exclusion_survive_restart(self):
+        # UTF-8 filenames are the original client's documented input contract.
+        # Keep native-peer coverage for Unicode and hex-looking literal names.
+        self.check_byte_path_selection_and_restart(
+            self.peer_command, raw_bytes=False,
+        )
+
+    @requires_version("v3", feature="selective-sync",
+                      peer_fixture="Python raw-byte-path publisher")
+    def test_byte_path_selection_and_exclusion_survive_restart(self):
+        # The original client's filename contract is UTF-8. A real
+        # subprocess running the packaged Python daemon supplies signed
+        # records for all byte paths without changing the target assertions.
+        self.check_byte_path_selection_and_restart(
+            rustle_spec([sys.executable, "-m", "rustle_sync"]), raw_bytes=True,
+        )
+
+    def check_byte_path_selection_and_restart(self, source_command, *, raw_bytes):
+        target = self.start_node("raw-path-target")
+        source = self.start_node("raw-path-source", command=source_command)
+        owner = source.add("ab")
+        records = self.write_byte_path_fixture(
+            source, self.byte_path_fixture_names(raw_bytes=raw_bytes),
+        )
         replica = target.http("POST", "folders", {
             "path": str(target.share), "secret": owner["read_key"],
             "selectivesync": True, "deletetotrash": False,
@@ -145,8 +225,8 @@ class ManagementTests(DaemonTestCase):
             return True
 
         self.assertTrue(check_selection(set()))
-        choose = b"nested/a-\xfe" if sys.platform == "linux" else "nested/a-一".encode()
-        keep = b"\xff" if sys.platform == "linux" else "nested/a-\ufffd".encode()
+        choose = b"nested/a-\xfe" if raw_bytes and sys.platform == "linux" else "nested/a-一".encode()
+        keep = b"\xff" if raw_bytes and sys.platform == "linux" else "nested/a-\ufffd".encode()
         target.http("PATCH", f"{route}/{records[choose][0]}", {"download": True})
         wait_for("REST selects exactly one byte path", 20, lambda: check_selection({choose}))
         _, legacy = legacy_session(target)
@@ -170,6 +250,50 @@ class ManagementTests(DaemonTestCase):
         wait_for("same byte choices after restart", 20, lambda: check_selection({keep, b"ff"}))
         for raw, (_, _, content) in records.items():
             self.assertEqual(Path(os.fsdecode(os.fsencode(source.share) + b"/" + raw)).read_bytes(), content)
+
+    @requires_version("v3", feature="selective-sync",
+                      peer_fixture="Python raw-byte-path receiver")
+    def test_byte_path_publisher_preserves_exact_bytes(self):
+        # Exercise raw-path publication by the tested implementation in the
+        # opposite direction, not just reception from the Python fixture.
+        target = self.start_node("raw-path-publisher")
+        receiver = self.start_node(
+            "raw-path-receiver", command=rustle_spec([sys.executable, "-m", "rustle_sync"]),
+        )
+        owner = target.add("ab")
+        records = self.write_byte_path_fixture(
+            target, self.byte_path_fixture_names(raw_bytes=True),
+        )
+        replica = receiver.add("ab", owner["read_key"])
+        receiver.connect(replica["id"], target)
+        route = f"folders/{owner['id']}/files"
+
+        def received_all():
+            rows = {row["id"]: row for row in target.http("GET", route)["files"] if row["type"] == 1}
+            if set(rows) != {file_id for file_id, _, _ in records.values()}:
+                return False
+            for raw, (file_id, display, payload) in records.items():
+                self.assertEqual(rows[file_id]["path"], display)
+                self.assertEqual(rows[file_id]["size"], len(payload))
+                path = Path(os.fsdecode(os.fsencode(receiver.share) + b"/" + raw))
+                if not path.is_file() or path.read_bytes() != payload:
+                    return False
+            # A lossy display alias must not appear in place of or in
+            # addition to a filename. Inspect only ordinary shared files.
+            root_bytes = os.fsencode(receiver.share)
+            files = set()
+            for directory, subdirs, filenames in os.walk(root_bytes):
+                if directory == root_bytes and b".sync" in subdirs:
+                    subdirs.remove(b".sync")
+                files.update(os.path.relpath(os.path.join(directory, f), root_bytes)
+                             for f in filenames)
+            return files == set(records)
+
+        wait_for("all distinct signed byte paths published and downloaded", 20, received_all)
+        # All fixture input bytes remain intact; only the target's API is
+        # inspected, and no fixture implementation storage is queried.
+        for raw, (_, _, payload) in records.items():
+            self.assertEqual(Path(os.fsdecode(os.fsencode(target.share) + b"/" + raw)).read_bytes(), payload)
 
     @requires_version("v2", feature="management")
     def test_new_peer_ids_use_standard_prefix_and_existing_identity_is_preserved(self):
@@ -300,6 +424,134 @@ class ManagementTests(DaemonTestCase):
         assert_settings(second, False)
 
     @requires_version("v2", feature="diagnostics")
+    def test_legacy_diagnostics_reports_payload_and_recovers_folder_warning(self):
+        target = self.start_node("legacy-diagnostic-target", download_limit=512, api_key="fixture-api")
+        peer = self.start_node("legacy-diagnostic-peer", command=self.peer_cli_command)
+        owned = peer.add("ab")
+        from compat import allocate_ports
+        [unavailable] = allocate_ports(1)
+        followed = target.http("POST", "folders", {"path": str(target.share), "secret": owned["read_key"],
+                               "known_hosts": [f"127.0.0.1:{unavailable}"], "searchlan": False,
+                               "searchdht": False, "usetracker": False, "relay": False})
+        fid = followed["id"]
+        _, legacy = legacy_session(target)
+
+        def call(action, **params):
+            status, result = legacy(action, **params)
+            self.assertEqual(status, 200, action)
+            return result["value"]
+
+        def traffic():
+            result = call("getsessionstats")
+            rest = target.http("GET", "client/session")
+            for field in ("max_speed", "transferred", "total_transferred"):
+                self.assertEqual(set(result[field]), {"up", "down"})
+                for direction in ("up", "down"):
+                    self.assertIs(type(result[field][direction]), int)
+                    self.assertGreaterEqual(result[field][direction], 0)
+                    self.assertGreaterEqual(rest[field][direction], result[field][direction])
+            return result
+
+        self.assertTrue(call("version"))
+        self.assertEqual(legacy("getsyncfolders")[0], 200)
+        idle = {"up": 0, "down": 0}
+        for field in ("max_speed", "transferred", "total_transferred"):
+            self.assertEqual(traffic()[field], idle)
+        self.assertEqual(call("getpeersstat"), [])
+        self.assertEqual(call("getlockedfiles", id=fid, isfolder=1, limit=10), [])
+        disks = call("getdisksinfo")
+        self.assertTrue(disks)
+        self.assertTrue(all(disk["total"] > 0 and disk["used"] >= 0 and disk["free"] >= 0 for disk in disks))
+        self.assertEqual(call("getperformancewarnings"),
+                         [{"id": disk["id"], "path": disk["path"], "message": "No available disk space"}
+                          for disk in disks if disk["free"] == 0])
+        self.assertEqual(raw_request(target.http_port, "GET", "/gui/?action=getsessionstats")[0], 401)
+        for args in ({"type": 3, "from": 0, "to": 1}, {"type": 0, "from": 2, "to": 1},
+                     {"type": 0, "from": "bad", "to": 1}):
+            self.assertEqual(legacy("getchartdata", **args)[0], 400)
+        self.assertEqual(legacy("getwarnings", id="unknown", isfolder=1)[0], 404)
+        self.assertEqual(legacy("getlockedfiles", id=fid, isfolder=0)[0], 400)
+        self.assertEqual(legacy("getlockedfiles", id=fid, limit=1001)[0], 400)
+
+        def warnings():
+            rows = call("getwarnings", id=fid, isfolder=1, all=1, full=1)
+            self.assertTrue(all(row["folder"] == fid and row["message"] for row in rows))
+            return rows
+
+        wait_until(warnings, timeout=20)
+        # Remove the unavailable address and use the real owner, so the same
+        # folder must recover without being unregistered.
+        target.http("DELETE", f"folders/{fid}/knownhosts")
+        target.connect(fid, peer)
+        content = shake_256(b"session transfer diagnostics").digest(4 * 1024 * 1024)
+        name = "diagnostics.bin"
+        output = target.share / name
+        write(peer, name, content)
+        def active():
+            return traffic()["transferred"]["down"] > 0 and not output.exists()
+        wait_for("recorded payload during active download", 20, active)
+        wait_for("diagnostics payload arrives", 30, lambda: output.is_file() and output.read_bytes() == content)
+        wait_until(lambda: not warnings(), timeout=15)
+        self.assertEqual(call("getlockedfiles", id=fid, isfolder=1), [])
+        rows = call("getpeersstat")
+        peer_id = peer.control("device_identity")["peerid"]
+        self.assertTrue(any(row["transfer_id"] == fid and row["id"] == peer_id for row in rows))
+        before = traffic()
+        self.assertGreaterEqual(before["transferred"]["down"], len(content))
+        self.assertGreater(before["max_speed"]["down"], 0)
+        self.assertEqual(before["total_transferred"], before["transferred"])
+
+        def chart(kind):
+            return call("getchartdata", type=kind, **{"from": 0, "to": int(time.time())})
+        wait_for("nonzero sampled transfer chart", 15, lambda: any(p["value"] > 0 for p in chart(1)))
+        self.assertTrue(chart(0))
+        self.assertTrue(chart(2))
+        chart_before = chart(1)
+        history = target.http("GET", "client/history")["history"]
+        reset = call("resetsessionstats")
+        self.assertEqual(reset["transferred"], idle)
+        self.assertEqual(reset["max_speed"], idle)
+        self.assertEqual(reset["total_transferred"], before["total_transferred"])
+        self.assertEqual(traffic(), reset)
+        self.assertEqual(chart(1)[:len(chart_before)], chart_before)
+        self.assertTrue(set(row["id"] for row in history).issubset(
+            {row["id"] for row in target.http("GET", "client/history")["history"]}))
+        # The modern reset has the same traffic baseline and preserves totals.
+        current = target.http("POST", "client/session/reset", {})
+        self.assertEqual(current["transferred"], idle)
+        self.assertEqual(current["total_transferred"], before["total_transferred"])
+        self.assertEqual(current["max_speed"], idle)
+
+    @requires_version("v2", feature="diagnostics")
+    def test_legacy_session_stats_measures_upload(self):
+        target = self.start_node("session-upload-target", upload_limit=512)
+        peer = self.start_node("session-upload-peer", command=self.peer_cli_command)
+        owned = target.add("ab")
+        joined = peer.add("ab", owned["read_key"])
+        peer.connect(joined["id"], target)
+        _, legacy = legacy_session(target)
+
+        def stats():
+            status, result = legacy("getsessionstats")
+            self.assertEqual(status, 200)
+            return result["value"]
+
+        self.assertEqual(stats()["total_transferred"], {"up": 0, "down": 0})
+        payload = shake_256(b"session upload statistics").digest(3 * 1024 * 1024)
+        name = "upload.bin"
+        received = peer.share / name
+        write(target, name, payload)
+        wait_for("actual upload bytes while transfer is active", 20,
+                 lambda: stats()["transferred"]["up"] > 0 and not received.exists())
+        wait_for("upload completes", 30, lambda: received.is_file() and received.read_bytes() == payload)
+        result = stats()
+        self.assertGreaterEqual(result["transferred"]["up"], len(payload))
+        self.assertEqual(result["transferred"]["down"], 0)
+        self.assertGreater(result["max_speed"]["up"], 0)
+        self.assertEqual(result["max_speed"]["down"], 0)
+        self.assertEqual(result["transferred"], result["total_transferred"])
+
+    @requires_version("v2", feature="diagnostics")
     def test_diagnostics_history_events_and_preferences(self):
         from concurrent.futures import ThreadPoolExecutor
         node = self.start_node("diagnostics")
@@ -386,6 +638,26 @@ class ManagementTests(DaemonTestCase):
         current = status()
         self.assertTrue(current["paused"])
         self.assertTrue(current["selectivesync"])
+        files = receiver.http("GET", f"folders/{fid}/files")["files"]
+        downloaded = next(file for file in files if file["path"] == "status.txt")
+        self.assertTrue(downloaded["selectedfordownload"])
+        self.assertEqual((receiver.share / "status.txt").read_bytes(), b"observable status")
+
+    @requires_version("v2", feature="management")
+    def test_folder_status_reports_last_sync_for_responder(self):
+        # The target only serves state: the peer initiates every session, so
+        # the target never runs its own outbound reconcile. Its lastsync
+        # must still advance once the peer has synced from it.
+        owner = self.start_node("folder-status-owner")
+        reader = self.start_node("folder-status-reader", command=self.peer_cli_command)
+        owned = owner.add("ab")
+        fid = owned["id"]
+        self.assertEqual(owner.http("GET", f"folders/{fid}")["lastsync"], 0)
+        followed = reader.add("ab", owned["read_key"])
+        reader.connect(followed["id"], owner)
+        (owner.share / "served.txt").write_bytes(b"served by responder")
+        wait_until(lambda: (reader.share / "served.txt").is_file(), timeout=20)
+        wait_until(lambda: owner.http("GET", f"folders/{fid}")["lastsync"] > 0, timeout=20)
 
     @requires_version("v2", feature="management")
     def test_initial_folder_preferences_are_persisted_before_sync(self):
@@ -529,6 +801,56 @@ class ManagementTests(DaemonTestCase):
         for field in ("completed_tunnels", "compressed_tx_raw_bytes", "compressed_tx_wire_bytes"):
             self.assertEqual(reset[field], 0)
             self.assertEqual(sender.http("GET", "client/session")[field], 0)
+
+    @requires_version("v2", feature="diagnostics")
+    def test_healthy_share_does_not_alert_for_redundant_unreachable_route(self):
+        sender = self.start_node("healthy-alert-source", command=self.peer_cli_command)
+        receiver = self.start_node("healthy-alert-target")
+        owned = sender.add("ab")
+        item = receiver.http("POST", "folders", {
+            "path": str(receiver.share), "secret": owned["read_key"],
+            "selectivesync": True, "searchlan": False, "searchdht": False,
+            "usetracker": False, "relay": False,
+        })
+        fid = item["id"]
+        receiver.connect(fid, sender)
+        route = f"folders/{fid}"
+        def file_row(name):
+            return next((row for row in receiver.http("GET", route + "/files")["files"]
+                         if row["path"] == name), None)
+
+        def select_file(name):
+            wait_until(lambda: file_row(name), timeout=20)
+            self.assertFalse((receiver.share / name).exists())
+            receiver.http("PATCH", f"{route}/files/{file_row(name)['id']}", {"download": True})
+
+        write(sender, "before.txt", b"verified initial content")
+        select_file("before.txt")
+        wait_until(lambda: (receiver.share / "before.txt").is_file(), timeout=20)
+        wait_until(lambda: receiver.http("GET", f"folders/{fid}")["lastsync"] > 0, timeout=20)
+        self.assertEqual((receiver.share / "before.txt").read_bytes(), b"verified initial content")
+        # Reserve a TCP port without listening, so the second known route
+        # really fails, independently of LAN, tracker or relay discovery.
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as broken:
+            broken.bind(("127.0.0.1", 0))
+            port = broken.getsockname()[1]
+            cursor = {event["id"] for event in receiver.http(
+                "GET", f"client/history?kind=alert&folder={fid}")["history"]}
+            receiver.http("POST", f"folders/{fid}/knownhosts", {"host": "127.0.0.1", "port": port})
+
+            def no_new_alert():
+                history = receiver.http("GET", f"client/history?kind=alert&folder={fid}")["history"]
+                self.assertFalse([event for event in history if event["id"] not in cursor])
+                self.assertFalse([alert for alert in receiver.http("GET", "alerts")["alerts"]
+                                  if alert["folder"] == fid])
+
+            # Observe across multiple real contact retry cycles (2, 4, 8s).
+            observe_for("healthy folder with unreachable second route", quiet_window(9), no_new_alert)
+            write(sender, "after.txt", b"still synchronizing")
+            select_file("after.txt")
+            wait_until(lambda: (receiver.share / "after.txt").is_file(), timeout=20)
+            self.assertEqual((receiver.share / "after.txt").read_bytes(), b"still synchronizing")
+            no_new_alert()
 
     @requires_version("v2", feature="diagnostics")
     def test_diagnostics_alert_acknowledges_and_marks_notification_read(self):

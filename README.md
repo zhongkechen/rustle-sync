@@ -24,7 +24,7 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 | Joining and permissions | **Standard shares:** join with a key granting read-only or read-write access, without device pairing. **[Advanced shares](docs/rustle-sync-usage.md#advanced-sharing):** individual member approval, roles, and revocation. | **Standard shares:** join with a key granting read-only or read-write access, without device pairing. **[Advanced shares](https://help.resilio.com/hc/en-us/articles/204754679-What-s-the-difference-between-Standard-and-Advanced-folders):** individual member approval, roles, and revocation. | Add peers by [Device ID](https://docs.syncthing.net/intro/getting-started.html) and select which folders they can sync. [Send Only and Receive Only modes](https://docs.syncthing.net/users/foldertypes.html) control local behavior, not remote member roles. |
 | Discovery and relay | **No vendor servers required.** LAN or known addresses; optional tracker and relay via a [self-hosted Hub](docs/rustle-sync-hub.md) (off by default). Per-folder opt-in [BEP 5 DHT](docs/adr/0007-dht-peer-discovery.md), with self-hosted bootstrap and no default public seeds. | Direct connections via LAN or known addresses; vendor [tracker](https://help.resilio.com/hc/en-us/articles/204754759-What-ports-and-protocols-are-used-by-Sync) and [relay](https://help.resilio.com/hc/en-us/articles/204754779-What-is-a-Relay-Server) are enabled by default. Disabling both removes automatic internet discovery and relay fallback; new cross-network peers require a manually configured reachable address. [DHT](https://help.resilio.com/hc/en-us/articles/206216855-Resilio-Sync-change-log) was supported in older versions but is no longer officially supported. Custom tracker or relay servers are not officially supported. | **No vendor servers required.** Public [HTTPS discovery](https://docs.syncthing.net/specs/globaldisco-v3.html) and relay are on by default; use LAN, static addresses, or self-host [discovery](https://docs.syncthing.net/users/stdiscosrv.html) and [relay](https://docs.syncthing.net/users/strelaysrv.html). |
 | Direct transports | TCP and [uTP v1 (BEP 29)](https://www.bittorrent.org/beps/bep_0029.html); no uTP2 or uTP3. QUIC planned ([ADR 0008](docs/adr/0008-quic-direct-transport.md)). | TCP, [uTP and uTP2](https://help.resilio.com/hc/en-us/articles/360001331930-Performance-overview), [uTP3 (ZGT)](https://docs.resilio.com/content/jobs/agent_connectivity_map_in_a_job/). | [TCP and QUIC](https://docs.syncthing.net/users/firewall.html), not uTP. |
-| Selective downloads and ignore rules | Supports ignore rules and selective downloads in the Web UI. Optional Linux placeholders show undownloaded files. | Supports [ignore rules](https://help.resilio.com/hc/en-us/articles/205458165-Ignoring-files-in-Sync-Ignore-List) and [Selective Sync](https://help.resilio.com/hc/en-us/articles/205458095-Selective-Sync) with placeholders or on-demand downloads on supported desktop and mobile clients. | Supports [ignore rules](https://docs.syncthing.net/users/ignoring.html), but not placeholder-based on-demand downloads. |
+| Selective downloads and ignore rules | Supports ignore rules and selective downloads in the Web UI. Optional `.rsls` placeholders on Linux and macOS show undownloaded files. | Supports [ignore rules](https://help.resilio.com/hc/en-us/articles/205458165-Ignoring-files-in-Sync-Ignore-List) and [Selective Sync](https://help.resilio.com/hc/en-us/articles/205458095-Selective-Sync) with placeholders or on-demand downloads on supported desktop and mobile clients. | Supports [ignore rules](https://docs.syncthing.net/users/ignoring.html), but not placeholder-based on-demand downloads. |
 | Encrypted replicas | An F key lets a peer store and forward ciphertext without decrypting it. | An [F key](https://help.resilio.com/hc/en-us/articles/207370466-Encrypted-folders) lets a peer store and forward ciphertext without decrypting it. | [Receive Encrypted](https://docs.syncthing.net/users/untrusted.html) keeps ciphertext on an untrusted device, with a per-folder password configured on the trusted side. |
 | One-time transfers | Send files once using an expiring link, without creating a persistent share. | [Send files once](https://help.resilio.com/hc/en-us/articles/115000401010-Sharing-single-file) using an expiring link, without creating a persistent share. | Not supported. |
 | Full post-quantum protection | **Planned.** [ADR 0002](docs/adr/0002-hybrid-post-quantum-transport.md) hybrid post-quantum key exchange; [ADR 0003](docs/adr/0003-encrypted-shares-and-ciphertext-replicas.md) new encrypted share format with hybrid signatures. | Not supported. Standard shares use [Ed25519 signatures](https://help.resilio.com/hc/en-us/articles/206767810-Key-structure-and-flow) and classical [SRP/DHE-PSK key exchange](https://help.resilio.com/hc/en-us/articles/207371636-Power-user-preferences). | Not supported in full. [Go TLS](https://go.dev/doc/go1.26#crypto/tls) supports hybrid post-quantum key exchange, but [device authentication](https://docs.syncthing.net/dev/device-ids.html) still uses Ed25519. |
@@ -37,16 +37,16 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 
 ### Installation
 
-Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), including prereleases, and choose one installation method below. Use matching release versions across deployment channels. The commands below use `v0.5.0-alpha.1` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
+Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), including prereleases, and choose one installation method below. Use matching release versions across deployment channels. The commands below use `v0.5.0-alpha.2` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
 
-> The first alpha focuses on Linux and A/B standard-share interoperability with Resilio Sync 3.1.3. Other features and platforms remain experimental; use disposable test data or backed-up directories. Prereleases do not establish stable compatibility guarantees.
+> The alpha releases focus on Linux and A/B standard-share interoperability with Resilio Sync 3.1.3. Other features and platforms remain experimental; use disposable test data or backed-up directories. Prereleases do not establish stable compatibility guarantees.
 
 #### Standalone Linux binary (recommended)
 
 Download the matching `rustle-sync-<version>-linux-x86_64.tar.gz` or `rustle-sync-<version>-linux-aarch64.tar.gz` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) into the same directory. No separate Rust, OpenSSL or SQLite installation is required; the Web UI is bundled. Supported baseline: glibc 2.35 and Linux kernel 5.15 or newer (Ubuntu 22.04+, Debian 12+); musl and glibc 2.34 (RHEL/Rocky 9) are not supported by these binaries.
 
 ```sh
-version=0.5.0-alpha.1
+version=0.5.0-alpha.2
 arch=$(uname -m)  # x86_64 or aarch64
 archive="rustle-sync-$version-linux-$arch.tar.gz"
 sha256sum -c "$archive.sha256" &&
@@ -64,20 +64,74 @@ Keep `$HOME/.local/bin` in your shell's `PATH`. See [daemon deployment](docs/rus
 Download `rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), when attached to the selected release. In the download directory, verify the checksum before opening the DMG:
 
 ```sh
-shasum -a 256 -c rustle-sync-0.5.0-alpha.1-macos-arm64.dmg.sha256
+shasum -a 256 -c rustle-sync-0.5.0-alpha.2-macos-arm64.dmg.sha256
 ```
 
-Drag `Rustle Sync.app` to `Applications` and launch it. The menu bar app keeps management on loopback; the bundled CLI is `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`. Set a custom port in `webui.listen` in its `config.json`, then restart the daemon from the menu.
+Drag `Rustle Sync.app` to `Applications` and launch it. The menu bar app keeps management on loopback; the bundled CLI is `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`.
+
+- **Configuration and logs:** State and `config.json` live in `~/Library/Application Support/Rustle Sync`; logs are written to `~/Library/Logs/Rustle Sync/daemon.log` (automatically rotated at 5 MiB to `daemon.log.1`). Set a custom port or `webui.force_https` (including a local self-signed `ssl_certificate`) in `config.json`, then restart the daemon from the menu.
+- **Startup and recovery:** Use **Launch at Login** in the menu bar to manage a per-user LaunchAgent (`~/Library/LaunchAgents/io.github.zhongkechen.rustle-sync.plist`). Unexpected daemon exits are retried with bounded backoff and checked again after system sleep/wake.
+- **macOS permissions:** If macOS blocks access to `Desktop`, `Documents`, `Downloads`, removable volumes, or LAN discovery, enable Rustle Sync under **System Settings → Privacy & Security** (**Files & Folders** / **Full Disk Access** and **Local Network**), then select **Restart Daemon**. Existing files and sync history are preserved while a folder is inaccessible.
+
+#### Homebrew (planned stable-release channel)
+
+These commands apply **only after** the project tap has published a verified
+stable release; the tap is not available yet. For prereleases, use the direct
+download/package instructions above and below.
+
+```sh
+# Apple Silicon macOS app (optional)
+brew install --cask zhongkechen/tap/rustle-sync
+
+# Standalone Rust CLI on Apple Silicon macOS or Linux (optional)
+brew install --formula zhongkechen/tap/rustle-sync-cli
+rustle-sync --version
+rustle-sync cli --help
+brew services start zhongkechen/tap/rustle-sync-cli  # only if you want a background peer
+brew services list
+brew services stop zhongkechen/tap/rustle-sync-cli
+```
+
+The project cask can distribute an ad-hoc signed app without Apple
+notarization. If macOS blocks the first launch, verify the official release
+source and SHA-256, then use **Open Anyway** in Privacy & Security only if
+you trust it. Do not disable Gatekeeper globally. See
+[Apple's guidance](https://support.apple.com/en-us/102445).
+
+The formula installs `rustle-sync`; the app keeps using its own bundled CLI.
+Run `command -v rustle-sync` or use `$(brew --prefix)/bin/rustle-sync` explicitly if a
+Python installation also provides it. The service state is
+`$(brew --prefix)/var/rustle-sync-cli`, configuration is
+`$(brew --prefix)/etc/rustle-sync-cli/config.json`, and logs are
+`$(brew --prefix)/var/log/rustle-sync-cli.log`. The default management
+endpoint is [127.0.0.1:8889](http://127.0.0.1:8889/gui/) and the peer listener
+is port 36482, separate from the app's default ports 8888/36481. Keep
+management on loopback; adjust the service config and restart as needed.
+Use distinct state directories and listener ports if running both daemons.
+Do not start the same share/volume in two daemons concurrently.
+
+Upgrade with `brew upgrade --cask zhongkechen/tap/rustle-sync` or
+`brew upgrade --formula zhongkechen/tap/rustle-sync-cli`. Stop the service
+before its upgrade and start it again only if desired. Quit the app and turn
+off its Launch at Login setting before permanently uninstalling the cask;
+use `brew uninstall --cask zhongkechen/tap/rustle-sync`. For the formula,
+stop its service first, then use
+`brew uninstall --formula zhongkechen/tap/rustle-sync-cli`. Normal uninstall
+does not intentionally remove configuration, state or synced files. Back up
+state before upgrades and do not delete either volume to uninstall the app.
+
+See the [maintainer guide](packaging/homebrew/README.md) for release gates and
+remaining acceptance checks.
 
 #### Python package (PyPI)
 
-On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, install the published package in a virtual environment. The equivalent Python version for the example alpha is `0.5.0a1` (PEP 440):
+On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, install the published package in a virtual environment. The equivalent Python version for the example alpha is `0.5.0a2` (PEP 440):
 
 ```sh
 python3 -c 'import ssl; assert ssl.HAS_PSK'
 python3 -m venv .rustle-venv
 . .rustle-venv/bin/activate
-python3 -m pip install 'rustle-sync==0.5.0a1'
+python3 -m pip install 'rustle-sync==0.5.0a2'
 rustle-sync --version
 ```
 
@@ -88,7 +142,7 @@ See the [PyPI project](https://pypi.org/project/rustle-sync/) for available vers
 If you prefer to compile the released crate yourself, install it from [crates.io](https://crates.io/crates/rustle-sync) using stable Rust, a C toolchain, pkg-config and OpenSSL development headers/libraries:
 
 ```sh
-cargo install --locked --version '=0.5.0-alpha.1' rustle-sync
+cargo install --locked --version '=0.5.0-alpha.2' rustle-sync
 rustle-sync --version
 ```
 
@@ -115,8 +169,8 @@ rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:808
 ### Container Images
 
 Use the published, version-tagged Linux AMD64/ARM64 images from GitHub Container Registry:
-`ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.1` (recommended) or
-`ghcr.io/zhongkechen/rustle-sync-python:v0.5.0-alpha.1`. Replace the example tag
+`ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2` (recommended) or
+`ghcr.io/zhongkechen/rustle-sync-python:v0.5.0-alpha.2`. Replace the example tag
 with the selected [GitHub Release](https://github.com/zhongkechen/rustle-sync/releases).
 Docker selects the architecture automatically. Sign in to GHCR first if the packages are private.
 
@@ -136,7 +190,7 @@ docker run -d --name rustle-sync \
   -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
   -v rustle-sync-data:/data \
   --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
-  ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.1
+  ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2
 ```
 
 Open <http://127.0.0.1:8888/gui/>. Keep the management port bound to host loopback.

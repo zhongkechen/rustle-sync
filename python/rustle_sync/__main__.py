@@ -10,7 +10,7 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 
-from . import Client
+from . import Client, __version__
 from .tracker import parse_host_port
 
 
@@ -61,6 +61,7 @@ def _build_parser():
         prog="rustle-sync",
         description="Rustle Sync CLI, persistent daemon, and self-hosted discovery/relay hub.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     top = parser.add_subparsers(dest="command", required=True)
 
     hub = top.add_parser(
@@ -99,6 +100,10 @@ def _build_parser():
     serve.add_argument("--interval", type=float, help="Seconds between periodic folder scans (default: 600)")
     serve.add_argument("--max-parallel-peers", type=int, metavar="N",
                        help="Maximum concurrent outgoing peers per share (1-16; default: 10)")
+    serve.add_argument("--dump-sample-config", action="store_true",
+                       help="Print a commented sample configuration JSONC file and exit")
+    serve.add_argument("--print-config", action="store_true",
+                       help="Parse and validate --config (stripping JSONC comments), print standard JSON, and exit")
     serve.add_argument("--verbose", action="store_true")
 
     cli = top.add_parser("cli", help="Run one-shot direct share commands", description=__doc__)
@@ -192,6 +197,26 @@ def main():
     args = parser.parse_args()
 
     if args.command == "serve":
+        if args.dump_sample_config:
+            from .startup_config import SAMPLE_CONFIG
+
+            print(SAMPLE_CONFIG, end="")
+            return
+        if args.print_config:
+            import json
+            from .daemon import CONFIG_COMMENT
+            from .startup_config import validate_startup_config
+
+            config = {}
+            if args.config:
+                try:
+                    content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
+                    config = json.loads(content)
+                    validate_startup_config(config)
+                except (OSError, ValueError) as error:
+                    subparsers["serve"].exit(1, f"{error}\n")
+            print(json.dumps(config))
+            return
         from .daemon import serve_main
 
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)

@@ -112,6 +112,7 @@ pub fn serve(args: Hub) -> Result<()> {
                 || (0, false),
                 std::collections::BTreeSet::new,
                 Vec::new,
+                |_| {},
                 |_, _| {},
             ) {
                 eprintln!("DHT stopped: {error:#}");

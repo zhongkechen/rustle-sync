@@ -168,6 +168,10 @@ impl Endpoint {
         Ok(self.socket.local_addr()?)
     }
 
+    pub(crate) fn port(&self) -> u16 {
+        self.local.port()
+    }
+
     pub(crate) fn socket(&self) -> Result<UdpSocket> {
         Ok(self.socket.try_clone()?)
     }

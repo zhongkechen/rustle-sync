@@ -249,29 +249,32 @@ def exercise_advanced(target_command, peer_command):
 
             def join(node):
                 token = owner.control("advanced_invite", id=oid)["invite"]
-                node.control("advanced_join", invite=token, peer_host=LOOPBACK,
-                             remote_port=owner.peer_port)
+                joined = node.control("advanced_join", invite=token, peer_host=LOOPBACK,
+                                      remote_port=owner.peer_port)["id"]
                 wait_for("pending request", 20,
                          lambda: owner.control("advanced_pending", id=oid)["requests"])
                 [request] = owner.control("advanced_pending", id=oid)["requests"]
-                return request["id"]
+                return request["id"], joined
 
             def decision(member_id, action, role=None):
                 attrs = {} if role is None else {"role": role}
                 owner.control("advanced_set_member", id=oid, member=member_id, action=action, **attrs)
 
-            muser = join(member)
+            muser, member_share = join(member)
             owner.stop()
             owner.start(10)
             assert owner.http("GET", "client")["peerid"] == identity_id
             assert [req["id"] for req in owner.control("advanced_pending", id=oid)["requests"]] == [muser]
             decision(muser, "approve", "write")
+            member.after_approval(10)
+            wait_for("member observes write access after owner restart", 20, lambda:
+                     member.control("advanced_state", id=member_share)["role"] == "write")
             signed_payload = b"signed member fixture"
             (member.share / "authorized.dat").write_bytes(signed_payload)
             written = owner.share / "authorized.dat"
             wait_for("target accepts the approved member's write", 20, lambda:
                      written.is_file() and written.read_bytes() == signed_payload)
-            duser = join(denied)
+            duser, _ = join(denied)
             decision(duser, "deny")
             decision(muser, "revoke")
 

@@ -144,7 +144,7 @@ pub(crate) fn parse_folder(value: &str) -> Result<FolderLink> {
     );
     let key = ShareKey::parse(fields.get("s").context("missing folder key")?)?;
     ensure!(
-        !matches!(key.kind, b'F' | b'M'),
+        key.kind != b'F',
         "this share cannot join through folder links"
     );
     let name = fields

@@ -133,7 +133,9 @@ def diff_node(tunnel, channel, path, expected, budget, *, hash_fn=sha, digest_si
         if set(nodes) != {key}:
             raise ValueError("Unexpected incremental directory response")
         node = nodes[key]
-        page, summary, more = node[b"children"], node[b"file"], node[b"more"]
+        # A terminal page can omit the remaining-child count. The complete
+        # directory digest below still authenticates the returned children.
+        page, summary, more = node[b"children"], node[b"file"], node.get(b"more", 0)
         if (not isinstance(page, dict) or node[b"offset"] != len(children)
                 or not isinstance(summary, bytes) or len(summary) != digest_size
                 or (leaf is not None and summary != leaf) or (not path and summary != empty)
@@ -200,10 +202,18 @@ def availability_counts(entries, bits):
         raise ValueError("Availability bitlist does not match the manifest")
 
 
-def verify_entry(entry, verifier, expected_hash, *, hash_fn=sha, sign_raw=False):
-    raw = encode(entry[b"main"])
+def verify_entry(entry, verifier, expected_hash, *, hash_fn=sha, sign_raw=False, enc_key=None):
+    main = entry[b"main"]
+    raw = encode(main)
     digest = hash_fn(raw)
-    verifier.verify(entry[b"sig"], raw if sign_raw else digest)
+    if enc_key is not None and b"epart" not in main:
+        from .encrypted import encrypt_manifest_main
+        signed_raw = encode(encrypt_manifest_main(main, enc_key))
+        signed_digest = hash_fn(signed_raw)
+    else:
+        signed_raw = raw
+        signed_digest = digest
+    verifier.verify(entry[b"sig"], signed_raw if sign_raw else signed_digest)
     if digest != expected_hash:
         raise ValueError("Signed manifest differs from the advertised directory snapshot")
 

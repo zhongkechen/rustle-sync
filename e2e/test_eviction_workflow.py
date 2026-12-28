@@ -2,9 +2,10 @@
 
 """Observable local eviction semantics for writable shares."""
 
-from ipaddress import ip_address
+from hashlib import sha1
 
-from client_adapters import LOOPBACK
+from disk_contract import decode
+from manifest_wire_peer import exchange
 from fixtures import DaemonTestCase
 from http_helpers import legacy_session
 from profiles import requires_version
@@ -15,10 +16,6 @@ class SelectiveEvictionTests(DaemonTestCase):
     @requires_version("v3", feature="selective-sync")
     def test_selective_availability_changes_without_changing_signed_root(self):
         """Distinguish absent unselected content from an offline download request."""
-        from rustle_sync.codec import sha
-        from rustle_sync.peer import remote_tree
-        from rustle_sync.protocol import open_share, transport
-
         target = self.start_node("availability-target")
         owner = self.start_node("availability-owner", command=self.peer_command)
         shared = owner.add("ab")
@@ -41,27 +38,16 @@ class SelectiveEvictionTests(DaemonTestCase):
         owner.stop()
 
         def probe(previous=None):
-            address = ip_address(LOOPBACK)
-            key = shared["read_key"].encode()
-            with transport(address, target.peer_port) as wire:
-                tunnel, channel, verifier, root = open_share(wire, address, target.peer_port, key)
-                tree = remote_tree(tunnel, channel, verifier, root)
-                self.assertEqual(set(tree.entries), {(name.encode(),)})
-                entry = tree.entries[(name.encode(),)]
-                self.assertEqual(entry[b"main"][b"state"], 1)
-                self.assertEqual(entry[b"main"][b"npieces"], 1)
-                tunnel.message(channel, {b"m": b"get_have_pieces",
-                                         b"prev_hash": previous if previous is not None else bytes(20)})
-                reply = tunnel.expect(channel, b"have_pieces")
-                tunnel.mux(4, channel)
-                return root, entry, reply
+            value = exchange("availability", port=target.peer_port, read_key=shared["read_key"],
+                             name=name, previous=previous.hex() if previous is not None else None)
+            return decode(bytes.fromhex(value))
 
         def assert_snapshot(expected, selected, installed, previous=None):
             root, entry, reply = probe(previous)
             self.assertEqual(root, signed_root)
             self.assertEqual(entry[b"main"], signed_main)
             self.assertEqual(entry[b"sig"], signature)
-            self.assertEqual(reply[b"hash"], sha(root + bytes([expected])))
+            self.assertEqual(reply[b"hash"], sha1(root + bytes([expected])).digest())
             self.assertEqual(reply[b"bitlist"], bytes([expected]))
             self.assertEqual(entry.get(b"have", 0), int(installed))
             self.assertEqual(row()["selectedfordownload"], selected)

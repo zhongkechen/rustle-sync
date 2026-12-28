@@ -1,0 +1,219 @@
+name: Prepare stable Homebrew tap update
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Published stable release tag
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag (vX.Y.Z)
+        type: string
+        required: true
+      propose:
+        description: Open an update PR in the existing project tap after verification
+        type: boolean
+        default: false
+        required: true
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/homebrew.yml'
+      - '.github/workflows/macos-dmg.yml'
+      - 'packaging/homebrew/**'
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
+      - run: |
+          bash -n packaging/homebrew/verify_dmg.sh
+          bash -n packaging/homebrew/test_verify_dmg.sh
+
+  verify-dmg:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash packaging/homebrew/test_verify_dmg.sh
+
+  prepare:
+    if: github.event_name != 'pull_request'
+    needs: offline
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Download and verify the exact released assets and source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=zhongkechen/rustle-sync
+          [[ "$GITHUB_REPOSITORY" == "$repo" ]]
+          version="$(PYTHONPATH=packaging/homebrew python3 -c 'import sys; from prepare_tap import stable_version; print(stable_version(sys.argv[1]))' "$RELEASE_TAG")"
+          downloads="$RUNNER_TEMP/homebrew-downloads"
+          mkdir "$downloads"
+          gh api "repos/$repo/releases/tags/$RELEASE_TAG" > "$downloads/release.json"
+          python3 -c 'import json, sys; r=json.load(open(sys.argv[1])); assert r["tag_name"] == sys.argv[2] and r["draft"] is False and r["prerelease"] is False and r.get("published_at")' "$downloads/release.json" "$RELEASE_TAG"
+          dmg="rustle-sync-${version}-macos-arm64.dmg"
+          gh release download "$RELEASE_TAG" --repo "$repo" --dir "$downloads" --pattern "$dmg" --pattern "$dmg.sha256"
+          curl --fail --location --silent --show-error --retry 2 --proto '=https' --proto-redir '=https' \
+            "https://github.com/$repo/archive/refs/tags/$RELEASE_TAG.tar.gz" -o "$downloads/$RELEASE_TAG.tar.gz"
+          python3 packaging/homebrew/prepare_tap.py --tag "$RELEASE_TAG" \
+            --release-json "$downloads/release.json" --downloads "$downloads" --output "$RUNNER_TEMP/homebrew-update"
+          bash packaging/homebrew/verify_dmg.sh "$downloads/$dmg" "$version"
+      - name: Audit and test in a disposable tap (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew tap-new --no-git rustle-ci/packaging
+          tap="$(brew --repository rustle-ci/packaging)"
+          mkdir -p "$tap/Casks" "$tap/Formula"
+          cp "$RUNNER_TEMP/homebrew-update/Casks/rustle-sync.rb" "$tap/Casks/"
+          cp "$RUNNER_TEMP/homebrew-update/Formula/rustle-sync-cli.rb" "$tap/Formula/"
+          brew style "$tap/Casks/rustle-sync.rb" "$tap/Formula/rustle-sync-cli.rb"
+          # The project tap accepts ad-hoc signed apps. Verify code seals separately
+          # rather than requiring the official cask Gatekeeper signing audit.
+          brew audit --cask --online --except=signing rustle-ci/packaging/rustle-sync
+          brew audit --formula --online rustle-ci/packaging/rustle-sync-cli
+          brew install --formula --build-from-source rustle-ci/packaging/rustle-sync-cli
+          brew test rustle-ci/packaging/rustle-sync-cli
+      - name: Install cask alongside the formula and verify independent CLI paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          appdir="$RUNNER_TEMP/homebrew-apps"
+          mkdir "$appdir"
+          brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
+          app="$appdir/Rustle Sync.app"
+          cli="$(brew --prefix rustle-ci/packaging/rustle-sync-cli)/bin/rustle-sync"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
+          # The downloaded bundled CLI was exercised before installation.
+          # Do not launch quarantined app code or change Gatekeeper policy in CI.
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
+          [[ -x "$app/Contents/MacOS/rustle-sync" ]]
+          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
+          brew uninstall --cask rustle-ci/packaging/rustle-sync
+          [[ ! -e "$app" ]]
+          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stable-homebrew-update
+          path: ${{ runner.temp }}/homebrew-update
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stable-homebrew-update
+          path: ${{ runner.temp }}/homebrew-update
+      - name: Audit, build and test formula (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap-new --no-git rustle-ci/packaging
+          tap="$(brew --repository rustle-ci/packaging)"
+          mkdir -p "$tap/Formula"
+          cp "$RUNNER_TEMP/homebrew-update/Formula/rustle-sync-cli.rb" "$tap/Formula/"
+          brew style "$tap/Formula/rustle-sync-cli.rb"
+          brew audit --formula --online rustle-ci/packaging/rustle-sync-cli
+          brew install --formula --build-from-source rustle-ci/packaging/rustle-sync-cli
+          brew test rustle-ci/packaging/rustle-sync-cli
+
+  propose:
+    # Release-driven runs are read-only. A maintainer can later dispatch this
+    # workflow with propose=true, using a separately scoped tap credential.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.propose
+    needs: [prepare, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: homebrew-tap
+    concurrency:
+      group: homebrew-tap-update
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stable-homebrew-update
+          path: ${{ runner.temp }}/homebrew-update
+      - name: Propose an update PR (never merge or create a repository)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == zhongkechen/rustle-sync ]]
+          : "${GH_TOKEN:?Configure a token scoped to the existing homebrew-tap repository}"
+          tap=zhongkechen/homebrew-tap
+          version="$(PYTHONPATH=packaging/homebrew python3 -c 'import sys; from prepare_tap import stable_version; print(stable_version(sys.argv[1]))' "$RELEASE_TAG")"
+          [[ "$(gh repo view "$tap" --json nameWithOwner,isPrivate,isArchived --jq 'select(.isPrivate == false and .isArchived == false) | .nameWithOwner')" == "$tap" ]]
+          base="$(gh repo view "$tap" --json defaultBranchRef --jq '.defaultBranchRef.name')"
+          branch="rustle-sync-v$version"
+          [[ "$base" != "$branch" ]]
+          gh auth setup-git
+          clone="$RUNNER_TEMP/project-tap"
+          git clone --depth 1 --branch "$base" "https://github.com/$tap.git" "$clone"
+          python3 packaging/homebrew/check_tap_update.py --tag "$RELEASE_TAG" \
+            --current "$clone" --prepared "$RUNNER_TEMP/homebrew-update"
+          cd "$clone"
+          git switch --create "$branch"
+          mkdir -p Casks Formula
+          cp "$RUNNER_TEMP/homebrew-update/Casks/rustle-sync.rb" Casks/
+          cp "$RUNNER_TEMP/homebrew-update/Formula/rustle-sync-cli.rb" Formula/
+          git add -- Casks/rustle-sync.rb Formula/rustle-sync-cli.rb
+          if git diff --cached --quiet; then
+            echo "Tap already contains these exact definitions."
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            echo "::error::Tap update branch already exists; inspect the prior proposal."
+            exit 1
+          else
+            status=$?
+            [[ "$status" == 2 ]]  # Git returns 2 for no matching refs; fail on transport errors.
+          fi
+          git -c user.name="Rustle Sync release automation" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Update Rustle Sync to $RELEASE_TAG"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$tap" --head "$branch" --base "$base" \
+            --title "Update Rustle Sync to $RELEASE_TAG" \
+            --body "Prepared from verified stable release assets; Homebrew audits and macOS/Linux formula tests passed. Review the source, cask, and service acceptance checks before manually merging."

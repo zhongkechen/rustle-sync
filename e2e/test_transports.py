@@ -22,6 +22,22 @@ class TransportTests(DaemonTestCase):
         peers = node.http("GET", f"folders/{folder_id}/peers")["peers"]
         return {peer["transport"] for peer in peers if peer.get("online") and peer.get("transport")}
 
+    def wait_for_idle_cadence(self, label, completed, authenticated):
+        # Observe the transition away from the normal 3s cadence before
+        # starting the steady-state 25s tunnel measurement. A count of two
+        # alone may still be inside the verified idle warmup.
+        last_count, last_change = completed(), time.monotonic()
+
+        def settled():
+            nonlocal last_count, last_change
+            now = time.monotonic()
+            current = completed()
+            if current != last_count:
+                last_count, last_change = current, now
+            return authenticated() and now - last_change >= 5
+
+        wait_for(label, 18, settled)
+
     @requires_version("v2", feature="transport")
     def test_idle_direct_reconciliation_reduces_tunnels_and_wakes_for_edits(self):
         # Production synchronization cadence, one known-host initiator:
@@ -39,7 +55,8 @@ class TransportTests(DaemonTestCase):
         def completed():
             return target.http("GET", "client/session")["completed_tunnels"]
 
-        wait_for("settled authenticated direct reconcile", 18, lambda: completed() >= 2)
+        self.wait_for_idle_cadence("settled authenticated direct reconcile", completed,
+                                   lambda: completed() >= 2)
         start = completed()
         # Deliberate measurement interval, not a synchronization sleep.
         time.sleep(25)
@@ -69,12 +86,18 @@ class TransportTests(DaemonTestCase):
                                 "--public-host", LOOPBACK, relay_port=relay_port):
                 settings = {
                     "trackers": [f"{LOOPBACK}:{tracker_port}"], "relays": [f"{LOOPBACK}:{relay_port}"],
-                    "tunnel_protocols": ["relay"], "tracker_protocols": ["tcp"],
                     "external_port": unreachable_port, "relay_fallback_delay": 0.3,
                     "lan_discovery": False, "enable_dht": False, "folder_rescan_interval": 3,
                 }
-                source = self.start_node("idle-relay-source", command=self.peer_command, **settings)
-                target = self.start_node("idle-relay-target", **settings)
+                # Exercise the peer's normal Tracker selection and relay fallback.
+                # Restrict only the target's transport: both advertised TCP
+                # endpoints are unreachable, and no known hosts or LAN discovery
+                # can provide a direct route. The peer may need to attempt a
+                # preferred Tracker transport before falling back to TCP.
+                source = self.start_node("idle-relay-source", command=self.peer_command,
+                                         tunnel_protocols=["tcp", "relay"], **settings)
+                target = self.start_node("idle-relay-target", tunnel_protocols=["relay"],
+                                         tracker_protocols=["tcp"], **settings)
                 toggles = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": True}
                 owner = source.control("share_create", path=str(source.share), version=2, **toggles)
                 folder = target.http("POST", "folders", {
@@ -89,8 +112,8 @@ class TransportTests(DaemonTestCase):
                 def completed():
                     return target.http("GET", "client/session")["completed_outbound_tunnels"]
 
-                wait_for("settled authenticated relay reconcile", 18,
-                         lambda: target.http("GET", "client/session")["completed_tunnels"] >= 2)
+                self.wait_for_idle_cadence("settled authenticated relay reconcile", completed,
+                                           lambda: target.http("GET", "client/session")["completed_tunnels"] >= 2)
                 start = completed()
                 time.sleep(25)
                 count = completed() - start

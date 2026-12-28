@@ -19,10 +19,17 @@ const roster = process.env.RUSTLE_PEER_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_PEER_BROWSER_CASE) : null;
 const selective = process.env.RUSTLE_SELECTIVE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_SELECTIVE_BROWSER_CASE) : null;
+const selectiveMode = process.env.RUSTLE_SELECTIVE_MODE_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_SELECTIVE_MODE_BROWSER_CASE) : null;
 const fileTree = process.env.RUSTLE_FILE_TREE_BROWSER_CASE === "1";
+const addShare = process.env.RUSTLE_ADD_SHARE_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_ADD_SHARE_BROWSER_CASE) : null;
+const folderLink = process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE) : null;
 const apiKeyCase = process.env.RUSTLE_API_KEY_BROWSER_CASE || "";
+const checkLanguage = process.env.RUSTLE_BROWSER_CHECK_LANGUAGE === "1";
 const authStatuses = [];
-const deadline = Date.now() + (advanced || roster || selective || fileTree ? 75_000 : 45_000);
+const deadline = Date.now() + (advanced || roster || selective || selectiveMode || fileTree || addShare || folderLink ? 75_000 : 45_000);
 let acceptedDialogs = 0;
 const outstanding = new Map();
 const pageErrors = [];
@@ -268,6 +275,36 @@ async function peerRosterWorkflow() {
         document.querySelectorAll('#peers-list tbody tr').length === 0`);
 }
 
+async function addShareWorkflow() {
+    const field = id => `document.getElementById(${JSON.stringify(id)})`;
+    await until("dashboard ready", `document.readyState === "complete" && !!${field("btn-add-folder")}`);
+    await evaluate(`document.querySelector('#btn-add-folder').click()`);
+    await until("add share modal open", `!document.querySelector('#modal-add').classList.contains('hidden')`);
+    const modes = await evaluate(`[...document.querySelector('#add-key-mode').options].map(option => option.value)`);
+    if (JSON.stringify(modes) !== JSON.stringify(["D", "G", "A"])) {
+        throw new Error("Add share mode selector must offer D, G and A only");
+    }
+    await evaluate(`document.querySelector('#modal-add [data-close="modal-add"]').click()`);
+    await until("add share modal closed", `document.querySelector('#modal-add').classList.contains('hidden')`);
+    for (const entry of addShare) {
+        await evaluate(`document.querySelector('#btn-add-folder').click()`);
+        await until("add share form ready", `!document.querySelector('#modal-add').classList.contains('hidden')`);
+        await evaluate(`(() => {
+            document.querySelector('#add-key-mode').value = ${JSON.stringify(entry.mode)};
+            document.querySelector('#add-key-mode').dispatchEvent(new Event('change'));
+            document.querySelector('#add-path').value = ${JSON.stringify(entry.path)};
+            document.querySelector('#add-lan').checked = false;
+            document.querySelector('#form-add-folder').requestSubmit();
+        })()`);
+        await until("created share opened", `document.querySelector('#modal-add').classList.contains('hidden') &&
+            !document.querySelector('#modal-detail').classList.contains('hidden')`);
+        await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+        await until("detail closed", `document.querySelector('#modal-detail').classList.contains('hidden')`);
+        await until("created share listed", `[...document.querySelectorAll('.folder-name')]
+            .some(el => el.textContent === ${JSON.stringify(entry.name)})`);
+    }
+}
+
 async function selectiveImport() {
     const field = id => `document.getElementById(${JSON.stringify(id)})`;
     const row = name => `[...document.querySelectorAll('.folder-name')].some(e => e.textContent === ${JSON.stringify(name)})`;
@@ -319,6 +356,84 @@ async function selectiveImport() {
         await until("share details show the same mode after reload", `${field("detail-title")}.textContent === ${JSON.stringify(entry.name)} && ${mode}`);
         await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
     }
+}
+
+async function selectiveModeWorkflow() {
+    for (const entry of selectiveMode) {
+        const english = !entry.enabled;
+        await until("language selector ready", "!!document.querySelector('#lang-select')");
+        await evaluate(`(() => {
+            const control = document.querySelector('#lang-select');
+            control.value = "${english ? "en" : "zh-CN"}";
+            control.dispatchEvent(new Event("change"));
+        })()`);
+        const name = JSON.stringify(entry.name);
+        const row = `[...document.querySelectorAll('.folder-name')].find(e => e.textContent === ${name})`;
+        await until("share listed", `!!${row}`);
+        await evaluate(`${row}.closest('.folder-row').querySelector('.folder-actions button:last-child').click()`);
+        const mode = "document.querySelector('#pref-selective')";
+        const ready = `document.querySelector('#detail-title').textContent === ${name} && ${mode} && !${mode}.disabled`;
+        await until("editable share mode", ready);
+        const initial = await evaluate(`${mode}.checked`);
+        if (initial === entry.enabled) throw new Error("Initial selective sync mode is incorrect");
+        await evaluate(`${mode}.click(); document.querySelector('#pref-priority').value = '2'; document.querySelector('#form-prefs').requestSubmit()`);
+        const expected = JSON.stringify(entry.enabled ? "选择性同步" : "Full sync");
+        const confirmed = `${ready} && ${mode}.checked === ${entry.enabled} && document.querySelector('#detail-sync-mode').textContent === ${expected}`;
+        await until("updated sync mode shown", confirmed);
+        await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+        const navigation = await call("Page.navigate", {url: url + "?mode=" + encodeURIComponent(entry.name)}, sessionId);
+        if (navigation.errorText) throw new Error(navigation.errorText);
+        await until("share listed after reload", `!!${row}`);
+        await evaluate(`${row}.closest('.folder-row').querySelector('.folder-actions button:last-child').click()`);
+        await until("updated sync mode restored after reload", confirmed);
+        await evaluate(`document.querySelector('[data-close="modal-detail"]').click()`);
+    }
+}
+
+async function folderLinkJoin() {
+    const field = id => `document.getElementById(${JSON.stringify(id)})`;
+    await until("join controls ready", `document.readyState === "complete" && !!${field("btn-add-folder")}`);
+    await evaluate(`(() => {
+        const fixture = ${JSON.stringify(folderLink)};
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+            if (args[0] !== '/api/v2/folders' || args[1]?.method !== 'POST') return original(...args);
+            window.fetch = original;
+            const request = JSON.parse(args[1].body);
+            const response = await original(...args);
+            window.folderLinkJoin = {
+                secret: request.secret, link: request.link ?? null,
+                known_hosts: request.known_hosts, status: response.status,
+            };
+            return response;
+        };
+        document.querySelector('#btn-add-folder').click();
+        document.querySelector('[data-add-mode="join"]').click();
+        for (const [element, value] of Object.entries({
+            'add-secret': fixture.link, 'add-path': fixture.path,
+        })) {
+            const control = document.getElementById(element);
+            control.value = value;
+            control.dispatchEvent(new Event('input'));
+        }
+        document.getElementById('add-hosts').value = '';
+        for (const flag of ['lan', 'dht', 'tracker', 'relay']) {
+            document.getElementById('add-' + flag).checked = false;
+        }
+        document.getElementById('form-add-folder').requestSubmit();
+    })()`);
+    await until("join response received", "window.folderLinkJoin && typeof window.folderLinkJoin.status === 'number'");
+    const posted = await evaluate("window.folderLinkJoin");
+    if (posted.secret !== folderLink.link || posted.link !== null) {
+        throw new Error("Join form did not send the pasted folder link in secret");
+    }
+    if (!Array.isArray(posted.known_hosts) || posted.known_hosts.length !== 0) {
+        throw new Error("Join form did not send an empty known_hosts list");
+    }
+    if (posted.status !== 200) {
+        throw new Error("Join by folder link returned HTTP " + posted.status);
+    }
+    await until("joined share listed", `[...document.querySelectorAll('.folder-name')].some(e => e.textContent === ${JSON.stringify(folderLink.name)})`);
 }
 
 async function fileTreeWorkflow() {
@@ -422,12 +537,45 @@ async function apiKeyWorkflow() {
     await until("dashboard reauthenticated", `(${loaded}) && !(${visible})`);
 }
 
+async function setBrowserLanguage(language) {
+    // Chromium may inherit an English or a Chinese system locale on CI.
+    // Explicitly set the browser language, rather than the application's preference.
+    await call("Network.setUserAgentOverride", {
+        userAgent: await evaluate("navigator.userAgent"), acceptLanguage: language,
+    }, sessionId);
+}
+
+async function languageWorkflow() {
+    const state = lang => `document.documentElement?.lang === ${JSON.stringify(lang)} && ` +
+        `document.querySelector('#lang-select')?.value === ${JSON.stringify(lang)}`;
+    const net = "document.querySelector('#stat-net-extra')?.textContent";
+    const englishLabel = String.raw`/^DHT :\d+ \(0 nodes\) · Compression: Off$/.test(${net})`;
+    const chineseLabel = String.raw`/^DHT :\d+ \(0 节点\) · 流压缩: 关闭$/.test(${net})`;
+    const select = async lang => evaluate(`(() => {
+        const control = document.querySelector('#lang-select');
+        control.value = ${JSON.stringify(lang)};
+        control.dispatchEvent(new Event('change'));
+    })()`);
+    await until("fresh English browser uses English and translates both status fragments",
+        `navigator.language.toLowerCase().startsWith('en') && ${state('en')} && ${englishLabel}`);
+    await select("zh-CN");
+    await until("language selector restores Chinese", `${state('zh-CN')} && ${chineseLabel}`);
+    const destination = url + "?language=reload";
+    const result = await call("Page.navigate", {url: destination}, sessionId);
+    if (result.errorText) throw new Error(result.errorText);
+    await until("stored Chinese preference overrides browser English after reload",
+        `location.href === ${JSON.stringify(destination)} && navigator.language.toLowerCase().startsWith('en') && ${state('zh-CN')} && ${chineseLabel}`);
+}
+
 let lastText = "";
 try {
     const {targetId} = await call("Target.createTarget", {url: "about:blank"});
     ({sessionId} = await call("Target.attachToTarget", {targetId, flatten: true}));
     await call("Runtime.enable", {}, sessionId);
     await call("Log.enable", {}, sessionId);
+    // Existing workflows assert the original Chinese labels. Keep their browser
+    // locale deterministic; the smoke workflow separately exercises English.
+    await setBrowserLanguage(checkLanguage ? "en-US" : "zh-CN");
     if (advanced) {
         await call("Page.enable", {}, sessionId);
         await advancedWorkflow();
@@ -440,9 +588,13 @@ try {
     } else {
         const navigation = await call("Page.navigate", {url}, sessionId);
         if (navigation.errorText) throw new Error(navigation.errorText);
+        if (checkLanguage) await languageWorkflow();
         if (roster) await peerRosterWorkflow();
         if (selective) await selectiveImport();
+        if (selectiveMode) await selectiveModeWorkflow();
+        if (folderLink) await folderLinkJoin();
         if (fileTree) await fileTreeWorkflow();
+        if (addShare) await addShareWorkflow();
         while (Date.now() < deadline) {
             const evaluated = await call("Runtime.evaluate", {
                 expression: "document.body?.innerText ?? ''", returnByValue: true,

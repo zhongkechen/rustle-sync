@@ -419,6 +419,15 @@ before matching components. Reject malformed encodings and invalid paths.
 This encoding applies only to the stored lists. `legacy_placeholders`
 identifies placeholder handling for Resilio imports.
 
+My Devices standard registrations may also contain `native_group` (the
+40-character lowercase hex M-share ID), `native_id` (a signed 64-bit JSON
+integer, opaque group-wide folder ID), and `native_pending` (boolean,
+default false). Both ID fields are absent/null or present together; they
+are distinct from the local registration's `id`. A pending initial
+publication is persisted before writing the group record, and cleared
+after successful publication. Never re-create a missing group record
+merely because an already-published mapping remains on disk.
+
 ### Node settings
 
 Persist the effective choice when changed. Absent optional preferences
@@ -667,7 +676,12 @@ protocol.
   entries. `invite_ids` maps the same wire routing IDs to separate random
   20-byte handles for the management API. Entries from development builds that
   recorded an expiry but no management handle are inactive and must be
-  reissued; the invitation link and wire identifier formats do not change. Revocation removes all three records without changing ACLs or
+  reissued; the invitation link and wire identifier formats do not change.
+  Optional `invite_uses` maps the same invitation IDs to the remaining
+  integer use count. A missing entry means the invitation is unlimited until
+  expiry. A zero remaining count stops new applicants while existing requests
+  for that invitation can still complete. Revocation removes the invitation,
+  expiry, management ID and remaining-use records without changing ACLs or
   membership records.
 - Owners index `invites` by SHA-1 of the raw invitation secret and `members`
   by Keccak-256 of the bencoded public-key dictionary. Each member has a
