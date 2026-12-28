@@ -1,24 +1,12 @@
 name: "CodeQL Advanced"
 
 on:
+  # Keep the same five configurations on the base branch and every PR.
+  # Path filters can omit an analysis needed for the PR comparison.
   push:
     branches: [ "master" ]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'Package.swift'
   pull_request:
     branches: [ "master" ]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'Package.swift'
   schedule:
     - cron: '42 6 * * 1'
   workflow_dispatch:
@@ -33,7 +21,7 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       security-events: write
@@ -52,6 +40,9 @@ jobs:
           build-mode: none
         - language: rust
           build-mode: none
+        # Retain the historical codeql.yml /language:swift configuration.
+        - language: swift
+          build-mode: autobuild
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
