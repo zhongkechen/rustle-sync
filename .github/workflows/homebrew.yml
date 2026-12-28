@@ -20,11 +20,6 @@ on:
         required: true
   pull_request:
     branches: [master]
-    paths:
-      - '.github/workflows/homebrew.yml'
-      - '.github/workflows/macos-ci.yml'
-      - '.github/workflows/release.yml'
-      - 'packaging/homebrew/**'
 
 permissions:
   contents: read
@@ -34,7 +29,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    uses: ./.github/workflows/ci-changes.yml
+    with:
+      suite: homebrew
+
   offline:
+    needs: changes
+    if: needs.changes.outputs.required == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -47,7 +49,8 @@ jobs:
           bash -n packaging/homebrew/test_verify_dmg.sh
 
   verify-dmg:
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.required == 'true' && github.event_name == 'pull_request'
     runs-on: macos-15
     timeout-minutes: 5
     steps:
@@ -249,3 +252,19 @@ jobs:
           gh pr create --repo "$tap" --head "$branch" --base "$base" \
             --title "Update Rustle Sync to $RELEASE_TAG" \
             --body "Prepared from verified stable release assets; Homebrew audits and macOS/Linux formula tests passed. Review the source, cask, and service acceptance checks before manually merging."
+
+  gate:
+    name: Homebrew CI Gate
+    if: always() && github.event_name == 'pull_request'
+    needs: [changes, offline, verify-dmg]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - name: Require all selected checks to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/ci/required.py gate
