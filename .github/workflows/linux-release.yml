@@ -29,9 +29,13 @@ on:
       - '.github/workflows/container-*.yml'
       - '.github/workflows/crates-io.yml'
       - '.github/workflows/pypi.yml'
+  workflow_call:
+    inputs:
+      skip_release_gate:
+        description: Skip internal release-gate when already run by release.yml
+        type: boolean
+        default: false
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: read
@@ -84,9 +88,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  rust-ci:
-    if: github.event_name == 'release' && github.event.action == 'published'
-    uses: ./.github/workflows/rust-ci.yml
+  release-gate:
+    if: ${{ !inputs.skip_release_gate && github.event_name == 'release' && github.event.action == 'published' }}
+    uses: ./.github/workflows/release-gate.yml
     with:
       platform: linux
     permissions:
@@ -94,8 +98,11 @@ jobs:
 
   publish:
     name: Attach tested Linux binaries to the published GitHub Release
-    if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [build, rust-ci]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'release' && github.event.action == 'published' &&
+          needs.build.result == 'success' &&
+          (needs.release-gate.result == 'success' || (inputs.skip_release_gate && needs.release-gate.result == 'skipped')) }}
+    needs: [build, release-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
