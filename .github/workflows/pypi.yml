@@ -30,6 +30,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pypi-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   release-gate:
     if: ${{ !inputs.skip_release_gate && (github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
