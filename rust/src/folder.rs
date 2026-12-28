@@ -688,6 +688,29 @@ impl std::fmt::Display for RootUnavailable {
 
 impl std::error::Error for RootUnavailable {}
 
+pub(crate) const NO_CLOBBER_UNSUPPORTED: &str =
+    "destination volume cannot safely install a file without overwriting";
+
+#[derive(Debug)]
+struct NoClobberUnsupported(rustix::io::Errno);
+
+impl std::fmt::Display for NoClobberUnsupported {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{NO_CLOBBER_UNSUPPORTED}: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoClobberUnsupported {}
+
+fn no_clobber_unsupported(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<NoClobberUnsupported>())
+    })
+}
+
 #[derive(PartialEq, Eq)]
 struct TreeCacheKey {
     generation: u64,
@@ -743,6 +766,7 @@ pub(crate) struct Folder {
     volume_override: Mutex<Option<VolumeBehavior>>,
     volume_cache: Mutex<Option<VolumeBehavior>>,
     name_conflicts: Mutex<BTreeMap<RelativePath, String>>,
+    install_errors: Mutex<BTreeSet<RelativePath>>,
     remote_live: Mutex<Option<BTreeSet<RelativePath>>>,
 }
 
@@ -801,6 +825,7 @@ impl Folder {
             volume_override: Mutex::new(None),
             volume_cache: Mutex::new(None),
             name_conflicts: Mutex::new(BTreeMap::new()),
+            install_errors: Mutex::new(BTreeSet::new()),
             remote_live: Mutex::new(None),
         })
     }
@@ -835,6 +860,7 @@ impl Folder {
             volume_override: Mutex::new(None),
             volume_cache: Mutex::new(None),
             name_conflicts: Mutex::new(BTreeMap::new()),
+            install_errors: Mutex::new(BTreeSet::new()),
             remote_live: Mutex::new(None),
         })
     }
@@ -870,6 +896,29 @@ impl Folder {
 
     pub(crate) fn name_conflict_message(&self) -> Option<String> {
         self.name_conflicts.lock().unwrap().values().next().cloned()
+    }
+
+    pub(crate) fn install_error_message(&self) -> Option<&'static str> {
+        (!self.install_errors.lock().unwrap().is_empty()).then_some(NO_CLOBBER_UNSUPPORTED)
+    }
+
+    fn observe_install_error(
+        &self,
+        path: &RelativePath,
+        error: Option<&anyhow::Error>,
+        completed: bool,
+    ) {
+        let mut failures = self.install_errors.lock().unwrap();
+        if error.is_some_and(no_clobber_unsupported) {
+            // Keep a bounded set of blocked paths. Successful unrelated
+            // transfers and routine peer disconnects must not hide this error.
+            if failures.len() >= 1000 && !failures.contains(path) {
+                failures.pop_first();
+            }
+            failures.insert(path.clone());
+        } else if completed {
+            failures.remove(path);
+        }
     }
 
     fn remember_conflict(&self, path: RelativePath, message: String) {
@@ -1922,6 +1971,7 @@ impl Folder {
     ) -> Result<bool> {
         let path = incoming.0.disk_path.clone();
         let result = self.finish_inner(incoming, info, cache, commit);
+        self.observe_install_error(&path, result.as_ref().err(), matches!(result, Ok(true)));
         self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
         result
     }
@@ -2092,6 +2142,7 @@ impl Folder {
             // The file is absent and its signed record is now a tombstone.
             // Only its owned placeholder needs to be removed.
             self.remove_deleted_placeholder(&path);
+            self.observe_install_error(&path, None, true);
         }
         Ok(consumed)
     }
@@ -2158,6 +2209,7 @@ impl Folder {
         };
         let path = plan.disk_path.clone();
         let result = self.apply_without_data_tracked(&mut index, plan, refresh_placeholders);
+        self.observe_install_error(&path, result.as_ref().err(), matches!(result, Ok(true)));
         self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
         result.map(|_| ())
     }
@@ -2670,9 +2722,7 @@ fn rename_file_noclobber(
         {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                format!(
-                    "destination volume cannot safely install a file without overwriting: {error}"
-                ),
+                NoClobberUnsupported(error),
             ))
         }
         Err(error) => Err(error.into()),
@@ -3052,6 +3102,42 @@ pub(crate) fn display_path(path: RelativePath) -> String {
 #[cfg(test)]
 mod noclobber_tests {
     use super::*;
+
+    #[test]
+    fn unsupported_volume_error_survives_unrelated_success() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            key,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let parent = OpenDirectory::root(&root)?;
+        let temporary = parent.create_temp(".rustle-sync-")?;
+        // Exercise the same error wrapper and source chain as persist_noclobber.
+        let error = anyhow::Error::new(DirPersistError {
+            file: temporary,
+            error: io::Error::new(
+                io::ErrorKind::Unsupported,
+                NoClobberUnsupported(rustix::io::Errno::NOTSUP),
+            ),
+        });
+        let blocked = vec![b"blocked".to_vec()];
+        folder.observe_install_error(&blocked, Some(&error), false);
+        assert_eq!(folder.install_error_message(), Some(NO_CLOBBER_UNSUPPORTED));
+        folder.observe_install_error(&vec![b"unrelated".to_vec()], None, true);
+        assert_eq!(folder.install_error_message(), Some(NO_CLOBBER_UNSUPPORTED));
+        drop(error);
+        assert!(parent.read_dir()?.is_empty());
+        folder.observe_install_error(&blocked, None, true);
+        assert_eq!(folder.install_error_message(), None);
+        Ok(())
+    }
 
     #[test]
     fn no_clobber_keeps_concurrent_local_file_and_cleans_temporary() -> Result<()> {

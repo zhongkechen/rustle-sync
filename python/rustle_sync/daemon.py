@@ -1768,7 +1768,7 @@ class Node:
 
         with folder.lock:
             if connected or (not addresses and not tracker_snapshot):
-                folder.error = next(iter(folder.name_conflicts.values()), "")
+                folder.error = folder.install_error_message() or next(iter(folder.name_conflicts.values()), "")
             elif error:
                 folder.error = error
         if config.service and config.id == MASTER_FOLDER_ID:

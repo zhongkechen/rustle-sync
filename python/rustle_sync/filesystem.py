@@ -230,6 +230,13 @@ _EXCLUSIVE_RENAME = _exclusive_rename()
 _RENAME_UNSUPPORTED = frozenset((errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM))
 
 
+NO_CLOBBER_UNSUPPORTED = "Destination volume cannot safely install a file without overwriting"
+
+
+class NoClobberUnsupported(OSError):
+    """Neither atomic no-replace operation is available for this file."""
+
+
 def install_noclobber(directory, source, target):
     """Publish a staged regular file/symlink without overwriting any destination.
 
@@ -249,7 +256,7 @@ def install_noclobber(directory, source, target):
         os.link(source, target, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
     except OSError as error:
         if error.errno in _RENAME_UNSUPPORTED | {errno.EPERM, errno.EMLINK}:
-            raise OSError(errno.ENOTSUP, "Destination volume cannot safely install a file without overwriting", target) from error
+            raise NoClobberUnsupported(errno.ENOTSUP, NO_CLOBBER_UNSUPPORTED, target) from error
         raise
 
 

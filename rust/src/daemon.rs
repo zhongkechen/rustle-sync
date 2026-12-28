@@ -1304,13 +1304,19 @@ impl Node {
                                     self.diagnostics
                                         .observe_folder_error(id.into(), Some(error));
                                 }
-                            } else if let Some(message) = folder.name_conflict_message() {
+                            } else if let Some(message) = folder
+                                .install_error_message()
+                                .map(str::to_owned)
+                                .or_else(|| folder.name_conflict_message())
+                            {
                                 self.diagnostics.observe_folder_error(
                                     id.into(),
                                     Some(&anyhow::anyhow!(message)),
                                 );
                             } else if self.diagnostics.folder_error(id)
                                 == json!(crate::folder::RootUnavailable.to_string())
+                                || self.diagnostics.folder_error(id)
+                                    == json!(crate::folder::NO_CLOBBER_UNSUPPORTED)
                             {
                                 self.diagnostics.clear_folder(id);
                             }
@@ -1875,7 +1881,7 @@ impl Node {
         let inspect_files = local_id.is_some() && folder.key.kind != b'F';
         let mut session = Session::new(
             tunnel,
-            folder,
+            Arc::clone(&folder),
             Arc::clone(&self.paused),
             Arc::clone(&self.rates),
         );
@@ -1919,7 +1925,10 @@ impl Node {
             let suppress = result.as_ref().err().is_some_and(|error| {
                 redundant_peer_error(&self.peer_history.lock().unwrap(), &id, error)
             });
-            if !suppress {
+            if let Some(message) = folder.install_error_message() {
+                self.diagnostics
+                    .observe_folder_error(local_id, Some(&anyhow::anyhow!(message)));
+            } else if !suppress {
                 self.diagnostics
                     .observe_folder_error(local_id, result.as_ref().err());
             }
@@ -2050,9 +2059,15 @@ fn folder_view(
     };
     view["onlinepeerscount"] = json!(online);
     view["lastsync"] = json!(mounted.map_or(0, |folder| folder.last_sync.load(Ordering::Relaxed)));
-    view["error"] = node
-        .diagnostics
-        .folder_error(registration.local_id.as_deref().unwrap_or(&id));
+    view["error"] = mounted
+        .and_then(|folder| folder.install_error_message())
+        .map_or_else(
+            || {
+                node.diagnostics
+                    .folder_error(registration.local_id.as_deref().unwrap_or(&id))
+            },
+            |message| json!(message),
+        );
     view["iswritable"] = json!(key.can_write());
     view["synclevel"] = json!(if registration.disconnected {
         0

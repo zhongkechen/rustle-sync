@@ -10,7 +10,7 @@ import sys
 
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for, write
+from sync_scenarios import WaitTimeout, wait_for, write
 
 
 class NoClobberVolumeTests(DaemonTestCase):
@@ -44,25 +44,32 @@ class NoClobberVolumeTests(DaemonTestCase):
         probe.write_bytes(b"probe")
         destination = mount / "rename-copy"
         libc = ctypes.CDLL(None, use_errno=True)
-        rename = libc.renamex_np
-        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        rename = libc.renameatx_np
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
         rename.restype = ctypes.c_int
-        supports_exclusive_rename = rename(os.fsencode(probe), os.fsencode(destination), 4) == 0
-        if supports_exclusive_rename:
-            self.assertEqual(destination.read_bytes(), b"probe")
-            probe.write_bytes(b"local edit")
-            self.assertNotEqual(rename(os.fsencode(probe), os.fsencode(destination), 4), 0)
-            self.assertEqual(ctypes.get_errno(), errno.EEXIST)
-            self.assertEqual(destination.read_bytes(), b"probe")
-            self.assertEqual(probe.read_bytes(), b"local edit")
-            probe.unlink()
-            destination.unlink()
-        else:
-            self.assertIn(ctypes.get_errno(), (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP,
-                                                errno.ENOSYS, errno.EPERM))
-            self.assertFalse(destination.exists())
-            self.assertEqual(probe.read_bytes(), b"probe")
-            probe.unlink()
+        fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            def exclusive_rename():
+                return rename(fd, os.fsencode(probe.name), fd, os.fsencode(destination.name), 4)
+
+            supports_exclusive_rename = exclusive_rename() == 0
+            if supports_exclusive_rename:
+                self.assertEqual(destination.read_bytes(), b"probe")
+                probe.write_bytes(b"local edit")
+                self.assertNotEqual(exclusive_rename(), 0)
+                self.assertEqual(ctypes.get_errno(), errno.EEXIST)
+                self.assertEqual(destination.read_bytes(), b"probe")
+                self.assertEqual(probe.read_bytes(), b"local edit")
+                probe.unlink()
+                destination.unlink()
+            else:
+                self.assertIn(ctypes.get_errno(), (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP,
+                                                    errno.ENOSYS, errno.EPERM))
+                self.assertFalse(destination.exists())
+                self.assertEqual(probe.read_bytes(), b"probe")
+                probe.unlink()
+        finally:
+            os.close(fd)
         return mount, supports_exclusive_rename
 
     def _check_volume(self, label, *, exfat=False):
@@ -88,9 +95,18 @@ class NoClobberVolumeTests(DaemonTestCase):
         if not supports_exclusive_rename:
             # Refuse rather than copy partial contents or overwrite a local
             # file if the driver provides neither atomic primitive.
-            wait_for(f"{label}: clear unsupported-volume error", 25, lambda:
-                     "cannot safely install a file without overwriting" in
-                     str(target.http("GET", route)["error"]).lower())
+            try:
+                wait_for(f"{label}: clear unsupported-volume error", 25, lambda:
+                         "cannot safely install a file without overwriting" in
+                         str(target.http("GET", route)["error"]).lower())
+            except WaitTimeout:
+                # Report the actual API error and deferred file failures, not
+                # the complete daemon log (which can include unrelated data).
+                deferred = [line for line in target.log.read_text(errors="replace").splitlines()
+                            if "File update deferred:" in line][-5:]
+                self.fail(f"{label}: expected unsupported-volume error; "
+                          f"folder error={target.http('GET', route)['error']!r}; "
+                          f"deferred failures={deferred!r}")
             target.stop()
             self.assertFalse((target.share / "new.bin").exists())
             self.assertFalse((target.share / "empty.bin").exists())
