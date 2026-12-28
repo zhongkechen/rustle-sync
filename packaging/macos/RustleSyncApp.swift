@@ -59,6 +59,11 @@ private struct ManagementEndpoint {
         managementHost == "[::1]" ? "::1" : managementHost
     }
     var url: URL { URL(string: "\(https ? "https" : "http")://\(bind)/gui/")! }
+    var diagnosticsURL: URL {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        components.fragment = "diagnostics"
+        return components.url!
+    }
     var arguments: [String] { ["--listen", peerBind, "--http", bind] }
 }
 
@@ -101,13 +106,24 @@ private func leafCertificateDER(from trust: SecTrust) -> Data? {
     return SecCertificateCopyData(cert) as Data
 }
 
-private final class PinnedLoopbackSessionDelegate: NSObject, URLSessionDelegate {
+private final class PinnedLoopbackSessionDelegate: NSObject, URLSessionTaskDelegate {
     private let expectedHost: String
+    private let expectedPort: Int
     private let pinnedCertificates: [Data]
+    private let onBasicChallenge: (() -> Void)?
 
-    init(expectedHost: String, pinnedCertificates: [Data]) {
+    init(expectedHost: String, expectedPort: Int, pinnedCertificates: [Data],
+         onBasicChallenge: (() -> Void)? = nil) {
         self.expectedHost = expectedHost
+        self.expectedPort = expectedPort
         self.pinnedCertificates = pinnedCertificates
+        self.onBasicChallenge = onBasicChallenge
+    }
+
+    private func isExpected(_ protectionSpace: URLProtectionSpace) -> Bool {
+        let host = protectionSpace.host
+        return protectionSpace.port == expectedPort
+            && (host == expectedHost || (expectedHost == "::1" && host == "[::1]"))
     }
 
     func urlSession(
@@ -121,16 +137,17 @@ private final class PinnedLoopbackSessionDelegate: NSObject, URLSessionDelegate 
             return
         }
 
+        guard isExpected(challenge.protectionSpace) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
         var trustError: CFError?
         if SecTrustEvaluateWithError(trust, &trustError) {
             completionHandler(.performDefaultHandling, nil)
             return
         }
 
-        let host = challenge.protectionSpace.host
-        let isExpectedHost = host == expectedHost || (expectedHost == "::1" && host == "[::1]")
-        if isExpectedHost,
-           !pinnedCertificates.isEmpty,
+        if !pinnedCertificates.isEmpty,
            let leafDER = leafCertificateDER(from: trust),
            pinnedCertificates.contains(leafDER) {
             completionHandler(.useCredential, URLCredential(trust: trust))
@@ -138,6 +155,370 @@ private final class PinnedLoopbackSessionDelegate: NSObject, URLSessionDelegate 
         }
 
         completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
+    // Never follow redirects (including 307/308 that preserve mutation bodies).
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    // Menu actions do not acquire or store management credentials. In
+    // particular, don't reuse browser login credentials or prompt for them.
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
+            urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+        } else {
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodHTTPBasic,
+               challenge.protectionSpace.realm == "Rustle Sync",
+               isExpected(challenge.protectionSpace) {
+                onBasicChallenge?()
+            }
+            completionHandler(.rejectProtectionSpace, nil)
+        }
+    }
+}
+
+private func loopbackSession(
+    endpoint: ManagementEndpoint, timeout: TimeInterval, resourceTimeout: TimeInterval? = nil,
+    onBasicChallenge: (() -> Void)? = nil
+) -> URLSession {
+    let pinnedCertificates: [Data]
+    if endpoint.https, let certificate = endpoint.sslCertificateURL,
+       let data = try? Data(contentsOf: certificate) {
+        pinnedCertificates = parsePEMCertificates(data: data)
+    } else {
+        pinnedCertificates = []
+    }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = timeout
+    configuration.timeoutIntervalForResource = resourceTimeout ?? timeout
+    configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+    configuration.urlCache = nil
+    configuration.urlCredentialStorage = nil
+    configuration.httpCookieStorage = nil
+    configuration.httpShouldSetCookies = false
+    // No system proxy for requests bound to the app's own loopback daemon.
+    configuration.connectionProxyDictionary = [
+        "HTTPEnable": false, "HTTPSEnable": false, "SOCKSEnable": false,
+        "ProxyAutoConfigEnable": false, "ProxyAutoDiscoveryEnable": false,
+    ]
+    let delegate = PinnedLoopbackSessionDelegate(
+        expectedHost: endpoint.normalizedHost, expectedPort: endpoint.port,
+        pinnedCertificates: pinnedCertificates, onBasicChallenge: onBasicChallenge
+    )
+    return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+}
+
+private enum MenuManagementError: LocalizedError, Equatable {
+    case authenticationRequired
+    case unreachable
+    case invalidResponse
+    case http(Int)
+    case invalidFolder
+
+    var errorDescription: String? {
+        switch self {
+        case .authenticationRequired: return "Management authentication required. Use Open Web UI to sign in."
+        case .unreachable: return "The local management service is unavailable."
+        case .invalidResponse: return "The local management service returned an unexpected response."
+        case .http(let status): return "The local management request failed (HTTP \(status))."
+        case .invalidFolder: return "This folder is no longer available."
+        }
+    }
+}
+
+private enum MenuManagementRequest {
+    case client, folders, alerts, session
+    case pause(Bool)
+    case rescan(String)
+
+    func makeRequest(endpoint: ManagementEndpoint) throws -> URLRequest {
+        let spec: (path: String, method: String, body: Data?)
+        switch self {
+        case .client: spec = ("client", "GET", nil)
+        case .folders: spec = ("folders", "GET", nil)
+        case .alerts: spec = ("alerts", "GET", nil)
+        case .session: spec = ("client/session", "GET", nil)
+        case .pause(let paused):
+            spec = ("client", "PATCH", Data((paused ? "{\"paused\":true}" : "{\"paused\":false}").utf8))
+        case .rescan(let id):
+            // The daemon assigns decimal or hex identifiers. Migrated IDs
+            // may contain ASCII underscores/hyphens; never interpolate route
+            // separators, percent escapes, or dots from a response.
+            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+            guard !id.isEmpty, id.utf8.count <= 128,
+                  id.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+                throw MenuManagementError.invalidFolder
+            }
+            spec = ("folders/\(id)/rescan", "POST", Data("{}".utf8))
+        }
+        var request = URLRequest(url: URL(string: "/api/v2/\(spec.path)", relativeTo: endpoint.url)!.absoluteURL)
+        request.httpMethod = spec.method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body = spec.body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return request
+    }
+}
+
+private struct ManagementEnvelope<Value: Decodable>: Decodable {
+    let status: Int
+    let data: Value
+}
+
+private func decodeMenuResponse<Value: Decodable>(
+    _ type: Value.Type, expectedURL: URL, data: Data?, response: URLResponse?, error: Error?
+) throws -> Value {
+    guard let http = response as? HTTPURLResponse, http.url == expectedURL else {
+        if let error = error as? URLError,
+           error.code == .userAuthenticationRequired || error.code == .userCancelledAuthentication {
+            throw MenuManagementError.authenticationRequired
+        }
+        throw error == nil ? MenuManagementError.invalidResponse : MenuManagementError.unreachable
+    }
+    if http.statusCode == 401 { throw MenuManagementError.authenticationRequired }
+    guard error == nil else { throw MenuManagementError.unreachable }
+    guard http.statusCode == 200 else { throw MenuManagementError.http(http.statusCode) }
+    guard http.mimeType == "application/json", let data,
+          let envelope = try? JSONDecoder().decode(ManagementEnvelope<Value>.self, from: data),
+          envelope.status == 200 else {
+        throw MenuManagementError.invalidResponse
+    }
+    return envelope.data
+}
+
+private struct MenuClientStatus: Decodable {
+    let paused: Bool
+}
+
+private struct MenuFolder: Decodable {
+    let id: String
+    let name: String
+    let path: String?
+    let secrettype: String
+    let paused: Bool
+    let onlinepeerscount: UInt64
+    let lastsync: Int64
+    let hasError: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, path, secrettype, paused, onlinepeerscount, lastsync, error
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        path = try values.decodeIfPresent(String.self, forKey: .path)
+        secrettype = try values.decode(String.self, forKey: .secrettype)
+        paused = try values.decode(Bool.self, forKey: .paused)
+        onlinepeerscount = try values.decode(UInt64.self, forKey: .onlinepeerscount)
+        lastsync = try values.decode(Int64.self, forKey: .lastsync)
+        if let message = try? values.decode(String.self, forKey: .error) {
+            hasError = !message.isEmpty
+        } else {
+            hasError = try values.decode(Int.self, forKey: .error) != 0
+        }
+    }
+
+    // Avoid letting remote names create extra lines in a native menu.
+    var supportsRescan: Bool { secrettype != "advanced" }
+
+    var menuName: String {
+        let value = (name.isEmpty ? id : name).components(separatedBy: .newlines).joined(separator: " ")
+        return String(value.prefix(80))
+    }
+}
+
+private struct MenuFolders: Decodable {
+    let folders: [MenuFolder]
+    let disconnectedfolders: [MenuFolder]
+}
+
+private struct MenuAlert: Decodable {
+    let folder: String
+    let acknowledged: Bool
+}
+
+private struct MenuAlerts: Decodable {
+    let alerts: [MenuAlert]
+}
+
+private struct MenuTransferTotals: Decodable {
+    let up: UInt64
+    let down: UInt64
+
+    func transferred(since previous: MenuTransferTotals) -> Bool {
+        // The lifetime counters do not reset with the diagnostics session.
+        // An app-managed daemon restart creates a new monitor instead.
+        up > previous.up || down > previous.down
+    }
+}
+
+private struct MenuSession: Decodable {
+    let total_transferred: MenuTransferTotals
+}
+
+private struct MenuRescanResponse: Decodable {
+    let folderid: String
+}
+
+private struct MenuSnapshot {
+    let client: MenuClientStatus
+    let folders: MenuFolders
+    let alerts: MenuAlerts
+    let session: MenuSession
+
+    enum State: String {
+        case checking = "Checking…", syncing = "Syncing", idle = "Idle", paused = "Paused", error = "Error"
+
+        var symbol: String {
+            switch self {
+            case .checking, .syncing: return "arrow.triangle.2.circlepath"
+            case .idle: return "checkmark.circle"
+            case .paused: return "pause.circle"
+            case .error: return "exclamationmark.triangle"
+            }
+        }
+    }
+
+    func state(previous: MenuSnapshot?) -> State {
+        if folders.folders.contains(where: { $0.hasError }) { return .error }
+        if client.paused { return .paused }
+        guard let previous else { return .checking }
+        return session.total_transferred.transferred(since: previous.session.total_transferred) ? .syncing : .idle
+    }
+
+    var sharePeerCount: UInt64 {
+        folders.folders.reduce(0) { count, folder in
+            let (sum, overflow) = count.addingReportingOverflow(folder.onlinepeerscount)
+            return overflow ? UInt64.max : sum
+        }
+    }
+
+    var unreadAlertCount: Int {
+        alerts.alerts.filter { !$0.acknowledged }.count
+    }
+
+    func status(for folder: MenuFolder, disconnected: Bool, previous: MenuSnapshot?) -> String {
+        if disconnected { return "Disconnected" }
+        if folder.hasError { return "Error" }
+        if client.paused || folder.paused { return "Paused" }
+        if let old = previous?.folders.folders.first(where: { $0.id == folder.id }),
+           folder.lastsync > old.lastsync {
+            return "Recently synced"
+        }
+        return "Ready"
+    }
+}
+
+private final class MenuRequestResult<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Value, Error>?
+
+    func store(_ value: Result<Value, Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        result = value
+    }
+
+    func get() throws -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let result else { throw MenuManagementError.unreachable }
+        return try result.get()
+    }
+}
+
+// Calls are serialized by the menu's utility queue. Nothing blocks AppKit's
+// main thread, and invalidation cancels in-flight work on stop or restart.
+private final class MenuManagementClient {
+    let queue = DispatchQueue(label: "io.github.zhongkechen.rustle-sync.menu-management", qos: .utility)
+    private let endpoint: ManagementEndpoint
+    private let session: URLSession
+    private let authChallenge: ReadinessResult
+    private let lock = NSLock()
+    private var invalidated = false
+
+    init(endpoint: ManagementEndpoint) {
+        self.endpoint = endpoint
+        let challenge = ReadinessResult()
+        authChallenge = challenge
+        session = loopbackSession(endpoint: endpoint, timeout: 2.0, resourceTimeout: 30.0,
+                                  onBasicChallenge: { challenge.markReady() })
+    }
+
+    func invalidate() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated else { return }
+        invalidated = true
+        session.invalidateAndCancel()
+    }
+
+    private func request<Value: Decodable>(_ operation: MenuManagementRequest, as type: Value.Type) throws -> Value {
+        if authChallenge.isReady { throw MenuManagementError.authenticationRequired }
+        var request = try operation.makeRequest(endpoint: endpoint)
+        let timeout: TimeInterval
+        if case .rescan = operation {
+            // A manual scan may need substantially longer than a read.
+            timeout = 30.0
+        } else {
+            timeout = 2.0
+        }
+        request.timeoutInterval = timeout
+        let expectedURL = request.url!
+        let result = MenuRequestResult<Value>()
+        let completed = DispatchSemaphore(value: 0)
+        lock.lock()
+        guard !invalidated else {
+            lock.unlock()
+            throw MenuManagementError.unreachable
+        }
+        let task = session.dataTask(with: request) { data, response, error in
+            result.store(Result { try decodeMenuResponse(type, expectedURL: expectedURL, data: data, response: response, error: error) })
+            completed.signal()
+        }
+        task.resume()
+        lock.unlock()
+        guard completed.wait(timeout: .now() + timeout + 1.0) == .success else {
+            task.cancel()
+            throw authChallenge.isReady ? MenuManagementError.authenticationRequired : MenuManagementError.unreachable
+        }
+        if authChallenge.isReady { throw MenuManagementError.authenticationRequired }
+        return try result.get()
+    }
+
+    func snapshot() throws -> MenuSnapshot {
+        try MenuSnapshot(
+            client: request(.client, as: MenuClientStatus.self),
+            folders: request(.folders, as: MenuFolders.self),
+            alerts: request(.alerts, as: MenuAlerts.self),
+            session: request(.session, as: MenuSession.self)
+        )
+    }
+
+    func perform(_ operation: MenuManagementRequest) throws {
+        switch operation {
+        case .pause(let paused):
+            let status = try request(operation, as: MenuClientStatus.self)
+            guard status.paused == paused else { throw MenuManagementError.invalidResponse }
+        case .rescan(let id):
+            let result = try request(operation, as: MenuRescanResponse.self)
+            guard result.folderid == id else { throw MenuManagementError.invalidResponse }
+        default:
+            throw MenuManagementError.invalidResponse
+        }
     }
 }
 
@@ -336,10 +717,20 @@ private final class ReadinessResult: @unchecked Sendable {
     }
 }
 
-final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
+final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
+    private var pauseMenuItem: NSMenuItem!
+    private var sharesMenuItem: NSMenuItem!
+    private var diagnosticsMenuItem: NSMenuItem!
+    private var menuClient: MenuManagementClient?
+    private var menuPollTimer: Timer?
+    private var menuSnapshot: MenuSnapshot?
+    private var menuPolling = false
+    private var menuMutating = false
+    private var menuTracking = false
+    private var menuShareRefreshPending = false
     private var daemon: Process?
     private var daemonStartDate: Date?
     private var daemonPipe: Pipe?
@@ -359,6 +750,9 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
     private var suppressBrowser: Bool { env["RUSTLE_SYNC_APP_NO_BROWSER"] == "1" }
     private var suppressAlerts: Bool { env["RUSTLE_SYNC_APP_NO_UI_ALERTS"] == "1" }
     private var readyFilePath: String? { env["RUSTLE_SYNC_APP_READY_FILE"] }
+    // Optional smoke-test output; contains aggregate state only, not paths,
+    // share names, keys, or credentials.
+    private var menuStatusFilePath: String? { env["RUSTLE_SYNC_APP_STATUS_FILE"] }
 
     private var storageDirectory: URL {
         if let override = env["RUSTLE_SYNC_APP_STORAGE_DIR"], !override.isEmpty {
@@ -523,9 +917,25 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        // AppKit's automatic validation otherwise re-enables unavailable
+        // controls simply because their target responds to the selector.
+        menu.autoenablesItems = false
+        menu.delegate = self
         statusMenuItem = NSMenuItem(title: "Rustle Sync: Starting…", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+        pauseMenuItem = NSMenuItem(title: "Pause / Resume Sync", action: #selector(toggleGlobalPause), keyEquivalent: "")
+        pauseMenuItem.target = self
+        pauseMenuItem.isEnabled = false
+        menu.addItem(pauseMenuItem)
+
+        sharesMenuItem = NSMenuItem(title: "Shares", action: nil, keyEquivalent: "")
+        sharesMenuItem.isEnabled = false
+        menu.addItem(sharesMenuItem)
+
+        diagnosticsMenuItem = NSMenuItem(title: "Status & Diagnostics", action: #selector(openDiagnostics), keyEquivalent: "")
+        diagnosticsMenuItem.target = self
+        menu.addItem(diagnosticsMenuItem)
         menu.addItem(NSMenuItem.separator())
 
         let openUIItem = NSMenuItem(title: "Open Web UI", action: #selector(openWebUI), keyEquivalent: "o")
@@ -642,6 +1052,7 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self, self.daemon === finished else { return }
                 let uptime = self.daemonStartDate.map { Date().timeIntervalSince($0) } ?? 0
+                self.stopMenuMonitoring()
                 self.cleanupProcessResources()
                 self.daemon = nil
                 self.daemonStartDate = nil
@@ -701,24 +1112,12 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
 
     private func waitForDaemonReady(process: Process, endpoint: ManagementEndpoint, openBrowser: Bool) {
         let targetURL = endpoint.url
-        let pinnedCerts: [Data]
-        if endpoint.https, let certURL = endpoint.sslCertificateURL, let raw = try? Data(contentsOf: certURL) {
-            pinnedCerts = parsePEMCertificates(data: raw)
-        } else {
-            pinnedCerts = []
-        }
-
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let deadline = Date().addingTimeInterval(10.0)
-            let sessionConfig = URLSessionConfiguration.ephemeral
-            sessionConfig.timeoutIntervalForRequest = 0.5
-            let delegate = endpoint.https
-                ? PinnedLoopbackSessionDelegate(
-                    expectedHost: endpoint.normalizedHost,
-                    pinnedCertificates: pinnedCerts
-                )
-                : nil
-            let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+            // URLSession may consume a Basic challenge before exposing the
+            // HTTP response. A matching loopback realm also proves readiness.
+            let authReady = ReadinessResult()
+            let session = loopbackSession(endpoint: endpoint, timeout: 0.5, onBasicChallenge: { authReady.markReady() })
             defer { session.invalidateAndCancel() }
 
             while Date() < deadline && process.isRunning {
@@ -736,10 +1135,11 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
                 task.resume()
                 let completed = semaphore.wait(timeout: .now() + 0.6) == .success
                 task.cancel()
-                if completed && result.isReady {
+                if (completed && result.isReady) || authReady.isReady {
                     DispatchQueue.main.async {
                         guard let self, self.daemon === process, process.isRunning else { return }
                         self.updateStatus("Rustle Sync: Running")
+                        self.startMenuMonitoring(endpoint: endpoint)
                         if let readyPath = self.readyFilePath, !readyPath.isEmpty {
                             try? "ready\n".write(toFile: readyPath, atomically: true, encoding: .utf8)
                         }
@@ -775,6 +1175,7 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
     private func stopDaemon() {
         pendingRestart?.cancel()
         pendingRestart = nil
+        stopMenuMonitoring()
         guard let process = daemon else {
             cleanupProcessResources()
             return
@@ -796,8 +1197,233 @@ final class RustleSyncAppDelegate: NSObject, NSApplicationDelegate {
         cleanupProcessResources()
     }
 
-    private func updateStatus(_ text: String) {
+    private func updateStatus(_ text: String, symbol: String = "arrow.triangle.2.circlepath") {
         statusMenuItem?.title = text
+        if let button = statusItem?.button {
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: text) {
+                image.isTemplate = true
+                button.image = image
+            }
+            button.toolTip = text
+            button.setAccessibilityLabel(text)
+        }
+    }
+
+    private func startMenuMonitoring(endpoint: ManagementEndpoint) {
+        if menuClient != nil {
+            pollMenuStatus()
+            return
+        }
+        menuClient = MenuManagementClient(endpoint: endpoint)
+        let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.pollMenuStatus()
+        }
+        menuPollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        pollMenuStatus()
+    }
+
+    private func stopMenuMonitoring() {
+        menuPollTimer?.invalidate()
+        menuPollTimer = nil
+        menuClient?.invalidate()
+        menuClient = nil
+        menuSnapshot = nil
+        menuPolling = false
+        menuMutating = false
+        menuShareRefreshPending = false
+        clearMenuControls()
+        writeMenuSmokeStatus("Stopped")
+    }
+
+    private func clearMenuControls() {
+        pauseMenuItem?.title = "Pause / Resume Sync"
+        pauseMenuItem?.isEnabled = false
+        sharesMenuItem?.title = "Shares"
+        sharesMenuItem?.submenu = nil
+        sharesMenuItem?.isEnabled = false
+        diagnosticsMenuItem?.title = "Status & Diagnostics"
+    }
+
+    private func writeMenuSmokeStatus(_ status: String) {
+        if let path = menuStatusFilePath, !path.isEmpty {
+            try? (status + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func pollMenuStatus() {
+        guard let client = menuClient, let process = daemon, process.isRunning,
+              !menuPolling, !menuMutating, !stopping else { return }
+        menuPolling = true
+        client.queue.async { [weak self] in
+            let result = Result { try client.snapshot() }
+            DispatchQueue.main.async {
+                guard let self, self.menuClient === client, !self.stopping else { return }
+                self.menuPolling = false
+                if !self.menuMutating {
+                    self.applyMenuResult(result)
+                }
+            }
+        }
+    }
+
+    private func applyMenuResult(_ result: Result<MenuSnapshot, Error>) {
+        switch result {
+        case .success(let snapshot):
+            let previous = menuSnapshot
+            menuSnapshot = snapshot
+            renderMenuSnapshot(snapshot, previous: previous)
+        case .failure(let error):
+            menuSnapshot = nil
+            menuShareRefreshPending = false
+            clearMenuControls()
+            let auth = (error as? MenuManagementError) == .authenticationRequired
+            let title = auth ? "Authentication required" : "Management unavailable"
+            updateStatus("Rustle Sync: \(title)", symbol: auth ? "lock.circle" : "exclamationmark.triangle")
+            writeMenuSmokeStatus(title)
+        }
+    }
+
+    private func renderMenuSnapshot(_ snapshot: MenuSnapshot, previous: MenuSnapshot?) {
+        let state = snapshot.state(previous: previous)
+        let count = "\(snapshot.folders.folders.count) active shares · \(snapshot.sharePeerCount) online share-peers"
+        updateStatus("Rustle Sync: \(state.rawValue) · \(count)", symbol: state.symbol)
+        pauseMenuItem.title = snapshot.client.paused ? "Resume Sync" : "Pause Sync"
+        pauseMenuItem.isEnabled = !menuMutating
+
+        let unread = snapshot.unreadAlertCount
+        diagnosticsMenuItem.title = unread == 0 ? "Status & Diagnostics" : "Status & Diagnostics (\(unread) unacknowledged)"
+        // Replacing a submenu while the user is selecting an item can
+        // dismiss it. Keep the aggregate live, then refresh the list when
+        // the menu closes. Actions still validate the current snapshot.
+        if menuTracking && sharesMenuItem.submenu != nil {
+            menuShareRefreshPending = true
+        } else {
+            rebuildSharesMenu(snapshot, previous: previous)
+        }
+        writeMenuSmokeStatus(state.rawValue)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuTracking = true
+        pollMenuStatus()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuTracking = false
+        if menuShareRefreshPending, let snapshot = menuSnapshot {
+            menuShareRefreshPending = false
+            rebuildSharesMenu(snapshot, previous: nil)
+        }
+    }
+
+    private func rebuildSharesMenu(_ snapshot: MenuSnapshot, previous: MenuSnapshot?) {
+        let shares = NSMenu()
+        shares.autoenablesItems = false
+        for folder in snapshot.folders.folders {
+            shares.addItem(makeShareMenuItem(folder, disconnected: false, snapshot: snapshot, previous: previous))
+        }
+        if !snapshot.folders.disconnectedfolders.isEmpty {
+            if !snapshot.folders.folders.isEmpty { shares.addItem(.separator()) }
+            for folder in snapshot.folders.disconnectedfolders {
+                shares.addItem(makeShareMenuItem(folder, disconnected: true, snapshot: snapshot, previous: previous))
+            }
+        }
+        if shares.items.isEmpty {
+            let empty = NSMenuItem(title: "No shares configured", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            shares.addItem(empty)
+        }
+        sharesMenuItem.submenu = shares
+        sharesMenuItem.title = "Shares (\(snapshot.folders.folders.count) active)"
+        sharesMenuItem.isEnabled = !menuMutating
+    }
+
+    private func makeShareMenuItem(
+        _ folder: MenuFolder, disconnected: Bool, snapshot: MenuSnapshot, previous: MenuSnapshot?
+    ) -> NSMenuItem {
+        let state = snapshot.status(for: folder, disconnected: disconnected, previous: previous)
+        let unread = snapshot.alerts.alerts.filter { $0.folder == folder.id && !$0.acknowledged }.count
+        let alertSuffix = unread == 0 ? "" : " · \(unread) alerts"
+        let item = NSMenuItem(title: "\(folder.menuName) · \(state)\(alertSuffix)", action: nil, keyEquivalent: "")
+        if disconnected {
+            item.isEnabled = false
+            return item
+        }
+
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let details = NSMenuItem(title: "\(folder.onlinepeerscount) online peers", action: nil, keyEquivalent: "")
+        details.isEnabled = false
+        submenu.addItem(details)
+        let open = NSMenuItem(title: "Open Folder in Finder", action: #selector(openShareFolder(_:)), keyEquivalent: "")
+        open.target = self
+        open.representedObject = folder.id
+        open.isEnabled = folder.path?.hasPrefix("/") == true
+        submenu.addItem(open)
+
+        let rescan = NSMenuItem(
+            title: folder.supportsRescan ? "Rescan" : "Rescan (unavailable for Advanced shares)",
+            action: #selector(rescanShare(_:)), keyEquivalent: ""
+        )
+        rescan.target = self
+        rescan.representedObject = folder.id
+        rescan.isEnabled = !menuMutating && folder.supportsRescan && !snapshot.client.paused && !folder.paused
+        submenu.addItem(rescan)
+        item.submenu = submenu
+        return item
+    }
+
+    private func performMenuAction(_ operation: MenuManagementRequest) {
+        guard let client = menuClient, let process = daemon, process.isRunning,
+              !menuMutating, menuSnapshot != nil else { return }
+        menuMutating = true
+        pauseMenuItem.isEnabled = false
+        sharesMenuItem.isEnabled = false
+        // Any pending poll is already ahead of this mutation on the
+        // serial queue. Discard that pre-mutation snapshot and refresh.
+        client.queue.async { [weak self] in
+            let actionResult = Result { try client.perform(operation) }
+            let snapshot = Result { try client.snapshot() }
+            DispatchQueue.main.async {
+                guard let self, self.menuClient === client, !self.stopping else { return }
+                self.menuMutating = false
+                self.applyMenuResult(snapshot)
+                if case .failure(let error) = actionResult {
+                    self.showAlert(title: "Rustle Sync management request did not complete",
+                                   message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    @objc private func toggleGlobalPause() {
+        guard let snapshot = menuSnapshot else { return }
+        performMenuAction(.pause(!snapshot.client.paused))
+    }
+
+    @objc private func rescanShare(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let snapshot = menuSnapshot, !snapshot.client.paused,
+              let folder = snapshot.folders.folders.first(where: { $0.id == id }),
+              !folder.paused, folder.supportsRescan else { return }
+        performMenuAction(.rescan(id))
+    }
+
+    @objc private func openShareFolder(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let folder = menuSnapshot?.folders.folders.first(where: { $0.id == id }),
+              let path = folder.path, path.hasPrefix("/") else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            showAlert(title: "Share folder unavailable", message: "The configured folder is not mounted or is inaccessible.")
+            return
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    @objc private func openDiagnostics() {
+        NSWorkspace.shared.open((activeEndpoint ?? managementEndpoint()).diagnosticsURL)
     }
 
     private func showAlert(title: String, message: String) {
@@ -908,6 +1534,83 @@ private func runLauncherChecks() throws {
     precondition(isManagementResponse(status: 200, challenge: nil, data: Data("<title>Rustle Sync</title><script src='/gui/app.js'></script>".utf8)))
     precondition(isManagementResponse(status: 200, challenge: nil, data: Data("<title>Rustle Sync</title><form action='/gui/login'></form>".utf8)))
 
+    precondition(split.diagnosticsURL.absoluteString == "https://[::1]:9999/gui/#diagnostics")
+    let pauseRequest = try MenuManagementRequest.pause(true).makeRequest(endpoint: custom)
+    precondition(pauseRequest.url?.absoluteString == "https://127.0.0.1:19090/api/v2/client")
+    precondition(pauseRequest.httpMethod == "PATCH")
+    precondition(pauseRequest.httpBody == Data(#"{"paused":true}"#.utf8))
+    precondition(pauseRequest.value(forHTTPHeaderField: "Content-Type") == "application/json")
+    let resumeRequest = try MenuManagementRequest.pause(false).makeRequest(endpoint: split)
+    precondition(resumeRequest.url?.absoluteString == "https://[::1]:9999/api/v2/client")
+    precondition(resumeRequest.httpBody == Data(#"{"paused":false}"#.utf8))
+    let rescanRequest = try MenuManagementRequest.rescan("fixture_123").makeRequest(endpoint: fallback)
+    precondition(rescanRequest.url?.path == "/api/v2/folders/fixture_123/rescan")
+    precondition(rescanRequest.httpMethod == "POST")
+    for id in ["", "../client", "abc%2Fdef", "a?b", "https://example.com", "a.b"] {
+        precondition((try? MenuManagementRequest.rescan(id).makeRequest(endpoint: fallback)) == nil)
+    }
+
+    let requestURL = pauseRequest.url!
+    func response(status: Int, url: URL? = nil) -> HTTPURLResponse {
+        HTTPURLResponse(url: url ?? requestURL, statusCode: status, httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"])!
+    }
+    func expectError(_ expected: MenuManagementError, _ action: () throws -> Void) {
+        do {
+            try action()
+            preconditionFailure("Expected management failure")
+        } catch {
+            precondition((error as? MenuManagementError) == expected)
+        }
+    }
+    let validData = Data(#"{"status":200,"data":{"paused":true}}"#.utf8)
+    let decoded = try decodeMenuResponse(MenuClientStatus.self, expectedURL: requestURL, data: validData,
+                                         response: response(status: 200), error: nil)
+    precondition(decoded.paused)
+    expectError(.authenticationRequired) {
+        _ = try decodeMenuResponse(MenuClientStatus.self, expectedURL: requestURL, data: nil,
+                                   response: response(status: 401), error: nil)
+    }
+    expectError(.unreachable) {
+        _ = try decodeMenuResponse(MenuClientStatus.self, expectedURL: requestURL, data: nil,
+                                   response: nil, error: URLError(.cannotConnectToHost))
+    }
+    expectError(.http(503)) {
+        _ = try decodeMenuResponse(MenuClientStatus.self, expectedURL: requestURL, data: nil,
+                                   response: response(status: 503), error: nil)
+    }
+    expectError(.invalidResponse) {
+        _ = try decodeMenuResponse(MenuClientStatus.self, expectedURL: requestURL, data: validData,
+                                   response: response(status: 200, url: URL(string: "https://example.com")!), error: nil)
+    }
+    expectError(.invalidResponse) {
+        _ = try decodeMenuResponse(MenuClientStatus.self, expectedURL: requestURL, data: Data("{}".utf8),
+                                   response: response(status: 200), error: nil)
+    }
+
+    let folderFixture = #"""
+    {"folders":[{"id":"1","name":"Share One","path":"/tmp/one","secrettype":"D","paused":false,"onlinepeerscount":3,"lastsync":10,"error":0},
+    {"id":"2","name":"Share Two","path":"/tmp/two","secrettype":"advanced","paused":true,"onlinepeerscount":0,"lastsync":0,"error":0}],
+    "disconnectedfolders":[{"id":"3","name":"Unmounted","path":null,"secrettype":"F","paused":false,"onlinepeerscount":0,"lastsync":0,"error":0}]}
+    """#
+    let folders = try JSONDecoder().decode(MenuFolders.self, from: Data(folderFixture.utf8))
+    let alerts = try JSONDecoder().decode(MenuAlerts.self, from: Data(#"{"alerts":[{"folder":"1","acknowledged":false},{"folder":"2","acknowledged":true}]}"#.utf8))
+    func snapshot(paused: Bool = false, up: UInt64 = 0, folderOverride: MenuFolders? = nil) -> MenuSnapshot {
+        MenuSnapshot(client: MenuClientStatus(paused: paused), folders: folderOverride ?? folders, alerts: alerts,
+                     session: MenuSession(total_transferred: MenuTransferTotals(up: up, down: 0)))
+    }
+    let idle = snapshot()
+    precondition(idle.sharePeerCount == 3 && idle.unreadAlertCount == 1)
+    precondition(idle.state(previous: nil) == .checking)
+    precondition(idle.state(previous: idle) == .idle)
+    precondition(snapshot(up: 23).state(previous: idle) == .syncing)
+    precondition(snapshot(paused: true, up: 23).state(previous: idle) == .paused)
+    precondition(idle.status(for: folders.folders[1], disconnected: false, previous: idle) == "Paused")
+    precondition(!folders.folders[1].supportsRescan)
+    precondition(idle.status(for: folders.disconnectedfolders[0], disconnected: true, previous: idle) == "Disconnected")
+    let failed = try JSONDecoder().decode(MenuFolders.self, from: Data(folderFixture.replacingOccurrences(of: "\"error\":0", with: "\"error\":\"Disk unavailable\"").utf8))
+    precondition(snapshot(folderOverride: failed).state(previous: idle) == .error)
+
     let samplePEM = Data("-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n".utf8)
     precondition(parsePEMCertificates(data: samplePEM) == [Data([1, 2, 3, 4])])
     precondition(parsePEMCertificates(data: Data("not a cert".utf8)).isEmpty)
@@ -957,7 +1660,41 @@ private func runLauncherChecks() throws {
     precondition(preservedConfig == Data("// sample\n{}\n".utf8))
 }
 
-try runLauncherChecks()
+private func runLiveMenuChecks(configURL: URL, statusURL: URL) throws {
+    let endpoint = ManagementEndpoint(config: try Data(contentsOf: configURL), configDirectory: configURL.deletingLastPathComponent())
+    let client = MenuManagementClient(endpoint: endpoint)
+    defer { client.invalidate() }
+    func waitForStatus(_ expected: String) throws {
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            if let actual = try? String(contentsOf: statusURL, encoding: .utf8),
+               actual.trimmingCharacters(in: .whitespacesAndNewlines) == expected { return }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw MenuManagementError.invalidResponse
+    }
+    let initial = try client.snapshot()
+    precondition(initial.folders.folders.count == 1)
+    precondition(!initial.client.paused)
+    try waitForStatus("Idle")
+    try client.perform(.pause(true))
+    let paused = try client.snapshot()
+    precondition(paused.client.paused)
+    try waitForStatus("Paused")
+    try client.perform(.pause(false))
+    let resumed = try client.snapshot()
+    precondition(!resumed.client.paused)
+    try waitForStatus("Idle")
+    try client.perform(.rescan(initial.folders.folders[0].id))
+    print("Live menu management checks passed")
+}
+
+if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--live-menu-check" {
+    try runLiveMenuChecks(configURL: URL(fileURLWithPath: CommandLine.arguments[2]),
+                          statusURL: URL(fileURLWithPath: CommandLine.arguments[3]))
+} else {
+    try runLauncherChecks()
+}
 #else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

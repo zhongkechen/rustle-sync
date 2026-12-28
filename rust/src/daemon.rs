@@ -1309,9 +1309,13 @@ impl Node {
                                     id.into(),
                                     Some(&anyhow::anyhow!(message)),
                                 );
-                            } else if self.diagnostics.folder_error(id)
-                                == json!(crate::folder::RootUnavailable.to_string())
-                            {
+                            } else if {
+                                let previous = self.diagnostics.folder_error(id);
+                                previous == json!(crate::folder::RootUnavailable.to_string())
+                                    || previous.as_str().is_some_and(|message| {
+                                        message.starts_with("Cannot store encrypted name:")
+                                    })
+                            } {
                                 self.diagnostics.clear_folder(id);
                             }
                         }
@@ -1875,7 +1879,7 @@ impl Node {
         let inspect_files = local_id.is_some() && folder.key.kind != b'F';
         let mut session = Session::new(
             tunnel,
-            folder,
+            Arc::clone(&folder),
             Arc::clone(&self.paused),
             Arc::clone(&self.rates),
         );
@@ -1920,8 +1924,15 @@ impl Node {
                 redundant_peer_error(&self.peer_history.lock().unwrap(), &id, error)
             });
             if !suppress {
+                // A successful metadata reconciliation does not imply that
+                // a destination name conflict has been resolved.
+                let conflict = result
+                    .is_ok()
+                    .then(|| folder.name_conflict_message())
+                    .flatten()
+                    .map(anyhow::Error::msg);
                 self.diagnostics
-                    .observe_folder_error(local_id, result.as_ref().err());
+                    .observe_folder_error(local_id, result.as_ref().err().or(conflict.as_ref()));
             }
         }
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
