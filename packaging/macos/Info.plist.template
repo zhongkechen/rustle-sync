@@ -36,5 +36,41 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Rustle Sync uses the local network to discover and synchronize folders with peers on your LAN.</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Rustle Sync Placeholder</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Default</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>io.github.zhongkechen.rustle-sync.placeholder</string>
+            </array>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>io.github.zhongkechen.rustle-sync.placeholder</string>
+            <key>UTTypeDescription</key>
+            <string>Rustle Sync Placeholder</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+                <string>public.plain-text</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>rsls</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>
