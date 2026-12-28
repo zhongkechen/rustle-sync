@@ -140,7 +140,7 @@ jobs:
         run: |
           cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
           adapter=rustle_adapter:RustleAdapter
-          "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --profile all \
+          "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --jobs 2 --profile all \
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$cli" --peer-command "$cli" \
             --report-json "$RUNNER_TEMP/e2e-results.json"

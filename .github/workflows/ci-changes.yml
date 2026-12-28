@@ -9,6 +9,8 @@ on:
     outputs:
       required:
         value: ${{ jobs.changes.outputs.required }}
+      macos_required:
+        value: ${{ jobs.changes.outputs.macos_required }}
 
 permissions:
   contents: read
@@ -19,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       required: ${{ steps.select.outputs.required }}
+      macos_required: ${{ steps.select.outputs.macos_required }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
@@ -39,4 +42,5 @@ jobs:
             python3 .github/ci/required.py "$SUITE"
           else
             echo "required=true" >> "$GITHUB_OUTPUT"
+            echo "macos_required=true" >> "$GITHUB_OUTPUT"
           fi
