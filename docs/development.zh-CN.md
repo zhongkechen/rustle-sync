@@ -141,7 +141,9 @@ python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$ada
 python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
-使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
+加上 `--jobs 2` 可同时运行最多两个用例。Linux 和 macOS CI 都在现有 E2E 作业内使用这个设置。默认值为 `--jobs 1`，即串行执行。每个工作进程使用独立的 Python 解释器，进入一次各自的适配器上下文，空闲时领取下一个用例。各进程协调分配动态端口。适配器需要固定 LAN 端口或其他独占资源时，请使用 `--jobs 1`。父进程按 `--list` 的顺序写出一份报告。工作进程异常退出、结果缺失、用例跳过或失败都会使命令失败。
+
+使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。并行运行时，跟踪日志会标明工作进程名。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
 
 可用 `--report-json /path/to/results.json` 记录选中的用例名、功能、耗时和实际结果。未执行的用例（例如 fixture 启动失败）标为 `not-run`。报告不包含端点命令或原始诊断；逐条断言的进度仍以控制台日志为准。
 Python 和 Rust CI 的 **Summary** 页面会为每个端到端任务展示此表；只要生成了报告，失败和未运行的用例也会列出。

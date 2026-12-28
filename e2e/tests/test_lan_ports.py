@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MPL-2.0
 """Tests for fixture LAN port negotiation."""
 
-from types import SimpleNamespace
+import multiprocessing
 import socket
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -14,6 +15,16 @@ def endpoint(port=None):
 
 
 class LanPortTests(TestCase):
+    @patch("client_adapters.socket.socket")
+    def test_parallel_allocation_retries_a_port_held_for_another_worker(self, sock):
+        ports = multiprocessing.get_context("spawn").Array("b", 65536)
+        ports[42000] = 1
+        probe = sock.return_value.__enter__.return_value
+        probe.getsockname.side_effect = [("127.0.0.1", 42000), ("127.0.0.1", 42001)]
+        with patch("client_adapters.worker_ports", ports):
+            self.assertEqual(allocate_lan_port(endpoint()), 42001)
+        self.assertEqual(ports[42001], 1)
+
     @patch("client_adapters.socket.socket")
     def test_dynamic_ipv4(self, sock):
         probe = sock.return_value.__enter__.return_value
