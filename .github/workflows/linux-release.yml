@@ -11,6 +11,7 @@ on:
       - 'packaging/macos/**'
       - 'packaging/homebrew/**'
       - 'packaging/containers/**'
+      - 'python/**'
       - '.github/workflows/macos-*.yml'
       - '.github/workflows/container-*.yml'
       - '.github/workflows/crates-io.yml'
@@ -25,20 +26,20 @@ on:
       - 'packaging/macos/**'
       - 'packaging/homebrew/**'
       - 'packaging/containers/**'
+      - 'python/**'
       - '.github/workflows/macos-*.yml'
       - '.github/workflows/container-*.yml'
       - '.github/workflows/crates-io.yml'
       - '.github/workflows/pypi.yml'
   workflow_call:
-    inputs:
-      skip_release_gate:
-        description: Skip internal release-gate when already run by release.yml
-        type: boolean
-        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: linux-release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -88,21 +89,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release-gate:
-    if: ${{ !inputs.skip_release_gate && github.event_name == 'release' && github.event.action == 'published' }}
-    uses: ./.github/workflows/release-gate.yml
-    with:
-      platform: linux
-    permissions:
-      contents: read
-
   publish:
     name: Attach tested Linux binaries to the published GitHub Release
-    if: >-
-      ${{ !cancelled() && github.event_name == 'release' && github.event.action == 'published' &&
-          needs.build.result == 'success' &&
-          (needs.release-gate.result == 'success' || (inputs.skip_release_gate && needs.release-gate.result == 'skipped')) }}
-    needs: [build, release-gate]
+    if: github.event_name == 'release' && github.event.action == 'published'
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

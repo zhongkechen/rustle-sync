@@ -6,21 +6,11 @@ on:
       implementation:
         type: string
         required: true
-      skip_release_gate:
-        description: Skip internal release-gate when already run by release.yml
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  release-gate:
-    if: ${{ !inputs.skip_release_gate && github.event_name == 'release' }}
-    uses: ./.github/workflows/release-gate.yml
-    with:
-      platform: linux
-
   build:
     name: Build and test linux/${{ matrix.arch }}
     if: github.event_name == 'pull_request' || github.event_name == 'release' || github.ref == 'refs/heads/master'
@@ -75,9 +65,9 @@ jobs:
     name: Publish the multi-platform image to GHCR
     if: >-
       ${{ !cancelled() && needs.build.result == 'success' &&
-          ((github.event_name == 'release' && (needs.release-gate.result == 'success' || (inputs.skip_release_gate && needs.release-gate.result == 'skipped'))) ||
-           (github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release-gate.result == 'skipped')) }}
-    needs: [build, release-gate]
+          (github.event_name == 'release' ||
+           (github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
