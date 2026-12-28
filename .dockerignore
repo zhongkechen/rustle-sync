@@ -16,5 +16,7 @@ python/rustle_sync/**/__pycache__/
 !rust/src/
 !rust/src/**
 rust/src/daemon/storage_schema.sql
-!containers/
-!containers/*.Dockerfile
+!packaging/
+packaging/**
+!packaging/containers/
+!packaging/containers/*.Dockerfile

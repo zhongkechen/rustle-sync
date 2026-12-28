@@ -49,9 +49,9 @@ jobs:
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --tag "$image" \
-            --file "containers/$IMPLEMENTATION.Dockerfile" .
+            --file "packaging/containers/$IMPLEMENTATION.Dockerfile" .
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
-          bash containers/smoke.sh "$image"
+          bash packaging/containers/smoke.sh "$image"
       - name: Export the tested image
         if: github.event_name == 'release' || (github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
         shell: bash
