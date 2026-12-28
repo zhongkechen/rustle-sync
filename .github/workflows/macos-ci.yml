@@ -116,7 +116,7 @@ jobs:
           py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
           rs="$PWD/rust/target/debug/rustle-sync"
           adapter=rustle_adapter:RustleAdapter
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --jobs 2 --verbose --profile all \
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$rs" --peer-command "$py" \
             --report-json "$RUNNER_TEMP/e2e-rust-to-python.json"
@@ -126,7 +126,7 @@ jobs:
           py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
           rs="$PWD/rust/target/debug/rustle-sync"
           adapter=rustle_adapter:RustleAdapter
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --jobs 2 --verbose --profile all \
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$py" --peer-command "$rs" \
             --report-json "$RUNNER_TEMP/e2e-python-to-rust.json"

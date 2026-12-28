@@ -417,9 +417,7 @@ class DiscoveryTests(DaemonTestCase):
 
     @requires_version("rustle", feature="discovery")
     def test_daemon_discovers_peer_via_dht_sync_conf(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.bind((LOOPBACK, 0))
-            dht_port = probe.getsockname()[1]
+        dht_port = allocate_lan_port()
         _, hub_port = next(self.ports)
         with self.start_hub(hub_port, "--no-tracker", "--dht", f"{LOOPBACK}:{dht_port}",
                             "--public-host", LOOPBACK) as origin:
