@@ -48,15 +48,29 @@ jobs:
           bash -n packaging/homebrew/verify_dmg.sh
           bash -n packaging/homebrew/test_verify_dmg.sh
 
-  verify-dmg:
+  select-runner:
     needs: changes
     if: needs.changes.outputs.required == 'true' && github.event_name == 'pull_request'
-    runs-on: macos-15
+    uses: ./.github/workflows/macos-runner.yml
+    with:
+      # Prioritize the longer core E2E job when both suites are selected.
+      allow_self_hosted: ${{ needs.changes.outputs.macos_required == 'false' }}
+    secrets:
+      MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
+
+  verify-dmg:
+    needs: [changes, select-runner]
+    if: needs.changes.outputs.required == 'true' && github.event_name == 'pull_request'
+    runs-on: ${{ fromJSON(needs.select-runner.outputs.labels) }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify native Apple Silicon environment
+        run: |
+          sw_vers
+          test "$(uname -m)" = arm64
       - run: bash packaging/homebrew/test_verify_dmg.sh
 
   prepare:

@@ -74,5 +74,6 @@ if __name__ == "__main__":
         print("Selected suites", sorted(selected))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print("required=" + str(sys.argv[1] in selected).lower(), file=output)
+            print("macos_required=" + str("macos" in selected).lower(), file=output)
     else:
         raise SystemExit("Unknown CI suite")

@@ -6,7 +6,6 @@ import json
 from hashlib import shake_256
 from pathlib import Path
 import secrets
-import socket
 import subprocess
 import sys
 from urllib.error import HTTPError, URLError
@@ -343,9 +342,7 @@ def link_hub_contract(target, peer, timeout):
     reserved = {target.peer_port, target.http_port, peer.peer_port}
     port = 0
     while not port or port in reserved:
-        with socket.socket() as probe:
-            probe.bind((LOOPBACK, 0))
-            port = probe.getsockname()[1]
+        port, = allocate_ports(1)
     origin = f"http://{LOOPBACK}:{port}"
     path = "/sharing/open/"
     link_url = origin + path
