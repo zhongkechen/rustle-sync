@@ -688,6 +688,29 @@ impl std::fmt::Display for RootUnavailable {
 
 impl std::error::Error for RootUnavailable {}
 
+pub(crate) const NO_CLOBBER_UNSUPPORTED: &str =
+    "destination volume cannot safely install a file without overwriting";
+
+#[derive(Debug)]
+struct NoClobberUnsupported(rustix::io::Errno);
+
+impl std::fmt::Display for NoClobberUnsupported {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{NO_CLOBBER_UNSUPPORTED}: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoClobberUnsupported {}
+
+fn no_clobber_unsupported(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<NoClobberUnsupported>())
+    })
+}
+
 #[derive(PartialEq, Eq)]
 struct TreeCacheKey {
     generation: u64,
@@ -744,6 +767,7 @@ pub(crate) struct Folder {
     volume_override: Mutex<Option<VolumeBehavior>>,
     volume_cache: Mutex<Option<VolumeBehavior>>,
     name_conflicts: Mutex<BTreeMap<RelativePath, String>>,
+    install_errors: Mutex<BTreeSet<RelativePath>>,
     remote_live: Mutex<Option<BTreeSet<RelativePath>>>,
 }
 
@@ -803,6 +827,7 @@ impl Folder {
             volume_override: Mutex::new(None),
             volume_cache: Mutex::new(None),
             name_conflicts: Mutex::new(BTreeMap::new()),
+            install_errors: Mutex::new(BTreeSet::new()),
             remote_live: Mutex::new(None),
         })
     }
@@ -838,6 +863,7 @@ impl Folder {
             volume_override: Mutex::new(None),
             volume_cache: Mutex::new(None),
             name_conflicts: Mutex::new(BTreeMap::new()),
+            install_errors: Mutex::new(BTreeSet::new()),
             remote_live: Mutex::new(None),
         })
     }
@@ -873,6 +899,29 @@ impl Folder {
 
     pub(crate) fn name_conflict_message(&self) -> Option<String> {
         self.name_conflicts.lock().unwrap().values().next().cloned()
+    }
+
+    pub(crate) fn install_error_message(&self) -> Option<&'static str> {
+        (!self.install_errors.lock().unwrap().is_empty()).then_some(NO_CLOBBER_UNSUPPORTED)
+    }
+
+    fn observe_install_error(
+        &self,
+        path: &RelativePath,
+        error: Option<&anyhow::Error>,
+        completed: bool,
+    ) {
+        let mut failures = self.install_errors.lock().unwrap();
+        if error.is_some_and(no_clobber_unsupported) {
+            // Keep a bounded set of blocked paths. Successful unrelated
+            // transfers and routine peer disconnects must not hide this error.
+            if failures.len() >= 1000 && !failures.contains(path) {
+                failures.pop_first();
+            }
+            failures.insert(path.clone());
+        } else if completed {
+            failures.remove(path);
+        }
     }
 
     fn remember_conflict(&self, path: RelativePath, message: String) {
@@ -2026,6 +2075,7 @@ impl Folder {
     ) -> Result<bool> {
         let path = incoming.0.disk_path.clone();
         let result = self.finish_inner(incoming, info, cache, commit);
+        self.observe_install_error(&path, result.as_ref().err(), matches!(result, Ok(true)));
         self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
         result
     }
@@ -2197,6 +2247,7 @@ impl Folder {
             // Only its owned placeholder needs to be removed.
             self.clear_conflict(&path);
             self.remove_deleted_placeholder(&path);
+            self.observe_install_error(&path, None, true);
         }
         Ok(consumed)
     }
@@ -2263,6 +2314,7 @@ impl Folder {
         };
         let path = plan.disk_path.clone();
         let result = self.apply_without_data_tracked(&mut index, plan, refresh_placeholders);
+        self.observe_install_error(&path, result.as_ref().err(), matches!(result, Ok(true)));
         self.observe_lock(path, result.as_ref().err(), matches!(result, Ok(true)));
         result.map(|_| ())
     }
@@ -2732,6 +2784,67 @@ pub(crate) struct DirTempFile {
     persisted: bool,
 }
 
+/// Publish a fully prepared entry without replacing any existing name.
+/// Exclusive rename works on filesystems without hard links (e.g. exFAT on
+/// implementations supporting RENAME_EXCL/RENAME_NOREPLACE). Older kernels
+/// or volumes may only support linkat. Never use a check-then-rename fallback.
+fn rename_file_noclobber(
+    source_dir: &impl std::os::fd::AsFd,
+    source: &OsStr,
+    target_dir: &impl std::os::fd::AsFd,
+    target: &OsStr,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    match unix::renameat_with(
+        source_dir,
+        source,
+        target_dir,
+        target,
+        unix::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(error)
+            if [
+                Errno::INVAL,
+                Errno::NOTSUP,
+                Errno::OPNOTSUPP,
+                Errno::NOSYS,
+                Errno::PERM,
+            ]
+            .contains(&error) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match unix::linkat(
+        source_dir,
+        source,
+        target_dir,
+        target,
+        unix::AtFlags::empty(),
+    ) {
+        Ok(()) => {
+            let _ = unix::unlinkat(source_dir, source, unix::AtFlags::empty());
+            Ok(())
+        }
+        Err(error)
+            if [
+                Errno::INVAL,
+                Errno::NOTSUP,
+                Errno::OPNOTSUPP,
+                Errno::NOSYS,
+                Errno::PERM,
+                Errno::MLINK,
+            ]
+            .contains(&error) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                NoClobberUnsupported(error),
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl DirTempFile {
     pub(crate) fn as_file(&self) -> &File {
         self.file.as_ref().expect("temporary file active")
@@ -2758,22 +2871,12 @@ impl DirTempFile {
         target: &[u8],
     ) -> std::result::Result<File, DirPersistError> {
         let target = OsStr::from_bytes(target);
-        match unix::linkat(
-            &self.dir,
-            &self.name,
-            &target_dir.0,
-            target,
-            unix::AtFlags::empty(),
-        ) {
+        match rename_file_noclobber(&self.dir, &self.name, &target_dir.0, target) {
             Ok(()) => {
-                let _ = unix::unlinkat(&self.dir, &self.name, unix::AtFlags::empty());
                 self.persisted = true;
                 Ok(self.file.take().expect("temporary file active"))
             }
-            Err(error) => Err(DirPersistError {
-                file: self,
-                error: io::Error::from(error),
-            }),
+            Err(error) => Err(DirPersistError { file: self, error }),
         }
     }
 }
@@ -3110,6 +3213,90 @@ pub(crate) fn display_path(path: RelativePath) -> String {
     OsString::from_vec(path.join(&b'/'))
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod noclobber_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_volume_error_survives_unrelated_success() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let key = ShareKey::generate(Some(2), None)?;
+        let folder = Folder::new(
+            root.clone(),
+            key,
+            temp.path().join("index"),
+            [2; 20],
+            false,
+            Preferences::default(),
+        )?;
+        let parent = OpenDirectory::root(&root)?;
+        let temporary = parent.create_temp(".rustle-sync-")?;
+        // Exercise the same error wrapper and source chain as persist_noclobber.
+        let error = anyhow::Error::new(DirPersistError {
+            file: temporary,
+            error: io::Error::new(
+                io::ErrorKind::Unsupported,
+                NoClobberUnsupported(rustix::io::Errno::NOTSUP),
+            ),
+        });
+        let blocked = vec![b"blocked".to_vec()];
+        folder.observe_install_error(&blocked, Some(&error), false);
+        assert_eq!(folder.install_error_message(), Some(NO_CLOBBER_UNSUPPORTED));
+        folder.observe_install_error(&vec![b"unrelated".to_vec()], None, true);
+        assert_eq!(folder.install_error_message(), Some(NO_CLOBBER_UNSUPPORTED));
+        drop(error);
+        assert!(parent.read_dir()?.is_empty());
+        folder.observe_install_error(&blocked, None, true);
+        assert_eq!(folder.install_error_message(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn no_clobber_keeps_concurrent_local_file_and_cleans_temporary() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
+        temporary.write_all(b"incoming")?;
+        temporary.as_file().sync_all()?;
+        fs::write(directory.path().join("target"), b"local edit")?;
+
+        let error = temporary.persist_noclobber(&parent, b"target").unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(directory.path().join("target"))?, b"local edit");
+        drop(error);
+        assert_eq!(parent.read_dir()?, vec![b"target".to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_staging_leaves_no_final_or_temporary_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        {
+            let mut temporary = parent.create_temp(".rustle-sync-")?;
+            temporary.write_all(b"partial")?;
+            assert!(!directory.path().join("target").exists());
+        }
+        assert!(parent.read_dir()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn no_clobber_publishes_complete_regular_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = OpenDirectory::root(directory.path())?;
+        let mut temporary = parent.create_temp(".rustle-sync-")?;
+        temporary.write_all(b"incoming")?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&parent, b"target")?;
+        assert_eq!(fs::read(directory.path().join("target"))?, b"incoming");
+        assert_eq!(parent.read_dir()?, vec![b"target".to_vec()]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
