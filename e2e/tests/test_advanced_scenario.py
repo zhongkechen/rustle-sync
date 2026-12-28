@@ -21,8 +21,12 @@ class AdvancedScenarioTests(unittest.TestCase):
                 events = []
 
                 def owner_control(action, /, **fields):
-                    if action == "advanced_set_member" and fields.get("role") == "write":
-                        events.append("grant-requested")
+                    if action == "advanced_set_member":
+                        if fields.get("action") == "approve":
+                            self.assertEqual(fields.get("role"), "read")
+                            events.append("read-approval-requested")
+                        elif fields.get("role") == "write":
+                            events.append("grant-requested")
                     return {
                         "advanced_create": {"id": "owner"},
                         "advanced_invite": {"invite": "synthetic"},
@@ -35,8 +39,15 @@ class AdvancedScenarioTests(unittest.TestCase):
                         return {"id": "member-folder"}
                     self.assertEqual(action, "advanced_state")
                     self.assertEqual(fields, {"id": "member-folder"})
-                    events.append("role-observed")
-                    role = "write" if receives_permission and events.count("role-observed") > 1 else "read"
+                    # The scenario now checks the initial read-only approval
+                    # before requesting the upgrade. That earlier observation
+                    # must not consume one of the delayed write-grant polls.
+                    if "grant-requested" not in events:
+                        self.assertIn("read-approval-requested", events)
+                        events.append("read-approval-observed")
+                        return {"role": "read"}
+                    events.append("write-grant-polled")
+                    role = "write" if receives_permission and events.count("write-grant-polled") > 1 else "read"
                     return {"role": role}
 
                 def wait(description, timeout, predicate):
@@ -51,7 +62,9 @@ class AdvancedScenarioTests(unittest.TestCase):
                     if name == "member-wrote.bin":
                         events.append("member-created-file")
                         self.assertEqual(events, [
-                            "grant-requested", "role-observed", "role-observed", "member-created-file",
+                            "read-approval-requested", "read-approval-observed",
+                            "grant-requested", "write-grant-polled", "write-grant-polled",
+                            "member-created-file",
                         ])
                     (endpoint.share / name).write_bytes(data)
 
@@ -67,3 +80,7 @@ class AdvancedScenarioTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "authorization before publishing"):
                             advanced.run_advanced(owner, member, timeout=1, quiet_time=0.01)
                         self.assertFalse((member.share / "member-wrote.bin").exists())
+                        self.assertEqual(events, [
+                            "read-approval-requested", "read-approval-observed",
+                            "grant-requested", "write-grant-polled", "write-grant-polled",
+                        ])

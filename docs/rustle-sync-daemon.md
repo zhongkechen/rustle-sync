@@ -39,7 +39,7 @@ Both implementations validate the startup JSON before opening the state director
 
 Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
 
-Management requests are handled with bounded application concurrency. On Linux, accepted Rust management connections inherit the listener’s write timeout. macOS does not inherit it; the application concurrency limit still applies. Socket reads and TLS handshakes are handled separately from application requests. Use a trusted network or a rate-limited reverse proxy if remote management is required.
+Management requests are handled with bounded concurrency: each daemon accepts at most 64 simultaneous management connections, and the Rust daemon processes at most 16 application requests at once. Accepted connections use a 5-second idle read/write timeout, and TLS handshakes use a 5-second deadline on the connection worker rather than the listening socket. A stalled client, incomplete upload, or handshake that never starts therefore cannot freeze the management API or graceful shutdown. Long-poll event requests are recognized after query and form decoding, including percent-encoded `action` values. Use a trusted network or a rate-limited reverse proxy if remote management is required.
 
 ### Concurrent outgoing peers per share
 

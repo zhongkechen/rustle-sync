@@ -33,24 +33,7 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 
 ## GitHub issue and PR labels
 
-Label an issue by the work it requests and a pull request (PR) by what its diff actually delivers. Use one primary label when one applies.
-
-| Label | Issue | Pull request |
-| --- | --- | --- |
-| `bug` | Existing behavior is incorrect or has regressed. Include the expected behavior and what happened instead. | Corrects existing behavior, including a broken build, CI workflow, or test runner. A regression test that accompanies the fix does not change the label. |
-| `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
-| `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
-
-Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels.
-
-Add auxiliary scope labels alongside the primary label when applicable; they provide context and do not replace the primary label.
-
-| Category | Labels | Issue | Pull request |
-| --- | --- | --- | --- |
-| Platform | `linux`, `macos`, `windows` | Apply when a bug, feature, or behavior is specific to one or more operating systems (for example, OS-specific file watching, packaging, or CI). Omit for platform-agnostic work. | Apply when the diff targets one or more specific operating systems. Omit for cross-platform changes. |
-| Implementation | `rust`, `python` | Apply `rust` or `python` when the issue is specific to that implementation, or both when it explicitly tracks work across both codebases. Omit for implementation-agnostic items such as shared protocol design, Web UI assets, E2E harness, or general docs. | Apply `rust` or `python` when the diff changes that implementation's directory (`rust/` or `python/`), dependencies, packaging, or CI, or both when it updates both implementations. Omit when neither implementation is changed. |
-
-Combine primary and auxiliary labels as needed—for example, `bug` + `windows` + `rust` for a Windows-specific bug in the Rust daemon, `enhancement` + `macos` + `rust` + `python` for macOS support across both implementations, or `documentation` + `linux` for a docs-only PR about Linux behavior. When the repository begins tracking work for another operating system, add a matching lowercase platform label. Keep other applicable auxiliary labels such as `dependencies` and `accessibility`.
+See [GitHub issue and PR labels](../CONTRIBUTING.md#github-issue-and-pr-labels).
 
 ## Test organization
 
@@ -168,13 +151,26 @@ retain their normal polling policy.
 
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
-excludes known hosts, DHT, Tracker and Relay. Both backends attempt group
-multicast and, on explicitly selected loopback only, unicast to `::1` even
-when a multicast send succeeds. A successful send does not prove group
-delivery, and reused unicast sockets may deliver to only one listener;
-either peer can initiate the authenticated bidirectional session. Verbose
-logging distinguishes an unavailable path from a send accepted by the OS,
-without claiming delivery or symmetric discovery.
+excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
+discovery binds `::1`, so an IPv4 announcement cannot supply the peer
+address. Both backends attempt group multicast and, on explicitly selected
+loopback only, unicast to `::1` even when a multicast send succeeds.
+Each loopback unicast tries a fresh UDP source port so that repeated
+announcements can reach different listeners sharing the discovery port.
+If binding fails, it uses the existing socket. The ping still advertises
+the same TCP port. A successful send does not prove group delivery,
+and reused unicast sockets
+may deliver to only one listener; either peer can initiate the
+authenticated bidirectional session. Verbose logs report the multicast
+join or send result separately from the loopback unicast fallback, without
+claiming delivery or symmetric discovery. The case records the discovery
+destination, IPv6 peer address, connection direction and file result as
+separate observations. A control run keeps the same `::1` listeners and
+share settings but binds LAN discovery to `127.0.0.1`, which disables the
+IPv6 LAN socket; that control must not transfer the file or create an
+authenticated peer. Python records an outgoing peer as soon as the TCP
+session authenticates, matching incoming sessions and the Rust roster, so
+a completed transfer is visible together with the IPv6 contact.
 
 For outbound ordinary A/B TCP connections initiated from
 a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
@@ -229,7 +225,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
 | `rustle` or `all` (default) | Rustle Sync extensions, including DHT peer discovery and signed denial delivery over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
-Run the five [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use an isolated BEP 5 bootstrap node and check file delivery with other discovery paths disabled. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
+Run the [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use isolated BEP 5 nodes to check DHT-only file delivery and self-connection filtering. A separate case enables a local Tracker to identify a previously discovered self address. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -420,7 +416,11 @@ Use `--logs /private/directory` to inspect local daemon logs.
 
 An adapter may implement `suite_context(options)` for suite-scoped resources or
 `after_approval(timeout)` for member-specific lifecycle actions before the
-shared role and file assertions. An optional `mark_case_failed()` hook lets catalog
+shared role and file assertions. The ACL persistence case checks the pending
+request after the owner restarts, then waits for the approved member to report
+write access before creating the file. The member hook may reconnect using
+existing state, so the case alone does not prove automatic reconnection.
+An optional `mark_case_failed()` hook lets catalog
 adapters retain local diagnostics during cleanup after a failed scenario.
 
 #### Advanced membership actions
@@ -523,6 +523,8 @@ Use disposable data only.
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
+
+For migrated selective shares, hydrated regular files and entries with reported or verified staged pieces are selected; other signed unhydrated files remain indexed without a local observation or a zero-progress transfer cache (`indexed_unhydrated_files`). Existing legacy `.rsls` markers are not treated as ordinary files. The selection is an inference from the stopped index rather than a guarantee of the original client's complete selection intent: review `selective_folders_need_review` before resuming, especially `selective_pending_without_verified_pieces`, which counts selections with no reusable verified ranges. F replicas have no selective-sync mode; an incompatible source flag is counted as `ciphertext_selective_folders_unsupported` and the imported F share remains a full ciphertext replica. The shared `test_migration_preserves_encrypted_selective_state` case generates synthetic signed D/E/F stopped indexes with hydrated, partially staged, pending-without-cache, placeholder and absent files, checks both dry-run and import reports, reads the v1 SQLite state and verifies the paused daemon after restart. It is a stopped-index fixture, not evidence of interoperability with a real Resilio snapshot.
 
 For each imported share, explicit startup `shared_folders[].use_tracker` and `use_relay_server` values override the corresponding stopped-state per-share preferences (`sett.folder_defaults.use_tracker` and `sett.folder_defaults.use_relay`). Missing values remain disabled; the import does not infer vendor defaults or import external endpoints. The destination starts paused. Invalid explicit persisted values are rejected rather than silently dropped.
 
@@ -629,16 +631,25 @@ provider is marked supported or runtime mode enabled.
 
 Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `pypi.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
 
-Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.1` maps to `0.5.0-alpha.1` and `0.5.0a1`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
+Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.2` maps to `0.5.0-alpha.2` and `0.5.0a2`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
 
-The shared release gate checks all three source versions, the tag/ref and the GitHub prerelease flag and runs both existing Python and Rust CI workflows on the exact release commit, including Rust formatting and mixed-implementation E2E tests. A failed check blocks every release publishing job; a release is not rolled back if another distribution job fails after a successful publication.
+The shared release gate checks all three source versions, the tag/ref and the GitHub prerelease flag and runs the existing Python and Rust CI workflows on the exact release commit, including Rust formatting and mixed-implementation E2E tests. Release workflows select the test platform explicitly:
+
+| Distribution | Required release checks |
+| --- | --- |
+| Standalone Linux binaries | Linux Rust CI, native packaging and smoke tests on x86_64 and ARM64 |
+| PyPI and crates.io | Linux Python and Rust CI, plus distribution checks or the crate dry-run |
+| GHCR Python and Rust images | Linux Python and Rust CI, plus native image smoke tests on amd64 and arm64 |
+| macOS Apple Silicon DMG | macOS Python implementation tests and both mixed Rust/Python E2E cells (including Rust tests), plus DMG build and verification |
+
+Regular push and PR CI still run the complete Linux and macOS matrices. A failed check blocks publishing only for channels that depend on it; a macOS runner delay or test failure does not block Linux distributions or package registries. A release is not rolled back if another distribution job fails after a successful publication. Reusable release workflows operate on the tagged source; changes on master do not retroactively replace the workflows for an existing tag.
 
 | Channel | Stable release | Prerelease |
 | --- | --- | --- |
 | PyPI | Publishes to PyPI | Publishes to PyPI (opt in with `pip install --pre rustle-sync` or an exact version) |
 | crates.io | Publishes crate | Publishes prerelease crate (opt in to the prerelease version) |
 | GHCR | Publishes SemVer-tagged Python and Rust images | Publishes SemVer-tagged Python and Rust images |
-| GitHub Release | Attaches verified macOS Apple Silicon DMG and checksum | Attaches verified macOS Apple Silicon DMG and checksum |
+| GitHub Release | Attaches verified Linux binaries and Apple Silicon DMG with checksums | Attaches verified Linux binaries and Apple Silicon DMG with checksums |
 
 Rust on Linux remains the alpha deployment focus; prerelease packages do not imply stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
 
@@ -646,10 +657,10 @@ Before a release, verify the proposed event locally without creating a tag or up
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.5.0-alpha.1 --ref refs/tags/v0.5.0-alpha.1 --prerelease true
+python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/v0.5.0-alpha.2 --prerelease true
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
-For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (full CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (full CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
+For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (Linux release CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (Linux release CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
 
 [Back to the documentation index](../README.md#more-documentation)

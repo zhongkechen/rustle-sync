@@ -638,6 +638,26 @@ class ManagementTests(DaemonTestCase):
         current = status()
         self.assertTrue(current["paused"])
         self.assertTrue(current["selectivesync"])
+        files = receiver.http("GET", f"folders/{fid}/files")["files"]
+        downloaded = next(file for file in files if file["path"] == "status.txt")
+        self.assertTrue(downloaded["selectedfordownload"])
+        self.assertEqual((receiver.share / "status.txt").read_bytes(), b"observable status")
+
+    @requires_version("v2", feature="management")
+    def test_folder_status_reports_last_sync_for_responder(self):
+        # The target only serves state: the peer initiates every session, so
+        # the target never runs its own outbound reconcile. Its lastsync
+        # must still advance once the peer has synced from it.
+        owner = self.start_node("folder-status-owner")
+        reader = self.start_node("folder-status-reader", command=self.peer_cli_command)
+        owned = owner.add("ab")
+        fid = owned["id"]
+        self.assertEqual(owner.http("GET", f"folders/{fid}")["lastsync"], 0)
+        followed = reader.add("ab", owned["read_key"])
+        reader.connect(followed["id"], owner)
+        (owner.share / "served.txt").write_bytes(b"served by responder")
+        wait_until(lambda: (reader.share / "served.txt").is_file(), timeout=20)
+        wait_until(lambda: owner.http("GET", f"folders/{fid}")["lastsync"] > 0, timeout=20)
 
     @requires_version("v2", feature="management")
     def test_initial_folder_preferences_are_persisted_before_sync(self):

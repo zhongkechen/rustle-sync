@@ -360,6 +360,8 @@ os._exit(0)
     def test_dht_peer_discovery_requires_the_rustle_profile(self):
         cases = {
             "test_daemon_discovers_peer_via_dht_sync_conf",
+            "test_dht_excludes_observed_and_hairpin_addresses_but_keeps_other_ports",
+            "test_dht_rechecks_cached_candidates_after_tracker_observation",
             "test_dht_discovers_peer_on_shared_utp_socket",
             "test_dht_discovers_peer_after_shared_utp_port_fallback",
             "test_dht_announces_utp_port_with_explicit_udp_ports",

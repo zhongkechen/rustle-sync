@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from .advanced import (
     AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, InvitationDenied, access_connection, rsa_der,
+    verify_invite_proof,
 )
 from .codec import encode, sha
 from .encrypted import keccak256
@@ -29,26 +30,44 @@ MAX_INVITE_TTL = 7 * DEFAULT_INVITE_TTL
 MAX_ACTIVE_INVITES = 256
 MAX_PENDING_REQUESTS = 256
 MAX_ADVANCED_MEMBERS = 4096
+MAX_INVITE_USES = 4096
+
+
+def _invite_remaining(value, route):
+    remaining = value.get(b"invite_uses", {}).get(route)
+    if remaining is None:
+        return None
+    if type(remaining) is not int or remaining < 0:
+        return 0
+    return remaining
 
 
 def _live_invite(value, route, timestamp):
     secret = value.get(b"invites", {}).get(route)
     expiry = value.get(b"invite_expiry", {}).get(route)
     management_id = value.get(b"invite_ids", {}).get(route)
+    remaining = _invite_remaining(value, route)
+    # Exhausted invitations stay reachable for applicants that already enrolled
+    # a pending request, but they are not advertised and cannot admit anyone new.
     if (
         secret is not None
         and type(expiry) is int and expiry > timestamp
         and isinstance(management_id, bytes) and len(management_id) == 20
     ):
-        return secret, expiry, management_id
+        return secret, expiry, management_id, remaining
     return None
 
 
-def _live_invites(value, timestamp):
-    return {
-        route: invite for route in value.get(b"invites", {})
-        if (invite := _live_invite(value, route, timestamp)) is not None
-    }
+def _live_invites(value, timestamp, *, advertise=False):
+    live = {}
+    for route in value.get(b"invites", {}):
+        invite = _live_invite(value, route, timestamp)
+        if invite is None:
+            continue
+        if advertise and invite[3] == 0:
+            continue
+        live[route] = invite
+    return live
 
 
 class AdvancedShares:
@@ -150,7 +169,7 @@ class AdvancedShares:
                 if not enabled or config.paused or not config.path:
                     continue
                 if value[b"owner"]:
-                    shares.extend(_live_invites(value, int(time.time())))
+                    shares.extend(_live_invites(value, int(time.time()), advertise=True))
                 elif tracker and folder is None and value.get(b"invite"):
                     shares.append(sha(value[b"invite"]))
             return shares
@@ -208,6 +227,17 @@ class AdvancedShares:
                         enrollment = reply()
                 if enrollment is None:
                     continue
+                if enrollment.acl is None:
+                    with self.node.lock:
+                        current = self.state.get(fid)
+                        if (current is None or current.get(b"invite") != invite.secret
+                                or current.get(b"share") != invite.share or fid in self.node.folders
+                                or self.identity.get(fid) is not identity or self.node.stopping.is_set()):
+                            return
+                        self._save(fid, revoked=1, invite=b"")
+                        self.candidates.pop(fid, None)
+                        self._wake_discovery()
+                    return
             except InvitationDenied:
                 with self.node.lock:
                     current = self.state.get(fid)
@@ -282,9 +312,11 @@ class AdvancedShares:
             raise ValueError("Advanced share operation requires the owner")
         return self.node.folders[fid]
 
-    def invite(self, fid, ttl=DEFAULT_INVITE_TTL):
+    def invite(self, fid, ttl=DEFAULT_INVITE_TTL, max_uses=None):
         if type(ttl) is not int or not 1 <= ttl <= MAX_INVITE_TTL:
             raise ValueError("Invalid advanced invitation lifetime")
+        if max_uses is not None and (type(max_uses) is not int or not 1 <= max_uses <= MAX_INVITE_USES):
+            raise ValueError("Invalid advanced invitation use limit")
         with self.node.lock:
             folder = self._owner(fid)
             timestamp = int(time.time())
@@ -294,28 +326,37 @@ class AdvancedShares:
             invitation = Invitation(folder.key.share, secrets.token_bytes(20))
             route = sha(invitation.secret)
             # Management uses a separate random handle, never the wire route.
-            used = {management_id for _, _, management_id in active.values()}
+            used = {management_id for _, _, management_id, _ in active.values()}
             management_id = secrets.token_bytes(20)
             while management_id in used or management_id in (route, invitation.secret):
                 management_id = secrets.token_bytes(20)
             expires = timestamp + ttl
-            active[route] = (invitation.secret, expires, management_id)
+            active[route] = (invitation.secret, expires, management_id, max_uses)
+            uses = {route: remaining for route, (_, _, _, remaining) in active.items() if remaining is not None}
             self._save(
-                fid, invites={route: token for route, (token, _, _) in active.items()},
-                invite_expiry={route: expiry for route, (_, expiry, _) in active.items()},
-                invite_ids={route: handle for route, (_, _, handle) in active.items()},
+                fid, invites={route: token for route, (token, _, _, _) in active.items()},
+                invite_expiry={route: expiry for route, (_, expiry, _, _) in active.items()},
+                invite_ids={route: handle for route, (_, _, handle, _) in active.items()},
+                invite_uses=uses,
             )
             self._wake_discovery()
-            return {"invite": invitation.link(folder.config.name), "id": management_id.hex(), "expires_at": expires}
+            result = {"invite": invitation.link(folder.config.name), "id": management_id.hex(), "expires_at": expires}
+            if max_uses is not None:
+                result["max_uses"] = max_uses
+                result["remaining_uses"] = max_uses
+            return result
 
     def invites(self, fid):
         with self.node.lock:
             self._owner(fid)
             active = _live_invites(self.state[fid], int(time.time()))
-            return {"invites": [
-                {"id": management_id.hex(), "expires_at": expires}
-                for _, expires, management_id in sorted(active.values(), key=lambda invite: invite[2])
-            ]}
+            invites = []
+            for _, expires, management_id, remaining in sorted(active.values(), key=lambda invite: invite[2]):
+                record = {"id": management_id.hex(), "expires_at": expires}
+                if remaining is not None:
+                    record["remaining_uses"] = remaining
+                invites.append(record)
+            return {"invites": invites}
 
     def revoke_invite(self, fid, invitation_id):
         if len(invitation_id) != 40:
@@ -335,7 +376,9 @@ class AdvancedShares:
             del ids[route]
             expiry = dict(state.get(b"invite_expiry", {}))
             expiry.pop(route, None)
-            self._save(fid, invites=invites, invite_expiry=expiry, invite_ids=ids)
+            uses = dict(state.get(b"invite_uses", {}))
+            uses.pop(route, None)
+            self._save(fid, invites=invites, invite_expiry=expiry, invite_ids=ids, invite_uses=uses)
             self.approvals.notify_all()
             self._wake_discovery()
             return {"id": management_id.hex()}
@@ -358,6 +401,19 @@ class AdvancedShares:
             if config.path is None or config.paused:
                 return None
             return self.state[fid][b"invites"][share]
+
+    def _require_invite_proof(self, tunnel, fid, request, user, keys):
+        proof = request.get(b"proof")
+        rustle = request.get(b"tunnel_revocation") == 1
+        if proof is None:
+            if rustle:
+                raise ValueError("Advanced invitation requires proof of possession")
+            return
+        if tunnel.invite_binding is None:
+            raise ValueError("Invitation tunnel binding is unavailable")
+        verify_invite_proof(
+            keys, proof, self.node.folders[fid].key.share, tunnel.share, user, tunnel.invite_binding,
+        )
 
     def _refresh_revocations(self, key, authority, members):
         # Clients that understand the authenticated tunnel error can finish TLS
@@ -440,11 +496,15 @@ class AdvancedShares:
             folder = self._owner(fid)
             if self.credential(tunnel.share) is None:
                 raise EOFError("Advanced invitation is unavailable")
+            self._require_invite_proof(tunnel, fid, request, user, keys)
             if user == folder.key.owner:
                 raise ValueError("Cannot enroll the advanced share owner")
             members = self.state[fid][b"members"]
             existing = members.get(user)
             if existing is None:
+                remaining = _invite_remaining(self.state[fid], tunnel.share)
+                if remaining == 0:
+                    raise EOFError("Advanced invitation is unavailable")
                 outstanding = sum(
                     b"access_cert" not in record and not record.get(b"denied")
                     for record in members.values()
@@ -453,7 +513,12 @@ class AdvancedShares:
                     raise ValueError("Advanced membership request limit reached")
                 member = {b"name": name, b"public_keys": keys, b"request_invite": tunnel.share,
                           b"tunnel_revocation": int(request.get(b"tunnel_revocation") == 1)}
-                self._save(fid, members={**members, user: member})
+                changes = {"members": {**members, user: member}}
+                if remaining is not None:
+                    uses = dict(self.state[fid].get(b"invite_uses", {}))
+                    uses[tunnel.share] = remaining - 1
+                    changes["invite_uses"] = uses
+                self._save(fid, **changes)
         return user
 
     def _invitation_response(self, tunnel, fid, user, request):
@@ -474,10 +539,14 @@ class AdvancedShares:
                 if request.get(b"tunnel_revocation") != 1:
                     response.update({b"m": b"access", b"status": b"rejected"})
                 return response
+            if not folder.key.active(user):
+                # Revoked members must not keep polling the invitation stream
+                # for the current membership list.
+                return {b"m": b"access", b"status": b"revoked",
+                        b"root_cert": folder.key.enrollment.root, b"access_cert": access}
             entries = [{b"main": entry[b"main"], b"signature": entry[b"signature"]}
                        for entry in folder.key.acl[b"entries"]]
-            status = b"approved" if folder.key.active(user) else b"revoked"
-            return {b"m": b"access", b"status": status, b"acl": entries,
+            return {b"m": b"access", b"status": b"approved", b"acl": entries,
                     b"root_cert": folder.key.enrollment.root, b"access_cert": access}
 
     @staticmethod

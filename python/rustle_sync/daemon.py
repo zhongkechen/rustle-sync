@@ -31,7 +31,7 @@ from .bandwidth import RateLimiter, TransferInterrupted
 from .codec import decode, uint
 from .dht import (
     DEFAULT_REFRESH_INTERVAL as DHT_REFRESH_INTERVAL,
-    DhtNode, dht_info_hash, expand_bootstrap_nodes,
+    DhtNode, canonical_ip, dht_info_hash, expand_bootstrap_nodes, is_usable_peer_addr,
 )
 from .filesystem import destination, open_directory
 from .diagnostics import Diagnostics
@@ -49,6 +49,10 @@ from .lan import (
     MODE_BOTH, PORT as LAN_PORT, discover, local_ipv4_addresses, local_ipv6_addresses,
     network_snapshot, resolve_bind_interface, resolve_bind_interface6, validate_bind_interface,
 )
+from .native_master_records import (
+    NativeFolderRecord, NativeDeviceFolderRecord, native_folder_id,
+    read_native_inventory, publish_native_record, remove_native_record,
+)
 from .master import (
     MASTER_FOLDER_ID, build_device_info, build_folder_advertisement,
     generate_identity, local_folder_label, peer_id_base32, peer_id_from_base32,
@@ -58,7 +62,7 @@ from .nat import DEFAULT_LEASE_DURATION, NATPMP_PORT, PortMapper, SSDP_MULTICAST
 from .peer import accept_peer, sync_peer, sync_peer_connection
 from .protocol import (
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
-    SocketWire, StandardKey,
+    LocalPeerError, SocketWire, StandardKey,
 )
 from .relay import RelayPool
 from .schedule import rate, schedule_rules
@@ -77,6 +81,9 @@ log = logging.getLogger(__name__)
 CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
 DEFAULT_RESCAN_INTERVAL = 600.0
 MAX_SYNC_INTERVAL = 3.0
+OBSERVATION_TTL = 600
+SELF_DIAL_TTL = 3600
+MAX_SELF_ENDPOINTS = 256
 
 
 class ManagementError(ValueError):
@@ -154,6 +161,8 @@ class PeerHandler(socketserver.BaseRequestHandler):
                     accept_peer(wire, node.get_share, node.peer_id, node.name.encode(),
                                 invitations=node.advanced, **options)
                     return
+                if prefix == b"\x13Bit":
+                    return
                 if uint(prefix) != 44:
                     raise ValueError("Invalid advanced TLS opening length")
                 hello = decode(wire.read(44))
@@ -164,7 +173,7 @@ class PeerHandler(socketserver.BaseRequestHandler):
                 with node.track_socket(connection, timeout=30) as wire:
                     accept_peer(wire, node.get_share, node.peer_id, node.name.encode(),
                                 secure_share=folder.key.share,
-                                reject_revoked=folder.key.revoked or not folder.key.active(connection.advanced_user),
+                                reject_revoked=folder.key.revoked or not folder.key.active(folder.key.user),
                                 **options)
         except (EOFError, OSError, ValueError, KeyError, TypeError, OverflowError, InvalidSignature) as error:
             log.debug("Closed incoming peer connection: %s", error)
@@ -474,6 +483,7 @@ class Node:
         self.discovery_peer_ids = {}
         self.tracker_peers = {}
         self.dht_peers = {}
+        self._self_endpoints = {}
         self.next_scan = {}
         self.next_sync = {}
         self.jobs = {}
@@ -561,6 +571,7 @@ class Node:
                 bootstrap_nodes=self._dht_bootstrap_nodes,
                 shares_provider=self.dht_shares,
                 on_peers=self.dht_discovered,
+                on_external=self._observe_external,
                 announce_port_provider=self._dht_announce_port,
                 # BEP 5 implied_port advertises the source of the DHT datagram.
                 implied_port=shared_udp and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols,
@@ -620,6 +631,9 @@ class Node:
                 log.warning("File notifications are unavailable; using periodic scans: %s", error)
 
     def start(self):
+        # Apply already-visible linked-folder tombstones before opening peer
+        # sessions. This also resumes a pending native publication.
+        self._reconcile_master_state()
         self.threads = [
             Thread(target=self.diagnostics.run, name="rustle-sync-diagnostics", daemon=True),
             Thread(target=self.peer_server.serve_forever, name="rustle-sync-peer", daemon=True),
@@ -746,19 +760,57 @@ class Node:
             return self.advertised_port
         return self.udp_port if "utp" in self.tunnel_protocols else 0
 
-    def _is_self_endpoint(self, address):
-        with suppress(ValueError):
-            host, port = parse_host_port(address)
-            own_ports = {p for p in (self.peer_port, self.advertised_port, self.udp_port) if p > 0}
-            if port not in own_ports:
-                return False
-            ip_obj = ip_address(host.split("%", 1)[0])
-            ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
-            if ip_obj.is_loopback:
-                return True
-            if str(ip_obj) in local_ipv4_addresses() or str(ip_obj) in local_ipv6_addresses():
-                return True
-        return False
+    def _record_self_endpoint(self, address, *, external=False):
+        if not is_usable_peer_addr(*address):
+            return
+        ip, port = address
+        ip = str(canonical_ip(ip))
+        with self.lock:
+            expires = time.monotonic() + (OBSERVATION_TTL if external else SELF_DIAL_TTL)
+            # A Tracker or DHT observation also identifies our advertised IP.
+            # A rejected self dial only identifies the exact destination.
+            ports = (port, self._dht_announce_port(), self.external_port) if external else (port,)
+            for value in ports:
+                if not value:
+                    continue
+                key = (ip, value)
+                if key not in self._self_endpoints and len(self._self_endpoints) >= MAX_SELF_ENDPOINTS:
+                    oldest = min(self._self_endpoints, key=self._self_endpoints.get)
+                    del self._self_endpoints[oldest]
+                self._self_endpoints[key] = max(self._self_endpoints.get(key, 0), expires)
+                host = format_host_port(ip, value)
+                for bucket in self.dht_peers.values():
+                    bucket.pop(host, None)
+
+    def _observe_external(self, address):
+        self._record_self_endpoint(address, external=True)
+
+    def _is_self_endpoint(self, address, now=None):
+        if now is None:
+            now = time.monotonic()
+        host, port = parse_host_port(address)
+        ip = canonical_ip(host)
+        if self._self_endpoints.get((str(ip), port), 0) > now:
+            return True
+        mapping = self.port_mapper.mapping if self.port_mapper is not None else None
+        mapped_ip = mapping is not None and mapping.external_ip == str(ip)
+        if mapped_ip and port in (mapping.external_port, self.external_port, self._dht_announce_port()):
+            return True
+        utp_port = self.udp_port if "utp" in self.tunnel_protocols else 0
+        if port not in (self.peer_port, self.external_port, utp_port):
+            return False
+        bound = canonical_ip(self.peer_server.server_address[0])
+        if not bound.is_unspecified:
+            return ip == bound
+        return ip.is_loopback or any(item[0] == str(ip) for item in self._network_snapshot)
+
+    def _dht_candidates(self, folder_id, now):
+        # An external observation can arrive after the candidate was cached.
+        peers = self.dht_peers.get(folder_id, {})
+        for host, seen in list(peers.items()):
+            if now - seen >= 1800 or self._is_self_endpoint(host, now):
+                del peers[host]
+        return peers
 
     def dht_discovered(self, info_hash, addresses):
         if not addresses:
@@ -771,17 +823,16 @@ class Node:
                 if folder.config.path and folder.config.searchdht and not folder.config.paused
                 and dht_info_hash(folder.key.share) == info_hash
             ]
-        if not matching:
-            return
-        filtered = [addr for addr in dict.fromkeys(addresses) if not self._is_self_endpoint(addr)]
-        if not filtered:
-            return
-        now = time.monotonic()
+            if not matching:
+                return
+            now = time.monotonic()
+            filtered = [addr for addr in dict.fromkeys(addresses) if not self._is_self_endpoint(addr, now)]
+            if not filtered:
+                return
         for folder in matching:
             should_rescan = False
             with self.lock:
-                peers = self.dht_peers.setdefault(folder.config.id, {})
-                peers = {host: seen for host, seen in peers.items() if now - seen < 1800}
+                peers = self._dht_candidates(folder.config.id, now)
                 self.dht_peers[folder.config.id] = peers
                 for addr in filtered:
                     prev = peers.get(addr, 0.0)
@@ -1066,6 +1117,8 @@ class Node:
         return cleared
 
     def tracker_discovered(self, share, peers, external_addr=None):
+        if external_addr is not None:
+            self._observe_external(external_addr)
         self.advanced.record_discovery(share, tuple(
             address for item in peers if item.peer_id != self.peer_id for address in item.candidate_hosts
         ), tracker=True)
@@ -1228,7 +1281,7 @@ class Node:
                                   for address in (*info["hosts"], *info["utp_hosts"]))
             if config.searchdht:
                 candidates.extend((None, address, seen)
-                                  for address, seen in self.dht_peers.get(config.id, {}).items()
+                                  for address, seen in self._dht_candidates(config.id, now).items()
                                   if now - seen < 600)
         known = {row["id"] for row in rows}
         addresses = {a.removeprefix("utp:") for row in rows if (a := row.get("address"))}
@@ -1306,6 +1359,12 @@ class Node:
             self._check_transfer_jobs()
             self.changed.wait(wait)
 
+    def _direct_upgrade_delay(self, failures: int) -> float:
+        if self.direct_upgrade_interval <= 0:
+            return 0.0
+        scaled = self.direct_upgrade_interval * (2 ** min(max(failures, 0), 5))
+        return min(scaled, max(300.0, self.direct_upgrade_interval))
+
     def sync_folder(self, folder, *, scan=True):
         advanced = isinstance(folder.key, AdvancedKey)
         if advanced and (folder.key.revoked or not folder.key.active(folder.key.user)):
@@ -1343,9 +1402,11 @@ class Node:
                 addresses.update(discovered)
                 lan_peer_ids = {host: pid for host, pid in self.discovery_peer_ids.get(config.id, {}).items()
                                 if host in discovered}
+            dht_only = set()
             if config.searchdht:
-                addresses.update(dict.fromkeys(host for host, seen in self.dht_peers.get(config.id, {}).items()
-                                               if now - seen < 1800))
+                dht = self._dht_candidates(config.id, now)
+                dht_only = dht.keys() - addresses.keys()
+                addresses.update(dict.fromkeys(dht))
             tracker_snapshot = {}
             host_owner = {}
             if config.usetracker:
@@ -1356,6 +1417,7 @@ class Node:
                         for h in info["hosts"]:
                             host_owner.setdefault(h, pid_hex)
                         addresses.update(dict.fromkeys(info["hosts"]))
+                dht_only.difference_update(host_owner)
         eligible = []
         idle_direct = set()
         now = time.monotonic()
@@ -1370,8 +1432,9 @@ class Node:
                 for host in addresses:
                     previous = folder.peers.get(host, {})
                     retry_at = previous.get("retry_at", 0)
-                    if has_relayed_peer and self.direct_upgrade_interval > 0 and retry_at > now + self.direct_upgrade_interval:
-                        retry_at = now + self.direct_upgrade_interval
+                    upgrade_delay = self._direct_upgrade_delay(previous.get("failures", 0))
+                    if has_relayed_peer and upgrade_delay > 0 and retry_at > now + upgrade_delay:
+                        retry_at = now + upgrade_delay
                         previous["retry_at"] = retry_at
                     if retry_at <= now:
                         if not has_relayed_peer and folder.idle_contact_waiting(host, now) and previous.get("id"):
@@ -1390,20 +1453,33 @@ class Node:
                 previous = folder.peers.get(host, {})
                 revision = folder.sync_revision
             try:
+                def mark_tcp_authenticated(peer_id, endpoint=host):
+                    with folder.lock:
+                        folder.set_peer_endpoint(endpoint, {
+                            "id": peer_id, "online": True, "lastseen": int(time.time()),
+                            "transport": "tcp",
+                        })
+
                 peer, idle = sync_peer(
                     folder, address, port, self.name.encode(),
                     track=self.track_socket, max_time_diff=self.sync_max_time_diff,
                     lan_peer_id=lan_peer_ids.get(host),
+                    on_authenticated=mark_tcp_authenticated,
                     **self._tunnel_compression_kwargs(),
                 )
             except TransferInterrupted:
                 return False, None, None
             except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
+                if isinstance(exc, LocalPeerError):
+                    self._record_self_endpoint(exc.endpoint)
+                    if host in dht_only:
+                        return False, "", None
                 err = str(exc) or type(exc).__name__
                 count = previous.get("failures", 0) + 1
-                backoff = min(60, 2 ** min(count, 6))
-                if has_relayed_peer and self.direct_upgrade_interval > 0:
-                    backoff = min(backoff, self.direct_upgrade_interval)
+                backoff = min(300, 2 ** min(count, 9))
+                upgrade_delay = self._direct_upgrade_delay(count)
+                if has_relayed_peer and upgrade_delay > 0:
+                    backoff = min(backoff, upgrade_delay)
                 with folder.lock:
                     folder.finish_contact(host, False, revision, time.monotonic())
                     folder.peers[host] = {**previous, "online": False, "error": err, "failures": count,
@@ -1483,6 +1559,10 @@ class Node:
                     utp_owner.setdefault(u_host, pid_hex)
             extra_utp = addresses if not allow_tcp else tcp_failed_hosts
             for host in extra_utp:
+                if host in dht_only:
+                    with self.lock:
+                        if self._is_self_endpoint(host):
+                            continue
                 owner_pid = host_owner.get(host)
                 if owner_pid and owner_pid in direct_peer_ids:
                     continue
@@ -1506,8 +1586,9 @@ class Node:
                         connected = True
                         continue
                     retry_at = previous.get("retry_at", 0)
-                    if has_relayed_peer and self.direct_upgrade_interval > 0 and retry_at > now + self.direct_upgrade_interval:
-                        retry_at = now + self.direct_upgrade_interval
+                    upgrade_delay = self._direct_upgrade_delay(previous.get("failures", 0))
+                    if has_relayed_peer and upgrade_delay > 0 and retry_at > now + upgrade_delay:
+                        retry_at = now + upgrade_delay
                         previous["retry_at"] = retry_at
                 if retry_at > now:
                     continue
@@ -1520,20 +1601,32 @@ class Node:
                         infos = socket.getaddrinfo(u_host, u_port, type=socket.SOCK_DGRAM)
                         u_addr = ip_address(infos[0][4][0].split("%", 1)[0])
                     u_addr = getattr(u_addr, "ipv4_mapped", None) or u_addr
+                    def mark_utp_authenticated(peer_id, endpoint=utp_key):
+                        with folder.lock:
+                            folder.set_peer_endpoint(endpoint, {
+                                "id": peer_id, "online": True, "lastseen": int(time.time()),
+                                "transport": "utp",
+                            })
+
                     peer, idle = sync_peer_connection(
                         folder, utp_sock, u_addr, u_port, self.name.encode(),
                         track=self.track_socket, max_time_diff=self.sync_max_time_diff,
-                        ifp=100,
+                        ifp=100, on_authenticated=mark_utp_authenticated,
                         **self._tunnel_compression_kwargs(),
                     )
                 except TransferInterrupted:
                     break
                 except (EOFError, OSError, ValueError, KeyError, TypeError, InvalidSignature, OverflowError) as exc:
+                    if isinstance(exc, LocalPeerError):
+                        self._record_self_endpoint(exc.endpoint)
+                        if target in dht_only:
+                            continue
                     err = str(exc) or type(exc).__name__
                     count = previous.get("failures", 0) + 1
-                    backoff = min(60, 2 ** min(count, 6))
-                    if has_relayed_peer and self.direct_upgrade_interval > 0:
-                        backoff = min(backoff, self.direct_upgrade_interval)
+                    backoff = min(300, 2 ** min(count, 9))
+                    upgrade_delay = self._direct_upgrade_delay(count)
+                    if has_relayed_peer and upgrade_delay > 0:
+                        backoff = min(backoff, upgrade_delay)
                     with folder.lock:
                         folder.finish_contact(utp_key, False, revision, time.monotonic())
                         folder.peers[utp_key] = {
@@ -1617,10 +1710,17 @@ class Node:
                         infos = socket.getaddrinfo(r_host, r_port, type=socket.SOCK_STREAM)
                         r_addr = ip_address(infos[0][4][0].split("%", 1)[0])
                     r_addr = getattr(r_addr, "ipv4_mapped", None) or r_addr
+                    def mark_relay_authenticated(peer_id, endpoint=relay_key, via=relay_ep.key):
+                        with folder.lock:
+                            folder.set_peer_endpoint(endpoint, {
+                                "id": peer_id, "online": True, "lastseen": int(time.time()),
+                                "via": via, "transport": "relay",
+                            })
+
                     peer, idle = sync_peer_connection(
                         folder, relayed_sock, r_addr, r_port, self.name.encode(),
                         track=self.track_socket, max_time_diff=self.sync_max_time_diff,
-                        ifp=10000,
+                        ifp=10000, on_authenticated=mark_relay_authenticated,
                         **self._tunnel_compression_kwargs(),
                     )
                 except TransferInterrupted:
@@ -1649,7 +1749,7 @@ class Node:
 
         with folder.lock:
             if connected or (not addresses and not tracker_snapshot):
-                folder.error = ""
+                folder.error = next(iter(folder.name_conflicts.values()), "")
             elif error:
                 folder.error = error
         if config.service and config.id == MASTER_FOLDER_ID:
@@ -1824,9 +1924,13 @@ class Node:
                 settings["path"] = str(self.folder_path(settings["path"], fid))
             if "hosts" in settings:
                 settings["hosts"] = host_list(settings["hosts"])
-            previous = folder.config
-            config = replace(previous, **settings)
-            folder.configure(config)
+            with folder.lock:
+                previous = folder.config
+                config = replace(previous, **settings)
+                if (not previous.selective and config.selective and config.path is not None
+                        and config.path == previous.path):
+                    config = replace(config, selected=self._observed_selection(folder), excluded=())
+                folder.configure(config)
             if self.watcher is not None and (config.path != previous.path or config.paused):
                 self.watcher.forget(fid)
             if config.searchlan and not config.paused:
@@ -1838,7 +1942,8 @@ class Node:
             if config.relay and not config.paused and self.relay_pool is not None and self.relay_pool.endpoints():
                 self.relay_pool.register_all()
             self.rescan(fid)
-            if self.master_folder is not None and (config.name != previous.name or config.path != previous.path):
+            if self.master_folder is not None and (config.name != previous.name or config.path != previous.path
+                                                    or config.selective != previous.selective):
                 self._publish_local_master_records()
                 self.rescan(MASTER_FOLDER_ID)
             return folder
@@ -1853,7 +1958,7 @@ class Node:
                 self.rescan(MASTER_FOLDER_ID)
         return level
 
-    def _add_disconnected_folder(self, key, *, name, hosts=(), searchlan=True, searchdht=None, usetracker=None, relay=None):
+    def _add_disconnected_folder(self, key, *, name, hosts=(), searchlan=True, searchdht=None, usetracker=None, relay=None, native_group=None, native_id=None):
         with self.lock:
             if any(folder.key.share == key.share for folder in self.folders.values()):
                 return None
@@ -1868,7 +1973,7 @@ class Node:
                 searchdht=self.default_use_dht if searchdht is None else bool(searchdht),
                 usetracker=self.default_use_tracker if usetracker is None else bool(usetracker),
                 relay=self.default_use_relay if relay is None else bool(relay),
-                override=key.is_ciphertext_only,
+                override=key.is_ciphertext_only, native_group=native_group, native_id=native_id,
             )
             self.store.put_folder(config)
             folder = Folder(
@@ -1879,6 +1984,106 @@ class Node:
             )
             self.folders[fid] = folder
             return folder
+
+    def _publish_native_master_records(self, master, root, self_b32):
+        if read_bencode_file(root / "identity.dat") is None:
+            return False
+        group = master.key.share.hex()
+        inventory = read_native_inventory(root, self_b32)
+        _, _, legacy = read_master_directory(root)
+        by_share = {}
+        for record, _ in inventory.values():
+            by_share.setdefault(StandardKey(record.secret).share, []).append(record)
+        changed = False
+        for folder in list(self.folders.values()):
+            cfg = folder.config
+            if not cfg.key or folder.key.is_master:
+                continue
+            if cfg.native_group is None and cfg.native_id is None and cfg.path:
+                if (by_share.get(folder.key.share)
+                        or any(peer != self_b32 for peer, _ in legacy.get(folder.key.share.hex(), ()))):
+                    continue
+                try:
+                    ident = native_folder_id(cfg.id)
+                except ValueError:
+                    continue
+                if ident in inventory:
+                    continue
+                cfg = replace(cfg, native_group=group, native_id=ident, native_pending=True)
+                folder.configure(cfg)
+            if cfg.native_group != group or cfg.native_id is None:
+                continue
+            record = inventory.get(cfg.native_id, (None, None))[0]
+            if record is None:
+                if not cfg.native_pending or not cfg.path:
+                    continue
+                record = NativeFolderRecord(cfg.native_id, int(time.time()), cfg.name.encode("utf-8"),
+                                            cfg.key.encode("ascii"), False)
+                create = True
+            else:
+                if record.removed or record.secret != cfg.key.encode("ascii"):
+                    continue
+                create = False
+            old_mode = inventory.get(record.ident, (None, None))[1]
+            mode = (1 if cfg.selective else 2) if cfg.path else (old_mode.mode if old_mode else 2)
+            if not cfg.path and old_mode is None and not cfg.native_pending:
+                continue
+            device = NativeDeviceFolderRecord(record.ident, bool(cfg.path), mode)
+            changed |= publish_native_record(root, self_b32, record, device, create=create)
+            if cfg.native_pending:
+                folder.configure(replace(cfg, native_pending=False))
+        return changed
+
+    def _reconcile_native_master_records(self, master, root, self_b32, removed):
+        if read_bencode_file(root / "identity.dat") is None:
+            return set()
+        inventory = read_native_inventory(root, self_b32)
+        grouped = {}
+        for record, device in inventory.values():
+            key = StandardKey(record.secret)
+            grouped.setdefault(key.share.hex(), []).append((record, device, key))
+        group = master.key.share.hex()
+        for folder in list(self.folders.values()):
+            cfg = folder.config
+            if cfg.native_group != group or cfg.native_id is None:
+                continue
+            record, _ = inventory.get(cfg.native_id, (None, None))
+            if record is None or not record.removed or record.secret != cfg.key.encode("ascii"):
+                continue
+            if len(grouped.get(folder.key.share.hex(), ())) == 1:
+                self._write_legacy_removal(root, self_b32, folder)
+            self._forget_master_shared_folder(folder)
+        for share_hex, records in grouped.items():
+            if len(records) != 1 or share_hex in removed:
+                continue
+            record, device, key = records[0]
+            if record.removed or (device is not None and not device.added):
+                continue
+            if any(f.key.share == key.share for f in self.folders.values()):
+                continue
+            try:
+                name = local_folder_label(record.name.decode("utf-8"))
+            except UnicodeError:
+                name = None
+            name = name or share_hex[:12]
+            mode = device.mode if device is not None else self.default_sync_level
+            cfg = master.config
+            options = dict(name=name, hosts=cfg.hosts, searchlan=cfg.searchlan,
+                           searchdht=cfg.searchdht, usetracker=cfg.usetracker, relay=cfg.relay,
+                           native_group=group, native_id=record.ident)
+            try:
+                target = self.available_folder_path(name, create=True) if mode else None
+            except (ManagementError, OSError, ValueError):
+                target = None
+            if target is not None:
+                try:
+                    self.add_folder(str(target), key, force=False,
+                                    selective=mode == 1 and not key.is_ciphertext_only, **options)
+                    continue
+                except (ManagementError, OSError, ValueError):
+                    pass
+            self._add_disconnected_folder(key, **options)
+        return set(grouped)
 
     def _publish_local_master_records(self):
         with self.lock:
@@ -1914,6 +2119,10 @@ class Node:
         with self.lock:
             if self.master_folder is not master:
                 return changed
+            try:
+                changed |= self._publish_native_master_records(master, root, self_b32)
+            except (OSError, ValueError) as exc:
+                log.debug("Linked group publication skipped: %s", type(exc).__name__)
             for uf in self.folders.values():
                 cfg = uf.config
                 if not cfg.path or not cfg.key or uf.key.is_master:
@@ -1923,6 +2132,8 @@ class Node:
                 if previous and previous.get(b"deleted") == 1:
                     continue
                 ad = build_folder_advertisement(cfg.name, cfg.key)
+                if cfg.native_group == master.key.share.hex() and cfg.native_id is not None:
+                    ad[b"native_id"] = cfg.native_id
                 if write_bencode_atomic(path, ad, ignore_keys=(b"time",)):
                     changed = True
         return changed
@@ -1951,8 +2162,10 @@ class Node:
         return key.share.hex() in self._removed_master_shares(ads)
 
     def _apply_master_removals(self, removed):
+        group = self.master_folder.key.share.hex() if self.master_folder else None
         for folder in list(self.folders.values()):
-            if folder.config.key and folder.key.share.hex() in removed:
+            if (folder.config.key and folder.key.share.hex() in removed
+                    and folder.config.native_group != group):
                 self._forget_master_shared_folder(folder)
 
     def _forget_master_shared_folder(self, folder):
@@ -1967,6 +2180,13 @@ class Node:
                         self.tracker_peers, self.dht_peers):
             mapping.pop(fid, None)
 
+    @staticmethod
+    def _write_legacy_removal(root, peer, folder):
+        path = root / "devices" / peer / "folders" / f"{folder.key.share.hex()}.dat"
+        write_bencode_atomic(path, build_folder_advertisement(
+            folder.config.name, folder.config.key, deleted=True,
+        ), ignore_keys=(b"time",))
+
     def remove_folder_from_master(self, fid):
         with self.lock:
             master = self.master_folder
@@ -1975,13 +2195,25 @@ class Node:
             folder = self.folder(fid)
             if not folder.config.key or folder.key.is_master:
                 raise ManagementError("Only ordinary shares can be removed from My Devices", status=400)
-            # Keep a durable advertisement that wins over stale live records
-            # from devices that were offline when the folder was removed.
-            path = (Path(master.config.path) / "devices" / peer_id_base32(self.peer_id)
-                    / "folders" / f"{folder.key.share.hex()}.dat")
-            write_bencode_atomic(path, build_folder_advertisement(
-                folder.config.name, folder.config.key, deleted=True,
-            ), ignore_keys=(b"time",))
+            root = Path(master.config.path)
+            peer = peer_id_base32(self.peer_id)
+            group = master.key.share.hex()
+            try:
+                inventory = read_native_inventory(root, peer)
+                matching = [r for r, _ in inventory.values()
+                            if StandardKey(r.secret).share == folder.key.share]
+                if folder.config.native_group == group:
+                    if not matching and folder.config.native_pending and folder.config.native_id not in inventory:
+                        pass
+                    elif len(matching) == 1 and matching[0].ident == folder.config.native_id and matching[0].secret == folder.config.key.encode("ascii"):
+                        remove_native_record(root, matching[0])
+                    else:
+                        raise ValueError("Conflicting linked folder mapping")
+                elif matching:
+                    raise ValueError("Ambiguous linked folder mapping")
+            except (OSError, ValueError) as exc:
+                raise ManagementError("Cannot verify the linked folder ID for global removal", status=409) from exc
+            self._write_legacy_removal(root, peer, folder)
             self._forget_master_shared_folder(folder)
             self.rescan(MASTER_FOLDER_ID)
             return {"id": fid, "removed": True}
@@ -2001,19 +2233,22 @@ class Node:
                 if self.master_folder is not master:
                     return
                 self._apply_master_removals(removed)
+                native_shares = self._reconcile_native_master_records(master, root, self_b32, removed)
                 self._publish_local_master_records()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             log.debug("Master folder reconciliation skipped: %s", exc)
             return
         for share_hex, entries in folder_ads.items():
-            if share_hex in removed:
+            if share_hex in removed or share_hex in native_shares:
                 continue
             remote_entries = [(dev, rec) for dev, rec in entries if dev != self_b32]
             if not remote_entries:
                 continue
             remote_entries.sort(key=lambda item: int(item[1].get(b"time", 0)), reverse=True)
             _, latest = remote_entries[0]
-            if latest.get(b"deleted"):
+            if latest.get(b"deleted") or b"native_id" in latest:
+                # A native-bound advertisement can arrive before the global
+                # record. Wait for the authoritative ID, never create a second.
                 continue
             try:
                 key = StandardKey(latest[b"secret"])
@@ -3076,6 +3311,19 @@ class Node:
                 raise OSError("File changed before local eviction")
             target.unlink()
 
+    @staticmethod
+    def _observed_selection(folder):
+        """Select already downloaded, live regular files, not future children."""
+        selected = []
+        for record in folder.records.values():
+            if record.stamp is None:
+                continue
+            logical = folder.logical_main(record.entry[b"main"])
+            disk_p = tuple(logical[b"path"])
+            if logical[b"type"] == 1 and logical[b"state"] == 1 and folder.visible(disk_p):
+                selected.append(os.fsdecode(b"/".join(disk_p)))
+        return tuple(sorted(selected))
+
     def set_selective(self, fid, enabled, *, clear=False):
         folder = self.folder(fid)
         if enabled and folder.key.is_ciphertext_only:
@@ -3089,15 +3337,8 @@ class Node:
                 self.evict(folder)
                 selected = ()
             elif enabled and not config.selective:
-                selected_paths = []
-                for record in folder.records.values():
-                    if record.stamp is None:
-                        continue
-                    logical = folder.logical_main(record.entry[b"main"])
-                    disk_p = tuple(logical[b"path"])
-                    if logical[b"type"] == 1 and folder.visible(disk_p):
-                        selected_paths.append(os.fsdecode(b"/".join(disk_p)))
-                selected = tuple(sorted(selected_paths))
+                selected = self._observed_selection(folder)
+                config = replace(config, excluded=())
             folder.configure(replace(config, selective=enabled, selected=selected))
         self.rescan(fid)
 

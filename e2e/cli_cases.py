@@ -26,7 +26,7 @@ def build_cli_suite(cases, specs, *, timeout=60, quiet_time=5, logs=None):
                     options["share_basename"] = contracts.LINK_JOIN_SHARE_NAME
                 endpoint = command.make(role, Path(work) / role, *ports[2*i:2*i+2], **options)
                 endpoints.append(endpoint)
-                stack.callback(endpoint.stop)
+                stack.callback(getattr(endpoint, "close", endpoint.stop))
             try:
                 yield endpoints
             except BaseException:

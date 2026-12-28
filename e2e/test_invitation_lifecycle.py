@@ -144,3 +144,66 @@ class InvitationLifecycleTests(DaemonTestCase):
         target.start(10)
         self.assertEqual(target.http("GET", f"advanced/{fid}")["role"], "denied")
         self.assertFalse(list(target.share.iterdir()))
+
+    @requires_version("v3", feature="advanced")
+    def test_single_use_invitation_admits_only_the_first_applicant(self):
+        owner = self.start_node("single-use-owner")
+        first = self.start_node("single-use-first", command=self.peer_command)
+        second = self.start_node("single-use-second", command=self.peer_command)
+        fid = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
+        created = owner.http("POST", f"advanced/{fid}/invites", {"ttl": 120, "max_uses": 1})
+        self.assertEqual(created["max_uses"], 1)
+        self.assertEqual(created["remaining_uses"], 1)
+        first_id = first.control("advanced_join", invite=created["invite"],
+                                 peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
+        wait_for("first applicant to become pending", 20,
+                 lambda: owner.http("GET", f"advanced/{fid}/requests")["requests"])
+        listed = owner.http("GET", f"advanced/{fid}/invites")["invites"]
+        self.assertEqual(listed[0]["remaining_uses"], 0)
+        second_id = second.control("advanced_join", invite=created["invite"],
+                                   peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
+        wait_for("second applicant stays unapproved", 8,
+                 lambda: second.control("advanced_state", id=second_id)["role"] == "pending")
+        self.assertEqual(first.control("advanced_state", id=first_id)["role"], "pending")
+        self.assertEqual(len(owner.http("GET", f"advanced/{fid}/requests")["requests"]), 1)
+
+    @requires_version("v3", feature="advanced")
+    def test_non_owner_propagates_revocation_while_the_owner_is_offline(self):
+        owner = self.start_node("acl-owner")
+        carrier = self.start_node("acl-carrier", command=self.peer_command)
+        stale = self.start_node("acl-stale", command=self.peer_command)
+        owner_id = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
+
+        def enroll(node):
+            invite = owner.http("POST", f"advanced/{owner_id}/invites", {})["invite"]
+            joined = node.control("advanced_join", invite=invite,
+                                  peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
+            wait_for("owner to see the pending membership", 20,
+                     lambda: owner.http("GET", f"advanced/{owner_id}/requests")["requests"])
+            request, = owner.http("GET", f"advanced/{owner_id}/requests")["requests"]
+            approved = owner.http("POST", f"advanced/{owner_id}/members", {
+                "member": request["id"], "action": "approve", "role": "read",
+            })
+            wait_for("member to become read-only", 20,
+                     lambda: node.control("advanced_state", id=joined)["role"] == "read")
+            return joined, approved["member"]
+
+        carrier_id, _ = enroll(carrier)
+        stale_id, stale_member = enroll(stale)
+        stale.stop()
+        owner.http("POST", f"advanced/{owner_id}/members", {
+            "member": stale_member, "action": "revoke",
+        })
+        wait_for("owner to record the offline member as revoked", 10,
+                 lambda: any(member["id"] == stale_member and member["role"] == "revoked"
+                             for member in owner.http("GET", f"advanced/{owner_id}/members")["members"]))
+        wait_for("online carrier to keep read access after the other revocation", 20,
+                 lambda: carrier.control("advanced_state", id=carrier_id)["role"] == "read")
+        (owner.share / "after-revoke.txt").write_bytes(b"carrier synced after the revocation")
+        wait_for("carrier to sync after receiving the newer ACL", 20,
+                 lambda: (carrier.share / "after-revoke.txt").is_file())
+        owner.stop()
+        stale.start(10)
+        stale.control("connect", id=stale_id, peer_host=LOOPBACK, remote_port=carrier.peer_port)
+        wait_for("stale member to learn revocation from the remaining peer", 30,
+                 lambda: stale.control("advanced_state", id=stale_id)["role"] == "revoked")

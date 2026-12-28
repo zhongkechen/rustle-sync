@@ -1294,6 +1294,23 @@ class PeerIdAndCliTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.folder = Path(stack.enter_context(TemporaryDirectory()))
 
+    def test_cli_reports_installed_release_version(self):
+        from rustle_sync import __version__
+        from contextlib import redirect_stderr
+
+        for flag in ("--version", "-V"):
+            with self.subTest(flag=flag):
+                with (
+                    patch("sys.argv", ["rustle-sync", flag]),
+                    redirect_stdout(StringIO()) as out,
+                    redirect_stderr(StringIO()) as err,
+                    self.assertRaises(SystemExit) as exit_status,
+                ):
+                    cli_main()
+                self.assertEqual(exit_status.exception.code, 0)
+                self.assertEqual(out.getvalue(), f"rustle-sync {__version__}\n")
+                self.assertEqual(err.getvalue(), "")
+
     def test_cli_list_names_escape_without_collapsing_bytes(self):
         from rustle_sync.__main__ import _quoted_name
 
@@ -1573,11 +1590,16 @@ class LanAndMultiSourceTests(unittest.TestCase):
         for failure in (None, OSError(errno.ENETUNREACH, "multicast unavailable")):
             with self.subTest(multicast_error=failure is not None):
                 sock = Mock()
-                sock.sendto.side_effect = (failure or len(payload), len(payload))
+                sock.sendto.side_effect = failure
                 reported = set()
-                lan._announce_ipv6(sock, group, port, [(index, True, True)], payload, reported)
-                self.assertEqual([call.args[1] for call in sock.sendto.call_args_list],
-                                 [multicast, unicast])
+                with patch.object(socket, "socket") as create:
+                    lan._announce_ipv6(sock, group, port, [(index, True, True)], payload, reported)
+                sock.sendto.assert_called_once_with(payload, multicast)
+                create.assert_called_once_with(socket.AF_INET6, socket.SOCK_DGRAM)
+                sender = create.return_value
+                sender.bind.assert_called_once_with(("::1", 0))
+                sender.sendto.assert_called_once_with(payload, unicast)
+                sender.__exit__.assert_called_once()
                 self.assertEqual(reported, {(multicast, failure is None), (unicast, True)})
 
         # Only explicit loopback gets the unicast path. A non-loopback
@@ -1586,6 +1608,23 @@ class LanAndMultiSourceTests(unittest.TestCase):
         sock.sendto.side_effect = OSError(errno.ENETUNREACH, "multicast unavailable")
         lan._announce_ipv6(sock, group, port, [(index, False, True)], payload, set())
         sock.sendto.assert_called_once_with(payload, multicast)
+
+    def test_ipv6_loopback_fallback_rotates_the_sender_for_each_announcement(self):
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as listener, \
+                socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as peer:
+            listener.bind(("::1", 0))
+            peer.bind(("::1", 0))
+            peer.settimeout(2)
+            reported = set()
+            with patch.object(socket, "socket", wraps=socket.socket) as create:
+                for _ in range(2):
+                    lan._announce_ipv6(listener, lan.GROUP6, peer.getsockname()[1],
+                                       [(1, True, False)], b"fixture", reported)
+                    data, source = peer.recvfrom(16)
+                    self.assertEqual(data, b"fixture")
+                    self.assertEqual(source[0], "::1")
+                    self.assertNotEqual(source[1], listener.getsockname()[1])
+                self.assertEqual(create.call_count, 2)
 
     def test_ipv6_loopback_fallback_remains_available_if_join_fails(self):
         import errno
@@ -1601,7 +1640,11 @@ class LanAndMultiSourceTests(unittest.TestCase):
             opened, interfaces = lan._open_ipv6_lan_socket(3838, lan.GROUP6, "lo", True)
         self.assertIs(opened, sock)
         self.assertEqual(interfaces, [(1, True, False)])
-        lan._announce_ipv6(sock, lan.GROUP6, 3838, interfaces, b"fixture", set())
+        # Exhausting the ephemeral port range must not disable the fallback.
+        with patch.object(socket, "socket") as create:
+            create.return_value.bind.side_effect = OSError(errno.EADDRINUSE, "busy")
+            lan._announce_ipv6(sock, lan.GROUP6, 3838, interfaces, b"fixture", set())
+        create.return_value.__exit__.assert_called_once()
         sock.sendto.assert_called_once_with(b"fixture", ("::1", 3838))
         sock.close.assert_not_called()
 
@@ -1742,4 +1785,31 @@ class LanAndMultiSourceTests(unittest.TestCase):
             "nested/demo.bin", out_dir, cache_dir,
             extra_peers=[("192.0.2.11", 36482), ("2001:db8::12", 36483)],
         )
+
+    def test_local_version_cycles_write_times_for_same_owner_edits(self):
+        target = self.folder / "status.dat"
+        target.write_bytes(b"status=0")
+        store = Store(self.folder / "store")
+        try:
+            config = FolderConfig("f1", WRITE_KEY.decode("ascii"), "test", str(self.folder))
+            folder = Folder(config, store, PEER)
+            status = target.stat()
+            first = folder.local_version((b"status.dat",), status, None, kind="file")
+            self.assertEqual(first[b"write_times"], 1)
+
+            def prev(main):
+                return type("Rec", (), {"entry": {b"main": main}})()
+
+            second = folder.local_version((b"status.dat",), status, prev(first), kind="file")
+            self.assertEqual(second[b"write_times"], 2)
+            third = folder.local_version((b"status.dat",), status, prev(second), kind="file")
+            self.assertEqual(third[b"write_times"], 3)
+            fourth = folder.local_version((b"status.dat",), status, prev(third), kind="file")
+            self.assertEqual(fourth[b"write_times"], 1)
+
+            other = {**second, b"owner": REMOTE_PEER}
+            reset = folder.local_version((b"status.dat",), status, prev(other), kind="file")
+            self.assertEqual(reset[b"write_times"], 1)
+        finally:
+            store.close()
 

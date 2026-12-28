@@ -56,6 +56,25 @@ class DiskContractTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_native_group_binding_persists_separate_signed_id(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            key = StandardKey.generate(version=2).key.decode()
+            config = FolderConfig("42", key, "linked", None,
+                                  native_group="ab" * 20, native_id=-(1 << 63), native_pending=True)
+            store.put_folder(config)
+            store.close()
+            store = Store(tmp)
+            try:
+                [saved] = store.folders()
+                self.assertEqual(saved, config)
+                with self.assertRaises(ValueError):
+                    FolderConfig("42", key, "linked", None, native_id=4)
+                with self.assertRaises(ValueError):
+                    FolderConfig("42", key, "linked", None, native_pending=True)
+            finally:
+                store.close()
+
     def test_selection_hex_paths_upgrade_without_confusing_old_hex_looking_names(self):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)

@@ -49,8 +49,14 @@ Both [Rust](../../rust/src/daemon.rs) and [Python](../../python/rustle_sync/daem
 
 With TCP enabled, the node advertises its TCP port regardless of socket sharing. Compare `dht_port` and `udp_port` in `GET /api/v2/client/settings` to check the active bindings.
 
+## Avoiding self connections behind NAT
+
+The daemon checks anonymous DHT candidates against its local listeners and current UPnP or NAT-PMP mapping. The Rustle Sync Hub returns the requester's UDP endpoint in the top-level `ip` field of `get_peers` replies. The daemon reads this optional field only from replies matching its query and the responding node. A Tracker reply can report its observed endpoint in `ea`. The daemon checks both the observed port and the advertised or configured external port on that IP. Other ports on the same IP remain eligible.
+
+An unknown forwarding address can still lead back to the daemon. When the authenticated tunnel greeting contains the local peer ID, the responder rejects it with an `error` carrying its peer ID. The dialer remembers the destination of that socket. The daemon keeps up to 256 endpoints in memory. A confirmed self connection is remembered for one hour and each DHT or Tracker observation for ten minutes. The daemon rechecks cached DHT candidates before listing or dialing them. If neither an address observation nor a handshake identifies an endpoint, it remains a candidate.
+
 ## Verification
 
 The [discovery tests](../../e2e/test_discovery.py) cover A/B transfers through Hub bootstrap, shared UDP, UDP port fallback and explicit port selection. For separate sockets the test queries the Hub before the second peer joins, so a reverse connection cannot hide an incorrect announcement. The [G/G test](../../e2e/test_transports.py) verifies file contents in both directions. The [Python suite](../../python/tests/test_dht.py) also covers G/H, D/E, multihop lookup and IPv6.
 
-Run the five discovery cases with each Python/Rust pairing using the [E2E runner](../development.md#end-to-end-tests) and `--profile rustle --feature discovery --case '*dht*'`. Use fresh state, disable LAN discovery, Tracker and Relay and leave known hosts empty. The `v3` [management test](../../e2e/test_management.py) checks local folder and linked-device preferences only.
+Run the discovery cases with each Python/Rust pairing using the [E2E runner](../development.md#end-to-end-tests) and `--profile rustle --feature discovery --case '*dht*'`. The transfer cases disable LAN discovery, Tracker and Relay and leave known hosts empty. One case forwards a TCP port back to the daemon and verifies a single dial while a second peer on the same IP delivers a file. Another enables a local Tracker after discovery to check that a late `ea` removes a cached self address. The `v3` [management test](../../e2e/test_management.py) checks local folder and linked-device preferences only.

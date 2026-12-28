@@ -3,12 +3,14 @@
 """Local archive snapshots, lookups, and retention for a standard share."""
 
 from contextlib import ExitStack, suppress
+import ctypes
 import errno
 import hashlib
 import os
 import re
 import secrets
 import stat
+import sys
 import time
 
 from .codec import sha
@@ -22,6 +24,31 @@ ARCHIVE = (b".sync", b"Archive")
 DEFAULT_TTL = 30
 DAY_NS = 86400 * 10**9
 LEGACY_VERSION = re.compile(rb"([0-9]{19})-(.+)", re.DOTALL)
+_CLONE_NOFOLLOW = 0x0001
+
+
+def _darwin_clonefileat():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.clonefileat.argtypes = (
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32,
+    )
+    libc.clonefileat.restype = ctypes.c_int
+    return libc.clonefileat
+
+
+_CLONEFILEAT = _darwin_clonefileat() if sys.platform == "darwin" else None
+
+
+def _try_clone_file(src_dir_fd, src_name, dst_dir_fd, dst_name):
+    """Best-effort APFS copy-on-write clone; returns True on success, False to fall back."""
+    if _CLONEFILEAT is None:
+        return False
+    try:
+        src_bytes = os.fsencode(src_name)
+        dst_bytes = os.fsencode(dst_name)
+        return _CLONEFILEAT(src_dir_fd, src_bytes, dst_dir_fd, dst_bytes, _CLONE_NOFOLLOW) == 0
+    except OSError:
+        return False
 
 
 def retention_days(value):
@@ -65,13 +92,27 @@ class Archive:
                 parents = (b".rustle-sync-versions",)
                 directory = resources.enter_context(open_directory(root, (*ARCHIVE, *parents), create=True))
                 name = identifier.encode()
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            src_dir = resources.enter_context(open_directory(root, path[:-1]))
+            cloned = _try_clone_file(src_dir, path[-1], directory, temporary)
+            if cloned:
+                fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            else:
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
             try:
                 length = info[b"piece length"] if info is not None else piece_length(source.size)
-                with os.fdopen(fd, "wb") as output:
-                    digest = archive_digest(source, length, output, hash_fn=self.hash_fn)
-                    output.flush()
-                    os.fsync(output.fileno())
+                if cloned:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "rb") as cloned_file:
+                        cloned_source = FileSource(cloned_file, file_fingerprint(os.fstat(cloned_file.fileno())))
+                        digest = archive_digest(cloned_source, length, None, hash_fn=self.hash_fn)
+                        os.fsync(cloned_file.fileno())
+                    if file_fingerprint(os.fstat(incoming.fileno())) != expected:
+                        raise OSError("File changed during archiving")
+                else:
+                    with os.fdopen(fd, "wb") as output:
+                        digest = archive_digest(source, length, output, hash_fn=self.hash_fn)
+                        output.flush()
+                        os.fsync(output.fileno())
                 stem, suffix = os.path.splitext(name)
                 for number in range(10000):
                     candidate = name if number == 0 else stem + f".{number}".encode() + suffix

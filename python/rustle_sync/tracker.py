@@ -993,6 +993,10 @@ class TrackerServer(BoundedTCPServer):
             reply[b"ea"] = encode_compact_addr(remote_ip, remote_port)
         return reply, pushes
 
+    def service_actions(self):
+        with self._lock:
+            self._prune(b"", time.monotonic())
+
     def shutdown(self):
         self.stopping.set()
         with self._lock:

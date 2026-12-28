@@ -349,6 +349,96 @@ pub(crate) fn validate_identity(name: &[u8], keys: &Value) -> Result<UserId> {
     Ok(keccak(&encode(keys)))
 }
 
+const INVITE_POP_DOMAIN: &[u8] = b"rustle-advanced-invite-pop-v1";
+
+pub(crate) fn invite_pop_message(
+    share: &[u8],
+    invite: &[u8],
+    user: &UserId,
+    binding: &[u8; 32],
+) -> Result<Vec<u8>> {
+    ensure!(
+        share.len() == 32 && invite.len() == 20,
+        "invalid invitation proof fields"
+    );
+    Ok(encode(&dict([
+        ("binding", bytes(binding)),
+        ("domain", bytes(INVITE_POP_DOMAIN)),
+        ("invite", bytes(invite)),
+        ("share", bytes(share)),
+        ("user", bytes(user)),
+    ])))
+}
+
+fn rsa_pss_sign(key: &PKey<Private>, message: &[u8]) -> Result<Vec<u8>> {
+    let mut signer = RsaSigner::new(MessageDigest::sha256(), key)?;
+    signer.set_rsa_padding(Padding::PKCS1_PSS)?;
+    signer.set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))?;
+    signer.set_rsa_mgf1_md(MessageDigest::sha256())?;
+    Ok(signer.sign_oneshot_to_vec(message)?)
+}
+
+fn rsa_pss_verify(
+    key: &PKey<openssl::pkey::Public>,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let mut verifier = Verifier::new(MessageDigest::sha256(), key)?;
+    verifier.set_rsa_padding(Padding::PKCS1_PSS)?;
+    verifier.set_rsa_pss_saltlen(RsaPssSaltlen::custom(20))?;
+    verifier.set_rsa_mgf1_md(MessageDigest::sha256())?;
+    ensure!(
+        verifier.verify_oneshot(signature, message)?,
+        "invitation proof of possession did not verify"
+    );
+    Ok(())
+}
+
+impl Identity {
+    pub(crate) fn sign_invite_proof(
+        &self,
+        share: &[u8],
+        invite: &[u8],
+        binding: &[u8; 32],
+    ) -> Result<Value> {
+        let message = invite_pop_message(share, invite, &self.user, binding)?;
+        Ok(dict([
+            ("access", bytes(rsa_pss_sign(&self.access, &message)?)),
+            ("authority", bytes(rsa_pss_sign(&self.authority, &message)?)),
+            ("file", bytes(self.file.sign(&message).to_bytes())),
+        ]))
+    }
+}
+
+pub(crate) fn verify_invite_proof(
+    keys: &Value,
+    proof: &Value,
+    share: &[u8],
+    invite: &[u8],
+    user: &UserId,
+    binding: &[u8; 32],
+) -> Result<()> {
+    ensure!(
+        proof.map()?.len() == 3,
+        "invalid invitation proof of possession"
+    );
+    let message = invite_pop_message(share, invite, user, binding)?;
+    rsa_pss_verify(
+        &parse_rsa(keys.data("access")?)?,
+        &message,
+        proof.data("access")?,
+    )?;
+    rsa_pss_verify(
+        &parse_rsa(keys.data("authority")?)?,
+        &message,
+        proof.data("authority")?,
+    )?;
+    VerifyingKey::from_bytes(keys.data("file")?.try_into()?)?
+        .verify_strict(&message, &Signature::from_slice(proof.data("file")?)?)
+        .context("invitation proof of possession did not verify")?;
+    Ok(())
+}
+
 pub(crate) enum TlsRole {
     Client,
     Server(Arc<BTreeSet<Vec<u8>>>),
@@ -597,9 +687,7 @@ impl Advanced {
         } else {
             ensure!(identity.is_some(), "unknown advanced member");
         }
-        let grants: Vec<_> = state.0.active_grants(&user).collect();
-        let reduces_permissions =
-            identity.is_none() && (role == "revoked" || (role == "read" && !grants.is_empty()));
+        let grants: Vec<_> = state.0.active_grants(&user).cloned().collect();
         if role == "write" && grants.is_empty() {
             records.push(signed_record(
                 authority,
@@ -612,22 +700,14 @@ impl Advanced {
                 [("id", bytes(random::<8>())), ("user", bytes(user))],
             )?);
         }
-        if role != "write" {
-            for grant in grants {
-                records.push(signed_record(
-                    authority,
-                    issuer,
-                    peer,
-                    2,
-                    2,
-                    crate::folder::now(),
-                    Some(grant),
-                    [
-                        ("id", bytes(grant.data("id")?)),
-                        ("user", bytes(user)),
-                        ("valid_signatures", Value::List(prior.clone())),
-                    ],
-                )?);
+        let mut signatures = Vec::new();
+        if role != "write" && !grants.is_empty() {
+            let mut known = state.0.closed_signatures(&user);
+            for signature in prior {
+                let raw = signature.bytes()?.to_vec();
+                if known.insert(raw) {
+                    signatures.push(signature);
+                }
             }
         }
         let access = identity
@@ -636,16 +716,41 @@ impl Advanced {
                 Ok(certificate(user, &public, Some(&self.root), authority, false)?.to_der()?)
             })
             .transpose()?;
-        let next = state.0.merged(&records, &self.root)?;
-        // Removing access locally must not depend on fitting the full ACL in
-        // a single record. Transport limits and signed ACL validation still apply.
-        if !reduces_permissions {
-            check_acl_wire_size(next.records(), wire_limit)?;
+        loop {
+            let mut next_records = records.clone();
+            if role != "write" {
+                for grant in &grants {
+                    next_records.push(signed_record(
+                        authority,
+                        issuer,
+                        peer,
+                        2,
+                        2,
+                        crate::folder::now(),
+                        Some(grant),
+                        [
+                            ("id", bytes(grant.data("id")?)),
+                            ("user", bytes(user)),
+                            ("valid_signatures", Value::List(signatures.clone())),
+                        ],
+                    )?);
+                }
+            }
+            let next = state.0.merged(&next_records, &self.root)?;
+            match check_acl_wire_size(next.records(), wire_limit) {
+                Ok(()) => {
+                    state.0.check_update(&next)?;
+                    self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
+                    state.0 = next;
+                    return Ok(access);
+                }
+                Err(error) if !signatures.is_empty() => {
+                    signatures.pop();
+                    let _ = error;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        state.0.check_update(&next)?;
-        self.save(&next, state.1, access.as_deref().map(|cert| (user, cert)))?;
-        state.0 = next;
-        Ok(access)
     }
 
     pub(crate) fn tls(
@@ -746,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_limit_blocks_grants_but_not_persisted_permission_reductions() -> Result<()> {
+    fn wire_limit_blocks_untransportable_acl_updates() -> Result<()> {
         use rusqlite::{params, Connection};
 
         let volume = tempfile::tempdir()?;
@@ -817,17 +922,126 @@ mod tests {
         };
         for role in ["read", "revoked"] {
             let before = read_acl()?;
+            let before_hash = owner.hash();
             let limit = full_acl_len();
-            owner.update_member_with_limit([1; 20], applicant.user, role, None, vec![], limit)?;
-            assert!(full_acl_len() > limit);
+            let rejection = owner
+                .update_member_with_limit([1; 20], applicant.user, role, None, vec![], limit)
+                .unwrap_err();
+            assert!(rejection.to_string().contains("wire record limit"));
+            assert_eq!(owner.hash(), before_hash);
+            assert_eq!(read_acl()?, before);
+            owner.update_member([1; 20], applicant.user, role, None, vec![])?;
             assert_eq!(owner.role_for(&applicant.user), role);
             assert_ne!(read_acl()?, before);
-            let persisted = crate::bencode::decode(&read_acl()?)?;
-            assert_eq!(persisted.field("acl")?.data("hash")?, owner.hash());
+            check_acl_wire_size(owner.records(), MAX_RECORD)?;
             if role == "read" {
                 owner.update_member([1; 20], applicant.user, "write", None, vec![])?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn invite_proof_is_bound_to_the_tunnel_session() -> Result<()> {
+        let applicant = Identity::create(b"applicant")?;
+        let share = [7u8; 32];
+        let invite = [9u8; 20];
+        let binding = [3u8; 32];
+        let proof = applicant.sign_invite_proof(&share, &invite, &binding)?;
+        verify_invite_proof(
+            applicant.public().field("public_keys")?,
+            &proof,
+            &share,
+            &invite,
+            &applicant.user,
+            &binding,
+        )?;
+        assert!(verify_invite_proof(
+            applicant.public().field("public_keys")?,
+            &proof,
+            &share,
+            &invite,
+            &applicant.user,
+            &[4u8; 32],
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn large_history_revocation_caps_signatures_to_the_wire_limit() -> Result<()> {
+        use rusqlite::Connection;
+
+        let volume = tempfile::tempdir()?;
+        let db = Connection::open(volume.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('share', '{}')", [])?;
+        db.execute(
+            "INSERT INTO advanced_shares VALUES ('share', ?1)",
+            rusqlite::params![encode(&dict([
+                (
+                    "acl",
+                    dict([
+                        ("entries", Value::List(Vec::new())),
+                        ("hash", bytes([0u8; 20])),
+                    ]),
+                ),
+                ("members", Value::Dict(Default::default())),
+            ]))],
+        )?;
+        let owner = test_owner(volume.path().to_owned())?;
+        let applicant = Identity::create(b"applicant")?;
+        let identity = applicant.public();
+        db.execute(
+            "UPDATE advanced_shares SET data=?1 WHERE folder='share'",
+            rusqlite::params![encode(&dict([
+                (
+                    "acl",
+                    dict([
+                        ("entries", Value::List(owner.records())),
+                        ("hash", bytes(owner.hash())),
+                    ]),
+                ),
+                (
+                    "members",
+                    Value::Dict([(applicant.user.to_vec(), identity.clone())].into()),
+                ),
+            ]))],
+        )?;
+        owner.update_member([1; 20], applicant.user, "write", Some(&identity), vec![])?;
+        let prior: Vec<_> = (0..80).map(|index| bytes(vec![index as u8; 64])).collect();
+        let limit = encode(&dict([
+            ("m", bytes(b"acl_entries")),
+            ("list", Value::List(owner.records())),
+        ]))
+        .len()
+            + 2500;
+        owner.update_member_with_limit([1; 20], applicant.user, "revoked", None, prior, limit)?;
+        check_acl_wire_size(owner.records(), limit)?;
+        let closed = owner
+            .records()
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .field("main")
+                    .ok()
+                    .and_then(|main| main.num("type").ok())
+                    == Some(2)
+                    && entry
+                        .field("main")
+                        .ok()
+                        .and_then(|main| main.data("user").ok())
+                        == Some(applicant.user.as_slice())
+                    && entry
+                        .field("main")
+                        .ok()
+                        .and_then(|main| main.num("state").ok())
+                        == Some(2)
+            })
+            .context("missing closed write grant")?;
+        let signatures = closed.field("main")?.field("valid_signatures")?.list()?;
+        assert!(signatures.len() < 80);
+        assert!(!signatures.is_empty());
         Ok(())
     }
 

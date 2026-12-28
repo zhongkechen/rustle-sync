@@ -6,6 +6,57 @@ import ipaddress
 import math
 
 
+SAMPLE_CONFIG = """// Rustle Sync sample configuration (JSON with // and /* */ comments).
+// Uncomment and adjust the options you want to override.
+// Restart the daemon (or click "Restart Daemon" in the macOS menu bar) after editing.
+{
+  // "device_name": "My Mac",
+  // "listening_address": "0.0.0.0",
+  // "listening_port": 36481,
+  // "bind_interface": "",
+  // "lan_discovery": true,
+  // "enable_ipv6": true,
+  // "enable_utp": true,
+  // "use_upnp": false,
+
+  // Periodic folder rescan interval in seconds (default: 600).
+  // "folder_rescan_interval": 600,
+  // "enable_file_system_notifications": true,
+  // "sync_extended_attributes": false,
+  // "ignore_symlinks": false,
+  // "download_limit": 0,
+  // "upload_limit": 0,
+  // "sync_trash_ttl": 30,
+
+  // Remote config URL for Tracker and Relay discovery.
+  // "sync_conf_url": "https://hub.example.com/sync.conf",
+  // "config_refresh_interval": 3600,
+  // "tracker_mode": "ha",
+
+  // Opt-in DHT bootstrap nodes (["public"] or explicit host:port entries).
+  // "dht_bootstrap_nodes": ["public"],
+
+  // Defaults for newly created/joined shares that omit explicit preferences.
+  // "folder_defaults": {
+  //   "use_tracker": false,
+  //   "use_relay": false,
+  //   "use_dht": false
+  // },
+
+  // Local management Web UI (the macOS menu bar launcher requires a loopback address).
+  // "webui": {
+  //   "listen": "127.0.0.1:8888",
+  //   "force_https": false,
+  //   "ssl_certificate": "",
+  //   "ssl_private_key": "",
+  //   "api_key": "",
+  //   "login": "",
+  //   "password": ""
+  // }
+}
+"""
+
+
 def _invalid(path, expected):
     raise ValueError(f"Invalid startup configuration field {path}: expected {expected}")
 

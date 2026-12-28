@@ -370,17 +370,41 @@ class Ipv6AndNatTests(unittest.TestCase):
         try:
             node_a.start()
             node_b.start()
-            folder_a = node_a.add_folder(str(dir_a), key, force=True, searchlan=True)
-            folder_b = node_b.add_folder(str(dir_b), StandardKey(key.read_key), searchlan=True)
-            eventually(
-                lambda: (dir_b / "mcast6.txt").is_file()
-                and (dir_b / "mcast6.txt").read_bytes() == b"discovered by IPv6 LAN",
-                timeout=15,
+            folder_a = node_a.add_folder(
+                str(dir_a), key, force=True, searchlan=True, searchdht=False, usetracker=False, relay=False,
             )
+            folder_b = node_b.add_folder(
+                str(dir_b), StandardKey(key.read_key), searchlan=True, searchdht=False, usetracker=False, relay=False,
+            )
+
+            def ipv6_peer_recorded():
+                # Incoming sessions are keyed by peer ID; outgoing sessions use
+                # the discovered `[::1]:port` endpoint. Either direction can
+                # initiate after a one-sided loopback unicast delivery.
+                host_a = f"[::1]:{node_a.peer_port}"
+                host_b = f"[::1]:{node_b.peer_port}"
+                incoming_on_a = folder_a.peers.get(f"incoming:{node_b.peer_id.hex()}", {})
+                incoming_on_b = folder_b.peers.get(f"incoming:{node_a.peer_id.hex()}", {})
+                outgoing_on_b = folder_b.peers.get(host_a, {})
+                outgoing_on_a = folder_a.peers.get(host_b, {})
+                return (
+                    outgoing_on_b.get("id") == node_a.peer_id.hex()
+                    or outgoing_on_a.get("id") == node_b.peer_id.hex()
+                    or (incoming_on_a.get("address") == "::1" and incoming_on_a.get("id") == node_b.peer_id.hex())
+                    or (incoming_on_b.get("address") == "::1" and incoming_on_b.get("id") == node_a.peer_id.hex())
+                )
+
+            def synced_over_ipv6_lan():
+                path = dir_b / "mcast6.txt"
+                if not path.is_file() or path.read_bytes() != b"discovered by IPv6 LAN":
+                    return False
+                with folder_a.lock, folder_b.lock:
+                    return ipv6_peer_recorded()
+
+            eventually(synced_over_ipv6_lan, timeout=15)
             with folder_a.lock, folder_b.lock:
                 self.assertTrue(
-                    f"[::1]:{node_a.peer_port}" in folder_b.peers
-                    or f"[::1]:{node_b.peer_port}" in folder_a.peers,
+                    ipv6_peer_recorded(),
                     f"Expected IPv6 discovered peer on either node: A={folder_a.peers!r}, B={folder_b.peers!r}",
                 )
         finally:
@@ -541,6 +565,7 @@ class Ipv6AndNatTests(unittest.TestCase):
                 self.assertEqual(mapping.protocol, "upnp")
                 self.assertEqual(mapping.external_ip, "203.0.113.42")
                 self.assertEqual(mapping.external_port, 44321)
+                self.assertTrue(node._is_self_endpoint("203.0.113.42:44321"))
                 self.assertEqual(mapping.internal_port, node.peer_port)
                 self.assertTrue(any(ext == 44321 and proto == "TCP" for _, _, ext, proto in igd.added))
 
@@ -590,6 +615,8 @@ class Ipv6AndNatTests(unittest.TestCase):
                 self.assertEqual(mapping.external_port, 45678)
                 self.assertEqual(mapping.lease_duration, 1800)
                 self.assertEqual(node.advertised_port, 45678)
+                self.assertTrue(node._is_self_endpoint("198.51.100.7:45678"))
+                self.assertFalse(node._is_self_endpoint("198.51.100.7:45679"))
             finally:
                 internal_port = node.peer_port
                 node.close()

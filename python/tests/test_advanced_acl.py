@@ -22,7 +22,8 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
 from rustle_sync.advanced import (
-    AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, _check_acl_wire_size, reconcile_acl, verify_denial,
+    AdvancedKey, DirectAuthority, Enrollment, Identity, Invitation, _check_acl_wire_size, reconcile_acl,
+    sign_invite_proof, verify_denial, verify_invite_proof,
 )
 from rustle_sync.advanced_acl import (
     certificate_name_id, entry_digest, verify_direct_access_certificate,
@@ -313,7 +314,7 @@ class AdvancedMembershipTests(unittest.TestCase):
                     self.assertEqual(secure.context.minimum_version, ssl.TLSVersion.TLSv1_2)
                 accepted.result(timeout=5)
 
-    def test_wire_limit_blocks_grants_but_not_persisted_permission_reductions(self):
+    def test_wire_limit_blocks_untransportable_acl_updates(self):
         with TemporaryDirectory() as directory:
             volume = Path(directory)
             with closing(Store(volume / "state")) as store:
@@ -357,9 +358,11 @@ class AdvancedMembershipTests(unittest.TestCase):
                     current = store.advanced_share(config.id)[b"acl"]
                     limit = len(encode({b"m": b"acl_entries", b"list": current[b"entries"]}))
                     with patch("rustle_sync.protocol.MAX_RECORD", limit):
-                        service.set_member(config.id, self.member.user.hex(), action, role)
+                        with self.assertRaisesRegex(ValueError, "wire record limit"):
+                            service.set_member(config.id, self.member.user.hex(), action, role)
+                    self.assertEqual(store.advanced_share(config.id)[b"acl"], current)
+                    service.set_member(config.id, self.member.user.hex(), action, role)
                     stored = store.advanced_share(config.id)[b"acl"]
-                    self.assertGreater(len(encode({b"m": b"acl_entries", b"list": stored[b"entries"]})), limit)
                     self.assertEqual(folder.key.acl, stored)
                     return service.load(config).key
 
@@ -424,3 +427,72 @@ class AdvancedMembershipTests(unittest.TestCase):
         enrolled = AdvancedKey(Enrollment.approved(reply, invitation, self.member), self.member)
         self.assertFalse(enrolled.active(enrolled.user))
         self.assertIsNone(enrolled.signer)
+
+    def test_invite_proof_is_bound_to_the_tunnel_session(self):
+        binding = b"b" * 32
+        share = self.member_key().share
+        proof = sign_invite_proof(self.member, share, b"i" * 20, binding)
+        verify_invite_proof(self.member.public_keys(), proof, share, b"i" * 20, self.member.user, binding)
+        with self.assertRaisesRegex(ValueError, "did not verify"):
+            verify_invite_proof(
+                self.member.public_keys(), proof, share, b"i" * 20, self.member.user, b"c" * 32,
+            )
+
+    def test_large_history_revocation_caps_signatures_to_the_wire_limit(self):
+        key = AdvancedKey(Enrollment(self.enrollment.root, self.enrollment.access, self.granted), self.owner)
+        prior = [{b"sig": bytes([index % 256]) * 64, b"main": {b"user": self.member.user}} for index in range(80)]
+        current = key.acl[b"entries"]
+        limit = len(encode({b"m": b"acl_entries", b"list": current})) + 2500
+        with patch("rustle_sync.protocol.MAX_RECORD", limit):
+            revoked = self.authority.update_member(key, self.member.user, "revoked", prior)
+        encoded = encode({b"m": b"acl_entries", b"list": revoked[b"entries"]})
+        self.assertLessEqual(len(encoded), limit)
+        closed = [entry[b"main"] for entry in revoked[b"entries"] if entry[b"main"][b"type"] == 2
+                  and entry[b"main"][b"user"] == self.member.user and entry[b"main"][b"state"] == 2]
+        self.assertEqual(len(closed), 1)
+        self.assertLess(len(closed[0][b"valid_signatures"]), 80)
+        self.assertGreater(len(closed[0][b"valid_signatures"]), 0)
+
+    def test_non_owner_pushes_a_newer_acl_to_a_stale_peer(self):
+        stale = self.member_key()
+        newer = self.member_key()
+        newer.accept_acl(self.authority.update_member(
+            AdvancedKey(Enrollment(self.enrollment.root, self.enrollment.access, self.granted), self.owner),
+            newer.user, "read", [],
+        ))
+        nodes = [{b"id": ident, b"hash": entry[b"hash"]} for ident, entry in stale.entries().items()]
+        remote_root = {b"acl_hash": stale.acl[b"hash"]}
+        pushed = []
+
+        def deliver(channel, message):
+            if message[b"m"] == b"acl_entries":
+                pushed.extend(message[b"list"])
+                stale.accept_entries(message[b"list"])
+
+        def expect(channel, kind):
+            if kind == b"acl_nodes":
+                return {b"list": nodes}
+            if kind == b"acl_entries":
+                requested = expect.requested
+                return {b"list": [
+                    {b"main": stale.entries()[ident][b"main"], b"signature": stale.entries()[ident][b"signature"]}
+                    for ident in requested
+                ]}
+            if kind == b"acl_entries_accepted":
+                return {}
+            if kind == b"root":
+                return {b"acl_hash": newer.acl[b"hash"]}
+            raise AssertionError(kind)
+
+        tunnel = Mock()
+        def message(channel, payload):
+            if payload[b"m"] == b"get_acl_entries":
+                expect.requested = payload[b"list"]
+            deliver(channel, payload)
+        tunnel.message.side_effect = message
+        tunnel.expect.side_effect = expect
+        root = reconcile_acl(tunnel, b"test", newer, {b"m": b"get_root"}, remote_root)
+        self.assertTrue(pushed)
+        self.assertEqual(root[b"acl_hash"], newer.acl[b"hash"])
+        self.assertEqual(stale.acl[b"hash"], newer.acl[b"hash"])
+        self.assertIsNone(newer.signer)

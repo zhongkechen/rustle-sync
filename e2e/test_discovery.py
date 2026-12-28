@@ -8,6 +8,7 @@ import base64
 import ssl
 import time
 import json
+from select import select
 import socket
 import socketserver
 import struct
@@ -20,13 +21,128 @@ from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
-from sync_scenarios import progress, wait_for
+from sync_scenarios import observe_for, progress, wait_for
+from test_recovery import count_downstream_from
 from standard_tls_peer import context, exchange
 from lan_handshake_peer import run_listener
 
 
 class DiscoveryTests(DaemonTestCase):
-    port_pairs = 4
+    port_pairs = 6
+
+    def serve_fixture(self, server):
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def dht_seed(self, ports, observed=None):
+        def compact(port):
+            return socket.inet_aton(LOOPBACK) + struct.pack("!H", port)
+
+        class Seed(socketserver.BaseRequestHandler):
+            def handle(self):
+                packet, udp = self.request
+                query = decode(packet)
+                result = {b"id": b"s" * 20}
+                reply = {b"t": query[b"t"], b"y": b"r", b"r": result}
+                if query.get(b"q") == b"get_peers":
+                    result[b"values"] = [compact(port) for port in ports]
+                    if observed is not None:
+                        reply[b"ip"] = compact(observed)
+                udp.sendto(encode(reply), self.client_address)
+
+        port = self.serve_fixture(socketserver.UDPServer((LOOPBACK, 0), Seed))
+        return f"{LOOPBACK}:{port}"
+
+    @requires_version("rustle", feature="discovery")
+    def test_dht_excludes_observed_and_hairpin_addresses_but_keeps_other_ports(self):
+        sender = self.start_node("source", command=self.peer_command)
+        owner = sender.add("ab")
+        payload = b"another device using the same IP"
+        (sender.share / "other.txt").write_bytes(payload)
+        target = self.make_node("target", listen_host="0.0.0.0", enable_ipv6=False,
+                                enable_dht=True, dht_refresh_interval=0.5, max_parallel_peers=4)
+        # Forward one unknown port back into the real daemon. The other port
+        # is already identified by the DHT node's view of our UDP source.
+        proxy, chunks = count_downstream_from(target.peer_port)
+        attempts = []
+
+        def count_dial(request, address):
+            attempts.append(address)
+            return True
+
+        proxy.verify_request = count_dial
+        hairpin = self.serve_fixture(proxy)
+        with socket.socket() as mapped:
+            mapped.bind((LOOPBACK, 0))
+            mapped.listen()
+            observed = mapped.getsockname()[1]
+            seed = self.dht_seed([observed, target.peer_port, hairpin, sender.peer_port], observed)
+            target.config["dht_bootstrap_nodes"] = [seed]
+            target.start(10)
+            folder = target.http("POST", "folders", {
+                "secret": owner["read_key"], "path": str(target.share), "searchdht": True,
+                "searchlan": False, "usetracker": False, "relay": False,
+            })
+            received = target.share / "other.txt"
+            route = f"folders/{folder['id']}/peers"
+
+            def addresses():
+                return [row["address"] for row in target.http("GET", route)["peers"]]
+
+            wait_for("looped-back handshake and DHT-only file delivery", 15, lambda: (
+                chunks and received.is_file() and received.read_bytes() == payload
+                and f"{LOOPBACK}:{hairpin}" not in addresses()
+            ))
+
+            def check():
+                self.assertEqual(addresses(), [f"{LOOPBACK}:{sender.peer_port}"])
+                self.assertEqual(len(attempts), 1)
+                readable, _, _ = select([mapped], [], [], 0)
+                self.assertFalse(readable, "dialed the UDP endpoint reported by the DHT")
+
+            # Cover repeated get_peers replies and the first failed-contact retry.
+            observe_for("no self addresses or repeated hairpin dials", 3, check)
+
+    @requires_version("rustle", feature="discovery")
+    def test_dht_rechecks_cached_candidates_after_tracker_observation(self):
+        with socket.socket() as mapped:
+            mapped.bind((LOOPBACK, 0))
+            port = mapped.getsockname()[1]
+
+            class Tracker(socketserver.StreamRequestHandler):
+                def handle(self):
+                    size = int.from_bytes(self.rfile.read(4), "big")
+                    query = decode(self.rfile.read(size))
+                    reply = encode({b"m": b"peers", b"share": query[b"share"], b"peers": [],
+                                    b"ea": socket.inet_aton(LOOPBACK) + struct.pack("!H", port)})
+                    self.wfile.write(struct.pack("!I", len(reply)) + reply)
+
+            tracker = self.serve_fixture(socketserver.TCPServer((LOOPBACK, 0), Tracker))
+            target = self.start_node("target", enable_dht=True, dht_refresh_interval=0.5,
+                                     dht_bootstrap_nodes=[self.dht_seed([port])],
+                                     trackers=[f"{LOOPBACK}:{tracker}"], tracker_protocols=["tcp"])
+            folder = target.http("POST", "folders", {
+                "version": 2, "path": str(target.share), "searchdht": True,
+                "searchlan": False, "usetracker": False, "relay": False,
+            })
+            route = f"folders/{folder['id']}"
+
+            def candidates():
+                return [row["address"] for row in target.http("GET", route + "/peers")["peers"]]
+
+            wait_for("unidentified DHT endpoint", 10, lambda: candidates() == [f"{LOOPBACK}:{port}"])
+            target.http("PATCH", route + "/prefs", {"usetracker": True})
+            wait_for("Tracker identifies the cached endpoint as local", 10, lambda: not candidates())
+            mapped.listen()
+
+            def check():
+                self.assertFalse(candidates())
+                readable, _, _ = select([mapped], [], [], 0)
+                self.assertFalse(readable, "redialed the endpoint identified by the Tracker")
+
+            observe_for("subsequent replies cannot restore a self address", 3, check)
 
     def check_advanced_discovery(self, owner, member, *, tracker):
         prefs = {"searchlan": not tracker, "usetracker": tracker}
@@ -115,19 +231,38 @@ class DiscoveryTests(DaemonTestCase):
             received = receiver.share / "from-utp-tracker.txt"
             wait_until(lambda: received.is_file() and received.read_bytes() == content, timeout=30)
 
+    def _ipv6_lan_log_paths(self, *nodes):
+        multicast = []
+        fallback = []
+        for node in nodes:
+            text = node.log.read_text(encoding="utf-8", errors="replace") if node.log.is_file() else ""
+            for line in text.splitlines():
+                lowered = line.lower()
+                if "ipv6 lan multicast" in lowered:
+                    multicast.append(line.strip())
+                if "ipv6 lan loopback unicast fallback" in lowered:
+                    fallback.append(line.strip())
+        return multicast, fallback
+
     @requires_version("v2", feature="discovery")
     def test_daemon_discovers_peer_on_ipv6_loopback(self):
         prefs = {"searchlan": True, "searchdht": False, "usetracker": False, "relay": False}
         for reverse in (False, True):
             with self.subTest(receiver_first=reverse):
                 lan_port = allocate_lan_port(self.command, self.peer_cli_command, host="::1")
+                # Concrete ::1 listeners never open an IPv4 LAN socket. Binding
+                # ::1 keeps discovery on IPv6 even if a dual-stack listener is
+                # introduced later. Verbose logs distinguish multicast from
+                # the loopback unicast fallback without treating TCP as proof
+                # of group delivery.
                 config = {"lan_discovery": True, "lan_discovery_mode": 1,
-                          "bind_interface": "lo", "lan_port": lan_port,
+                          "bind_interface": "::1", "lan_port": lan_port,
                           "enable_dht": False, "enable_utp": False,
                           "tunnel_protocols": ["tcp"]}
                 sender = self.make_node(f"ip6-source-{int(reverse)}", command=self.peer_cli_command,
-                                        listen_host="::1", **config)
-                receiver = self.make_node(f"ip6-target-{int(reverse)}", listen_host="::1", **config)
+                                        listen_host="::1", serve_args=("--verbose",), **config)
+                receiver = self.make_node(f"ip6-target-{int(reverse)}", listen_host="::1",
+                                          serve_args=("--verbose",), **config)
                 try:
                     for node in ((receiver, sender) if reverse else (sender, receiver)):
                         node.start(10)
@@ -156,28 +291,81 @@ class DiscoveryTests(DaemonTestCase):
                             except ValueError:
                                 continue
                             if parsed.ipv4_mapped is None:
+                                # Incoming roster rows store the remote IPv6
+                                # address without a port; outgoing rows keep
+                                # the discovered `[addr]:port` endpoint.
                                 direction = ("target initiated" if port == str(sender.peer_port)
-                                             else "peer initiated" if port else "not reported")
-                                return direction
+                                             else "peer initiated")
+                                return {"family": "ipv6", "address": address, "direction": direction}
                         return None
 
-                    direction = None
+                    session = None
 
                     def complete():
-                        nonlocal direction
+                        nonlocal session
                         if not received.is_file() or received.read_bytes() != content:
                             return False
-                        direction = ipv6_session()
-                        return direction is not None
+                        session = ipv6_session()
+                        return session is not None
 
                     wait_for("exact file and authenticated IPv6 LAN-discovered TCP peer", 20, complete)
                     self.assertEqual(receiver.http("GET", route + "/knownhosts")["knownhosts"], [])
-                    progress(f"IPv6 LAN-only evidence: receiver_first={reverse}; TCP IPv6; "
-                             f"connection direction={direction}; exact bytes; "
-                             "multicast vs loopback fallback is not inferred from TCP")
+                    multicast, fallback = self._ipv6_lan_log_paths(sender, receiver)
+                    self.assertTrue(multicast, "Expected IPv6 multicast join or send diagnostics")
+                    self.assertTrue(
+                        any("accepted" in line.lower() for line in fallback),
+                        f"Expected IPv6 loopback unicast fallback send to be accepted: {fallback!r}",
+                    )
+                    progress(
+                        f"IPv6 LAN discovery destination: multicast={multicast[-1]!r}; "
+                        f"loopback unicast fallback={fallback[-1]!r}"
+                    )
+                    progress(
+                        f"IPv6 LAN peer session: family={session['family']}; "
+                        f"address={session['address']}; direction={session['direction']}"
+                    )
+                    progress(f"IPv6 LAN file result: exact bytes; receiver_first={reverse}")
                 finally:
                     receiver.stop()
                     sender.stop()
+
+        with self.subTest(ipv4_control=True):
+            lan_port = allocate_lan_port(self.command, self.peer_cli_command, host="::1")
+            # An IPv4 literal disables the IPv6 LAN socket. Combined with ::1
+            # listeners, IPv4 discovery cannot create a peer session.
+            config = {"lan_discovery": True, "lan_discovery_mode": 1,
+                      "bind_interface": LOOPBACK, "lan_port": lan_port,
+                      "enable_dht": False, "enable_utp": False,
+                      "tunnel_protocols": ["tcp"]}
+            sender = self.make_node("ip6-ipv4-control-source", command=self.peer_cli_command,
+                                    listen_host="::1", **config)
+            receiver = self.make_node("ip6-ipv4-control-target", listen_host="::1", **config)
+            try:
+                sender.start(10)
+                receiver.start(10)
+                folder = sender.control("share_create", path=str(sender.share), version=2, **prefs)
+                (sender.share / "ip6.txt").write_bytes(b"must not arrive over IPv4")
+                joined = receiver.http("POST", "folders", {
+                    "path": str(receiver.share), "force": True, "secret": folder["rosecret"], **prefs,
+                })
+                route = f"folders/{joined['id']}"
+                self.assertEqual(receiver.http("GET", route + "/knownhosts")["knownhosts"], [])
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    self.assertFalse(
+                        (receiver.share / "ip6.txt").exists(),
+                        "IPv4-only LAN bind must not sync the IPv6 loopback share",
+                    )
+                    online = [
+                        peer for peer in receiver.http("GET", route + "/peers")["peers"]
+                        if peer.get("online") and not peer.get("discovered")
+                    ]
+                    self.assertEqual(online, [], f"IPv4 control observed a live peer: {online!r}")
+                    time.sleep(0.2)
+                progress("IPv6 LAN IPv4 control: no file and no authenticated peer")
+            finally:
+                receiver.stop()
+                sender.stop()
 
     @requires_version("v2", feature="transport")
     def test_daemon_syncs_peer_over_utp_only(self):
@@ -274,6 +462,8 @@ class DiscoveryTests(DaemonTestCase):
                     for _ in range(2):
                         reply = decode(probe.recv(4096))
                         if reply.get(b"t") == b"check":
+                            observed = socket.inet_aton(LOOPBACK) + probe.getsockname()[1].to_bytes(2, "big")
+                            self.assertEqual(reply.get(b"ip"), observed)
                             values = reply[b"r"].get(b"values", [])
                             if values:
                                 self.assertEqual(values, [expected])

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rustle-sync"
-version = "0.5.0a1"
+version = "0.5.0a3"
 description = "Rustle Sync: peer-to-peer file synchronization client and daemon"
 readme = "README.md"
 requires-python = ">=3.13"

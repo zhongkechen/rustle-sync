@@ -1,0 +1,107 @@
+# Homebrew distribution (maintainer guide)
+
+English | [简体中文](README.zh-CN.md)
+
+The project tap is planned at `zhongkechen/homebrew-tap` (issues #93 and
+#94). It is not published by this repository. Only a **published stable**
+`vX.Y.Z` release is eligible; alpha, beta and RC builds remain available via
+the direct channels in the [README](../../README.md#installation). The project
+tap accepts the existing ad-hoc signed app; Developer ID signing and Apple
+notarization (#85) are optional, not prerequisites for either package.
+This is not the official Homebrew cask tap. Do not disable Gatekeeper, remove
+quarantine attributes automatically, or use an unchecked DMG. An ad-hoc
+signature provides integrity, not proof of developer identity.
+
+The two `.rb.in` files are templates, **not installable Homebrew definitions**.
+The prepared tap includes:
+
+- `Casks/rustle-sync.rb`: Apple Silicon app, macOS 11.0 or later. Quits the
+  app on upgrade/uninstall. It does not add a CLI symlink or remove user
+  state, so the formula can coexist.
+- `Formula/rustle-sync-cli.rb`: source-built Rust CLI for Apple Silicon macOS
+  and Linux. Installs `rustle-sync`; builds with Cargo's locked dependencies
+  and the brewed OpenSSL. The service is opt-in and uses an independent volume.
+
+## Prepare and propose an update
+
+After the stable macOS release workflow has attached the final DMG and checksum,
+the [Homebrew workflow](../../.github/workflows/homebrew.yml) prepares a
+read-only update artifact. It refuses missing or incomplete assets,
+prereleases, incorrect SHA-256 checksums, source/tag/lock mismatches, missing
+bundled resources, invalid app code signatures or failed tests.
+The source SHA-256 is computed independently from the versioned GitHub tag
+archive, not reused from the DMG. The source archive must remain unchanged for
+the pinned tag. It checks the DMG image integrity, app code seals (ad-hoc or
+Developer ID), bundle identifier, version, architecture, minimum OS and
+bundled CLI version on a macOS runner, and runs style and online audits plus
+formula build/test on macOS and Linux. The cask audit excludes only the
+official tap's Gatekeeper signing audit (`--except=signing`); app code signature
+verification remains mandatory. The macOS job also installs and uninstalls
+the cask alongside the formula, verifies the installed app's code seals and
+the independent formula CLI, without launching quarantined app code or
+changing Gatekeeper settings.
+No tap content is changed during these checks.
+
+After creating an appropriately initialized public tap, configure the
+`homebrew-tap` environment in this repository, ideally with required reviewer
+approval. Add a fine-grained `HOMEBREW_TAP_TOKEN` secret restricted to this one
+tap, with contents and pull-request write permissions. Do not supply a token
+with access to unrelated repositories. The release-driven workflow never uses
+it.
+
+To propose a tap PR after the checks, a maintainer deliberately dispatches
+**Prepare stable Homebrew tap update** from `master`, enters the published tag
+and selects `propose=true`. It repeats verification before proposing a
+version-named branch on the existing tap, refusing downgrades, unrecognized
+versions and changes to already pinned version files. It never creates the
+tap, replaces an existing branch by force or merges any PR. If a branch was
+already pushed but PR creation failed, inspect it before retrying. Without the
+tap credential, download the verified artifact after both platform jobs pass
+and submit its two definitions as a conventional tap PR.
+
+For local validation of downloaded files, with a new output directory:
+
+```sh
+python3 packaging/homebrew/prepare_tap.py --tag vX.Y.Z \
+  --release-json /path/to/downloads/release.json \
+  --downloads /path/to/downloads --output /path/to/new-output
+bash packaging/homebrew/verify_dmg.sh /path/to/downloads/rustle-sync-X.Y.Z-macos-arm64.dmg X.Y.Z
+python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
+```
+
+The first command requires the GitHub release JSON from
+`gh api repos/zhongkechen/rustle-sync/releases/tags/vX.Y.Z`, the exact DMG and
+its published checksum, and the canonical tag source archive named
+`vX.Y.Z.tar.gz`. The Python checks alone do not establish trust in the DMG;
+the second command requires Apple Silicon macOS. Replace the example version
+with an actual published stable release.
+
+## Remaining acceptance on real platforms
+
+Once the tap exists and an eligible stable release is available, test
+using a fresh account and disposable state, with ordinary macOS security
+protections enabled:
+
+- Verify `brew style` and `brew audit --cask --online --except=signing`; install
+  the cask using its fully qualified name on Apple Silicon, launch the menu
+  bar app, and verify the bundled daemon and Web UI. Reject unsupported
+  architectures. If Gatekeeper blocks first launch, confirm the source and
+  published checksum, then use the per-app **Open Anyway** option in Privacy
+  & Security only if you trust the release. Never disable Gatekeeper globally.
+  See [Apple's guidance](https://support.apple.com/en-us/102445).
+- Verify `brew audit --formula --online` and `brew test` on Linux and Apple
+  Silicon macOS. Confirm installation alone does not start the service.
+  Exercise start, stop and restart with launchd/systemd, respectively.
+- Use two eligible releases to check upgrades, recorded identity and
+  disposable synced-file retention. Quit the app, turn off Launch at Login
+  before permanent uninstall, stop the independent service, uninstall and
+  reinstall both packages. Verify that the app-managed daemon is stopped,
+  identity and synced files persist, and either package remains usable after
+  the other is removed. Do not run these tests against real user volumes.
+- [Homebrew's project tap guide](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap)
+  and [formula](https://docs.brew.sh/Formula-Cookbook) /
+  [cask](https://docs.brew.sh/Cask-Cookbook) rules are the references for
+  maintaining the separately reviewed tap.
+
+These platform and release-lifecycle checks remain required before declaring
+#93 and #94 complete. Do not point a stable package at the current prerelease.

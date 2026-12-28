@@ -63,6 +63,27 @@ Add the checks relevant to the change.
 
 Never use stubs, simulated success or hardcoded results to pass tests. Do not hide failures by deleting or skipping tests, weakening assertions, lowering expectations for one implementation or increasing timeouts without evidence.
 
+## GitHub issue and PR labels
+
+Label an issue by the work it requests and a pull request (PR) by what its diff actually delivers. Use one primary label when one applies.
+
+| Label | Issue | Pull request |
+| --- | --- | --- |
+| `bug` | Existing behavior is incorrect or has regressed. Include the expected behavior and what happened instead. | Corrects existing behavior, including a broken build, CI workflow, or test runner. A regression test that accompanies the fix does not change the label. |
+| `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
+| `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
+
+Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels.
+
+Add auxiliary scope labels alongside the primary label when applicable; they provide context and do not replace the primary label.
+
+| Category | Labels | Issue | Pull request |
+| --- | --- | --- | --- |
+| Platform | `linux`, `macos`, `windows` | Apply when a bug, feature, or behavior is specific to one or more operating systems (for example, OS-specific file watching, packaging, or CI). Omit for platform-agnostic work. | Apply when the diff targets one or more specific operating systems. Omit for cross-platform changes. |
+| Implementation | `rust`, `python` | Apply `rust` or `python` when the issue is specific to that implementation, or both when it explicitly tracks work across both codebases. Omit for implementation-agnostic items such as shared protocol design, Web UI assets, E2E harness, or general docs. | Apply `rust` or `python` when the diff changes that implementation's directory (`rust/` or `python/`), dependencies, packaging, or CI, or both when it updates both implementations. Omit when neither implementation is changed. |
+
+Combine primary and auxiliary labels as needed—for example, `bug` + `windows` + `rust` for a Windows-specific bug in the Rust daemon, `enhancement` + `macos` + `rust` + `python` for macOS support across both implementations, or `documentation` + `linux` for a docs-only PR about Linux behavior. When the repository begins tracking work for another operating system, add a matching lowercase platform label. Keep other applicable auxiliary labels such as `dependencies` and `accessibility`.
+
 ## Submit and release
 
 - Keep each PR focused on one problem and avoid unrelated refactoring. Prefer existing dependencies and explain why any new ones are needed. Update affected English and Simplified Chinese documentation together.

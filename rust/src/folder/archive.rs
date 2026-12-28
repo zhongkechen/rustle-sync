@@ -16,8 +16,8 @@ use crate::crypto::{path_value, random, read_path, RelativePath};
 use crate::daemon::sqlite_store::{ArchiveRow, SqliteStore};
 
 use super::{
-    display_path, missing_parent, now, stamp, visible_name, EntryMeta, Folder, IgnoreRules,
-    OpenDirectory, Stamp,
+    display_path, missing_parent, now, stamp, visible_name, DirTempFile, EntryMeta, Folder,
+    IgnoreRules, OpenDirectory, Stamp,
 };
 
 const INDEX: &[u8] = b".rustle-sync-versions";
@@ -113,6 +113,96 @@ fn subdirectory(mut dir: OpenDirectory, parts: &[Vec<u8>], create: bool) -> Resu
         dir = dir.child(part, create)?;
     }
     Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn try_clone_temp(
+    src_dir: &OpenDirectory,
+    src_name: &[u8],
+    dst_dir: &OpenDirectory,
+    prefix: &str,
+) -> Option<DirTempFile> {
+    use rustix::fs::{self as unix, Mode, OFlags};
+    use std::ffi::{CString, OsStr, OsString};
+    use std::os::unix::io::AsRawFd;
+
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    extern "C" {
+        fn clonefileat(
+            src_dirfd: libc::c_int,
+            src: *const libc::c_char,
+            dst_dirfd: libc::c_int,
+            dst: *const libc::c_char,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+
+    let src_c = CString::new(src_name).ok()?;
+    for _ in 0..16 {
+        let name = OsString::from(format!("{prefix}{}.tmp", hex::encode(random::<12>())));
+        let dst_c = CString::new(name.as_os_str().as_bytes()).ok()?;
+        let rc = unsafe {
+            clonefileat(
+                src_dir.0.as_raw_fd(),
+                src_c.as_ptr(),
+                dst_dir.0.as_raw_fd(),
+                dst_c.as_ptr(),
+                CLONE_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            let file = match unix::openat(
+                &dst_dir.0,
+                OsStr::from_bytes(name.as_os_str().as_bytes()),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(_) => {
+                    let _ = unix::unlinkat(
+                        &dst_dir.0,
+                        OsStr::from_bytes(name.as_os_str().as_bytes()),
+                        unix::AtFlags::empty(),
+                    );
+                    return None;
+                }
+            };
+            let _ = unix::fchmod(&file, Mode::from_bits_truncate(0o600));
+            let dir = match dst_dir.0.try_clone() {
+                Ok(dir) => dir.into(),
+                Err(_) => {
+                    let _ = unix::unlinkat(
+                        &dst_dir.0,
+                        OsStr::from_bytes(name.as_os_str().as_bytes()),
+                        unix::AtFlags::empty(),
+                    );
+                    return None;
+                }
+            };
+            return Some(DirTempFile {
+                dir,
+                name,
+                file: Some(file),
+                persisted: false,
+            });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_clone_temp(
+    _src_dir: &OpenDirectory,
+    _src_name: &[u8],
+    _dst_dir: &OpenDirectory,
+    _prefix: &str,
+) -> Option<DirTempFile> {
+    None
 }
 
 impl Folder {
@@ -215,8 +305,16 @@ impl Folder {
             ),
             Err(error) => return Err(error),
         };
-        let mut temporary = target.create_temp(".rustle-sync-")?;
-        let hash = self.archive_digest(&mut source, original.size, temporary.as_file_mut())?;
+        let (temporary, hash) = if let Some(mut cloned) =
+            try_clone_temp(parent, name, &target, ".rustle-sync-")
+        {
+            let hash = self.archive_digest(cloned.as_file_mut(), original.size, io::sink())?;
+            (cloned, hash)
+        } else {
+            let mut temporary = target.create_temp(".rustle-sync-")?;
+            let hash = self.archive_digest(&mut source, original.size, temporary.as_file_mut())?;
+            (temporary, hash)
+        };
         ensure!(
             stamp(&source.metadata()?) == original
                 && parent.status(name)?.as_ref().map(stamp) == Some(original),
