@@ -70,13 +70,12 @@ jobs:
           sw_vers
           test "$(uname -m)" = arm64
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.environment == 'github-hosted'
         with:
           python-version: '3.13'
       - name: Create an isolated Python test environment
         shell: bash
-        run: |
-          python -m venv "$RUNNER_TEMP/rustle-test"
-          printf '%s/bin\n' "$RUNNER_TEMP/rustle-test" >> "$GITHUB_PATH"
+        run: bash .github/ci/prepare_macos_python.sh
       - name: Check source versions
         run: python packaging/check_release_version.py
       - name: Configure OpenSSL on macOS

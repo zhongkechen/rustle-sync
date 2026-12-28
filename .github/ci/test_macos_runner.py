@@ -87,6 +87,21 @@ class MacOSRunnerTests(unittest.TestCase):
                                "MACOS_RUNNER_READ_TOKEN": "", "MACOS_RUNNER_LABEL": ""})
                 self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), expected)
 
+    def test_native_python_setup_does_not_use_hosted_installer_on_self_hosted_mac(self):
+        workflow = (WORKFLOWS / "macos-ci.yml").read_text()
+        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  dmg:\n", 1)[0]
+        installer = verify.split("actions/setup-python@", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("if: runner.environment == 'github-hosted'", installer)
+        self.assertIn("python-version: '3.13'", installer)
+        self.assertIn("bash .github/ci/prepare_macos_python.sh", verify)
+        script = SCRIPT.with_name("prepare_macos_python.sh").read_text()
+        self.assertIn("command -v python3.13", script)
+        self.assertIn("install python@3.13", script)
+        self.assertIn('sys.version_info[:2] != (3, 13)', script)
+        self.assertIn(' -m venv "$venv"', script)
+        self.assertIn('"$venv" >> "$GITHUB_PATH"', script)
+        subprocess.run(["bash", "-n", str(SCRIPT.with_name("prepare_macos_python.sh"))], check=True)
+
     def test_workflows_route_only_native_tests_and_preserve_hosted_artifacts(self):
         route = (WORKFLOWS / "macos-runner.yml").read_text()
         self.assertIn("github.actor == github.repository_owner", route)
