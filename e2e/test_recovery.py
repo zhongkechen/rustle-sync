@@ -623,13 +623,11 @@ class RecoveryTests(DaemonTestCase):
         incomplete.mkdir()
         (incomplete / "index").write_bytes(b"incomplete")
 
-        key_file = self.root / "portable-key"
-
         def restore(command, key, output):
-            key_file.write_text(key)
-            key_file.chmod(0o600)
-            return subprocess.run(cli_invocation(command, "decrypt", "--key-file", str(key_file),
-                                  str(portable), str(clean), str(output)),
+            # Both CLIs read the key through the filesystem API. A pipe via
+            # /dev/stdin keeps it out of argv, logs, and temporary disk files.
+            return subprocess.run(cli_invocation(command, "decrypt", "--key-file", "/dev/stdin",
+                                  str(portable), str(clean), str(output)), input=key,
                                   cwd=self.root, capture_output=True, text=True, timeout=20)
 
         def verify_output(output, expected, deleted):
