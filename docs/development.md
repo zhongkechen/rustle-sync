@@ -251,7 +251,15 @@ python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$ada
 python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
-Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+Add `--jobs 2` to run up to two cases concurrently, as Linux and macOS CI do
+inside each existing E2E job. The default is `--jobs 1` (serial). Each worker
+starts a fresh Python interpreter, enters its adapter contexts once and takes
+the next case when free. Workers coordinate dynamic port allocation. Use
+`--jobs 1` for adapters requiring a fixed LAN port or other exclusive resources.
+The parent writes one report in `--list` order. A worker crash, missing result,
+skip or failure makes the command fail.
+
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Parallel traces include a worker name. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
 
 Use `--report-json /path/to/results.json` to record selected case names, features, elapsed times and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
 The **Summary** tab of each Python or Rust CI run shows this table for each E2E job, including failed or unrun cases when a report is available.
@@ -655,5 +663,13 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
 For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (Linux release CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (Linux release CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
+
+## Optional hybrid macOS runners
+
+The native macOS E2E job can run on an isolated Apple Silicon self-hosted runner while the independent DMG build continues on GitHub-hosted macOS. For Homebrew-only PRs, the native DMG fixture test can use the same self-hosted runner instead; when both suites are selected, Homebrew stays hosted to prioritize E2E. Swift CodeQL, public release builds and release compatibility checks remain on GitHub-hosted runners. All original required Gate checks are unchanged.
+
+The default routing mode is `auto`. For automatic selection, create a fine-grained token limited to this repository with **Administration: Read-only** and save it as the repository Actions secret `MACOS_RUNNER_READ_TOKEN`. The Ubuntu selector uses it solely to list runners; it is never passed to the Mac. With no credential, an unavailable inventory, an offline/busy runner or no matching Apple Silicon runner, the selector uses `macos-15`. An idle self-hosted runner must have the default `self-hosted`, `macOS` and `ARM64` labels. Optionally set the repository variable `MACOS_RUNNER_LABEL` to an additional label such as `rustle-macos`. Set `MACOS_RUNNER_MODE=hosted` to disable self-hosted routing or `MACOS_RUNNER_MODE=self-hosted` to select the isolated Mac explicitly without an inventory credential (this mode may queue while it is unavailable). Auto selection is a snapshot, not a reservation: another workflow can claim the runner before a job starts. Re-run with hosted mode if needed; a cancelled or failed test never counts as successful.
+
+Use only a disposable or isolated Mac/VM without personal data, persistent credentials, access to sensitive networks or signing keys; public repository workflows may be able to target registered self-hosted runners. The owner/same-repository/event checks in the selector are defense in depth, not an isolation boundary for untrusted workflow changes. GitHub [recommends using self-hosted runners only on private repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners). External fork PRs take the GitHub-hosted route in the checked-in workflow. Install Xcode Command Line Tools, Homebrew with OpenSSL 3, stable Rust and rustfmt, Python tool-cache prerequisites for `actions/setup-python`, Node and Chrome or Chromium. Ensure the runner user's PATH and tool cache are writable and use disposable test data. The E2E job creates an isolated Python environment and uses a separate Rust cache key from hosted runners.
 
 [Back to the documentation index](../README.md#more-documentation)

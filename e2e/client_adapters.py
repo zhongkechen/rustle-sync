@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 """Process control adapters; shared assertions live in sync_scenarios."""
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +16,23 @@ from sync_scenarios import progress, wait_for
 
 LOOPBACK = "127.0.0.1"
 HTTP = build_opener(ProxyHandler({}))
+worker_ports = None
+
+
+def reserve_port(stack, host, family, kind, port=0):
+    # Daemons bind after the probe closes and may restart during a test.
+    # Never assign a dynamic port twice across workers, even across TCP/UDP.
+    for _ in range(100):
+        probe = stack.enter_context(socket.socket(family, kind))
+        probe.bind((host, port))
+        candidate = probe.getsockname()[1]
+        if worker_ports is None or port:
+            return candidate
+        with worker_ports.get_lock():
+            if not worker_ports[candidate]:
+                worker_ports[candidate] = 1
+                return candidate
+    raise RuntimeError("Could not allocate a distinct E2E port")
 
 
 class AdapterHTTPError(RuntimeError):
@@ -99,12 +116,11 @@ def allocate_lan_port(*specs, host=LOOPBACK):
         raise ValueError("Adapters require different LAN discovery ports")
     port = next(iter(fixed), 0)
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+    with ExitStack() as stack:
         try:
-            probe.bind((host, port))
+            return reserve_port(stack, host, family, socket.SOCK_DGRAM, port)
         except OSError as exc:
             raise RuntimeError(f"LAN discovery UDP port unavailable: {host}:{port}") from exc
-        return probe.getsockname()[1]
 
 
 
