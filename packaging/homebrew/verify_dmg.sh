@@ -11,8 +11,14 @@ if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 || $# -ne 2 ]]; then
 fi
 dmg="$1"
 version="$2"
-[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-[[ "$(basename "$dmg")" == "rustle-sync-${version}-macos-arm64.dmg" ]]
+if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "Invalid version: $version" >&2
+    exit 1
+fi
+if [[ "$(basename "$dmg")" != "rustle-sync-${version}-macos-arm64.dmg" ]]; then
+    echo "Unexpected DMG filename: $(basename "$dmg")" >&2
+    exit 1
+fi
 # The release builder signs the app, not necessarily the DMG container.
 # The caller separately checks the published SHA-256 before mounting.
 hdiutil verify "$dmg"
@@ -29,15 +35,29 @@ hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
 mounted=1
 app="$mount/Rustle Sync.app"
 plist="$app/Contents/Info.plist"
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" == io.github.zhongkechen.rustle-sync ]]
-actual_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
-if [[ "$actual_version" != "$version" ]]; then
-    echo "Bundle version mismatch: expected $version, got $actual_version" >&2
+bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+if [[ "$bundle_id" != io.github.zhongkechen.rustle-sync ]]; then
+    echo "Unexpected CFBundleIdentifier: $bundle_id" >&2
     exit 1
 fi
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" == 11.0 ]]
-[[ "$(lipo -archs "$app/Contents/MacOS/RustleSync")" == arm64 ]]
-[[ "$(lipo -archs "$app/Contents/MacOS/rustle-sync")" == arm64 ]]
+bundle_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+if [[ "$bundle_version" != "$version" ]]; then
+    echo "Unexpected CFBundleShortVersionString: $bundle_version (expected $version)" >&2
+    exit 1
+fi
+min_macos="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")"
+if [[ "$min_macos" != 11.0 ]]; then
+    echo "Unexpected LSMinimumSystemVersion: $min_macos" >&2
+    exit 1
+fi
+if [[ "$(lipo -archs "$app/Contents/MacOS/RustleSync")" != arm64 ]]; then
+    echo "RustleSync is not arm64" >&2
+    exit 1
+fi
+if [[ "$(lipo -archs "$app/Contents/MacOS/rustle-sync")" != arm64 ]]; then
+    echo "rustle-sync is not arm64" >&2
+    exit 1
+fi
 if ! codesign --verify --deep --strict --verbose=2 "$app"; then
     echo "App code signature verification failed" >&2
     exit 1
@@ -45,8 +65,8 @@ fi
 codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
 codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
 # Exercise the verified downloaded executable before Homebrew adds quarantine.
-actual_cli_version="$("$app/Contents/MacOS/rustle-sync" --version)"
-if [[ "$actual_cli_version" != "rustle-sync $version" ]]; then
-    echo "CLI version mismatch: expected rustle-sync $version, got $actual_cli_version" >&2
+cli_version="$("$app/Contents/MacOS/rustle-sync" --version)"
+if [[ "$cli_version" != "rustle-sync $version" ]]; then
+    echo "Unexpected CLI version output: $cli_version (expected rustle-sync $version)" >&2
     exit 1
 fi

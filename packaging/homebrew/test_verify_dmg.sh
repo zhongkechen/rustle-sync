@@ -88,9 +88,9 @@ expect_rejection "$dmg" "App code signature verification failed"
 make_fixture wrong-bundle 0.6.1 "$version"
 dmg="$root/wrong-bundle/rustle-sync-$version-macos-arm64.dmg"
 assert_fixture "$dmg" 0.6.1 "$version"
-expect_rejection "$dmg" "Bundle version mismatch"
+expect_rejection "$dmg" "Unexpected CFBundleShortVersionString: 0.6.1 (expected 0.6.0)"
 
 make_fixture wrong-cli "$version" 0.6.1
 dmg="$root/wrong-cli/rustle-sync-$version-macos-arm64.dmg"
 assert_fixture "$dmg" "$version" 0.6.1
-expect_rejection "$dmg" "CLI version mismatch"
+expect_rejection "$dmg" "Unexpected CLI version output: rustle-sync 0.6.1 (expected rustle-sync 0.6.0)"
