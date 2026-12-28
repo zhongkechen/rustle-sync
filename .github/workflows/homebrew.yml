@@ -114,29 +114,43 @@ jobs:
           version="${RELEASE_TAG#v}"
           appdir="$RUNNER_TEMP/homebrew-apps"
           mkdir "$appdir"
-          brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
           app="$appdir/Rustle Sync.app"
-          cli="$(brew --prefix rustle-ci/packaging/rustle-sync-cli)/bin/rustle-sync"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
-          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
-          # The downloaded bundled CLI was exercised before installation.
-          # Do not launch quarantined app code or change Gatekeeper policy in CI.
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
-          [[ -x "$app/Contents/MacOS/rustle-sync" ]]
-          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
-          # Exercise service lifecycle while the independent cask stays installed.
-          python3 packaging/homebrew/verify_formula_lifecycle.py
-          codesign --verify --deep --strict "$app"
-          brew uninstall --cask rustle-ci/packaging/rustle-sync
-          [[ ! -e "$app" ]]
-          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
-          brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
-          codesign --verify --deep --strict "$app"
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
-          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
-          brew uninstall --cask rustle-ci/packaging/rustle-sync
-          [[ ! -e "$app" ]]
+          cli="$(brew --prefix)/bin/rustle-sync"
+          verify_cli() {
+            local actual
+            actual="$("$cli" --version)"
+            if [[ "$actual" != "rustle-sync $version" ]]; then
+              echo "::error::Unexpected standalone CLI version: $actual"
+              exit 1
+            fi
+          }
+          verify_app() {
+            # Never launch quarantined app code or change Gatekeeper policy.
+            local actual
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
+            actual="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+            if [[ "$actual" != "$version" || ! -x "$app/Contents/MacOS/RustleSync" || ! -x "$app/Contents/MacOS/rustle-sync" ]]; then
+              echo "::error::Expected an executable Rustle Sync app and bundled CLI for $version"
+              exit 1
+            fi
+          }
+          for pass in install reinstall; do
+            brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
+            verify_app
+            verify_cli
+            if [[ "$pass" == install ]]; then
+              python3 packaging/homebrew/verify_formula_lifecycle.py
+              verify_app
+            fi
+            brew uninstall --cask rustle-ci/packaging/rustle-sync
+            if [[ -e "$app" || -L "$app" ]]; then
+              echo "::error::Cask uninstall left the app in place"
+              exit 1
+            fi
+            verify_cli
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-homebrew-update
