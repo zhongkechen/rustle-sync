@@ -30,8 +30,6 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/linux-release.yml
-    with:
-      skip_release_gate: true
 
   macos-dmg:
     name: macOS DMG (Apple Silicon)
@@ -59,8 +57,6 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/crates-io.yml
-    with:
-      skip_release_gate: true
     secrets: inherit
 
   pypi:
@@ -70,8 +66,6 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/pypi.yml
-    with:
-      skip_release_gate: true
 
   container-python:
     name: Python container image
@@ -82,7 +76,6 @@ jobs:
     uses: ./.github/workflows/container-build.yml
     with:
       implementation: python
-      skip_release_gate: true
 
   container-rust:
     name: Rust container image
@@ -93,4 +86,3 @@ jobs:
     uses: ./.github/workflows/container-build.yml
     with:
       implementation: rust
-      skip_release_gate: true
