@@ -60,14 +60,12 @@ class MixedReplicaRecoveryTests(DaemonTestCase):
         self.assertEqual(configs[advanced_id]["key"], "")
         self.assertEqual(configs[fid]["key"], owner["encryptsecret"])
 
-        key_file = self.root / "key"
-        key_file.touch(mode=0o600)
-
         def restore(secret, output, database=replica.state):
-            key_file.write_text(secret)
-            return subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", str(key_file),
+            # The CLI accepts a file path, including the POSIX stdin descriptor.
+            # Supply the disposable key via a pipe, not a plaintext file or argv.
+            return subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", "/dev/stdin",
                                                  str(database), str(replica.share), str(output)),
-                                  cwd=self.root, capture_output=True, text=True, timeout=20)
+                                  cwd=self.root, input=secret, capture_output=True, text=True, timeout=20)
 
         for kind, secret in (("d", owner["secret"]), ("e", owner["rosecret"])):
             output = self.root / f"restored-{kind}"
