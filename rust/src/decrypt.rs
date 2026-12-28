@@ -27,6 +27,7 @@ pub(super) struct ReplicaEntry {
     wire: RelativePath,
     logical: Value,
     info: Option<Value>,
+    external: bool,
 }
 
 /// Summary of the materialized entries in an offline restore.
@@ -160,6 +161,7 @@ fn signed_entry(entry: Value, info: Option<Value>, key: &ShareKey) -> Result<Opt
         wire: read_path(main.field("path")?)?,
         logical: key.logical(main)?,
         info,
+        external: false,
     }))
 }
 
@@ -171,6 +173,7 @@ struct Export<'a> {
     seen: BTreeSet<RelativePath>,
     dirs: Vec<(PathBuf, Value)>,
     links: Vec<(PathBuf, OsString)>,
+    attributes: Vec<ReplicaEntry>,
     report: Restored,
 }
 
@@ -189,6 +192,7 @@ impl<'a> Export<'a> {
             seen: BTreeSet::new(),
             dirs: Vec::new(),
             links: Vec::new(),
+            attributes: Vec::new(),
             report: Restored::default(),
         }
     }
@@ -205,7 +209,16 @@ impl<'a> Export<'a> {
         }
         let kind = entry.logical.num("type")?;
         if kind == 5 {
-            self.report.skipped_xattrs += 1;
+            if entry.external {
+                // Split external indexes do not define Rustle's stream sidecar.
+                self.report.skipped_xattrs += 1;
+            } else {
+                ensure!(
+                    path.len() >= 2 && (1..=65536).contains(&entry.logical.num("size")?),
+                    "invalid encrypted stream entry"
+                );
+                self.attributes.push(entry);
+            }
             return Ok(());
         }
         fs::create_dir_all(target.parent().context("missing restored parent")?)?;
@@ -294,6 +307,34 @@ impl<'a> Export<'a> {
     }
 
     fn finish(mut self) -> Result<Restored> {
+        for entry in &self.attributes {
+            let path = read_path(entry.logical.field("path")?)?;
+            let (name, parent) = path.split_last().context("missing stream parent")?;
+            let file = open_share_file(self.stage, parent)?;
+            let storage = crate::crypto::ciphertext_stream_path(&entry.wire);
+            let mut source = open_share_file(self.replica, &storage)?;
+            let mut value = Vec::new();
+            self.copy_file(entry, &mut source, &mut value)?;
+            match unix::fsetxattr(
+                &file,
+                OsStr::from_bytes(name),
+                &value,
+                unix::XattrFlags::empty(),
+            ) {
+                Ok(()) => file.sync_all()?,
+                Err(error)
+                    if matches!(
+                        error,
+                        rustix::io::Errno::OPNOTSUPP
+                            | rustix::io::Errno::NOSYS
+                            | rustix::io::Errno::PERM
+                    ) =>
+                {
+                    self.report.skipped_xattrs += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         for (target, link) in &self.links {
             symlink(link, target)?;
         }

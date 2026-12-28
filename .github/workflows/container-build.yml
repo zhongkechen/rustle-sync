@@ -6,13 +6,17 @@ on:
       implementation:
         type: string
         required: true
+      skip_release_gate:
+        description: Skip internal release-gate when already run by release.yml
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   release-gate:
-    if: github.event_name == 'release'
+    if: ${{ !inputs.skip_release_gate && github.event_name == 'release' }}
     uses: ./.github/workflows/release-gate.yml
     with:
       platform: linux
@@ -49,9 +53,9 @@ jobs:
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --tag "$image" \
-            --file "containers/$IMPLEMENTATION.Dockerfile" .
+            --file "packaging/containers/$IMPLEMENTATION.Dockerfile" .
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
-          bash containers/smoke.sh "$image"
+          bash packaging/containers/smoke.sh "$image"
       - name: Export the tested image
         if: github.event_name == 'release' || (github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
         shell: bash
@@ -71,7 +75,7 @@ jobs:
     name: Publish the multi-platform image to GHCR
     if: >-
       ${{ !cancelled() && needs.build.result == 'success' &&
-          ((github.event_name == 'release' && needs.release-gate.result == 'success') ||
+          ((github.event_name == 'release' && (needs.release-gate.result == 'success' || (inputs.skip_release_gate && needs.release-gate.result == 'skipped'))) ||
            (github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release-gate.result == 'skipped')) }}
     needs: [build, release-gate]
     runs-on: ubuntu-24.04

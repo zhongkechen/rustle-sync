@@ -630,6 +630,8 @@ struct Contact<'a> {
     utp_only: bool,
     tracker_seen: Option<Instant>,
     standard_lan: bool,
+    // Anonymous DHT contacts differ from explicitly configured known hosts.
+    dht_only: bool,
 }
 
 impl Contact<'_> {
@@ -1394,6 +1396,7 @@ impl Node {
                     utp_only: false,
                     tracker_seen: None,
                     standard_lan: false,
+                    dht_only: false,
                 });
             }
         }
@@ -1464,6 +1467,7 @@ impl Node {
                 utp_only: false,
                 tracker_seen: None,
                 standard_lan: state.persisted.folders[&id].user_share(),
+                dht_only: false,
             });
         }
     }
@@ -1483,6 +1487,7 @@ impl Node {
             utp_only: false,
             tracker_seen: None,
             standard_lan: false,
+            dht_only: false,
         });
     }
 
@@ -1530,6 +1535,7 @@ impl Node {
             utp_only,
             tracker_seen,
             standard_lan,
+            dht_only,
             ..
         } = candidate;
         let node = Arc::clone(self);
@@ -1541,6 +1547,7 @@ impl Node {
                 utp_only,
                 tracker_seen,
                 standard_lan,
+                dht_only,
             );
             let unchanged = node.contact_revision(&folder) == revision;
             {
@@ -1622,11 +1629,19 @@ impl Node {
         utp_only: bool,
         tracker_seen: Option<Instant>,
         standard_lan: bool,
+        dht_only: bool,
     ) -> Result<Option<bool>> {
         let mut self_dial = None;
+        let mut skipped_self = false;
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
+                    // A Tracker observation can arrive after tick() took its
+                    // discovery snapshot but before this worker starts dialing.
+                    if dht_only && self.is_self_endpoint(address, Instant::now()) {
+                        skipped_self = true;
+                        continue;
+                    }
                     if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
                     {
                         match self.connect_tunnel(stream.into(), &folder, expected, standard_lan) {
@@ -1651,6 +1666,11 @@ impl Node {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
                     if self_dial == Some(address) {
+                        continue;
+                    }
+                    // Revalidate again before uTP fallback, not just TCP.
+                    if dht_only && self.is_self_endpoint(address, Instant::now()) {
+                        skipped_self = true;
                         continue;
                     }
                     if let Ok(stream) = endpoint.connect(address) {
@@ -1721,6 +1741,11 @@ impl Node {
                 &result,
             );
             return result;
+        }
+        if dht_only && skipped_self {
+            // An invalidated discovery is not a failed attempt; do not
+            // penalize an explicitly configured contact with the same key.
+            return Ok(Some(false));
         }
         if expected.is_none() && !active {
             let id = hex::encode(&folder.key.share);
@@ -1860,6 +1885,7 @@ impl Node {
         );
         session.policy(device, self.sync_max_time_diff);
         session.idle_backoff(local_id.is_some());
+        session.verbose(self.verbose);
         let history = Arc::clone(&self.peer_history);
         let peer_key = id.clone();
         session.on_peer_name(Box::new(move |name| {
@@ -3692,6 +3718,86 @@ mod management_io_tests {
         assert!(ManagementSlot::claim(&in_flight).is_none());
         slots.pop();
         assert!(ManagementSlot::claim(&in_flight).is_some());
+    }
+
+    #[test]
+    fn late_observed_dht_endpoint_is_not_dialed_but_known_host_still_is() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let storage = tmp.path().join("state");
+        let root = tmp.path().join("share");
+        fs::create_dir(&storage)?;
+        fs::create_dir(&root)?;
+        let _store = sqlite_store::SqliteStore::initialize(&storage, None)?;
+        let bound = TcpListener::bind("127.0.0.1:0")?;
+        let mapped = TcpListener::bind("127.0.0.1:0")?;
+        mapped.set_nonblocking(true)?;
+        let address = mapped.local_addr()?;
+        let config = Config::default();
+        let node = Node::load(
+            storage,
+            tmp.path().canonicalize()?,
+            false,
+            Settings::startup(&config)?,
+            bound.local_addr()?,
+            "127.0.0.1:0".parse()?,
+            &Options::default(),
+            &config,
+            None,
+            Vec::new(),
+            Duration::from_secs(1),
+            None,
+        )?;
+        let folder = Arc::new(Folder::new(
+            root,
+            ShareKey::generate(Some(2), None)?,
+            tmp.path().join("index"),
+            node.peer,
+            false,
+            Preferences::default(),
+        )?);
+
+        // The queued address predates the observation. At the connection
+        // boundary the listener must remain untouched.
+        let queued: KnownHost = address.into();
+        node.observe_external(address);
+        assert_eq!(
+            node.connect(
+                queued.clone(),
+                Arc::clone(&folder),
+                None,
+                false,
+                None,
+                false,
+                true
+            )?,
+            Some(false)
+        );
+        assert_eq!(
+            mapped.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // The same address supplied as an explicit host is not anonymous DHT
+        // data. Close the accepted control connection immediately so no peer
+        // protocol or external traffic is needed.
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match mapped.accept() {
+                    Ok(_) => return true,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => return false,
+                }
+            }
+        });
+        node.connect(queued, folder, None, false, None, false, false)?;
+        assert!(accept.join().expect("control listener thread"));
+        Ok(())
     }
 
     #[test]

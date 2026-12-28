@@ -22,7 +22,7 @@ bash packaging/macos/build-dmg.sh
 
 The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [Quick Start](../README.md#installation).
 
-Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
+Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds under [`packaging/containers/`](../packaging/containers/) copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
 | Area | Source |
 | --- | --- |
@@ -98,6 +98,15 @@ still manages the real target daemon and observes its files and public API.
 The selective availability probe also uses the configured assisting peer.
 Install `./python` for these protocol fixtures even when testing the Rust target.
 Fixture failures fail the selected case and are not filtered.
+
+The offline split-index recovery cases also use an isolated Python subprocess
+to generate a synthetic signed D/E/F replica and key files. They run
+`decrypt` with the selected target CLI, never initialize a network peer,
+and check successful recovery, key and corruption rejection, and unchanged
+inputs. Select them with `--profile v2 --feature encrypted-replicas --case '*split_index*'`
+and inspect the ordinary JSON report or CI Summary. They test an index format
+contract, not interoperability with a running Resilio client or an actual
+Resilio snapshot.
 
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
