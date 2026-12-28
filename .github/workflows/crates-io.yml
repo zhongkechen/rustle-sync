@@ -2,11 +2,6 @@ name: Publish to crates.io
 
 on:
   workflow_call:
-    inputs:
-      skip_release_gate:
-        description: Skip internal release-gate when already run by release.yml
-        type: boolean
-        default: false
   pull_request:
     branches: [master]
     paths:
@@ -28,7 +23,7 @@ concurrency:
 
 jobs:
   release-gate:
-    if: ${{ !inputs.skip_release_gate && (github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/release-gate.yml
     with:
       platform: linux
@@ -36,9 +31,7 @@ jobs:
   verify:
     if: >-
       ${{ !cancelled() &&
-          ((github.event_name == 'pull_request' && needs.release-gate.result == 'skipped') ||
-           ((github.event_name == 'release' || github.event_name == 'workflow_dispatch') &&
-            (needs.release-gate.result == 'success' || (inputs.skip_release_gate && needs.release-gate.result == 'skipped')))) }}
+          (github.event_name != 'workflow_dispatch' || needs.release-gate.result == 'success') }}
     needs: release-gate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -55,10 +48,8 @@ jobs:
         run: cargo +stable publish --locked --registry crates-io --dry-run
 
   publish:
-    if: >-
-      ${{ !cancelled() && github.event_name == 'release' && needs.verify.result == 'success' &&
-          (needs.release-gate.result == 'success' || (inputs.skip_release_gate && needs.release-gate.result == 'skipped')) }}
-    needs: [release-gate, verify]
+    if: github.event_name == 'release'
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
