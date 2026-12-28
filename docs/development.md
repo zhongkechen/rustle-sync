@@ -633,7 +633,9 @@ The shared release gate checks all three source versions, the tag/ref and the Gi
 | GHCR Python and Rust images | Linux Python and Rust CI, plus native image smoke tests on amd64 and arm64 |
 | macOS Apple Silicon DMG | macOS Python implementation tests and both mixed Rust/Python E2E cells (including Rust tests), plus DMG build and verification |
 
-Regular push and PR CI still run the complete Linux and macOS matrices. A failed check blocks publishing only for channels that depend on it; a macOS runner delay or test failure does not block Linux distributions or package registries. A release is not rolled back if another distribution job fails after a successful publication. Reusable release workflows operate on the tagged source; changes on master do not retroactively replace the workflows for an existing tag.
+On pull requests to `master`, require **Rust CI Gate**, **Python CI Gate**, **macOS CI Gate**, **Homebrew CI Gate** and **CodeQL**. Each gate checks the job results against the [changed paths](../.github/ci/required.py). Core changes run the Linux and macOS matrices. Homebrew-only changes run the offline tests and native DMG verification. A gate accepts skipped tests only when the entire suite is out of scope. Run `python3 -m unittest discover -s .github/ci` to check these rules locally.
+
+Push workflows keep their path filters. Release checks run independently of PR selection. A failed check blocks publishing only for channels that depend on it; a macOS runner delay or test failure does not block Linux distributions or package registries. A release is not rolled back if another distribution job fails after a successful publication. Reusable release workflows operate on the tagged source; changes on master do not retroactively replace the workflows for an existing tag.
 
 | Channel | Stable release | Prerelease |
 | --- | --- | --- |
