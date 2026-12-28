@@ -73,13 +73,13 @@ class EncryptedNameLimitTests(DaemonTestCase):
         replica.stop()
 
         # Recovery must fail atomically while signed live entries are missing.
-        key_file = self.root / "recovery.key"
-        key_file.write_text(owner["rosecret"])
-        key_file.chmod(0o600)
+        # Pipe the disposable recovery key to the CLI rather than storing it
+        # in a plaintext test artifact or putting it in the command line.
         output = self.root / "recovered"
-        command = cli_invocation(self.command, "decrypt", "--key-file", str(key_file),
+        command = cli_invocation(self.command, "decrypt", "--key-file", "/dev/stdin",
                                  str(replica.state), str(replica.share), str(output))
-        rejected = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
+        rejected = subprocess.run(command, input=owner["rosecret"], cwd=self.root,
+                                  capture_output=True, text=True, timeout=20)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertFalse(output.exists(), rejected.stderr)
 
@@ -104,7 +104,8 @@ class EncryptedNameLimitTests(DaemonTestCase):
         wait_for("renamed entries replicated and oversized tombstones clear conflict", 30, resolved)
         source.stop()
         replica.stop()
-        restored = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20)
+        restored = subprocess.run(command, input=owner["rosecret"], cwd=self.root,
+                                  capture_output=True, text=True, timeout=20)
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual(good, {path.relative_to(output).as_posix(): path.read_bytes()
                                 for path in output.rglob("*") if path.is_file()})
