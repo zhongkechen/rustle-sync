@@ -1313,11 +1313,14 @@ impl Node {
                                     id.into(),
                                     Some(&anyhow::anyhow!(message)),
                                 );
-                            } else if self.diagnostics.folder_error(id)
-                                == json!(crate::folder::RootUnavailable.to_string())
-                                || self.diagnostics.folder_error(id)
-                                    == json!(crate::folder::NO_CLOBBER_UNSUPPORTED)
-                            {
+                            } else if {
+                                let previous = self.diagnostics.folder_error(id);
+                                previous == json!(crate::folder::RootUnavailable.to_string())
+                                    || previous == json!(crate::folder::NO_CLOBBER_UNSUPPORTED)
+                                    || previous.as_str().is_some_and(|message| {
+                                        message.starts_with("Cannot store encrypted name:")
+                                    })
+                            } {
                                 self.diagnostics.clear_folder(id);
                             }
                         }
@@ -1929,8 +1932,15 @@ impl Node {
                 self.diagnostics
                     .observe_folder_error(local_id, Some(&anyhow::anyhow!(message)));
             } else if !suppress {
+                // A successful metadata reconciliation does not imply that
+                // a destination name conflict has been resolved.
+                let conflict = result
+                    .is_ok()
+                    .then(|| folder.name_conflict_message())
+                    .flatten()
+                    .map(anyhow::Error::msg);
                 self.diagnostics
-                    .observe_folder_error(local_id, result.as_ref().err());
+                    .observe_folder_error(local_id, result.as_ref().err().or(conflict.as_ref()));
             }
         }
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {

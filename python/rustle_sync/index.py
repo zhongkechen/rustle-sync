@@ -384,6 +384,8 @@ class Folder:
             if previous.path != config.path:
                 self.locked_files.clear()
                 self.install_errors.clear()
+                self._volume = self._volume_override
+                self.name_conflicts.clear()
             if reset:
                 for cached in self.partials.values():
                     cached.discard()
@@ -745,6 +747,14 @@ class Folder:
                     self.notify_sync()
                 self.present = present
                 self.commit(changes)
+                if self.key.is_ciphertext_only:
+                    # Reconstruct the warning from signed index entries after
+                    # restart, even if the original writer is offline.
+                    for path, record in self.records.items():
+                        if record.entry[b"main"][b"state"] == 1:
+                            message = volume.encrypted_name_error(path)
+                            if message:
+                                self.name_conflicts[path] = message
                 if self.name_conflicts:
                     self.error = next(iter(self.name_conflicts.values()))
                 if self._placeholders_enabled() or markers:
@@ -1089,7 +1099,12 @@ class Folder:
                 return False
             logical = self.logical_main(entry[b"main"])
             if logical[b"state"] == 1 and (path in self.name_conflicts or disk_p in self.name_conflicts):
-                return False
+                # An impossible F name cannot be materialized, but a genuinely
+                # newer signed record must still replace the indexed version.
+                encrypted_limit = self.key.is_ciphertext_only and self.volume().encrypted_name_error(disk_p)
+                previous = self.records.get(path)
+                if not encrypted_limit or previous is None or previous.entry[b"sig"] == entry[b"sig"]:
+                    return False
             cached = self.partials.get(path)
             if (cached is not None and self.entry_is_authorized(cached.entry)
                     and cached.entry[b"sig"] != entry[b"sig"]
@@ -1119,8 +1134,9 @@ class Folder:
                     or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
                 return None
             volume = self.volume()
-            if volume.unrepresentable_path(disk_p):
-                self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+            limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
+            if limit_error or volume.unrepresentable_path(disk_p):
+                self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
                 self.error = self.name_conflicts[disk_p]
                 self.commit({wire_p: FileRecord(entry)})
                 return None
@@ -1424,9 +1440,10 @@ class Folder:
             previous = self.records.get(wire_p)
             root = Path(config.path)
             volume = self.volume()
-            if volume.unrepresentable_path(disk_p):
+            limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
+            if limit_error or volume.unrepresentable_path(disk_p):
                 if logical[b"state"] == 1:
-                    self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+                    self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
                     self.error = self.name_conflicts[disk_p]
                     self.commit({wire_p: FileRecord(entry)})
                     return True

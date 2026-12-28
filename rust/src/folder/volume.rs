@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ pub(crate) struct VolumeBehavior {
     pub(crate) case_insensitive: bool,
     pub(crate) unicode_normalizing: bool,
     pub(crate) utf8_only: bool,
+    pub(crate) name_max: Option<usize>,
 }
 
 impl VolumeBehavior {
@@ -80,6 +81,17 @@ impl VolumeBehavior {
         self.utf8_only && path.iter().any(|part| std::str::from_utf8(part).is_err())
     }
 
+    /// F components are ASCII Base32, so compare their bytes with NAME_MAX.
+    pub(crate) fn encrypted_name_error(self, path: &[Vec<u8>]) -> Option<String> {
+        let limit = self.name_max?;
+        path.iter().enumerate().find(|(_, part)| part.len() > limit).map(|(index, part)| {
+            format!(
+                "Cannot store encrypted name: component {} has {} bytes, exceeding destination NAME_MAX={limit}; F replica incomplete, signed remote entry retained",
+                index + 1, part.len()
+            )
+        })
+    }
+
     pub(crate) fn reserved_alias(self, name: &[u8]) -> bool {
         if !visible_name(name) {
             return true;
@@ -103,14 +115,27 @@ pub(crate) fn detect_volume(root: &Path) -> VolumeBehavior {
         "{PROBE_PREFIX}{}",
         hex::encode(crate::crypto::random::<8>())
     ));
+    let name_max = CString::new(root.as_os_str().as_bytes())
+        .ok()
+        .and_then(|name| {
+            // SAFETY: CString supplies a valid NUL-terminated path.
+            let limit = unsafe { libc::pathconf(name.as_ptr(), libc::_PC_NAME_MAX) };
+            (limit > 0).then_some(limit as usize)
+        });
     match probe_volume(&probe) {
         Ok(behavior) => {
             let _ = fs::remove_dir_all(&probe);
-            behavior
+            VolumeBehavior {
+                name_max,
+                ..behavior
+            }
         }
         Err(_) => {
             let _ = fs::remove_dir_all(&probe);
-            VolumeBehavior::default()
+            VolumeBehavior {
+                name_max,
+                ..VolumeBehavior::default()
+            }
         }
     }
 }
@@ -140,6 +165,7 @@ fn probe_volume(probe: &Path) -> Result<VolumeBehavior> {
         case_insensitive,
         unicode_normalizing,
         utf8_only,
+        name_max: None,
     })
 }
 
@@ -215,6 +241,7 @@ mod tests {
             case_insensitive: true,
             unicode_normalizing: false,
             utf8_only: false,
+            name_max: None,
         };
         assert!(insensitive.equivalent(b"README.md", b"Readme.md"));
         assert!(!insensitive.normalization_only(
@@ -225,6 +252,7 @@ mod tests {
             case_insensitive: true,
             unicode_normalizing: true,
             utf8_only: true,
+            name_max: None,
         };
         let nfc = "café.txt".nfc().collect::<String>();
         let nfd = "café.txt".nfd().collect::<String>();

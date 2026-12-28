@@ -90,6 +90,23 @@ class VolumeNameTests(unittest.TestCase):
                 import errno
                 expected_utf8_only = error.errno == getattr(errno, "EILSEQ", None)
             self.assertEqual(detected.utf8_only, expected_utf8_only)
+            limit = os.pathconf(root, "PC_NAME_MAX")
+            self.assertEqual(detected.name_max, limit if limit > 0 else None)
+
+    def test_f_replica_component_boundary(self):
+        from rustle_sync.encrypted import encrypt_path
+        key = StandardKey.generate(encrypted=True)
+        volume = VolumeBehavior(name_max=255)
+        for path, length in [
+            ((b"a" * 143,), 244),
+            ((b"a" * 144,), 269),
+            ((b"nested", b"b" * 143), 231),
+            ((b"nested", "界".encode() * 48), 256),
+        ]:
+            wire = encrypt_path(path, key.enc_key)
+            self.assertEqual(len(wire[-1]), length)
+            self.assertEqual(bool(volume.encrypted_name_error(wire)), length > 255)
+            self.assertIsNone(VolumeBehavior(name_max=None).encrypted_name_error(wire))
 
     def test_case_sensitive_volume_keeps_distinct_names(self):
         with TemporaryDirectory() as temp:
