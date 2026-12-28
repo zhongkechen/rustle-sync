@@ -1,8 +1,7 @@
 name: "CodeQL Advanced"
 
 on:
-  # Keep the same five configurations on the base branch and every PR.
-  # Path filters can omit an analysis needed for the PR comparison.
+  # Run the Linux analyses and the required gate for every PR.
   push:
     branches: [ "master" ]
   pull_request:
@@ -19,9 +18,50 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect Swift changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      swift: ${{ steps.paths.outputs.swift }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Check Swift inputs
+      id: paths
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+      run: |
+        case "$EVENT" in
+          pull_request) base="$PR_BASE" ;;
+          push) base="$PUSH_BEFORE" ;;
+          *) echo "swift=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+        esac
+        # A missing or unreachable comparison base must never suppress a scan.
+        if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+          echo "swift=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if git diff --quiet "$base" HEAD -- ':(glob)**/*.swift' ':(glob)**/Package.resolved' packaging/macos .github/workflows/codeql.yml .github/workflows/codeql-swift.yml .github/codeql; then
+          echo "swift=false" >> "$GITHUB_OUTPUT"
+        else
+          status=$?
+          if [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+          echo "swift=true" >> "$GITHUB_OUTPUT"
+        fi
+
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       security-events: write
@@ -40,9 +80,6 @@ jobs:
           build-mode: none
         - language: rust
           build-mode: none
-        # Retain the historical codeql.yml /language:swift configuration.
-        - language: swift
-          build-mode: autobuild
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,3 +96,58 @@ jobs:
       uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         category: "/language:${{matrix.language}}"
+
+  # Keep the historic workflow/category identity without running macOS for
+  # unrelated changes. Scheduled and manual runs always analyze Swift.
+  swift:
+    name: Analyze (swift)
+    needs: changes
+    if: ${{ needs.changes.outputs.swift == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write
+      packages: read
+      contents: read
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        languages: swift
+        build-mode: autobuild
+
+    - name: Perform CodeQL Analysis
+      uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        category: "/language:swift"
+
+  gate:
+    name: CodeQL analysis gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, analyze, swift]
+    if: ${{ always() }}
+    permissions: {}
+    steps:
+    - name: Require all applicable analyses
+      shell: bash
+      env:
+        CHANGES_RESULT: ${{ needs.changes.result }}
+        LINUX_RESULT: ${{ needs.analyze.result }}
+        SWIFT_NEEDED: ${{ needs.changes.outputs.swift }}
+        SWIFT_RESULT: ${{ needs.swift.result }}
+      run: |
+        [[ "$CHANGES_RESULT" == success && "$LINUX_RESULT" == success ]] || {
+          echo "::error::Change detection or a Linux CodeQL analysis did not succeed"
+          exit 1
+        }
+        case "$SWIFT_NEEDED:$SWIFT_RESULT" in
+          true:success|false:skipped) ;;
+          *) echo "::error::Applicable Swift CodeQL analysis did not succeed"; exit 1 ;;
+        esac
