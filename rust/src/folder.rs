@@ -758,6 +758,7 @@ pub(crate) struct Folder {
     cli_cache: Option<PathBuf>,
     peer: PeerId,
     index: Mutex<Index>,
+    published_recovery: Mutex<Option<u64>>,
     stored: Option<StoredIndex>,
     tree_cache: Mutex<Option<CachedTree>>,
     peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
@@ -817,6 +818,7 @@ impl Folder {
             cli_cache: Some(storage),
             peer,
             index,
+            published_recovery: Mutex::new(None),
             stored: None,
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
@@ -852,6 +854,7 @@ impl Folder {
             cli_cache: None,
             peer,
             index,
+            published_recovery: Mutex::new(None),
             stored: Some(stored),
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
@@ -1130,6 +1133,81 @@ impl Folder {
         }
     }
 
+    fn publish_recovery(&self, index: &Index) -> Result<()> {
+        let stored = self
+            .stored
+            .as_ref()
+            .context("missing F replica registration")?;
+        let mut store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
+        let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
+        let identity = root.identity()?;
+        let expected = store
+            .folder_config(&stored.id)?
+            .and_then(|config| config.get("root_identity").cloned())
+            .map(serde_json::from_value::<[u64; 2]>)
+            .transpose()?;
+        ensure!(
+            expected.is_none_or(|prior| prior == identity),
+            RootUnavailable
+        );
+        if expected.is_none() {
+            let mut witness = index.entries.is_empty();
+            for (path, record) in &index.entries {
+                let Some(stamp) = record.stamp else { continue };
+                let main = record.entry.field("main")?;
+                if main.num("state")? != 1 {
+                    continue;
+                }
+                let disk = crate::decrypt::portable::wire_source(path, main)?;
+                if share_file_status(&self.root, &disk)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|status| {
+                        let status = status.to_stamp();
+                        status.dev == identity[0]
+                            && status.dev == stamp.dev
+                            && status.ino == stamp.ino
+                    })
+                {
+                    witness = true;
+                    break;
+                }
+            }
+            ensure!(
+                witness && OpenDirectory::root(&self.root)?.identity()? == identity,
+                RootUnavailable
+            );
+            store.bind_root_identity(&stored.id, identity)?;
+        }
+        let Some(public) = index.public.as_ref() else {
+            return Ok(());
+        };
+        let mut previous = self.published_recovery.lock().unwrap();
+        if index.entries.is_empty()
+            || *previous == Some(index.generation)
+            || index.entries.values().any(|record| {
+                record.entry.get("main").and_then(|main| main.get("state")) == Some(&int(1))
+                    && record.stamp.is_none()
+                    && record.attribute_stamp.is_none()
+            })
+            || !self.partial_sources(index)?.is_empty()
+        {
+            return Ok(());
+        }
+        crate::decrypt::portable::publish(
+            &self.root,
+            &self.key,
+            public,
+            identity,
+            index
+                .entries
+                .iter()
+                .map(|(path, record)| (path, &record.entry, record.info.as_ref())),
+        )?;
+        *previous = Some(index.generation);
+        Ok(())
+    }
+
     fn scan_with_attribute_query(
         &self,
         query: impl Fn(&File, &OsStr) -> rustix::io::Result<usize>,
@@ -1149,6 +1227,11 @@ impl Folder {
                         if let Some(message) = volume.encrypted_name_error(wire) {
                             self.remember_conflict(wire.clone(), message);
                         }
+                    }
+                }
+                if self.stored.is_some() {
+                    if let Err(error) = self.publish_recovery(&index) {
+                        log::warn!("Could not publish portable F recovery generation: {error}");
                     }
                 }
             }
@@ -2544,9 +2627,13 @@ impl OpenDirectory {
         ))
     }
 
-    fn identity(&self) -> Result<[u64; 2]> {
+    pub(crate) fn identity(&self) -> Result<[u64; 2]> {
         let metadata = self.0.metadata().context(RootUnavailable)?;
         Ok([metadata.dev(), metadata.ino()])
+    }
+
+    pub(crate) fn sync_all(&self) -> Result<()> {
+        Ok(self.0.sync_all()?)
     }
 
     pub(crate) fn child(&self, name: &[u8], create: bool) -> Result<Self> {

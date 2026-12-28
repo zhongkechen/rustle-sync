@@ -164,6 +164,7 @@ class Folder:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
         self.present = None
+        self._published_recovery_records = None
         if self.key.is_ciphertext_only:
             self.ignore = IgnoreRules()
             self.streams = StreamRules()
@@ -770,6 +771,60 @@ class Folder:
                     for path in desired:
                         if path not in markers:
                             create_marker(root, path, self.marker_tag)
+
+        if self.key.is_ciphertext_only:
+            self.publish_recovery()
+
+    def publish_recovery(self):
+        from .portable_recovery import publish, wire_source
+        with self.lock:
+            config, records, public = self.config, self.records, self.public
+            if not config.path:
+                return
+            root = Path(config.path)
+            try:
+                identity = root_identity(root)
+                expected = self.store.root_identity(config.id)
+                if expected is not None and expected != identity:
+                    raise OSError(ROOT_UNAVAILABLE)
+                if expected is None:
+                    # A populated legacy replica must prove it is still on
+                    # the observed filesystem before binding its root.
+                    live = [(path, record) for path, record in records.items()
+                            if record.entry[b"main"][b"state"] == 1 and record.stamp]
+                    witness = not records
+                    for path, record in live:
+                        main = record.entry[b"main"]
+                        source_path = wire_source(path, main)
+                        try:
+                            if main[b"type"] == 2:
+                                with open_directory(root, source_path) as directory:
+                                    status = os.fstat(directory)
+                            else:
+                                with open_source(root, source_path) as source:
+                                    status = os.fstat(source.fileno())
+                        except (OSError, ValueError):
+                            continue
+                        if status.st_dev == identity[0] and (status.st_dev, status.st_ino) == record.stamp[:2]:
+                            witness = True
+                            break
+                    if not witness or root_identity(root) != identity:
+                        raise OSError(ROOT_UNAVAILABLE)
+                    self.store.bind_root_identity(config.id, identity)
+                if (not public or not records or self.partials
+                        or (self._published_recovery_records is not None
+                            and self._published_recovery_records[0] == root
+                            and self._published_recovery_records[1] is records)
+                        or any(record.entry[b"main"][b"state"] == 1 and record.stamp is None
+                               for record in records.values())):
+                    return
+                publish(root, self.key, public,
+                        [(path, record.entry, record.info) for path, record in records.items()],
+                        expected_identity=identity)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                log.warning("Could not publish portable F recovery generation: %s", error)
+                return
+            self._published_recovery_records = root, records
 
     def _placeholders_enabled(self):
         return (self.config.path is not None and self.config.selective and self.config.placeholders
