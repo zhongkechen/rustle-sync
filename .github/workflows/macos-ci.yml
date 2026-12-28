@@ -17,18 +17,6 @@ on:
       - '.github/workflows/pypi.yml'
   pull_request:
     branches: [master]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/linux/**'
-      - 'packaging/homebrew/**'
-      - 'packaging/containers/**'
-      - '.github/workflows/container-*.yml'
-      - '.github/workflows/linux-release.yml'
-      - '.github/workflows/crates-io.yml'
-      - '.github/workflows/pypi.yml'
   workflow_call:
     inputs:
       dmg_only:
@@ -49,11 +37,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
+  changes:
+    uses: ./.github/workflows/ci-changes.yml
+    with:
+      suite: macos
+
   # Run Python unit tests, Rust unit tests, and both mixed E2E pairs on a single
   # macos-15 runner to halve arm64 queue demand and compile Rust only once.
   verify:
+    needs: changes
+    if: needs.changes.outputs.required == 'true' && !inputs.dmg_only
     name: Test & E2E (macos-15)
-    if: ${{ !inputs.dmg_only }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -146,6 +140,8 @@ jobs:
           done
 
   dmg:
+    needs: changes
+    if: needs.changes.outputs.required == 'true'
     name: Build Apple Silicon DMG (arm64)
     runs-on: macos-15
     timeout-minutes: 30
@@ -202,3 +198,19 @@ jobs:
             "$RUNNER_TEMP"/dmg-out/*.dmg.sha256 \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+  gate:
+    name: macOS CI Gate
+    if: always() && github.event_name == 'pull_request'
+    needs: [changes, verify, dmg]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - name: Require all selected checks to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/ci/required.py gate

@@ -20,21 +20,6 @@ on:
       - '.github/workflows/pypi.yml'
   pull_request:
     branches: [master]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'packaging/homebrew/**'
-      - 'packaging/linux/**'
-      - 'packaging/containers/**'
-      - '.github/workflows/macos-*.yml'
-      - '.github/workflows/container-*.yml'
-      - '.github/workflows/linux-release.yml'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/crates-io.yml'
-      - '.github/workflows/pypi.yml'
   workflow_call:
     inputs:
       platform:
@@ -51,7 +36,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    uses: ./.github/workflows/ci-changes.yml
+    with:
+      suite: linux
+
   unit-tests:
+    needs: changes
+    if: needs.changes.outputs.required == 'true'
     name: Unit tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -157,3 +149,19 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    name: Rust CI Gate
+    if: always() && github.event_name == 'pull_request'
+    needs: [changes, unit-tests, rust-compatibility]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - name: Require all selected checks to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/ci/required.py gate
