@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  gate-linux:
+    name: Release gate (linux)
+    uses: ./.github/workflows/release-gate.yml
+    with:
+      platform: linux
+
+  gate-macos:
+    name: Release gate (macos)
+    uses: ./.github/workflows/release-gate.yml
+    with:
+      platform: macos
+
+  linux-release:
+    name: Linux standalone binaries
+    needs: gate-linux
+    permissions:
+      contents: write
+    uses: ./.github/workflows/linux-release.yml
+
+  macos-dmg:
+    name: macOS DMG (Apple Silicon)
+    needs: gate-macos
+    permissions:
+      contents: write
+    uses: ./.github/workflows/macos-ci.yml
+    with:
+      dmg_only: true
+      publish_release: true
+
+  homebrew:
+    name: Prepare stable Homebrew tap definitions
+    if: ${{ !github.event.release.prerelease }}
+    needs: macos-dmg
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ github.event.release.tag_name }}
+
+  crates-io:
+    name: Publish to crates.io
+    needs: gate-linux
+    permissions:
+      contents: read
+    uses: ./.github/workflows/crates-io.yml
+    secrets: inherit
+
+  pypi:
+    name: Publish to PyPI
+    needs: gate-linux
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/pypi.yml
+
+  container-python:
+    name: Python container image
+    needs: gate-linux
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-build.yml
+    with:
+      implementation: python
+
+  container-rust:
+    name: Rust container image
+    needs: gate-linux
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-build.yml
+    with:
+      implementation: rust

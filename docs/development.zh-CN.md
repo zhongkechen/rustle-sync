@@ -22,7 +22,7 @@ bash packaging/macos/build-dmg.sh
 
 构建会生成 `dist/rustle-sync-<版本>-macos-arm64.dmg` 和 `.sha256` 校验文件。从源码构建 Linux 独立二进制请参见 [Linux 打包指南](../packaging/linux/README.md)。开发构建不是发布包；安装已发布版本参见[快速开始](../README.zh-CN.md#安装)。
 
-共用打包资源统一在仓库根目录的 [`resources/`](../resources/) 中维护：[`assets/`](../resources/assets/) 保存 Web 界面资源，[`sql/`](../resources/sql/) 保存唯一的 SQLite 建表脚本。Python 和 Rust 的源码目录通过符号链接引用这些资源，发布包各自包含所需文件；容器构建直接从该目录复制。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
+共用打包资源统一在仓库根目录的 [`resources/`](../resources/) 中维护：[`assets/`](../resources/assets/) 保存 Web 界面资源，[`sql/`](../resources/sql/) 保存唯一的 SQLite 建表脚本。Python 和 Rust 的源码目录通过符号链接引用这些资源，发布包各自包含所需文件；位于 [`packaging/containers/`](../packaging/containers/) 的容器构建直接从该目录复制。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
 
 | 功能 | 入口 |
 | --- | --- |
@@ -88,6 +88,8 @@ python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
 
 共用黑盒测试运行器及适配器不导入守护进程实现。目录查询、交错状态子流和选择性同步可用性的协议探测均在独立的 Python 子进程中执行；运行器仍负责管理真实目标守护进程，并观察其文件及公共 API。选择性同步可用性用例也使用配置的配合测试对端。即使测试 Rust 目标，也需要安装 `./python` 以运行这些协议探测。探测失败时对应的用例失败，不会过滤用例。
+
+离线分离索引恢复用例同样使用独立的 Python 子进程，生成合成签名 D/E/F 副本及密钥文件。用例通过指定的被测端 CLI 执行 `decrypt`，不初始化网络对端，验证恢复结果、拒绝错误密钥和损坏密文，以及输入文件保持不变。使用 `--profile v2 --feature encrypted-replicas --case '*split_index*'` 选择这些用例，在通用 JSON 报告或 CI Summary 查看结果。这验证的是索引格式契约，并不代表已经验证与运行中的 Resilio 客户端或真实 Resilio 快照的互操作性。
 
 现有的测试框架单元测试用于白盒验证运行器及其适配器，不是另一套黑盒测试：
 
@@ -366,7 +368,9 @@ ADR 0002 的 SRP 到 TLS 组件仅对双方选择升级的原始带长度帧交�
 | GHCR Python 和 Rust 镜像 | Linux Python 与 Rust CI，以及 amd64 和 arm64 原生镜像冒烟测试 |
 | macOS Apple Silicon DMG | macOS Python 实现测试和两个 Rust/Python 混合端到端测试组合（含 Rust 单测），以及 DMG 构建和验证 |
 
-常规 push 和 PR CI 仍运行完整的 Linux 和 macOS 矩阵。检查失败仅阻止依赖该检查的发布渠道；macOS 排队或测试失败不会阻止 Linux 安装包和软件包仓库的发布。若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。发布工作流按标签对应的源码运行，master 上的修改不会追溯改变已有标签的工作流。
+面向 `master` 的 PR 必须通过 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate**、**Homebrew CI Gate** 和 **CodeQL**。每个 Gate 按[变更路径](../.github/ci/required.py)核对任务结果。核心代码变更运行 Linux 和 macOS 测试矩阵。仅修改 Homebrew 时运行离线测试和原生 DMG 验证。只有整组测试都不适用时，Gate 才接受跳过。可在本地运行 `python3 -m unittest discover -s .github/ci` 验证这些规则。
+
+push 工作流保留路径过滤，发布检查独立于 PR 的测试选择。检查失败仅阻止依赖该检查的发布渠道；macOS 排队或测试失败不会阻止 Linux 安装包和软件包仓库的发布。若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。发布工作流按标签对应的源码运行，master 上的修改不会追溯改变已有标签的工作流。
 
 | 渠道 | 稳定版 | 预发布版 |
 | --- | --- | --- |

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MPL-2.0
 
+import errno
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unicodedata
 import unittest
+from unittest.mock import patch
 
 from rustle_sync.index import Folder
 from rustle_sync.protocol import StandardKey
@@ -43,6 +45,26 @@ class VolumeNameTests(unittest.TestCase):
     def reopen(self, config, store, key, volume=None):
         return Folder(config, store, b"P" * 20, key=key, volume=volume)
 
+    def test_unsupported_install_remains_visible_across_unrelated_success(self):
+        from rustle_sync import filesystem
+        from rustle_sync.http_api import folder_view
+
+        with TemporaryDirectory() as temp:
+            root, folder, *_ = self.make_folder(Path(temp), volume=CASE_SENSITIVE)
+            blocked, _ = self.signed(folder, b"blocked", b"")
+            other, _ = self.signed(folder, b"other", b"")
+            with patch.object(filesystem, "_EXCLUSIVE_RENAME", side_effect=OSError(errno.ENOTSUP, "no rename")), \
+                    patch("os.link", side_effect=OSError(errno.EPERM, "no link")):
+                with self.assertRaises(filesystem.NoClobberUnsupported):
+                    folder.apply(blocked, lambda *args: None)
+            self.assertFalse((root / "blocked").exists())
+            self.assertEqual(list(root.glob(".rustle-sync-*.tmp")), [])
+            folder.error = ""  # A successful peer poll must not hide a blocked file.
+            self.assertTrue(folder.apply(other, lambda *args: None))
+            self.assertEqual(folder_view(folder)["error"], filesystem.NO_CLOBBER_UNSUPPORTED)
+            self.assertTrue(folder.apply(blocked, lambda *args: None))
+            self.assertEqual(folder_view(folder)["error"], 0)
+
     def test_detect_volume_matches_real_filesystem(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -68,6 +90,23 @@ class VolumeNameTests(unittest.TestCase):
                 import errno
                 expected_utf8_only = error.errno == getattr(errno, "EILSEQ", None)
             self.assertEqual(detected.utf8_only, expected_utf8_only)
+            limit = os.pathconf(root, "PC_NAME_MAX")
+            self.assertEqual(detected.name_max, limit if limit > 0 else None)
+
+    def test_f_replica_component_boundary(self):
+        from rustle_sync.encrypted import encrypt_path
+        key = StandardKey.generate(encrypted=True)
+        volume = VolumeBehavior(name_max=255)
+        for path, length in [
+            ((b"a" * 143,), 244),
+            ((b"a" * 144,), 269),
+            ((b"nested", b"b" * 143), 231),
+            ((b"nested", "界".encode() * 48), 256),
+        ]:
+            wire = encrypt_path(path, key.enc_key)
+            self.assertEqual(len(wire[-1]), length)
+            self.assertEqual(bool(volume.encrypted_name_error(wire)), length > 255)
+            self.assertIsNone(VolumeBehavior(name_max=None).encrypted_name_error(wire))
 
     def test_case_sensitive_volume_keeps_distinct_names(self):
         with TemporaryDirectory() as temp:

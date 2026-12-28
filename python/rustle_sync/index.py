@@ -17,13 +17,14 @@ from .advanced import AdvancedKey
 from .archive import ARCHIVE, Archive
 from .codec import encode, sha
 from .encrypted import (
-    EncryptedFileSource, decrypt_manifest_main, decrypt_path, encrypt_file_data,
+    EncryptedFileSource, ciphertext_stream_path, decrypt_manifest_main, decrypt_path, encrypt_file_data,
     encrypt_manifest_main, encrypt_path, encrypt_piece_metadata, encrypted_meta_hash,
 )
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
     apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, open_directory, open_source,
-    safe_share_symlink, safe_symlink_target, validate_metadata, write_symlink,
+    NO_CLOBBER_UNSUPPORTED, NoClobberUnsupported, safe_share_symlink, safe_symlink_target,
+    validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
@@ -163,6 +164,7 @@ class Folder:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
         self.present = None
+        self._published_recovery_records = None
         if self.key.is_ciphertext_only:
             self.ignore = IgnoreRules()
             self.streams = StreamRules()
@@ -184,6 +186,7 @@ class Folder:
         self._volume_override = volume
         self._volume = volume
         self.name_conflicts = {}
+        self.install_errors = set()
         self.remote_live = None
         self.locked_files = {}
         self.last_sync = 0
@@ -381,6 +384,9 @@ class Folder:
                     self._remove_placeholder(root, path)
             if previous.path != config.path:
                 self.locked_files.clear()
+                self.install_errors.clear()
+                self._volume = self._volume_override
+                self.name_conflicts.clear()
             if reset:
                 for cached in self.partials.values():
                     cached.discard()
@@ -729,10 +735,27 @@ class Folder:
                     if expected is None:
                         self.store.bind_root_identity(config.id, identity)
                 present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
+                if self.key.is_ciphertext_only:
+                    # The reserved sidecar directory is not part of the share's
+                    # ordinary scan. Only observe signed type-5 records here.
+                    for wire, record in records.items():
+                        main = record.entry[b"main"]
+                        if main[b"type"] == 5 and main[b"state"] == 1:
+                            observed = self._ciphertext_stream_stamp(root, wire)
+                            if observed is not None:
+                                present[wire] = observed
                 if self.present != present:
                     self.notify_sync()
                 self.present = present
                 self.commit(changes)
+                if self.key.is_ciphertext_only:
+                    # Reconstruct the warning from signed index entries after
+                    # restart, even if the original writer is offline.
+                    for path, record in self.records.items():
+                        if record.entry[b"main"][b"state"] == 1:
+                            message = volume.encrypted_name_error(path)
+                            if message:
+                                self.name_conflicts[path] = message
                 if self.name_conflicts:
                     self.error = next(iter(self.name_conflicts.values()))
                 if self._placeholders_enabled() or markers:
@@ -748,6 +771,60 @@ class Folder:
                     for path in desired:
                         if path not in markers:
                             create_marker(root, path, self.marker_tag)
+
+        if self.key.is_ciphertext_only:
+            self.publish_recovery()
+
+    def publish_recovery(self):
+        from .portable_recovery import publish, wire_source
+        with self.lock:
+            config, records, public = self.config, self.records, self.public
+            if not config.path:
+                return
+            root = Path(config.path)
+            try:
+                identity = root_identity(root)
+                expected = self.store.root_identity(config.id)
+                if expected is not None and expected != identity:
+                    raise OSError(ROOT_UNAVAILABLE)
+                if expected is None:
+                    # A populated legacy replica must prove it is still on
+                    # the observed filesystem before binding its root.
+                    live = [(path, record) for path, record in records.items()
+                            if record.entry[b"main"][b"state"] == 1 and record.stamp]
+                    witness = not records
+                    for path, record in live:
+                        main = record.entry[b"main"]
+                        source_path = wire_source(path, main)
+                        try:
+                            if main[b"type"] == 2:
+                                with open_directory(root, source_path) as directory:
+                                    status = os.fstat(directory)
+                            else:
+                                with open_source(root, source_path) as source:
+                                    status = os.fstat(source.fileno())
+                        except (OSError, ValueError):
+                            continue
+                        if status.st_dev == identity[0] and (status.st_dev, status.st_ino) == record.stamp[:2]:
+                            witness = True
+                            break
+                    if not witness or root_identity(root) != identity:
+                        raise OSError(ROOT_UNAVAILABLE)
+                    self.store.bind_root_identity(config.id, identity)
+                if (not public or not records or self.partials
+                        or (self._published_recovery_records is not None
+                            and self._published_recovery_records[0] == root
+                            and self._published_recovery_records[1] is records)
+                        or any(record.entry[b"main"][b"state"] == 1 and record.stamp is None
+                               for record in records.values())):
+                    return
+                publish(root, self.key, public,
+                        [(path, record.entry, record.info) for path, record in records.items()],
+                        expected_identity=identity)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                log.warning("Could not publish portable F recovery generation: %s", error)
+                return
+            self._published_recovery_records = root, records
 
     def _placeholders_enabled(self):
         return (self.config.path is not None and self.config.selective and self.config.placeholders
@@ -1031,7 +1108,7 @@ class Folder:
             return
         if record is None or record.entry[b"sig"] != signature or record.stamp is None or record.info is None:
             raise ValueError("Requested signed file is unavailable")
-        if entry_type == 5:
+        if entry_type == 5 and not self.key.is_ciphertext_only:
             if not self.sync_extended_attributes or not streams.includes(disk_p[-1]):
                 raise ValueError("Extended attribute is not enabled for upload")
             parent_target = destination(Path(config.path), disk_p[:-1])
@@ -1044,7 +1121,8 @@ class Folder:
                 data = encrypt_file_data(data, record.info, self.key.enc_key)
             yield data, record.info, None
             return
-        with open_source(Path(config.path), disk_p) as file:
+        source_path = ciphertext_stream_path(path) if entry_type == 5 else disk_p
+        with open_source(Path(config.path), source_path) as file:
             src = FileSource(file, record.stamp)
             if self.key.enc_key is not None:
                 src = EncryptedFileSource(src, self.key.enc_key, record.info)
@@ -1076,7 +1154,12 @@ class Folder:
                 return False
             logical = self.logical_main(entry[b"main"])
             if logical[b"state"] == 1 and (path in self.name_conflicts or disk_p in self.name_conflicts):
-                return False
+                # An impossible F name cannot be materialized, but a genuinely
+                # newer signed record must still replace the indexed version.
+                encrypted_limit = self.key.is_ciphertext_only and self.volume().encrypted_name_error(disk_p)
+                previous = self.records.get(path)
+                if not encrypted_limit or previous is None or previous.entry[b"sig"] == entry[b"sig"]:
+                    return False
             cached = self.partials.get(path)
             if (cached is not None and self.entry_is_authorized(cached.entry)
                     and cached.entry[b"sig"] != entry[b"sig"]
@@ -1106,8 +1189,9 @@ class Folder:
                     or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
                 return None
             volume = self.volume()
-            if volume.unrepresentable_path(disk_p):
-                self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+            limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
+            if limit_error or volume.unrepresentable_path(disk_p):
+                self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
                 self.error = self.name_conflicts[disk_p]
                 self.commit({wire_p: FileRecord(entry)})
                 return None
@@ -1218,7 +1302,75 @@ class Folder:
                 return None
             return config, root, parent_target, parent_status, parent_before, previous, restoring
 
+    @staticmethod
+    def _ciphertext_stream_stamp(root, wire):
+        try:
+            with open_source(root, ciphertext_stream_path(wire)) as file:
+                return file_fingerprint(os.fstat(file.fileno()))
+        except (OSError, ValueError):
+            # Missing, inaccessible or non-regular sidecars are unavailable,
+            # not a reason to lose the remainder of a replica's scan.
+            return None
+
+    def _ciphertext_stream_snapshot(self, entry):
+        main = entry[b"main"]
+        wire = tuple(main[b"path"])
+        with self.lock:
+            config = self.config
+            if (not config.path or config.paused or not self.visible_entry(wire, 5)
+                    or not self.remote_wins(entry)
+                    or (main[b"state"] == 1 and not 0 < main.get(b"size", 0) <= MAX_XATTR)):
+                return None
+            root = Path(config.path)
+            return config, self._ciphertext_stream_stamp(root, wire), self.records.get(wire)
+
+    def _apply_ciphertext_stream(self, entry, fetch):
+        main = entry[b"main"]
+        wire = tuple(main[b"path"])
+        snapshot = self._ciphertext_stream_snapshot(entry)
+        if snapshot is None:
+            return False
+        config, _, _ = snapshot
+        root = Path(config.path)
+        storage_path = ciphertext_stream_path(wire)
+        with self.lock:
+            if self._ciphertext_stream_snapshot(entry) != snapshot:
+                return False
+            if main[b"state"] == 2:
+                try:
+                    with open_directory(root, storage_path[:-1]) as fd:
+                        status = os.stat(storage_path[-1], dir_fd=fd, follow_symlinks=False)
+                        if not stat.S_ISREG(status.st_mode):
+                            raise ValueError("Ciphertext stream is not a regular file")
+                        os.unlink(storage_path[-1], dir_fd=fd)
+                        os.fsync(fd)
+                except FileNotFoundError:
+                    pass
+                record = FileRecord(entry)
+            else:
+                payload = fetch(root, None)
+                if payload is None or self._ciphertext_stream_snapshot(entry) != snapshot:
+                    return False
+                value, info = payload
+                if len(value) != main[b"size"]:
+                    raise ValueError("Invalid ciphertext stream length")
+                install_chunks(root, storage_path, (value,), mode=0o600)
+                with open_directory(root, storage_path[:-1]) as fd:
+                    os.fsync(fd)
+                stamp = self._ciphertext_stream_stamp(root, wire)
+                record = FileRecord(entry, stamp, info)
+            self.commit({wire: record})
+            if self.present is None:
+                self.present = {}
+            if record.stamp is None:
+                self.present.pop(wire, None)
+            else:
+                self.present[wire] = record.stamp
+        return True
+
     def xattr_download_snapshot(self, entry):
+        if self.key.is_ciphertext_only:
+            return self._ciphertext_stream_snapshot(entry)
         main = entry[b"main"]
         logical = self.logical_main(main)
         plan = self._plan_xattr(entry, tuple(main[b"path"]), tuple(logical[b"path"]))
@@ -1294,19 +1446,30 @@ class Folder:
             elif completed:
                 self.locked_files.pop(path, None)
 
+    def install_error_message(self):
+        with self.lock:
+            return NO_CLOBBER_UNSUPPORTED if self.install_errors else ""
+
     def apply(self, entry, fetch):
         try:
             applied = self._apply(entry, fetch)
         except OSError as error:
+            if isinstance(error, NoClobberUnsupported):
+                disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                with self.lock:
+                    if len(self.install_errors) >= 1000 and disk not in self.install_errors:
+                        self.install_errors.pop()
+                    self.install_errors.add(disk)
             if error.errno in (errno.EBUSY, errno.ETXTBSY):
                 disk = self.disk_path(tuple(entry[b"main"][b"path"]))
                 self.observe_lock(disk, error=error)
             raise
         if applied:
             with self.lock:
-                if self.locked_files:
+                if self.locked_files or self.install_errors:
                     disk = self.disk_path(tuple(entry[b"main"][b"path"]))
                     self.observe_lock(disk, completed=True)
+                    self.install_errors.discard(disk)
         return applied
 
     def _apply(self, entry, fetch):
@@ -1318,6 +1481,8 @@ class Folder:
         entry_type = logical[b"type"]
         validate_metadata(logical.get(b"perm"), logical.get(b"mtime"))
         if entry_type == 5:
+            if self.key.is_ciphertext_only:
+                return self._apply_ciphertext_stream(entry, fetch)
             return self._apply_xattr(entry, fetch)
         if entry_type not in (1, 2, 3):
             return False
@@ -1330,9 +1495,10 @@ class Folder:
             previous = self.records.get(wire_p)
             root = Path(config.path)
             volume = self.volume()
-            if volume.unrepresentable_path(disk_p):
+            limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
+            if limit_error or volume.unrepresentable_path(disk_p):
                 if logical[b"state"] == 1:
-                    self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+                    self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
                     self.error = self.name_conflicts[disk_p]
                     self.commit({wire_p: FileRecord(entry)})
                     return True

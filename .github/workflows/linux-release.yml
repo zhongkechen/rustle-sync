@@ -10,6 +10,8 @@ on:
       - '.github/PULL_REQUEST_TEMPLATE.md'
       - 'packaging/macos/**'
       - 'packaging/homebrew/**'
+      - 'packaging/containers/**'
+      - 'python/**'
       - '.github/workflows/macos-*.yml'
       - '.github/workflows/container-*.yml'
       - '.github/workflows/crates-io.yml'
@@ -23,16 +25,21 @@ on:
       - '.github/PULL_REQUEST_TEMPLATE.md'
       - 'packaging/macos/**'
       - 'packaging/homebrew/**'
+      - 'packaging/containers/**'
+      - 'python/**'
       - '.github/workflows/macos-*.yml'
       - '.github/workflows/container-*.yml'
       - '.github/workflows/crates-io.yml'
       - '.github/workflows/pypi.yml'
+  workflow_call:
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: read
+
+concurrency:
+  group: linux-release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -82,18 +89,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  rust-ci:
-    if: github.event_name == 'release' && github.event.action == 'published'
-    uses: ./.github/workflows/rust-ci.yml
-    with:
-      platform: linux
-    permissions:
-      contents: read
-
   publish:
     name: Attach tested Linux binaries to the published GitHub Release
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [build, rust-ci]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

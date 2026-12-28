@@ -4,7 +4,6 @@
 
 from contextlib import ExitStack, suppress
 import ctypes
-import errno
 import hashlib
 import os
 import re
@@ -15,7 +14,7 @@ import time
 
 from .codec import sha
 from .filedata import FileSource, file_fingerprint, piece_length
-from .filesystem import open_directory, open_source, safe_name
+from .filesystem import install_noclobber, open_directory, open_source, safe_name
 from .store import ArchivedFile
 from .tree import is_sync_path
 
@@ -119,22 +118,10 @@ class Archive:
                     if len(candidate) > 255:
                         candidate = identifier.encode()
                     try:
-                        os.link(temporary, candidate, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                        install_noclobber(directory, temporary, candidate)
                         break
                     except FileExistsError:
                         continue
-                    except OSError as error:
-                        if error.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
-                            raise
-                        candidate = temporary + b".version"
-                        reserved = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
-                        os.close(reserved)
-                        try:
-                            os.replace(temporary, candidate, src_dir_fd=directory, dst_dir_fd=directory)
-                        except OSError:
-                            os.unlink(candidate, dir_fd=directory)
-                            raise
-                        break
                 else:
                     raise OSError("Could not allocate an archive filename")
             finally:

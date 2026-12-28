@@ -1,8 +1,7 @@
 name: Publish to crates.io
 
 on:
-  release:
-    types: [published]
+  workflow_call:
   pull_request:
     branches: [master]
     paths:
@@ -18,9 +17,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: crates-io-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   release-gate:
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/release-gate.yml
     with:
       platform: linux
@@ -28,8 +31,7 @@ jobs:
   verify:
     if: >-
       ${{ !cancelled() &&
-          ((github.event_name == 'pull_request' && needs.release-gate.result == 'skipped') ||
-           ((github.event_name == 'release' || github.event_name == 'workflow_dispatch') && needs.release-gate.result == 'success')) }}
+          (github.event_name != 'workflow_dispatch' || needs.release-gate.result == 'success') }}
     needs: release-gate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -47,7 +49,7 @@ jobs:
 
   publish:
     if: github.event_name == 'release'
-    needs: [release-gate, verify]
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

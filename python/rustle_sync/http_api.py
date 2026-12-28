@@ -66,7 +66,8 @@ def folder_view(folder):
             "selectivesync": config.selective, "iswritable": folder.key.signer is not None,
             "encrypted": folder.key.encrypted,
             "has_key": True, "secrettype": config.key[0] if config.key else "advanced", "paused": config.paused,
-            "onlinepeerscount": count, "lastsync": folder.last_sync, "error": folder.error or 0,
+            "onlinepeerscount": count, "lastsync": folder.last_sync,
+            "error": folder.install_error_message() or folder.error or 0,
         }
 
 

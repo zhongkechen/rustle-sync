@@ -141,7 +141,7 @@ def _build_parser():
     decrypt.add_argument("--key-file", required=True, type=Path, help="File containing the D or E share key")
     decrypt.add_argument("--public-key-file", type=Path,
                          help="Hex Ed25519 signing public key (required for E-key split replicas)")
-    decrypt.add_argument("database", type=Path, help="Replica state directory or database (main .db for a split database)")
+    decrypt.add_argument("database", type=Path, help="Replica state directory, database (main .db for a split database), or replica .sync/Recovery directory")
     decrypt.add_argument("encrypted_folder", type=Path, help="Local ciphertext folder")
     decrypt.add_argument("output", type=Path, help="New or empty output directory")
     migrate = top.add_parser("migrate", help="Import a stopped client's compatible share state")
@@ -237,6 +237,7 @@ def main():
     if args.command == "decrypt":
         import sqlite3
         from .decrypt import decrypt_replica
+        from .portable_recovery import is_portable
 
         try:
             public = (binascii.unhexlify(args.public_key_file.read_bytes().strip())
@@ -252,6 +253,8 @@ def main():
         except (KeyError, TypeError, IndexError):
             subparsers["decrypt"].exit(1, "Could not restore replica: malformed index or piece metadata\n")
         print(f"Restored {files} file(s), {directories} directory entries, and {links} symbolic link(s).")
+        if is_portable(args.database, args.encrypted_folder):
+            print("Portable F recovery cannot establish inventory completeness or freshness.")
         if skipped:
             print(f"Skipped {skipped} extended attribute(s).")
         return
