@@ -20,8 +20,9 @@ class NoClobberVolumeTests(DaemonTestCase):
         image = self.root / f"{name}.dmg"
         mount = self.root / name / "share"
         mount.mkdir(parents=True)
+        # Blank writable images use -type UDIF; -format requires an image source.
         subprocess.run(["hdiutil", "create", "-size", "96m", "-fs", "ExFAT",
-                        "-volname", "RustleTest", "-format", "UDRW", str(image)],
+                        "-volname", "RustleTest", "-type", "UDIF", str(image)],
                        check=True, stdout=subprocess.DEVNULL, timeout=45)
         subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", str(mount), str(image)],
                        check=True, stdout=subprocess.DEVNULL, timeout=45)
