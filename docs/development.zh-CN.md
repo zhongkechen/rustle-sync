@@ -354,7 +354,7 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 | GHCR Python 和 Rust 镜像 | Linux Python 与 Rust CI，以及 amd64 和 arm64 原生镜像冒烟测试 |
 | macOS Apple Silicon DMG | macOS Python 实现测试和两个 Rust/Python 混合端到端测试组合（含 Rust 单测），以及 DMG 构建和验证 |
 
-面向 `master` 的 PR 必须通过 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate**、**Homebrew CI Gate** 和 **CodeQL**。每个 Gate 按[变更路径](../.github/ci/required.py)核对任务结果。核心代码变更运行 Linux 和 macOS 测试矩阵。仅修改 Homebrew 时运行离线测试和原生 DMG 验证。只有整组测试都不适用时，Gate 才接受跳过。可在本地运行 `python3 -m unittest discover -s .github/ci` 验证这些规则。
+面向 `master` 的 PR 必须通过 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate**、**Homebrew CI Gate** 和 **CodeQL**。每个 Gate 按[变更路径](../.github/ci/required.py)核对任务结果。核心代码变更运行 Linux 和 macOS 测试矩阵。仅修改 Homebrew（包括 `.github/workflows/homebrew.yml` 和 `packaging/homebrew/`）时运行离线测试和原生 DMG 验证，不运行核心 Linux 或 macOS 测试矩阵。如果同时修改核心文件，仍会选择该变更所需的完整测试。只有整组测试都不适用时，Gate 才接受跳过。可在本地运行 `python3 -m unittest discover -s .github/ci` 验证这些规则。
 
 push 工作流保留路径过滤，发布检查独立于 PR 的测试选择。检查失败仅阻止依赖该检查的发布渠道；macOS 排队或测试失败不会阻止 Linux 安装包和软件包仓库的发布。若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。发布工作流按标签对应的源码运行，master 上的修改不会追溯改变已有标签的工作流。
 
