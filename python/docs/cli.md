@@ -73,6 +73,33 @@ key as 64 hexadecimal characters. It must match the E key's share identity. A v1
 can still supply its stored public key. Unsigned split indexes cannot be restored. A valid
 signature does not establish that the snapshot is complete or current.
 
+### Portable F recovery without daemon state
+
+Both implementations publish committed F-replica ciphertext and signed
+wire entries to `.sync/Recovery/` during a completed local scan. Before stopping
+a replica, allow a full rescan after synchronization and check that
+`.sync/Recovery/CURRENT` selects the intended generation. A failed publication
+does not replace the previous selection. Copy the complete
+`.sync/Recovery/` directory to a trusted device, preserving its location inside
+the replica directory. No daemon database, local volume unlock credential or
+mutable ciphertext files are needed:
+
+```sh
+rustle-sync decrypt --key-file ./recovery-key ./ciphertext/.sync/Recovery ./ciphertext ./recovered
+```
+
+A D or E key is required; the stored verification key must match that share.
+The command checks signatures, signed ciphertext piece hashes, local block
+digests and restored plaintext hashes. It refuses invalid selectors,
+signatures, missing blocks and corrupt data without publishing partial output.
+F authenticates individual signed entries, not their global inventory;
+an untrusted copy may omit records or replay older signed records or
+generations. Keep separate trusted backups of recovery generations.
+The index is bounded to 16 MiB and the bencode node limit. An incomplete
+replica or failed publication retains the previous generation, if any.
+At least one signed entry is required. Immutable blocks are retained without
+automatic garbage collection, so reserve disk space for history.
+
 ## Migrate a stopped client's state
 
 Stop the original client cleanly. Keep a consistent snapshot of its state directory
