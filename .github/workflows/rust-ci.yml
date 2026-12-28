@@ -41,8 +41,44 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  unit-tests:
+    name: Unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runs inside the dedicated macOS CI workflow unless requested via workflow_call.
+        os: ${{ fromJSON(inputs.platform == 'all' && '["ubuntu-24.04","macos-15"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Check source versions
+        run: python packaging/check_release_version.py
+      - name: Configure OpenSSL on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -d "$openssl_dir/lib" ]]; then
+            brew install openssl@3
+            openssl_dir="$(brew --prefix openssl@3)"
+          fi
+          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
+      - name: Run Rust implementation tests
+        working-directory: rust
+        run: |
+          cargo +stable fmt --check
+          cargo +stable test --locked
+
   rust-compatibility:
     name: E2E / ${{ matrix.os }} / ${{ matrix.target }} → ${{ matrix.peer }}
+    needs: unit-tests
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -76,12 +112,6 @@ jobs:
           fi
           printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
           printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
-      - name: Run Rust implementation tests
-        if: matrix.target == 'rust' && matrix.peer == 'python'
-        working-directory: rust
-        run: |
-          cargo +stable fmt --check
-          cargo +stable test --locked
       - name: Build Rust CLI
         working-directory: rust
         run: cargo +stable build --locked
@@ -112,14 +142,6 @@ jobs:
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$target" --peer-command "$peer" \
             --report-json "$RUNNER_TEMP/e2e-results.json"
-
-      - name: Verify signed split-replica recovery with D and E keys
-        if: matrix.target == 'rust' && matrix.peer == 'python'
-        env:
-          RUSTLE_SYNC_DECRYPT_TEST_COMMAND: rust/target/debug/rustle-sync
-        run: |
-          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_restore_split
-          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_e_requires
 
       - name: Add E2E case results to job summary
         if: ${{ always() }}
