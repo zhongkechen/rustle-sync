@@ -10,6 +10,7 @@ on:
       - '.github/PULL_REQUEST_TEMPLATE.md'
       - 'packaging/macos/**'
       - 'packaging/homebrew/**'
+      - '.github/workflows/homebrew.yml'
       - 'packaging/linux/**'
       - 'packaging/containers/**'
       - '.github/workflows/macos-*.yml'
