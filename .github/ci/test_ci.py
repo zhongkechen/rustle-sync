@@ -107,7 +107,9 @@ class RequiredChecks(unittest.TestCase):
                             env={**os.environ, "BASE_SHA": base, "HEAD_SHA": head,
                                  "GITHUB_OUTPUT": str(output)}, capture_output=True,
                         )
-                        self.assertEqual(output.read_text(), f"required={str(suite in expected).lower()}\n")
+                        self.assertEqual(output.read_text(),
+                                             f"required={str(suite in expected).lower()}\n"
+                                             f"macos_required={str('macos' in expected).lower()}\n")
 
     def test_gate_accepts_only_the_expected_pair(self):
         states = ("success", "skipped", "failure", "cancelled", "abandoned")
