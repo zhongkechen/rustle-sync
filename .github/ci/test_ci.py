@@ -1,4 +1,8 @@
 import itertools
+import os
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import unittest
 
@@ -40,6 +44,7 @@ class RequiredChecks(unittest.TestCase):
             ("docs/image.png", set()),
             ("packaging/containers/python.Dockerfile", set()),
             (".github/workflows/linux-release.yml", set()),
+            (".github/workflows/homebrew.yml", {"homebrew"}),
             ("packaging/homebrew/verify_dmg.sh", {"homebrew"}),
             ("packaging/homebrew/README.md", {"homebrew"}),
             ("packaging/macos/build-dmg.sh", {"macos"}),
@@ -52,8 +57,60 @@ class RequiredChecks(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(suites(path), expected)
 
+    def test_homebrew_workflow_excluded_from_core_push_filters(self):
+        for name in ("rust-ci", "python-ci", "macos-ci"):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / f"{name}.yml").read_text()
+                push = text.split("\n  push:\n", 1)[1].split("\n  pull_request:", 1)[0]
+                self.assertIn("      - '.github/workflows/homebrew.yml'", push)
+
+    def test_homebrew_only_full_diff_and_mixed_core_diff(self):
+        # Exercise the same CLI and real three-dot diff used by ci-changes.yml.
+        script = Path(__file__).resolve().with_name("required.py")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            def write(path, value):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(value)
+
+            def commit(message):
+                git("add", ".")
+                git("-c", "user.name=CI fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            write(".github/workflows/homebrew.yml", "old\n")
+            write("packaging/homebrew/verify_dmg.sh", "old\n")
+            write("rust/src/lib.rs", "old\n")
+            base = commit("base")
+            write(".github/workflows/homebrew.yml", "new\n")
+            write("packaging/homebrew/verify_dmg.sh", "new\n")
+            homebrew_head = commit("homebrew only")
+            write("rust/src/lib.rs", "new\n")
+            mixed_head = commit("mixed core change")
+            for head, expected in (
+                (homebrew_head, {"homebrew"}),
+                (mixed_head, {"homebrew", "linux", "macos"}),
+            ):
+                for suite in ("linux", "macos", "homebrew"):
+                    with self.subTest(head=head, suite=suite):
+                        output = root / "output"
+                        output.write_text("")
+                        subprocess.run(
+                            [sys.executable, str(script), suite], cwd=root, check=True,
+                            env={**os.environ, "BASE_SHA": base, "HEAD_SHA": head,
+                                 "GITHUB_OUTPUT": str(output)}, capture_output=True,
+                        )
+                        self.assertEqual(output.read_text(), f"required={str(suite in expected).lower()}\n")
+
     def test_gate_accepts_only_the_expected_pair(self):
-        states = ("success", "skipped", "failure", "cancelled")
+        states = ("success", "skipped", "failure", "cancelled", "abandoned")
         for required, first, second in itertools.product(("true", "false"), states, states):
             with self.subTest(required=required, first=first, second=second):
                 needs = {

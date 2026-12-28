@@ -24,6 +24,7 @@ def suites(path):
             "packaging/linux/", "packaging/containers/",
         ))
         or path in {
+            ".github/workflows/homebrew.yml",
             ".github/workflows/linux-release.yml",
             ".github/workflows/crates-io.yml",
             ".github/workflows/pypi.yml",
