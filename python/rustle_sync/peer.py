@@ -395,7 +395,10 @@ class PeerSession:
             if message[b"peer"] != self.tunnel.remote_peer or message[b"share"] != self.tunnel.share:
                 raise ValueError("Peer identity differs from the authenticated tunnel")
             if self.advanced is None:
-                self.folder.remember_public(message[b"pk"])
+                if b"pk" in message:
+                    self.folder.remember_public(message[b"pk"])
+                elif not self.folder.key.verify_public(self.folder.public):
+                    raise ValueError("Missing verified share public key")
             self.remember_identity(message)
             send(channel_id, self.peer_record())
         elif kind == b"get_root":

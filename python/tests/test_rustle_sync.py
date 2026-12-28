@@ -1742,6 +1742,37 @@ class LanAndMultiSourceTests(unittest.TestCase):
         t_b.join(timeout=10)
         self.assertEqual(out_path.read_bytes(), data)
 
+    def test_reader_identity_without_pk_requires_verified_local_public_key(self):
+        pk = PUBLIC.public_bytes_raw()
+        tunnel = Mock(peer=PEER, remote_peer=REMOTE_PEER, share=bytes(20))
+        identity = {b"m": b"id", b"peer": REMOTE_PEER, b"share": tunnel.share}
+        session = Mock(tunnel=tunnel, advanced=None)
+        session.folder.key = StandardKey(READ_KEY)
+        session.folder.public = pk
+        PeerSession.state(session, b"stat", Mock(), identity, 0)
+        session.folder.remember_public.assert_not_called()
+        tunnel.message.assert_called_once_with(b"stat", session.peer_record.return_value)
+        for field in (b"peer", b"share"):
+            with self.assertRaisesRegex(ValueError, "authenticated tunnel"):
+                PeerSession.state(session, b"stat", Mock(), {**identity, field: b"wrong"}, 0)
+        for unknown in (None, bytes(32)):
+            session.folder.public = unknown
+            with self.assertRaisesRegex(ValueError, "verified share public key"):
+                PeerSession.state(session, b"stat", Mock(), identity, 0)
+        tunnel.message.assert_called_once()
+
+    def test_open_state_checks_local_public_key_when_peer_omits_pk(self):
+        pk = PUBLIC.public_bytes_raw()
+        tunnel = Mock(peer=PEER, remote_peer=REMOTE_PEER, share=bytes(20))
+        identity = {b"m": b"id", b"peer": REMOTE_PEER, b"share": tunnel.share}
+        for unknown in (None, bytes(32)):
+            tunnel.expect.side_effect = [identity]
+            with self.assertRaisesRegex(ValueError, "authorized share"):
+                open_state(tunnel, pk, codec.sha(pk), share_public=unknown)
+        tunnel.expect.side_effect = [identity, {b"m": b"root", b"hash": bytes(20)}]
+        _, verifier, _ = open_state(tunnel, pk, codec.sha(pk), share_public=pk)
+        self.assertEqual(verifier.public_bytes_raw(), pk)
+
     def test_open_state_rejects_excessive_clock_skew(self):
         tunnel = Mock(peer=PEER, remote_peer=REMOTE_PEER, share=bytes(20))
         tunnel.open.return_value = b"stat"
