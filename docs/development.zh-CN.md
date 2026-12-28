@@ -22,7 +22,7 @@ bash packaging/macos/build-dmg.sh
 
 构建会生成 `dist/rustle-sync-<版本>-macos-arm64.dmg` 和 `.sha256` 校验文件。从源码构建 Linux 独立二进制请参见 [Linux 打包指南](../packaging/linux/README.md)。开发构建不是发布包；安装已发布版本参见[快速开始](../README.zh-CN.md#安装)。
 
-共用打包资源统一在仓库根目录的 [`resources/`](../resources/) 中维护：[`assets/`](../resources/assets/) 保存 Web 界面资源，[`sql/`](../resources/sql/) 保存唯一的 SQLite 建表脚本。Python 和 Rust 的源码目录通过符号链接引用这些资源，发布包各自包含所需文件；容器构建直接从该目录复制。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
+共用打包资源统一在仓库根目录的 [`resources/`](../resources/) 中维护：[`assets/`](../resources/assets/) 保存 Web 界面资源，[`sql/`](../resources/sql/) 保存唯一的 SQLite 建表脚本。Python 和 Rust 的源码目录通过符号链接引用这些资源，发布包各自包含所需文件；位于 [`packaging/containers/`](../packaging/containers/) 的容器构建直接从该目录复制。在 Windows 上从源码开发时，请启用 Git 的符号链接支持。
 
 | 功能 | 入口 |
 | --- | --- |
@@ -88,6 +88,8 @@ python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
 
 共用黑盒测试运行器及适配器不导入守护进程实现。目录查询、交错状态子流和选择性同步可用性的协议探测均在独立的 Python 子进程中执行；运行器仍负责管理真实目标守护进程，并观察其文件及公共 API。选择性同步可用性用例也使用配置的配合测试对端。即使测试 Rust 目标，也需要安装 `./python` 以运行这些协议探测。探测失败时对应的用例失败，不会过滤用例。
+
+离线分离索引恢复用例同样使用独立的 Python 子进程，生成合成签名 D/E/F 副本及密钥文件。用例通过指定的被测端 CLI 执行 `decrypt`，不初始化网络对端，验证恢复结果、拒绝错误密钥和损坏密文，以及输入文件保持不变。使用 `--profile v2 --feature encrypted-replicas --case '*split_index*'` 选择这些用例，在通用 JSON 报告或 CI Summary 查看结果。这验证的是索引格式契约，并不代表已经验证与运行中的 Resilio 客户端或真实 Resilio 快照的互操作性。
 
 现有的测试框架单元测试用于白盒验证运行器及其适配器，不是另一套黑盒测试：
 

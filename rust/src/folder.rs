@@ -1524,7 +1524,13 @@ impl Folder {
                 continue;
             }
             let disk_path = read_path(logical.field("path")?)?;
-            let is_attribute = logical.num("type")? == 5;
+            let ciphertext_stream = logical.num("type")? == 5 && self.key.kind == b'F';
+            let is_attribute = logical.num("type")? == 5 && !ciphertext_stream;
+            let observed_path = if ciphertext_stream {
+                crate::crypto::ciphertext_stream_path(path)
+            } else {
+                disk_path.clone()
+            };
             if !rules.excludes(&disk_path)
                 && (!is_attribute
                     || streams.includes(disk_path.last().context("attribute name is missing")?))
@@ -1540,14 +1546,14 @@ impl Folder {
                     entry.put("have", int(0));
                 } else if !self.key.can_write() && entry.number_or("have", 0)? > 0 {
                     let actual = self
-                        .parent(&disk_path, false)
+                        .parent(&observed_path, false)
                         .and_then(|(parent, name)| {
                             parent.status(name)?.as_ref().map_or(Ok(false), |status| {
                                 self.matches_observation(item, &parent, name, status)
                             })
                         })
                         .unwrap_or(false);
-                    ro_checked.push((path.clone(), disk_path.clone(), actual));
+                    ro_checked.push((path.clone(), observed_path, actual));
                     if !actual {
                         entry.put("have", int(0));
                     }
@@ -1628,9 +1634,14 @@ impl Folder {
         };
         let logical = self.key.logical(record.entry.field("main")?)?;
         let path = read_path(logical.field("path")?)?;
-        if logical.num("type")? == 5 {
-            return self.attribute_upload(&path, record);
-        }
+        let path = if logical.num("type")? == 5 {
+            if self.key.kind != b'F' {
+                return self.attribute_upload(&path, record);
+            }
+            crate::crypto::ciphertext_stream_path(&path)
+        } else {
+            path
+        };
         let expected = record.stamp.context("file version is unavailable")?;
         let (parent, name) = self.parent(&path, false)?;
         let file = parent.open_file(name)?;

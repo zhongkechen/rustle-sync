@@ -350,6 +350,7 @@ pub(super) fn restore(
                 wire: path,
                 logical,
                 info: info.cloned(),
+                external: true,
             };
             let mut source = Blocks {
                 directory: &block_dir,

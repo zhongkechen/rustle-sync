@@ -7,8 +7,8 @@ on:
       - 'rust/**'
       - 'resources/**'
       - '.dockerignore'
-      - 'containers/rust.Dockerfile'
-      - 'containers/smoke.sh'
+      - 'packaging/containers/rust.Dockerfile'
+      - 'packaging/containers/smoke.sh'
       - '.github/workflows/container-rust.yml'
       - '.github/workflows/container-build.yml'
   pull_request:
@@ -17,12 +17,10 @@ on:
       - 'rust/**'
       - 'resources/**'
       - '.dockerignore'
-      - 'containers/rust.Dockerfile'
-      - 'containers/smoke.sh'
+      - 'packaging/containers/rust.Dockerfile'
+      - 'packaging/containers/smoke.sh'
       - '.github/workflows/container-rust.yml'
       - '.github/workflows/container-build.yml'
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
