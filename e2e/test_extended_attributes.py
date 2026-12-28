@@ -281,13 +281,16 @@ class ExtendedAttributeTests(DaemonTestCase):
                  lambda: received.is_file() and received.read_bytes() == payload
                  and name in listxattr(received) and getxattr(received, name) == updated)
 
+        def decrypt(output):
+            # Feed the disposable E key through stdin rather than persisting it or
+            # exposing it in argv. Both CLIs read the POSIX descriptor as a file.
+            return subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", "/dev/stdin",
+                                  str(replica.state), str(replica.share), str(output)),
+                                  cwd=self.root, input=owner["rosecret"], capture_output=True,
+                                  text=True, timeout=20)
+
         def offline(output):
-            key = self.root / "attribute.key"
-            key.write_text(owner["rosecret"])
-            key.chmod(0o600)
-            result = subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", str(key),
-                                    str(replica.state), str(replica.share), str(output)),
-                                    cwd=self.root, capture_output=True, text=True, timeout=20)
+            result = decrypt(output)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((output / "one").read_bytes(), payload)
 
@@ -302,10 +305,7 @@ class ExtendedAttributeTests(DaemonTestCase):
         saved = sidecar.read_bytes()
         sidecar.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
         corrupt = self.root / "corrupt-attribute"
-        key = self.root / "attribute.key"
-        rejected = subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", str(key),
-                                  str(replica.state), str(replica.share), str(corrupt)),
-                                  cwd=self.root, capture_output=True, text=True, timeout=20)
+        rejected = decrypt(corrupt)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertFalse(corrupt.exists())
         sidecar.write_bytes(saved)
