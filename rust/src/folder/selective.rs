@@ -16,8 +16,8 @@ use crate::bencode::{int, Value};
 use crate::crypto::{random, read_path, sha1, RelativePath};
 
 use super::{
-    stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState, Record, Stamp,
-    INDEX_IMPORT_BATCH,
+    rename_file_noclobber, stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState,
+    Record, Stamp, INDEX_IMPORT_BATCH,
 };
 
 pub(super) const SUFFIX: &[u8] = b".rsls";
@@ -497,16 +497,14 @@ impl Folder {
                 // Never clobber a newly created file. If it cannot be
                 // restored, keep the hidden backup for manual recovery.
                 if parent.status(backup.as_bytes()).ok().flatten().is_some() {
-                    if unix::linkat(
+                    if rename_file_noclobber(
                         &parent.0,
-                        &backup,
+                        OsStr::new(&backup),
                         &parent.0,
                         OsStr::from_bytes(name),
-                        unix::AtFlags::empty(),
                     )
                     .is_ok()
                     {
-                        let _ = parent.remove_file(backup.as_bytes());
                         let _ = parent.0.sync_all();
                     } else {
                         log::warn!("Unable to restore staged eviction; backup retained");
@@ -673,16 +671,14 @@ impl Folder {
                 if propagate {
                     // Do not overwrite a concurrently recreated file. If
                     // restoration fails, retain the backup for recovery.
-                    if unix::linkat(
+                    if rename_file_noclobber(
                         &parent.0,
-                        &backup,
+                        OsStr::new(&backup),
                         &parent.0,
                         OsStr::from_bytes(&name),
-                        unix::AtFlags::empty(),
                     )
                     .is_ok()
                     {
-                        let _ = parent.remove_file(backup.as_bytes());
                         let _ = parent.0.sync_all();
                     } else {
                         log::warn!("Unable to restore staged removal; backup retained");
