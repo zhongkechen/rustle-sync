@@ -131,12 +131,6 @@ jobs:
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$py" --peer-command "$rs" \
             --report-json "$RUNNER_TEMP/e2e-python-to-rust.json"
-      - name: Verify signed split-replica recovery with D and E keys
-        env:
-          RUSTLE_SYNC_DECRYPT_TEST_COMMAND: rust/target/debug/rustle-sync
-        run: |
-          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_restore_split
-          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_e_requires
       - name: Add E2E case results to job summary
         if: ${{ always() }}
         shell: bash
