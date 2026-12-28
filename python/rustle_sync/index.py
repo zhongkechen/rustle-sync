@@ -163,6 +163,7 @@ class Folder:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
         self.present = None
+        self._published_recovery_records = None
         if self.key.is_ciphertext_only:
             self.ignore = IgnoreRules()
             self.streams = StreamRules()
@@ -381,6 +382,8 @@ class Folder:
                     self._remove_placeholder(root, path)
             if previous.path != config.path:
                 self.locked_files.clear()
+                self._volume = self._volume_override
+                self.name_conflicts.clear()
             if reset:
                 for cached in self.partials.values():
                     cached.discard()
@@ -742,6 +745,14 @@ class Folder:
                     self.notify_sync()
                 self.present = present
                 self.commit(changes)
+                if self.key.is_ciphertext_only:
+                    # Reconstruct the warning from signed index entries after
+                    # restart, even if the original writer is offline.
+                    for path, record in self.records.items():
+                        if record.entry[b"main"][b"state"] == 1:
+                            message = volume.encrypted_name_error(path)
+                            if message:
+                                self.name_conflicts[path] = message
                 if self.name_conflicts:
                     self.error = next(iter(self.name_conflicts.values()))
                 if self._placeholders_enabled() or markers:
@@ -757,6 +768,60 @@ class Folder:
                     for path in desired:
                         if path not in markers:
                             create_marker(root, path, self.marker_tag)
+
+        if self.key.is_ciphertext_only:
+            self.publish_recovery()
+
+    def publish_recovery(self):
+        from .portable_recovery import publish, wire_source
+        with self.lock:
+            config, records, public = self.config, self.records, self.public
+            if not config.path:
+                return
+            root = Path(config.path)
+            try:
+                identity = root_identity(root)
+                expected = self.store.root_identity(config.id)
+                if expected is not None and expected != identity:
+                    raise OSError(ROOT_UNAVAILABLE)
+                if expected is None:
+                    # A populated legacy replica must prove it is still on
+                    # the observed filesystem before binding its root.
+                    live = [(path, record) for path, record in records.items()
+                            if record.entry[b"main"][b"state"] == 1 and record.stamp]
+                    witness = not records
+                    for path, record in live:
+                        main = record.entry[b"main"]
+                        source_path = wire_source(path, main)
+                        try:
+                            if main[b"type"] == 2:
+                                with open_directory(root, source_path) as directory:
+                                    status = os.fstat(directory)
+                            else:
+                                with open_source(root, source_path) as source:
+                                    status = os.fstat(source.fileno())
+                        except (OSError, ValueError):
+                            continue
+                        if status.st_dev == identity[0] and (status.st_dev, status.st_ino) == record.stamp[:2]:
+                            witness = True
+                            break
+                    if not witness or root_identity(root) != identity:
+                        raise OSError(ROOT_UNAVAILABLE)
+                    self.store.bind_root_identity(config.id, identity)
+                if (not public or not records or self.partials
+                        or (self._published_recovery_records is not None
+                            and self._published_recovery_records[0] == root
+                            and self._published_recovery_records[1] is records)
+                        or any(record.entry[b"main"][b"state"] == 1 and record.stamp is None
+                               for record in records.values())):
+                    return
+                publish(root, self.key, public,
+                        [(path, record.entry, record.info) for path, record in records.items()],
+                        expected_identity=identity)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                log.warning("Could not publish portable F recovery generation: %s", error)
+                return
+            self._published_recovery_records = root, records
 
     def _placeholders_enabled(self):
         return (self.config.path is not None and self.config.selective and self.config.placeholders
@@ -1086,7 +1151,12 @@ class Folder:
                 return False
             logical = self.logical_main(entry[b"main"])
             if logical[b"state"] == 1 and (path in self.name_conflicts or disk_p in self.name_conflicts):
-                return False
+                # An impossible F name cannot be materialized, but a genuinely
+                # newer signed record must still replace the indexed version.
+                encrypted_limit = self.key.is_ciphertext_only and self.volume().encrypted_name_error(disk_p)
+                previous = self.records.get(path)
+                if not encrypted_limit or previous is None or previous.entry[b"sig"] == entry[b"sig"]:
+                    return False
             cached = self.partials.get(path)
             if (cached is not None and self.entry_is_authorized(cached.entry)
                     and cached.entry[b"sig"] != entry[b"sig"]
@@ -1116,8 +1186,9 @@ class Folder:
                     or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
                 return None
             volume = self.volume()
-            if volume.unrepresentable_path(disk_p):
-                self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+            limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
+            if limit_error or volume.unrepresentable_path(disk_p):
+                self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
                 self.error = self.name_conflicts[disk_p]
                 self.commit({wire_p: FileRecord(entry)})
                 return None
@@ -1410,9 +1481,10 @@ class Folder:
             previous = self.records.get(wire_p)
             root = Path(config.path)
             volume = self.volume()
-            if volume.unrepresentable_path(disk_p):
+            limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
+            if limit_error or volume.unrepresentable_path(disk_p):
                 if logical[b"state"] == 1:
-                    self.name_conflicts[disk_p] = unrepresentable_message(disk_p)
+                    self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
                     self.error = self.name_conflicts[disk_p]
                     self.commit({wire_p: FileRecord(entry)})
                     return True
