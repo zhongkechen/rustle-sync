@@ -312,6 +312,7 @@
       $("modal-auth").classList.add("hidden");
       renderHeaderAndStats();
       renderFolders();
+      openRequestedDiagnostics();
     } catch (err) {
       if (!silent && err.message !== "需要认证") {
         toast(`加载失败: ${err.message}`, true);
@@ -1370,13 +1371,27 @@
     }
   }
 
+  async function openDiagnostics() {
+    if (!$("modal-diagnostics").classList.contains("hidden")) return;
+    openModal("modal-diagnostics");
+    const generation = ++diagnosticGeneration;
+    await requestDiagnosticRefresh();
+    if (!$("diagnostics-error").textContent) watchDiagnostics(generation);
+  }
+
+  // A macOS menu-bar shortcut can request the diagnostics modal without
+  // changing the management URL or placing a credential in it. Consume the
+  // fragment only after a successful authenticated dashboard refresh.
+  function openRequestedDiagnostics() {
+    if (location.hash !== "#diagnostics" || !state.client ||
+        !$("modal-auth").classList.contains("hidden")) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    openDiagnostics();
+  }
+
   function bindDiagnostics() {
-    $("btn-diagnostics").addEventListener("click", async () => {
-      openModal("modal-diagnostics");
-      const generation = ++diagnosticGeneration;
-      await requestDiagnosticRefresh();
-      if (!$("diagnostics-error").textContent) watchDiagnostics(generation);
-    });
+    $("btn-diagnostics").addEventListener("click", openDiagnostics);
+    window.addEventListener("hashchange", openRequestedDiagnostics);
     $("diagnostics-refresh").addEventListener("click", requestDiagnosticRefresh);
     $("diagnostics-filter").addEventListener("submit", event => {
       event.preventDefault();
