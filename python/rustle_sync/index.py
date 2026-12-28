@@ -23,7 +23,8 @@ from .encrypted import (
 from .filedata import FileSource, file_fingerprint, piece_length, piece_metadata
 from .filesystem import (
     apply_metadata, destination, directory_mtime, install_chunks, manifest_mode, open_directory, open_source,
-    safe_share_symlink, safe_symlink_target, validate_metadata, write_symlink,
+    NO_CLOBBER_UNSUPPORTED, NoClobberUnsupported, safe_share_symlink, safe_symlink_target,
+    validate_metadata, write_symlink,
 )
 from .ignore import IgnoreRules
 from .pieces import PieceCache, SourceMetadataMismatch
@@ -185,6 +186,7 @@ class Folder:
         self._volume_override = volume
         self._volume = volume
         self.name_conflicts = {}
+        self.install_errors = set()
         self.remote_live = None
         self.locked_files = {}
         self.last_sync = 0
@@ -382,6 +384,7 @@ class Folder:
                     self._remove_placeholder(root, path)
             if previous.path != config.path:
                 self.locked_files.clear()
+                self.install_errors.clear()
                 self._volume = self._volume_override
                 self.name_conflicts.clear()
             if reset:
@@ -1443,19 +1446,30 @@ class Folder:
             elif completed:
                 self.locked_files.pop(path, None)
 
+    def install_error_message(self):
+        with self.lock:
+            return NO_CLOBBER_UNSUPPORTED if self.install_errors else ""
+
     def apply(self, entry, fetch):
         try:
             applied = self._apply(entry, fetch)
         except OSError as error:
+            if isinstance(error, NoClobberUnsupported):
+                disk = self.disk_path(tuple(entry[b"main"][b"path"]))
+                with self.lock:
+                    if len(self.install_errors) >= 1000 and disk not in self.install_errors:
+                        self.install_errors.pop()
+                    self.install_errors.add(disk)
             if error.errno in (errno.EBUSY, errno.ETXTBSY):
                 disk = self.disk_path(tuple(entry[b"main"][b"path"]))
                 self.observe_lock(disk, error=error)
             raise
         if applied:
             with self.lock:
-                if self.locked_files:
+                if self.locked_files or self.install_errors:
                     disk = self.disk_path(tuple(entry[b"main"][b"path"]))
                     self.observe_lock(disk, completed=True)
+                    self.install_errors.discard(disk)
         return applied
 
     def _apply(self, entry, fetch):
