@@ -154,8 +154,12 @@ requires an authenticated online IPv6 TCP peer and exact file bytes, and
 excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
 discovery binds `::1`, so an IPv4 announcement cannot supply the peer
 address. Both backends attempt group multicast and, on explicitly selected
-loopback only, unicast to `::1` even when a multicast send succeeds. A
-successful send does not prove group delivery, and reused unicast sockets
+loopback only, unicast to `::1` even when a multicast send succeeds.
+Each loopback unicast tries a fresh UDP source port so that repeated
+announcements can reach different listeners sharing the discovery port.
+If binding fails, it uses the existing socket. The ping still advertises
+the same TCP port. A successful send does not prove group delivery,
+and reused unicast sockets
 may deliver to only one listener; either peer can initiate the
 authenticated bidirectional session. Verbose logs report the multicast
 join or send result separately from the loopback unicast fallback, without
@@ -221,7 +225,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
 | `rustle` or `all` (default) | Rustle Sync extensions, including DHT peer discovery and signed denial delivery over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
-Run the five [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use an isolated BEP 5 bootstrap node and check file delivery with other discovery paths disabled. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
+Run the [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use isolated BEP 5 nodes to check DHT-only file delivery and self-connection filtering. A separate case enables a local Tracker to identify a previously discovered self address. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -412,7 +416,11 @@ Use `--logs /private/directory` to inspect local daemon logs.
 
 An adapter may implement `suite_context(options)` for suite-scoped resources or
 `after_approval(timeout)` for member-specific lifecycle actions before the
-shared role and file assertions. An optional `mark_case_failed()` hook lets catalog
+shared role and file assertions. The ACL persistence case checks the pending
+request after the owner restarts, then waits for the approved member to report
+write access before creating the file. The member hook may reconnect using
+existing state, so the case alone does not prove automatic reconnection.
+An optional `mark_case_failed()` hook lets catalog
 adapters retain local diagnostics during cleanup after a failed scenario.
 
 #### Advanced membership actions

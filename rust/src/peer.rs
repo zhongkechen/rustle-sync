@@ -929,6 +929,15 @@ impl Session {
             }
         };
         self.tunnel.message(id, &response)?;
+        // The responder in a one-shot outbound reconcile usually never
+        // reaches its own reconcile poll before the initiator disconnects,
+        // so serving state is its evidence of a completed sync exchange.
+        if matches!(
+            kind,
+            b"get_root" | b"get_nodes" | b"get_files" | b"get_files_next" | b"get_have_pieces"
+        ) {
+            self.folder.last_sync.store(now(), Ordering::Relaxed);
+        }
         Ok(true)
     }
 
@@ -945,7 +954,9 @@ impl Session {
         let priority = folder.preferences().transferpriority;
         let mut sorted = Vec::new();
         let mut remote_live = BTreeSet::new();
+        let mut entry_count = 0usize;
         for entry in entries {
+            entry_count += 1;
             let logical = folder.key.logical(entry.field("main")?)?;
             let path = read_path(logical.field("path")?)?;
             let kind = logical.num("type")?;
@@ -1110,6 +1121,9 @@ impl Session {
             }
         }
         folder.set_remote_live(None);
+        if entry_count > 0 {
+            folder.last_sync.store(now(), Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -3111,8 +3125,18 @@ mod tests {
             .is_err());
 
         // Symlink plaintext entries omit the disguised outer size=0 field and
-        // round-trip cleanly back to the exact signed wire entry.
+        // preserve ACL records inside epart, round-tripping cleanly to the
+        // exact signed wire entry.
+        let acl = Value::List(vec![dict([
+            ("gid", int(1000)),
+            ("gn", bytes(b"group")),
+            ("perm", int(0o777)),
+            ("type", int(0)),
+            ("uid", int(1000)),
+            ("un", bytes(b"user")),
+        ])]);
         let wire_link = session.folder.key.sign(dict([
+            ("acl", acl.clone()),
             ("link", bytes(b"plain.txt")),
             ("otime", int(1)),
             ("owner", bytes(session.tunnel.local)),
@@ -3125,6 +3149,7 @@ mod tests {
         let plain_link = session.wire_to_session_entry(&wire_link)?;
         assert_eq!(plain_link.field("main")?.num("type")?, 3);
         assert!(plain_link.field("main")?.get("size").is_none());
+        assert_eq!(plain_link.field("main")?.field("acl")?, &acl);
         let restored_link = session.verify_session_entry(Some(&public), &plain_link)?;
         assert_eq!(restored_link, wire_link);
 

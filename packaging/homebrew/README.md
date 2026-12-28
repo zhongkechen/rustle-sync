@@ -5,9 +5,14 @@ English | [简体中文](README.zh-CN.md)
 The project tap is planned at `zhongkechen/homebrew-tap` (issues #93 and
 #94). It is not published by this repository. Only a **published stable**
 `vX.Y.Z` release is eligible; alpha, beta and RC builds remain available via
-the direct channels in the [README](../../README.md#installation). The cask
-also requires the Developer ID signing and notarization work tracked by #85.
-Never bypass Gatekeeper or use an unchecked DMG.
+the direct channels in the [README](../../README.md#installation). The project
+tap verifier accepts existing ad-hoc signed and Developer ID signed apps.
+However, new public DMGs must pass the [protected release signing workflow](../macos/README.md)
+(Developer ID signing and Apple notarization, #85) before publication.
+The Homebrew verifier does not retroactively require notarization of existing assets.
+This is not the official Homebrew cask tap. Do not disable Gatekeeper, remove
+quarantine attributes automatically, or use an unchecked DMG. An ad-hoc
+signature provides integrity, not proof of developer identity.
 
 The two `.rb.in` files are templates, **not installable Homebrew definitions**.
 The prepared tap includes:
@@ -25,14 +30,18 @@ After the stable macOS release workflow has attached the final DMG and checksum,
 the [Homebrew workflow](../../.github/workflows/homebrew.yml) prepares a
 read-only update artifact. It refuses missing or incomplete assets,
 prereleases, incorrect SHA-256 checksums, source/tag/lock mismatches, missing
-bundled resources, untrusted signatures, missing notarization or failed tests.
+bundled resources, invalid app code signatures or failed tests.
 The source SHA-256 is computed independently from the versioned GitHub tag
 archive, not reused from the DMG. The source archive must remain unchanged for
-the pinned tag. It checks the DMG ticket, Gatekeeper assessments, app bundle
-identifier, version, architecture and minimum OS on a macOS runner, and
-runs style and online audits plus formula build/test on macOS and Linux.
-The macOS job also installs and uninstalls the cask alongside the formula,
-checks both executables and reassesses the installed app.
+the pinned tag. It checks the DMG image integrity, app code seals (ad-hoc or
+Developer ID), bundle identifier, version, architecture, minimum OS and
+bundled CLI version on a macOS runner, and runs style and online audits plus
+formula build/test on macOS and Linux. The cask audit excludes only the
+official tap's Gatekeeper signing audit (`--except=signing`); app code signature
+verification remains mandatory. The macOS job also installs and uninstalls
+the cask alongside the formula, verifies the installed app's code seals and
+the independent formula CLI, without launching quarantined app code or
+changing Gatekeeper settings.
 No tap content is changed during these checks.
 
 After creating an appropriately initialized public tap, configure the
@@ -71,13 +80,17 @@ with an actual published stable release.
 
 ## Remaining acceptance on real platforms
 
-Once the tap exists and an eligible signed stable release is available, test
+Once the tap exists and an eligible stable release is available, test
 using a fresh account and disposable state, with ordinary macOS security
 protections enabled:
 
-- Verify `brew style` and `brew audit --cask --online`; install the cask using
-  its fully qualified name on Apple Silicon, launch the menu bar app, and
-  verify the bundled daemon and Web UI. Reject unsupported architectures.
+- Verify `brew style` and `brew audit --cask --online --except=signing`; install
+  the cask using its fully qualified name on Apple Silicon, launch the menu
+  bar app, and verify the bundled daemon and Web UI. Reject unsupported
+  architectures. If Gatekeeper blocks first launch, confirm the source and
+  published checksum, then use the per-app **Open Anyway** option in Privacy
+  & Security only if you trust the release. Never disable Gatekeeper globally.
+  See [Apple's guidance](https://support.apple.com/en-us/102445).
 - Verify `brew audit --formula --online` and `brew test` on Linux and Apple
   Silicon macOS. Confirm installation alone does not start the service.
   Exercise start, stop and restart with launchd/systemd, respectively.

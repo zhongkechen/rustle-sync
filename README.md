@@ -94,6 +94,12 @@ brew services list
 brew services stop zhongkechen/tap/rustle-sync-cli
 ```
 
+The project cask can distribute an ad-hoc signed app without Apple
+notarization. If macOS blocks the first launch, verify the official release
+source and SHA-256, then use **Open Anyway** in Privacy & Security only if
+you trust it. Do not disable Gatekeeper globally. See
+[Apple's guidance](https://support.apple.com/en-us/102445).
+
 The formula installs `rustle-sync`; the app keeps using its own bundled CLI.
 Run `command -v rustle-sync` or use `$(brew --prefix)/bin/rustle-sync` explicitly if a
 Python installation also provides it. The service state is

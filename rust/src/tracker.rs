@@ -205,6 +205,11 @@ pub(crate) struct Candidate {
     pub(crate) utp: bool,
 }
 
+pub(crate) struct TrackerReply {
+    pub(crate) candidates: Vec<Candidate>,
+    pub(crate) external: Option<SocketAddr>,
+}
+
 pub(crate) struct Announcement {
     pub(crate) local: SocketAddr,
     pub(crate) external: Option<SocketAddr>,
@@ -218,7 +223,7 @@ pub(crate) fn query(
     peer: PeerId,
     share: &[u8],
     udp: Option<&Arc<utp::Endpoint>>,
-) -> Result<Vec<Candidate>> {
+) -> Result<TrackerReply> {
     let mut request = dict([
         ("m", bytes(b"get_peers")),
         ("pv", int(2)),
@@ -268,7 +273,7 @@ pub(crate) fn query(
                     if let Some(data) = data.strip_prefix(DATAGRAM) {
                         let response = decode(data)?;
                         if response.data("m")? == b"peers" && response.data("share")? == share {
-                            return candidates(&response, peer);
+                            return peers(&response, peer);
                         }
                     }
                 }
@@ -286,12 +291,12 @@ pub(crate) fn query(
         if response.data("m")? != b"peers" || response.data("share")? != share {
             continue;
         }
-        return candidates(&response, peer);
+        return peers(&response, peer);
     }
     bail!("tracker sent no response for this share")
 }
 
-fn candidates(response: &Value, peer: PeerId) -> Result<Vec<Candidate>> {
+fn peers(response: &Value, peer: PeerId) -> Result<TrackerReply> {
     let mut endpoints = BTreeSet::new();
     for item in response.field("peers")?.list()?.iter().take(MAX_PEERS) {
         let Some(id) = item
@@ -359,10 +364,13 @@ fn candidates(response: &Value, peer: PeerId) -> Result<Vec<Candidate>> {
             }
         }
     }
-    Ok(endpoints
-        .into_iter()
-        .map(|(peer, address, utp)| Candidate { peer, address, utp })
-        .collect())
+    Ok(TrackerReply {
+        external: response.data("ea").ok().and_then(|raw| expand(raw, None)),
+        candidates: endpoints
+            .into_iter()
+            .map(|(peer, address, utp)| Candidate { peer, address, utp })
+            .collect(),
+    })
 }
 
 struct Peer {
@@ -784,7 +792,7 @@ mod tests {
                 dict([("p", bytes([1; 20])), ("a", bytes(&ipv4))]),
             ]),
         )]);
-        let actual = candidates(&reply, [1; 20]).unwrap();
+        let actual = peers(&reply, [1; 20]).unwrap().candidates;
         assert_eq!(actual.len(), 2);
         assert!(actual.iter().all(|peer| peer.peer == id && !peer.utp));
         assert!(actual

@@ -488,7 +488,10 @@ class DashboardTests(DaemonTestCase):
     @requires_browser
     @requires_version("v2", feature="web")
     def test_headless_chromium_renders_live_dashboard_without_csp_or_js_errors(self):
-        node = self.start_node("browser", device_name="ChromiumSmokeNode")
+        # Exercise the combined DHT/compression status label without a public DHT connection.
+        node = self.start_node("browser", device_name="ChromiumSmokeNode",
+                               enable_dht=True, dht_bootstrap_nodes=[], tunnel_compress_stream=False)
+        self.assertGreater(node.http("GET", "client/settings")["dht_port"], 0)
         dir_g, dir_d, profile = (node.root / name for name in ("docs_gh", "vault_def", "chrome_prof"))
         for directory in (dir_g, dir_d, profile):
             directory.mkdir()
@@ -496,7 +499,8 @@ class DashboardTests(DaemonTestCase):
         node.http("POST", "folders", {"path": str(dir_g), "version": 4, "force": True, "searchlan": False})
         node.http("POST", "folders", {"path": str(dir_d), "encrypted": True, "searchlan": False})
         env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
-               "XDG_CACHE_HOME": str(profile), "RUSTLE_BROWSER_CHECK_DIAGNOSTICS": "1"}
+               "XDG_CACHE_HOME": str(profile), "RUSTLE_BROWSER_CHECK_DIAGNOSTICS": "1",
+               "RUSTLE_BROWSER_CHECK_LANGUAGE": "1"}
         result = subprocess.run(
             [
                 "node", str(Path(__file__).with_name("chromium_dashboard.mjs")),

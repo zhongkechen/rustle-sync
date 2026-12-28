@@ -12,5 +12,11 @@ cask "rustle-sync" do
 
   app "Rustle Sync.app"
 
+  caveats <<~EOS
+    This app may be ad-hoc signed and not notarized by Apple.
+    If macOS blocks the first launch, verify the release source and checksum
+    before using the per-app Open Anyway option in Privacy & Security.
+  EOS
+
   uninstall quit: "io.github.zhongkechen.rustle-sync"
 end

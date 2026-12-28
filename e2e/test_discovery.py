@@ -8,6 +8,7 @@ import base64
 import ssl
 import time
 import json
+from select import select
 import socket
 import socketserver
 import struct
@@ -20,13 +21,128 @@ from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from http_helpers import wait_until
 from profiles import requires_version
-from sync_scenarios import progress, wait_for
+from sync_scenarios import observe_for, progress, wait_for
+from test_recovery import count_downstream_from
 from standard_tls_peer import context, exchange
 from lan_handshake_peer import run_listener
 
 
 class DiscoveryTests(DaemonTestCase):
     port_pairs = 6
+
+    def serve_fixture(self, server):
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def dht_seed(self, ports, observed=None):
+        def compact(port):
+            return socket.inet_aton(LOOPBACK) + struct.pack("!H", port)
+
+        class Seed(socketserver.BaseRequestHandler):
+            def handle(self):
+                packet, udp = self.request
+                query = decode(packet)
+                result = {b"id": b"s" * 20}
+                reply = {b"t": query[b"t"], b"y": b"r", b"r": result}
+                if query.get(b"q") == b"get_peers":
+                    result[b"values"] = [compact(port) for port in ports]
+                    if observed is not None:
+                        reply[b"ip"] = compact(observed)
+                udp.sendto(encode(reply), self.client_address)
+
+        port = self.serve_fixture(socketserver.UDPServer((LOOPBACK, 0), Seed))
+        return f"{LOOPBACK}:{port}"
+
+    @requires_version("rustle", feature="discovery")
+    def test_dht_excludes_observed_and_hairpin_addresses_but_keeps_other_ports(self):
+        sender = self.start_node("source", command=self.peer_command)
+        owner = sender.add("ab")
+        payload = b"another device using the same IP"
+        (sender.share / "other.txt").write_bytes(payload)
+        target = self.make_node("target", listen_host="0.0.0.0", enable_ipv6=False,
+                                enable_dht=True, dht_refresh_interval=0.5, max_parallel_peers=4)
+        # Forward one unknown port back into the real daemon. The other port
+        # is already identified by the DHT node's view of our UDP source.
+        proxy, chunks = count_downstream_from(target.peer_port)
+        attempts = []
+
+        def count_dial(request, address):
+            attempts.append(address)
+            return True
+
+        proxy.verify_request = count_dial
+        hairpin = self.serve_fixture(proxy)
+        with socket.socket() as mapped:
+            mapped.bind((LOOPBACK, 0))
+            mapped.listen()
+            observed = mapped.getsockname()[1]
+            seed = self.dht_seed([observed, target.peer_port, hairpin, sender.peer_port], observed)
+            target.config["dht_bootstrap_nodes"] = [seed]
+            target.start(10)
+            folder = target.http("POST", "folders", {
+                "secret": owner["read_key"], "path": str(target.share), "searchdht": True,
+                "searchlan": False, "usetracker": False, "relay": False,
+            })
+            received = target.share / "other.txt"
+            route = f"folders/{folder['id']}/peers"
+
+            def addresses():
+                return [row["address"] for row in target.http("GET", route)["peers"]]
+
+            wait_for("looped-back handshake and DHT-only file delivery", 15, lambda: (
+                chunks and received.is_file() and received.read_bytes() == payload
+                and f"{LOOPBACK}:{hairpin}" not in addresses()
+            ))
+
+            def check():
+                self.assertEqual(addresses(), [f"{LOOPBACK}:{sender.peer_port}"])
+                self.assertEqual(len(attempts), 1)
+                readable, _, _ = select([mapped], [], [], 0)
+                self.assertFalse(readable, "dialed the UDP endpoint reported by the DHT")
+
+            # Cover repeated get_peers replies and the first failed-contact retry.
+            observe_for("no self addresses or repeated hairpin dials", 3, check)
+
+    @requires_version("rustle", feature="discovery")
+    def test_dht_rechecks_cached_candidates_after_tracker_observation(self):
+        with socket.socket() as mapped:
+            mapped.bind((LOOPBACK, 0))
+            port = mapped.getsockname()[1]
+
+            class Tracker(socketserver.StreamRequestHandler):
+                def handle(self):
+                    size = int.from_bytes(self.rfile.read(4), "big")
+                    query = decode(self.rfile.read(size))
+                    reply = encode({b"m": b"peers", b"share": query[b"share"], b"peers": [],
+                                    b"ea": socket.inet_aton(LOOPBACK) + struct.pack("!H", port)})
+                    self.wfile.write(struct.pack("!I", len(reply)) + reply)
+
+            tracker = self.serve_fixture(socketserver.TCPServer((LOOPBACK, 0), Tracker))
+            target = self.start_node("target", enable_dht=True, dht_refresh_interval=0.5,
+                                     dht_bootstrap_nodes=[self.dht_seed([port])],
+                                     trackers=[f"{LOOPBACK}:{tracker}"], tracker_protocols=["tcp"])
+            folder = target.http("POST", "folders", {
+                "version": 2, "path": str(target.share), "searchdht": True,
+                "searchlan": False, "usetracker": False, "relay": False,
+            })
+            route = f"folders/{folder['id']}"
+
+            def candidates():
+                return [row["address"] for row in target.http("GET", route + "/peers")["peers"]]
+
+            wait_for("unidentified DHT endpoint", 10, lambda: candidates() == [f"{LOOPBACK}:{port}"])
+            target.http("PATCH", route + "/prefs", {"usetracker": True})
+            wait_for("Tracker identifies the cached endpoint as local", 10, lambda: not candidates())
+            mapped.listen()
+
+            def check():
+                self.assertFalse(candidates())
+                readable, _, _ = select([mapped], [], [], 0)
+                self.assertFalse(readable, "redialed the endpoint identified by the Tracker")
+
+            observe_for("subsequent replies cannot restore a self address", 3, check)
 
     def check_advanced_discovery(self, owner, member, *, tracker):
         prefs = {"searchlan": not tracker, "usetracker": tracker}
@@ -346,6 +462,8 @@ class DiscoveryTests(DaemonTestCase):
                     for _ in range(2):
                         reply = decode(probe.recv(4096))
                         if reply.get(b"t") == b"check":
+                            observed = socket.inet_aton(LOOPBACK) + probe.getsockname()[1].to_bytes(2, "big")
+                            self.assertEqual(reply.get(b"ip"), observed)
                             values = reply[b"r"].get(b"values", [])
                             if values:
                                 self.assertEqual(values, [expected])
