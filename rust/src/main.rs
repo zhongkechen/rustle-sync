@@ -55,7 +55,7 @@ enum Command {
         /// Hex Ed25519 signing public key (required for E-key split replicas).
         #[arg(long)]
         public_key_file: Option<PathBuf>,
-        /// V1 daemon state directory, v1 database, or supported external SQLite database.
+        /// V1 daemon state directory, SQLite database, or replica .sync/Recovery directory.
         database: PathBuf,
         encrypted_folder: PathBuf,
         output: PathBuf,
@@ -143,6 +143,11 @@ fn main() -> Result<()> {
                 "Restored {} file(s), {} directory entries, and {} symbolic link(s).",
                 report.files, report.directories, report.symlinks
             );
+            if report.portable {
+                println!(
+                    "Portable F recovery cannot establish inventory completeness or freshness."
+                );
+            }
             if report.skipped_xattrs > 0 {
                 println!("Skipped {} extended attribute(s).", report.skipped_xattrs);
             }

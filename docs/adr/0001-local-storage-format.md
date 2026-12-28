@@ -260,7 +260,9 @@ nor a volume unlock credential grants share decryption rights on a replica.
 Never sync this local recovery directory as user files.
 
 Use `CURRENT` in `.sync/Recovery/` to select one complete generation.
-Store its 32-byte ID as 64 lowercase hex characters and LF. The selected
+Store its 32-byte ID as 64 lowercase hex characters and LF. For F, use the
+SHA-256 of the canonical encoded index as the generation ID (a local locator,
+not a share signature). The selected
 `<id>/index` is a bencoded dictionary with `format` (`F` or `v5`), raw
 `share_id` and the following format-specific fields.
 
