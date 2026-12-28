@@ -43,22 +43,40 @@ jobs:
     with:
       suite: macos
 
-  # Run Python unit tests, Rust unit tests, and both mixed E2E pairs on a single
-  # macos-15 runner to halve arm64 queue demand and compile Rust only once.
-  verify:
+  select-runner:
     needs: changes
     if: needs.changes.outputs.required == 'true' && !inputs.dmg_only
-    name: Test & E2E (macos-15)
-    runs-on: macos-15
+    uses: ./.github/workflows/macos-runner.yml
+    with:
+      allow_self_hosted: ${{ github.event_name != 'release' }}
+    secrets:
+      MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
+
+  # Run Python unit tests, Rust unit tests, and both mixed E2E pairs on one
+  # native arm64 runner. The independent DMG build stays on GitHub-hosted.
+  verify:
+    needs: [changes, select-runner]
+    if: needs.changes.outputs.required == 'true' && !inputs.dmg_only
+    name: Test & E2E (macOS arm64)
+    runs-on: ${{ fromJSON(needs.select-runner.outputs.labels) }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify native Apple Silicon environment
+        run: |
+          sw_vers
+          test "$(uname -m)" = arm64
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Create an isolated Python test environment
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/rustle-test"
+          printf '%s/bin\n' "$RUNNER_TEMP/rustle-test" >> "$GITHUB_PATH"
       - name: Check source versions
         run: python packaging/check_release_version.py
       - name: Configure OpenSSL on macOS
@@ -73,7 +91,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-          key: macos-ci-debug
+          key: macos-ci-debug-${{ runner.environment }}
       - name: Install Python package and run implementation suites
         shell: bash
         run: |
@@ -110,23 +128,23 @@ jobs:
             exit 1
           fi
           "$browser" --version
-      - name: E2E / macos-15 / rust → python
+      - name: E2E / macOS arm64 / rust → python
         shell: bash
         run: |
           py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
           rs="$PWD/rust/target/debug/rustle-sync"
           adapter=rustle_adapter:RustleAdapter
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --jobs 2 --verbose --profile all \
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$rs" --peer-command "$py" \
             --report-json "$RUNNER_TEMP/e2e-rust-to-python.json"
-      - name: E2E / macos-15 / python → rust
+      - name: E2E / macOS arm64 / python → rust
         shell: bash
         run: |
           py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
           rs="$PWD/rust/target/debug/rustle-sync"
           adapter=rustle_adapter:RustleAdapter
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
+          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --jobs 2 --verbose --profile all \
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$py" --peer-command "$rs" \
             --report-json "$RUNNER_TEMP/e2e-python-to-rust.json"

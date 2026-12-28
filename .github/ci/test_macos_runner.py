@@ -1,0 +1,115 @@
+"""Contract tests for optional hybrid macOS runner routing."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from macos_runner import HOSTED, SELF_HOSTED, choose_runner, idle_runner
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+SCRIPT = Path(__file__).resolve().with_name("macos_runner.py")
+
+
+def runner(os_="macos", status="online", busy=False, labels=SELF_HOSTED):
+    return {
+        "os": os_, "status": status, "busy": busy,
+        "labels": [{"name": item} for item in labels],
+    }
+
+
+class MacOSRunnerTests(unittest.TestCase):
+    def route(self, runners, mode="auto", token="fixture", label=""):
+        return choose_runner(mode, "owner/repo", token, label,
+                             fetch=lambda repo, token: iter(runners))[0]
+
+    def test_eligible_runner_must_be_online_idle_and_arm64(self):
+        for candidate in (
+            runner(status="offline"), runner(busy=True), runner(busy=None),
+            runner(os_="linux"), runner(labels=["self-hosted", "macOS", "X64"]),
+            runner(labels=["macOS", "ARM64"]),
+        ):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(self.route([candidate]), HOSTED)
+        self.assertEqual(self.route([runner(busy=True), runner()]), SELF_HOSTED)
+
+    def test_custom_label_and_case_insensitive_matching(self):
+        self.assertEqual(self.route([runner()], label="rustle-macos"), HOSTED)
+        self.assertEqual(self.route([
+            runner(labels=["SELF-HOSTED", "macos", "arm64", "RUSTLE-MACOS"])
+        ], label="rustle-macos"), SELF_HOSTED + ["rustle-macos"])
+
+    def test_explicit_modes_and_missing_token(self):
+        self.assertEqual(self.route([runner()], token=""), HOSTED)
+        self.assertEqual(self.route([runner()], mode="hosted"), HOSTED)
+        self.assertEqual(self.route([runner()], mode="invalid"), HOSTED)
+        self.assertEqual(self.route([], mode="self-hosted", token=""), SELF_HOSTED)
+        self.assertEqual(self.route([], mode="self-hosted", label="rustle-macos"),
+                         SELF_HOSTED + ["rustle-macos"])
+
+    def test_inventory_error_falls_back_to_hosted(self):
+        for error in (TimeoutError(), HTTPError("https://api.github.com", 403, "", {}, None),
+                      ValueError("invalid response"), KeyError("runners")):
+            def fail(repo, token):
+                raise error
+            with self.subTest(error=error):
+                self.assertEqual(choose_runner("auto", "owner/repo", "fixture",
+                                               fetch=fail)[0], HOSTED)
+
+    def test_api_pagination_and_authentication(self):
+        from macos_runner import list_runners
+        from io import BytesIO
+        with patch("macos_runner.urlopen", side_effect=[
+            BytesIO(json.dumps({"runners": [runner(busy=True)] * 100}).encode()),
+            BytesIO(json.dumps({"runners": [runner()]}).encode()),
+        ]) as request:
+            self.assertTrue(idle_runner(list_runners("owner/repo", "fixture"), SELF_HOSTED))
+        self.assertEqual(request.call_count, 2)
+        req = request.call_args_list[1].args[0]
+        self.assertIn("page=2", req.full_url)
+        self.assertEqual(req.get_header("Authorization"), "Bearer fixture")
+        self.assertNotIn("fixture", req.full_url)
+
+    def test_cli_emits_valid_json_for_both_hosted_and_explicit_self_hosted(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            for mode, expected in (("auto", HOSTED), ("self-hosted", SELF_HOSTED)):
+                output.write_text("")
+                subprocess.run([sys.executable, str(SCRIPT)], check=True,
+                               capture_output=True, env={**os.environ,
+                               "GITHUB_REPOSITORY": "owner/repo",
+                               "GITHUB_OUTPUT": str(output), "MACOS_RUNNER_MODE": mode,
+                               "MACOS_RUNNER_READ_TOKEN": "", "MACOS_RUNNER_LABEL": ""})
+                self.assertEqual(json.loads(output.read_text().split("=", 1)[1]), expected)
+
+    def test_workflows_route_only_native_tests_and_preserve_hosted_artifacts(self):
+        route = (WORKFLOWS / "macos-runner.yml").read_text()
+        self.assertIn("github.actor == github.repository_owner", route)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route)
+        self.assertIn("github.event.pull_request.user.login == github.repository_owner", route)
+        self.assertIn("github.ref == 'refs/heads/master'", route)
+        self.assertIn("if: env.ALLOW_SELF_HOSTED == 'true'", route)
+        self.assertIn("runs-on: ubuntu-24.04", route)
+        for workflow, job, hosted in (
+            ("macos-ci", "verify", "dmg"),
+            ("homebrew", "verify-dmg", "prepare"),
+        ):
+            text = (WORKFLOWS / f"{workflow}.yml").read_text()
+            selected = text.split(f"\n  {job}:\n", 1)[1].split(f"\n  {hosted}:\n", 1)[0]
+            artifact = text.split(f"\n  {hosted}:\n", 1)[1]
+            self.assertIn("needs: [changes, select-runner]", selected)
+            self.assertIn("fromJSON(needs.select-runner.outputs.labels)", selected)
+            self.assertIn("test \"$(uname -m)\" = arm64", selected)
+            self.assertIn("runs-on: macos-15", artifact)
+        self.assertIn("needs.changes.outputs.macos_required == 'false'",
+                      (WORKFLOWS / "homebrew.yml").read_text())
+        self.assertIn("runs-on: macos-latest", (WORKFLOWS / "codeql-swift.yml").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
