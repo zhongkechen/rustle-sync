@@ -16,21 +16,6 @@ on:
       - 'rust/Cargo.lock'
       - 'rust/Cargo.toml'
       - 'rust/src/**'
-  pull_request:
-    branches: [master]
-    paths:
-      - '.dockerignore'
-      - '.github/actions/build-container/**'
-      - '.github/actions/publish-container/**'
-      - '.github/workflows/container-rust.yml'
-      - 'packaging/containers/rust.Dockerfile'
-      - 'packaging/containers/smoke.sh'
-      - 'resources/assets/**'
-      - 'resources/sql/**'
-      - 'resources/tls/**'
-      - 'rust/Cargo.lock'
-      - 'rust/Cargo.toml'
-      - 'rust/src/**'
   workflow_dispatch:
 
 permissions:
@@ -43,7 +28,7 @@ concurrency:
 jobs:
   build:
     name: Build Rust image (linux/${{ matrix.arch }})
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:

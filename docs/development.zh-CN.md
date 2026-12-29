@@ -358,7 +358,11 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 | GHCR Python 和 Rust 镜像 | Linux Python 与 Rust CI，以及 amd64 和 arm64 原生镜像冒烟测试 |
 | macOS Apple Silicon DMG | macOS Python 实现测试和两个 Rust/Python 混合端到端测试组合（含 Rust 单测），以及 DMG 构建和验证 |
 
-面向 `master` 的 PR 必须通过 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate**、**Homebrew CI Gate** 和 **CodeQL**。四个 Gate 根据[完整变更列表](../.github/ci/required.py)逐项核对结果。选中的任务必须成功，其余任务必须跳过。仅改 Python 测试会运行 Python 单测和 macOS 验证，跳过 Linux 端到端测试、DMG 和镜像构建。仅改 Homebrew 公式模板只需运行离线测试，修改 DMG 验证脚本还要运行原生验证。涉及多个路径时取并集。用 `python3 -m unittest discover -s .github/ci` 验证选择规则和依赖关系。
+在 `master` 的仓库规则中，将 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate**、**Homebrew CI Gate** 和 **Packaging CI Gate** 设为必需状态检查。新 Gate 首次成功运行后再加入规则，避免尚未提供该检查的 PR 一直等待。CodeQL 单独使用 **Require code scanning results** 规则，普通告警阈值为 Error，安全告警阈值为 High 及以上。
+
+[Packaging CI](../.github/workflows/packaging-ci.yml) 统一处理 PR 的 Linux 独立包、Python 和 Rust 容器镜像、PyPI 构建和 crates.io 发布预检。Linux 独立包和镜像均在两种架构上验证。PR 不发布制品。打包工作流原有的推送和手动触发入口保持独立。
+
+五个 Gate 根据[完整变更列表](../.github/ci/required.py)逐项核对结果。选中的任务必须成功，其余任务必须跳过。仅改 Python 测试会运行 Python 单测和 macOS 验证，跳过 Linux 端到端测试、DMG 和镜像构建。仅改 Homebrew 公式模板只需运行离线测试，修改 DMG 验证脚本还要运行原生验证。涉及多个路径时取并集。用 `python3 -m unittest discover -s .github/ci` 验证选择规则和依赖关系。
 
 push 工作流保留路径过滤，发布检查独立于 PR 的测试选择。检查失败仅阻止依赖该检查的发布渠道；macOS 排队或测试失败不会阻止 Linux 安装包和软件包仓库的发布。若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。发布工作流按标签对应的源码运行，master 上的修改不会追溯改变已有标签的工作流。
 
@@ -387,7 +391,7 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 
 发布事件中的 macOS 兼容性测试、DMG 构建和稳定版 Homebrew 验证固定使用带有 `self-hosted`、`macOS`、`ARM64` 及可选 `MACOS_RUNNER_LABEL` 标签的自建机器。没有空闲机器时会排队。发布任务不受普通 CI 的 `MACOS_RUNNER_MODE` 影响。上传 DMG 的写权限只授予 Ubuntu 上传任务。请在隔离的 Mac 上安装 GitHub CLI，并为 [Homebrew 验证](../packaging/homebrew/README.zh-CN.md) 保留干净环境。
 
-统一的 CodeQL 工作流在托管 Ubuntu 上扫描 Actions、JavaScript/TypeScript、Python 和 Rust；Swift（autobuild）始终使用 GitHub 托管的 macos-15 和 Xcode 26.3，不受自建 runner 调度模式影响。即使 Swift 源代码未改变，所有 PR 也会扫描 Swift。原有 required Gate 均不变。CodeQL 的 Swift 跟踪提取不支持 Xcode/macOS 27 或 Swift 6.4，因此固定托管镜像及任务内的 DEVELOPER_DIR 到兼容工具链。合并工作流后，应先在 master 验证新的 Swift 扫描结果，再移除 GitHub 中旧工作流的过期扫描配置；不得移除现有 required 检查。
+统一的 CodeQL 工作流在托管 Ubuntu 上扫描 Actions、JavaScript/TypeScript、Python 和 Rust；Swift（autobuild）始终使用 GitHub 托管的 macos-15 和 Xcode 26.3，不受自建 runner 调度模式影响。即使 Swift 源代码未改变，所有 PR 也会扫描 Swift。CodeQL 的 Swift 跟踪提取不支持 Xcode/macOS 27 或 Swift 6.4，因此固定托管镜像及任务内的 DEVELOPER_DIR 到兼容工具链。合并工作流后，应先在 master 验证新的 Swift 扫描结果，再移除 GitHub 中旧工作流的过期扫描配置；不得移除现有 required 检查。
 
 自建 CI 会复用已有的 Rust stable 工具链及 rustfmt。若缺少 rustup，则使用已安装的 Homebrew rustup keg 或安装该公式，并在需要时安装 stable 和 rustfmt。工作流显式选择工具链，不解除独立 Homebrew Rust 的链接，也不修改用户默认工具链。测试和打包均要求原生 arm64。
 

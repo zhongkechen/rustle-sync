@@ -21,6 +21,10 @@ RS_TESTS = RUST | VERSIONS | {"rust/tests/**", "resources/**"}
 PEERS = RUST | PYTHON | VERSIONS | RESOURCES | {"e2e/**"}
 ROUTING = {".github/ci/macos_runner.py"}
 DMG = RUST | RESOURCES | {"LICENSE", "packaging/macos/**", ".github/ci/prepare_macos_rust.sh"}
+CONTAINER = RESOURCES | {
+    ".dockerignore", "packaging/containers/smoke.sh",
+    ".github/actions/build-container/**", ".github/actions/publish-container/**",
+}
 
 JOBS = {
     "python-ci": {
@@ -48,6 +52,27 @@ JOBS = {
         "verify-dmg": ROUTING | {
             "packaging/homebrew/verify_dmg.sh", "packaging/homebrew/test_verify_dmg.sh",
             ".github/workflows/macos-ci.yml",
+        },
+    },
+    "packaging-ci": {
+        "linux-release": RUST | RESOURCES | {
+            "LICENSE", "packaging/linux/**", ".github/actions/package-linux/**",
+            ".github/workflows/linux-release.yml",
+        },
+        "container-python": CONTAINER | PYTHON | {
+            "packaging/containers/python.Dockerfile", ".github/workflows/container-python.yml",
+        },
+        "container-rust": CONTAINER | {
+            "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock",
+            "packaging/containers/rust.Dockerfile", ".github/workflows/container-rust.yml",
+        },
+        "pypi": VERSIONS | {
+            "python/README.md", "python/LICENSE", ".github/actions/build-python-dist/**",
+            ".github/workflows/pypi.yml",
+        },
+        "crates-io": VERSIONS | {
+            "rust/Cargo.lock", "rust/README.md", "rust/LICENSE", ".github/actions/verify-crate/**",
+            ".github/workflows/crates-io.yml",
         },
     },
 }

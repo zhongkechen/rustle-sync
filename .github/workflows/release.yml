@@ -319,11 +319,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check source versions
-        run: python3 packaging/check_release_version.py
-      - name: Verify the crate without publishing
-        working-directory: rust
-        run: cargo +stable publish --locked --registry crates-io --dry-run
+      - uses: ./.github/actions/verify-crate
 
   crates-publish:
     name: Publish to crates.io
@@ -357,27 +353,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-
-      - name: Check source versions
-        run: python packaging/check_release_version.py
-
-      - name: Build and check distributions
-        working-directory: python
-        run: |
-          python -m pip install build twine
-          python -m build
-          python -m twine check --strict dist/*
-
-      - name: Save distributions
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: python-distributions
-          path: python/dist/
-          if-no-files-found: error
+      - uses: ./.github/actions/build-python-dist
 
   pypi-publish:
     name: Publish to PyPI

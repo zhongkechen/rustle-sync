@@ -1,26 +1,14 @@
 name: Publish to crates.io
 
 on:
-  pull_request:
-    branches: [master]
-    paths:
-      - '.github/workflows/crates-io.yml'
-      - '.github/workflows/release.yml'
-      - 'packaging/check_release_version.py'
-      - 'python/pyproject.toml'
-      - 'python/rustle_sync/__init__.py'
-      - 'rust/Cargo.lock'
-      - 'rust/Cargo.toml'
-      - 'rust/LICENSE'
-      - 'rust/README.md'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: crates-io-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: crates-io-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   crate-linux-release-checks:
@@ -59,9 +47,6 @@ jobs:
 
   verify:
     name: Verify crate without publishing
-    if: >-
-      ${{ !cancelled() &&
-          (github.event_name != 'workflow_dispatch' || needs.crate-linux-release-checks.result == 'success') }}
     needs: crate-linux-release-checks
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -71,8 +56,4 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check source versions
-        run: python3 packaging/check_release_version.py
-      - name: Verify the crate without publishing
-        working-directory: rust
-        run: cargo +stable publish --locked --registry crates-io --dry-run
+      - uses: ./.github/actions/verify-crate

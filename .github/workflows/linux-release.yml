@@ -18,31 +18,14 @@ on:
       - 'rust/assets'
       - 'rust/build.rs'
       - 'rust/src/**'
-  pull_request:
-    branches: [master]
-    paths:
-      - '.github/actions/package-linux/**'
-      - '.github/workflows/linux-release.yml'
-      - '.github/workflows/release.yml'
-      - 'LICENSE'
-      - 'packaging/linux/**'
-      - 'resources/assets/**'
-      - 'resources/sql/**'
-      - 'resources/tls/**'
-      - 'rust/.cargo/**'
-      - 'rust/Cargo.lock'
-      - 'rust/Cargo.toml'
-      - 'rust/assets'
-      - 'rust/build.rs'
-      - 'rust/src/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: linux-release-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: linux-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:

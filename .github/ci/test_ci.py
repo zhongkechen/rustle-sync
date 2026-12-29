@@ -17,7 +17,7 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 
 class RequiredChecks(unittest.TestCase):
     def test_required_workflows_accept_homebrew_only_and_docs_only_prs(self):
-        for name in ("rust-ci", "python-ci", "macos-ci", "homebrew", "codeql"):
+        for name in (*JOBS, "codeql"):
             with self.subTest(workflow=name):
                 text = (WORKFLOWS / f"{name}.yml").read_text()
                 trigger = text.split("\n  pull_request:\n", 1)[1].splitlines()
@@ -32,6 +32,7 @@ class RequiredChecks(unittest.TestCase):
             ("python-ci", "Python", "python-tests, compatibility"),
             ("macos-ci", "macOS", "verify, dmg"),
             ("homebrew", "Homebrew", "offline, verify-dmg"),
+            ("packaging-ci", "Packaging", "linux-release, container-python, container-rust, pypi, crates-io"),
         ):
             with self.subTest(workflow=workflow):
                 text = (WORKFLOWS / f"{workflow}.yml").read_text()
@@ -48,20 +49,22 @@ class RequiredChecks(unittest.TestCase):
         for path, expected in (
             ("README.md", set()),
             ("docs/image.png", set()),
-            ("packaging/containers/python.Dockerfile", set()),
-            (".github/workflows/linux-release.yml", set()),
+            ("packaging/containers/python.Dockerfile", {"container-python"}),
+            (".github/workflows/linux-release.yml", {"linux-release"}),
             (".github/workflows/homebrew.yml", {"offline", "verify-dmg"}),
             ("packaging/homebrew/verify_dmg.sh", {"offline", "verify-dmg"}),
             ("packaging/homebrew/prepare_tap.py", {"offline"}),
             ("packaging/homebrew/README.md", set()),
             ("packaging/macos/build-dmg.sh", {"dmg"}),
             (".github/workflows/macos-ci.yml", {"verify", "dmg", "offline", "verify-dmg"}),
-            ("rust/src/lib.rs", {"unit-tests", "rust-e2e", "verify", "dmg"}),
+            ("rust/src/lib.rs", {"unit-tests", "rust-e2e", "verify", "dmg", "container-rust", "linux-release"}),
             ("python/tests/new\nfile.py", {"python-tests", "verify"}),
             ("rust/tests/example.rs", {"unit-tests", "verify"}),
-            ("python/rustle_sync/client.py", {"python-tests", "compatibility", "rust-e2e", "verify"}),
+            ("python/rustle_sync/client.py", {"python-tests", "compatibility", "rust-e2e", "verify",
+                                              "container-python"}),
             ("resources/assets/app.js", {"python-tests", "compatibility", "unit-tests",
-                                         "rust-e2e", "verify", "dmg"}),
+                                         "rust-e2e", "verify", "dmg", "linux-release",
+                                         "container-python", "container-rust"}),
             ("resources/test-vectors/example.json", {"python-tests", "unit-tests", "verify"}),
             ("e2e/tests/test_runner.py", {"python-tests", "verify"}),
             ("e2e/linux_root_identity.sh", {"rust-e2e"}),
@@ -115,14 +118,61 @@ class RequiredChecks(unittest.TestCase):
             self.assertNotIn("id-token: write", text)
             self.assertNotIn("CRATES_IO_TOKEN", text)
 
-    def test_packaging_filters_and_image_names(self):
-        for name in ("container-python", "container-rust", "linux-release", "pypi"):
+    def test_packaging_pr_owns_checks_without_publishing(self):
+        pr = (WORKFLOWS / "packaging-ci.yml").read_text()
+        release = (WORKFLOWS / "release.yml").read_text()
+        for forbidden in ("  push:", "  workflow_dispatch:", ": write", "secrets.", "publish-container"):
+            self.assertNotIn(forbidden, pr)
+        for name, action in (
+            ("container-python", "build-container"), ("container-rust", "build-container"),
+            ("linux-release", "package-linux"), ("pypi", "build-python-dist"), ("crates-io", "verify-crate"),
+        ):
             text = (WORKFLOWS / f"{name}.yml").read_text()
-            push, pr = text.split("  push:\n")[1].split("  workflow_dispatch:")[0].split("  pull_request:\n")
-            self.assertEqual(push, pr)
-            self.assertIn(f"'.github/workflows/{name}.yml'", push)
-            for path in ("python/tests/new.py", "rust/tests/foo.rs", "resources/test-vectors/file.json"):
-                self.assertFalse(any(fnmatchcase(path, item) for item in re.findall(r"      - '(.+)'", push)))
+            self.assertNotIn("  pull_request:", text)
+            self.assertIn("  workflow_dispatch:", text)
+            job = pr.split(f"\n  {name}:\n", 1)[1].split("\n\n", 1)[0]
+            for source in (job, text, release):
+                self.assertIn(f"      - uses: ./.github/actions/{action}", source.splitlines())
+            if name.startswith("container-"):
+                self.assertIn(f"implementation: {name.split('-')[1]}", job)
+                self.assertEqual(re.findall(r"- arch: (\w+)", job), ["amd64", "arm64"])
+            if name == "linux-release":
+                self.assertEqual(re.findall(r"arch: (\w+)}", job), ["x86_64", "aarch64"])
+            if name == "crates-io":
+                self.assertNotIn("  push:", text)
+                continue
+            push = text.split("  push:\n")[1].split("  workflow_dispatch:")[0]
+            patterns = set(re.findall(r"      - '(.+)'", push))
+            self.assertEqual(patterns - {".github/workflows/release.yml"}, JOBS["packaging-ci"][name])
+
+    def test_packaging_selection_and_gate(self):
+        jobs = JOBS["packaging-ci"]
+        for paths, expected in (
+            (["docs/guide.md", "python/tests/new.py", "rust/tests/foo.rs", "resources/test-vectors/a.json"], set()),
+            (["packaging/linux/README.md"], {"linux-release"}),
+            (["packaging/containers/smoke.sh"], {"container-python", "container-rust"}),
+            (["rust/Cargo.lock"], {"crates-io", "container-rust", "linux-release"}),
+            (["python/pyproject.toml"], {"crates-io", "pypi", "container-python"}),
+            (["packaging/check_release_version.py"], {"crates-io", "pypi"}),
+            ([".github/actions/build-python-dist/action.yml", "rust/README.md"], {"pypi", "crates-io"}),
+            ([".github/actions/verify-crate/action.yml"], {"crates-io"}),
+            ([".github/workflows/packaging-ci.yml"], set(jobs)),
+        ):
+            with self.subTest(paths=paths):
+                selected = select_jobs(paths)["packaging-ci"]
+                self.assertEqual(set(selected), expected)
+                needs = {job: {"result": "success" if job in expected else "skipped"} for job in jobs}
+                needs["changes"] = {"result": "success", "outputs": {"selected": json.dumps(selected)}}
+                check_gate("packaging-ci", needs)
+                for job in jobs:
+                    for result in ("success", "skipped", "failure", "cancelled"):
+                        if result != needs[job]["result"]:
+                            with self.assertRaises(SystemExit):
+                                check_gate("packaging-ci", {**needs, job: {"result": result}})
+                    with self.assertRaises(SystemExit):
+                        check_gate("packaging-ci", {k: v for k, v in needs.items() if k != job})
+
+    def test_image_names(self):
         actions = WORKFLOWS.parent / "actions"
         self.assertIn("name: image-${{ inputs.implementation }}-${{ inputs.arch }}",
                       (actions / "build-container/action.yml").read_text())
