@@ -2,8 +2,9 @@
 
 [English](README.md) | 简体中文
 
-项目计划采用 `zhongkechen/homebrew-tap`（#93、#94），本仓库不直接发布该
-tap。仅接受已发布的 **稳定版** `vX.Y.Z`；Alpha、Beta、RC 仍使用
+[项目 tap](https://github.com/zhongkechen/homebrew-tap) 已创建，两个安装文件通过评审
+并合并后即可安装（#93、#94）。仅接受已发布的 **稳定版** `vX.Y.Z`。
+Alpha、Beta、RC 仍使用
 [README 中的直接安装渠道](../../README.zh-CN.md#安装)。项目 tap 接受现有的 ad-hoc 签名应用，
 Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包的发布前提。
 本 tap 不是 Homebrew 官方 cask 仓库。不得关闭 Gatekeeper、自动移除隔离属性
@@ -28,14 +29,23 @@ Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包
 Developer ID）、应用标识、版本、架构、最低系统版本和内置 CLI 版本；macOS 和 Linux
 执行样式检查、在线审计及 formula 构建和测试。Cask 审计只排除官方 tap 的
 Gatekeeper 签名审计（`--except=signing`），仍强制校验应用代码签名。
-macOS 任务同时安装两个软件包，校验安装后的应用代码签名及独立 CLI，
-再卸载 cask 检查独立 CLI；不会启动带隔离属性的应用代码或修改 Gatekeeper 设置。
-所有检查期间不修改 tap。
 
-创建并初始化公开 tap 后，在本仓库配置 `homebrew-tap` environment（建议要求
-维护者审批），设置只允许该 tap 的 contents 与 pull-request 写入权限的
-细粒度 `HOMEBREW_TAP_TOKEN` secret。不应设置可访问无关仓库的令牌。发布
-触发的工作流不会使用该 secret。
+工作流仅在 GitHub 托管的临时运行器上执行服务验收。首次安装后检查状态目录
+和默认配置，再使用需要认证的回环接口和关闭发现功能的临时共享。若有可用的
+launchd 或 systemd 用户服务管理器，则确认安装不会自动注册服务，启动后
+验证重启会更换进程 PID，停止后验证服务已注销且监听端口已关闭。若无可用的
+用户服务管理器，任务会发出警告并直接运行已安装的守护进程，此时仍需人工
+验证 `brew services`。
+
+两种情况下都会卸载并重新编译安装 formula，检查命令行程序版本、设备身份、
+修改过的配置、共享注册和文件内容。macOS 在此期间保留 cask，安装和重装
+cask 时都验证应用签名、版本及两个可执行文件，每次卸载后都检查独立 CLI。
+工作流不会启动带隔离属性的应用代码或修改 Gatekeeper 设置。所有检查期间
+均不修改 tap。
+
+从本仓库 `master` 分支提出更新时，使用要求维护者审批的 `homebrew-tap`
+环境。细粒度密钥 `HOMEBREW_TAP_TOKEN` 应仅授权该 tap 的 Contents 和
+Pull requests 读写权限。发布触发的工作流不会使用该密钥。
 
 需要提出更新时，维护者从 `master` 手动运行 **Prepare stable Homebrew tap update**，
 填入已发布的稳定版本标签并选择 `propose=true`。工作流重新验证，随后在已有 tap
@@ -61,7 +71,7 @@ macOS。请将示例替换为已发布的实际稳定版本。
 
 ## 真实平台剩余验收
 
-tap 已创建且符合条件的稳定版发布后，使用新账号和临时状态数据进行测试，
+tap 收录符合条件的稳定版后，使用新账号和临时状态数据进行测试，
 macOS 保持正常安全保护：
 
 - 执行 `brew style` 与 `brew audit --cask --online --except=signing`，在 Apple Silicon
