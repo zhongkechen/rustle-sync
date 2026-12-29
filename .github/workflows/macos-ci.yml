@@ -78,6 +78,10 @@ jobs:
         run: bash .github/ci/prepare_macos_python.sh
       - name: Check source versions
         run: python packaging/check_release_version.py
+      - name: Prepare Rust stable toolchain on self-hosted macOS
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/ci/prepare_macos_rust.sh
       - name: Configure OpenSSL on macOS
         shell: bash
         run: |
@@ -111,9 +115,9 @@ jobs:
       - name: Run Rust implementation tests and build CLI
         working-directory: rust
         run: |
-          cargo +stable fmt --check
-          cargo +stable test --locked
-          cargo +stable build --locked
+          rustup run stable cargo fmt --check
+          rustup run stable cargo test --locked
+          rustup run stable cargo build --locked
       - name: Prepare Python wheel environment and browser prerequisites
         shell: bash
         run: |
@@ -181,6 +185,10 @@ jobs:
               fi
             done
           fi
+      - name: Prepare Rust stable toolchain on self-hosted macOS
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/ci/prepare_macos_rust.sh
       - name: Ensure OpenSSL 3 static libraries are installed
         shell: bash
         run: |
