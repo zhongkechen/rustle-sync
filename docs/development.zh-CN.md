@@ -361,7 +361,7 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 在 `master` 的仓库规则中，将 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate** 和 **Packaging CI Gate** 设为必需状态检查。新 Gate 首次成功运行后再加入规则，避免尚未提供该检查的 PR 一直等待，待 **Packaging CI Gate** 生效后移除已退役的 **Homebrew CI Gate**。CodeQL 单独使用 **Require code scanning results** 规则，普通告警阈值为 Error，安全告警阈值为 High 及以上。
 
-[Packaging CI](../.github/workflows/packaging-ci.yml) 统一处理 PR 打包门禁、`master` 推送后的非容器打包回归检查（Linux 独立包、PyPI 构建、crates.io 发布预检和 Homebrew 离线检查）以及全部六项打包任务的手动只读预检。Linux 独立包和镜像均在两种架构上验证，且 `Packaging CI` 绝不发布任何制品。`master` 推送时会跳过其中的容器构建任务，避免与负责构建并发布滚动 `master` GHCR 镜像的 [container-python.yml](../.github/workflows/container-python.yml) 和 [container-rust.yml](../.github/workflows/container-rust.yml) 重复构建。
+[Packaging CI](../.github/workflows/packaging-ci.yml) 统一处理 PR 打包门禁、`master` 推送后的打包检查（含滚动 `master` Python/Rust GHCR 镜像发布）以及全部六项打包任务（Linux 独立包、Python 和 Rust 容器镜像、PyPI 构建、crates.io 发布预检和 Homebrew 离线检查）的手动只读预检。Linux 独立包和镜像均在两种架构上验证。PR 和手动运行绝不发布任何制品；只有 `master` 推送后的容器发布任务拥有 `packages: write` 权限。
 
 四个 Gate 根据[完整变更列表](../.github/ci/required.py)逐项核对结果。选中的任务必须成功，其余任务必须跳过。仅改 Python 测试会运行 Python 单测和 macOS 验证，跳过 Linux 端到端测试、DMG 和镜像构建。仅改 Homebrew 公式模板只需在 Packaging CI 运行离线测试，修改 DMG 验证脚本还会在 macOS CI 运行原生验证。涉及多个路径时取并集。用 `python3 -m unittest discover -s .github/ci` 验证选择规则和依赖关系。
 
@@ -385,7 +385,7 @@ python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
-进行只读打包预检或手动获取 Linux 独立构建产物时，在 **Actions → Packaging CI → Run workflow** 选择目标分支（构建并检查 Linux 独立包、不推送的容器镜像、Python 分发包及 Twine 严格检查、`cargo publish --locked --registry crates-io --dry-run` 和 Homebrew 离线测试，绝不发布）。普通推送不会发包。修改发布工作流或版本元数据的 PR 也会按路径运行对应打包检查且不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。确认 PyPI Trusted Publisher 与实际上传工作流 `release.yml` 一致。注意容器工作流在 master 手动运行并非打包预检，仍会发布 master 镜像。
+进行只读打包预检或手动获取 Linux 独立构建产物时，在 **Actions → Packaging CI → Run workflow** 选择目标分支（构建并检查 Linux 独立包、不推送的容器镜像、Python 分发包及 Twine 严格检查、`cargo publish --locked --registry crates-io --dry-run` 和 Homebrew 离线测试，绝不发布）。普通推送不会发布 PyPI 或 crates.io 包；改动容器输入的 `master` 推送会更新滚动 `master` GHCR 镜像。修改发布工作流或版本元数据的 PR 也会按路径运行对应打包检查且不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。确认 PyPI Trusted Publisher 与实际上传工作流 `release.yml` 一致。
 
 ## macOS runner 调度
 

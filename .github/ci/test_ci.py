@@ -50,7 +50,7 @@ class RequiredChecks(unittest.TestCase):
             ("README.md", set()),
             ("docs/image.png", set()),
             ("packaging/containers/python.Dockerfile", {"container-python"}),
-            (".github/workflows/container-rust.yml", {"container-rust"}),
+            ("packaging/containers/rust.Dockerfile", {"container-rust"}),
             (".github/actions/package-linux/action.yml", {"linux-release"}),
             ("packaging/homebrew/verify_dmg.sh", {"homebrew-offline", "verify-dmg"}),
             ("packaging/homebrew/prepare_tap.py", {"homebrew-offline"}),
@@ -79,7 +79,7 @@ class RequiredChecks(unittest.TestCase):
             self.assertEqual(select_jobs([path]), {k: list(v) for k, v in JOBS.items()})
 
     def test_push_filters_cover_job_inputs(self):
-        for name in ("rust-ci", "python-ci", "macos-ci"):
+        for name in JOBS:
             text = (WORKFLOWS / f"{name}.yml").read_text()
             push = text.split("  push:\n")[1].split("  pull_request:")[0]
             patterns = re.findall(r"      - '(.+)'", push)
@@ -87,11 +87,14 @@ class RequiredChecks(unittest.TestCase):
                 ".github/ci/required.py", f".github/workflows/{name}.yml", ".github/workflows/release.yml",
             }:
                 self.assertTrue(any(fnmatchcase(path, item) for item in patterns), (name, path))
-        for retired in ("homebrew.yml", "linux-release.yml", "pypi.yml", "crates-io.yml"):
+        for retired in (
+            "homebrew.yml", "linux-release.yml", "pypi.yml", "crates-io.yml",
+            "container-python.yml", "container-rust.yml",
+        ):
             self.assertFalse((WORKFLOWS / retired).exists())
 
     def test_flat_workflows_and_release_dependencies(self):
-        for workflow in (*JOBS, "container-rust", "container-python", "release"):
+        for workflow in (*JOBS, "release"):
             text = (WORKFLOWS / f"{workflow}.yml").read_text()
             self.assertNotIn("workflow_call:", text)
             self.assertNotIn("uses: ./.github/workflows/", text)
@@ -118,21 +121,13 @@ class RequiredChecks(unittest.TestCase):
         release = (WORKFLOWS / "release.yml").read_text()
         self.assertIn("  push:", pr)
         self.assertIn("  workflow_dispatch:", pr)
+        self.assertIn("\npermissions:\n  contents: read\n", pr)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", pr)
-        for forbidden in (": write", "secrets.", "publish-container"):
-            self.assertNotIn(forbidden, pr)
-        pr_push = pr.split("  push:\n")[1].split("  pull_request:")[0]
-        pr_patterns = set(re.findall(r"      - '(.+)'", pr_push))
-        expected_push = set.union(*(
-            JOBS["packaging-ci"][name]
-            for name in ("linux-release", "pypi", "crates-io", "homebrew-offline")
-        )) | {
-            ".github/ci/required.py", ".github/workflows/packaging-ci.yml",
-            ".github/workflows/release.yml",
-        }
-        self.assertEqual(pr_patterns, expected_push)
-        for container_only in ("packaging/containers/python.Dockerfile", ".github/workflows/container-rust.yml"):
-            self.assertFalse(any(fnmatchcase(container_only, item) for item in pr_patterns))
+        self.assertNotIn("secrets.", pr)
+        for job_name in ("changes", *JOBS["packaging-ci"], "gate"):
+            section = pr.split(f"\n  {job_name}:\n", 1)[1].split("\n\n  ", 1)[0]
+            self.assertNotIn(": write", section)
+            self.assertNotIn("publish-container", section)
         for name, action in (
             ("container-python", "build-container"), ("container-rust", "build-container"),
             ("linux-release", "package-linux"), ("pypi", "build-python-dist"),
@@ -145,19 +140,15 @@ class RequiredChecks(unittest.TestCase):
                 self.assertEqual(re.findall(r"arch: (\w+)}", job), ["x86_64", "aarch64"])
             if not name.startswith("container-"):
                 continue
-            self.assertIn(
-                f"if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), '{name}')",
-                job,
-            )
-            text = (WORKFLOWS / f"{name}.yml").read_text()
-            self.assertNotIn("  pull_request:", text)
-            self.assertIn("  workflow_dispatch:", text)
-            self.assertIn(f"      - uses: ./.github/actions/{action}", text.splitlines())
-            self.assertIn(f"implementation: {name.split('-')[1]}", job)
+            impl = name.split("-")[1]
+            self.assertIn(f"implementation: {impl}", job)
             self.assertEqual(re.findall(r"- arch: (\w+)", job), ["amd64", "arm64"])
-            push = text.split("  push:\n")[1].split("  workflow_dispatch:")[0]
-            patterns = set(re.findall(r"      - '(.+)'", push))
-            self.assertEqual(patterns - {".github/workflows/release.yml"}, JOBS["packaging-ci"][name])
+            publish = pr.split(f"\n  {name}-publish:\n", 1)[1].split("\n\n", 1)[0]
+            self.assertIn(f"    needs: {name}\n", publish)
+            self.assertIn("    if: github.event_name == 'push' && github.ref == 'refs/heads/master'\n", publish)
+            self.assertIn("      packages: write\n", publish)
+            self.assertIn("      - uses: ./.github/actions/publish-container", publish.splitlines())
+            self.assertIn(f"          implementation: {impl}", publish.splitlines())
 
     def test_packaging_selection_and_gate(self):
         jobs = JOBS["packaging-ci"]
