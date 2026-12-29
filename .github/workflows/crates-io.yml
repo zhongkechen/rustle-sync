@@ -48,7 +48,10 @@ jobs:
         run: cargo +stable publish --locked --registry crates-io --dry-run
 
   publish:
-    if: github.event_name == 'release'
+    if: >-
+      ${{ !cancelled() &&
+          github.event_name == 'release' &&
+          needs.verify.result == 'success' }}
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15
