@@ -45,7 +45,7 @@ jobs:
 
   select-runner:
     needs: changes
-    if: needs.changes.outputs.required == 'true' && !inputs.dmg_only
+    if: needs.changes.outputs.required == 'true'
     uses: ./.github/workflows/macos-runner.yml
     with:
       allow_self_hosted: ${{ github.event_name != 'release' }}
@@ -53,7 +53,7 @@ jobs:
       MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
 
   # Run Python unit tests, Rust unit tests, and both mixed E2E pairs on one
-  # native arm64 runner. The independent DMG build stays on GitHub-hosted.
+  # native arm64 runner. Auto mode keeps the independent DMG on GitHub-hosted.
   verify:
     needs: [changes, select-runner]
     if: needs.changes.outputs.required == 'true' && !inputs.dmg_only
@@ -70,13 +70,12 @@ jobs:
           sw_vers
           test "$(uname -m)" = arm64
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.environment == 'github-hosted'
         with:
           python-version: '3.13'
       - name: Create an isolated Python test environment
         shell: bash
-        run: |
-          python -m venv "$RUNNER_TEMP/rustle-test"
-          printf '%s/bin\n' "$RUNNER_TEMP/rustle-test" >> "$GITHUB_PATH"
+        run: bash .github/ci/prepare_macos_python.sh
       - name: Check source versions
         run: python packaging/check_release_version.py
       - name: Configure OpenSSL on macOS
@@ -159,16 +158,29 @@ jobs:
           done
 
   dmg:
-    needs: changes
+    needs: [changes, select-runner]
     if: needs.changes.outputs.required == 'true'
     name: Build Apple Silicon DMG (arm64)
-    runs-on: macos-15
+    # Explicit self-hosted mode also covers CI packaging when hosted capacity
+    # is unavailable. The selector enforces owner-only and release restrictions.
+    runs-on: ${{ fromJSON(vars.MACOS_RUNNER_MODE == 'self-hosted' && needs.select-runner.outputs.labels || '"macos-15"') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify native Apple Silicon packaging environment
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            for directory in /opt/homebrew/bin /opt/homebrew/sbin "$HOME/.cargo/bin"; do
+              if [[ -d "$directory" ]]; then
+                printf '%s\n' "$directory" >> "$GITHUB_PATH"
+              fi
+            done
+          fi
       - name: Ensure OpenSSL 3 static libraries are installed
         shell: bash
         run: |
@@ -180,7 +192,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-          key: macos-ci-dmg
+          key: macos-ci-dmg-${{ runner.environment }}
       - name: Build and verify Apple Silicon DMG
         shell: bash
         run: bash packaging/macos/build-dmg.sh --output-dir "$RUNNER_TEMP/dmg-out"

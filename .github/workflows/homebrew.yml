@@ -53,8 +53,9 @@ jobs:
     if: needs.changes.outputs.required == 'true' && github.event_name == 'pull_request'
     uses: ./.github/workflows/macos-runner.yml
     with:
-      # Prioritize the longer core E2E job when both suites are selected.
-      allow_self_hosted: ${{ needs.changes.outputs.macos_required == 'false' }}
+      # In auto mode prioritize the longer core E2E job when both suites are selected.
+      # Explicit self-hosted mode allows the native fixture to queue as well.
+      allow_self_hosted: ${{ vars.MACOS_RUNNER_MODE == 'self-hosted' || needs.changes.outputs.macos_required == 'false' }}
     secrets:
       MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
 
@@ -77,7 +78,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: offline
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -131,20 +132,43 @@ jobs:
           version="${RELEASE_TAG#v}"
           appdir="$RUNNER_TEMP/homebrew-apps"
           mkdir "$appdir"
-          brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
           app="$appdir/Rustle Sync.app"
-          cli="$(brew --prefix rustle-ci/packaging/rustle-sync-cli)/bin/rustle-sync"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
-          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
-          # The downloaded bundled CLI was exercised before installation.
-          # Do not launch quarantined app code or change Gatekeeper policy in CI.
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
-          [[ -x "$app/Contents/MacOS/rustle-sync" ]]
-          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
-          brew uninstall --cask rustle-ci/packaging/rustle-sync
-          [[ ! -e "$app" ]]
-          [[ "$("$cli" --version)" == "rustle-sync $version" ]]
+          cli="$(brew --prefix)/bin/rustle-sync"
+          verify_cli() {
+            local actual
+            actual="$("$cli" --version)"
+            if [[ "$actual" != "rustle-sync $version" ]]; then
+              echo "::error::Unexpected standalone CLI version: $actual"
+              exit 1
+            fi
+          }
+          verify_app() {
+            # Never launch quarantined app code or change Gatekeeper policy.
+            local actual
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/RustleSync"
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/rustle-sync"
+            actual="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+            if [[ "$actual" != "$version" || ! -x "$app/Contents/MacOS/RustleSync" || ! -x "$app/Contents/MacOS/rustle-sync" ]]; then
+              echo "::error::Expected an executable Rustle Sync app and bundled CLI for $version"
+              exit 1
+            fi
+          }
+          for pass in install reinstall; do
+            brew install --cask --appdir="$appdir" rustle-ci/packaging/rustle-sync
+            verify_app
+            verify_cli
+            if [[ "$pass" == install ]]; then
+              python3 packaging/homebrew/verify_formula_lifecycle.py
+              verify_app
+            fi
+            brew uninstall --cask rustle-ci/packaging/rustle-sync
+            if [[ -e "$app" || -L "$app" ]]; then
+              echo "::error::Cask uninstall left the app in place"
+              exit 1
+            fi
+            verify_cli
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-homebrew-update
@@ -155,10 +179,13 @@ jobs:
   linux:
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stable-homebrew-update
@@ -176,6 +203,7 @@ jobs:
           brew audit --formula --online rustle-ci/packaging/rustle-sync-cli
           brew install --formula --build-from-source rustle-ci/packaging/rustle-sync-cli
           brew test rustle-ci/packaging/rustle-sync-cli
+          python3 packaging/homebrew/verify_formula_lifecycle.py
 
   propose:
     # Release-driven runs are read-only. A maintainer can later dispatch this

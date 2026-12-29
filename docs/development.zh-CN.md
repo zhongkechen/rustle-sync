@@ -141,7 +141,7 @@ python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$ada
 python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
-加上 `--jobs 2` 可同时运行最多两个用例。Linux 和 macOS CI 都在现有 E2E 作业内使用这个设置。默认值为 `--jobs 1`，即串行执行。每个工作进程使用独立的 Python 解释器，进入一次各自的适配器上下文，空闲时领取下一个用例。各进程协调分配动态端口。适配器需要固定 LAN 端口或其他独占资源时，请使用 `--jobs 1`。父进程按 `--list` 的顺序写出一份报告。工作进程异常退出、结果缺失、用例跳过或失败都会使命令失败。
+加上 `--jobs 2` 可同时运行最多两个用例。Linux 和 macOS CI 都在现有 E2E 作业内使用这个设置。默认值为 `--jobs 1`，即串行执行。每个工作进程使用独立的 Python 解释器，进入一次各自的适配器上下文，空闲时领取下一个用例。各进程协调分配动态端口，使用常规临时客户端端口范围以外的显式监听端口，并同时探测 TCP 和 UDP。适配器需要固定 LAN 端口或其他独占资源时，请使用 `--jobs 1`。父进程按 `--list` 的顺序写出一份报告。工作进程异常退出、结果缺失、用例跳过或失败都会使命令失败。
 
 使用 `-v` 或 `--verbose` 可在标准错误中查看用例起止、节点启停和等待进度。并行运行时，跟踪日志会标明工作进程名。耗时从当前用例开始计算。单个用例每运行 90 秒就会打印一次 Python 线程栈，测试继续执行。
 
@@ -381,10 +381,10 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 
 ## 可选的 macOS 混合 runner
 
-原生 macOS E2E 可在隔离的 Apple Silicon 自建 runner 上运行，独立的 DMG 构建继续使用 GitHub 托管 macOS。仅修改 Homebrew 的 PR 可将原生 DMG fixture 验证分配给同一自建 runner；若两个套件同时被选中，Homebrew 仍使用托管机器，优先让较长的 E2E 使用自建机器。Swift CodeQL、公开发布构建和发布兼容性验证仍使用 GitHub 托管 runner。原有 required Gate 均不变。
+原生 macOS E2E 可在隔离的 Apple Silicon 自建 runner 上运行，自动模式下独立的 DMG 构建继续使用 GitHub 托管 macOS。显式 self-hosted 模式也会将仓库所有者发起的 CI DMG 构建分配给隔离 runner；E2E 和 DMG 任务可能在同一台机器上排队。仅修改 Homebrew 的 PR 可将原生 DMG fixture 验证分配给同一自建 runner；若两个套件同时被选中，自动模式下 Homebrew 仍使用托管机器，优先让较长的 E2E 使用自建机器；显式 self-hosted 模式下 fixture 也可在自建 runner 上排队。Swift CodeQL、公开发布构建和发布兼容性验证仍使用 GitHub 托管 runner。原有 required Gate 均不变。
 
 默认调度模式为 `auto`。自动选择需要创建仅限当前仓库、权限为 **Administration: Read-only** 的细粒度 token，将其保存为仓库 Actions secret `MACOS_RUNNER_READ_TOKEN`。Ubuntu 选择任务仅用它读取 runner 列表，不把凭据传给 Mac。没有凭据、读取列表失败、runner 离线或繁忙、或找不到匹配的 Apple Silicon runner 时，选择 `macos-15`。空闲自建 runner 必须具有默认标签 `self-hosted`、`macOS` 和 `ARM64`。可选设置仓库变量 `MACOS_RUNNER_LABEL` 来指定额外标签，例如 `rustle-macos`。设置 `MACOS_RUNNER_MODE=hosted` 可关闭自建调度；设置 `MACOS_RUNNER_MODE=self-hosted` 可不使用查询凭据而显式选择隔离 Mac（离线或繁忙时可能排队）。自动选择只是某一时刻的快照，不是预留；其他工作流可能抢先占用 runner。必要时切换到 hosted 模式重跑，取消或失败的测试绝不会被算作成功。
 
-仅使用可清理或隔离的 Mac/VM，不保留个人数据、长期凭据、敏感内网访问权限或签名密钥；公开仓库的工作流可能尝试使用已注册的自建 runner。选择器中的仓库所有者、同仓库及事件检查属于纵深防御，而非对恶意工作流变更的隔离边界。GitHub [建议仅为私有仓库使用自建 runner](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。当前工作流中外部 fork PR 走 GitHub 托管 runner。预装 Xcode Command Line Tools、Homebrew 的 OpenSSL 3、Rust stable 和 rustfmt、`actions/setup-python` 所需的 Python tool cache 环境、Node 和 Chrome 或 Chromium。确保 runner 用户的 PATH 配置正确、tool cache 可写，并使用一次性测试数据。E2E 创建隔离的 Python 环境，其 Rust cache key 与托管 runner 分开。
+仅使用可清理或隔离的 Mac/VM，不保留个人数据、长期凭据、敏感内网访问权限或签名密钥；公开仓库的工作流可能尝试使用已注册的自建 runner。选择器中的仓库所有者、同仓库及事件检查属于纵深防御，而非对恶意工作流变更的隔离边界。GitHub [建议仅为私有仓库使用自建 runner](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。当前工作流中外部 fork PR 走 GitHub 托管 runner。预装 Xcode Command Line Tools、Homebrew 的 OpenSSL 3、Rust stable 和 rustfmt、Python 3.13（`brew install python@3.13`）、Node 和 Chrome 或 Chromium。自建 E2E 使用 runner 用户 PATH 或 Homebrew 中的 Python 3.13，缺少时安装对应 Homebrew formula，并为 launchd 服务补充标准 Apple Silicon Homebrew 和 rustup 路径，创建任务独立的 venv。仅 GitHub 托管机器运行 `actions/setup-python`；不要在自建 Mac 上创建 `/Users/runner` 或修改其权限。确保 runner 用户的临时目录可写并使用一次性测试数据。E2E 的 Rust cache key 与托管 runner 分开。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)

@@ -2,8 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The project tap is planned at `zhongkechen/homebrew-tap` (issues #93 and
-#94). It is not published by this repository. Only a **published stable**
+The [project tap](https://github.com/zhongkechen/homebrew-tap) exists.
+Installation requires a reviewed tap update with both package definitions
+(#93 and #94). Only a **published stable**
 `vX.Y.Z` release is eligible; alpha, beta and RC builds remain available via
 the direct channels in the [README](../../README.md#installation). The project
 tap accepts the existing ad-hoc signed app; Developer ID signing and Apple
@@ -36,18 +37,30 @@ Developer ID), bundle identifier, version, architecture, minimum OS and
 bundled CLI version on a macOS runner, and runs style and online audits plus
 formula build/test on macOS and Linux. The cask audit excludes only the
 official tap's Gatekeeper signing audit (`--except=signing`); app code signature
-verification remains mandatory. The macOS job also installs and uninstalls
-the cask alongside the formula, verifies the installed app's code seals and
-the independent formula CLI, without launching quarantined app code or
-changing Gatekeeper settings.
+verification remains mandatory.
+
+On disposable GitHub-hosted runners the workflow checks that the formula
+starts with fresh state and a default configuration. It uses an authenticated
+loopback endpoint and a temporary share with discovery disabled. With a
+per-user launchd or systemd manager it checks for unwanted service registration,
+starts the service, requires a new PID on restart and checks that stop removes
+the registration and closes the listener. Without a user manager the job warns
+and runs the installed daemon directly. In that case `brew services` still
+needs manual verification.
+
+Both paths uninstall and rebuild the formula and verify the linked CLI version,
+peer identity, edited configuration, share registration and file contents.
+On macOS the cask stays installed during this check. The job verifies the app
+signature, bundle version and both executables on install and reinstall, then
+checks the standalone CLI after each removal. It leaves Gatekeeper settings
+intact and never launches quarantined code.
+
 No tap content is changed during these checks.
 
-After creating an appropriately initialized public tap, configure the
-`homebrew-tap` environment in this repository, ideally with required reviewer
-approval. Add a fine-grained `HOMEBREW_TAP_TOKEN` secret restricted to this one
-tap, with contents and pull-request write permissions. Do not supply a token
-with access to unrelated repositories. The release-driven workflow never uses
-it.
+Use the `homebrew-tap` environment in this repository for proposals from
+`master` with maintainer approval. Keep the fine-grained `HOMEBREW_TAP_TOKEN`
+secret restricted to this one tap, with contents and pull-request write
+permissions. The release-driven workflow never uses it.
 
 To propose a tap PR after the checks, a maintainer deliberately dispatches
 **Prepare stable Homebrew tap update** from `master`, enters the published tag
@@ -78,7 +91,7 @@ with an actual published stable release.
 
 ## Remaining acceptance on real platforms
 
-Once the tap exists and an eligible stable release is available, test
+Once the tap contains an eligible stable release, test
 using a fresh account and disposable state, with ordinary macOS security
 protections enabled:
 
