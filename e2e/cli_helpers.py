@@ -6,6 +6,12 @@ from sync_scenarios import WaitTimeout, wait_for
 
 
 SNAPSHOT_CHANGED = "Directory node hashes do not match the advertised snapshot"
+# Rust's fallible main prints the exact verified-tree error with "Error: ".
+# Keep a closed set, not a substring or generic manifest-error match.
+SNAPSHOT_CHANGED_ERRORS = frozenset({
+    SNAPSHOT_CHANGED,
+    "Error: signed manifests differ from the advertised folder root",
+})
 
 
 class _SnapshotChanged(RuntimeError):
@@ -13,7 +19,7 @@ class _SnapshotChanged(RuntimeError):
 
 
 def cli_output(result, *, protected_keys=(), polling=False, expected_error=None):
-    """Return stdout only after checking status and known share credentials."""
+    """Return checked stdout; polling is reserved for read-only list readiness."""
     for secret in protected_keys:
         if secret and (secret in result.stdout or secret in result.stderr):
             raise AssertionError("CLI exposed share credentials")
@@ -27,9 +33,9 @@ def cli_output(result, *, protected_keys=(), polling=False, expected_error=None)
                 f"CLI did not refuse the mutation as expected (exit {result.returncode}): {diagnostic}"
             )
     elif result.returncode != 0:
-        # Only this exact, observed fail-closed snapshot error is retryable,
+        # Only these exact, fail-closed snapshot errors are retryable,
         # and only inside a list readiness predicate. Never use partial stdout.
-        if polling and result.returncode == 1 and not result.stdout and stderr == SNAPSHOT_CHANGED:
+        if polling and result.returncode == 1 and not result.stdout and stderr in SNAPSHOT_CHANGED_ERRORS:
             raise _SnapshotChanged(stderr)
         raise AssertionError(f"CLI operation failed (exit {result.returncode}): {diagnostic}")
     return result.stdout
