@@ -393,7 +393,9 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 
 发布事件中的 macOS 兼容性测试、DMG 构建和稳定版 Homebrew 验证固定使用带有 `self-hosted`、`macOS`、`ARM64` 及可选 `MACOS_RUNNER_LABEL` 标签的自建机器。没有空闲机器时会排队。发布任务不受普通 CI 的 `MACOS_RUNNER_MODE` 影响。写权限只授予负责上传 DMG 或提交 Homebrew tap 更新 PR 的 Ubuntu 任务。请在隔离的 Mac 上安装 GitHub CLI，并为 [Homebrew 验证](../packaging/homebrew/README.zh-CN.md) 保留干净环境。
 
-统一的 CodeQL 工作流在托管 Ubuntu 上扫描 Actions、JavaScript/TypeScript、Python 和 Rust；Swift（autobuild）始终使用 GitHub 托管的 macos-15 和 Xcode 26.3，不受自建 runner 调度模式影响。即使 Swift 源代码未改变，所有 PR 也会扫描 Swift。CodeQL 的 Swift 跟踪提取不支持 Xcode/macOS 27 或 Swift 6.4，因此固定托管镜像及任务内的 DEVELOPER_DIR 到兼容工具链。合并工作流后，应先在 master 验证新的 Swift 扫描结果，再移除 GitHub 中旧工作流的过期扫描配置；不得移除现有 required 检查。
+每个 PR 都执行全部五种语言的 CodeQL 扫描。Actions、JavaScript/TypeScript、Python 和 Rust 在托管 Ubuntu 上运行。Swift 使用 `autobuild`。仓库所有者在 `master` 上触发的推送、手动和定时扫描，以及由所有者创建并触发的同仓库 PR，按下文的 macOS runner 模式调度。其他情况下，Swift 使用 GitHub 托管的 `macos-15` 和 Xcode 26.3。
+
+每台参与扫描的自建 Mac 都需要安装 Rosetta 2，并将兼容的 Xcode 26 安装到 `/Applications/Xcode.app`。Swift CodeQL 只为当前任务设置 `DEVELOPER_DIR`，其他任务可以继续使用新版独立命令行工具。当前固定的 CodeQL 版本不支持在 macOS 27 上跟踪构建，也不支持 SDK 27 或 Swift 6.4。提取失败时，请查看工具链选择步骤中的 SDK 版本和 Intel 兼容性检查结果。
 
 自建 CI 会复用已有的 Rust stable 工具链及 rustfmt。若缺少 rustup，则使用已安装的 Homebrew rustup keg 或安装该公式，并在需要时安装 stable 和 rustfmt。工作流显式选择工具链，不解除独立 Homebrew Rust 的链接，也不修改用户默认工具链。测试和打包均要求原生 arm64。
 
