@@ -315,11 +315,13 @@ must leave that checkpoint and the live working tree untouched.
 
 Connected numeric share registrations persist local root observations in
 `folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
-For a newly verified registration, create `.sync/ID` exclusively if absent:
-the actual share identifier followed by the signed 64-bit local folder ID
-in little-endian order (28 bytes for a normal A/B share). Never overwrite an
-existing ID. An imported share-only marker is supported if it matches the
-share. Store the SHA-256 of the complete observed ID bytes in
+For a newly verified registration, create `.sync/ID` atomically via a
+temporary file and non-overwriting hard link if absent: the actual share
+identifier followed by the signed 64-bit local folder ID in little-endian
+order (28 bytes for a normal A/B share). Never overwrite an existing ID. On
+first-time binding, an existing share-only marker or a marker for the same
+share with an earlier 8-byte local folder ID is accepted and its full hash is
+bound. Store the SHA-256 of the complete observed ID bytes in
 `folders.config.root_id_hash` (64 lowercase hex characters). Missing,
 truncated, changed or symbolic-link markers cannot authorize a bound root.
 These fields are local observations, not signed network history.
@@ -329,7 +331,9 @@ These fields are local observations, not signed network history.
 on macOS, ext-family and XFS on Linux. Linux uses FS_IOC_GETFSUUID or the
 filesystem-specific ext4/XFS ABI when available. Btrfs additionally requires
 `root_subvolume` (48 lowercase hex characters: 8-byte little-endian tree ID
-followed by 16-byte subvolume UUID, zero UUID permitted only for tree ID 5).
+followed by 16-byte subvolume UUID; when `BTRFS_IOC_GET_SUBVOL_INFO` is
+unavailable unprivileged, `statx(STATX_SUBVOL)` supplies the nonzero tree ID
+with a zero UUID).
 No path, mount name, ephemeral device number or generic statfs ID is treated
 as a persistent volume identifier. Unsupported filesystems or inaccessible
 ioctls retain the exact pair check; they cannot automatically accept a

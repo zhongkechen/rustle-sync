@@ -395,6 +395,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         if !self.wants_ciphertext_stream(entry, &index)? {
             return Ok(());
         }
@@ -529,6 +530,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         let Some(current) = self.attribute_plan(&pending.entry, &index)? else {
             return Ok(());
         };

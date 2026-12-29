@@ -9,7 +9,9 @@ import sys
 import tempfile
 import unittest
 
-from rustle_sync.root_identity import RootIdentity, root_identity, _parse_volume_attributes
+from rustle_sync.root_identity import (
+    RootIdentity, _parse_volume_attributes, ensure_root_marker, is_numeric_folder_id, root_identity,
+)
 from rustle_sync.codec import encode
 from rustle_sync.store import Store
 
@@ -139,3 +141,68 @@ class RootIdentityTests(unittest.TestCase):
             self.assertEqual(partials, [(b"pending", entry, encode([20, 9, 55, 1003, 2004]), info)])
             self.assertEqual(RootIdentity.from_config(json.loads(updated_config)), after)
             self.assertEqual(json.loads(updated_config)["other"], "untouched")
+
+    def test_numeric_folder_id_and_atomic_marker_creation(self):
+        self.assertTrue(is_numeric_folder_id("0"))
+        self.assertTrue(is_numeric_folder_id("12345"))
+        self.assertTrue(is_numeric_folder_id(str(-(2**63))))
+        for bad in ("", "--1", "+1", "01", " 1", str(2**63), str(-(2**63) - 1), "__master__", "job:abc"):
+            self.assertFalse(is_numeric_folder_id(bad), bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "share"
+            root.mkdir()
+            share = b"s" * 20
+            initial = root_identity(root)
+            bound = ensure_root_marker(root, initial, share, "1001")
+            marker = root / ".sync" / "ID"
+            self.assertEqual(marker.read_bytes(), share + (1001).to_bytes(8, "little", signed=True))
+            self.assertIsNotNone(bound.marker)
+            # No leftover temporary marker files.
+            self.assertEqual(sorted(p.name for p in (root / ".sync").iterdir()), ["ID"])
+            # First-time binding with a different local folder ID for the same
+            # share accepts the existing marker without overwriting it.
+            existing = root_identity(root)
+            rebound = ensure_root_marker(root, existing, share, "2002")
+            self.assertEqual(rebound.marker, bound.marker)
+            self.assertEqual(marker.read_bytes(), share + (1001).to_bytes(8, "little", signed=True))
+            # A different share's marker is rejected.
+            with self.assertRaises(OSError):
+                ensure_root_marker(root, existing, b"x" * 20, "2002")
+            # Symlink .sync/ID is rejected.
+            marker.unlink()
+            outside = Path(tmp) / "outside"
+            outside.write_bytes(share + (1001).to_bytes(8, "little", signed=True))
+            marker.symlink_to(outside)
+            with self.assertRaises(OSError):
+                root_identity(root)
+
+    def test_f_share_reconnect_with_unstamped_records_rebinds(self):
+        from rustle_sync.index import Folder
+        from rustle_sync.protocol import StandardKey
+        from rustle_sync.store import FolderConfig
+        rw = StandardKey.generate(encrypted=True)
+        f_key = rw.encrypt_key
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            share = Path(tmp) / "share"
+            state.mkdir()
+            share.mkdir()
+            with closing(Store(state)) as store:
+                cfg = FolderConfig("12345", f_key, "f-share", str(share))
+                store.put_folder(cfg)
+                folder = Folder(cfg, store, b"\x01" * 20)
+                folder.scan()
+                # Simulate disconnect/reconnect: signed tombstone remains with stamp=None,
+                # while root identity fields are cleared.
+                with store.transaction() as db:
+                    raw = json.loads(db.execute("SELECT config FROM folders WHERE id='12345'").fetchone()[0])
+                    for field in ("root_identity", "root_volume_uuid", "root_id_hash", "root_subvolume"):
+                        raw.pop(field, None)
+                    db.execute("UPDATE folders SET config=? WHERE id='12345'", (json.dumps(raw),))
+                    db.execute("INSERT INTO files VALUES (?, ?, ?, NULL, NULL)",
+                               ("12345", b"tomb", b"opaque-entry"))
+                folder.records = {b"tomb": type("Rec", (), {"entry": {b"main": {b"state": 2, b"type": 1, b"path": [b"tomb"]}}, "stamp": None, "info": None})()}
+                folder.scan()
+                rebound = store.root_identity("12345")
+                self.assertIsNotNone(rebound)
+                self.assertIsNotNone(rebound.marker)

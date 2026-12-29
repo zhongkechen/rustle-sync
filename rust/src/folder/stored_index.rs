@@ -46,9 +46,14 @@ impl StoredIndex {
         let identity_config = store.folder_config(&self.id)?;
         let renumbered = if identity_config
             .as_ref()
-            .and_then(|value| value.get("path"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|path| Path::new(path) == root)
+            .and_then(|value| value.get("paused"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+            && identity_config
+                .as_ref()
+                .and_then(|value| value.get("path"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| Path::new(path) == root)
         {
             match (
                 RootIdentity::from_config(identity_config.as_ref()),
@@ -216,9 +221,18 @@ impl StoredIndex {
                 .and_then(|directory| directory.root_identity())
                 .is_ok_and(|observed| observed == current)
             {
-                store.bind_root_identity(&self.id, current)?;
-                index.rebase_device(old, new);
-                index.migration_baselines.extend(rebased_baselines);
+                match store.bind_root_identity(&self.id, current) {
+                    Ok(()) => {
+                        index.rebase_device(old, new);
+                        index.migration_baselines.extend(rebased_baselines);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Could not rebase root identity during startup for {}: {error}",
+                            self.id
+                        );
+                    }
+                }
             }
         }
         Ok(index)

@@ -31,7 +31,9 @@ from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .posix_acl import publication_acl, resolve_acl
 from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
-from .root_identity import ROOT_UNAVAILABLE, ensure_root_marker, rebase_fingerprint, root_identity
+from .root_identity import (
+    ROOT_UNAVAILABLE, ensure_root_marker, is_numeric_folder_id, rebase_fingerprint, root_identity,
+)
 from .store import FileRecord
 from .streams import (
     MAX_XATTR, StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr,
@@ -154,7 +156,7 @@ class Folder:
         self.present = None
         # Prepare local observations before writing an atomic device rebase.
         # Constructor has not exposed the folder to other threads yet.
-        if config.path:
+        if config.path and not config.paused:
             try:
                 expected = store.root_identity(config.id, path=config.path)
                 identity = root_identity(Path(config.path))
@@ -651,8 +653,7 @@ class Folder:
         if identity is not None:
             if root_identity(root) != identity:
                 raise OSError(ROOT_UNAVAILABLE)
-            if expected is None and (any(record.stamp for record in records.values())
-                                     or self.key.is_ciphertext_only and records):
+            if expected is None and any(record.stamp for record in records.values()):
                 # Before binding a legacy volume, require a path whose saved
                 # device and inode still match on the root filesystem.
                 if not any(
@@ -767,7 +768,7 @@ class Folder:
                     if root_identity(root) != identity:
                         raise OSError(ROOT_UNAVAILABLE)
                     if expected != identity or (identity.marker is None and not config.service
-                                                and config.id.lstrip("-").isdigit()):
+                                                and is_numeric_folder_id(config.id)):
                         identity = ensure_root_marker(root, identity, self.key.share, config.id)
                         self.store.bind_root_identity(config.id, identity)
                 present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
@@ -851,7 +852,7 @@ class Folder:
                     if not witness or root_identity(root) != identity:
                         raise OSError(ROOT_UNAVAILABLE)
                 if expected != identity or (identity.marker is None and not config.service
-                                                and config.id.lstrip("-").isdigit()):
+                                                and is_numeric_folder_id(config.id)):
                     if root_identity(root) != identity:
                         raise OSError(ROOT_UNAVAILABLE)
                     identity = ensure_root_marker(root, identity, self.key.share, config.id)

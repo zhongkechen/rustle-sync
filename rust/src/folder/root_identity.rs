@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Bind a share to its local filesystem, not merely its mountpoint.
-use rustix::fs::{self, Mode, OFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -187,7 +187,37 @@ fn hex_field<const N: usize>(config: &Value, field: &str) -> Result<Option<[u8; 
 
 fn valid_subvolume(id: &[u8; 24]) -> bool {
     let tree = u64::from_le_bytes(id[..8].try_into().unwrap());
-    tree != 0 && (tree == 5 || id[8..] != [0; 16])
+    tree != 0
+}
+
+#[cfg(target_os = "linux")]
+fn btrfs_statx_subvolume(fd: libc::c_int) -> Option<[u8; 24]> {
+    const STATX_SUBVOL: u32 = 0x0000_8000;
+    const AT_EMPTY_PATH: libc::c_int = 0x1000;
+    let mut stx = [0u8; 256];
+    let rc = unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            AT_EMPTY_PATH,
+            STATX_SUBVOL,
+            stx.as_mut_ptr().cast(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mask = u32::from_ne_bytes(stx[0..4].try_into().unwrap());
+    if mask & STATX_SUBVOL == 0 {
+        return None;
+    }
+    let tree = u64::from_ne_bytes(stx[160..168].try_into().unwrap());
+    if tree == 0 {
+        return None;
+    }
+    let mut id = [0u8; 24];
+    id[..8].copy_from_slice(&tree.to_le_bytes());
+    Some(id)
 }
 
 #[cfg(target_os = "linux")]
@@ -211,16 +241,15 @@ fn volume_identity(directory: &File) -> (Option<[u8; 16]>, Option<[u8; 24]>) {
         0xef53 | 0x58465342 => {
             // ext family, XFS; FS_IOC_GETFSUUID
             let mut raw = [0u8; 17];
-            if unsafe { libc::ioctl(fd, 0x80111500 as libc::c_ulong, raw.as_mut_ptr()) } != 0 {
+            if unsafe { libc::ioctl(fd, 0x80111500 as libc::Ioctl, raw.as_mut_ptr()) } != 0 {
                 if status.f_type as u32 == 0x58465342 {
                     if !cfg!(target_pointer_width = "64") {
                         return (None, None);
                     }
                     // XFS_IOC_FSGEOMETRY_V1 (64-bit layout): UUID at offset 64.
                     let mut geometry = [0u8; 112];
-                    if unsafe {
-                        libc::ioctl(fd, 0x80705864 as libc::c_ulong, geometry.as_mut_ptr())
-                    } != 0
+                    if unsafe { libc::ioctl(fd, 0x80705864 as libc::Ioctl, geometry.as_mut_ptr()) }
+                        != 0
                     {
                         return (None, None);
                     }
@@ -230,7 +259,7 @@ fn volume_identity(directory: &File) -> (Option<[u8; 16]>, Option<[u8; 24]>) {
                 // Earlier ext4 ABI: fsu_len, fsu_flags, flexible UUID bytes.
                 let mut legacy = [0u8; 24];
                 legacy[..4].copy_from_slice(&16u32.to_ne_bytes());
-                if unsafe { libc::ioctl(fd, 0x8008662c as libc::c_ulong, legacy.as_mut_ptr()) } != 0
+                if unsafe { libc::ioctl(fd, 0x8008662c as libc::Ioctl, legacy.as_mut_ptr()) } != 0
                     || legacy[..4] != 16u32.to_ne_bytes()
                     || legacy[4..8] != [0; 4]
                 {
@@ -246,20 +275,39 @@ fn volume_identity(directory: &File) -> (Option<[u8; 16]>, Option<[u8; 24]>) {
             ((uuid != [0; 16]).then_some(uuid), None)
         }
         0x9123683e if cfg!(target_pointer_width = "64") => {
-            // Btrfs: FS_INFO and GET_SUBVOL_INFO
+            // Btrfs: FS_INFO for the filesystem UUID, then GET_SUBVOL_INFO
+            // (privileged) with unprivileged statx(STATX_SUBVOL) fallback.
             let mut fs = [0u8; 1024];
-            let mut sub = [0u8; 504];
-            if unsafe { libc::ioctl(fd, 0x8400941f as libc::c_ulong, fs.as_mut_ptr()) } != 0
-                || unsafe { libc::ioctl(fd, 0x81f8943c as libc::c_ulong, sub.as_mut_ptr()) } != 0
-            {
+            let uuid =
+                if unsafe { libc::ioctl(fd, 0x8400941f as libc::Ioctl, fs.as_mut_ptr()) } == 0 {
+                    fs[16..32].try_into().unwrap()
+                } else {
+                    let mut raw = [0u8; 17];
+                    if unsafe { libc::ioctl(fd, 0x80111500 as libc::Ioctl, raw.as_mut_ptr()) } != 0
+                        || raw[0] != 16
+                    {
+                        return (None, None);
+                    }
+                    raw[1..].try_into().unwrap()
+                };
+            if uuid == [0; 16] {
                 return (None, None);
             }
-            let uuid: [u8; 16] = fs[16..32].try_into().unwrap();
-            let mut id = [0; 24];
-            let tree = u64::from_ne_bytes(sub[..8].try_into().unwrap());
-            id[..8].copy_from_slice(&tree.to_le_bytes());
-            id[8..].copy_from_slice(&sub[296..312]);
-            if uuid == [0; 16] || !valid_subvolume(&id) {
+            let mut sub = [0u8; 504];
+            let id = if unsafe { libc::ioctl(fd, 0x81f8943c as libc::Ioctl, sub.as_mut_ptr()) } == 0
+            {
+                let mut id = [0; 24];
+                let tree = u64::from_ne_bytes(sub[..8].try_into().unwrap());
+                id[..8].copy_from_slice(&tree.to_le_bytes());
+                id[8..].copy_from_slice(&sub[296..312]);
+                id
+            } else {
+                let Some(id) = btrfs_statx_subvolume(fd) else {
+                    return (None, None);
+                };
+                id
+            };
+            if !valid_subvolume(&id) {
                 return (None, None);
             }
             (Some(uuid), Some(id))
@@ -331,21 +379,40 @@ pub(super) fn ensure_marker(
                 meta.0.metadata()?.dev() == directory.metadata()?.dev(),
                 "share ID on another mount"
             );
+            // Write to a temporary file first and publish via hard link so a
+            // crash or ENOSPC never leaves an empty/truncated .sync/ID behind.
+            let temp_name = format!(
+                ".rustle-sync-id-{}.tmp",
+                hex::encode(crate::crypto::random::<8>())
+            );
             let mut file = File::from(fs::openat(
                 &meta.0,
-                "ID",
+                temp_name.as_str(),
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_bits_truncate(0o600),
             )?);
-            file.write_all(&expected)?;
-            file.sync_all()?;
+            let write_result = (|| -> Result<()> {
+                file.write_all(&expected)?;
+                file.sync_all()?;
+                drop(file);
+                fs::linkat(&meta.0, temp_name.as_str(), &meta.0, "ID", AtFlags::empty())?;
+                Ok(())
+            })();
+            let _ = fs::unlinkat(&meta.0, temp_name.as_str(), AtFlags::empty());
+            write_result?;
             meta.0.sync_all()?;
             directory.sync_all()?;
             expected.clone()
         }
     };
+    // First-time binding accepts an existing marker belonging to the same share
+    // (share-only or share + prior local folder ID) so rebuilding storage or
+    // re-adding an existing directory works. Already-bound shares are checked
+    // against the full SHA-256 hash in RootIdentity::accepts before reaching here.
     ensure!(
-        marker == expected || marker == share,
+        marker == expected
+            || marker == share
+            || (marker.len() == share.len() + 8 && marker.starts_with(share)),
         "share ID does not match registration"
     );
     let current = RootIdentity::observe(directory)?;
@@ -478,6 +545,36 @@ mod tests {
         invalid[40..44].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert_eq!(parse_volume_attributes(&invalid), None);
         assert_eq!(parse_volume_attributes(&buffer[..49]), None);
+    }
+
+    #[test]
+    fn ensure_marker_is_atomic_and_accepts_same_share_marker_on_first_bind() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = super::super::OpenDirectory::root(tmp.path())?;
+        let share = [7u8; 20];
+        let initial = root.root_identity()?;
+        let bound = ensure_marker(&root, initial, &share, "1001")?;
+        let mut expected = share.to_vec();
+        expected.extend(1001i64.to_le_bytes());
+        assert_eq!(std::fs::read(tmp.path().join(".sync/ID"))?, expected);
+        assert!(bound.marker.is_some());
+        let names: Vec<_> = std::fs::read_dir(tmp.path().join(".sync"))?
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("ID")]);
+        let rebound = ensure_marker(&root, bound, &share, "2002")?;
+        assert_eq!(rebound.marker, bound.marker);
+        assert_eq!(std::fs::read(tmp.path().join(".sync/ID"))?, expected);
+        assert!(ensure_marker(&root, bound, &[9u8; 20], "2002").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn valid_subvolume_accepts_unprivileged_statx_tree_id() {
+        let mut id = [0u8; 24];
+        id[..8].copy_from_slice(&256u64.to_le_bytes());
+        assert!(valid_subvolume(&id));
+        assert!(!valid_subvolume(&[0u8; 24]));
     }
 
     #[cfg(target_os = "macos")]

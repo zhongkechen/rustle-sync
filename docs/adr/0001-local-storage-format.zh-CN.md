@@ -165,9 +165,9 @@ ADR 0003 的快照还须附带离线验证祖先关系所需的父快照签名�
 
 ## 设备身份与文件夹登记
 
-已连接的数字 ID 共享在 `folders.config.root_identity` 中记录根目录本地观测值，格式为两个无符号整数 `[st_dev, st_ino]`。新验证的注册在标记缺失时以排他方式创建 `.sync/ID`：共享标识加本机有符号 64 位 folder ID（小端序，普通 A/B 共享共 28 字节）。绝不覆盖已有标记；导入的仅含共享标识的旧格式必须与共享匹配。`folders.config.root_id_hash` 保存完整 ID 字节的 SHA-256（64 个小写十六进制字符）。已绑定标记缺失、截断、改变或为符号链接时均不得通过校验。这些字段属于本地观测状态，不属于已签名的网络历史。
+已连接的数字 ID 共享在 `folders.config.root_identity` 中记录根目录本地观测值，格式为两个无符号整数 `[st_dev, st_ino]`。新验证的注册在标记缺失时先写入临时文件再以无覆盖硬链接原子发布 `.sync/ID`：共享标识加本机有符号 64 位 folder ID（小端序，普通 A/B 共享共 28 字节）。绝不覆盖已有标记；首次绑定时接受匹配同一共享的仅含共享标识旧格式或带有先前 8 字节 folder ID 的标记，并绑定其完整哈希。`folders.config.root_id_hash` 保存完整 ID 字节的 SHA-256（64 个小写十六进制字符）。已绑定标记缺失、截断、改变或为符号链接时均不得通过校验。这些字段属于本地观测状态，不属于已签名的网络历史。
 
-`root_volume_uuid` 保存从同一已打开根目录获取的非零 16 字节文件系统 UUID（32 个小写十六进制字符），支持 macOS APFS、Linux ext 系列及 XFS。Linux 使用 FS_IOC_GETFSUUID，或可用的 ext4/XFS 专用 ioctl。Btrfs 还要求 `root_subvolume`（48 个小写十六进制字符：8 字节小端 tree ID 加 16 字节子卷 UUID，仅 tree ID 为 5 时允许零 UUID）。挂载路径、名称、临时设备号及通用 statfs ID 不能作为持久卷身份。不支持的文件系统或不可用的 ioctl 保留完整设备号与 inode 检查，不能自动接受设备号变化。
+`root_volume_uuid` 保存从同一已打开根目录获取的非零 16 字节文件系统 UUID（32 个小写十六进制字符），支持 macOS APFS、Linux ext 系列及 XFS。Linux 使用 FS_IOC_GETFSUUID，或可用的 ext4/XFS 专用 ioctl。Btrfs 还要求 `root_subvolume`（48 个小写十六进制字符：8 字节小端 tree ID 加 16 字节子卷 UUID；非特权环境无法调用 `BTRFS_IOC_GET_SUBVOL_INFO` 时，可使用 `statx(STATX_SUBVOL)` 获取非零 tree ID 并将 UUID 置零）。挂载路径、名称、临时设备号及通用 statfs ID 不能作为持久卷身份。不支持的文件系统或不可用的 ioctl 保留完整设备号与 inode 检查，不能自动接受设备号变化。
 
 仅在先前已验证的完整 ID 哈希、卷 UUID、可选 Btrfs 子卷及 inode 全部一致时，允许设备号变化。在同一个 SQLite 事务中更新根目录身份，并仅重映射原根文件系统上文件观测及未完成下载前序指纹中的设备号；其他设备、其他指纹字段及签名历史保持不变。已知 UUID 或子卷缺失或不匹配时，即使设备号和 inode 相同也须拒绝。缺少 ID 哈希或 UUID 的旧注册必须完整匹配原身份后才能补存；没有身份记录且已有本地文件的索引仍须满足原有文件证据要求。扫描及签名删除期间实际观测的完整身份必须保持不变。
 

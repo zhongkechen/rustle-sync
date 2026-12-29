@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Root observations: a stable APFS volume identity plus local inode."""
+"""Root observations: persistent volume/subvolume identity, share ID hash, and local inode."""
 
 import ctypes
 import hashlib
@@ -149,21 +149,66 @@ def _apfs_volume_uuid(directory):
     return _parse_volume_attributes(buffer.raw)
 
 
+def is_numeric_folder_id(folder_id):
+    """Return True iff folder_id is a canonical signed 64-bit integer string."""
+    if not isinstance(folder_id, str) or not folder_id:
+        return False
+    try:
+        value = int(folder_id)
+    except ValueError:
+        return False
+    return -(2**63) <= value < 2**63 and str(value) == folder_id
+
+
 def _valid_subvolume(value):
     if len(value) != 24:
         return False
     tree = int.from_bytes(value[:8], "little")
-    return tree != 0 and (tree == 5 or value[8:] != bytes(16))
+    return tree != 0
+
+
+def _linux_libc():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        libc.fstatfs.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    try:
+        libc.statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p]
+        libc.statx.restype = ctypes.c_int
+    except AttributeError:
+        pass
+    return libc
+
+
+_LINUX_LIBC = _linux_libc() if sys.platform == "linux" else None
+
+
+def _btrfs_statx_subvolume(directory):
+    if _LINUX_LIBC is None or not hasattr(_LINUX_LIBC, "statx"):
+        return None
+    STATX_SUBVOL = 0x00008000
+    AT_EMPTY_PATH = 0x1000
+    stx = ctypes.create_string_buffer(256)
+    if _LINUX_LIBC.statx(directory, b"", AT_EMPTY_PATH, STATX_SUBVOL, stx) != 0:
+        return None
+    mask = struct.unpack_from("=I", stx.raw, 0)[0]
+    if not mask & STATX_SUBVOL:
+        return None
+    tree = struct.unpack_from("=Q", stx.raw, 160)[0]
+    if tree == 0:
+        return None
+    return tree.to_bytes(8, "little") + bytes(16)
 
 
 def _linux_volume_identity(directory):
     # asm-generic ioctl encoding, used by the supported Linux x86/arm64
     # architectures. Never identify a remote, overlay or transient FS by fsid.
-    if platform.machine() not in ("x86_64", "aarch64", "arm64", "i686", "i386", "riscv64"):
+    if _LINUX_LIBC is None or platform.machine() not in ("x86_64", "aarch64", "arm64", "i686", "i386", "riscv64"):
         return None, None
-    libc = ctypes.CDLL(None, use_errno=True)
     buf = (ctypes.c_long * 64)()
-    if libc.fstatfs(directory, ctypes.byref(buf)):
+    if _LINUX_LIBC.fstatfs(directory, ctypes.byref(buf)):
         return None, None
     fs_type = buf[0] & 0xffffffff
     try:
@@ -191,13 +236,27 @@ def _linux_volume_identity(directory):
             return value[1:].hex(), None
         if fs_type == 0x9123683E and struct.calcsize("P") == 8:  # Btrfs, 64-bit UAPI layout
             fs = bytearray(1024)
+            try:
+                fcntl.ioctl(directory, 0x8400941F, fs, True)  # BTRFS_IOC_FS_INFO
+                uuid = fs[16:32]
+            except OSError:
+                value = bytearray(17)
+                fcntl.ioctl(directory, 0x80111500, value, True)  # FS_IOC_GETFSUUID
+                if value[0] != 16:
+                    return None, None
+                uuid = bytes(value[1:])
+            if uuid == bytes(16):
+                return None, None
             sub = bytearray(504)
-            fcntl.ioctl(directory, 0x8400941F, fs, True)  # BTRFS_IOC_FS_INFO
-            fcntl.ioctl(directory, 0x81F8943C, sub, True)  # GET_SUBVOL_INFO
-            uuid = fs[16:32]
-            tree = struct.unpack_from("=Q", sub)[0]
-            identity = tree.to_bytes(8, "little") + sub[296:312]
-            if uuid == bytes(16) or not _valid_subvolume(identity):
+            try:
+                fcntl.ioctl(directory, 0x81F8943C, sub, True)  # GET_SUBVOL_INFO
+                tree = struct.unpack_from("=Q", sub)[0]
+                identity = tree.to_bytes(8, "little") + sub[296:312]
+            except OSError:
+                identity = _btrfs_statx_subvolume(directory)
+                if identity is None:
+                    return None, None
+            if not _valid_subvolume(identity):
                 return None, None
             return uuid.hex(), identity.hex()
     except OSError:
@@ -231,10 +290,9 @@ def _read_marker(directory):
 
 def ensure_root_marker(root, identity, share, folder_id):
     # Internal service folders do not use numeric on-disk share IDs.
-    try:
-        local_id = int(folder_id).to_bytes(8, "little", signed=True)
-    except (ValueError, OverflowError):
+    if not is_numeric_folder_id(folder_id):
         return identity
+    local_id = int(folder_id).to_bytes(8, "little", signed=True)
     directory = os.open(root, _DIR_FLAGS)
     try:
         if observe_directory(directory) != identity:
@@ -252,20 +310,33 @@ def ensure_root_marker(root, identity, share, folder_id):
             try:
                 if os.fstat(meta).st_dev != os.fstat(directory).st_dev:
                     raise OSError(ROOT_UNAVAILABLE)
-                # Exclusive creation: never replace an existing identity.
-                fd = os.open(b"ID", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                # Write to a temporary file first and publish via hard link so a
+                # crash or ENOSPC never leaves an empty/truncated .sync/ID behind.
+                temp_name = os.fsencode(f".rustle-sync-id-{os.urandom(8).hex()}.tmp")
+                fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                              | os.O_CLOEXEC, 0o600, dir_fd=meta)
-                with os.fdopen(fd, "wb") as file:
-                    file.write(expected)
-                    file.flush()
-                    os.fsync(file.fileno())
+                try:
+                    with os.fdopen(fd, "wb") as file:
+                        file.write(expected)
+                        file.flush()
+                        os.fsync(file.fileno())
+                    os.link(temp_name, b"ID", src_dir_fd=meta, dst_dir_fd=meta, follow_symlinks=False)
+                finally:
+                    try:
+                        os.unlink(temp_name, dir_fd=meta)
+                    except OSError:
+                        pass
                 os.fsync(meta)
                 os.fsync(directory)
             finally:
                 os.close(meta)
             marker = expected
-        # Older imported registrations may have the share-only marker.
-        if marker not in (share, expected):
+        # First-time binding accepts an existing marker belonging to the same
+        # share (share-only or share + prior local folder ID) so rebuilding
+        # storage or re-adding an existing directory works. Already-bound
+        # shares are verified against the full SHA-256 hash in RootIdentity.accepts.
+        if not (marker == expected or marker == share
+                or (len(marker) == len(share) + 8 and marker.startswith(share))):
             raise OSError(ROOT_UNAVAILABLE)
         current = observe_directory(directory)
         if (current.pair != identity.pair or current.volume_uuid != identity.volume_uuid

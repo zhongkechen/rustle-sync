@@ -748,6 +748,7 @@ impl Folder {
         if !self.running() || !self.preferences().selective {
             return Ok(());
         }
+        self.verify_bound_root()?;
         let rules = if self.key.kind == b'F' {
             IgnoreRules::default()
         } else {
