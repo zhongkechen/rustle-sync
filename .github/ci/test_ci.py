@@ -50,7 +50,8 @@ class RequiredChecks(unittest.TestCase):
             ("README.md", set()),
             ("docs/image.png", set()),
             ("packaging/containers/python.Dockerfile", {"container-python"}),
-            (".github/workflows/linux-release.yml", {"linux-release"}),
+            (".github/workflows/container-rust.yml", {"container-rust"}),
+            (".github/actions/package-linux/action.yml", {"linux-release"}),
             ("packaging/homebrew/verify_dmg.sh", {"homebrew-offline", "verify-dmg"}),
             ("packaging/homebrew/prepare_tap.py", {"homebrew-offline"}),
             (".github/actions/homebrew-offline/action.yml", {"homebrew-offline"}),
@@ -86,7 +87,8 @@ class RequiredChecks(unittest.TestCase):
                 ".github/ci/required.py", f".github/workflows/{name}.yml", ".github/workflows/release.yml",
             }:
                 self.assertTrue(any(fnmatchcase(path, item) for item in patterns), (name, path))
-        self.assertFalse((WORKFLOWS / "homebrew.yml").exists())
+        for retired in ("homebrew.yml", "linux-release.yml", "pypi.yml", "crates-io.yml"):
+            self.assertFalse((WORKFLOWS / retired).exists())
 
     def test_flat_workflows_and_release_dependencies(self):
         for workflow in (*JOBS, "container-rust", "container-python", "release"):
@@ -110,45 +112,52 @@ class RequiredChecks(unittest.TestCase):
             section = release.split(f"\n  {job}:\n")[1].split("    steps:", 1)[0]
             self.assertIn(f"    needs: {needs}\n", section)
         self.assertIn("if: ${{ !github.event.release.prerelease }}", release)
-        linux = release.split("  gate-linux:\n")[1].split("  gate-macos:\n")[0]
-        for name in ("crates-io", "pypi"):
-            text = (WORKFLOWS / f"{name}.yml").read_text()
-            manual = linux.split("\n", 1)[1].replace("needs: versions", "if: github.event_name == 'workflow_dispatch'")
-            self.assertIn(manual, text)
-            self.assertNotIn("name: Linux / ${{ matrix.check }}", text)
-            self.assertNotIn("id-token: write", text)
-            self.assertNotIn("CRATES_IO_TOKEN", text)
 
     def test_packaging_pr_owns_checks_without_publishing(self):
         pr = (WORKFLOWS / "packaging-ci.yml").read_text()
         release = (WORKFLOWS / "release.yml").read_text()
-        for forbidden in ("  push:", "  workflow_dispatch:", ": write", "secrets.", "publish-container"):
+        self.assertIn("  push:", pr)
+        self.assertIn("  workflow_dispatch:", pr)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", pr)
+        for forbidden in (": write", "secrets.", "publish-container"):
             self.assertNotIn(forbidden, pr)
+        pr_push = pr.split("  push:\n")[1].split("  pull_request:")[0]
+        pr_patterns = set(re.findall(r"      - '(.+)'", pr_push))
+        expected_push = set.union(*(
+            JOBS["packaging-ci"][name]
+            for name in ("linux-release", "pypi", "crates-io", "homebrew-offline")
+        )) | {
+            ".github/ci/required.py", ".github/workflows/packaging-ci.yml",
+            ".github/workflows/release.yml",
+        }
+        self.assertEqual(pr_patterns, expected_push)
+        for container_only in ("packaging/containers/python.Dockerfile", ".github/workflows/container-rust.yml"):
+            self.assertFalse(any(fnmatchcase(container_only, item) for item in pr_patterns))
         for name, action in (
             ("container-python", "build-container"), ("container-rust", "build-container"),
-            ("linux-release", "package-linux"), ("pypi", "build-python-dist"), ("crates-io", "verify-crate"),
+            ("linux-release", "package-linux"), ("pypi", "build-python-dist"),
+            ("crates-io", "verify-crate"), ("homebrew-offline", "homebrew-offline"),
         ):
+            job = pr.split(f"\n  {name}:\n", 1)[1].split("\n\n", 1)[0]
+            for source in (job, release):
+                self.assertIn(f"      - uses: ./.github/actions/{action}", source.splitlines())
+            if name == "linux-release":
+                self.assertEqual(re.findall(r"arch: (\w+)}", job), ["x86_64", "aarch64"])
+            if not name.startswith("container-"):
+                continue
+            self.assertIn(
+                f"if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), '{name}')",
+                job,
+            )
             text = (WORKFLOWS / f"{name}.yml").read_text()
             self.assertNotIn("  pull_request:", text)
             self.assertIn("  workflow_dispatch:", text)
-            job = pr.split(f"\n  {name}:\n", 1)[1].split("\n\n", 1)[0]
-            for source in (job, text, release):
-                self.assertIn(f"      - uses: ./.github/actions/{action}", source.splitlines())
-            if name.startswith("container-"):
-                self.assertIn(f"implementation: {name.split('-')[1]}", job)
-                self.assertEqual(re.findall(r"- arch: (\w+)", job), ["amd64", "arm64"])
-            if name == "linux-release":
-                self.assertEqual(re.findall(r"arch: (\w+)}", job), ["x86_64", "aarch64"])
-            if name == "crates-io":
-                self.assertNotIn("  push:", text)
-                continue
+            self.assertIn(f"      - uses: ./.github/actions/{action}", text.splitlines())
+            self.assertIn(f"implementation: {name.split('-')[1]}", job)
+            self.assertEqual(re.findall(r"- arch: (\w+)", job), ["amd64", "arm64"])
             push = text.split("  push:\n")[1].split("  workflow_dispatch:")[0]
             patterns = set(re.findall(r"      - '(.+)'", push))
             self.assertEqual(patterns - {".github/workflows/release.yml"}, JOBS["packaging-ci"][name])
-        hb_pr = pr.split("\n  homebrew-offline:\n", 1)[1].split("\n\n", 1)[0]
-        hb_rel = release.split("\n  homebrew-offline:\n", 1)[1].split("\n\n", 1)[0]
-        for source in (hb_pr, hb_rel):
-            self.assertIn("      - uses: ./.github/actions/homebrew-offline", source.splitlines())
 
     def test_packaging_selection_and_gate(self):
         jobs = JOBS["packaging-ci"]

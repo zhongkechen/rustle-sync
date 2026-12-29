@@ -49,7 +49,6 @@ JOBS = {
     "packaging-ci": {
         "linux-release": RUST | RESOURCES | {
             "LICENSE", "packaging/linux/**", ".github/actions/package-linux/**",
-            ".github/workflows/linux-release.yml",
         },
         "container-python": CONTAINER | PYTHON | {
             "packaging/containers/python.Dockerfile", ".github/workflows/container-python.yml",
@@ -60,11 +59,9 @@ JOBS = {
         },
         "pypi": VERSIONS | {
             "python/README.md", "python/LICENSE", ".github/actions/build-python-dist/**",
-            ".github/workflows/pypi.yml",
         },
         "crates-io": VERSIONS | {
             "rust/Cargo.lock", "rust/README.md", "rust/LICENSE", ".github/actions/verify-crate/**",
-            ".github/workflows/crates-io.yml",
         },
         "homebrew-offline": {
             "packaging/homebrew/*.py", "packaging/homebrew/*.sh",

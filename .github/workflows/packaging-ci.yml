@@ -1,15 +1,48 @@
 name: Packaging CI
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/actions/build-python-dist/**'
+      - '.github/actions/homebrew-*/**'
+      - '.github/actions/package-linux/**'
+      - '.github/actions/verify-crate/**'
+      - '.github/ci/required.py'
+      - '.github/workflows/packaging-ci.yml'
+      - '.github/workflows/release.yml'
+      - 'LICENSE'
+      - 'packaging/check_release_version.py'
+      - 'packaging/homebrew/*.py'
+      - 'packaging/homebrew/*.sh'
+      - 'packaging/homebrew/Casks/**'
+      - 'packaging/homebrew/Formula/**'
+      - 'packaging/linux/**'
+      - 'python/LICENSE'
+      - 'python/README.md'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/__init__.py'
+      - 'resources/assets/**'
+      - 'resources/sql/**'
+      - 'resources/tls/**'
+      - 'rust/.cargo/**'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
+      - 'rust/LICENSE'
+      - 'rust/README.md'
+      - 'rust/assets'
+      - 'rust/build.rs'
+      - 'rust/src/**'
   pull_request:
     branches: [master]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: packaging-ci-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: packaging-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -26,8 +59,8 @@ jobs:
           sparse-checkout: .github
       - id: select
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 .github/ci/required.py packaging-ci
 
   linux-release:
@@ -52,7 +85,7 @@ jobs:
 
   container-python:
     needs: changes
-    if: contains(fromJSON(needs.changes.outputs.selected), 'container-python')
+    if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), 'container-python')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -75,7 +108,7 @@ jobs:
 
   container-rust:
     needs: changes
-    if: contains(fromJSON(needs.changes.outputs.selected), 'container-rust')
+    if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), 'container-rust')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
