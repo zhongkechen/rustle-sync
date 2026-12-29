@@ -133,7 +133,31 @@ class MacOSRunnerTests(unittest.TestCase):
                 self.assertIn("runs-on: macos-15", artifact)
         self.assertIn("vars.MACOS_RUNNER_MODE == 'self-hosted' || needs.changes.outputs.macos_required == 'false'",
                       (WORKFLOWS / "homebrew.yml").read_text())
-        self.assertIn("runs-on: macos-latest", (WORKFLOWS / "codeql-swift.yml").read_text())
+    def test_codeql_unified_matrix_keeps_only_swift_on_mac(self):
+        workflow = (WORKFLOWS / "codeql.yml").read_text()
+        self.assertFalse((WORKFLOWS / "codeql-swift.yml").exists())
+        self.assertIn('name: "CodeQL Advanced"', workflow)
+        self.assertIn("runs-on: ${{ matrix.language == 'swift' && 'macos-15' || 'ubuntu-latest' }}", workflow)
+        self.assertNotIn("uses: ./.github/workflows/macos-runner.yml", workflow)
+        self.assertNotIn("needs: select-swift-runner", workflow)
+        self.assertNotIn("runs-on: macos-latest", workflow)
+        entries = [line.split(": ", 1)[1] for line in workflow.splitlines()
+                   if line.strip().startswith("- language: ")]
+        self.assertCountEqual(entries, ["actions", "javascript-typescript", "python", "rust", "swift"])
+        for language in entries:
+            mode = "autobuild" if language == "swift" else "none"
+            self.assertIn(f"- language: {language}\n          build-mode: {mode}", workflow)
+        self.assertNotIn("'packaging/macos/**'", workflow)
+        self.assertNotIn("'Package.swift'", workflow)
+        self.assertIn('category: "/language:${{matrix.language}}"', workflow)
+        self.assertIn("security-events: write", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertNotIn("continue-on-error", workflow)
+        toolchain = workflow.split("- name: Select supported Xcode for Swift CodeQL", 1)[1].split("- name: Initialize CodeQL", 1)[0]
+        self.assertIn("if: matrix.language == 'swift'", toolchain)
+        self.assertIn("DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer", toolchain)
+        self.assertIn("xcrun swift --version", toolchain)
+        self.assertIn('>> "$GITHUB_ENV"', toolchain)
 
 
 if __name__ == "__main__":

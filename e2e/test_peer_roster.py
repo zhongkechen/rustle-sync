@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import time
 
 from browser_helpers import find_browser, requires_browser
 from client_adapters import LOOPBACK
@@ -157,6 +158,11 @@ class PeerRosterTests(DaemonTestCase):
         }
         env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile),
                "XDG_CACHE_HOME": str(profile), "RUSTLE_PEER_BROWSER_CASE": json.dumps(options)}
+        # The driver has a 75s overall deadline and 15s per assertion.
+        # After the restart it still has three independent polling stages;
+        # 25s can prematurely kill a valid run before its own deadline.
+        # Match the other browser workflows: 75s + 10s for process cleanup.
+        browser_deadline = time.monotonic() + 85
         with subprocess.Popen(
             ["node", str(Path(__file__).with_name("chromium_dashboard.mjs")),
              find_browser(), str(profile), f"http://{LOOPBACK}:{owner.http_port}/gui/"],
@@ -173,8 +179,8 @@ class PeerRosterTests(DaemonTestCase):
                 peer.stop()
                 wait_for("browser retained the offline row", 25, lambda: stage("offline"))
                 peer.start(10)
-                _, error = browser.communicate(timeout=25)
-                self.assertEqual(browser.returncode, 0, msg=error)
+                output, error = browser.communicate(timeout=max(0, browser_deadline - time.monotonic()))
+                self.assertEqual(browser.returncode, 0, msg=output + error)
             finally:
                 if browser.poll() is None:
                     browser.kill()
