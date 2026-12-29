@@ -381,7 +381,9 @@ python3 -m unittest discover -s e2e/tests -p test_release_version.py
 
 ## 可选的 macOS 混合 runner
 
-原生 macOS E2E 可在隔离的 Apple Silicon 自建 runner 上运行，自动模式下独立的 DMG 构建继续使用 GitHub 托管 macOS。显式 self-hosted 模式也会将仓库所有者发起的 CI DMG 构建分配给隔离 runner；E2E 和 DMG 任务可能在同一台机器上排队。仅修改 Homebrew 的 PR 可将原生 DMG fixture 验证分配给同一自建 runner；若两个套件同时被选中，自动模式下 Homebrew 仍使用托管机器，优先让较长的 E2E 使用自建机器；显式 self-hosted 模式下 fixture 也可在自建 runner 上排队。Swift CodeQL、公开发布构建和发布兼容性验证仍使用 GitHub 托管 runner。原有 required Gate 均不变。
+原生 macOS E2E 可在隔离的 Apple Silicon 自建 runner 上运行，自动模式下独立的 DMG 构建继续使用 GitHub 托管 macOS。显式 self-hosted 模式也会将仓库所有者发起的 CI DMG 构建分配给隔离 runner；E2E 和 DMG 任务可能在同一台机器上排队。仅修改 Homebrew 的 PR 可将原生 DMG fixture 验证分配给同一自建 runner；若两个套件同时被选中，自动模式下 Homebrew 仍使用托管机器，优先让较长的 E2E 使用自建机器；显式 self-hosted 模式下 fixture 也可在自建 runner 上排队。公开发布构建和发布兼容性验证仍使用 GitHub 托管 runner。统一的 CodeQL 工作流在托管 Ubuntu 上扫描 Actions、JavaScript/TypeScript、Python 和 Rust；Swift（autobuild）始终使用 GitHub 托管的 macos-15 和 Xcode 26.3，不受自建 runner 调度模式影响。即使 Swift 源代码未改变，所有 PR 也会扫描 Swift。原有 required Gate 均不变。CodeQL 的 Swift 跟踪提取不支持 Xcode/macOS 27 或 Swift 6.4，因此固定托管镜像及任务内的 DEVELOPER_DIR 到兼容工具链。合并工作流后，应先在 master 验证新的 Swift 扫描结果，再移除 GitHub 中旧工作流的过期扫描配置；不得移除现有 required 检查。
+
+自建 CI 会复用已有的 Rust stable 工具链及 rustfmt。若缺少 rustup，则使用已安装的 Homebrew rustup keg 或安装该公式，并在需要时安装 stable 和 rustfmt。工作流显式选择工具链，不解除独立 Homebrew Rust 的链接，也不修改用户默认工具链。测试和打包均要求原生 arm64。
 
 自建 CI 会复用已有的 Rust stable 工具链及 rustfmt。若缺少 rustup，则使用已安装的 Homebrew rustup keg 或安装该公式，并在需要时安装 stable 和 rustfmt。工作流显式选择工具链，不解除独立 Homebrew Rust 的链接，也不修改用户默认工具链。测试和打包均要求原生 arm64。
 
