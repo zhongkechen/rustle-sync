@@ -13,6 +13,8 @@ on:
       - 'LICENSE'
       - 'e2e/**'
       - 'packaging/check_release_version.py'
+      - 'packaging/homebrew/test_verify_dmg.sh'
+      - 'packaging/homebrew/verify_dmg.sh'
       - 'packaging/macos/**'
       - 'python/LICENSE'
       - 'python/README.md'
@@ -257,10 +259,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  verify-dmg:
+    needs: [changes, select-runner]
+    if: contains(fromJSON(needs.changes.outputs.selected), 'verify-dmg')
+    name: Test Homebrew DMG verification
+    # Keep hosted when E2E is also selected in auto mode; use the selected
+    # runner for Homebrew-only runs or explicit self-hosted mode.
+    runs-on: >-
+      ${{ fromJSON((vars.MACOS_RUNNER_MODE == 'self-hosted' ||
+                    !contains(fromJSON(needs.changes.outputs.selected), 'verify')) &&
+                   needs.select-runner.outputs.labels || '"macos-15"') }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify native Apple Silicon environment
+        run: |
+          sw_vers
+          test "$(uname -m)" = arm64
+      - run: bash packaging/homebrew/test_verify_dmg.sh
+
   gate:
     name: macOS CI Gate
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, verify, dmg]
+    needs: [changes, verify, dmg, verify-dmg]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

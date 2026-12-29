@@ -20,7 +20,7 @@ Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包
 
 ## 准备与提出更新
 
-[Release 工作流](../../.github/workflows/release.yml) 为稳定版附加最终 DMG 与校验文件后，生成只读更新产物。它会拒绝
+[Release 工作流](../../.github/workflows/release.yml) 为稳定版附加最终 DMG 与校验文件后，生成并验证更新产物，待双平台检查全部通过后自动提交 tap 更新 PR。它会拒绝
 预发布、缺失或不完整下载、SHA-256 不匹配、源码与标签或锁文件版本不一致、
 资源缺失、应用代码签名无效或测试失败的情况。源码 SHA-256 独立计算自
 固定版本标签的 GitHub 源码压缩包，不使用 DMG 的摘要；已固定标签的源码压缩包
@@ -29,8 +29,8 @@ Developer ID）、应用标识、版本、架构、最低系统版本和内置 C
 执行样式检查、在线审计及 formula 构建和测试。Cask 审计只排除官方 tap 的
 Gatekeeper 签名审计（`--except=signing`），仍强制校验应用代码签名。
 
-稳定版发布使用安装了 Homebrew 和 GitHub CLI 的隔离自建 Apple Silicon Mac。
-[手动运行 Homebrew](../../.github/workflows/homebrew.yml) 和 Linux 检查仍使用 GitHub 托管机器。
+稳定版发布的 macOS 验证使用安装了 Homebrew 和 GitHub CLI 的隔离自建 Apple Silicon Mac，
+Linux 验证和提交 tap PR 使用 GitHub 托管 Ubuntu 机器。
 发布 Mac 上不能有已安装的 Rustle Sync、服务文件、配置、数据或现有的
 `rustle-ci/packaging` tap。任务在安装前锁定 Homebrew 前缀，结束后清理测试环境。
 若任务中断或清理失败，复用该机器前请检查安装状态和 `$(brew --prefix)/var/.rustle-sync-release` 锁文件。
@@ -45,19 +45,18 @@ launchd 或 systemd 用户服务管理器，则确认安装不会自动注册服
 两种情况下都会卸载并重新编译安装 formula，检查命令行程序版本、设备身份、
 修改过的配置、共享注册和文件内容。macOS 在此期间保留 cask，安装和重装
 cask 时都验证应用签名、版本及两个可执行文件，每次卸载后都检查独立 CLI。
-工作流不会启动带隔离属性的应用代码或修改 Gatekeeper 设置。所有检查期间
-均不修改 tap。
+工作流不会启动带隔离属性的应用代码或修改 Gatekeeper 设置。macOS 和 Linux 验证期间均不修改 tap。
 
-从本仓库 `master` 分支提出更新时，使用要求维护者审批的 `homebrew-tap`
-环境。细粒度密钥 `HOMEBREW_TAP_TOKEN` 应仅授权该 tap 的 Contents 和
-Pull requests 读写权限。发布触发的工作流不会使用该密钥。
+在本仓库中配置 `homebrew-tap` 环境（如希望开 PR 前再做人工确认，可为该环境设置审批人）。
+细粒度密钥 `HOMEBREW_TAP_TOKEN` 应仅授权该 tap 的 Contents 和 Pull requests 读写权限，
+仅在双平台验证均通过后由 [Release 工作流](../../.github/workflows/release.yml) 中的 Ubuntu
+`homebrew-propose` 任务使用。
 
-需要提出更新时，维护者从 `master` 手动运行 **Prepare stable Homebrew tap update**，
-填入已发布的稳定版本标签并选择 `propose=true`。工作流重新验证，随后在已有 tap
-中提出以版本命名的分支 PR，拒绝降级、无法识别的版本以及对相同已固定版本
-的修改。不会自动创建 tap、强推或合并 PR。若分支已推送但创建 PR 失败，
-请先检查该分支。无 tap 凭据时，等待两个平台的任务均通过，下载验证后的产物，
-以普通 tap PR 提交两份定义。
+`homebrew-propose` 运行时，会在已有 tap 中提出以版本命名的分支 PR，拒绝降级、无法识别的版本
+以及对相同已固定版本的修改。不会自动创建 tap、强推或合并 PR。如因临时故障中断，
+可在 Release 工作流中重跑失败任务；若分支已推送但创建 PR 失败，请先检查该分支。
+无 tap 凭据时，或已打标签后需临时补修模板而不想发布新版本时，可下载验证后的产物
+或按下方本地命令校验后，以普通 tap PR 提交两份定义。
 
 本地验证已下载文件（输出目录必须不存在）：
 

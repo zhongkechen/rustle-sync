@@ -42,16 +42,8 @@ JOBS = {
             ".github/ci/prepare_macos_python.sh", ".github/ci/prepare_macos_rust.sh",
         },
         "dmg": DMG | ROUTING,
-    },
-    "homebrew": {
-        "offline": {
-            "packaging/homebrew/*.py", "packaging/homebrew/*.sh",
-            "packaging/homebrew/Formula/**", "packaging/homebrew/Casks/**",
-            ".github/actions/homebrew-*/**", ".github/workflows/macos-ci.yml",
-        },
         "verify-dmg": ROUTING | {
             "packaging/homebrew/verify_dmg.sh", "packaging/homebrew/test_verify_dmg.sh",
-            ".github/workflows/macos-ci.yml",
         },
     },
     "packaging-ci": {
@@ -73,6 +65,11 @@ JOBS = {
         "crates-io": VERSIONS | {
             "rust/Cargo.lock", "rust/README.md", "rust/LICENSE", ".github/actions/verify-crate/**",
             ".github/workflows/crates-io.yml",
+        },
+        "homebrew-offline": {
+            "packaging/homebrew/*.py", "packaging/homebrew/*.sh",
+            "packaging/homebrew/Formula/**", "packaging/homebrew/Casks/**",
+            ".github/actions/homebrew-*/**",
         },
     },
 }
@@ -145,7 +142,6 @@ def main():
     print("Selected jobs", plan)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print("selected=" + json.dumps(plan[workflow]), file=output)
-        print("macos_required=" + str(bool(plan["macos-ci"])).lower(), file=output)
 
 
 if __name__ == "__main__":

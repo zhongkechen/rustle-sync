@@ -1,0 +1,13 @@
+name: Check Homebrew definitions
+description: Run offline Homebrew packaging unit tests and DMG script syntax checks.
+runs:
+  using: composite
+  steps:
+    - name: Run Homebrew packaging unit tests
+      shell: bash
+      run: python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
+    - name: Check Homebrew DMG shell script syntax
+      shell: bash
+      run: |
+        bash -n packaging/homebrew/verify_dmg.sh
+        bash -n packaging/homebrew/test_verify_dmg.sh

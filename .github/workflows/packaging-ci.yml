@@ -123,10 +123,23 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/verify-crate
 
+  homebrew-offline:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.selected), 'homebrew-offline')
+    name: Check Homebrew definitions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/homebrew-offline
+
   gate:
     name: Packaging CI Gate
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, linux-release, container-python, container-rust, pypi, crates-io]
+    needs: [changes, linux-release, container-python, container-rust, pypi, crates-io, homebrew-offline]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

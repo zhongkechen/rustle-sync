@@ -26,8 +26,9 @@ The prepared tap includes:
 ## Prepare and propose an update
 
 After attaching the final DMG and checksum for a stable version,
-the [Release workflow](../../.github/workflows/release.yml) prepares a
-read-only update artifact. It refuses missing or incomplete assets,
+the [Release workflow](../../.github/workflows/release.yml) prepares and
+verifies a tap update artifact, then proposes a tap update PR automatically
+once both platform checks pass. It refuses missing or incomplete assets,
 prereleases, incorrect SHA-256 checksums, source/tag/lock mismatches, missing
 bundled resources, invalid app code signatures or failed tests.
 The source SHA-256 is computed independently from the versioned GitHub tag
@@ -40,8 +41,8 @@ official tap's Gatekeeper signing audit (`--except=signing`); app code signature
 verification remains mandatory.
 
 Stable releases use an isolated self-hosted Apple Silicon Mac with Homebrew
-and GitHub CLI. Manual [Homebrew runs](../../.github/workflows/homebrew.yml)
-and Linux checks use GitHub-hosted runners. The release Mac must have no
+and GitHub CLI for macOS verification; Linux verification and tap PR proposal
+use GitHub-hosted Ubuntu runners. The release Mac must have no
 Rustle Sync installation, service files, configuration, data or existing
 `rustle-ci/packaging` tap. The job reserves the prefix before installing
 anything from the tap and removes its fixture afterward. After interruption
@@ -64,22 +65,24 @@ signature, bundle version and both executables on install and reinstall, then
 checks the standalone CLI after each removal. It leaves Gatekeeper settings
 intact and never launches quarantined code.
 
-No tap content is changed during these checks.
+No tap content is changed during the macOS or Linux verification jobs.
 
-Use the `homebrew-tap` environment in this repository for proposals from
-`master` with maintainer approval. Keep the fine-grained `HOMEBREW_TAP_TOKEN`
-secret restricted to this one tap, with contents and pull-request write
-permissions. The release-driven workflow never uses it.
+Configure the `homebrew-tap` environment in this repository (optionally with a
+required reviewer for maintainer approval before opening the tap PR). Keep the
+fine-grained `HOMEBREW_TAP_TOKEN` secret restricted to this one tap, with
+contents and pull-request write permissions. Only the Ubuntu `homebrew-propose`
+job in [Release](../../.github/workflows/release.yml) uses it, after both
+platform verification jobs succeed.
 
-To propose a tap PR after the checks, a maintainer deliberately dispatches
-**Prepare stable Homebrew tap update** from `master`, enters the published tag
-and selects `propose=true`. It repeats verification before proposing a
-version-named branch on the existing tap, refusing downgrades, unrecognized
+When `homebrew-propose` runs for a published stable release, it opens a
+version-named branch PR on the existing tap, refusing downgrades, unrecognized
 versions and changes to already pinned version files. It never creates the
-tap, replaces an existing branch by force or merges any PR. If a branch was
-already pushed but PR creation failed, inspect it before retrying. Without the
-tap credential, download the verified artifact after both platform jobs pass
-and submit its two definitions as a conventional tap PR.
+tap, replaces an existing branch by force or merges any PR. If a transient
+error interrupted a run, re-run failed jobs in the Release workflow; if a
+branch was already pushed but PR creation failed, inspect it before retrying.
+Without the tap credential, or if post-tag template fixes are needed without
+cutting a new release, download the verified artifact or run the local checks
+below and submit the two definitions as a conventional tap PR.
 
 For local validation of downloaded files, with a new output directory:
 
