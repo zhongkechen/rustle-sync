@@ -313,33 +313,48 @@ must leave that checkpoint and the live working tree untouched.
 
 ## Identity and folder registrations
 
-A connected writable registration can persist a local root identity in
+Connected numeric share registrations persist local root observations in
 `folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
-This is local observation state, not part of the signed network history.
-On macOS, an APFS registration may additionally persist
-`folders.config.root_volume_uuid`, containing the 16-byte filesystem volume
-UUID as 32 lowercase hexadecimal characters (nonzero). This optional v1
-extension is obtained from the same opened root directory as the device and
-inode, not a mount path or display name. If present, both UUID and inode must
-match; a changed device number alone is allowed and updated after a successful
-root check. In one SQLite transaction, rebase only the device component of
-file observations and partial predecessor fingerprints on that previously
-verified root device. Leave observations on other devices, every other
-fingerprint component, and the signed file history unchanged. Usual
-observation comparisons still detect genuine edits. If the volume UUID is unavailable or different, the root remains
-unverified even when the numeric device and inode match. A legacy registration
-without a UUID must match the full previous pair before backfilling the UUID;
-a missing pair still requires the existing local file witness for a populated
-index. Within a scan or signed removal the exact live observation must remain
-unchanged. Non-APFS filesystems keep the existing pair-only behavior.
-Older binaries do not consult this extension; use updated implementations
-when relying on this verification across daemon handoffs.
+For a newly verified registration, create `.sync/ID` exclusively if absent:
+the actual share identifier followed by the signed 64-bit local folder ID
+in little-endian order (28 bytes for a normal A/B share). Never overwrite an
+existing ID. An imported share-only marker is supported if it matches the
+share. Store the SHA-256 of the complete observed ID bytes in
+`folders.config.root_id_hash` (64 lowercase hex characters). Missing,
+truncated, changed or symbolic-link markers cannot authorize a bound root.
+These fields are local observations, not signed network history.
 
-A missing or different root must not produce deletions. An explicit reconnect
-clears the pair and volume UUID together with the earlier root's file fingerprints.
-When an older registration cannot verify continuity after a device renumber,
-first independently confirm the correct volume and directory, then disconnect
-and reconnect the share to revalidate it; never trust the inode alone.
+`root_volume_uuid` is a verified nonzero 16-byte filesystem volume UUID as
+32 lowercase hex characters, queried from the opened root directory: APFS
+on macOS, ext-family and XFS on Linux. Linux uses FS_IOC_GETFSUUID or the
+filesystem-specific ext4/XFS ABI when available. Btrfs additionally requires
+`root_subvolume` (48 lowercase hex characters: 8-byte little-endian tree ID
+followed by 16-byte subvolume UUID, zero UUID permitted only for tree ID 5).
+No path, mount name, ephemeral device number or generic statfs ID is treated
+as a persistent volume identifier. Unsupported filesystems or inaccessible
+ioctls retain the exact pair check; they cannot automatically accept a
+renumbered device.
+
+Only a previously verified matching complete ID hash, filesystem UUID,
+optional Btrfs subvolume and inode allow a changed device number. Copying
+only the ID onto a new directory or volume never authorizes it. Rebase the
+device component of file observations and partial predecessor fingerprints
+on that old root device in one SQLite transaction with the new root pair.
+Leave other devices, other fingerprint fields and signed entries unchanged.
+A known UUID/subvolume that is missing or differs also fails when the
+numeric pair matches. A legacy record lacking the ID hash or UUID must
+match its full prior pair before backfill; a populated index without a
+pair still requires the existing local file witness. The full observed
+identity must remain unchanged during a scan or signed removal.
+
+A missing or different root must not produce deletions. Restore the actual
+mount and original ID, or independently verify the intended directory and
+explicitly disconnect/reconnect to reset its local identity and observations.
+Do not copy an ID as a substitute for that verification. A byte-for-byte
+clone retaining filesystem UUID, inode, subvolume and ID is not
+distinguishable by these identifiers; avoid duplicate filesystem UUIDs.
+Older binaries do not enforce the new fields; use updated implementations
+for handoffs relying on this protection.
 
 Persist device settings, pause state, folder preferences, selections and
 exclusions across handoffs. In this document, `settings.peer_id` means

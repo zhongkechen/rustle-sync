@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Bind a share to its local filesystem, not merely its mountpoint.
+use rustix::fs::{self, Mode, OFlags};
+use sha2::{Digest, Sha256};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 
 use anyhow::{ensure, Context, Result};
@@ -11,15 +14,21 @@ use serde_json::Value;
 pub(crate) struct RootIdentity {
     pub pair: [u64; 2],
     pub volume_uuid: Option<[u8; 16]>,
+    pub marker: Option<[u8; 32]>,
+    pub subvolume: Option<[u8; 24]>,
 }
 
 impl RootIdentity {
     pub fn observe(directory: &File) -> Result<Self> {
         let status = directory.metadata()?;
         ensure!(status.is_dir(), "share root is not a directory");
+        let (volume_uuid, subvolume) = volume_identity(directory);
+        let marker = read_marker(directory)?.map(|raw| Sha256::digest(raw).into());
         Ok(Self {
             pair: [status.dev(), status.ino()],
-            volume_uuid: apfs_volume_uuid(directory),
+            volume_uuid,
+            marker,
+            subvolume,
         })
     }
 
@@ -29,7 +38,9 @@ impl RootIdentity {
         };
         let Some(pair) = config.get("root_identity") else {
             ensure!(
-                config.get("root_volume_uuid").is_none(),
+                ["root_volume_uuid", "root_id_hash", "root_subvolume"]
+                    .iter()
+                    .all(|field| config.get(field).is_none()),
                 "orphan root volume UUID"
             );
             return Ok(None);
@@ -52,16 +63,35 @@ impl RootIdentity {
                 Ok::<_, anyhow::Error>(uuid)
             })
             .transpose()?;
-        Ok(Some(Self { pair, volume_uuid }))
+        let marker = hex_field::<32>(config, "root_id_hash")?;
+        let subvolume = hex_field::<24>(config, "root_subvolume")?;
+        ensure!(
+            subvolume.is_none_or(|id| volume_uuid.is_some() && valid_subvolume(&id)),
+            "invalid root subvolume"
+        );
+        Ok(Some(Self {
+            pair,
+            volume_uuid,
+            marker,
+            subvolume,
+        }))
     }
 
     /// Only a previously verified stable volume may tolerate st_dev changing.
     /// A legacy pair must match exactly before its UUID can be backfilled.
     pub fn accepts(self, current: Self) -> bool {
-        match self.volume_uuid {
-            Some(uuid) => current.volume_uuid == Some(uuid) && self.pair[1] == current.pair[1],
-            None => self.pair == current.pair,
+        if self.marker.is_some() && self.marker != current.marker {
+            return false;
         }
+        if self.volume_uuid.is_some()
+            && (self.volume_uuid != current.volume_uuid || self.subvolume != current.subvolume)
+        {
+            return false;
+        }
+        self.pair == current.pair
+            || (self.marker.is_some()
+                && self.volume_uuid.is_some()
+                && self.pair[1] == current.pair[1])
     }
 
     pub fn renumbering(self, current: Self) -> Option<(u64, u64)> {
@@ -101,7 +131,7 @@ fn apfs_volume_uuid(directory: &File) -> Option<[u8; 16]> {
     parse_volume_attributes(&buffer)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn apfs_volume_uuid(_: &File) -> Option<[u8; 16]> {
     None
 }
@@ -136,6 +166,199 @@ fn parse_volume_attributes(buffer: &[u8]) -> Option<[u8; 16]> {
     Some(uuid)
 }
 
+fn hex_field<const N: usize>(config: &Value, field: &str) -> Result<Option<[u8; N]>> {
+    config
+        .get(field)
+        .map(|value| {
+            let text = value.as_str().context("invalid root identity extension")?;
+            ensure!(
+                text.len() == 2 * N
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid root identity extension"
+            );
+            let mut bytes = [0; N];
+            hex::decode_to_slice(text, &mut bytes)?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+fn valid_subvolume(id: &[u8; 24]) -> bool {
+    let tree = u64::from_le_bytes(id[..8].try_into().unwrap());
+    tree != 0 && (tree == 5 || id[8..] != [0; 16])
+}
+
+#[cfg(target_os = "linux")]
+fn volume_identity(directory: &File) -> (Option<[u8; 16]>, Option<[u8; 24]>) {
+    use std::os::fd::AsRawFd;
+    // Linux architectures using the asm-generic ioctl encoding.
+    if !cfg!(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )) {
+        return (None, None);
+    }
+    let mut status: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut status) } != 0 {
+        return (None, None);
+    }
+    let fd = directory.as_raw_fd();
+    match status.f_type as u32 {
+        0xef53 | 0x58465342 => {
+            // ext family, XFS; FS_IOC_GETFSUUID
+            let mut raw = [0u8; 17];
+            if unsafe { libc::ioctl(fd, 0x80111500 as libc::c_ulong, raw.as_mut_ptr()) } != 0 {
+                if status.f_type as u32 == 0x58465342 {
+                    if !cfg!(target_pointer_width = "64") {
+                        return (None, None);
+                    }
+                    // XFS_IOC_FSGEOMETRY_V1 (64-bit layout): UUID at offset 64.
+                    let mut geometry = [0u8; 112];
+                    if unsafe {
+                        libc::ioctl(fd, 0x80705864 as libc::c_ulong, geometry.as_mut_ptr())
+                    } != 0
+                    {
+                        return (None, None);
+                    }
+                    let uuid: [u8; 16] = geometry[64..80].try_into().unwrap();
+                    return ((uuid != [0; 16]).then_some(uuid), None);
+                }
+                // Earlier ext4 ABI: fsu_len, fsu_flags, flexible UUID bytes.
+                let mut legacy = [0u8; 24];
+                legacy[..4].copy_from_slice(&16u32.to_ne_bytes());
+                if unsafe { libc::ioctl(fd, 0x8008662c as libc::c_ulong, legacy.as_mut_ptr()) } != 0
+                    || legacy[..4] != 16u32.to_ne_bytes()
+                    || legacy[4..8] != [0; 4]
+                {
+                    return (None, None);
+                }
+                let uuid: [u8; 16] = legacy[8..].try_into().unwrap();
+                return ((uuid != [0; 16]).then_some(uuid), None);
+            }
+            if raw[0] != 16 {
+                return (None, None);
+            }
+            let uuid: [u8; 16] = raw[1..].try_into().unwrap();
+            ((uuid != [0; 16]).then_some(uuid), None)
+        }
+        0x9123683e if cfg!(target_pointer_width = "64") => {
+            // Btrfs: FS_INFO and GET_SUBVOL_INFO
+            let mut fs = [0u8; 1024];
+            let mut sub = [0u8; 504];
+            if unsafe { libc::ioctl(fd, 0x8400941f as libc::c_ulong, fs.as_mut_ptr()) } != 0
+                || unsafe { libc::ioctl(fd, 0x81f8943c as libc::c_ulong, sub.as_mut_ptr()) } != 0
+            {
+                return (None, None);
+            }
+            let uuid: [u8; 16] = fs[16..32].try_into().unwrap();
+            let mut id = [0; 24];
+            let tree = u64::from_ne_bytes(sub[..8].try_into().unwrap());
+            id[..8].copy_from_slice(&tree.to_le_bytes());
+            id[8..].copy_from_slice(&sub[296..312]);
+            if uuid == [0; 16] || !valid_subvolume(&id) {
+                return (None, None);
+            }
+            (Some(uuid), Some(id))
+        }
+        _ => (None, None),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn volume_identity(directory: &File) -> (Option<[u8; 16]>, Option<[u8; 24]>) {
+    (apfs_volume_uuid(directory), None)
+}
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
+fn read_marker(directory: &File) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::openat(directory, ".sync", DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let file = match fs::openat(
+        &meta,
+        "ID",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let status = file.metadata()?;
+    ensure!(
+        status.is_file() && status.dev() == directory.metadata()?.dev(),
+        "invalid share ID file"
+    );
+    let mut value = Vec::new();
+    file.take(41).read_to_end(&mut value)?;
+    Ok(Some(value))
+}
+
+/// Call only after checking the persisted identity or legacy index witness.
+/// Existing markers are never overwritten, including malformed markers.
+pub(super) fn ensure_marker(
+    root: &super::OpenDirectory,
+    identity: RootIdentity,
+    share: &[u8],
+    folder_id: &str,
+) -> Result<RootIdentity> {
+    let Ok(local_id) = folder_id.parse::<i64>() else {
+        return Ok(identity);
+    };
+    let directory = &root.0;
+    ensure!(
+        RootIdentity::observe(directory)? == identity,
+        "share root changed"
+    );
+    let mut expected = share.to_vec();
+    expected.extend(local_id.to_le_bytes());
+    let marker = match read_marker(directory)? {
+        Some(raw) => raw,
+        None => {
+            ensure!(identity.marker.is_none(), "share ID disappeared");
+            let meta = root.child(b".sync", true)?;
+            ensure!(
+                meta.0.metadata()?.dev() == directory.metadata()?.dev(),
+                "share ID on another mount"
+            );
+            let mut file = File::from(fs::openat(
+                &meta.0,
+                "ID",
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )?);
+            file.write_all(&expected)?;
+            file.sync_all()?;
+            meta.0.sync_all()?;
+            directory.sync_all()?;
+            expected.clone()
+        }
+    };
+    ensure!(
+        marker == expected || marker == share,
+        "share ID does not match registration"
+    );
+    let current = RootIdentity::observe(directory)?;
+    ensure!(
+        current.pair == identity.pair
+            && current.volume_uuid == identity.volume_uuid
+            && current.subvolume == identity.subvolume
+            && current.marker == Some(Sha256::digest(marker).into()),
+        "share root changed"
+    );
+    Ok(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,10 +369,14 @@ mod tests {
         let before = RootIdentity {
             pair: [10, 123],
             volume_uuid: Some([1; 16]),
+            marker: Some([3; 32]),
+            subvolume: None,
         };
         let current = RootIdentity {
             pair: [20, 123],
             volume_uuid: Some([1; 16]),
+            marker: Some([3; 32]),
+            subvolume: None,
         };
         assert!(before.accepts(current));
         assert_ne!(before, current); // During a scan, still require exact identity.
@@ -163,21 +390,48 @@ mod tests {
         }));
         assert!(!before.accepts(RootIdentity {
             pair: [10, 123],
-            volume_uuid: Some([2; 16])
+            volume_uuid: Some([2; 16]),
+            ..current
         }));
         assert!(!before.accepts(RootIdentity {
             pair: [20, 124],
             ..current
         }));
+        assert!(!before.accepts(RootIdentity {
+            marker: None,
+            ..before
+        }));
+        assert!(!before.accepts(RootIdentity {
+            marker: Some([4; 32]),
+            ..before
+        }));
+        assert!(!RootIdentity {
+            marker: None,
+            ..before
+        }
+        .accepts(current));
+        let mut sub1 = [1; 24];
+        sub1[..8].copy_from_slice(&5u64.to_le_bytes());
+        let mut sub2 = [2; 24];
+        sub2[..8].copy_from_slice(&6u64.to_le_bytes());
+        assert!(!RootIdentity {
+            subvolume: Some(sub1),
+            ..before
+        }
+        .accepts(RootIdentity {
+            subvolume: Some(sub2),
+            ..before
+        }));
         let legacy = RootIdentity {
             volume_uuid: None,
+            marker: None,
             ..before
         };
         assert!(!legacy.accepts(current));
         assert!(legacy.accepts(before));
         assert_eq!(
             RootIdentity::from_config(Some(
-                &json!({"root_identity": [10, 123], "root_volume_uuid": "01".repeat(16)})
+                &json!({"root_identity": [10, 123], "root_volume_uuid": "01".repeat(16), "root_id_hash": "03".repeat(32)})
             ))?,
             Some(before)
         );

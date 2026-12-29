@@ -4,6 +4,7 @@
 
 from contextlib import closing
 import json
+import os
 import sqlite3
 import sys
 
@@ -47,6 +48,8 @@ class MountSafetyTests(DaemonTestCase):
                 config = json.loads(raw)
                 config.pop("root_identity", None)
                 config.pop("root_volume_uuid", None)
+                config.pop("root_id_hash", None)
+                config.pop("root_subvolume", None)
                 db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(config), fid))
 
         # Renaming the real directory and providing an empty replacement at
@@ -124,13 +127,28 @@ class MountSafetyTests(DaemonTestCase):
         actual = [status.st_dev, status.st_ino]
         wait_for("root bound", 12, lambda: config().get("root_identity") == actual)
         uuid = config().get("root_volume_uuid")
+        marker = owner.share / ".sync" / "ID"
+        from hashlib import sha256
+        raw_marker = marker.read_bytes()
+        self.assertEqual(len(raw_marker), 28)
+        self.assertEqual(raw_marker[-8:], int(fid).to_bytes(8, "little", signed=True))
+        self.assertEqual(config().get("root_id_hash"), sha256(raw_marker).hexdigest())
         if sys.platform == "darwin":
             self.assertRegex(uuid or "", r"^[0-9a-f]{32}$",
                              "macOS APFS observations must persist a real volume UUID")
-        else:
+        elif sys.platform != "linux":
             self.assertIsNone(uuid)
+        native_fs = os.environ.get("RUSTLE_SYNC_TEST_FS")
+        subvolume = config().get("root_subvolume")
+        if native_fs:
+            self.assertRegex(uuid or "", r"^[0-9a-f]{32}$",
+                             f"{native_fs} must return its actual filesystem UUID")
+            if native_fs == "btrfs":
+                self.assertRegex(subvolume or "", r"^[0-9a-f]{48}$")
+            else:
+                self.assertIsNone(subvolume)
 
-        def restart_with(pair, volume, *, absent=False, simulate_stamps=False):
+        def restart_with(pair, volume, *, absent=False, simulate_stamps=False, sub=subvolume):
             owner.stop()
             if absent:
                 (owner.share / filename).unlink(missing_ok=True)
@@ -140,11 +158,16 @@ class MountSafetyTests(DaemonTestCase):
                 saved["root_identity"] = pair
                 if volume is None:
                     saved.pop("root_volume_uuid", None)
+                    saved.pop("root_subvolume", None)
                 else:
                     saved["root_volume_uuid"] = volume
+                    if sub is None:
+                        saved.pop("root_subvolume", None)
+                    else:
+                        saved["root_subvolume"] = sub
                 db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(saved), fid))
                 if simulate_stamps:
-                    from rustle_sync.codec import decode, encode
+                    from disk_contract import decode, encode
                     # The former OS device number is also persisted in file
                     # fingerprints. Simulate it without touching signed bytes.
                     for path, raw_stamp in db.execute(
@@ -202,7 +225,72 @@ class MountSafetyTests(DaemonTestCase):
             self.assertEqual(received.read_bytes(), payload)
             self.assertEqual(config()["root_identity"], pair)
             self.assertEqual(config().get("root_volume_uuid"), volume)
+        if subvolume:
+            other_subvolume = subvolume[:16] + ("ab" * 16 if subvolume[16:] != "ab" * 16 else "cd" * 16)
+            restart_with(actual, uuid, absent=True, sub=other_subvolume)
+            wait_for("different Btrfs subvolume is rejected", 12, mount_alert)
+            self.assertEqual(signed_file(), before)
+            self.assertEqual(received.read_bytes(), payload)
+            self.assertEqual(config().get("root_subvolume"), other_subvolume)
         # Restoring the genuine root permits the real local deletion.
         restart_with(actual, uuid, absent=True)
         wait_for("verified root resumes legitimate deletion", 12,
                  lambda: not received.exists() and not mount_alert())
+
+    @requires_version("v2", feature="sync")
+    def test_full_share_id_is_required_and_copy_cannot_authorize_replacement(self):
+        owner = self.start_node("owner")
+        peer = self.start_node("follower", command=self.peer_command)
+        registration = owner.add("ab")
+        fid = registration["id"]
+        follow = peer.add("ab", registration["read_key"])
+        peer.connect(follow["id"], owner)
+        owner.connect(fid, peer)
+        write(owner, "keep.txt", b"must not disappear")
+        received = peer.share / "keep.txt"
+        wait_for("initial data", 12, lambda: received.is_file())
+        database = owner.state / "rustle-sync.sqlite3"
+        marker = owner.share / ".sync" / "ID"
+        original = marker.read_bytes()
+        def signed_file():
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute("SELECT entry FROM files WHERE folder=? AND path=?",
+                                  (fid, b"keep.txt")).fetchone()
+        before = signed_file()
+        self.assertIsNotNone(before)
+        def blocked():
+            self.assertEqual(signed_file(), before)
+            self.assertEqual(received.read_bytes(), b"must not disappear")
+            return any(alert["folder"] == fid and "restore the original mount" in alert["message"]
+                       for alert in owner.http("GET", "alerts")["alerts"])
+        owner.stop()
+        (owner.share / "keep.txt").unlink()
+        for replacement in (None, bytes([original[0] ^ 1]) + original[1:],
+                            original[:-1] + bytes([original[-1] ^ 1])):
+            marker.unlink(missing_ok=True)
+            if replacement is not None:
+                marker.write_bytes(replacement)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("DELETE FROM diagnostic_alerts WHERE folder=?", (fid,))
+            owner.start(10)
+            wait_for("missing or changed ID blocks deletion", 12, blocked)
+            owner.stop()
+            if replacement is None:
+                self.assertFalse(marker.exists(), "must not recreate a bound ID")
+        marker.write_bytes(original)
+        parked = owner.root / "parked"
+        owner.share.rename(parked)
+        owner.share.mkdir()
+        (owner.share / ".sync").mkdir()
+        marker.write_bytes(original)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM diagnostic_alerts WHERE folder=?", (fid,))
+        owner.start(10)
+        wait_for("copied ID cannot authorize a different directory", 12, blocked)
+        owner.stop()
+        marker.unlink()
+        marker.parent.rmdir()
+        owner.share.rmdir()
+        parked.rename(owner.share)
+        owner.start(10)
+        wait_for("actual deletion after original root restoration", 12, lambda: not received.exists())

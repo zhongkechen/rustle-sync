@@ -1467,6 +1467,7 @@ impl Session {
         } else if self.strict {
             Ok(Arc::new(Tree::new(BTreeMap::new(), &self.folder.key)?))
         } else {
+            self.folder.verify_bound_root()?;
             let tree = self.folder.tree()?;
             if self.rates.upload.enabled() {
                 return Ok(tree);

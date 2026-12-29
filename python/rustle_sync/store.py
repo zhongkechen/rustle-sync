@@ -241,6 +241,8 @@ class Store(StageProgress):
         if (config.path is not None and row.get("path") != config.path) or row.get("key") != config.key:
             row.pop("root_identity", None)
             row.pop("root_volume_uuid", None)
+            row.pop("root_id_hash", None)
+            row.pop("root_subvolume", None)
         row.update(write_record(config, FOLDER_FIELDS, arrays=_FOLDER_ARRAYS))
         row["format"] = folder_format(config.key)
         for field in ("selected", "excluded"):
@@ -293,6 +295,11 @@ class Store(StageProgress):
                     data.pop("root_volume_uuid", None)
                 else:
                     data["root_volume_uuid"] = identity.volume_uuid
+                for field, value in (("root_id_hash", identity.marker), ("root_subvolume", identity.subvolume)):
+                    if value is None:
+                        data.pop(field, None)
+                    else:
+                        data[field] = value
                 db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(data), folder_id))
 
     @staticmethod

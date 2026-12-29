@@ -3,6 +3,9 @@
 """Root observations: a stable APFS volume identity plus local inode."""
 
 import ctypes
+import hashlib
+import platform
+import fcntl
 from dataclasses import dataclass
 import os
 import stat
@@ -21,11 +24,13 @@ _FSOPT_REPORT_FULLSIZE = 0x4
 class RootIdentity:
     pair: tuple[int, int]
     volume_uuid: str | None = None
+    marker: str | None = None
+    subvolume: str | None = None
 
     @classmethod
     def from_config(cls, config):
         if "root_identity" not in config:
-            if "root_volume_uuid" in config:
+            if any(k in config for k in ("root_volume_uuid", "root_id_hash", "root_subvolume")):
                 raise ValueError("Orphan root volume UUID")
             return None
         pair = config["root_identity"]
@@ -38,13 +43,31 @@ class RootIdentity:
             or any(c not in "0123456789abcdef" for c in uuid)
         ):
             raise ValueError("Invalid root volume UUID")
-        return cls(tuple(pair), uuid)
+        def hex_field(name, length):
+            if name not in config:
+                return None
+            value = config[name]
+            if not isinstance(value, str) or len(value) != length or any(
+                    c not in "0123456789abcdef" for c in value):
+                raise ValueError("Invalid root identity extension")
+            return value
+        marker = hex_field("root_id_hash", 64)
+        subvolume = hex_field("root_subvolume", 48)
+        if subvolume is not None and (uuid is None or not _valid_subvolume(bytes.fromhex(subvolume))):
+            raise ValueError("Invalid root subvolume")
+        return cls(tuple(pair), uuid, marker, subvolume)
 
     def accepts(self, current):
         """Only an already verified stable volume may tolerate dev renumbering."""
-        if self.volume_uuid is None:
-            return self.pair == current.pair
-        return self.volume_uuid == current.volume_uuid and self.pair[1] == current.pair[1]
+        if self.marker is not None and self.marker != current.marker:
+            return False
+        if self.volume_uuid is not None and (
+                self.volume_uuid != current.volume_uuid or self.subvolume != current.subvolume):
+            return False
+        if self.pair == current.pair:
+            return True
+        return (self.marker is not None and self.volume_uuid is not None
+                and self.pair[1] == current.pair[1])
 
     def renumbering(self, current):
         if self.volume_uuid is not None and self.accepts(current) and self.pair[0] != current.pair[0]:
@@ -126,11 +149,145 @@ def _apfs_volume_uuid(directory):
     return _parse_volume_attributes(buffer.raw)
 
 
+def _valid_subvolume(value):
+    if len(value) != 24:
+        return False
+    tree = int.from_bytes(value[:8], "little")
+    return tree != 0 and (tree == 5 or value[8:] != bytes(16))
+
+
+def _linux_volume_identity(directory):
+    # asm-generic ioctl encoding, used by the supported Linux x86/arm64
+    # architectures. Never identify a remote, overlay or transient FS by fsid.
+    if platform.machine() not in ("x86_64", "aarch64", "arm64", "i686", "i386", "riscv64"):
+        return None, None
+    libc = ctypes.CDLL(None, use_errno=True)
+    buf = (ctypes.c_long * 64)()
+    if libc.fstatfs(directory, ctypes.byref(buf)):
+        return None, None
+    fs_type = buf[0] & 0xffffffff
+    try:
+        if fs_type in (0xEF53, 0x58465342):  # ext family, XFS
+            value = bytearray(17)
+            try:
+                fcntl.ioctl(directory, 0x80111500, value, True)  # FS_IOC_GETFSUUID
+            except OSError:
+                if fs_type == 0x58465342:
+                    if struct.calcsize("P") != 8:
+                        return None, None
+                    # XFS_IOC_FSGEOMETRY_V1 (64-bit layout): UUID at offset 64.
+                    geometry = bytearray(112)
+                    fcntl.ioctl(directory, 0x80705864, geometry, True)
+                    uuid = geometry[64:80]
+                    return (uuid.hex(), None) if uuid != bytes(16) else (None, None)
+                # Earlier Linux ext4 ABI: fsu_len, fsu_flags, UUID bytes.
+                legacy = bytearray(struct.pack("=II", 16, 0) + bytes(16))
+                fcntl.ioctl(directory, 0x8008662C, legacy, True)
+                if struct.unpack_from("=II", legacy) != (16, 0) or legacy[8:] == bytes(16):
+                    return None, None
+                return legacy[8:].hex(), None
+            if value[0] != 16 or value[1:] == bytes(16):
+                return None, None
+            return value[1:].hex(), None
+        if fs_type == 0x9123683E and struct.calcsize("P") == 8:  # Btrfs, 64-bit UAPI layout
+            fs = bytearray(1024)
+            sub = bytearray(504)
+            fcntl.ioctl(directory, 0x8400941F, fs, True)  # BTRFS_IOC_FS_INFO
+            fcntl.ioctl(directory, 0x81F8943C, sub, True)  # GET_SUBVOL_INFO
+            uuid = fs[16:32]
+            tree = struct.unpack_from("=Q", sub)[0]
+            identity = tree.to_bytes(8, "little") + sub[296:312]
+            if uuid == bytes(16) or not _valid_subvolume(identity):
+                return None, None
+            return uuid.hex(), identity.hex()
+    except OSError:
+        pass
+    return None, None
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+_ID_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _read_marker(directory):
+    try:
+        meta = os.open(b".sync", _DIR_FLAGS, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            fd = os.open(b"ID", _ID_FLAGS, dir_fd=meta)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as file:
+            status = os.fstat(file.fileno())
+            if not stat.S_ISREG(status.st_mode) or status.st_dev != os.fstat(directory).st_dev:
+                raise OSError(ROOT_UNAVAILABLE)
+            value = file.read(41)
+            return value
+    finally:
+        os.close(meta)
+
+
+def ensure_root_marker(root, identity, share, folder_id):
+    # Internal service folders do not use numeric on-disk share IDs.
+    try:
+        local_id = int(folder_id).to_bytes(8, "little", signed=True)
+    except (ValueError, OverflowError):
+        return identity
+    directory = os.open(root, _DIR_FLAGS)
+    try:
+        if observe_directory(directory) != identity:
+            raise OSError(ROOT_UNAVAILABLE)
+        marker = _read_marker(directory)
+        expected = share + local_id
+        if marker is None:
+            if identity.marker is not None:
+                raise OSError(ROOT_UNAVAILABLE)
+            try:
+                os.mkdir(b".sync", 0o755, dir_fd=directory)
+            except FileExistsError:
+                pass
+            meta = os.open(b".sync", _DIR_FLAGS, dir_fd=directory)
+            try:
+                if os.fstat(meta).st_dev != os.fstat(directory).st_dev:
+                    raise OSError(ROOT_UNAVAILABLE)
+                # Exclusive creation: never replace an existing identity.
+                fd = os.open(b"ID", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, 0o600, dir_fd=meta)
+                with os.fdopen(fd, "wb") as file:
+                    file.write(expected)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.fsync(meta)
+                os.fsync(directory)
+            finally:
+                os.close(meta)
+            marker = expected
+        # Older imported registrations may have the share-only marker.
+        if marker not in (share, expected):
+            raise OSError(ROOT_UNAVAILABLE)
+        current = observe_directory(directory)
+        if (current.pair != identity.pair or current.volume_uuid != identity.volume_uuid
+                or current.subvolume != identity.subvolume
+                or current.marker != hashlib.sha256(marker).hexdigest()
+                or root_identity(root) != current):
+            raise OSError(ROOT_UNAVAILABLE)
+        return current
+    finally:
+        os.close(directory)
+
+
 def observe_directory(directory):
     status = os.fstat(directory)
     if not stat.S_ISDIR(status.st_mode):
         raise OSError(ROOT_UNAVAILABLE)
-    return RootIdentity((status.st_dev, status.st_ino), _apfs_volume_uuid(directory))
+    uuid, subvolume = (_linux_volume_identity(directory) if sys.platform == "linux"
+                       else (_apfs_volume_uuid(directory), None))
+    marker = _read_marker(directory)
+    return RootIdentity((status.st_dev, status.st_ino), uuid,
+                        hashlib.sha256(marker).hexdigest() if marker is not None else None,
+                        subvolume)
 
 
 def root_identity(root):

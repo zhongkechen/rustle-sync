@@ -1137,6 +1137,26 @@ impl Folder {
         self.stored.as_ref().map(|stored| stored.id.as_str())
     }
 
+    /// A bound root must be verified before advertising the current index.
+    /// A changed runtime device is only accepted after scan atomically rebases it.
+    pub(crate) fn verify_bound_root(&self) -> Result<()> {
+        if let Some(stored) = &self.stored {
+            let store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
+            let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())
+                .context(RootUnavailable)?;
+            if let Some(expected) = expected {
+                let current = OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?;
+                ensure!(
+                    current.pair == expected.pair && expected.accepts(current),
+                    RootUnavailable
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn scan(&self) -> Result<()> {
         self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
     }
@@ -1148,20 +1168,23 @@ impl Folder {
         if self.key.can_write() {
             self.scan()
         } else if self.running() {
+            if self.stored.is_some() {
+                self.verify_readonly_root(&mut self.index.lock().unwrap())?;
+            }
             self.refresh_markers_if_needed()
         } else {
             Ok(())
         }
     }
 
-    fn publish_recovery(&self, index: &mut Index) -> Result<()> {
+    fn verify_readonly_root(&self, index: &mut Index) -> Result<RootIdentity> {
         let stored = self
             .stored
             .as_ref()
-            .context("missing F replica registration")?;
+            .context("missing persisted share registration")?;
         let mut store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
-        let identity = root.root_identity()?;
+        let mut identity = root.root_identity()?;
         let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())
             .context(RootUnavailable)?;
         ensure!(
@@ -1169,14 +1192,25 @@ impl Folder {
             RootUnavailable
         );
         if expected.is_none() {
-            let mut witness = index.entries.is_empty();
+            let mut witness = if self.key.kind == b'F' {
+                index.entries.is_empty()
+            } else {
+                !index
+                    .entries
+                    .values()
+                    .any(|record| record.stamp.is_some() || record.attribute_stamp.is_some())
+            };
             for (path, record) in &index.entries {
                 let Some(stamp) = record.stamp else { continue };
                 let main = record.entry.field("main")?;
                 if main.num("state")? != 1 {
                     continue;
                 }
-                let disk = crate::decrypt::portable::wire_source(path, main)?;
+                let disk = if self.key.kind == b'F' {
+                    crate::decrypt::portable::wire_source(path, main)?
+                } else {
+                    read_path(self.key.logical(main)?.field("path")?)?
+                };
                 if share_file_status(&self.root, &disk)
                     .ok()
                     .flatten()
@@ -1196,7 +1230,15 @@ impl Folder {
                 RootUnavailable
             );
         }
-        if expected != Some(identity) {
+        if expected != Some(identity)
+            || (identity.marker.is_none() && stored.id.parse::<i64>().is_ok())
+        {
+            ensure!(
+                OpenDirectory::root(&self.root)?.root_identity()? == identity,
+                RootUnavailable
+            );
+            identity = root_identity::ensure_marker(&root, identity, &self.key.share, &stored.id)
+                .context(RootUnavailable)?;
             ensure!(
                 OpenDirectory::root(&self.root)?.root_identity()? == identity,
                 RootUnavailable
@@ -1206,6 +1248,10 @@ impl Folder {
                 index.rebase_device(old, new);
             }
         }
+        Ok(identity)
+    }
+
+    fn publish_recovery(&self, index: &mut Index, identity: RootIdentity) -> Result<()> {
         let Some(public) = index.public.as_ref() else {
             return Ok(());
         };
@@ -1245,6 +1291,11 @@ impl Folder {
         self.set_remote_live(None);
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
+            let identity = if self.stored.is_some() {
+                Some(self.verify_readonly_root(&mut index)?)
+            } else {
+                None
+            };
             if self.key.kind == b'F' {
                 // Recover warnings from the signed index even when the
                 // writer is unavailable after restart.
@@ -1256,8 +1307,8 @@ impl Folder {
                         }
                     }
                 }
-                if self.stored.is_some() {
-                    if let Err(error) = self.publish_recovery(&mut index) {
+                if let Some(identity) = identity {
+                    if let Err(error) = self.publish_recovery(&mut index, identity) {
                         log::warn!("Could not publish portable F recovery generation: {error}");
                     }
                 }
@@ -1383,9 +1434,20 @@ impl Folder {
         {
             return Err(RootUnavailable.into());
         }
-        if expected != Some(identity) {
+        if expected != Some(identity)
+            || (identity.marker.is_none()
+                && self
+                    .registration_id()
+                    .is_some_and(|id| id.parse::<i64>().is_ok()))
+        {
             if let (Some(mut store), Some(id)) = (store, self.registration_id()) {
-                store.bind_root_identity(id, identity)?;
+                let bound = root_identity::ensure_marker(&root, identity, &self.key.share, id)
+                    .context(RootUnavailable)?;
+                ensure!(
+                    OpenDirectory::root(&self.root)?.root_identity()? == bound,
+                    RootUnavailable
+                );
+                store.bind_root_identity(id, bound)?;
             }
         }
         if !scan.changes.is_empty() {

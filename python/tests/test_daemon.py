@@ -244,7 +244,7 @@ class DaemonTests(unittest.TestCase):
         renamed = "moved/nested/renamed"
         self.eventually(lambda: renamed in indexed() and relative not in indexed())
 
-        (root / ".sync").mkdir()
+        self.assertTrue((root / ".sync" / "ID").is_file())
         rules = root / ".sync" / "IgnoreList"
         rules.write_bytes(b"/moved/**/renamed\n")
         self.eventually(lambda: renamed not in indexed())

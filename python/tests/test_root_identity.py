@@ -16,19 +16,30 @@ from rustle_sync.store import Store
 
 class RootIdentityTests(unittest.TestCase):
     def test_root_continuity_requires_stable_volume_and_inode(self):
-        before = RootIdentity((10, 123), "01" * 16)
-        current = RootIdentity((20, 123), "01" * 16)
+        before = RootIdentity((10, 123), "01" * 16, "03" * 32)
+        current = RootIdentity((20, 123), "01" * 16, "03" * 32)
         self.assertTrue(before.accepts(current))
         self.assertNotEqual(before, current)
-        for bad in (RootIdentity((20, 123), "02" * 16), RootIdentity((20, 123)),
-                    RootIdentity((10, 123), "02" * 16), RootIdentity((20, 124), "01" * 16)):
+        for bad in (RootIdentity((20, 123), "02" * 16, before.marker),
+                    RootIdentity((20, 123), None, before.marker),
+                    RootIdentity((10, 123), "02" * 16, before.marker),
+                    RootIdentity((20, 124), "01" * 16, before.marker),
+                    RootIdentity(before.pair, before.volume_uuid),
+                    RootIdentity(before.pair, before.volume_uuid, "04" * 32)):
             self.assertFalse(before.accepts(bad))
+        legacy_uuid = RootIdentity(before.pair, before.volume_uuid)
+        self.assertFalse(legacy_uuid.accepts(current))
+        self.assertTrue(legacy_uuid.accepts(before))
+        sub1 = "0500000000000000" + "01" * 16
+        sub2 = "0600000000000000" + "02" * 16
+        self.assertFalse(RootIdentity(before.pair, before.volume_uuid, before.marker, sub1).accepts(
+            RootIdentity(before.pair, before.volume_uuid, before.marker, sub2)))
         legacy = RootIdentity((10, 123))
         self.assertTrue(legacy.accepts(before))
         self.assertFalse(legacy.accepts(current))
         self.assertEqual(RootIdentity.from_config({"root_identity": [10, 123]}), legacy)
         self.assertEqual(RootIdentity.from_config(
-            {"root_identity": [10, 123], "root_volume_uuid": "01" * 16}), before)
+            {"root_identity": [10, 123], "root_volume_uuid": "01" * 16, "root_id_hash": "03" * 32}), before)
         for invalid in ({"root_volume_uuid": "01" * 16},
                         {"root_identity": [10, 123], "root_volume_uuid": "00" * 16},
                         {"root_identity": [10, 123], "root_volume_uuid": None},
@@ -71,15 +82,15 @@ class RootIdentityTests(unittest.TestCase):
                 child_observation = root_identity(child)
                 self.assertEqual(observation.volume_uuid, child_observation.volume_uuid)
                 self.assertNotEqual(observation.pair[1], child_observation.pair[1])
-            else:
+            elif sys.platform != "linux":
                 self.assertIsNone(observation.volume_uuid)
 
 
     def test_atomic_rebase_keeps_signed_rows_and_other_fields(self):
         with tempfile.TemporaryDirectory() as tmp, closing(Store(Path(tmp))) as store:
-            before = RootIdentity((10, 123), "01" * 16)
-            after = RootIdentity((20, 123), "01" * 16)
-            config = {"root_identity": [10, 123], "root_volume_uuid": before.volume_uuid,
+            before = RootIdentity((10, 123), "01" * 16, "03" * 32)
+            after = RootIdentity((20, 123), "01" * 16, "03" * 32)
+            config = {"root_identity": [10, 123], "root_volume_uuid": before.volume_uuid, "root_id_hash": before.marker,
                       "other": "untouched"}
             # The storage boundary treats the signed bytes as opaque. E2E
             # coverage below it exercises actual signature preservation.

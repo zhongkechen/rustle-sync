@@ -522,6 +522,8 @@ impl SqliteStore {
             tx.execute("DELETE FROM partial_stage_progress WHERE folder=?1", [id])?;
             data.remove("root_identity");
             data.remove("root_volume_uuid");
+            data.remove("root_id_hash");
+            data.remove("root_subvolume");
             tx.execute(
                 "DELETE FROM settings WHERE name=?1",
                 [format!("public:{id}")],
@@ -539,6 +541,8 @@ impl SqliteStore {
             tx.execute("DELETE FROM partial_stage_progress WHERE folder=?1", [id])?;
             data.remove("root_identity");
             data.remove("root_volume_uuid");
+            data.remove("root_id_hash");
+            data.remove("root_subvolume");
         }
         write_disk_preferences(&mut data, &entry.prefs);
         for (key, value) in [
@@ -938,6 +942,16 @@ impl SqliteStore {
                 config.insert("root_volume_uuid".into(), json!(hex::encode(uuid)));
             } else {
                 config.remove("root_volume_uuid");
+            }
+            for (field, value) in [
+                ("root_id_hash", identity.marker.map(hex::encode)),
+                ("root_subvolume", identity.subvolume.map(hex::encode)),
+            ] {
+                if let Some(value) = value {
+                    config.insert(field.into(), json!(value));
+                } else {
+                    config.remove(field);
+                }
             }
             tx.execute(
                 "UPDATE folders SET config=?1 WHERE id=?2",
@@ -1509,6 +1523,8 @@ mod tests {
         let before = RootIdentity {
             pair: [10, 123],
             volume_uuid: Some([1; 16]),
+            marker: Some([3; 32]),
+            subvolume: None,
         };
         let after = RootIdentity {
             pair: [20, 123],
@@ -1521,6 +1537,7 @@ mod tests {
                 json!({
                     "root_identity": before.pair,
                     "root_volume_uuid": hex::encode([1;16]),
+                    "root_id_hash": hex::encode([3;32]),
                     "other": "untouched"
                 })
                 .to_string()
