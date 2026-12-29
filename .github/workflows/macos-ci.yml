@@ -91,7 +91,10 @@ jobs:
           fi
           printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
           printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
+      # Persistent self-hosted Cargo homes do not need remote cache restore/save.
+      # Avoid the post-job cache save that timed out after successful builds.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: rust
           key: macos-ci-debug-${{ runner.environment }}
@@ -197,7 +200,10 @@ jobs:
             openssl_dir="$(brew --prefix openssl@3)"
           fi
           printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+      # Persistent self-hosted Cargo homes do not need remote cache restore/save.
+      # Avoid the post-job cache save that timed out after successful builds.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: rust
           key: macos-ci-dmg-${{ runner.environment }}

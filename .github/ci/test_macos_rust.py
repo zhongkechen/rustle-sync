@@ -128,3 +128,12 @@ class MacOSRustTests(unittest.TestCase):
         for command in ("fmt --check", "test --locked", "build --locked"):
             self.assertIn("rustup run stable cargo " + command, verify)
         self.assertNotIn("cargo +stable", verify)
+
+    def test_rust_cache_runs_only_on_github_hosted_macos(self):
+        workflow = WORKFLOW.read_text()
+        verify, dmg = workflow.split("\n  verify:\n", 1)[1].split("\n  dmg:\n", 1)
+        dmg = dmg.split("\n  publish:\n", 1)[0]
+        for job in (verify, dmg):
+            cache = job.split("      - uses: Swatinem/rust-cache@", 1)[1].split("      - ", 1)[0]
+            self.assertIn("if: runner.environment == 'github-hosted'", cache)
+            self.assertIn("workspaces: rust", cache)
