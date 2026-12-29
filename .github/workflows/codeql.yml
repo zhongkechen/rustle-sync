@@ -22,17 +22,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  select-swift-runner:
-    uses: ./.github/workflows/macos-runner.yml
-    secrets:
-      MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
-
   analyze:
-    needs: select-swift-runner
     name: Analyze (${{ matrix.language }})
-    # The selector returns only macOS runner labels; all other languages stay
-    # on hosted Ubuntu, even when MACOS_RUNNER_MODE=self-hosted.
-    runs-on: ${{ fromJSON(matrix.language == 'swift' && (needs.select-swift-runner.outputs.labels || '"macos-15"') || '"ubuntu-latest"') }}
+    # CodeQL traced extraction does not support macOS/Xcode SDK 27 or
+    # Swift 6.4. Pin a compatible GitHub-hosted image, never self-hosted.
+    runs-on: ${{ matrix.language == 'swift' && 'macos-15' || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       security-events: write
@@ -59,18 +53,19 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Verify Swift CodeQL prerequisites on self-hosted macOS
-      if: matrix.language == 'swift' && runner.environment == 'self-hosted'
+    - name: Select supported Xcode for Swift CodeQL
+      if: matrix.language == 'swift'
       shell: bash
       run: |
-        test "$(uname -m)" = arm64
-        xcode-select -p
+        # The macos-15 image includes Xcode 26.3. Selecting the toolchain
+        # per job avoids following macos-latest or the default Xcode.
+        export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+        test -d "$DEVELOPER_DIR"
+        sw_vers
+        xcodebuild -version
         xcrun swift --version
-        # CodeQL's macOS bundle requires Rosetta 2 on Apple Silicon.
-        if ! /usr/bin/arch -x86_64 /usr/bin/true; then
-          echo "::error::Rosetta 2 is required for CodeQL on Apple Silicon. Install it on the isolated runner before retrying."
-          exit 1
-        fi
+        xcrun --sdk macosx --show-sdk-version
+        printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
     - name: Initialize CodeQL
       uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
