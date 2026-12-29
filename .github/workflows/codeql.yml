@@ -8,8 +8,6 @@ on:
       - '**/*.md'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'Package.swift'
   pull_request:
     branches: [ "master" ]
   schedule:
@@ -26,7 +24,9 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    # CodeQL traced extraction does not support macOS/Xcode SDK 27 or
+    # Swift 6.4. Pin a compatible GitHub-hosted image, never self-hosted.
+    runs-on: ${{ matrix.language == 'swift' && 'macos-15' || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       security-events: write
@@ -45,11 +45,27 @@ jobs:
           build-mode: none
         - language: rust
           build-mode: none
+        - language: swift
+          build-mode: autobuild
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+
+    - name: Select supported Xcode for Swift CodeQL
+      if: matrix.language == 'swift'
+      shell: bash
+      run: |
+        # The macos-15 image includes Xcode 26.3. Selecting the toolchain
+        # per job avoids following macos-latest or the default Xcode.
+        export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+        test -d "$DEVELOPER_DIR"
+        sw_vers
+        xcodebuild -version
+        xcrun swift --version
+        xcrun --sdk macosx --show-sdk-version
+        printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
     - name: Initialize CodeQL
       uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

@@ -655,6 +655,9 @@ try {
             if (error.code !== "ESRCH" && error.code !== "EPERM") throw error;
         }
     }
+    // Browser helpers on macOS can inherit stderr even after the parent
+    // has been killed. Closing our read end prevents a post-test pipe hang.
+    browser.stderr.destroy();
     browser.stdio[3].destroy();
     browser.stdio[4].destroy();
 }
