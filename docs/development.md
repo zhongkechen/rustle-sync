@@ -357,7 +357,10 @@ payloads, a truncated stream and trailing data.
 A separate `state_notify` can arrive before the merge stream's `id`.
 It grants no access. Check `peer` and `share` against the tunnel even when
 an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
-and write grants. Standard shares still require the public key.
+and write grants. Standard shares require a verified writer public key.
+A new reader may omit `pk` on its first request. Accept this only when the
+local key matches the share. Keep the tunnel identity and manifest signature
+checks in both directions.
 
 Members advertising `tunnel_revocation=1` can receive a tunnel rejection
 inside TLS. For other members the owner signals revocation during client

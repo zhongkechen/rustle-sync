@@ -683,8 +683,17 @@ impl Session {
         // Advanced manifests use the signer's ACL entry, not an id.pk.
         let public = if self.folder.key.advanced.is_some() {
             None
-        } else {
+        } else if msg.get("pk").is_some() {
             self.folder.remember_public(msg.data("pk")?)?
+        } else {
+            // A new reader can request the first root before it has learned the writer's key.
+            let public = self.folder.public().context("missing share public key")?;
+            Some(
+                self.folder
+                    .key
+                    .verify_public(public.as_bytes())
+                    .context("invalid local share public key")?,
+            )
         };
         if let Some((name, callback)) = msg
             .get("name")
@@ -2968,10 +2977,29 @@ mod tests {
     }
 
     #[test]
-    fn standard_identity_requires_a_public_key() -> Result<()> {
+    fn standard_identity_without_pk_requires_a_verified_share_key() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (session, _peer) = session(dir.path(), ShareKey::generate(Some(2), None)?)?;
-        assert!(session.check_identity(&peer_identity(&session)).is_err());
+        let key = ShareKey::generate(Some(2), None)?;
+        let read = ShareKey::parse(&key.read_key())?;
+        let (writer, _peer) = session(dir.path(), key)?;
+        let identity = peer_identity(&writer);
+        let public = writer.folder.public().context("writer public key")?;
+        assert_eq!(writer.check_identity(&identity)?, Some(public));
+        for field in ["peer", "share"] {
+            let mut changed = identity.clone();
+            changed.put(field, bytes(b"mismatch"));
+            assert!(writer.check_identity(&changed).is_err());
+        }
+        let other = tempfile::tempdir()?;
+        let (reader, _peer) = session(other.path(), read)?;
+        let mut id = peer_identity(&reader);
+        assert!(reader.check_identity(&id).is_err());
+        id.put("pk", bytes(public.to_bytes()));
+        assert_eq!(reader.check_identity(&id)?, Some(public));
+        assert_eq!(
+            reader.check_identity(&peer_identity(&reader))?,
+            Some(public)
+        );
         Ok(())
     }
 

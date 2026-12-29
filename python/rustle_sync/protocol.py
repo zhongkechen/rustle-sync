@@ -706,8 +706,8 @@ def open_state(tunnel, public, password, local_root=None, *, version=VERSION,
     if advanced_key is None:
         hash_fn = sha256 if len(password) == 32 else sha
         check_pk = (lambda pk: len(pk) == 32 and hash_fn(pk) == password) if verify_public is None else verify_public
-        remote_public = remote[b"pk"]
-        if not check_pk(remote_public):
+        remote_public = remote.get(b"pk")
+        if remote_public is None or not check_pk(remote_public):
             if share_public is None or not check_pk(share_public):
                 raise ValueError("Remote identity does not match the authorized share")
             remote_public = share_public
