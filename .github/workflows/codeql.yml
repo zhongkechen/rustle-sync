@@ -8,8 +8,6 @@ on:
       - '**/*.md'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'Package.swift'
   pull_request:
     branches: [ "master" ]
   schedule:
@@ -24,9 +22,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  select-swift-runner:
+    uses: ./.github/workflows/macos-runner.yml
+    secrets:
+      MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
+
   analyze:
+    needs: select-swift-runner
     name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    # The selector returns only macOS runner labels; all other languages stay
+    # on hosted Ubuntu, even when MACOS_RUNNER_MODE=self-hosted.
+    runs-on: ${{ fromJSON(matrix.language == 'swift' && (needs.select-swift-runner.outputs.labels || '"macos-15"') || '"ubuntu-latest"') }}
     timeout-minutes: 30
     permissions:
       security-events: write
@@ -45,11 +51,26 @@ jobs:
           build-mode: none
         - language: rust
           build-mode: none
+        - language: swift
+          build-mode: autobuild
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+
+    - name: Verify Swift CodeQL prerequisites on self-hosted macOS
+      if: matrix.language == 'swift' && runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        test "$(uname -m)" = arm64
+        xcode-select -p
+        xcrun swift --version
+        # CodeQL's macOS bundle requires Rosetta 2 on Apple Silicon.
+        if ! /usr/bin/arch -x86_64 /usr/bin/true; then
+          echo "::error::Rosetta 2 is required for CodeQL on Apple Silicon. Install it on the isolated runner before retrying."
+          exit 1
+        fi
 
     - name: Initialize CodeQL
       uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

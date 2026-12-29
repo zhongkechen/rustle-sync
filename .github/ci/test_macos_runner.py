@@ -133,7 +133,34 @@ class MacOSRunnerTests(unittest.TestCase):
                 self.assertIn("runs-on: macos-15", artifact)
         self.assertIn("vars.MACOS_RUNNER_MODE == 'self-hosted' || needs.changes.outputs.macos_required == 'false'",
                       (WORKFLOWS / "homebrew.yml").read_text())
-        self.assertIn("runs-on: macos-latest", (WORKFLOWS / "codeql-swift.yml").read_text())
+    def test_codeql_unified_matrix_keeps_only_swift_on_mac(self):
+        workflow = (WORKFLOWS / "codeql.yml").read_text()
+        self.assertFalse((WORKFLOWS / "codeql-swift.yml").exists())
+        self.assertIn('name: "CodeQL Advanced"', workflow)
+        self.assertIn("uses: ./.github/workflows/macos-runner.yml", workflow)
+        self.assertIn("needs: select-swift-runner", workflow)
+        self.assertIn("matrix.language == 'swift' && (needs.select-swift-runner.outputs.labels", workflow)
+        self.assertIn("|| '\"ubuntu-latest\"'", workflow)
+        self.assertIn("|| '\"macos-15\"'", workflow)
+        entries = [line.split(": ", 1)[1] for line in workflow.splitlines()
+                   if line.strip().startswith("- language: ")]
+        self.assertCountEqual(entries, ["actions", "javascript-typescript", "python", "rust", "swift"])
+        for language in entries:
+            mode = "autobuild" if language == "swift" else "none"
+            self.assertIn(f"- language: {language}\n          build-mode: {mode}", workflow)
+        self.assertNotIn("'packaging/macos/**'", workflow)
+        self.assertNotIn("'Package.swift'", workflow)
+        self.assertIn('category: "/language:${{matrix.language}}"', workflow)
+        self.assertIn("security-events: write", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertNotIn("continue-on-error", workflow)
+        self.assertIn("if: matrix.language == 'swift' && runner.environment == 'self-hosted'", workflow)
+        self.assertIn("xcrun swift --version", workflow)
+        self.assertIn("/usr/bin/arch -x86_64 /usr/bin/true", workflow)
+        route = (WORKFLOWS / "macos-runner.yml").read_text()
+        self.assertIn("github.event_name == 'schedule'", route)
+        self.assertIn("github.actor == github.repository_owner", route)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route)
 
 
 if __name__ == "__main__":
