@@ -316,8 +316,26 @@ must leave that checkpoint and the live working tree untouched.
 A connected writable registration can persist a local root identity in
 `folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
 This is local observation state, not part of the signed network history.
+On macOS, an APFS registration may additionally persist
+`folders.config.root_volume_uuid`, containing the 16-byte filesystem volume
+UUID as 32 lowercase hexadecimal characters (nonzero). This optional v1
+extension is obtained from the same opened root directory as the device and
+inode, not a mount path or display name. If present, both UUID and inode must
+match; a changed device number alone is allowed and updated after a successful
+root check. If the volume UUID is unavailable or different, the root remains
+unverified even when the numeric device and inode match. A legacy registration
+without a UUID must match the full previous pair before backfilling the UUID;
+a missing pair still requires the existing local file witness for a populated
+index. Within a scan or signed removal the exact live observation must remain
+unchanged. Non-APFS filesystems keep the existing pair-only behavior.
+Older binaries do not consult this extension; use updated implementations
+when relying on this verification across daemon handoffs.
+
 A missing or different root must not produce deletions. An explicit reconnect
-can clear this observation together with the earlier root's file fingerprints.
+clears the pair and volume UUID together with the earlier root's file fingerprints.
+When an older registration cannot verify continuity after a device renumber,
+first independently confirm the correct volume and directory, then disconnect
+and reconnect the share to revalidate it; never trust the inode alone.
 
 Persist device settings, pause state, folder preferences, selections and
 exclusions across handoffs. In this document, `settings.peer_id` means

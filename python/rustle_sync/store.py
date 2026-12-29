@@ -15,6 +15,7 @@ from threading import RLock
 
 from .codec import decode, encode
 from .identity import generate_peer_id
+from .root_identity import ROOT_UNAVAILABLE, RootIdentity
 from .state_contract import (
     APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, folder_format,
     read_folder_selection, read_record, valid_folder_id, write_folder_selection, write_record,
@@ -239,6 +240,7 @@ class Store(StageProgress):
         row = json.loads(saved[0]) if saved else {}
         if (config.path is not None and row.get("path") != config.path) or row.get("key") != config.key:
             row.pop("root_identity", None)
+            row.pop("root_volume_uuid", None)
         row.update(write_record(config, FOLDER_FIELDS, arrays=_FOLDER_ARRAYS))
         row["format"] = folder_format(config.key)
         for field in ("selected", "excluded"):
@@ -263,14 +265,21 @@ class Store(StageProgress):
     def root_identity(self, folder_id):
         with self.transaction() as db:
             row = db.execute("SELECT config FROM folders WHERE id=?", (folder_id,)).fetchone()
-        return json.loads(row[0]).get("root_identity") if row else None
+        try:
+            return RootIdentity.from_config(json.loads(row[0])) if row else None
+        except (ValueError, TypeError) as error:
+            raise OSError(ROOT_UNAVAILABLE) from error
 
     def bind_root_identity(self, folder_id, identity):
         with self.transaction() as db:
             row = db.execute("SELECT config FROM folders WHERE id=?", (folder_id,)).fetchone()
             if row is not None:
                 data = json.loads(row[0])
-                data["root_identity"] = identity
+                data["root_identity"] = list(identity.pair)
+                if identity.volume_uuid is None:
+                    data.pop("root_volume_uuid", None)
+                else:
+                    data["root_volume_uuid"] = identity.volume_uuid
                 db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(data), folder_id))
 
     def advanced_share(self, folder_id):

@@ -31,6 +31,7 @@ from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .posix_acl import publication_acl, resolve_acl
 from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
+from .root_identity import ROOT_UNAVAILABLE, root_identity
 from .store import FileRecord
 from .streams import (
     MAX_XATTR, StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr,
@@ -51,19 +52,6 @@ DIRECT_ROUTE_RECENT_SECONDS = 15
 
 def idle_poll_seconds(streak):
     return min(MAX_IDLE_SECONDS, 3 * (2 ** min(streak, 2)))
-
-
-ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
-
-
-def root_identity(root):
-    try:
-        status = root.stat(follow_symlinks=False)
-    except OSError:
-        raise OSError(ROOT_UNAVAILABLE) from None
-    if not stat.S_ISDIR(status.st_mode):
-        raise OSError(ROOT_UNAVAILABLE)
-    return [status.st_dev, status.st_ino]
 
 
 def disk_stamp(path):
@@ -570,7 +558,7 @@ class Folder:
         if self.key.signer is not None:
             identity = root_identity(root)
             expected = self.store.root_identity(config.id)
-            if expected is not None and expected != identity:
+            if expected is not None and not expected.accepts(identity):
                 raise OSError(ROOT_UNAVAILABLE)
         if watch is not None:
             watch(root)
@@ -623,7 +611,7 @@ class Folder:
                 # Before binding a legacy volume, require a path whose saved
                 # device and inode still match on the root filesystem.
                 if not any(
-                    kind != "xattr" and status.st_dev == identity[0]
+                    kind != "xattr" and status.st_dev == identity.pair[0]
                     and (record := records.get(self.wire_path(path))) is not None
                     and record.stamp and record.stamp[:2] == (status.st_dev, status.st_ino)
                     for path, (kind, status, _, _) in present_disk.items()
@@ -732,7 +720,7 @@ class Folder:
                 if identity is not None:
                     if root_identity(root) != identity:
                         raise OSError(ROOT_UNAVAILABLE)
-                    if expected is None:
+                    if expected != identity:
                         self.store.bind_root_identity(config.id, identity)
                 present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
                 if self.key.is_ciphertext_only:
@@ -785,7 +773,7 @@ class Folder:
             try:
                 identity = root_identity(root)
                 expected = self.store.root_identity(config.id)
-                if expected is not None and expected != identity:
+                if expected is not None and not expected.accepts(identity):
                     raise OSError(ROOT_UNAVAILABLE)
                 if expected is None:
                     # A populated legacy replica must prove it is still on
@@ -805,10 +793,13 @@ class Folder:
                                     status = os.fstat(source.fileno())
                         except (OSError, ValueError):
                             continue
-                        if status.st_dev == identity[0] and (status.st_dev, status.st_ino) == record.stamp[:2]:
+                        if status.st_dev == identity.pair[0] and (status.st_dev, status.st_ino) == record.stamp[:2]:
                             witness = True
                             break
                     if not witness or root_identity(root) != identity:
+                        raise OSError(ROOT_UNAVAILABLE)
+                if expected != identity:
+                    if root_identity(root) != identity:
                         raise OSError(ROOT_UNAVAILABLE)
                     self.store.bind_root_identity(config.id, identity)
                 if (not public or not records or self.partials
@@ -886,10 +877,11 @@ class Folder:
         # A complete observed file is required; do not infer a deletion from
         # a placeholder, an unfinished download or an inaccessible mount.
         root = Path(self.config.path)
-        identity = self.store.root_identity(self.config.id)
+        expected = self.store.root_identity(self.config.id)
+        identity = root_identity(root)
         wire = self.wire_path(path)
         previous = self.records.get(wire)
-        if (identity is None or root_identity(root) != identity
+        if (expected is None or not expected.accepts(identity)
                 or not self.visible(path) or IgnoreRules.read(root).excludes(path)
                 or previous is None or previous.stamp is None
                 or wire in self.partials):

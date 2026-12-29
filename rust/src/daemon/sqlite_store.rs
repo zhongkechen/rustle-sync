@@ -477,6 +477,7 @@ impl SqliteStore {
             tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
             tx.execute("DELETE FROM partial_stage_progress WHERE folder=?1", [id])?;
             data.remove("root_identity");
+            data.remove("root_volume_uuid");
             tx.execute(
                 "DELETE FROM settings WHERE name=?1",
                 [format!("public:{id}")],
@@ -493,6 +494,7 @@ impl SqliteStore {
             tx.execute("DELETE FROM partial_files WHERE folder=?1", [id])?;
             tx.execute("DELETE FROM partial_stage_progress WHERE folder=?1", [id])?;
             data.remove("root_identity");
+            data.remove("root_volume_uuid");
         }
         write_disk_preferences(&mut data, &entry.prefs);
         for (key, value) in [
@@ -856,7 +858,11 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(crate) fn bind_root_identity(&mut self, id: &str, identity: [u64; 2]) -> Result<()> {
+    pub(crate) fn bind_root_identity(
+        &mut self,
+        id: &str,
+        identity: crate::folder::RootIdentity,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -867,7 +873,12 @@ impl SqliteStore {
             .optional()?;
         if let Some(raw) = raw {
             let mut config: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
-            config.insert("root_identity".into(), json!(identity));
+            config.insert("root_identity".into(), json!(identity.pair));
+            if let Some(uuid) = identity.volume_uuid {
+                config.insert("root_volume_uuid".into(), json!(hex::encode(uuid)));
+            } else {
+                config.remove("root_volume_uuid");
+            }
             tx.execute(
                 "UPDATE folders SET config=?1 WHERE id=?2",
                 params![serde_json::to_string(&config)?, id],

@@ -33,6 +33,8 @@ mod partial;
 mod posix_acl;
 mod stored_index;
 pub(crate) use stored_index::StoredIndex;
+mod root_identity;
+pub(crate) use root_identity::RootIdentity;
 mod selective;
 mod streams;
 mod volume;
@@ -1140,14 +1142,11 @@ impl Folder {
             .context("missing F replica registration")?;
         let mut store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
-        let identity = root.identity()?;
-        let expected = store
-            .folder_config(&stored.id)?
-            .and_then(|config| config.get("root_identity").cloned())
-            .map(serde_json::from_value::<[u64; 2]>)
-            .transpose()?;
+        let identity = root.root_identity()?;
+        let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())
+            .context(RootUnavailable)?;
         ensure!(
-            expected.is_none_or(|prior| prior == identity),
+            expected.is_none_or(|prior| prior.accepts(identity)),
             RootUnavailable
         );
         if expected.is_none() {
@@ -1164,7 +1163,7 @@ impl Folder {
                     .flatten()
                     .is_some_and(|status| {
                         let status = status.to_stamp();
-                        status.dev == identity[0]
+                        status.dev == identity.pair[0]
                             && status.dev == stamp.dev
                             && status.ino == stamp.ino
                     })
@@ -1174,7 +1173,13 @@ impl Folder {
                 }
             }
             ensure!(
-                witness && OpenDirectory::root(&self.root)?.identity()? == identity,
+                witness && OpenDirectory::root(&self.root)?.root_identity()? == identity,
+                RootUnavailable
+            );
+        }
+        if expected != Some(identity) {
+            ensure!(
+                OpenDirectory::root(&self.root)?.root_identity()? == identity,
                 RootUnavailable
             );
             store.bind_root_identity(&stored.id, identity)?;
@@ -1238,21 +1243,19 @@ impl Folder {
             return self.reconcile_scan_markers(&index);
         }
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
-        let identity = root.identity()?;
+        let identity = root.root_identity()?;
         let store = self
             .stored
             .as_ref()
             .map(|stored| crate::daemon::sqlite_store::SqliteStore::open(&stored.state))
             .transpose()?;
         let expected = match (&store, self.registration_id()) {
-            (Some(store), Some(id)) => store
-                .folder_config(id)?
-                .and_then(|config| config.get("root_identity").cloned())
-                .map(serde_json::from_value::<[u64; 2]>)
-                .transpose()?,
+            (Some(store), Some(id)) => {
+                RootIdentity::from_config(store.folder_config(id)?.as_ref()).context(RootUnavailable)?
+            }
             _ => None,
         };
-        if expected.is_some_and(|previous| previous != identity) {
+        if expected.is_some_and(|previous| !previous.accepts(identity)) {
             return Err(RootUnavailable.into());
         }
         let rules = IgnoreRules::read(&root)?;
@@ -1265,7 +1268,7 @@ impl Folder {
             present: BTreeSet::new(),
             present_disk: BTreeSet::new(),
             changes: BTreeMap::new(),
-            root_dev: identity[0],
+            root_dev: identity.pair[0],
             root_witness: false,
             volume: VolumeBehavior::default(),
             live_paths: Vec::new(),
@@ -1343,12 +1346,12 @@ impl Folder {
         }
         if OpenDirectory::root(&self.root)
             .context(RootUnavailable)?
-            .identity()?
+            .root_identity()?
             != identity
         {
             return Err(RootUnavailable.into());
         }
-        if expected.is_none() {
+        if expected != Some(identity) {
             if let (Some(mut store), Some(id)) = (store, self.registration_id()) {
                 store.bind_root_identity(id, identity)?;
             }
@@ -2630,6 +2633,10 @@ impl OpenDirectory {
     pub(crate) fn identity(&self) -> Result<[u64; 2]> {
         let metadata = self.0.metadata().context(RootUnavailable)?;
         Ok([metadata.dev(), metadata.ino()])
+    }
+
+    pub(crate) fn root_identity(&self) -> Result<RootIdentity> {
+        RootIdentity::observe(&self.0).context(RootUnavailable)
     }
 
     pub(crate) fn sync_all(&self) -> Result<()> {
