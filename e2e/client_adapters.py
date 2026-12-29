@@ -4,7 +4,10 @@
 from contextlib import ExitStack, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
+import errno
+from functools import lru_cache
 from pathlib import Path
+import random
 import re
 import socket
 import secrets
@@ -19,19 +22,51 @@ HTTP = build_opener(ProxyHandler({}))
 worker_ports = None
 
 
+@lru_cache(maxsize=1)
+def fixture_port_range():
+    """Choose explicit listener ports outside the usual ephemeral range."""
+    # Linux normally allocates ephemeral ports from 32768; macOS from
+    # 49152. Respect a customized Linux range without changing host sysctls.
+    try:
+        first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    except (OSError, ValueError):
+        return range(20000, 30000)
+    if last < 20000 or first >= 30000:
+        return range(20000, 30000)
+    below = range(1024, first)
+    above = range(last + 1, 65536)
+    return max((below, above), key=len)
+
+
 def reserve_port(stack, host, family, kind, port=0):
-    # Daemons bind after the probe closes and may restart during a test.
-    # Never assign a dynamic port twice across workers, even across TCP/UDP.
-    for _ in range(100):
+    if port:
         probe = stack.enter_context(socket.socket(family, kind))
         probe.bind((host, port))
-        candidate = probe.getsockname()[1]
-        if worker_ports is None or port:
+        return port
+
+    # A bind to port 0 only proves availability until the probe closes.
+    # The OS can then assign that ephemeral port to an unrelated outbound
+    # connection before a daemon starts (or restarts). Use explicit ports,
+    # check both TCP and UDP (some peers use uTP/DHT on the same port), and
+    # never assign a dynamic port twice across parallel workers.
+    candidates = fixture_port_range()
+    for candidate in random.sample(candidates, min(100, len(candidates))):
+        with ExitStack() as probes:
+            try:
+                for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                    probe = probes.enter_context(socket.socket(family, protocol))
+                    probe.bind((host, candidate))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            if worker_ports is not None:
+                with worker_ports.get_lock():
+                    if worker_ports[candidate]:
+                        continue
+                    worker_ports[candidate] = 1
+            stack.enter_context(probes.pop_all())
             return candidate
-        with worker_ports.get_lock():
-            if not worker_ports[candidate]:
-                worker_ports[candidate] = 1
-                return candidate
     raise RuntimeError("Could not allocate a distinct E2E port")
 
 
