@@ -122,9 +122,8 @@ fn parse_volume_attributes(buffer: &[u8]) -> Option<[u8; 16]> {
     }
     let uuid: [u8; 16] = buffer[24..40].try_into().ok()?;
     // attrreference_t offsets are relative to the reference itself at 40.
-    let name = 40usize.checked_add(
-        usize::try_from(i32::from_ne_bytes(buffer[40..44].try_into().ok()?)).ok()?,
-    )?;
+    let name = 40usize
+        .checked_add(usize::try_from(i32::from_ne_bytes(buffer[40..44].try_into().ok()?)).ok()?)?;
     let end = name.checked_add(usize::try_from(word(44)).ok()?)?;
     if uuid == [0; 16] || name < 48 || end > length || &buffer[name..end] != b"apfs\0" {
         return None;

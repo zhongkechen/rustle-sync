@@ -1250,9 +1250,8 @@ impl Folder {
             .map(|stored| crate::daemon::sqlite_store::SqliteStore::open(&stored.state))
             .transpose()?;
         let expected = match (&store, self.registration_id()) {
-            (Some(store), Some(id)) => {
-                RootIdentity::from_config(store.folder_config(id)?.as_ref()).context(RootUnavailable)?
-            }
+            (Some(store), Some(id)) => RootIdentity::from_config(store.folder_config(id)?.as_ref())
+                .context(RootUnavailable)?,
             _ => None,
         };
         if expected.is_some_and(|previous| !previous.accepts(identity)) {
