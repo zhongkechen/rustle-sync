@@ -31,6 +31,8 @@ mod archive;
 pub(crate) use archive::ArchiveDestinationExcluded;
 mod partial;
 mod posix_acl;
+mod staging;
+pub(crate) use staging::drain_local_staging;
 mod stored_index;
 pub(crate) use stored_index::StoredIndex;
 mod selective;
@@ -2418,6 +2420,7 @@ impl Folder {
         } else if kind == 2 {
             if owner.is_some() && !status.as_ref().is_some_and(EntryMeta::is_dir) {
                 // Validate ownership on a private directory before replacing a local file.
+                let _staging = staging::gate().enter()?;
                 let staged = format!(".rustle-sync-{}.tmp", hex::encode(random::<12>()));
                 ensure!(
                     parent.reserve_private_child(staged.as_bytes())?,
@@ -2468,6 +2471,7 @@ impl Folder {
                 Ok(())
             };
             if kind == 3 {
+                let _staging = staging::gate().enter()?;
                 remove_dir()?;
                 let staged = format!(".rustle-sync-{}.tmp", hex::encode(random::<12>()));
                 unix::symlinkat(
@@ -2724,6 +2728,15 @@ impl OpenDirectory {
     }
 
     pub(crate) fn create_temp(&self, prefix: &str) -> Result<DirTempFile> {
+        self.create_temp_with_gate(prefix, staging::gate())
+    }
+
+    fn create_temp_with_gate(
+        &self,
+        prefix: &str,
+        gate: &Arc<staging::StagingGate>,
+    ) -> Result<DirTempFile> {
+        let lease = gate.enter()?;
         let dir = self.0.try_clone()?.into();
         for _ in 0..16 {
             let name = OsString::from(format!("{prefix}{}.tmp", hex::encode(random::<12>())));
@@ -2739,6 +2752,7 @@ impl OpenDirectory {
                         name,
                         file: Some(File::from(fd)),
                         persisted: false,
+                        _staging: lease,
                     });
                 }
                 Err(rustix::io::Errno::EXIST) => continue,
@@ -2782,6 +2796,8 @@ pub(crate) struct DirTempFile {
     name: OsString,
     file: Option<File>,
     persisted: bool,
+    // Dropped only after our Drop impl removes an uncommitted inode.
+    _staging: staging::StagingLease,
 }
 
 /// Publish a fully prepared entry without replacing any existing name.
@@ -3218,6 +3234,44 @@ pub(crate) fn display_path(path: RelativePath) -> String {
 #[cfg(test)]
 mod noclobber_tests {
     use super::*;
+
+    #[test]
+    fn graceful_shutdown_drains_uncommitted_local_staging() -> Result<()> {
+        // Isolate admission state from all other tests. A real failed
+        // no-clobber install retains its private temporary file inside
+        // DirPersistError until the worker unwinds.
+        let gate = Arc::new(staging::StagingGate::default());
+        let temp = tempfile::tempdir()?;
+        let root = OpenDirectory::root(temp.path())?;
+        root.save(b"existing", b"local bytes")?;
+        let mut staged = root.create_temp_with_gate(".rustle-sync-", &gate)?;
+        staged.write_all(b"remote data")?;
+        let blocked = staged.persist_noclobber(&root, b"existing").unwrap_err();
+        assert_eq!(blocked.error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(root.read_dir()?.len(), 2);
+
+        gate.close();
+        assert!(root.create_temp_with_gate(".rustle-sync-", &gate).is_err());
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let drain = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            drain.wait_drained();
+            finished.send(()).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(2))?;
+        assert_eq!(
+            done.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(blocked);
+        done.recv_timeout(Duration::from_secs(2))?;
+        worker.join().unwrap();
+        assert_eq!(root.read_dir()?, vec![b"existing".to_vec()]);
+        assert_eq!(fs::read(temp.path().join("existing"))?, b"local bytes");
+        Ok(())
+    }
 
     #[test]
     fn unsupported_volume_error_survives_unrelated_success() -> Result<()> {

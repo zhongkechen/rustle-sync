@@ -3549,6 +3549,10 @@ pub fn serve(options: Options) -> Result<()> {
         let _ = worker.join();
     }
     node.paused.store(true, Ordering::Release);
+    // Reconciliation threads may still be unwinding local no-clobber or
+    // archive staging errors. Close admission and wait for their private
+    // staging cleanup, not network sessions or detached HTTP clients.
+    crate::folder::drain_local_staging();
     let _ = diagnostic_sampler.join();
     node.diagnostics.flush_shutdown();
     if let Some(mapping) = mapping {

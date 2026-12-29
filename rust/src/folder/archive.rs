@@ -137,6 +137,7 @@ fn try_clone_temp(
         ) -> libc::c_int;
     }
 
+    let lease = super::staging::gate().enter().ok()?;
     let src_c = CString::new(src_name).ok()?;
     for _ in 0..16 {
         let name = OsString::from(format!("{prefix}{}.tmp", hex::encode(random::<12>())));
@@ -184,6 +185,7 @@ fn try_clone_temp(
                 name,
                 file: Some(file),
                 persisted: false,
+                _staging: lease,
             });
         }
         let err = io::Error::last_os_error();

@@ -1149,12 +1149,10 @@ impl Node {
                     }
                 } else {
                     if !members.contains_key(user.as_slice()) {
-                        ensure!(
-                            share
-                                .live_invite(&tunnel.share, now())
-                                .is_some_and(|invite| invite.remaining != Some(0)),
-                            "invitation expired"
-                        );
+                        let invite = share
+                            .live_invite(&tunnel.share, now())
+                            .context("invitation expired")?;
+                        ensure!(invite.remaining != Some(0), "Advanced invitation exhausted");
                         ensure!(
                             members.len() < MAX_ADVANCED_MEMBERS,
                             "advanced member limit reached"
