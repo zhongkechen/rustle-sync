@@ -35,6 +35,8 @@ mod staging;
 pub(crate) use staging::drain_local_staging;
 mod stored_index;
 pub(crate) use stored_index::StoredIndex;
+mod root_identity;
+pub(crate) use root_identity::RootIdentity;
 mod selective;
 mod streams;
 mod volume;
@@ -304,6 +306,25 @@ struct Index {
 }
 
 impl Index {
+    fn rebase_device(&mut self, old: u64, new: u64) {
+        let map_stamp = |stamp: &mut Stamp| {
+            if stamp.dev == old {
+                stamp.dev = new;
+            }
+        };
+        for record in self.entries.values_mut() {
+            if let Some(stamp) = &mut record.stamp {
+                map_stamp(stamp);
+            }
+            if let Some(stamp) = &mut record.attribute_stamp {
+                stamp.rebase_device(old, new);
+            }
+        }
+        for stamp in self.migration_baselines.values_mut() {
+            map_stamp(stamp);
+        }
+    }
+
     fn save(&self, file: &Path) -> Result<()> {
         let entries = self
             .entries
@@ -1118,6 +1139,34 @@ impl Folder {
         self.stored.as_ref().map(|stored| stored.id.as_str())
     }
 
+    /// A bound root must be verified before advertising the current index.
+    /// A changed runtime device is only accepted after scan atomically rebases it.
+    pub(crate) fn verify_bound_root(&self) -> Result<()> {
+        if let Some(stored) = &self.stored {
+            let store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
+            let config = store.folder_config(&stored.id)?;
+            if config
+                .as_ref()
+                .and_then(|value| value.get("service"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return Ok(());
+            }
+            let expected = RootIdentity::from_config(config.as_ref()).context(RootUnavailable)?;
+            if let Some(expected) = expected {
+                let current = OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?;
+                ensure!(
+                    current.pair == expected.pair && expected.accepts(current),
+                    RootUnavailable
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn scan(&self) -> Result<()> {
         self.scan_with_attribute_query(|file, name| unix::fgetxattr_query(file, name))
     }
@@ -1129,44 +1178,51 @@ impl Folder {
         if self.key.can_write() {
             self.scan()
         } else if self.running() {
+            if self.stored.is_some() {
+                self.verify_readonly_root(&mut self.index.lock().unwrap())?;
+            }
             self.refresh_markers_if_needed()
         } else {
             Ok(())
         }
     }
 
-    fn publish_recovery(&self, index: &Index) -> Result<()> {
+    fn verify_readonly_root(&self, index: &mut Index) -> Result<RootIdentity> {
         let stored = self
             .stored
             .as_ref()
-            .context("missing F replica registration")?;
+            .context("missing persisted share registration")?;
         let mut store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
-        let identity = root.identity()?;
-        let expected = store
-            .folder_config(&stored.id)?
-            .and_then(|config| config.get("root_identity").cloned())
-            .map(serde_json::from_value::<[u64; 2]>)
-            .transpose()?;
+        let mut identity = root.root_identity()?;
+        let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())
+            .context(RootUnavailable)?;
         ensure!(
-            expected.is_none_or(|prior| prior == identity),
+            expected.is_none_or(|prior| prior.accepts(identity)),
             RootUnavailable
         );
         if expected.is_none() {
-            let mut witness = index.entries.is_empty();
+            let mut witness = !index
+                .entries
+                .values()
+                .any(|record| record.stamp.is_some() || record.attribute_stamp.is_some());
             for (path, record) in &index.entries {
                 let Some(stamp) = record.stamp else { continue };
                 let main = record.entry.field("main")?;
                 if main.num("state")? != 1 {
                     continue;
                 }
-                let disk = crate::decrypt::portable::wire_source(path, main)?;
+                let disk = if self.key.kind == b'F' {
+                    crate::decrypt::portable::wire_source(path, main)?
+                } else {
+                    read_path(self.key.logical(main)?.field("path")?)?
+                };
                 if share_file_status(&self.root, &disk)
                     .ok()
                     .flatten()
                     .is_some_and(|status| {
                         let status = status.to_stamp();
-                        status.dev == identity[0]
+                        status.dev == identity.pair[0]
                             && status.dev == stamp.dev
                             && status.ino == stamp.ino
                     })
@@ -1176,11 +1232,42 @@ impl Folder {
                 }
             }
             ensure!(
-                witness && OpenDirectory::root(&self.root)?.identity()? == identity,
+                witness
+                    && OpenDirectory::root(&self.root)
+                        .context(RootUnavailable)?
+                        .root_identity()?
+                        == identity,
+                RootUnavailable
+            );
+        }
+        if expected != Some(identity)
+            || (identity.marker.is_none() && stored.id.parse::<i64>().is_ok())
+        {
+            ensure!(
+                OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?
+                    == identity,
+                RootUnavailable
+            );
+            identity = root_identity::ensure_marker(&root, identity, &self.key.share, &stored.id)
+                .context(RootUnavailable)?;
+            ensure!(
+                OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?
+                    == identity,
                 RootUnavailable
             );
             store.bind_root_identity(&stored.id, identity)?;
+            if let Some((old, new)) = expected.and_then(|prior| prior.renumbering(identity)) {
+                index.rebase_device(old, new);
+            }
         }
+        Ok(identity)
+    }
+
+    fn publish_recovery(&self, index: &mut Index, identity: RootIdentity) -> Result<()> {
         let Some(public) = index.public.as_ref() else {
             return Ok(());
         };
@@ -1220,6 +1307,11 @@ impl Folder {
         self.set_remote_live(None);
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
+            let identity = if self.stored.is_some() {
+                Some(self.verify_readonly_root(&mut index)?)
+            } else {
+                None
+            };
             if self.key.kind == b'F' {
                 // Recover warnings from the signed index even when the
                 // writer is unavailable after restart.
@@ -1231,8 +1323,8 @@ impl Folder {
                         }
                     }
                 }
-                if self.stored.is_some() {
-                    if let Err(error) = self.publish_recovery(&index) {
+                if let Some(identity) = identity {
+                    if let Err(error) = self.publish_recovery(&mut index, identity) {
                         log::warn!("Could not publish portable F recovery generation: {error}");
                     }
                 }
@@ -1240,22 +1332,33 @@ impl Folder {
             return self.reconcile_scan_markers(&index);
         }
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
-        let identity = root.identity()?;
-        let store = self
+        let identity = root.root_identity()?;
+        let mut store = self
             .stored
             .as_ref()
             .map(|stored| crate::daemon::sqlite_store::SqliteStore::open(&stored.state))
             .transpose()?;
-        let expected = match (&store, self.registration_id()) {
-            (Some(store), Some(id)) => store
-                .folder_config(id)?
-                .and_then(|config| config.get("root_identity").cloned())
-                .map(serde_json::from_value::<[u64; 2]>)
-                .transpose()?,
+        let mut expected = match (&store, self.registration_id()) {
+            (Some(store), Some(id)) => RootIdentity::from_config(store.folder_config(id)?.as_ref())
+                .context(RootUnavailable)?,
             _ => None,
         };
-        if expected.is_some_and(|previous| previous != identity) {
+        if expected.is_some_and(|previous| !previous.accepts(identity)) {
             return Err(RootUnavailable.into());
+        }
+        if let Some((old, new)) = expected.and_then(|prior| prior.renumbering(identity)) {
+            ensure!(
+                OpenDirectory::root(&self.root)
+                    .context(RootUnavailable)?
+                    .root_identity()?
+                    == identity,
+                RootUnavailable
+            );
+            if let (Some(store), Some(id)) = (&mut store, self.registration_id()) {
+                store.bind_root_identity(id, identity)?;
+                index.rebase_device(old, new);
+                expected = Some(identity);
+            }
         }
         let rules = IgnoreRules::read(&root)?;
         let streams = self.stream_rules(&root)?;
@@ -1267,7 +1370,7 @@ impl Folder {
             present: BTreeSet::new(),
             present_disk: BTreeSet::new(),
             changes: BTreeMap::new(),
-            root_dev: identity[0],
+            root_dev: identity.pair[0],
             root_witness: false,
             volume: VolumeBehavior::default(),
             live_paths: Vec::new(),
@@ -1345,14 +1448,28 @@ impl Folder {
         }
         if OpenDirectory::root(&self.root)
             .context(RootUnavailable)?
-            .identity()?
+            .root_identity()?
             != identity
         {
             return Err(RootUnavailable.into());
         }
-        if expected.is_none() {
+        if expected != Some(identity)
+            || (identity.marker.is_none()
+                && self
+                    .registration_id()
+                    .is_some_and(|id| id.parse::<i64>().is_ok()))
+        {
             if let (Some(mut store), Some(id)) = (store, self.registration_id()) {
-                store.bind_root_identity(id, identity)?;
+                let bound = root_identity::ensure_marker(&root, identity, &self.key.share, id)
+                    .context(RootUnavailable)?;
+                ensure!(
+                    OpenDirectory::root(&self.root)
+                        .context(RootUnavailable)?
+                        .root_identity()?
+                        == bound,
+                    RootUnavailable
+                );
+                store.bind_root_identity(id, bound)?;
             }
         }
         if !scan.changes.is_empty() {
@@ -1668,6 +1785,7 @@ impl Folder {
     pub(crate) fn upload(&self, path: &RelativePath, signature: &[u8]) -> Result<Upload> {
         let index = self.index.lock().unwrap();
         ensure!(self.active.load(Ordering::Acquire), "folder is unavailable");
+        self.verify_bound_root()?;
         let Some(record) = index
             .entries
             .get(path)
@@ -2109,6 +2227,7 @@ impl Folder {
         // destination/index commit with the daemon's pause policy.
         let _commit = commit()?;
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         if !self.current(&plan, &index)? {
             return Ok(false);
         }
@@ -2188,6 +2307,7 @@ impl Folder {
             return Ok(0);
         }
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         let mut changes = Vec::new();
         let mut paths = BTreeSet::new();
         let mut affected = Vec::new();
@@ -2327,6 +2447,7 @@ impl Folder {
         mut plan: ApplyPlan,
         refresh_placeholders: bool,
     ) -> Result<bool> {
+        self.verify_bound_root()?;
         let deleted = plan.logical.num("state")? == 2;
         let kind = plan.logical.num("type")?;
         if let Some(message) = plan.conflict.clone() {
@@ -2634,6 +2755,10 @@ impl OpenDirectory {
     pub(crate) fn identity(&self) -> Result<[u64; 2]> {
         let metadata = self.0.metadata().context(RootUnavailable)?;
         Ok([metadata.dev(), metadata.ino()])
+    }
+
+    pub(crate) fn root_identity(&self) -> Result<RootIdentity> {
+        RootIdentity::observe(&self.0).context(RootUnavailable)
     }
 
     pub(crate) fn sync_all(&self) -> Result<()> {

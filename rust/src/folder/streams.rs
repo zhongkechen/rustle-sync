@@ -37,6 +37,12 @@ impl AttributeStamp {
         }
     }
 
+    pub(super) fn rebase_device(&mut self, old: u64, new: u64) {
+        if self.dev == old {
+            self.dev = new;
+        }
+    }
+
     pub(super) fn value(self) -> Result<Value> {
         Ok(Value::List(vec![
             bytes(b"xattr"),
@@ -389,6 +395,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         if !self.wants_ciphertext_stream(entry, &index)? {
             return Ok(());
         }
@@ -523,6 +530,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         let Some(current) = self.attribute_plan(&pending.entry, &index)? else {
             return Ok(());
         };

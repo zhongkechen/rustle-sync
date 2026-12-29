@@ -12,7 +12,7 @@ use crate::daemon::sqlite_store::{read_folder_selection, FileRow, SqliteStore, S
 
 use super::{
     entry_path, open_share_file, share_file_status, streams::AttributeStamp,
-    verify_persisted_entry, Index, Record, Stamp,
+    verify_persisted_entry, Index, OpenDirectory, Record, RootIdentity, Stamp,
 };
 
 #[derive(Clone)]
@@ -40,7 +40,33 @@ pub(super) fn encode_stamp(s: Stamp) -> Result<Vec<u8>> {
 
 impl StoredIndex {
     pub(super) fn load(&self, root: &Path, key: &ShareKey) -> Result<Index> {
-        let store = SqliteStore::open(&self.state)?;
+        let mut store = SqliteStore::open(&self.state)?;
+        // Prepare a proven device-number mapping without writing until all
+        // persisted entries and partial predecessor observations are read.
+        let identity_config = store.folder_config(&self.id)?;
+        let renumbered = if identity_config
+            .as_ref()
+            .and_then(|value| value.get("paused"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+            && identity_config
+                .as_ref()
+                .and_then(|value| value.get("path"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| Path::new(path) == root)
+        {
+            match (
+                RootIdentity::from_config(identity_config.as_ref()),
+                OpenDirectory::root(root).and_then(|directory| directory.root_identity()),
+            ) {
+                (Ok(Some(previous)), Ok(current)) => previous
+                    .renumbering(current)
+                    .map(|devices| (devices, current)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let public = store
             .setting::<String>(&format!("public:{}", self.id))?
             .map(|text| {
@@ -153,6 +179,7 @@ impl StoredIndex {
         // A verified predecessor may be kept while its newer version is
         // incomplete (including an imported transfer). It is not a local edit.
         let mut migration_baselines = std::collections::BTreeMap::new();
+        let mut rebased_baselines = std::collections::BTreeMap::new();
         for row in store.partials(&self.id)? {
             let Some(expected) = row.stamp.as_deref() else {
                 continue;
@@ -161,26 +188,54 @@ impl StoredIndex {
             if !verify_persisted_entry(key, public.as_ref(), &entry)? {
                 continue;
             }
-            let expected = StoredFingerprint::decode(expected)?;
+            let mut expected = StoredFingerprint::decode(expected)?;
             let wire = entry_path(&entry, key)?;
             ensure!(wire.join(&b'/') == row.path, "v1 partial path mismatch");
             let logical = key.logical(entry.field("main")?)?;
             let path = crate::crypto::read_path(logical.field("path")?)?;
             if let Ok(file) = open_share_file(root, &path) {
                 let observed = super::stamp(&file.metadata()?);
-                if StoredFingerprint::decode(&encode_stamp(observed)?)? == expected {
+                let actual = StoredFingerprint::decode(&encode_stamp(observed)?)?;
+                if actual == expected {
                     migration_baselines.insert(wire, observed);
+                } else if let Some(((old, new), _)) = renumbered {
+                    if expected.dev == old {
+                        expected.dev = new;
+                        if actual == expected {
+                            rebased_baselines.insert(wire, observed);
+                        }
+                    }
                 }
             }
         }
-        Ok(Index {
+        let mut index = Index {
             generation: 0,
             public,
             entries,
             selected: read_folder_selection(&config, "selected")?,
             excluded: read_folder_selection(&config, "excluded")?,
             migration_baselines,
-        })
+        };
+        if let Some(((old, new), current)) = renumbered {
+            if OpenDirectory::root(root)
+                .and_then(|directory| directory.root_identity())
+                .is_ok_and(|observed| observed == current)
+            {
+                match store.bind_root_identity(&self.id, current) {
+                    Ok(()) => {
+                        index.rebase_device(old, new);
+                        index.migration_baselines.extend(rebased_baselines);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Could not rebase root identity during startup for {}: {error}",
+                            self.id
+                        );
+                    }
+                }
+            }
+        }
+        Ok(index)
     }
 
     pub(super) fn save(&self, key: &ShareKey, prior: &Index, index: &Index) -> Result<()> {

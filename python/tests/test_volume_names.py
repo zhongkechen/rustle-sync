@@ -187,7 +187,8 @@ class VolumeNameTests(unittest.TestCase):
             root, folder, *_ = self.make_folder(work, volume=CASE_INSENSITIVE)
             (root / ".sync").mkdir()
             marker = root / ".sync" / "ID"
-            marker.write_bytes(b"keep-metadata")
+            expected_marker = folder.key.share + int(folder.config.id).to_bytes(8, "little", signed=True)
+            marker.write_bytes(expected_marker)
             (root / "Docs").mkdir()
             (root / "Docs" / "a.txt").write_bytes(b"dir")
             folder.scan()
@@ -197,7 +198,7 @@ class VolumeNameTests(unittest.TestCase):
             incoming = self.signed_dir(folder, (b".SYNC",))
             folder.set_remote_live([(b".SYNC",)])
             self.assertFalse(folder.apply(incoming, lambda *args: None))
-            self.assertEqual(marker.read_bytes(), b"keep-metadata")
+            self.assertEqual(marker.read_bytes(), expected_marker)
             self.assertTrue((root / ".sync").is_dir())
 
     def test_unrepresentable_non_utf8_path_is_isolated_on_utf8_only_volume(self):

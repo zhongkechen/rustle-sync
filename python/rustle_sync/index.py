@@ -31,6 +31,9 @@ from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .posix_acl import publication_acl, resolve_acl
 from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
+from .root_identity import (
+    ROOT_UNAVAILABLE, ensure_root_marker, is_numeric_folder_id, rebase_fingerprint, root_identity,
+)
 from .store import FileRecord
 from .streams import (
     MAX_XATTR, StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr,
@@ -51,19 +54,6 @@ DIRECT_ROUTE_RECENT_SECONDS = 15
 
 def idle_poll_seconds(streak):
     return min(MAX_IDLE_SECONDS, 3 * (2 ** min(streak, 2)))
-
-
-ROOT_UNAVAILABLE = "Shared directory identity could not be verified; restore the original mount"
-
-
-def root_identity(root):
-    try:
-        status = root.stat(follow_symlinks=False)
-    except OSError:
-        raise OSError(ROOT_UNAVAILABLE) from None
-    if not stat.S_ISDIR(status.st_mode):
-        raise OSError(ROOT_UNAVAILABLE)
-    return [status.st_dev, status.st_ino]
 
 
 def disk_stamp(path):
@@ -164,6 +154,22 @@ class Folder:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
         self.present = None
+        # Prepare local observations before writing an atomic device rebase.
+        # Constructor has not exposed the folder to other threads yet.
+        if config.path and not config.paused:
+            try:
+                expected = store.root_identity(config.id, path=config.path)
+                identity = root_identity(Path(config.path))
+                rebase = expected is not None and expected.renumbering(identity)
+            except OSError:
+                rebase = False
+            if rebase:
+                try:
+                    self._rebase_root_device(config, expected, identity)
+                except OSError:
+                    # The mount may disappear during startup. Keep old
+                    # observations and let the scan guard report it.
+                    pass
         self._published_recovery_records = None
         if self.key.is_ciphertext_only:
             self.ignore = IgnoreRules()
@@ -560,6 +566,27 @@ class Folder:
             return False
         return prior is not None and prior != (status.st_uid, status.st_gid)
 
+    def _rebase_root_device(self, config, expected, identity):
+        """Caller holds the folder lock. Prepare memory before committing disk."""
+        mapping = expected.renumbering(identity)
+        if not mapping:
+            return
+        if root_identity(Path(config.path)) != identity:
+            raise OSError(ROOT_UNAVAILABLE)
+        records = {
+            path: FileRecord(record.entry, rebase_fingerprint(record.stamp, *mapping), record.info)
+            for path, record in self.records.items()
+        }
+        baselines = [
+            (cache, rebase_fingerprint(cache.baseline, *mapping, partial=True))
+            for cache in self.partials.values()
+        ]
+        self.store.bind_root_identity(config.id, identity)
+        self.records = records
+        for cache, baseline in baselines:
+            cache.baseline = baseline
+        self.present = None
+
     def scan(self, watch=None):
         with self.lock:
             config, records, partials = self.config, self.records, self.partials
@@ -567,11 +594,18 @@ class Folder:
             return
         root = Path(config.path)
         identity = expected = None
-        if self.key.signer is not None:
+        if self.key.signer is not None or not config.service:
             identity = root_identity(root)
             expected = self.store.root_identity(config.id)
-            if expected is not None and expected != identity:
+            if expected is not None and not expected.accepts(identity):
                 raise OSError(ROOT_UNAVAILABLE)
+            if expected is not None and expected.renumbering(identity):
+                with self.lock:
+                    if self.config != config or self.records is not records or self.partials is not partials:
+                        return
+                    self._rebase_root_device(config, expected, identity)
+                    records, partials = self.records, self.partials
+                    expected = identity
         if watch is not None:
             watch(root)
             if not self.key.is_ciphertext_only:
@@ -623,12 +657,13 @@ class Folder:
                 # Before binding a legacy volume, require a path whose saved
                 # device and inode still match on the root filesystem.
                 if not any(
-                    kind != "xattr" and status.st_dev == identity[0]
+                    kind != "xattr" and status.st_dev == identity.pair[0]
                     and (record := records.get(self.wire_path(path))) is not None
                     and record.stamp and record.stamp[:2] == (status.st_dev, status.st_ino)
                     for path, (kind, status, _, _) in present_disk.items()
                 ):
                     raise OSError(ROOT_UNAVAILABLE)
+        if self.key.signer is not None:
             for disk_p, (kind, status, stamp, payload) in present_disk.items():
                 wire_p = self.wire_path(disk_p)
                 previous = records.get(wire_p)
@@ -732,7 +767,9 @@ class Folder:
                 if identity is not None:
                     if root_identity(root) != identity:
                         raise OSError(ROOT_UNAVAILABLE)
-                    if expected is None:
+                    if expected != identity or (identity.marker is None and not config.service
+                                                and is_numeric_folder_id(config.id)):
+                        identity = ensure_root_marker(root, identity, self.key.share, config.id)
                         self.store.bind_root_identity(config.id, identity)
                 present = {self.wire_path(dp): stamp for dp, (_, _, stamp, _) in present_disk.items()}
                 if self.key.is_ciphertext_only:
@@ -785,8 +822,12 @@ class Folder:
             try:
                 identity = root_identity(root)
                 expected = self.store.root_identity(config.id)
-                if expected is not None and expected != identity:
+                if expected is not None and not expected.accepts(identity):
                     raise OSError(ROOT_UNAVAILABLE)
+                if expected is not None and expected.renumbering(identity):
+                    self._rebase_root_device(config, expected, identity)
+                    records = self.records
+                    expected = identity
                 if expected is None:
                     # A populated legacy replica must prove it is still on
                     # the observed filesystem before binding its root.
@@ -805,11 +846,16 @@ class Folder:
                                     status = os.fstat(source.fileno())
                         except (OSError, ValueError):
                             continue
-                        if status.st_dev == identity[0] and (status.st_dev, status.st_ino) == record.stamp[:2]:
+                        if status.st_dev == identity.pair[0] and (status.st_dev, status.st_ino) == record.stamp[:2]:
                             witness = True
                             break
                     if not witness or root_identity(root) != identity:
                         raise OSError(ROOT_UNAVAILABLE)
+                if expected != identity or (identity.marker is None and not config.service
+                                                and is_numeric_folder_id(config.id)):
+                    if root_identity(root) != identity:
+                        raise OSError(ROOT_UNAVAILABLE)
+                    identity = ensure_root_marker(root, identity, self.key.share, config.id)
                     self.store.bind_root_identity(config.id, identity)
                 if (not public or not records or self.partials
                         or (self._published_recovery_records is not None
@@ -886,10 +932,11 @@ class Folder:
         # A complete observed file is required; do not infer a deletion from
         # a placeholder, an unfinished download or an inaccessible mount.
         root = Path(self.config.path)
-        identity = self.store.root_identity(self.config.id)
+        expected = self.store.root_identity(self.config.id)
+        identity = root_identity(root)
         wire = self.wire_path(path)
         previous = self.records.get(wire)
-        if (identity is None or root_identity(root) != identity
+        if (expected is None or not expected.accepts(identity)
                 or not self.visible(path) or IgnoreRules.read(root).excludes(path)
                 or previous is None or previous.stamp is None
                 or wire in self.partials):
@@ -969,8 +1016,24 @@ class Folder:
             not self.key.revoked and self.key.manifest_key(entry[b"sig"], entry[b"main"]) is not None
         )
 
+    def verify_bound_root(self):
+        """Do not advertise or apply remote state while a bound root is unavailable.
+        A device renumber must first be committed by the normal scan/rebase.
+        """
+        config = self.config
+        if not config.path or config.service:
+            return None
+        expected = self.store.root_identity(config.id)
+        if expected is None:
+            return None
+        current = root_identity(Path(config.path))
+        if self.config != config or current.pair != expected.pair or not expected.accepts(current):
+            raise OSError(ROOT_UNAVAILABLE)
+        return current
+
     def tree(self, *, allow_upload=True):
         with self.lock:
+            self.verify_bound_root()
             entries = {}
             unselected = set()
             config = self.config
@@ -1091,6 +1154,7 @@ class Folder:
     def source(self, path, signature):
         with self.lock:
             config = self.config
+            self.verify_bound_root()
             record = self.records.get(path)
             logical = self.logical_main(record.entry[b"main"]) if record is not None else None
             disk_p = tuple(logical[b"path"]) if logical is not None else self.disk_path(path)
@@ -1452,6 +1516,7 @@ class Folder:
 
     def apply(self, entry, fetch):
         try:
+            self.verify_bound_root()
             applied = self._apply(entry, fetch)
         except OSError as error:
             if isinstance(error, NoClobberUnsupported):
@@ -1548,6 +1613,7 @@ class Folder:
         @contextmanager
         def check_install(out):
             with self.lock:
+                self.verify_bound_root()
                 if (self.config != config or not self.visible(disk_p) or not self.remote_wins(entry)
                         or disk_stamp(out) != expected):
                     raise OSError("Folder or file changed during transfer")

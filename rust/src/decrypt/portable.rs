@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bencode::{bytes, decode, dict, encode, int, Value, MAX_RECORD};
 use crate::crypto::{path_value, read_path, sha1, RelativePath, ShareKey};
-use crate::folder::{open_share_file, visible_name, OpenDirectory};
+use crate::folder::{open_share_file, visible_name, OpenDirectory, RootIdentity};
 use crate::transfer::validate_info;
 
 use super::ReplicaEntry;
@@ -118,7 +118,7 @@ pub(crate) fn publish<'a>(
     root: &Path,
     key: &ShareKey,
     public: &VerifyingKey,
-    expected_identity: [u64; 2],
+    expected_identity: RootIdentity,
     records: impl IntoIterator<Item = (&'a RelativePath, &'a Value, Option<&'a Value>)>,
 ) -> Result<()> {
     ensure!(
@@ -127,7 +127,7 @@ pub(crate) fn publish<'a>(
     );
     let root_dir = OpenDirectory::root(root)?;
     ensure!(
-        root_dir.identity()? == expected_identity,
+        root_dir.root_identity()? == expected_identity,
         "F recovery share root changed"
     );
     let sync = root_dir.child(b".sync", true)?;
@@ -199,7 +199,7 @@ pub(crate) fn publish<'a>(
     sync.sync_all()?;
     root_dir.sync_all()?;
     ensure!(
-        OpenDirectory::root(root)?.identity()? == expected_identity,
+        OpenDirectory::root(root)?.root_identity()? == expected_identity,
         "F recovery share root changed"
     );
     recovery.save(b"CURRENT", format!("{generation}\n").as_bytes())?;

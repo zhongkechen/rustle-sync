@@ -16,6 +16,7 @@ from .encrypted import decrypt_manifest_main
 from .filesystem import open_directory, open_source, safe_name
 from .pieces import validate_metadata
 from .protocol import MAX_RECORD
+from .root_identity import observe_directory
 from .tree import is_sync_path
 
 
@@ -111,8 +112,7 @@ def publish(root, key, public, records, *, expected_identity):
 
     def check_root():
         with open_directory(root, ()) as directory:
-            status = os.fstat(directory)
-            if (status.st_dev, status.st_ino) != tuple(expected_identity):
+            if observe_directory(directory) != expected_identity:
                 raise OSError("F recovery share root changed")
 
     check_root()

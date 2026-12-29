@@ -146,6 +146,21 @@ jobs:
             --target-command "$target" --peer-command "$peer" \
             --report-json "$RUNNER_TEMP/e2e-results.json"
 
+      - name: Native Linux filesystem identity (ext4, XFS, Btrfs)
+        if: runner.os == 'Linux' && matrix.target != matrix.peer
+        shell: bash
+        env:
+          TARGET_IMPL: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xfsprogs btrfs-progs e2fsprogs
+          py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+          rs="$PWD/rust/target/debug/rustle-sync"
+          target="$rs"
+          peer="$py"
+          if [[ "$TARGET_IMPL" == python ]]; then target="$py"; peer="$rs"; fi
+          bash e2e/linux_root_identity.sh "$RUNNER_TEMP/rustle-peer/bin/python" "$target" "$peer"
+
       - name: Add E2E case results to job summary
         if: ${{ always() }}
         shell: bash

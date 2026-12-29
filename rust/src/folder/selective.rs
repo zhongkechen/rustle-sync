@@ -17,7 +17,7 @@ use crate::crypto::{random, read_path, sha1, RelativePath};
 
 use super::{
     rename_file_noclobber, stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState,
-    Record, Stamp, INDEX_IMPORT_BATCH,
+    Record, RootIdentity, Stamp, INDEX_IMPORT_BATCH,
 };
 
 pub(super) const SUFFIX: &[u8] = b".rsls";
@@ -553,13 +553,10 @@ impl Folder {
             let root = OpenDirectory::root(&self.root)?;
             let stored = self.stored.as_ref().context("missing persisted folder")?;
             let store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
-            let identity = store
-                .folder_config(&stored.id)?
-                .and_then(|config| config.get("root_identity").cloned())
-                .map(serde_json::from_value::<[u64; 2]>)
-                .transpose()?;
+            let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())?;
+            let identity = root.root_identity()?;
             ensure!(
-                identity == Some(root.identity()?),
+                expected.is_some_and(|prior| prior.accepts(identity)),
                 "shared root identity could not be verified"
             );
             ensure!(
@@ -573,7 +570,7 @@ impl Folder {
                     .any(|(partial, _)| partial == &wire),
                 "removal requires a complete observed file"
             );
-            identity
+            Some(identity)
         } else {
             None
         };
@@ -657,7 +654,7 @@ impl Folder {
                         "selected file changed during removal"
                     );
                     ensure!(
-                        removal_identity == Some(OpenDirectory::root(&self.root)?.identity()?),
+                        removal_identity == Some(OpenDirectory::root(&self.root)?.root_identity()?),
                         "shared root identity changed during removal"
                     );
                     staged_stamp = Some(stamp(&status));
@@ -751,6 +748,7 @@ impl Folder {
         if !self.running() || !self.preferences().selective {
             return Ok(());
         }
+        self.verify_bound_root()?;
         let rules = if self.key.kind == b'F' {
             IgnoreRules::default()
         } else {
