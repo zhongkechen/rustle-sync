@@ -67,7 +67,7 @@ Never use stubs, simulated success or hardcoded results to pass tests. Do not hi
 
 - Filter by changed paths wherever possible. Use `paths` or `paths-ignore` to skip unrelated workflows. For required PR checks, keep the workflow triggered, filter individual jobs and verify their results in the gate. Include shared resources, build scripts and the workflow itself.
 - Minimize `workflow_call`. Declare jobs and dependencies directly so the GitHub Actions graph shows execution order and where a failure occurred.
-- Duplicate workflow configuration when needed for precise filters or a clearer graph. Long sequences of shared steps can live in scripts or composite actions.
+- Prefer composite actions or scripts to reuse execution logic. Duplicate workflow orchestration settings, such as triggers, job dependencies or test matrices, only when needed for precise path filtering or a clearer job graph.
 
 ## GitHub issue and PR labels
 
