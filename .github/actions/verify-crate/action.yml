@@ -1,0 +1,12 @@
+name: Check crate packaging
+description: Verify source versions and run a locked crates.io publication dry run.
+runs:
+  using: composite
+  steps:
+    - name: Check source versions
+      shell: bash
+      run: python3 packaging/check_release_version.py
+    - name: Verify the crate without publishing
+      working-directory: rust
+      shell: bash
+      run: cargo +stable publish --locked --registry crates-io --dry-run

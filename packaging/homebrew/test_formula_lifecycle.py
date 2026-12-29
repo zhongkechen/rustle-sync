@@ -74,3 +74,46 @@ class FormulaLifecycleTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertGreater(first, 0)
         self.assertGreater(second, 0)
+
+class ReleaseFixtureTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.prefix = Path(temp.name) / "brew"
+        (self.prefix / "var").mkdir(parents=True)
+        self.tap = self.prefix / "tap"
+        self.enterContext(patch.dict(os.environ, {
+            "RUNNER_TEMP": temp.name, "GITHUB_RUN_ID": "42", "GITHUB_ACTIONS": "true",
+            "GITHUB_EVENT_NAME": "release", "RUNNER_ENVIRONMENT": "self-hosted",
+            "HOME": temp.name,
+        }))
+        self.enterContext(patch("platform.system", return_value="Darwin"))
+        self.enterContext(patch("platform.machine", return_value="arm64"))
+
+    def test_release_requires_clean_exclusive_fixture(self):
+        import runner_fixture as fixture
+        config = self.prefix / "etc/rustle-sync-cli"
+        config.parent.mkdir()
+        config.symlink_to("missing")
+        with self.assertRaisesRegex(RuntimeError, "Refusing"):
+            fixture.prepare(self.prefix, self.tap)
+        self.assertTrue(config.is_symlink())
+        config.unlink()
+        fixture.prepare(self.prefix, self.tap)
+        with self.assertRaises(FileExistsError):
+            fixture.prepare(self.prefix, self.tap)
+        state = self.prefix / "var/rustle-sync-cli"
+        state.mkdir()
+        (state / "fixture").write_text("test")
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "other"}), self.assertRaises(RuntimeError):
+            fixture.cleanup(self.prefix, self.tap)
+        self.assertTrue(state.exists())
+        fixture.cleanup(self.prefix, self.tap)
+        self.assertFalse(state.exists())
+        fixture.prepare(self.prefix, self.tap)
+        fixture.cleanup(self.prefix, self.tap)
+
+    def test_unreserved_release_cannot_start_service(self):
+        with patch.object(subprocess, "check_output", return_value=str(self.prefix)), \
+                self.assertRaisesRegex(RuntimeError, "No Homebrew fixture"):
+            lifecycle.run()

@@ -3,157 +3,90 @@ name: Python CI
 on:
   push:
     branches: [master]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'packaging/homebrew/**'
-      - '.github/workflows/homebrew.yml'
-      - 'packaging/linux/**'
-      - 'packaging/containers/**'
-      - '.github/workflows/macos-*.yml'
-      - '.github/workflows/container-*.yml'
-      - '.github/workflows/linux-release.yml'
+    paths:
+      - '.github/actions/test-python/**'
+      - '.github/actions/test-wheel/**'
+      - '.github/ci/required.py'
+      - '.github/workflows/python-ci.yml'
       - '.github/workflows/release.yml'
-      - '.github/workflows/crates-io.yml'
-      - '.github/workflows/pypi.yml'
+      - 'benchmarks/measure_tombstone_import.py'
+      - 'e2e/**'
+      - 'packaging/check_release_version.py'
+      - 'python/LICENSE'
+      - 'python/README.md'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/**'
+      - 'python/tests/**'
+      - 'resources/**'
+      - 'rust/Cargo.toml'
   pull_request:
     branches: [master]
-  workflow_call:
-    inputs:
-      platform:
-        description: Platform to verify (all, linux, or macos)
-        type: string
-        default: all
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: python-ci-${{ inputs.platform || 'linux' }}-${{ github.event.pull_request.number || github.ref }}
+  group: python-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
-    uses: ./.github/workflows/ci-changes.yml
-    with:
-      suite: linux
+    name: Select Python checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: .github
+      - name: Test path filters and gates
+        if: github.event_name == 'pull_request'
+        run: python3 -m unittest discover -s .github/ci
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 .github/ci/required.py python-ci
 
-  test:
+  python-tests:
     needs: changes
-    if: needs.changes.outputs.required == 'true'
-    name: Implementation suite (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    if: contains(fromJSON(needs.changes.outputs.selected), 'python-tests')
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        # macOS runs inside the dedicated macOS CI workflow unless requested via workflow_call.
-        os: ${{ fromJSON(inputs.platform == 'all' && '["ubuntu-24.04","macos-15"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04"]') }}
-        python-version: ['3.13', '3.14']
-        exclude:
-          - {os: macos-15, python-version: '3.14'}
-
+        version: ['3.13', '3.14']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/test-python
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Check source versions
-        run: python packaging/check_release_version.py
-
-      - name: Install Rustle Sync
-        run: python -m pip install ./python
-
-      - name: Run every test and fail on unexpected skips
-        shell: bash
-        run: |
-          python - <<'PY'
-          import unittest
-
-          for start_dir in ("python/tests", "e2e/tests"):
-              suite = unittest.TestLoader().discover(start_dir)
-              if not suite.countTestCases():
-                  raise SystemExit(f"No tests were discovered in {start_dir}")
-              result = unittest.TextTestRunner(verbosity=2).run(suite)
-              if not result.wasSuccessful():
-                  raise SystemExit(1)
-              if result.skipped:
-                  raise SystemExit("CI requires the full suite; see skipped tests above")
-          PY
+          version: ${{ matrix.version }}
 
   compatibility:
+    name: E2E / Python → Python (installed wheel)
     needs: changes
-    if: needs.changes.outputs.required == 'true' && inputs.platform != 'macos'
-    # The installed-wheel E2E cell is Linux-only in the regular matrix.
-    name: E2E / ${{ matrix.os }} / python → python (installed wheel)
-    runs-on: ${{ matrix.os }}
+    if: contains(fromJSON(needs.changes.outputs.selected), 'compatibility')
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-      - name: Check source versions
-        run: python packaging/check_release_version.py
-      - name: Build and install the wheel in a fresh environment
-        shell: bash
-        run: |
-          python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
-          python -m venv "$RUNNER_TEMP/rustle-venv"
-          "$RUNNER_TEMP/rustle-venv/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
-      - name: Smoke-test the standalone signed-history benchmark
-        shell: bash
-        run: |
-          cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
-          "$RUNNER_TEMP/rustle-venv/bin/python" benchmarks/measure_tombstone_import.py \
-            --sender "$cli" --receiver "$cli" --entries 32 --live-entries 3 --timeout 60
-
-      - name: Check browser and JavaScript prerequisites
-        shell: bash
-        run: |
-          node --version
-          browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
-          if [[ -z "$browser" ]]; then
-            echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
-            exit 1
-          fi
-          "$browser" --version
-
-      - name: Run all E2E profiles against the installed wheel
-        shell: bash
-        run: |
-          cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
-          adapter=rustle_adapter:RustleAdapter
-          "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --jobs 2 --profile all \
-            --target-adapter "$adapter" --peer-adapter "$adapter" \
-            --target-command "$cli" --peer-command "$cli" \
-            --report-json "$RUNNER_TEMP/e2e-results.json"
-
-      - name: Add E2E case results to job summary
-        if: ${{ always() }}
-        shell: bash
-        run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/test-wheel
 
   gate:
     name: Python CI Gate
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, test, compatibility]
+    needs: [changes, python-tests, compatibility]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -164,4 +97,4 @@ jobs:
       - name: Require all selected checks to pass
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: python3 .github/ci/required.py gate
+        run: python3 .github/ci/required.py python-ci gate

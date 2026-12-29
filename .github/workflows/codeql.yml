@@ -3,11 +3,24 @@ name: "CodeQL Advanced"
 on:
   push:
     branches: [ "master" ]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
+    paths:
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '**/*.py'
+      - '**/*.pyi'
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '**/pyproject.toml'
+      - '**/*.swift'
+      - '**/*.js'
+      - '**/*.mjs'
+      - '**/*.cjs'
+      - '**/*.jsx'
+      - '**/*.ts'
+      - '**/*.tsx'
+      - '**/*.html'
+  # CodeQL is a required PR check. Keep all five analysis categories.
   pull_request:
     branches: [ "master" ]
   schedule:

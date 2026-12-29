@@ -3,60 +3,100 @@ name: macOS CI
 on:
   push:
     branches: [master]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/linux/**'
-      - 'packaging/homebrew/**'
-      - '.github/workflows/homebrew.yml'
-      - 'packaging/containers/**'
-      - '.github/workflows/container-*.yml'
-      - '.github/workflows/linux-release.yml'
-      - '.github/workflows/crates-io.yml'
-      - '.github/workflows/pypi.yml'
+    paths:
+      - '.github/ci/macos_runner.py'
+      - '.github/ci/prepare_macos_python.sh'
+      - '.github/ci/prepare_macos_rust.sh'
+      - '.github/ci/required.py'
+      - '.github/workflows/macos-ci.yml'
+      - '.github/workflows/release.yml'
+      - 'LICENSE'
+      - 'e2e/**'
+      - 'packaging/check_release_version.py'
+      - 'packaging/homebrew/test_verify_dmg.sh'
+      - 'packaging/homebrew/verify_dmg.sh'
+      - 'packaging/macos/**'
+      - 'python/LICENSE'
+      - 'python/README.md'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/**'
+      - 'python/tests/**'
+      - 'resources/**'
+      - 'rust/.cargo/**'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
+      - 'rust/assets'
+      - 'rust/build.rs'
+      - 'rust/src/**'
+      - 'rust/tests/**'
   pull_request:
     branches: [master]
-  workflow_call:
-    inputs:
-      dmg_only:
-        description: Build and verify only the Apple Silicon DMG
-        type: boolean
-        default: false
-      publish_release:
-        description: Attach the built DMG and checksum to the published GitHub Release
-        type: boolean
-        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-ci-${{ inputs.dmg_only && 'dmg' || 'all' }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'release' }}
+  group: macos-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   changes:
-    uses: ./.github/workflows/ci-changes.yml
-    with:
-      suite: macos
+    name: Select macOS checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: .github
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 .github/ci/required.py macos-ci
 
   select-runner:
+    name: Select macOS runner
     needs: changes
-    if: needs.changes.outputs.required == 'true'
-    uses: ./.github/workflows/macos-runner.yml
-    with:
-      allow_self_hosted: ${{ github.event_name != 'release' }}
-    secrets:
-      MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
+    if: needs.changes.outputs.selected != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      labels: ${{ steps.route.outputs.labels || steps.hosted.outputs.labels }}
+    env:
+      # Only owner-initiated, same-repository work can opt in. This is defense
+      # in depth, not a security boundary against modified public fork workflows.
+      ALLOW_SELF_HOSTED: >-
+        ${{ github.actor == github.repository_owner &&
+            ((github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.login == github.repository_owner) ||
+             ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+              github.ref == 'refs/heads/master')) &&
+            vars.MACOS_RUNNER_MODE != 'hosted' }}
+    steps:
+      - id: hosted
+        run: echo 'labels="macos-15"' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.ALLOW_SELF_HOSTED == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - id: route
+        if: env.ALLOW_SELF_HOSTED == 'true'
+        env:
+          MACOS_RUNNER_MODE: ${{ vars.MACOS_RUNNER_MODE || 'auto' }}
+          MACOS_RUNNER_LABEL: ${{ vars.MACOS_RUNNER_LABEL }}
+          MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
+        run: python3 .github/ci/macos_runner.py
 
-  # Run Python unit tests, Rust unit tests, and both mixed E2E pairs on one
-  # native arm64 runner. Auto mode keeps the independent DMG on GitHub-hosted.
   verify:
     needs: [changes, select-runner]
-    if: needs.changes.outputs.required == 'true' && !inputs.dmg_only
+    if: contains(fromJSON(needs.changes.outputs.selected), 'verify')
     name: Test & E2E (macOS arm64)
     runs-on: ${{ fromJSON(needs.select-runner.outputs.labels) }}
     timeout-minutes: 60
@@ -166,10 +206,10 @@ jobs:
 
   dmg:
     needs: [changes, select-runner]
-    if: needs.changes.outputs.required == 'true'
+    if: contains(fromJSON(needs.changes.outputs.selected), 'dmg')
     name: Build Apple Silicon DMG (arm64)
     # Explicit self-hosted mode also covers CI packaging when hosted capacity
-    # is unavailable. The selector enforces owner-only and release restrictions.
+    # is unavailable. The selector enforces owner-only restrictions.
     runs-on: ${{ fromJSON(vars.MACOS_RUNNER_MODE == 'self-hosted' && needs.select-runner.outputs.labels || '"macos-15"') }}
     timeout-minutes: 30
     steps:
@@ -219,35 +259,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish:
-    name: Attach DMG to GitHub Release
-    if: github.event_name == 'release' && inputs.publish_release
-    needs: dmg
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
+  verify-dmg:
+    needs: [changes, select-runner]
+    if: contains(fromJSON(needs.changes.outputs.selected), 'verify-dmg')
+    name: Test Homebrew DMG verification
+    # Keep hosted when E2E is also selected in auto mode; use the selected
+    # runner for Homebrew-only runs or explicit self-hosted mode.
+    runs-on: >-
+      ${{ fromJSON((vars.MACOS_RUNNER_MODE == 'self-hosted' ||
+                    !contains(fromJSON(needs.changes.outputs.selected), 'verify')) &&
+                   needs.select-runner.outputs.labels || '"macos-15"') }}
+    timeout-minutes: 5
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: rustle-sync-macos-arm64-dmg
-          path: ${{ runner.temp }}/dmg-out
-      - name: Upload DMG and SHA-256 checksum to the release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify native Apple Silicon environment
         run: |
-          gh release upload "$RELEASE_TAG" \
-            "$RUNNER_TEMP"/dmg-out/*.dmg \
-            "$RUNNER_TEMP"/dmg-out/*.dmg.sha256 \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
+          sw_vers
+          test "$(uname -m)" = arm64
+      - run: bash packaging/homebrew/test_verify_dmg.sh
 
   gate:
     name: macOS CI Gate
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, verify, dmg]
+    needs: [changes, verify, dmg, verify-dmg]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -258,4 +295,4 @@ jobs:
       - name: Require all selected checks to pass
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: python3 .github/ci/required.py gate
+        run: python3 .github/ci/required.py macos-ci gate

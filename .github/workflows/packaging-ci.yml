@@ -1,0 +1,186 @@
+name: Packaging CI
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/actions/build-python-dist/**'
+      - '.github/actions/homebrew-*/**'
+      - '.github/actions/package-linux/**'
+      - '.github/actions/verify-crate/**'
+      - '.github/ci/required.py'
+      - '.github/workflows/packaging-ci.yml'
+      - '.github/workflows/release.yml'
+      - 'LICENSE'
+      - 'packaging/check_release_version.py'
+      - 'packaging/homebrew/*.py'
+      - 'packaging/homebrew/*.sh'
+      - 'packaging/homebrew/Casks/**'
+      - 'packaging/homebrew/Formula/**'
+      - 'packaging/linux/**'
+      - 'python/LICENSE'
+      - 'python/README.md'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/__init__.py'
+      - 'resources/assets/**'
+      - 'resources/sql/**'
+      - 'resources/tls/**'
+      - 'rust/.cargo/**'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
+      - 'rust/LICENSE'
+      - 'rust/README.md'
+      - 'rust/assets'
+      - 'rust/build.rs'
+      - 'rust/src/**'
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Select packaging checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: .github
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 .github/ci/required.py packaging-ci
+
+  linux-release:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.selected), 'linux-release')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, arch: x86_64}
+          - {runner: ubuntu-22.04-arm, arch: aarch64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/package-linux
+        with:
+          arch: ${{ matrix.arch }}
+
+  container-python:
+    needs: changes
+    if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), 'container-python')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-container
+        with:
+          implementation: python
+          arch: ${{ matrix.arch }}
+
+  container-rust:
+    needs: changes
+    if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), 'container-rust')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-container
+        with:
+          implementation: rust
+          arch: ${{ matrix.arch }}
+
+  pypi:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.selected), 'pypi')
+    name: Build and check Python distributions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-python-dist
+
+  crates-io:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.selected), 'crates-io')
+    name: Verify crate without publishing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/verify-crate
+
+  homebrew-offline:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.selected), 'homebrew-offline')
+    name: Check Homebrew definitions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/homebrew-offline
+
+  gate:
+    name: Packaging CI Gate
+    if: always() && github.event_name == 'pull_request'
+    needs: [changes, linux-release, container-python, container-rust, pypi, crates-io, homebrew-offline]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - name: Require all selected checks to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/ci/required.py packaging-ci gate
