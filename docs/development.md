@@ -254,7 +254,8 @@ python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adap
 Add `--jobs 2` to run up to two cases concurrently, as Linux and macOS CI do
 inside each existing E2E job. The default is `--jobs 1` (serial). Each worker
 starts a fresh Python interpreter, enters its adapter contexts once and takes
-the next case when free. Workers coordinate dynamic port allocation. Use
+the next case when free. Workers coordinate dynamic port allocation in an explicit listener range outside
+the usual ephemeral client ports and probe both TCP and UDP. Use
 `--jobs 1` for adapters requiring a fixed LAN port or other exclusive resources.
 The parent writes one report in `--list` order. A worker crash, missing result,
 skip or failure makes the command fail.
@@ -666,7 +667,7 @@ For package dry-runs, choose the intended branch in **Actions → PyPI → Run w
 
 ## Optional hybrid macOS runners
 
-The native macOS E2E job can run on an isolated Apple Silicon self-hosted runner while the independent DMG build continues on GitHub-hosted macOS. For Homebrew-only PRs, the native DMG fixture test can use the same self-hosted runner instead; when both suites are selected, Homebrew stays hosted to prioritize E2E. Swift CodeQL, public release builds and release compatibility checks remain on GitHub-hosted runners. All original required Gate checks are unchanged.
+The native macOS E2E job can run on an isolated Apple Silicon self-hosted runner while the independent DMG build continues on GitHub-hosted macOS in auto mode. Explicit self-hosted mode also routes owner-initiated CI DMG builds to the isolated runner; the E2E and DMG jobs may queue on the same machine. For Homebrew-only PRs, the native DMG fixture test can use the same self-hosted runner instead; when both suites are selected, auto mode keeps Homebrew hosted to prioritize E2E, while explicit self-hosted mode queues the fixture there as well. Swift CodeQL, public release builds and release compatibility checks remain on GitHub-hosted runners. All original required Gate checks are unchanged.
 
 The default routing mode is `auto`. For automatic selection, create a fine-grained token limited to this repository with **Administration: Read-only** and save it as the repository Actions secret `MACOS_RUNNER_READ_TOKEN`. The Ubuntu selector uses it solely to list runners; it is never passed to the Mac. With no credential, an unavailable inventory, an offline/busy runner or no matching Apple Silicon runner, the selector uses `macos-15`. An idle self-hosted runner must have the default `self-hosted`, `macOS` and `ARM64` labels. Optionally set the repository variable `MACOS_RUNNER_LABEL` to an additional label such as `rustle-macos`. Set `MACOS_RUNNER_MODE=hosted` to disable self-hosted routing or `MACOS_RUNNER_MODE=self-hosted` to select the isolated Mac explicitly without an inventory credential (this mode may queue while it is unavailable). Auto selection is a snapshot, not a reservation: another workflow can claim the runner before a job starts. Re-run with hosted mode if needed; a cancelled or failed test never counts as successful.
 

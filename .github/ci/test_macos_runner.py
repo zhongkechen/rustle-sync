@@ -102,7 +102,7 @@ class MacOSRunnerTests(unittest.TestCase):
         self.assertIn('"$venv" >> "$GITHUB_PATH"', script)
         subprocess.run(["bash", "-n", str(SCRIPT.with_name("prepare_macos_python.sh"))], check=True)
 
-    def test_workflows_route_only_native_tests_and_preserve_hosted_artifacts(self):
+    def test_workflows_route_native_tests_and_preserve_hosted_release_artifacts(self):
         route = (WORKFLOWS / "macos-runner.yml").read_text()
         self.assertIn("github.actor == github.repository_owner", route)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route)
@@ -120,8 +120,18 @@ class MacOSRunnerTests(unittest.TestCase):
             self.assertIn("needs: [changes, select-runner]", selected)
             self.assertIn("fromJSON(needs.select-runner.outputs.labels)", selected)
             self.assertIn("test \"$(uname -m)\" = arm64", selected)
-            self.assertIn("runs-on: macos-15", artifact)
-        self.assertIn("needs.changes.outputs.macos_required == 'false'",
+            if workflow == "macos-ci":
+                self.assertIn("needs: [changes, select-runner]", artifact)
+                self.assertIn("vars.MACOS_RUNNER_MODE == 'self-hosted' && needs.select-runner.outputs.labels", artifact)
+                self.assertIn("|| '\"macos-15\"'", artifact)
+                self.assertIn("macos-ci-dmg-${{ runner.environment }}", artifact)
+                self.assertIn("test \"$(uname -m)\" = arm64", artifact)
+                selector = text.split("\n  select-runner:\n", 1)[1].split("\n  verify:\n", 1)[0]
+                self.assertIn("allow_self_hosted: ${{ github.event_name != 'release' }}", selector)
+                self.assertNotIn("!inputs.dmg_only", selector)
+            else:
+                self.assertIn("runs-on: macos-15", artifact)
+        self.assertIn("vars.MACOS_RUNNER_MODE == 'self-hosted' || needs.changes.outputs.macos_required == 'false'",
                       (WORKFLOWS / "homebrew.yml").read_text())
         self.assertIn("runs-on: macos-latest", (WORKFLOWS / "codeql-swift.yml").read_text())
 

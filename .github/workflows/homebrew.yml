@@ -53,8 +53,9 @@ jobs:
     if: needs.changes.outputs.required == 'true' && github.event_name == 'pull_request'
     uses: ./.github/workflows/macos-runner.yml
     with:
-      # Prioritize the longer core E2E job when both suites are selected.
-      allow_self_hosted: ${{ needs.changes.outputs.macos_required == 'false' }}
+      # In auto mode prioritize the longer core E2E job when both suites are selected.
+      # Explicit self-hosted mode allows the native fixture to queue as well.
+      allow_self_hosted: ${{ vars.MACOS_RUNNER_MODE == 'self-hosted' || needs.changes.outputs.macos_required == 'false' }}
     secrets:
       MACOS_RUNNER_READ_TOKEN: ${{ secrets.MACOS_RUNNER_READ_TOKEN }}
 
