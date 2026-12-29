@@ -21,6 +21,8 @@ Use advanced sharing to approve members individually, change one member’s perm
 2. As member, join with the invitation, specify an empty directory on the daemon’s host, and wait for approval.
 3. As owner, list pending requests and approve the member as read-only (`read`) or read/write (`write`). Choose **拒绝申请** (Deny request) to decline a pending request without granting access. The applicant sees **申请已拒绝** (Request denied). You can change or revoke an approved member’s permission later.
 
+Limited-use invitations consume a use when the owner registers a new applicant identity. Reconnecting with the same pending request does not consume another use. Once the limit is exhausted, a new applicant cannot register a request or receive access; a local pending or connecting state alone does not establish that the owner received the request. Check the owner's pending requests and remaining uses, and generate a new invitation if needed. In verbose owner logs, `Advanced invitation exhausted` distinguishes this rejection from expiry without logging invitation or applicant identifiers.
+
 ### Advanced sharing management API
 
 All routes below are under `/api/v2` and require the daemon’s management authentication.

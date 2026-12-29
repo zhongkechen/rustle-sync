@@ -13,7 +13,7 @@ from client_adapters import LOOPBACK
 from disk_contract import data, decode
 from fixtures import DaemonTestCase
 from profiles import requires_version
-from sync_scenarios import wait_for
+from sync_scenarios import observe_for, wait_for
 
 
 @contextmanager
@@ -40,6 +40,29 @@ def invitation_peer(role):
         finally:
             if peer.poll() is None:
                 peer.kill()
+
+
+def invitation_exhaustion_observed(log, offset):
+    """A fixed owner-side diagnostic, not a client role or a network timeout."""
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        return any(line.rstrip().endswith(b": Advanced invitation exhausted")
+                   for line in stream)
+
+
+def require_unapproved_invitation(*, pending_ids, first_id, remaining, members,
+                                  first_role, second_role, first_has_file, second_has_file):
+    """Reject observations that could hide a mistakenly admitted applicant."""
+    if pending_ids != [first_id]:
+        raise AssertionError("Only the original applicant may have a pending request")
+    if remaining != 0:
+        raise AssertionError("Exhausted invitation remaining count must stay zero")
+    if members:
+        raise AssertionError("Neither applicant may have been approved")
+    if first_role != "pending" or second_role not in {"connecting", "pending", "denied"}:
+        raise AssertionError("The first applicant must be pending and the second unapproved")
+    if first_has_file or second_has_file:
+        raise AssertionError("Unapproved applicants must not receive the file")
 
 
 class InvitationLifecycleTests(DaemonTestCase):
@@ -145,27 +168,121 @@ class InvitationLifecycleTests(DaemonTestCase):
         self.assertEqual(target.http("GET", f"advanced/{fid}")["role"], "denied")
         self.assertFalse(list(target.share.iterdir()))
 
+    def invitation_capacity_fixture(self, max_uses):
+        owner = self.start_node("capacity-owner", serve_args=("--verbose",))
+        first = self.start_node("capacity-first", command=self.peer_command)
+        second = self.start_node("capacity-second", command=self.peer_command)
+        fid = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
+        created = owner.http("POST", f"advanced/{fid}/invites",
+                             {"ttl": 120, "max_uses": max_uses})
+        self.assertEqual(created["max_uses"], max_uses)
+        self.assertEqual(created["remaining_uses"], max_uses)
+        return owner, first, second, fid, created
+
+    @requires_version("v3", feature="advanced")
+    def test_two_use_invitation_admits_both_applicants(self):
+        # Positive control: the same topology with capacity for both requests.
+        owner, first, second, fid, created = self.invitation_capacity_fixture(2)
+        requests = f"advanced/{fid}/requests"
+        invite_route = f"advanced/{fid}/invites"
+        request_ids = set()
+        for node in (first, second):
+            joined = node.control("advanced_join", invite=created["invite"],
+                                  peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
+            expected_count = len(request_ids) + 1
+            wait_for("valid invitation reaches owner", 20,
+                     lambda: len(owner.http("GET", requests)["requests"]) == expected_count)
+            rows = owner.http("GET", requests)["requests"]
+            current = {row["id"] for row in rows}
+            self.assertEqual(len(current), expected_count)
+            self.assertTrue(request_ids < current, "Both applicant identities must remain distinct")
+            request_ids = current
+            wait_for("admitted applicant becomes pending", 20,
+                     lambda: node.control("advanced_state", id=joined)["role"] == "pending")
+            listed, = owner.http("GET", invite_route)["invites"]
+            self.assertEqual(listed["remaining_uses"], 2 - expected_count)
+
     @requires_version("v3", feature="advanced")
     def test_single_use_invitation_admits_only_the_first_applicant(self):
-        owner = self.start_node("single-use-owner")
-        first = self.start_node("single-use-first", command=self.peer_command)
-        second = self.start_node("single-use-second", command=self.peer_command)
-        fid = owner.http("POST", "advanced", {"path": str(owner.share)})["id"]
-        created = owner.http("POST", f"advanced/{fid}/invites", {"ttl": 120, "max_uses": 1})
-        self.assertEqual(created["max_uses"], 1)
-        self.assertEqual(created["remaining_uses"], 1)
+        owner, first, second, fid, created = self.invitation_capacity_fixture(1)
+        requests = f"advanced/{fid}/requests"
+        invite_route = f"advanced/{fid}/invites"
         first_id = first.control("advanced_join", invite=created["invite"],
                                  peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
         wait_for("first applicant to become pending", 20,
-                 lambda: owner.http("GET", f"advanced/{fid}/requests")["requests"])
-        listed = owner.http("GET", f"advanced/{fid}/invites")["invites"]
-        self.assertEqual(listed[0]["remaining_uses"], 0)
+                 lambda: owner.http("GET", requests)["requests"])
+        first_request, = owner.http("GET", requests)["requests"]
+        wait_for("first applicant sees pending state", 20,
+                 lambda: first.control("advanced_state", id=first_id)["role"] == "pending")
+        listed, = owner.http("GET", invite_route)["invites"]
+        self.assertEqual(listed["remaining_uses"], 0)
+        marker = "capacity-marker.dat"
+        payload = b"Reserved for approved members only"
+        (owner.share / marker).write_bytes(payload)
+
+        # Negative connectivity control: the second applicant can register
+        # locally while the owner is offline. Its role still cannot count as
+        # evidence that an exhausted request reached the owner.
+        owner.stop()
+        offset = owner.log.stat().st_size
         second_id = second.control("advanced_join", invite=created["invite"],
                                    peer_host=LOOPBACK, remote_port=owner.peer_port)["id"]
-        wait_for("second applicant stays unapproved", 8,
-                 lambda: second.control("advanced_state", id=second_id)["role"] == "pending")
-        self.assertEqual(first.control("advanced_state", id=first_id)["role"], "pending")
-        self.assertEqual(len(owner.http("GET", f"advanced/{fid}/requests")["requests"]), 1)
+        self.assertIn(second.control("advanced_state", id=second_id)["role"],
+                      {"connecting", "pending", "denied"})
+        self.assertFalse(invitation_exhaustion_observed(owner.log, offset))
+        owner.start(10)
+        wait_for("first applicant remains pending after owner restart", 20,
+                 lambda: first.control("advanced_state", id=first_id)["role"] == "pending")
+
+        def remained_unapproved():
+            rows = owner.http("GET", requests)["requests"]
+            listed, = owner.http("GET", invite_route)["invites"]
+            require_unapproved_invitation(
+                pending_ids=[r["id"] for r in rows], first_id=first_request["id"],
+                remaining=listed["remaining_uses"],
+                members=owner.http("GET", f"advanced/{fid}/members")["members"],
+                first_role=first.control("advanced_state", id=first_id)["role"],
+                second_role=second.control("advanced_state", id=second_id)["role"],
+                first_has_file=(first.share / marker).exists(),
+                second_has_file=(second.share / marker).exists(),
+            )
+
+        def exhausted_request_reached_owner(after):
+            remained_unapproved()
+            return invitation_exhaustion_observed(owner.log, after)
+
+        wait_for("second request to reach exhausted invitation", 20,
+                 lambda: exhausted_request_reached_owner(offset))
+        # Restart the same applicant with its retained invitation. Require
+        # another observed owner-side exhausted request, not merely a lack
+        # of change in the owner or a client-side connecting status.
+        second.stop()
+        retry_offset = owner.log.stat().st_size
+        second.start(10)
+        wait_for("second applicant retry reaches exhausted invitation", 20,
+                 lambda: exhausted_request_reached_owner(retry_offset))
+        remained_unapproved()
+
+        owner.http("POST", f"advanced/{fid}/members",
+                   {"member": first_request["id"], "action": "approve", "role": "read"})
+        first.after_approval(20)
+        wait_for("approved first applicant receives the marker", 20,
+                 lambda: (first.share / marker).is_file()
+                 and (first.share / marker).read_bytes() == payload)
+        # The file really is available now, but the rejected second identity
+        # must neither have a key nor download it.
+        def no_second_access():
+            self.assertIn(second.control("advanced_state", id=second_id)["role"],
+                          {"connecting", "pending", "denied"})
+            self.assertFalse((second.share / marker).exists())
+            self.assertFalse(owner.http("GET", requests)["requests"])
+            [member] = owner.http("GET", f"advanced/{fid}/members")["members"]
+            self.assertTrue(member["id"] == first_request["id"] and member["role"] == "read",
+                            "Only the first applicant may have access")
+            listed, = owner.http("GET", invite_route)["invites"]
+            self.assertEqual(listed["remaining_uses"], 0)
+
+        observe_for("second applicant absent while first is served", 2, no_second_access)
 
     @requires_version("v3", feature="advanced")
     def test_non_owner_propagates_revocation_while_the_owner_is_offline(self):
