@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   changes:
-    name: Select checks
+    name: Select Python checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -52,10 +52,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 .github/ci/required.py python-ci
 
-  test:
-    name: Python ${{ matrix.version }} tests
+  python-tests:
     needs: changes
-    if: contains(fromJSON(needs.changes.outputs.selected), 'test')
+    if: contains(fromJSON(needs.changes.outputs.selected), 'python-tests')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -87,7 +86,7 @@ jobs:
   gate:
     name: Python CI Gate
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, test, compatibility]
+    needs: [changes, python-tests, compatibility]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

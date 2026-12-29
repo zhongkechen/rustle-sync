@@ -28,8 +28,8 @@ class RequiredChecks(unittest.TestCase):
 
     def test_gate_dependencies(self):
         for workflow, name, jobs in (
-            ("rust-ci", "Rust", "unit-tests, rust-compatibility"),
-            ("python-ci", "Python", "test, compatibility"),
+            ("rust-ci", "Rust", "unit-tests, rust-e2e"),
+            ("python-ci", "Python", "python-tests, compatibility"),
             ("macos-ci", "macOS", "verify, dmg"),
             ("homebrew", "Homebrew", "offline, verify-dmg"),
         ):
@@ -56,15 +56,15 @@ class RequiredChecks(unittest.TestCase):
             ("packaging/homebrew/README.md", set()),
             ("packaging/macos/build-dmg.sh", {"dmg"}),
             (".github/workflows/macos-ci.yml", {"verify", "dmg", "offline", "verify-dmg"}),
-            ("rust/src/lib.rs", {"unit-tests", "rust-compatibility", "verify", "dmg"}),
-            ("python/tests/new\nfile.py", {"test", "verify"}),
+            ("rust/src/lib.rs", {"unit-tests", "rust-e2e", "verify", "dmg"}),
+            ("python/tests/new\nfile.py", {"python-tests", "verify"}),
             ("rust/tests/example.rs", {"unit-tests", "verify"}),
-            ("python/rustle_sync/client.py", {"test", "compatibility", "rust-compatibility", "verify"}),
-            ("resources/assets/app.js", {"test", "compatibility", "unit-tests",
-                                         "rust-compatibility", "verify", "dmg"}),
-            ("resources/test-vectors/example.json", {"test", "unit-tests", "verify"}),
-            ("e2e/tests/test_runner.py", {"test", "verify"}),
-            ("e2e/linux_root_identity.sh", {"rust-compatibility"}),
+            ("python/rustle_sync/client.py", {"python-tests", "compatibility", "rust-e2e", "verify"}),
+            ("resources/assets/app.js", {"python-tests", "compatibility", "unit-tests",
+                                         "rust-e2e", "verify", "dmg"}),
+            ("resources/test-vectors/example.json", {"python-tests", "unit-tests", "verify"}),
+            ("e2e/tests/test_runner.py", {"python-tests", "verify"}),
+            ("e2e/linux_root_identity.sh", {"rust-e2e"}),
             ("benchmarks/measure_tombstone_import.py", {"compatibility"}),
             (".github/actions/test-wheel/action.yml", {"compatibility"}),
             (".github/ci/prepare_macos_rust.sh", {"verify", "dmg"}),
@@ -109,7 +109,9 @@ class RequiredChecks(unittest.TestCase):
         linux = release.split("  gate-linux:\n")[1].split("  gate-macos:\n")[0]
         for name in ("crates-io", "pypi"):
             text = (WORKFLOWS / f"{name}.yml").read_text()
-            self.assertIn(linux.replace("needs: versions", "if: github.event_name == 'workflow_dispatch'"), text)
+            manual = linux.split("\n", 1)[1].replace("needs: versions", "if: github.event_name == 'workflow_dispatch'")
+            self.assertIn(manual, text)
+            self.assertNotIn("name: Linux / ${{ matrix.check }}", text)
             self.assertNotIn("id-token: write", text)
             self.assertNotIn("CRATES_IO_TOKEN", text)
 

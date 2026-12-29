@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   changes:
-    name: Select checks
+    name: Select Rust checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -66,13 +66,12 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/test-rust
 
-  rust-compatibility:
-    name: E2E / ${{ matrix.target }} → ${{ matrix.peer }}
+  rust-e2e:
     needs: [changes, unit-tests]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success' &&
           (needs.unit-tests.result == 'success' || needs.unit-tests.result == 'skipped') &&
-          contains(fromJSON(needs.changes.outputs.selected), 'rust-compatibility') }}
+          contains(fromJSON(needs.changes.outputs.selected), 'rust-e2e') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -95,7 +94,7 @@ jobs:
   gate:
     name: Rust CI Gate
     if: always() && github.event_name == 'pull_request'
-    needs: [changes, unit-tests, rust-compatibility]
+    needs: [changes, unit-tests, rust-e2e]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

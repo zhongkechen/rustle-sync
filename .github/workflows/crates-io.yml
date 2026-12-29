@@ -23,8 +23,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  release-gate:
-    name: Linux / ${{ matrix.check }}
+  crate-linux-release-checks:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
@@ -59,10 +58,11 @@ jobs:
         if: matrix.check == 'Installed wheel'
 
   verify:
+    name: Verify crate without publishing
     if: >-
       ${{ !cancelled() &&
-          (github.event_name != 'workflow_dispatch' || needs.release-gate.result == 'success') }}
-    needs: release-gate
+          (github.event_name != 'workflow_dispatch' || needs.crate-linux-release-checks.result == 'success') }}
+    needs: crate-linux-release-checks
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

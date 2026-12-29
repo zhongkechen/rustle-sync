@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   changes:
-    name: Select checks
+    name: Select Homebrew checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -43,7 +43,7 @@ jobs:
         run: python3 .github/ci/required.py homebrew
 
   select-runner:
-    name: Select macOS runner
+    name: Select Homebrew runner
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.selected), 'verify-dmg') && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -79,6 +79,7 @@ jobs:
         run: python3 .github/ci/macos_runner.py
 
   offline:
+    name: Check Homebrew definitions
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.selected), 'offline')
     runs-on: ubuntu-24.04
@@ -93,6 +94,7 @@ jobs:
           bash -n packaging/homebrew/test_verify_dmg.sh
 
   verify-dmg:
+    name: Test Homebrew DMG verification
     needs: [changes, select-runner]
     if: contains(fromJSON(needs.changes.outputs.selected), 'verify-dmg') && github.event_name == 'pull_request'
     runs-on: ${{ fromJSON(needs.select-runner.outputs.labels) }}
@@ -108,6 +110,7 @@ jobs:
       - run: bash packaging/homebrew/test_verify_dmg.sh
 
   prepare:
+    name: Verify Homebrew on macOS
     if: github.event_name != 'pull_request'
     needs: offline
     runs-on: macos-15
@@ -123,6 +126,7 @@ jobs:
       - uses: ./.github/actions/homebrew-prepare
 
   linux:
+    name: Verify Homebrew on Linux
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -136,6 +140,7 @@ jobs:
       - uses: ./.github/actions/homebrew-linux
 
   propose:
+    name: Propose a tap update
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.propose
     needs: [prepare, linux]
     runs-on: ubuntu-24.04

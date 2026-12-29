@@ -24,14 +24,14 @@ DMG = RUST | RESOURCES | {"LICENSE", "packaging/macos/**", ".github/ci/prepare_m
 
 JOBS = {
     "python-ci": {
-        "test": PY_TESTS | {".github/actions/test-python/**"},
+        "python-tests": PY_TESTS | {".github/actions/test-python/**"},
         "compatibility": PYTHON | VERSIONS | RESOURCES | {
             "e2e/**", "benchmarks/measure_tombstone_import.py", ".github/actions/test-wheel/**",
         },
     },
     "rust-ci": {
         "unit-tests": RS_TESTS | {".github/actions/test-rust/**"},
-        "rust-compatibility": PEERS | {".github/actions/test-peers/**"},
+        "rust-e2e": PEERS | {".github/actions/test-peers/**"},
     },
     "macos-ci": {
         "verify": PY_TESTS | RS_TESTS | PEERS | ROUTING | {
@@ -60,10 +60,10 @@ def select_jobs(paths):
     scenarios = {p for p in paths if not p.startswith("e2e/tests/")}
     portable = scenarios - {"e2e/linux_root_identity.sh"}
     inputs = {
-        "test": paths - {"e2e/linux_root_identity.sh"},
+        "python-tests": paths - {"e2e/linux_root_identity.sh"},
         "verify": paths - {"e2e/linux_root_identity.sh"},
         "compatibility": portable,
-        "rust-compatibility": scenarios,
+        "rust-e2e": scenarios,
     }
     plan = {}
     for workflow, jobs in JOBS.items():

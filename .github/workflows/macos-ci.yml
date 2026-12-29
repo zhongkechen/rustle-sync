@@ -40,7 +40,7 @@ concurrency:
 
 jobs:
   changes:
-    name: Select checks
+    name: Select macOS checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

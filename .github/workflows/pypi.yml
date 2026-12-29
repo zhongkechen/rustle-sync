@@ -33,8 +33,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  release-gate:
-    name: Linux / ${{ matrix.check }}
+  pypi-linux-release-checks:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
@@ -69,6 +68,7 @@ jobs:
         if: matrix.check == 'Installed wheel'
 
   build:
+    name: Build and check Python distributions
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
