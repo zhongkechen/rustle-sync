@@ -1,0 +1,54 @@
+name: Publish tested images to GHCR
+description: Publish tested images to GHCR
+inputs:
+  implementation:
+    description: Python or Rust image
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: image-${{ inputs.implementation }}-*
+        path: ${{ runner.temp }}/images
+    - name: Install Skopeo
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends skopeo
+    - name: Push the tested images and verify both platforms
+      shell: bash
+      env:
+        IMPLEMENTATION: ${{ inputs.implementation }}
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        GHCR_TOKEN: ${{ github.token }}
+      run: |
+        case "$IMPLEMENTATION" in python|rust) ;; *) exit 1 ;; esac
+        repo="${GITHUB_REPOSITORY,,}"
+        image="ghcr.io/${repo}-$IMPLEMENTATION"
+        tag=master
+        if [[ $GITHUB_EVENT_NAME == release ]]; then
+          tag="$RELEASE_TAG"
+        fi
+        printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        trap 'docker logout ghcr.io >/dev/null' EXIT
+
+        images=()
+        for arch in amd64 arm64; do
+          archive="$RUNNER_TEMP/image-$arch.tar"
+          oci="$RUNNER_TEMP/oci-$arch"
+          gzip -dc "$RUNNER_TEMP/images/image-$IMPLEMENTATION-$arch/image.tar.gz" > "$archive"
+          skopeo copy --format oci "docker-archive:$archive" "oci:$oci:tested"
+          test "$(skopeo inspect --config "oci:$oci:tested" | jq -er '.os + "/" + .architecture')" = "linux/$arch"
+          digest=$(jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest") end' "$oci/index.json")
+          # Push untagged child manifests; only the combined image is tagged.
+          ref="$image@$digest"
+          skopeo copy --preserve-digests --dest-authfile "$HOME/.docker/config.json" \
+            "oci:$oci:tested" "docker://$ref"
+          images+=("$ref")
+          rm -rf -- "$archive" "$oci"
+        done
+
+        docker buildx imagetools create --tag "$image:$tag" "${images[@]}"
+        docker buildx imagetools inspect --raw "$image:$tag" |
+          jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'

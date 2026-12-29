@@ -345,20 +345,20 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 ## 发布版本和发布流程
 
-首次上传前，为 `rustle-sync` 添加 [PyPI Pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。填写所有者 `zhongkechen`、仓库 `rustle-sync`、工作流 `pypi.yml`、环境 `pypi`。如果项目已存在且由你管理，请在该 PyPI 项目设置中添加发布者。无需在 GitHub 保存 PyPI Token。建议先建立 GitHub 的 `pypi` 环境，若仓库套餐支持，可设置审批人。
+首次上传前，为 `rustle-sync` 添加 [PyPI Pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。填写所有者 `zhongkechen`、仓库 `rustle-sync`、工作流 `release.yml`、环境 `pypi`。如果项目已存在且由你管理，请在该 PyPI 项目设置中添加发布者。无需在 GitHub 保存 PyPI Token。建议先建立 GitHub 的 `pypi` 环境，若仓库套餐支持，可设置审批人。
 
 所有 GitHub Release 统一使用 SemVer 标签：`vX.Y.Z`、`vX.Y.Z-alpha.N`、`vX.Y.Z-beta.N` 或 `vX.Y.Z-rc.N`。`rust/Cargo.toml` 中去掉开头的 `v`，`python/pyproject.toml` 和 `python/rustle_sync/__init__.py` 则使用对应的 PEP 440 版本（例如 `v0.5.0-alpha.2` 分别对应 `0.5.0-alpha.2` 和 `0.5.0a2`）。Beta 映射为 `bN`，候选版映射为 `rcN`。稳定版不得标记为预发布，alpha、beta 和 rc 必须标记为预发布。
 
-公共发布检查会校验这三处源码版本、标签、ref 和 GitHub 预发布标志，然后针对同一发布提交运行现有 Python 与 Rust CI，包括 Rust 格式检查及混合实现端到端测试。各发布工作流明确选择目标平台：
+[Release 工作流](../.github/workflows/release.yml) 统一校验三处源码版本、标签、ref 和 GitHub 预发布标志。Linux 和 macOS 任务在同一发布提交上复用 CI 测试步骤，包含 Rust 格式检查及混合实现端到端测试。
 
 | 发布渠道 | 必须通过的发布检查 |
 | --- | --- |
-| Linux 独立二进制包 | Linux Rust CI，以及 x86_64 和 ARM64 原生打包和冒烟测试 |
+| Linux 独立二进制包 | Linux Python 与 Rust CI，以及 x86_64 和 ARM64 原生打包和冒烟测试 |
 | PyPI 和 crates.io | Linux Python 与 Rust CI，以及包检查或 crate 预发布检查 |
 | GHCR Python 和 Rust 镜像 | Linux Python 与 Rust CI，以及 amd64 和 arm64 原生镜像冒烟测试 |
 | macOS Apple Silicon DMG | macOS Python 实现测试和两个 Rust/Python 混合端到端测试组合（含 Rust 单测），以及 DMG 构建和验证 |
 
-面向 `master` 的 PR 必须通过 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate**、**Homebrew CI Gate** 和 **CodeQL**。每个 Gate 按[变更路径](../.github/ci/required.py)核对任务结果。核心代码变更运行 Linux 和 macOS 测试矩阵。仅修改 Homebrew（包括 `.github/workflows/homebrew.yml` 和 `packaging/homebrew/`）时运行离线测试和原生 DMG 验证，不运行核心 Linux 或 macOS 测试矩阵。如果同时修改核心文件，仍会选择该变更所需的完整测试。只有整组测试都不适用时，Gate 才接受跳过。可在本地运行 `python3 -m unittest discover -s .github/ci` 验证这些规则。
+面向 `master` 的 PR 必须通过 **Rust CI Gate**、**Python CI Gate**、**macOS CI Gate**、**Homebrew CI Gate** 和 **CodeQL**。四个 Gate 根据[完整变更列表](../.github/ci/required.py)逐项核对结果。选中的任务必须成功，其余任务必须跳过。仅改 Python 测试会运行 Python 单测和 macOS 验证，跳过 Linux 端到端测试、DMG 和镜像构建。仅改 Homebrew 公式模板只需运行离线测试，修改 DMG 验证脚本还要运行原生验证。涉及多个路径时取并集。用 `python3 -m unittest discover -s .github/ci` 验证选择规则和依赖关系。
 
 push 工作流保留路径过滤，发布检查独立于 PR 的测试选择。检查失败仅阻止依赖该检查的发布渠道；macOS 排队或测试失败不会阻止 Linux 安装包和软件包仓库的发布。若某个渠道已经成功发布，其他渠道失败不会自动撤回已发布版本。发布工作流按标签对应的源码运行，master 上的修改不会追溯改变已有标签的工作流。
 
@@ -379,17 +379,19 @@ python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
-安装包预检时，在 **Actions → PyPI → Run workflow** 选择目标分支（Linux 发布 CI、构建包、Twine 严格检查、不上传），在 **Actions → Publish to crates.io → Run workflow** 选择目标分支（Linux 发布 CI，仅执行 `cargo publish --locked --registry crates-io --dry-run`）。两个工作流的手动运行及普通推送均不会发包。修改发布工作流或版本元数据的 PR 也会检查安装包但不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。原有 PyPI Trusted Publisher 与 crates.io Token 配置不变。注意容器工作流在 master 手动运行并非安装包预检，仍会发布 master 镜像。
+安装包预检时，在 **Actions → PyPI → Run workflow** 选择目标分支（Linux 发布 CI、构建包、Twine 严格检查、不上传），在 **Actions → Publish to crates.io → Run workflow** 选择目标分支（Linux 发布 CI，仅执行 `cargo publish --locked --registry crates-io --dry-run`）。两个工作流的手动运行及普通推送均不会发包。修改发布工作流或版本元数据的 PR 也会检查安装包但不会发包，兼容性测试由现有 PR CI 执行。仅在确实准备发布时才创建 GitHub Release。确认 PyPI Trusted Publisher 与实际上传工作流 `release.yml` 一致。注意容器工作流在 master 手动运行并非安装包预检，仍会发布 master 镜像。
 
-## 可选的 macOS 混合 runner
+## macOS runner 调度
 
-原生 macOS E2E 可在隔离的 Apple Silicon 自建 runner 上运行，自动模式下独立的 DMG 构建继续使用 GitHub 托管 macOS。显式 self-hosted 模式也会将仓库所有者发起的 CI DMG 构建分配给隔离 runner；E2E 和 DMG 任务可能在同一台机器上排队。仅修改 Homebrew 的 PR 可将原生 DMG fixture 验证分配给同一自建 runner；若两个套件同时被选中，自动模式下 Homebrew 仍使用托管机器，优先让较长的 E2E 使用自建机器；显式 self-hosted 模式下 fixture 也可在自建 runner 上排队。公开发布构建和发布兼容性验证仍使用 GitHub 托管 runner。统一的 CodeQL 工作流在托管 Ubuntu 上扫描 Actions、JavaScript/TypeScript、Python 和 Rust；Swift（autobuild）始终使用 GitHub 托管的 macos-15 和 Xcode 26.3，不受自建 runner 调度模式影响。即使 Swift 源代码未改变，所有 PR 也会扫描 Swift。原有 required Gate 均不变。CodeQL 的 Swift 跟踪提取不支持 Xcode/macOS 27 或 Swift 6.4，因此固定托管镜像及任务内的 DEVELOPER_DIR 到兼容工具链。合并工作流后，应先在 master 验证新的 Swift 扫描结果，再移除 GitHub 中旧工作流的过期扫描配置；不得移除现有 required 检查。
+原生 macOS E2E 可在隔离的 Apple Silicon 自建 runner 上运行，自动模式下独立的 DMG 构建继续使用 GitHub 托管 macOS。显式 self-hosted 模式也会将仓库所有者发起的 CI DMG 构建分配给隔离 runner；E2E 和 DMG 任务可能在同一台机器上排队。仅修改 Homebrew 的 PR 可将原生 DMG fixture 验证分配给同一自建 runner；若两个套件同时被选中，自动模式下 Homebrew 仍使用托管机器，优先让较长的 E2E 使用自建机器；显式 self-hosted 模式下 fixture 也可在自建 runner 上排队。
+
+发布事件中的 macOS 兼容性测试、DMG 构建和稳定版 Homebrew 验证固定使用带有 `self-hosted`、`macOS`、`ARM64` 及可选 `MACOS_RUNNER_LABEL` 标签的自建机器。没有空闲机器时会排队。发布任务不受普通 CI 的 `MACOS_RUNNER_MODE` 影响。上传 DMG 的写权限只授予 Ubuntu 上传任务。请在隔离的 Mac 上安装 GitHub CLI，并为 [Homebrew 验证](../packaging/homebrew/README.zh-CN.md) 保留干净环境。
+
+统一的 CodeQL 工作流在托管 Ubuntu 上扫描 Actions、JavaScript/TypeScript、Python 和 Rust；Swift（autobuild）始终使用 GitHub 托管的 macos-15 和 Xcode 26.3，不受自建 runner 调度模式影响。即使 Swift 源代码未改变，所有 PR 也会扫描 Swift。原有 required Gate 均不变。CodeQL 的 Swift 跟踪提取不支持 Xcode/macOS 27 或 Swift 6.4，因此固定托管镜像及任务内的 DEVELOPER_DIR 到兼容工具链。合并工作流后，应先在 master 验证新的 Swift 扫描结果，再移除 GitHub 中旧工作流的过期扫描配置；不得移除现有 required 检查。
 
 自建 CI 会复用已有的 Rust stable 工具链及 rustfmt。若缺少 rustup，则使用已安装的 Homebrew rustup keg 或安装该公式，并在需要时安装 stable 和 rustfmt。工作流显式选择工具链，不解除独立 Homebrew Rust 的链接，也不修改用户默认工具链。测试和打包均要求原生 arm64。
 
-自建 CI 会复用已有的 Rust stable 工具链及 rustfmt。若缺少 rustup，则使用已安装的 Homebrew rustup keg 或安装该公式，并在需要时安装 stable 和 rustfmt。工作流显式选择工具链，不解除独立 Homebrew Rust 的链接，也不修改用户默认工具链。测试和打包均要求原生 arm64。
-
-默认调度模式为 `auto`。自动选择需要创建仅限当前仓库、权限为 **Administration: Read-only** 的细粒度 token，将其保存为仓库 Actions secret `MACOS_RUNNER_READ_TOKEN`。Ubuntu 选择任务仅用它读取 runner 列表，不把凭据传给 Mac。没有凭据、读取列表失败、runner 离线或繁忙、或找不到匹配的 Apple Silicon runner 时，选择 `macos-15`。空闲自建 runner 必须具有默认标签 `self-hosted`、`macOS` 和 `ARM64`。可选设置仓库变量 `MACOS_RUNNER_LABEL` 来指定额外标签，例如 `rustle-macos`。设置 `MACOS_RUNNER_MODE=hosted` 可关闭自建调度；设置 `MACOS_RUNNER_MODE=self-hosted` 可不使用查询凭据而显式选择隔离 Mac（离线或繁忙时可能排队）。自动选择只是某一时刻的快照，不是预留；其他工作流可能抢先占用 runner。必要时切换到 hosted 模式重跑，取消或失败的测试绝不会被算作成功。
+普通 CI 的默认调度模式为 `auto`。自动选择需要创建仅限当前仓库、权限为 **Administration: Read-only** 的细粒度 token，将其保存为仓库 Actions secret `MACOS_RUNNER_READ_TOKEN`。Ubuntu 选择任务仅用它读取 runner 列表，不把凭据传给 Mac。没有凭据、读取列表失败、runner 离线或繁忙、或找不到匹配的 Apple Silicon runner 时，选择 `macos-15`。空闲自建 runner 必须具有默认标签 `self-hosted`、`macOS` 和 `ARM64`。可选设置仓库变量 `MACOS_RUNNER_LABEL` 来指定额外标签，例如 `rustle-macos`。设置 `MACOS_RUNNER_MODE=hosted` 可关闭自建调度；设置 `MACOS_RUNNER_MODE=self-hosted` 可不使用查询凭据而显式选择隔离 Mac（离线或繁忙时可能排队）。自动选择只是某一时刻的快照，不是预留；其他工作流可能抢先占用 runner。必要时切换到 hosted 模式重跑，取消或失败的测试绝不会被算作成功。
 
 仅使用可清理或隔离的 Mac/VM，不保留个人数据、长期凭据、敏感内网访问权限或签名密钥；公开仓库的工作流可能尝试使用已注册的自建 runner。选择器中的仓库所有者、同仓库及事件检查属于纵深防御，而非对恶意工作流变更的隔离边界。GitHub [建议仅为私有仓库使用自建 runner](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。当前工作流中外部 fork PR 走 GitHub 托管 runner。预装 Xcode Command Line Tools、Homebrew 的 OpenSSL 3、Rust stable 和 rustfmt、Python 3.13（`brew install python@3.13`）、Node 和 Chrome 或 Chromium。自建 E2E 使用 runner 用户 PATH 或 Homebrew 中的 Python 3.13，缺少时安装对应 Homebrew formula，并为 launchd 服务补充标准 Apple Silicon Homebrew 和 rustup 路径，创建任务独立的 venv。仅 GitHub 托管机器运行 `actions/setup-python`；不要在自建 Mac 上创建 `/Users/runner` 或修改其权限。确保 runner 用户的临时目录可写并使用一次性测试数据。仅 GitHub 托管的 macOS E2E 和 DMG 任务使用远程 Rust cache action。自建任务复用本地持久化 Cargo registry，跳过远程缓存恢复和保存，避免任务结束时缓存上传超时；编译、测试和产物验证仍为必需。
 

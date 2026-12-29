@@ -119,7 +119,7 @@ class MacOSRustTests(unittest.TestCase):
     def test_workflow_bootstraps_before_cache_and_invokes_rustup_explicitly(self):
         workflow = WORKFLOW.read_text()
         verify, dmg = workflow.split("\n  verify:\n", 1)[1].split("\n  dmg:\n", 1)
-        dmg = dmg.split("\n  publish:\n", 1)[0]
+        dmg = dmg.split("\n  gate:\n", 1)[0]
         for job in (verify, dmg):
             step = job.split("      - name: Prepare Rust stable toolchain", 1)[1].split("      - name:", 1)[0]
             self.assertIn("if: runner.environment == 'self-hosted'", step)
@@ -132,7 +132,7 @@ class MacOSRustTests(unittest.TestCase):
     def test_rust_cache_runs_only_on_github_hosted_macos(self):
         workflow = WORKFLOW.read_text()
         verify, dmg = workflow.split("\n  verify:\n", 1)[1].split("\n  dmg:\n", 1)
-        dmg = dmg.split("\n  publish:\n", 1)[0]
+        dmg = dmg.split("\n  gate:\n", 1)[0]
         for job in (verify, dmg):
             cache = job.split("      - uses: Swatinem/rust-cache@", 1)[1].split("      - ", 1)[0]
             self.assertIn("if: runner.environment == 'github-hosted'", cache)

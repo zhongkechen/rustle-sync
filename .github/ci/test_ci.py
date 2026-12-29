@@ -1,4 +1,7 @@
+from fnmatch import fnmatchcase
 import itertools
+import json
+import re
 import os
 import subprocess
 import sys
@@ -6,7 +9,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 import unittest
 
-from required import check_gate, suites
+from required import JOBS, check_gate, select_jobs
 
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
@@ -36,7 +39,10 @@ class RequiredChecks(unittest.TestCase):
                 self.assertIn(f"name: {name} CI Gate", gate)
                 self.assertIn(f"needs: [changes, {jobs}]", gate)
                 self.assertIn("if: always() && github.event_name == 'pull_request'", gate)
-                self.assertIn("python3 .github/ci/required.py gate", gate)
+                self.assertIn(f"python3 .github/ci/required.py {workflow} gate", gate)
+                for job in JOBS[workflow]:
+                    section = text.split(f"\n  {job}:\n", 1)[1].split("    steps:", 1)[0]
+                    self.assertIn(f"contains(fromJSON(needs.changes.outputs.selected), '{job}')", section)
 
     def test_paths(self):
         for path, expected in (
@@ -44,28 +50,86 @@ class RequiredChecks(unittest.TestCase):
             ("docs/image.png", set()),
             ("packaging/containers/python.Dockerfile", set()),
             (".github/workflows/linux-release.yml", set()),
-            (".github/workflows/homebrew.yml", {"homebrew"}),
-            ("packaging/homebrew/verify_dmg.sh", {"homebrew"}),
-            ("packaging/homebrew/README.md", {"homebrew"}),
-            ("packaging/macos/build-dmg.sh", {"macos"}),
-            (".github/workflows/macos-ci.yml", {"macos", "homebrew"}),
-            (".github/workflows/release.yml", {"macos", "homebrew"}),
-            ("rust/src/lib.rs", {"linux", "macos"}),
-            ("python/tests/new\nfile.py", {"linux", "macos"}),
-            (".github/ci/required.py", {"linux", "macos", "homebrew"}),
+            (".github/workflows/homebrew.yml", {"offline", "verify-dmg"}),
+            ("packaging/homebrew/verify_dmg.sh", {"offline", "verify-dmg"}),
+            ("packaging/homebrew/prepare_tap.py", {"offline"}),
+            ("packaging/homebrew/README.md", set()),
+            ("packaging/macos/build-dmg.sh", {"dmg"}),
+            (".github/workflows/macos-ci.yml", {"verify", "dmg", "offline", "verify-dmg"}),
+            ("rust/src/lib.rs", {"unit-tests", "rust-compatibility", "verify", "dmg"}),
+            ("python/tests/new\nfile.py", {"test", "verify"}),
+            ("rust/tests/example.rs", {"unit-tests", "verify"}),
+            ("python/rustle_sync/client.py", {"test", "compatibility", "rust-compatibility", "verify"}),
+            ("resources/assets/app.js", {"test", "compatibility", "unit-tests",
+                                         "rust-compatibility", "verify", "dmg"}),
+            ("resources/test-vectors/example.json", {"test", "unit-tests", "verify"}),
+            ("e2e/tests/test_runner.py", {"test", "verify"}),
+            ("e2e/linux_root_identity.sh", {"rust-compatibility"}),
+            ("benchmarks/measure_tombstone_import.py", {"compatibility"}),
+            (".github/actions/test-wheel/action.yml", {"compatibility"}),
+            (".github/ci/prepare_macos_rust.sh", {"verify", "dmg"}),
         ):
             with self.subTest(path=path):
-                self.assertEqual(suites(path), expected)
+                self.assertEqual(set().union(*select_jobs([path]).values()), expected)
+        for path in (".github/workflows/release.yml", ".github/ci/required.py"):
+            self.assertEqual(select_jobs([path]), {k: list(v) for k, v in JOBS.items()})
 
-    def test_homebrew_workflow_excluded_from_core_push_filters(self):
+    def test_push_filters_cover_job_inputs(self):
         for name in ("rust-ci", "python-ci", "macos-ci"):
-            with self.subTest(workflow=name):
-                text = (WORKFLOWS / f"{name}.yml").read_text()
-                push = text.split("\n  push:\n", 1)[1].split("\n  pull_request:", 1)[0]
-                self.assertIn("      - '.github/workflows/homebrew.yml'", push)
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            push = text.split("  push:\n")[1].split("  pull_request:")[0]
+            patterns = re.findall(r"      - '(.+)'", push)
+            for path in set.union(*JOBS[name].values()) | {
+                ".github/ci/required.py", f".github/workflows/{name}.yml", ".github/workflows/release.yml",
+            }:
+                self.assertTrue(any(fnmatchcase(path, item) for item in patterns), (name, path))
+            self.assertFalse(any(fnmatchcase(".github/workflows/homebrew.yml", item) for item in patterns))
+
+    def test_flat_workflows_and_release_dependencies(self):
+        for workflow in (*JOBS, "container-rust", "container-python", "release"):
+            text = (WORKFLOWS / f"{workflow}.yml").read_text()
+            self.assertNotIn("workflow_call:", text)
+            self.assertNotIn("uses: ./.github/workflows/", text)
+        release = (WORKFLOWS / "release.yml").read_text()
+        self.assertIn("release:\n    types: [published]", release)
+        for job, needs in (
+            ("gate-linux", "versions"), ("gate-macos", "versions"),
+            ("linux-build", "gate-linux"), ("linux-publish", "linux-build"),
+            ("macos-dmg", "[versions, gate-macos]"), ("macos-publish", "macos-dmg"),
+            ("homebrew-offline", "macos-publish"), ("homebrew-prepare", "[versions, homebrew-offline]"),
+            ("crates-verify", "gate-linux"), ("crates-publish", "crates-verify"),
+            ("pypi-build", "gate-linux"), ("pypi-publish", "[gate-linux, pypi-build]"),
+            ("container-python-build", "gate-linux"), ("container-rust-build", "gate-linux"),
+            ("container-python-publish", "container-python-build"),
+            ("container-rust-publish", "container-rust-build"),
+        ):
+            section = release.split(f"\n  {job}:\n")[1].split("    steps:", 1)[0]
+            self.assertIn(f"    needs: {needs}\n", section)
+        self.assertIn("if: ${{ !github.event.release.prerelease }}", release)
+        linux = release.split("  gate-linux:\n")[1].split("  gate-macos:\n")[0]
+        for name in ("crates-io", "pypi"):
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            self.assertIn(linux.replace("needs: versions", "if: github.event_name == 'workflow_dispatch'"), text)
+            self.assertNotIn("id-token: write", text)
+            self.assertNotIn("CRATES_IO_TOKEN", text)
+
+    def test_packaging_filters_and_image_names(self):
+        for name in ("container-python", "container-rust", "linux-release", "pypi"):
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            push, pr = text.split("  push:\n")[1].split("  workflow_dispatch:")[0].split("  pull_request:\n")
+            self.assertEqual(push, pr)
+            self.assertIn(f"'.github/workflows/{name}.yml'", push)
+            for path in ("python/tests/new.py", "rust/tests/foo.rs", "resources/test-vectors/file.json"):
+                self.assertFalse(any(fnmatchcase(path, item) for item in re.findall(r"      - '(.+)'", push)))
+        actions = WORKFLOWS.parent / "actions"
+        self.assertIn("name: image-${{ inputs.implementation }}-${{ inputs.arch }}",
+                      (actions / "build-container/action.yml").read_text())
+        publish = (actions / "publish-container/action.yml").read_text()
+        self.assertIn("pattern: image-${{ inputs.implementation }}-*", publish)
+        self.assertIn("images/image-$IMPLEMENTATION-$arch/image.tar.gz", publish)
 
     def test_homebrew_only_full_diff_and_mixed_core_diff(self):
-        # Exercise the same CLI and real three-dot diff used by ci-changes.yml.
+        # Exercise the real CLI and both Git comparison modes.
         script = Path(__file__).resolve().with_name("required.py")
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -94,47 +158,56 @@ class RequiredChecks(unittest.TestCase):
             homebrew_head = commit("homebrew only")
             write("rust/src/lib.rs", "new\n")
             mixed_head = commit("mixed core change")
-            for head, expected in (
-                (homebrew_head, {"homebrew"}),
-                (mixed_head, {"homebrew", "linux", "macos"}),
+            git("switch", "-qc", "upstream", base)
+            write("python/tests/new\nfile.py", "upstream only")
+            upstream = commit("base advanced")
+            for event, head, files in (
+                ("pull_request", homebrew_head, ["packaging/homebrew/verify_dmg.sh"]),
+                ("pull_request", mixed_head, ["packaging/homebrew/verify_dmg.sh", "rust/src/lib.rs"]),
+                ("push", homebrew_head, ["packaging/homebrew/verify_dmg.sh", "python/tests/new\nfile.py"]),
+                ("workflow_dispatch", homebrew_head, [".github/ci/required.py"]),
             ):
-                for suite in ("linux", "macos", "homebrew"):
-                    with self.subTest(head=head, suite=suite):
+                expected = select_jobs(files)
+                for workflow in JOBS:
+                    with self.subTest(head=head, workflow=workflow, event=event):
                         output = root / "output"
                         output.write_text("")
                         subprocess.run(
-                            [sys.executable, str(script), suite], cwd=root, check=True,
-                            env={**os.environ, "BASE_SHA": base, "HEAD_SHA": head,
-                                 "GITHUB_OUTPUT": str(output)}, capture_output=True,
+                            [sys.executable, str(script), workflow], cwd=root, check=True,
+                            env={**os.environ, "BASE_SHA": upstream, "HEAD_SHA": head,
+                                 "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)}, capture_output=True,
                         )
-                        self.assertEqual(output.read_text(),
-                                             f"required={str(suite in expected).lower()}\n"
-                                             f"macos_required={str('macos' in expected).lower()}\n")
+                        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                        self.assertEqual(json.loads(fields["selected"]), expected[workflow])
+                        self.assertEqual(fields["macos_required"], str(bool(expected["macos-ci"])).lower())
 
     def test_gate_accepts_only_the_expected_pair(self):
         states = ("success", "skipped", "failure", "cancelled", "abandoned")
-        for required, first, second in itertools.product(("true", "false"), states, states):
-            with self.subTest(required=required, first=first, second=second):
-                needs = {
-                    "changes": {"result": "success", "outputs": {"required": required}},
-                    "offline": {"result": first},
-                    "verify-dmg": {"result": second},
-                }
-                if first == second == ("success" if required == "true" else "skipped"):
-                    check_gate(needs)
-                else:
-                    with self.assertRaises(SystemExit):
-                        check_gate(needs)
+        for jobs in ([], ["offline"], ["verify-dmg"], ["offline", "verify-dmg"]):
+            for first, second in itertools.product(states, repeat=2):
+                with self.subTest(jobs=jobs, first=first, second=second):
+                    needs = {
+                        "changes": {"result": "success", "outputs": {"selected": json.dumps(jobs)}},
+                        "offline": {"result": first},
+                        "verify-dmg": {"result": second},
+                    }
+                    if (first == ("success" if "offline" in jobs else "skipped") and
+                            second == ("success" if "verify-dmg" in jobs else "skipped")):
+                        check_gate("homebrew", needs)
+                    else:
+                        with self.assertRaises(SystemExit):
+                            check_gate("homebrew", needs)
 
     def test_failed_or_missing_selection_blocks_merge(self):
         for result, outputs in (
-            ("failure", {"required": "false"}),
+            ("failure", {"selected": "[]"}),
             ("cancelled", {}),
             ("success", {}),
-            ("success", {"required": "unknown"}),
+            ("success", {"selected": "unknown"}),
+            ("success", {"selected": '["unknown"]'}),
         ):
             with self.subTest(result=result, outputs=outputs), self.assertRaises(SystemExit):
-                check_gate({
+                check_gate("macos-ci", {
                     "changes": {"result": result, "outputs": outputs},
                     "verify": {"result": "skipped"},
                     "dmg": {"result": "skipped"},

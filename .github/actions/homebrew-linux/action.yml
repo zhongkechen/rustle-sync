@@ -1,0 +1,23 @@
+name: Verify Homebrew on Linux
+description: Verify Homebrew on Linux
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: stable-homebrew-update
+        path: ${{ runner.temp }}/homebrew-update
+    - name: Audit, build and test formula (Linux)
+      shell: bash
+      run: |
+        set -euo pipefail
+        eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+        brew tap-new --no-git rustle-ci/packaging
+        tap="$(brew --repository rustle-ci/packaging)"
+        mkdir -p "$tap/Formula"
+        cp "$RUNNER_TEMP/homebrew-update/Formula/rustle-sync-cli.rb" "$tap/Formula/"
+        brew style "$tap/Formula/rustle-sync-cli.rb"
+        brew audit --formula --online rustle-ci/packaging/rustle-sync-cli
+        brew install --formula --build-from-source rustle-ci/packaging/rustle-sync-cli
+        brew test rustle-ci/packaging/rustle-sync-cli
+        python3 packaging/homebrew/verify_formula_lifecycle.py

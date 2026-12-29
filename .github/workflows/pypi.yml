@@ -1,25 +1,28 @@
 name: PyPI
 
 on:
-  workflow_call:
   push:
     branches: [master]
     paths:
       - '.github/workflows/pypi.yml'
+      - '.github/workflows/release.yml'
+      - 'packaging/check_release_version.py'
+      - 'python/LICENSE'
+      - 'python/README.md'
       - 'python/pyproject.toml'
       - 'python/rustle_sync/__init__.py'
       - 'rust/Cargo.toml'
-      - 'packaging/check_release_version.py'
-      - '.github/workflows/release-gate.yml'
   pull_request:
     branches: [master]
     paths:
       - '.github/workflows/pypi.yml'
-      - '.github/workflows/release-gate.yml'
+      - '.github/workflows/release.yml'
       - 'packaging/check_release_version.py'
-      - 'rust/Cargo.toml'
+      - 'python/LICENSE'
+      - 'python/README.md'
       - 'python/pyproject.toml'
       - 'python/rustle_sync/__init__.py'
+      - 'rust/Cargo.toml'
   workflow_dispatch:
 
 permissions:
@@ -31,10 +34,39 @@ concurrency:
 
 jobs:
   release-gate:
+    name: Linux / ${{ matrix.check }}
     if: github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/release-gate.yml
-    with:
-      platform: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {check: Python 3.13, version: '3.13', timeout: 25}
+          - {check: Rust tests, timeout: 15}
+          - {check: rust → python, target: rust, peer: python, timeout: 30}
+          - {check: python → rust, target: python, peer: rust, timeout: 30}
+          - {check: Python 3.14, version: '3.14', timeout: 25}
+          - {check: Installed wheel, timeout: 30}
+          - {check: rust → rust, target: rust, peer: rust, timeout: 30}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/test-python
+        if: matrix.version
+        with:
+          version: ${{ matrix.version }}
+      - uses: ./.github/actions/test-rust
+        if: matrix.check == 'Rust tests'
+      - uses: ./.github/actions/test-peers
+        if: matrix.target
+        with:
+          target: ${{ matrix.target }}
+          peer: ${{ matrix.peer }}
+      - uses: ./.github/actions/test-wheel
+        if: matrix.check == 'Installed wheel'
 
   build:
     runs-on: ubuntu-24.04

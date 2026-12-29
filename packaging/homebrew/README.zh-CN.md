@@ -20,8 +20,7 @@ Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包
 
 ## 准备与提出更新
 
-稳定版的 macOS 发布工作流附加最终 DMG 与校验文件后，
-[Homebrew 工作流](../../.github/workflows/homebrew.yml) 生成只读更新产物。它会拒绝
+[Release 工作流](../../.github/workflows/release.yml) 为稳定版附加最终 DMG 与校验文件后，生成只读更新产物。它会拒绝
 预发布、缺失或不完整下载、SHA-256 不匹配、源码与标签或锁文件版本不一致、
 资源缺失、应用代码签名无效或测试失败的情况。源码 SHA-256 独立计算自
 固定版本标签的 GitHub 源码压缩包，不使用 DMG 的摘要；已固定标签的源码压缩包
@@ -30,7 +29,13 @@ Developer ID）、应用标识、版本、架构、最低系统版本和内置 C
 执行样式检查、在线审计及 formula 构建和测试。Cask 审计只排除官方 tap 的
 Gatekeeper 签名审计（`--except=signing`），仍强制校验应用代码签名。
 
-工作流仅在 GitHub 托管的临时运行器上执行服务验收。首次安装后检查状态目录
+稳定版发布使用安装了 Homebrew 和 GitHub CLI 的隔离自建 Apple Silicon Mac。
+[手动运行 Homebrew](../../.github/workflows/homebrew.yml) 和 Linux 检查仍使用 GitHub 托管机器。
+发布 Mac 上不能有已安装的 Rustle Sync、服务文件、配置、数据或现有的
+`rustle-ci/packaging` tap。任务在安装前锁定 Homebrew 前缀，结束后清理测试环境。
+若任务中断或清理失败，复用该机器前请检查安装状态和 `$(brew --prefix)/var/.rustle-sync-release` 锁文件。
+
+首次安装后检查状态目录
 和默认配置，再使用需要认证的回环接口和关闭发现功能的临时共享。若有可用的
 launchd 或 systemd 用户服务管理器，则确认安装不会自动注册服务，启动后
 验证重启会更换进程 PID，停止后验证服务已注销且监听端口已关闭。若无可用的

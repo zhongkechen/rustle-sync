@@ -25,8 +25,8 @@ The prepared tap includes:
 
 ## Prepare and propose an update
 
-After the stable macOS release workflow has attached the final DMG and checksum,
-the [Homebrew workflow](../../.github/workflows/homebrew.yml) prepares a
+After attaching the final DMG and checksum for a stable version,
+the [Release workflow](../../.github/workflows/release.yml) prepares a
 read-only update artifact. It refuses missing or incomplete assets,
 prereleases, incorrect SHA-256 checksums, source/tag/lock mismatches, missing
 bundled resources, invalid app code signatures or failed tests.
@@ -39,7 +39,16 @@ formula build/test on macOS and Linux. The cask audit excludes only the
 official tap's Gatekeeper signing audit (`--except=signing`); app code signature
 verification remains mandatory.
 
-On disposable GitHub-hosted runners the workflow checks that the formula
+Stable releases use an isolated self-hosted Apple Silicon Mac with Homebrew
+and GitHub CLI. Manual [Homebrew runs](../../.github/workflows/homebrew.yml)
+and Linux checks use GitHub-hosted runners. The release Mac must have no
+Rustle Sync installation, service files, configuration, data or existing
+`rustle-ci/packaging` tap. The job reserves the prefix before installing
+anything from the tap and removes its fixture afterward. After interruption
+or cleanup failure, inspect the installation and `$(brew --prefix)/var/.rustle-sync-release`
+lock before reusing that Mac.
+
+The workflow checks that the formula
 starts with fresh state and a default configuration. It uses an authenticated
 loopback endpoint and a temporary share with discovery disabled. With a
 per-user launchd or systemd manager it checks for unwanted service registration,

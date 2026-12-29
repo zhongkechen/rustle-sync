@@ -4,23 +4,35 @@ on:
   push:
     branches: [master]
     paths:
-      - 'python/**'
-      - 'resources/**'
       - '.dockerignore'
+      - '.github/actions/build-container/**'
+      - '.github/actions/publish-container/**'
+      - '.github/workflows/container-python.yml'
       - 'packaging/containers/python.Dockerfile'
       - 'packaging/containers/smoke.sh'
-      - '.github/workflows/container-python.yml'
-      - '.github/workflows/container-build.yml'
+      - 'python/LICENSE'
+      - 'python/README.md'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/**'
+      - 'resources/assets/**'
+      - 'resources/sql/**'
+      - 'resources/tls/**'
   pull_request:
     branches: [master]
     paths:
-      - 'python/**'
-      - 'resources/**'
       - '.dockerignore'
+      - '.github/actions/build-container/**'
+      - '.github/actions/publish-container/**'
+      - '.github/workflows/container-python.yml'
       - 'packaging/containers/python.Dockerfile'
       - 'packaging/containers/smoke.sh'
-      - '.github/workflows/container-python.yml'
-      - '.github/workflows/container-build.yml'
+      - 'python/LICENSE'
+      - 'python/README.md'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/**'
+      - 'resources/assets/**'
+      - 'resources/sql/**'
+      - 'resources/tls/**'
   workflow_dispatch:
 
 permissions:
@@ -31,10 +43,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  image:
+  build:
+    name: Build Python image (linux/${{ matrix.arch }})
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-container
+        with:
+          implementation: python
+          arch: ${{ matrix.arch }}
+
+  publish:
+    name: Publish Python image to GHCR
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/container-build.yml
-    with:
-      implementation: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          implementation: python

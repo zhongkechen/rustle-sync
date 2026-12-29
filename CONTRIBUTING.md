@@ -63,6 +63,12 @@ Add the checks relevant to the change.
 
 Never use stubs, simulated success or hardcoded results to pass tests. Do not hide failures by deleting or skipping tests, weakening assertions, lowering expectations for one implementation or increasing timeouts without evidence.
 
+## Design GitHub Actions workflows
+
+- Filter by changed paths wherever possible. Use `paths` or `paths-ignore` to skip unrelated workflows. For required PR checks, keep the workflow triggered, filter individual jobs and verify their results in the gate. Include shared resources, build scripts and the workflow itself.
+- Minimize `workflow_call`. Declare jobs and dependencies directly so the GitHub Actions graph shows execution order and where a failure occurred.
+- Duplicate workflow configuration when needed for precise filters or a clearer graph. Long sequences of shared steps can live in scripts or composite actions.
+
 ## GitHub issue and PR labels
 
 Label an issue by the work it requests and a pull request (PR) by what its diff actually delivers. Use one primary label when one applies.

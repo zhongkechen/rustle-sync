@@ -1,0 +1,44 @@
+name: Build and smoke-test the Linux archive
+description: Build and smoke-test the Linux archive
+inputs:
+  arch:
+    description: Native architecture
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev binutils file
+        rustup default stable
+    - name: Build and package on native glibc baseline
+      env:
+        ARCH: ${{ inputs.arch }}
+      shell: bash
+      run: |
+        test "$(uname -m)" = "$ARCH"
+        bash packaging/linux/build-tarball.sh --output-dir "$RUNNER_TEMP/linux-out"
+    - name: Test the archive without build tools or dynamic OpenSSL
+      env:
+        ARCH: ${{ inputs.arch }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(sed -nE 's/^version = "([^"]+)"/\1/p' rust/Cargo.toml)"
+        archive="rustle-sync-$version-linux-$ARCH.tar.gz"
+        docker build --network none -t rustle-linux-smoke -f packaging/linux/Dockerfile.smoke packaging/linux
+        docker run --rm --network none \
+          --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+          -v "$RUNNER_TEMP/linux-out:/packages:ro" \
+          -v "$GITHUB_WORKSPACE/packaging/linux/smoke-tarball.sh:/smoke.sh:ro" \
+          rustle-linux-smoke bash /smoke.sh "/packages/$archive" "$version"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: rustle-sync-linux-${{ inputs.arch }}
+        path: |
+          ${{ runner.temp }}/linux-out/*.tar.gz
+          ${{ runner.temp }}/linux-out/*.tar.gz.sha256
+        if-no-files-found: error
+        retention-days: 14

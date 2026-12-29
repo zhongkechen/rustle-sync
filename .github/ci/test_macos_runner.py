@@ -102,19 +102,19 @@ class MacOSRunnerTests(unittest.TestCase):
         self.assertIn('"$venv" >> "$GITHUB_PATH"', script)
         subprocess.run(["bash", "-n", str(SCRIPT.with_name("prepare_macos_python.sh"))], check=True)
 
-    def test_workflows_route_native_tests_and_preserve_hosted_release_artifacts(self):
-        route = (WORKFLOWS / "macos-runner.yml").read_text()
-        self.assertIn("github.actor == github.repository_owner", route)
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route)
-        self.assertIn("github.event.pull_request.user.login == github.repository_owner", route)
-        self.assertIn("github.ref == 'refs/heads/master'", route)
-        self.assertIn("if: env.ALLOW_SELF_HOSTED == 'true'", route)
-        self.assertIn("runs-on: ubuntu-24.04", route)
+    def test_workflows_route_native_tests_and_keep_manual_homebrew_hosted(self):
         for workflow, job, hosted in (
             ("macos-ci", "verify", "dmg"),
             ("homebrew", "verify-dmg", "prepare"),
         ):
             text = (WORKFLOWS / f"{workflow}.yml").read_text()
+            route = text.split("\n  select-runner:\n")[1].split(f"\n  {job}:\n")[0]
+            self.assertIn("github.actor == github.repository_owner", route)
+            self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route)
+            self.assertIn("github.event.pull_request.user.login == github.repository_owner", route)
+            self.assertIn("github.ref == 'refs/heads/master'", route)
+            self.assertIn("if: env.ALLOW_SELF_HOSTED == 'true'", route)
+            self.assertIn("runs-on: ubuntu-24.04", route)
             selected = text.split(f"\n  {job}:\n", 1)[1].split(f"\n  {hosted}:\n", 1)[0]
             artifact = text.split(f"\n  {hosted}:\n", 1)[1]
             self.assertIn("needs: [changes, select-runner]", selected)
@@ -127,12 +127,37 @@ class MacOSRunnerTests(unittest.TestCase):
                 self.assertIn("macos-ci-dmg-${{ runner.environment }}", artifact)
                 self.assertIn("test \"$(uname -m)\" = arm64", artifact)
                 selector = text.split("\n  select-runner:\n", 1)[1].split("\n  verify:\n", 1)[0]
-                self.assertIn("allow_self_hosted: ${{ github.event_name != 'release' }}", selector)
+                self.assertNotIn("github.event_name == 'release'", selector)
                 self.assertNotIn("!inputs.dmg_only", selector)
             else:
                 self.assertIn("runs-on: macos-15", artifact)
         self.assertIn("vars.MACOS_RUNNER_MODE == 'self-hosted' || needs.changes.outputs.macos_required == 'false'",
                       (WORKFLOWS / "homebrew.yml").read_text())
+
+    def test_release_uses_self_hosted_macs_and_ubuntu_for_uploads(self):
+        release = (WORKFLOWS / "release.yml").read_text()
+        self.assertIn("MACOS_RUNNER_MODE: self-hosted", release)
+        self.assertIn("MACOS_RUNNER_LABEL: ${{ vars.MACOS_RUNNER_LABEL }}", release)
+        self.assertIn("macos: ${{ steps.mac.outputs.labels }}", release)
+        self.assertNotIn("macos-15", release)
+        self.assertNotIn("MACOS_RUNNER_READ_TOKEN", release)
+        for job, prepare in (("gate-macos", "prepare_macos_python.sh"),
+                             ("macos-dmg", "prepare_macos_rust.sh"),
+                             ("homebrew-prepare", "runner_fixture.py prepare")):
+            section = release.split(f"\n  {job}:\n")[1].split("\n\n  ", 1)[0]
+            self.assertIn("runs-on: ${{ fromJSON(needs.versions.outputs.macos) }}", section)
+            self.assertIn(prepare, section)
+            self.assertNotIn(": write", section)
+            self.assertNotIn("secrets.", section)
+        self.assertIn("runner_fixture.py cleanup", release)
+        self.assertIn("always() && steps.fixture.outcome == 'success'", release)
+        self.assertIn("needs: macos-dmg\n    runs-on: ubuntu-24.04", release)
+        for action in ("test-python", "test-rust", "test-peers", "homebrew-prepare"):
+            text = (WORKFLOWS.parent / "actions" / action / "action.yml").read_text()
+            installer = text.split("actions/setup-python@", 1)[1].split("    - name:", 1)[0]
+            self.assertIn("if: runner.environment == 'github-hosted'", installer)
+            self.assertNotIn("cargo +stable", text)
+
     def test_codeql_unified_matrix_keeps_only_swift_on_mac(self):
         workflow = (WORKFLOWS / "codeql.yml").read_text()
         self.assertFalse((WORKFLOWS / "codeql-swift.yml").exists())

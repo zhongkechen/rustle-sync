@@ -1,17 +1,18 @@
 name: Publish to crates.io
 
 on:
-  workflow_call:
   pull_request:
     branches: [master]
     paths:
       - '.github/workflows/crates-io.yml'
-      - '.github/workflows/release-gate.yml'
+      - '.github/workflows/release.yml'
       - 'packaging/check_release_version.py'
-      - 'rust/Cargo.toml'
-      - 'rust/Cargo.lock'
       - 'python/pyproject.toml'
       - 'python/rustle_sync/__init__.py'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
+      - 'rust/LICENSE'
+      - 'rust/README.md'
   workflow_dispatch:
 
 permissions:
@@ -23,10 +24,39 @@ concurrency:
 
 jobs:
   release-gate:
+    name: Linux / ${{ matrix.check }}
     if: github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/release-gate.yml
-    with:
-      platform: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {check: Python 3.13, version: '3.13', timeout: 25}
+          - {check: Rust tests, timeout: 15}
+          - {check: rust → python, target: rust, peer: python, timeout: 30}
+          - {check: python → rust, target: python, peer: rust, timeout: 30}
+          - {check: Python 3.14, version: '3.14', timeout: 25}
+          - {check: Installed wheel, timeout: 30}
+          - {check: rust → rust, target: rust, peer: rust, timeout: 30}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/test-python
+        if: matrix.version
+        with:
+          version: ${{ matrix.version }}
+      - uses: ./.github/actions/test-rust
+        if: matrix.check == 'Rust tests'
+      - uses: ./.github/actions/test-peers
+        if: matrix.target
+        with:
+          target: ${{ matrix.target }}
+          peer: ${{ matrix.peer }}
+      - uses: ./.github/actions/test-wheel
+        if: matrix.check == 'Installed wheel'
 
   verify:
     if: >-
@@ -46,28 +76,3 @@ jobs:
       - name: Verify the crate without publishing
         working-directory: rust
         run: cargo +stable publish --locked --registry crates-io --dry-run
-
-  publish:
-    if: >-
-      ${{ !cancelled() &&
-          github.event_name == 'release' &&
-          needs.verify.result == 'success' }}
-    needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out the verified source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Publish rustle-sync
-        working-directory: rust
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-        run: |
-          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "::error::Set the CRATES_IO_TOKEN repository secret first."
-            exit 1
-          fi
-          cargo +stable publish --locked --registry crates-io

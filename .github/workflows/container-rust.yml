@@ -4,23 +4,33 @@ on:
   push:
     branches: [master]
     paths:
-      - 'rust/**'
-      - 'resources/**'
       - '.dockerignore'
+      - '.github/actions/build-container/**'
+      - '.github/actions/publish-container/**'
+      - '.github/workflows/container-rust.yml'
       - 'packaging/containers/rust.Dockerfile'
       - 'packaging/containers/smoke.sh'
-      - '.github/workflows/container-rust.yml'
-      - '.github/workflows/container-build.yml'
+      - 'resources/assets/**'
+      - 'resources/sql/**'
+      - 'resources/tls/**'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
+      - 'rust/src/**'
   pull_request:
     branches: [master]
     paths:
-      - 'rust/**'
-      - 'resources/**'
       - '.dockerignore'
+      - '.github/actions/build-container/**'
+      - '.github/actions/publish-container/**'
+      - '.github/workflows/container-rust.yml'
       - 'packaging/containers/rust.Dockerfile'
       - 'packaging/containers/smoke.sh'
-      - '.github/workflows/container-rust.yml'
-      - '.github/workflows/container-build.yml'
+      - 'resources/assets/**'
+      - 'resources/sql/**'
+      - 'resources/tls/**'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
+      - 'rust/src/**'
   workflow_dispatch:
 
 permissions:
@@ -31,10 +41,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  image:
+  build:
+    name: Build Rust image (linux/${{ matrix.arch }})
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-container
+        with:
+          implementation: rust
+          arch: ${{ matrix.arch }}
+
+  publish:
+    name: Publish Rust image to GHCR
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
-    uses: ./.github/workflows/container-build.yml
-    with:
-      implementation: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          implementation: rust

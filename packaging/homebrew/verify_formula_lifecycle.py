@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Opt-in integration smoke test for a disposable hosted Homebrew runner.
+"""Opt-in integration smoke test for a disposable Homebrew fixture.
 
 Uses the installed formula and the user service manager when available.
 Never run it on a user's existing state volume.
@@ -17,6 +17,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+from runner_fixture import require_reserved
 
 FORMULA = "rustle-ci/packaging/rustle-sync-cli"
 
@@ -101,11 +103,15 @@ def started(managed, cli, state, config):
 
 
 def run():
+    release_mac = (os.environ.get("RUNNER_ENVIRONMENT") == "self-hosted"
+                   and os.environ.get("GITHUB_EVENT_NAME") == "release")
     if (os.environ.get("GITHUB_ACTIONS") != "true"
-            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" and not release_mac)
             or not os.environ.get("RUNNER_TEMP")):
-        raise RuntimeError("Use only on a disposable hosted GitHub Actions runner")
+        raise RuntimeError("Use only on a disposable hosted runner or reserved release Mac")
     prefix = Path(subprocess.check_output(["brew", "--prefix"], text=True).strip())
+    if release_mac:
+        require_reserved(prefix)
     state = prefix / "var/rustle-sync-cli"
     config = prefix / "etc/rustle-sync-cli/config.json"
     # Installing the formula alone must not populate its service state.
