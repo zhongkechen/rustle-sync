@@ -10,27 +10,23 @@ class RustleSyncCli < Formula
   depends_on "openssl@3"
 
   def install
-    ENV["OPENSSL_DIR"] = Formula["openssl@3"].opt_prefix
-    system "cargo", "build", "--release", "--locked", "--manifest-path", "rust/Cargo.toml",
-           "--target-dir", "target"
-    bin.install "target/release/rustle-sync"
+    ENV["OPENSSL_DIR"] = formula_opt_prefix("openssl@3")
+    system "cargo", "install", *std_cargo_args(path: "rust")
   end
 
-  def post_install
-    config_dir = etc/"rustle-sync-cli"
-    config_dir.mkpath
-    config = config_dir/"config.json"
-    unless config.exist?
-      config.write <<~JSON
+  post_install_steps do
+    mkdir_p "rustle-sync-cli", base: :etc
+    unless_path_exists "rustle-sync-cli/config.json", base: :etc do
+      write_file "rustle-sync-cli/config.json", <<~JSON, base: :etc
         {
           "listening_address": "0.0.0.0",
           "listening_port": 36482,
           "webui": {"listen": "127.0.0.1:8889"}
         }
       JSON
-      config.chmod 0600
+      set_permissions "rustle-sync-cli/config.json", "0600", base: :etc
     end
-    (var/"log").mkpath
+    mkdir_p "log", base: :var
   end
 
   service do
