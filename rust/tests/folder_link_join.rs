@@ -2,9 +2,10 @@
 
 //! HTTP API coverage for joining a folder from a browser link.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -28,12 +29,50 @@ impl Drop for Daemon {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+// The daemon binds both listeners itself, so there is no interval in which
+// a "free" port can be taken by the other listener or an unrelated process.
+fn announced_ports(log: &str) -> Option<(u16, u16)> {
+    let (peer, http) = log.split_inclusive('\n').find_map(|line| {
+        line.strip_suffix('\n')?
+            .strip_prefix("Rustle Sync listening for peers at ")
+            .and_then(|line| line.split_once(" and management requests at "))
+    })?;
+    let peer: SocketAddr = peer.parse().ok()?;
+    let http: SocketAddr = http.parse().ok()?;
+    if !peer.ip().is_loopback()
+        || !http.ip().is_loopback()
+        || peer.port() == 0
+        || http.port() == 0
+        || peer.port() == http.port()
+    {
+        return None;
+    }
+    Some((peer.port(), http.port()))
+}
+
+#[test]
+fn announced_ports_requires_two_distinct_bound_loopback_endpoints() {
+    let line = |peer, http| {
+        format!("Rustle Sync listening for peers at {peer} and management requests at {http}\n")
+    };
+    assert_eq!(
+        announced_ports(&line("127.0.0.1:34567", "127.0.0.1:34568")),
+        Some((34567, 34568))
+    );
+    for (peer, http) in [
+        ("127.0.0.1:34567", "127.0.0.1:34567"),
+        ("127.0.0.1:0", "127.0.0.1:34568"),
+        ("127.0.0.1:34567", "127.0.0.1:0"),
+        ("0.0.0.0:34567", "127.0.0.1:34568"),
+        ("127.0.0.1:34567", "127.0.0.1:"),
+    ] {
+        assert_eq!(announced_ports(&line(peer, http)), None);
+    }
+    assert_eq!(announced_ports("not ready"), None);
+    assert_eq!(
+        announced_ports(line("127.0.0.1:34567", "127.0.0.1:34568").trim_end()),
+        None
+    );
 }
 
 fn request(port: u16, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -74,8 +113,6 @@ fn data(port: u16, method: &str, path: &str, body: Option<Value>) -> Value {
 fn start_daemon(root: &Path, name: &str) -> Daemon {
     let storage = root.join(format!("{name}-state"));
     fs::create_dir_all(&storage).unwrap();
-    let peer = free_port();
-    let http = free_port();
     let config = root.join(format!("{name}.json"));
     fs::write(
         &config,
@@ -85,11 +122,13 @@ fn start_daemon(root: &Path, name: &str) -> Daemon {
             "lan_discovery": false,
             "enable_dht": false,
             "enable_utp": false,
+            "use_upnp": false,
             "folder_rescan_interval": 0.25,
         })
         .to_string(),
     )
     .unwrap();
+    let log = root.join(format!("{name}-startup.log"));
     let child = Command::new(env!("CARGO_BIN_EXE_rustle-sync"))
         .args([
             "serve",
@@ -98,30 +137,41 @@ fn start_daemon(root: &Path, name: &str) -> Daemon {
             "--storage",
             storage.to_str().unwrap(),
             "--listen",
-            &format!("127.0.0.1:{peer}"),
+            "127.0.0.1:0",
             "--http",
-            &format!("127.0.0.1:{http}"),
+            "127.0.0.1:0",
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
+    // Own the child immediately so every failure (including startup) reaps it.
+    let mut daemon = Daemon {
+        child,
+        http: 0,
+        peer: 0,
+        root: root.to_path_buf(),
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", http)).is_ok() {
+        let startup = fs::read_to_string(&log).unwrap();
+        if let Some(status) = daemon.child.try_wait().unwrap() {
+            panic!("{name} daemon exited before readiness ({status}): {startup}");
+        }
+        if let Some((peer, http)) = announced_ports(&startup) {
+            daemon.peer = peer;
+            daemon.http = http;
             let (status, _) = request(http, "GET", "client", None);
             if status == 200 {
-                return Daemon {
-                    child,
-                    http,
-                    peer,
-                    root: root.to_path_buf(),
-                };
+                return daemon;
             }
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("daemon HTTP listener did not become ready");
+    panic!(
+        "{name} daemon HTTP listener did not become ready: {}",
+        fs::read_to_string(&log).unwrap()
+    );
 }
 
 fn known_hosts(port: u16, folder_id: &str) -> Vec<(String, u64)> {
@@ -178,6 +228,8 @@ fn https_folder_link_in_secret_or_link_merges_known_hosts() {
     let root = tmp.path().canonicalize().unwrap();
     let owner = start_daemon(&root, "owner");
     let receiver = start_daemon(&root, "receiver");
+    let ports = [owner.peer, owner.http, receiver.peer, receiver.http];
+    assert_eq!(ports.into_iter().collect::<HashSet<_>>().len(), 4);
     let extra = "127.0.0.1:9";
     let mut index = 0;
     for field in ["link", "secret"] {

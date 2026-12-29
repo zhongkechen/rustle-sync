@@ -108,6 +108,8 @@ and inspect the ordinary JSON report or CI Summary. They test an index format
 contract, not interoperability with a running Resilio client or an actual
 Resilio snapshot.
 
+The changing-snapshot CLI fixture intentionally switches from the advertised signed root to a freshly scanned signed tree while a list is in progress, covering both a new file and a deletion tombstone. The client must reject the inconsistent snapshot with no stdout; only the read-only list readiness poll can request a fresh, fully verified listing within its existing deadline. Signature failures, partial stdout and persistent inconsistency still fail; non-polling operations and failed writes are never retried. This fixture tests the client and harness, not a third-party peer.
+
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
 
