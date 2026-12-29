@@ -379,8 +379,10 @@ pub(super) fn ensure_marker(
                 meta.0.metadata()?.dev() == directory.metadata()?.dev(),
                 "share ID on another mount"
             );
-            // Write to a temporary file first and publish via hard link so a
-            // crash or ENOSPC never leaves an empty/truncated .sync/ID behind.
+            // Write to a temporary file first and publish via atomic no-replace
+            // rename / hard link so a crash or ENOSPC never leaves an empty or
+            // truncated .sync/ID behind. On volumes without either operation
+            // (for example exFAT), fall back to exclusive creation.
             let temp_name = format!(
                 ".rustle-sync-id-{}.tmp",
                 hex::encode(crate::crypto::random::<8>())
@@ -391,15 +393,41 @@ pub(super) fn ensure_marker(
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_bits_truncate(0o600),
             )?);
-            let write_result = (|| -> Result<()> {
+            let write_result = (|| -> std::io::Result<()> {
                 file.write_all(&expected)?;
                 file.sync_all()?;
                 drop(file);
-                fs::linkat(&meta.0, temp_name.as_str(), &meta.0, "ID", AtFlags::empty())?;
-                Ok(())
+                super::rename_file_noclobber(
+                    &meta.0,
+                    std::ffi::OsStr::new(temp_name.as_str()),
+                    &meta.0,
+                    std::ffi::OsStr::new("ID"),
+                )
             })();
             let _ = fs::unlinkat(&meta.0, temp_name.as_str(), AtFlags::empty());
-            write_result?;
+            match write_result {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::Unsupported
+                        || error
+                            .get_ref()
+                            .is_some_and(|inner| inner.is::<super::NoClobberUnsupported>()) =>
+                {
+                    let mut direct = File::from(fs::openat(
+                        &meta.0,
+                        "ID",
+                        OFlags::WRONLY
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::from_bits_truncate(0o600),
+                    )?);
+                    direct.write_all(&expected)?;
+                    direct.sync_all()?;
+                }
+                Err(error) => return Err(error.into()),
+            }
             meta.0.sync_all()?;
             directory.sync_all()?;
             expected.clone()

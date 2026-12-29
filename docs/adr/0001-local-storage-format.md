@@ -316,8 +316,9 @@ must leave that checkpoint and the live working tree untouched.
 Connected numeric share registrations persist local root observations in
 `folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
 For a newly verified registration, create `.sync/ID` atomically via a
-temporary file and non-overwriting hard link if absent: the actual share
-identifier followed by the signed 64-bit local folder ID in little-endian
+temporary file and no-replace rename or hard link if absent (falling back to
+exclusive creation on volumes that support neither, such as exFAT): the actual
+share identifier followed by the signed 64-bit local folder ID in little-endian
 order (28 bytes for a normal A/B share). Never overwrite an existing ID. On
 first-time binding, an existing share-only marker or a marker for the same
 share with an earlier 8-byte local folder ID is accepted and its full hash is

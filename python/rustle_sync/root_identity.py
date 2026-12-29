@@ -310,8 +310,11 @@ def ensure_root_marker(root, identity, share, folder_id):
             try:
                 if os.fstat(meta).st_dev != os.fstat(directory).st_dev:
                     raise OSError(ROOT_UNAVAILABLE)
-                # Write to a temporary file first and publish via hard link so a
-                # crash or ENOSPC never leaves an empty/truncated .sync/ID behind.
+                # Write to a temporary file first and publish via atomic no-replace
+                # rename / hard link so a crash or ENOSPC never leaves an empty or
+                # truncated .sync/ID behind. On volumes without either operation
+                # (for example exFAT), fall back to exclusive creation.
+                from .filesystem import NoClobberUnsupported, install_noclobber
                 temp_name = os.fsencode(f".rustle-sync-id-{os.urandom(8).hex()}.tmp")
                 fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                              | os.O_CLOEXEC, 0o600, dir_fd=meta)
@@ -320,7 +323,17 @@ def ensure_root_marker(root, identity, share, folder_id):
                         file.write(expected)
                         file.flush()
                         os.fsync(file.fileno())
-                    os.link(temp_name, b"ID", src_dir_fd=meta, dst_dir_fd=meta, follow_symlinks=False)
+                    try:
+                        install_noclobber(meta, temp_name, b"ID")
+                    except NoClobberUnsupported:
+                        fd_direct = os.open(
+                            b"ID", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                            | os.O_CLOEXEC, 0o600, dir_fd=meta,
+                        )
+                        with os.fdopen(fd_direct, "wb") as direct:
+                            direct.write(expected)
+                            direct.flush()
+                            os.fsync(direct.fileno())
                 finally:
                     try:
                         os.unlink(temp_name, dir_fd=meta)
