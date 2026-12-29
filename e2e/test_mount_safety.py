@@ -130,7 +130,7 @@ class MountSafetyTests(DaemonTestCase):
         else:
             self.assertIsNone(uuid)
 
-        def restart_with(pair, volume, *, absent=False):
+        def restart_with(pair, volume, *, absent=False, simulate_stamps=False):
             owner.stop()
             if absent:
                 (owner.share / filename).unlink(missing_ok=True)
@@ -143,6 +143,19 @@ class MountSafetyTests(DaemonTestCase):
                 else:
                     saved["root_volume_uuid"] = volume
                 db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(saved), fid))
+                if simulate_stamps:
+                    from rustle_sync.codec import decode, encode
+                    # The former OS device number is also persisted in file
+                    # fingerprints. Simulate it without touching signed bytes.
+                    for path, raw_stamp in db.execute(
+                        "SELECT path,stamp FROM files WHERE folder=? AND stamp IS NOT NULL", (fid,)
+                    ).fetchall():
+                        stamp = decode(raw_stamp)
+                        position = 1 if stamp[0] == b"xattr" else 0
+                        if stamp[position] == actual[0]:
+                            stamp[position] = pair[0]
+                            db.execute("UPDATE files SET stamp=? WHERE folder=? AND path=?",
+                                       (encode(stamp), fid, path))
                 db.execute("DELETE FROM diagnostic_alerts WHERE folder=?", (fid,))
             owner.start(10)
 
@@ -156,7 +169,8 @@ class MountSafetyTests(DaemonTestCase):
         if uuid:
             # Simulate device renumbering by changing only persisted st_dev.
             # Native volume lookup remains real and must match independently.
-            restart_with(renumbered, uuid)
+            original_entry = signed_file()
+            restart_with(renumbered, uuid, simulate_stamps=True)
             wait_for("verified volume rebinds the new device number", 12,
                      lambda: config().get("root_identity") == actual and not mount_alert())
             self.assertEqual(config()["root_volume_uuid"], uuid)
@@ -164,6 +178,13 @@ class MountSafetyTests(DaemonTestCase):
             path = peer.share / "after-renumber.txt"
             wait_for("new changes reach the peer", 12,
                      lambda: path.is_file() and path.read_bytes() == b"scan resumed")
+            self.assertEqual(signed_file(), original_entry,
+                             "renumbering alone must not re-sign an unchanged file")
+            payload = b"genuine edit after renumber"
+            write(owner, filename, payload)
+            wait_for("genuine edit is still propagated", 12,
+                     lambda: received.is_file() and received.read_bytes() == payload)
+            self.assertNotEqual(signed_file(), original_entry)
 
         # While the root is connected and empty, none of these mismatches may
         # publish a tombstone or silently rewrite the stored identity.

@@ -304,6 +304,25 @@ struct Index {
 }
 
 impl Index {
+    fn rebase_device(&mut self, old: u64, new: u64) {
+        let map_stamp = |stamp: &mut Stamp| {
+            if stamp.dev == old {
+                stamp.dev = new;
+            }
+        };
+        for record in self.entries.values_mut() {
+            if let Some(stamp) = &mut record.stamp {
+                map_stamp(stamp);
+            }
+            if let Some(stamp) = &mut record.attribute_stamp {
+                stamp.rebase_device(old, new);
+            }
+        }
+        for stamp in self.migration_baselines.values_mut() {
+            map_stamp(stamp);
+        }
+    }
+
     fn save(&self, file: &Path) -> Result<()> {
         let entries = self
             .entries
@@ -1135,7 +1154,7 @@ impl Folder {
         }
     }
 
-    fn publish_recovery(&self, index: &Index) -> Result<()> {
+    fn publish_recovery(&self, index: &mut Index) -> Result<()> {
         let stored = self
             .stored
             .as_ref()
@@ -1183,6 +1202,9 @@ impl Folder {
                 RootUnavailable
             );
             store.bind_root_identity(&stored.id, identity)?;
+            if let Some((old, new)) = expected.and_then(|prior| prior.renumbering(identity)) {
+                index.rebase_device(old, new);
+            }
         }
         let Some(public) = index.public.as_ref() else {
             return Ok(());
@@ -1235,7 +1257,7 @@ impl Folder {
                     }
                 }
                 if self.stored.is_some() {
-                    if let Err(error) = self.publish_recovery(&index) {
+                    if let Err(error) = self.publish_recovery(&mut index) {
                         log::warn!("Could not publish portable F recovery generation: {error}");
                     }
                 }
@@ -1244,18 +1266,29 @@ impl Folder {
         }
         let root = OpenDirectory::root(&self.root).context(RootUnavailable)?;
         let identity = root.root_identity()?;
-        let store = self
+        let mut store = self
             .stored
             .as_ref()
             .map(|stored| crate::daemon::sqlite_store::SqliteStore::open(&stored.state))
             .transpose()?;
-        let expected = match (&store, self.registration_id()) {
+        let mut expected = match (&store, self.registration_id()) {
             (Some(store), Some(id)) => RootIdentity::from_config(store.folder_config(id)?.as_ref())
                 .context(RootUnavailable)?,
             _ => None,
         };
         if expected.is_some_and(|previous| !previous.accepts(identity)) {
             return Err(RootUnavailable.into());
+        }
+        if let Some((old, new)) = expected.and_then(|prior| prior.renumbering(identity)) {
+            ensure!(
+                OpenDirectory::root(&self.root)?.root_identity()? == identity,
+                RootUnavailable
+            );
+            if let (Some(store), Some(id)) = (&mut store, self.registration_id()) {
+                store.bind_root_identity(id, identity)?;
+                index.rebase_device(old, new);
+                expected = Some(identity);
+            }
         }
         let rules = IgnoreRules::read(&root)?;
         let streams = self.stream_rules(&root)?;

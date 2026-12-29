@@ -322,7 +322,11 @@ UUID as 32 lowercase hexadecimal characters (nonzero). This optional v1
 extension is obtained from the same opened root directory as the device and
 inode, not a mount path or display name. If present, both UUID and inode must
 match; a changed device number alone is allowed and updated after a successful
-root check. If the volume UUID is unavailable or different, the root remains
+root check. In one SQLite transaction, rebase only the device component of
+file observations and partial predecessor fingerprints on that previously
+verified root device. Leave observations on other devices, every other
+fingerprint component, and the signed file history unchanged. Usual
+observation comparisons still detect genuine edits. If the volume UUID is unavailable or different, the root remains
 unverified even when the numeric device and inode match. A legacy registration
 without a UUID must match the full previous pair before backfilling the UUID;
 a missing pair still requires the existing local file witness for a populated

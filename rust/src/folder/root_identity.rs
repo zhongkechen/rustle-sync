@@ -63,6 +63,11 @@ impl RootIdentity {
             None => self.pair == current.pair,
         }
     }
+
+    pub fn renumbering(self, current: Self) -> Option<(u64, u64)> {
+        (self.volume_uuid.is_some() && self.accepts(current) && self.pair[0] != current.pair[0])
+            .then_some((self.pair[0], current.pair[0]))
+    }
 }
 
 #[cfg(target_os = "macos")]

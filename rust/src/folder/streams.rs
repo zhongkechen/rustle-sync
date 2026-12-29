@@ -37,6 +37,12 @@ impl AttributeStamp {
         }
     }
 
+    pub(super) fn rebase_device(&mut self, old: u64, new: u64) {
+        if self.dev == old {
+            self.dev = new;
+        }
+    }
+
     pub(super) fn value(self) -> Result<Value> {
         Ok(Value::List(vec![
             bytes(b"xattr"),

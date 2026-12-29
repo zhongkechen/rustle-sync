@@ -31,7 +31,7 @@ from .pieces import PieceCache, SourceMetadataMismatch
 from .placeholders import SUFFIX, create_marker, marker_path, read_marker, remove_marker
 from .posix_acl import publication_acl, resolve_acl
 from .protocol import IO_TIMEOUT, OPERATION_TIMEOUT, StandardKey
-from .root_identity import ROOT_UNAVAILABLE, root_identity
+from .root_identity import ROOT_UNAVAILABLE, rebase_fingerprint, root_identity
 from .store import FileRecord
 from .streams import (
     MAX_XATTR, StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr,
@@ -152,6 +152,22 @@ class Folder:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 log.warning("Could not restore cached pieces for %s: %s", os.fsdecode(b"/".join(path)), error)
         self.present = None
+        # Prepare local observations before writing an atomic device rebase.
+        # Constructor has not exposed the folder to other threads yet.
+        if config.path:
+            try:
+                expected = store.root_identity(config.id, path=config.path)
+                identity = root_identity(Path(config.path))
+                rebase = expected is not None and expected.renumbering(identity)
+            except OSError:
+                rebase = False
+            if rebase:
+                try:
+                    self._rebase_root_device(config, expected, identity)
+                except OSError:
+                    # The mount may disappear during startup. Keep old
+                    # observations and let the scan guard report it.
+                    pass
         self._published_recovery_records = None
         if self.key.is_ciphertext_only:
             self.ignore = IgnoreRules()
@@ -548,6 +564,27 @@ class Folder:
             return False
         return prior is not None and prior != (status.st_uid, status.st_gid)
 
+    def _rebase_root_device(self, config, expected, identity):
+        """Caller holds the folder lock. Prepare memory before committing disk."""
+        mapping = expected.renumbering(identity)
+        if not mapping:
+            return
+        if root_identity(Path(config.path)) != identity:
+            raise OSError(ROOT_UNAVAILABLE)
+        records = {
+            path: FileRecord(record.entry, rebase_fingerprint(record.stamp, *mapping), record.info)
+            for path, record in self.records.items()
+        }
+        baselines = [
+            (cache, rebase_fingerprint(cache.baseline, *mapping, partial=True))
+            for cache in self.partials.values()
+        ]
+        self.store.bind_root_identity(config.id, identity)
+        self.records = records
+        for cache, baseline in baselines:
+            cache.baseline = baseline
+        self.present = None
+
     def scan(self, watch=None):
         with self.lock:
             config, records, partials = self.config, self.records, self.partials
@@ -560,6 +597,13 @@ class Folder:
             expected = self.store.root_identity(config.id)
             if expected is not None and not expected.accepts(identity):
                 raise OSError(ROOT_UNAVAILABLE)
+            if expected is not None and expected.renumbering(identity):
+                with self.lock:
+                    if self.config != config or self.records is not records or self.partials is not partials:
+                        return
+                    self._rebase_root_device(config, expected, identity)
+                    records, partials = self.records, self.partials
+                    expected = identity
         if watch is not None:
             watch(root)
             if not self.key.is_ciphertext_only:
@@ -775,6 +819,10 @@ class Folder:
                 expected = self.store.root_identity(config.id)
                 if expected is not None and not expected.accepts(identity):
                     raise OSError(ROOT_UNAVAILABLE)
+                if expected is not None and expected.renumbering(identity):
+                    self._rebase_root_device(config, expected, identity)
+                    records = self.records
+                    expected = identity
                 if expected is None:
                     # A populated legacy replica must prove it is still on
                     # the observed filesystem before binding its root.

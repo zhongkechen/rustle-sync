@@ -46,6 +46,38 @@ class RootIdentity:
             return self.pair == current.pair
         return self.volume_uuid == current.volume_uuid and self.pair[1] == current.pair[1]
 
+    def renumbering(self, current):
+        if self.volume_uuid is not None and self.accepts(current) and self.pair[0] != current.pair[0]:
+            return self.pair[0], current.pair[0]
+        return None
+
+
+def rebase_fingerprint(stamp, old, new, *, partial=False):
+    """Reinterpret the old root volume's device number, preserving all other
+    observation fields so the subsequent scan still detects actual changes."""
+    if stamp is None:
+        return None
+    if not isinstance(stamp, (tuple, list)):
+        raise ValueError("Invalid local fingerprint")
+    number = lambda value: type(value) is int and 0 <= value < 2**63
+    if (len(stamp) == 5 and all(number(value) for value in stamp[:3])
+            and all(type(value) is int and -(2**63) <= value < 2**63 for value in stamp[3:])):
+        position = 0
+    elif not partial and len(stamp) == 3 and all(number(value) for value in stamp[:2]) and (
+            isinstance(stamp[2], bytes) or number(stamp[2]) and stamp[2] <= 0xFFFFFFFF):
+        position = 0
+    elif (not partial and len(stamp) == 4 and stamp[0] == b"xattr"
+          and all(number(value) for value in stamp[1:3])
+          and isinstance(stamp[3], bytes) and len(stamp[3]) == 20):
+        position = 1
+    else:
+        raise ValueError("Invalid local fingerprint")
+    if stamp[position] != old:
+        return tuple(stamp)
+    if not number(new):
+        raise ValueError("Device number outside fingerprint range")
+    return (*stamp[:position], new, *stamp[position + 1:])
+
 
 def _parse_volume_attributes(buffer):
     """Validate returned-attribute bitmap, bounds, nonzero UUID and APFS type."""

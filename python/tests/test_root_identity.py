@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import os
+import json
+from contextlib import closing
 from pathlib import Path
 import struct
 import sys
@@ -8,6 +10,8 @@ import tempfile
 import unittest
 
 from rustle_sync.root_identity import RootIdentity, root_identity, _parse_volume_attributes
+from rustle_sync.codec import encode
+from rustle_sync.store import Store
 
 
 class RootIdentityTests(unittest.TestCase):
@@ -69,3 +73,58 @@ class RootIdentityTests(unittest.TestCase):
                 self.assertNotEqual(observation.pair[1], child_observation.pair[1])
             else:
                 self.assertIsNone(observation.volume_uuid)
+
+
+    def test_atomic_rebase_keeps_signed_rows_and_other_fields(self):
+        with tempfile.TemporaryDirectory() as tmp, closing(Store(Path(tmp))) as store:
+            before = RootIdentity((10, 123), "01" * 16)
+            after = RootIdentity((20, 123), "01" * 16)
+            config = {"root_identity": [10, 123], "root_volume_uuid": before.volume_uuid,
+                      "other": "untouched"}
+            # The storage boundary treats the signed bytes as opaque. E2E
+            # coverage below it exercises actual signature preservation.
+            entry, info = b"signed manifest fixture", b"piece info fixture"
+            stamps = {
+                b"a-file": [10, 5, 99, 1000, 2000],
+                b"b-nested": [42, 6, 100, 1001, 2002],
+                b"c-dir": [10, 7, 16877],
+                b"d-attribute": [b"xattr", 10, 8, b"12345678901234567890"],
+                b"z-malformed": [10, 2],
+            }
+            with store.transaction() as db:
+                db.execute("INSERT INTO folders VALUES (?, ?)", ("share", json.dumps(config)))
+                db.executemany("INSERT INTO files VALUES (?, ?, ?, ?, ?)", (
+                    ("share", path, entry, encode(stamp), info) for path, stamp in stamps.items()
+                ))
+                db.execute("INSERT INTO partial_files VALUES (?, ?, ?, ?, ?)",
+                           ("share", b"pending", entry, info, encode([10, 9, 55, 1003, 2004])))
+
+            def snapshot():
+                with store.transaction() as db:
+                    return (
+                        db.execute("SELECT path, entry, stamp, info FROM files ORDER BY path").fetchall(),
+                        db.execute("SELECT path, entry, baseline, info FROM partial_files").fetchall(),
+                        db.execute("SELECT config FROM folders WHERE id='share'").fetchone()[0],
+                    )
+
+            original = snapshot()
+            with self.assertRaises(ValueError):
+                store.bind_root_identity("share", after)
+            self.assertEqual(snapshot(), original)
+            with self.assertRaises(OSError):
+                store.bind_root_identity("share", RootIdentity((20, 123), "02" * 16))
+            self.assertEqual(snapshot(), original)
+            with store.transaction() as db:
+                db.execute("DELETE FROM files WHERE folder=? AND path=?", ("share", b"z-malformed"))
+            store.bind_root_identity("share", after)
+            files, partials, updated_config = snapshot()
+            expected = (
+                (b"a-file", [20, 5, 99, 1000, 2000]),
+                (b"b-nested", [42, 6, 100, 1001, 2002]),
+                (b"c-dir", [20, 7, 16877]),
+                (b"d-attribute", [b"xattr", 20, 8, b"12345678901234567890"]),
+            )
+            self.assertEqual(files, [(path, entry, encode(stamp), info) for path, stamp in expected])
+            self.assertEqual(partials, [(b"pending", entry, encode([20, 9, 55, 1003, 2004]), info)])
+            self.assertEqual(RootIdentity.from_config(json.loads(updated_config)), after)
+            self.assertEqual(json.loads(updated_config)["other"], "untouched")

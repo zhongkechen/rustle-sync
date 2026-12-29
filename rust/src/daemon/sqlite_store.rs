@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::{jobs::Job, settings::Settings, KnownHost, PeerId, Registration, State};
 use crate::bencode::{bytes, decode, dict, encode, int, Value as BValue};
 use crate::crypto::{generate_peer_id, RelativePath, ShareKey};
-use crate::folder::Preferences;
+use crate::folder::{Preferences, RootIdentity, RootUnavailable};
 
 // A local registration ID is also a directory component in the piece cache.
 pub(super) const SCHEMA: &str = include_str!("storage_schema.sql");
@@ -203,6 +203,50 @@ impl StoredFingerprint {
             .to_vec(),
         )))
     }
+}
+
+/// Reinterpret only the device number of a previously observed fingerprint
+/// on the proven root volume. Preserve every other observation field; scan
+/// comparisons still determine whether the actual child has changed.
+fn rebase_fingerprint(raw: &[u8], partial: bool, old: u64, new: u64) -> Result<Option<Vec<u8>>> {
+    let BValue::List(mut fields) = decode(raw)? else {
+        anyhow::bail!("invalid local fingerprint");
+    };
+    let number = |value: &BValue| -> Result<u64> { Ok(value.int()?.try_into()?) };
+    let position = match fields.as_slice() {
+        [dev, ino, size, mtime, ctime] => {
+            for value in [dev, ino, size] {
+                number(value)?;
+            }
+            mtime.int()?;
+            ctime.int()?;
+            0
+        }
+        [dev, ino, mode_or_link] if !partial => {
+            number(dev)?;
+            number(ino)?;
+            match mode_or_link {
+                BValue::Int(mode) => {
+                    u32::try_from(*mode)?;
+                }
+                BValue::Bytes(_) => (),
+                _ => anyhow::bail!("invalid directory or symlink fingerprint"),
+            }
+            0
+        }
+        [tag, dev, ino, digest] if !partial && tag.bytes()? == b"xattr" => {
+            number(dev)?;
+            number(ino)?;
+            ensure!(digest.bytes()?.len() == 20, "invalid attribute fingerprint");
+            1
+        }
+        _ => anyhow::bail!("invalid local fingerprint"),
+    };
+    if number(&fields[position])? != old {
+        return Ok(None);
+    }
+    fields[position] = BValue::Int(new.try_into()?);
+    Ok(Some(encode(&BValue::List(fields))))
 }
 
 /// Signed records are opaque here. The sync engine owns signature validation.
@@ -858,11 +902,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(crate) fn bind_root_identity(
-        &mut self,
-        id: &str,
-        identity: crate::folder::RootIdentity,
-    ) -> Result<()> {
+    pub(crate) fn bind_root_identity(&mut self, id: &str, identity: RootIdentity) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -872,7 +912,27 @@ impl SqliteStore {
             })
             .optional()?;
         if let Some(raw) = raw {
-            let mut config: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
+            let prior_config: Value = serde_json::from_str(&raw)?;
+            let previous =
+                RootIdentity::from_config(Some(&prior_config)).context(RootUnavailable)?;
+            ensure!(
+                previous.is_none_or(|prior| prior.accepts(identity)),
+                RootUnavailable
+            );
+            if let Some((old, new)) = previous.and_then(|prior| prior.renumbering(identity)) {
+                // One transaction must update all local observations and the
+                // root device alias (but never any signed file or piece data).
+                for (table, field, partial) in [
+                    ("files", "stamp", false),
+                    ("partial_files", "baseline", true),
+                ] {
+                    Self::rebase_fingerprints(&tx, id, table, field, partial, old, new)?;
+                }
+            }
+            let mut config = prior_config
+                .as_object()
+                .context("invalid folder config")?
+                .clone();
             config.insert("root_identity".into(), json!(identity.pair));
             if let Some(uuid) = identity.volume_uuid {
                 config.insert("root_volume_uuid".into(), json!(hex::encode(uuid)));
@@ -885,6 +945,44 @@ impl SqliteStore {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    // Bounded metadata batches, with a strictly advancing path cursor.
+    // Every update remains in the caller's immediate SQLite transaction.
+    fn rebase_fingerprints(
+        tx: &rusqlite::Transaction<'_>,
+        folder: &str,
+        table: &str,
+        field: &str,
+        partial: bool,
+        old: u64,
+        new: u64,
+    ) -> Result<()> {
+        let select = format!(
+            "SELECT path, {field} FROM {table} WHERE folder=?1 AND {field} IS NOT NULL
+             AND (?2 IS NULL OR path>?2) ORDER BY path LIMIT 256"
+        );
+        let update = format!("UPDATE {table} SET {field}=?3 WHERE folder=?1 AND path=?2");
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = {
+                let mut stmt = tx.prepare_cached(&select)?;
+                let iter = stmt.query_map(params![folder, after.as_deref()], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?;
+                iter.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if page.is_empty() {
+                break;
+            }
+            for (path, raw) in page {
+                if let Some(rebased) = rebase_fingerprint(&raw, partial, old, new)? {
+                    tx.execute(&update, params![folder, path, rebased])?;
+                }
+                after = Some(path);
+            }
+        }
         Ok(())
     }
 
@@ -1403,6 +1501,82 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_apfs_rebase_is_atomic_and_preserves_signed_rows() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let mut store = SqliteStore::initialize(state.path(), Some([1; 20]))?;
+        let before = RootIdentity {
+            pair: [10, 123],
+            volume_uuid: Some([1; 16]),
+        };
+        let after = RootIdentity {
+            pair: [20, 123],
+            ..before
+        };
+        store.db.execute(
+            "INSERT INTO folders (id, config) VALUES (?1, ?2)",
+            params![
+                "share",
+                json!({
+                    "root_identity": before.pair,
+                    "root_volume_uuid": hex::encode([1;16]),
+                    "other": "untouched"
+                })
+                .to_string()
+            ],
+        )?;
+        let row = |path: &[u8], stamp: &[u8]| FileRow {
+            path: path.to_vec(),
+            entry: b"signed manifest fixture".to_vec(),
+            stamp: Some(stamp.to_vec()),
+            info: Some(b"piece info fixture".to_vec()),
+        };
+        let file = row(b"a-file", b"li10ei5ei99ei1000ei2000ee");
+        let nested = row(b"b-nested", b"li42ei6ei100ei1001ei2002ee");
+        let directory = row(b"c-dir", b"li10ei7ei16877ee");
+        let attr = row(b"d-attribute", b"l5:xattri10ei8e20:12345678901234567890e");
+        let malformed = row(b"z-malformed", b"li10ei2ee");
+        store.put_files("share", &[file, nested, directory, attr, malformed], &[])?;
+        let partial = row(b"pending", b"li10ei9ei55ei1003ei2004ee");
+        store.put_partial("share", &partial)?;
+        let original = store.files("share")?;
+        let original_partial = store.partials("share")?;
+        let original_config = store.folder_config("share")?;
+        assert!(store.bind_root_identity("share", after).is_err());
+        assert_eq!(store.files("share")?, original);
+        assert_eq!(store.partials("share")?, original_partial);
+        assert_eq!(store.folder_config("share")?, original_config);
+        assert!(store
+            .bind_root_identity(
+                "share",
+                RootIdentity {
+                    volume_uuid: Some([2; 16]),
+                    ..after
+                }
+            )
+            .is_err());
+        store.db.execute(
+            "DELETE FROM files WHERE folder=?1 AND path=?2",
+            params!["share", b"z-malformed".as_slice()],
+        )?;
+        store.bind_root_identity("share", after)?;
+        let expected = [
+            row(b"a-file", b"li20ei5ei99ei1000ei2000ee"),
+            row(b"b-nested", b"li42ei6ei100ei1001ei2002ee"),
+            row(b"c-dir", b"li20ei7ei16877ee"),
+            row(b"d-attribute", b"l5:xattri20ei8e20:12345678901234567890e"),
+        ];
+        assert_eq!(store.files("share")?, expected);
+        assert_eq!(
+            store.partials("share")?,
+            [row(b"pending", b"li20ei9ei55ei1003ei2004ee")]
+        );
+        let config = store.folder_config("share")?.unwrap();
+        assert_eq!(RootIdentity::from_config(Some(&config))?, Some(after));
+        assert_eq!(config["other"], "untouched");
+        Ok(())
+    }
 
     #[test]
     fn folder_selections_use_hex_bytes_without_reinterpreting_legacy_names() -> Result<()> {
