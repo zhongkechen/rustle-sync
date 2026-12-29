@@ -35,11 +35,42 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  select-swift-runner:
+    name: Select Swift runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      labels: ${{ steps.route.outputs.labels || '"macos-15"' }}
+    env:
+      ALLOW_SELF_HOSTED: >-
+        ${{ github.actor == github.repository_owner &&
+            ((github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.login == github.repository_owner) ||
+             ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+               github.event_name == 'schedule') && github.ref == 'refs/heads/master')) &&
+            vars.MACOS_RUNNER_MODE != 'hosted' }}
+    steps:
+      # Only the selector needs the inventory credential. Use the trusted base
+      # revision for routing, then analyze the PR merge commit in the matrix.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.ALLOW_SELF_HOSTED == 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - id: route
+        if: env.ALLOW_SELF_HOSTED == 'true'
+        env:
+          MACOS_RUNNER_MODE: ${{ vars.MACOS_RUNNER_MODE || 'auto' }}
+          MACOS_RUNNER_LABEL: ${{ vars.MACOS_RUNNER_LABEL }}
+          MACOS_RUNNER_READ_TOKEN: ${{ (vars.MACOS_RUNNER_MODE || 'auto') == 'auto' && secrets.MACOS_RUNNER_READ_TOKEN || '' }}
+        run: python3 .github/ci/macos_runner.py
+
   analyze:
     name: Analyze (${{ matrix.language }})
-    # CodeQL traced extraction does not support macOS/Xcode SDK 27 or
-    # Swift 6.4. Pin a compatible GitHub-hosted image, never self-hosted.
-    runs-on: ${{ matrix.language == 'swift' && 'macos-15' || 'ubuntu-latest' }}
+    needs: select-swift-runner
+    runs-on: ${{ matrix.language == 'swift' && fromJSON(needs.select-swift-runner.outputs.labels) || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       security-events: write
@@ -70,14 +101,24 @@ jobs:
       if: matrix.language == 'swift'
       shell: bash
       run: |
-        # The macos-15 image includes Xcode 26.3. Selecting the toolchain
-        # per job avoids following macos-latest or the default Xcode.
-        export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+        # The standalone command line tools may point to SDK 27 even
+        # when a compatible Xcode is installed. Select it only for this job.
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+        else
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+        fi
         test -d "$DEVELOPER_DIR"
         sw_vers
         xcodebuild -version
         xcrun swift --version
-        xcrun --sdk macosx --show-sdk-version
+        sdk=$(xcrun --sdk macosx --show-sdk-version)
+        echo "macOS SDK $sdk"
+        if (( ${sdk%%.*} >= 27 )); then
+          echo "::error::Swift CodeQL tracing requires a compatible Xcode 26 toolchain."
+          exit 1
+        fi
+        arch -x86_64 xcrun swift --version
         printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
     - name: Initialize CodeQL

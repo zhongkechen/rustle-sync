@@ -160,13 +160,35 @@ class MacOSRunnerTests(unittest.TestCase):
             self.assertIn("if: runner.environment == 'github-hosted'", installer)
             self.assertNotIn("cargo +stable", text)
 
+    def test_codeql_runner_selection_is_restricted_to_trusted_events(self):
+        workflow = (WORKFLOWS / "codeql.yml").read_text()
+        route, analyze = workflow.split("\n  select-swift-runner:\n")[1].split("\n  analyze:\n")
+        self.assertIn("runs-on: ubuntu-24.04", route)
+        self.assertNotIn(": write", route)
+        self.assertIn("github.actor == github.repository_owner", route)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route)
+        self.assertIn("github.event.pull_request.user.login == github.repository_owner", route)
+        for event in ("push", "workflow_dispatch", "schedule"):
+            self.assertIn(f"github.event_name == '{event}'", route)
+        self.assertIn("github.ref == 'refs/heads/master'", route)
+        self.assertIn("vars.MACOS_RUNNER_MODE != 'hosted'", route)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha || github.sha }}", route)
+        self.assertEqual(route.count("if: env.ALLOW_SELF_HOSTED == 'true'"), 2)
+        self.assertIn("python3 .github/ci/macos_runner.py", route)
+        self.assertIn("vars.MACOS_RUNNER_LABEL", route)
+        self.assertIn("== 'auto' && secrets.MACOS_RUNNER_READ_TOKEN", route)
+        self.assertIn("""steps.route.outputs.labels || '"macos-15"'""", route)
+        self.assertNotIn("MACOS_RUNNER_READ_TOKEN", analyze)
+        self.assertNotIn("ref:", analyze)
+
     def test_codeql_unified_matrix_keeps_only_swift_on_mac(self):
         workflow = (WORKFLOWS / "codeql.yml").read_text()
         self.assertFalse((WORKFLOWS / "codeql-swift.yml").exists())
         self.assertIn('name: "CodeQL Advanced"', workflow)
-        self.assertIn("runs-on: ${{ matrix.language == 'swift' && 'macos-15' || 'ubuntu-latest' }}", workflow)
+        self.assertIn("needs: select-swift-runner", workflow)
+        self.assertIn("runs-on: ${{ matrix.language == 'swift' && "
+                      "fromJSON(needs.select-swift-runner.outputs.labels) || 'ubuntu-latest' }}", workflow)
         self.assertNotIn("uses: ./.github/workflows/macos-runner.yml", workflow)
-        self.assertNotIn("needs: select-swift-runner", workflow)
         self.assertNotIn("runs-on: macos-latest", workflow)
         entries = [line.split(": ", 1)[1] for line in workflow.splitlines()
                    if line.strip().startswith("- language: ")]
@@ -182,8 +204,13 @@ class MacOSRunnerTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", workflow)
         toolchain = workflow.split("- name: Select supported Xcode for Swift CodeQL", 1)[1].split("- name: Initialize CodeQL", 1)[0]
         self.assertIn("if: matrix.language == 'swift'", toolchain)
-        self.assertIn("DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer", toolchain)
-        self.assertIn("xcrun swift --version", toolchain)
+        local, hosted = toolchain.split('if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then')[1].split("else", 1)
+        self.assertIn("DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer", local)
+        self.assertIn("DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer", hosted)
+        self.assertIn("arch -x86_64 xcrun swift --version", toolchain)
+        self.assertIn("xcrun --sdk macosx --show-sdk-version", toolchain)
+        self.assertNotIn("xcode-select --switch", toolchain)
+        self.assertIn("if (( ${sdk%%.*} >= 27 )); then", toolchain)
         self.assertIn('>> "$GITHUB_ENV"', toolchain)
 
 
