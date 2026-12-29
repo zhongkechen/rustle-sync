@@ -65,26 +65,3 @@ jobs:
           name: python-distributions
           path: python/dist/
           if-no-files-found: error
-
-  publish:
-    if: github.event_name == 'release'
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    concurrency:
-      group: pypi-${{ github.event.release.tag_name }}
-      cancel-in-progress: false
-    environment:
-      name: pypi
-      url: https://pypi.org/project/rustle-sync/
-    permissions:
-      id-token: write
-    steps:
-      - name: Download checked distributions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: python-distributions
-          path: dist/
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
