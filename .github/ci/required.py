@@ -51,11 +51,11 @@ JOBS = {
             "LICENSE", "packaging/linux/**", ".github/actions/package-linux/**",
         },
         "container-python": CONTAINER | PYTHON | {
-            "packaging/containers/python.Dockerfile", ".github/workflows/container-python.yml",
+            "packaging/containers/python.Dockerfile",
         },
         "container-rust": CONTAINER | {
             "rust/src/**", "rust/Cargo.toml", "rust/Cargo.lock",
-            "packaging/containers/rust.Dockerfile", ".github/workflows/container-rust.yml",
+            "packaging/containers/rust.Dockerfile",
         },
         "pypi": VERSIONS | {
             "python/README.md", "python/LICENSE", ".github/actions/build-python-dist/**",

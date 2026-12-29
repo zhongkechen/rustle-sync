@@ -4,15 +4,21 @@ on:
   push:
     branches: [master]
     paths:
+      - '.dockerignore'
+      - '.github/actions/build-container/**'
       - '.github/actions/build-python-dist/**'
       - '.github/actions/homebrew-*/**'
       - '.github/actions/package-linux/**'
+      - '.github/actions/publish-container/**'
       - '.github/actions/verify-crate/**'
       - '.github/ci/required.py'
       - '.github/workflows/packaging-ci.yml'
       - '.github/workflows/release.yml'
       - 'LICENSE'
       - 'packaging/check_release_version.py'
+      - 'packaging/containers/python.Dockerfile'
+      - 'packaging/containers/rust.Dockerfile'
+      - 'packaging/containers/smoke.sh'
       - 'packaging/homebrew/*.py'
       - 'packaging/homebrew/*.sh'
       - 'packaging/homebrew/Casks/**'
@@ -21,7 +27,7 @@ on:
       - 'python/LICENSE'
       - 'python/README.md'
       - 'python/pyproject.toml'
-      - 'python/rustle_sync/__init__.py'
+      - 'python/rustle_sync/**'
       - 'resources/assets/**'
       - 'resources/sql/**'
       - 'resources/tls/**'
@@ -85,7 +91,7 @@ jobs:
 
   container-python:
     needs: changes
-    if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), 'container-python')
+    if: contains(fromJSON(needs.changes.outputs.selected), 'container-python')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -106,9 +112,27 @@ jobs:
           implementation: python
           arch: ${{ matrix.arch }}
 
+  container-python-publish:
+    name: Publish Python image to GHCR
+    needs: container-python
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          implementation: python
+
   container-rust:
     needs: changes
-    if: github.event_name != 'push' && contains(fromJSON(needs.changes.outputs.selected), 'container-rust')
+    if: contains(fromJSON(needs.changes.outputs.selected), 'container-rust')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -128,6 +152,24 @@ jobs:
         with:
           implementation: rust
           arch: ${{ matrix.arch }}
+
+  container-rust-publish:
+    name: Publish Rust image to GHCR
+    needs: container-rust
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          implementation: rust
 
   pypi:
     needs: changes
