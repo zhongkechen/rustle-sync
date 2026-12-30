@@ -51,7 +51,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
-### Windows 传输桥接基础
+### Windows 传输桥接和 UDP 套接字基础
 
 Rust 的 uTP 和 Relay 内部字节流使用同一个桥接抽象。Unix 仍使用匿名套接字对。
 Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
@@ -60,8 +60,14 @@ Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
 这不改变远端对端地址，也不将远端传输方式切换为 TCP。Python 已使用可移植的
 `socket.socketpair()` 接口，无需改变网络协议。
 
+Windows 的 uTP/DHT 监听器创建自己的独占 UDP 套接字；绑定未指定 IPv6 地址前显式清除
+`IPV6_V6ONLY`。如果无法启用双栈则返回错误，而非静默返回仅支持 IPv6 的监听器。
+显式地址保持原来的地址族。现有 Unix 绑定以及 IPv4 映射的对端地址转换保持不变。
+DHT 和 uTP 可以克隆同一监听器句柄。LAN 组播套接字保留独立的复用策略。
+uTP 在窗口关闭时通过平台桥接探测 EOF，不消费待处理的字节。
+
 在完整 Windows 后端可构建和运行之前，可以用临时的独立 manifest 在原生 Windows
-编译并执行**同一个生产 Rust 模块及其单元测试**：
+编译并执行**相同的生产 Rust 模块及单元测试**：
 
 ```powershell
 cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
@@ -69,6 +75,8 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 
 [Windows 传输桥接检查](../.github/workflows/windows-bridge.yml)运行这些单元测试，
 覆盖独占绑定、拒绝错误连接、建立连接的截止时间、非阻塞读取、大数据传输和半关闭。
+UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数据报进行双向通信，通过克隆的句柄
+核对源端口不变，并测试显式地址族绑定；没有其他监听器作为回退，也不跳过任一地址族。
 这不是 Windows 守护进程或对端互操作测试；#116 仍需完成原生守护进程集成、套接字及
 网络接口与路由发现、网络变化和完整跨平台 E2E。正常 Rust 测试集可在 Windows 运行后，
 即可直接通过该测试集执行这些用例。
