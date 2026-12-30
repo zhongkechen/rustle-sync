@@ -910,20 +910,44 @@ class ManagementTests(DaemonTestCase):
             owner.control("advanced_set_member", id=owner_id, member=request["id"], action="deny")
         else:
             owner.http("POST", route + "/members", {"member": request["id"], "action": "deny"})
+
+        def no_grant():
+            self.assertEqual(owner.http("GET", route + "/requests")["requests"], [])
+            self.assertEqual(owner.http("GET", route + "/members")["members"], [])
+
         if not peer_owns:
+            no_grant()
             owner.stop()
             owner.start(10)
-            self.assertFalse(owner.http("GET", route + "/requests")["requests"])
-            self.assertFalse(owner.http("GET", route + "/members")["members"])
-            with self.assertRaises(RuntimeError):
+            no_grant()
+            with self.assertRaises(AdapterHTTPError) as rejected:
                 owner.http("POST", route + "/members", {"member": request["id"], "action": "approve", "role": "read"})
+            self.assertEqual(rejected.exception.status, 400)
+            no_grant()
+            owner.stop()
+            owner.start(10)
+            no_grant()
         applicant.start(10)
         if peer_owns:
             wait_until(lambda: applicant.http("GET", applicant_route)["role"] == "denied", timeout=20)
             applicant.stop()
             applicant.start(10)
             self.assertEqual(applicant.http("GET", applicant_route)["role"], "denied")
-        self.assertFalse(list(applicant.share.iterdir()))
+
+        def protected_file_absent():
+            # A snapshot immediately after startup can precede reconnect.
+            # Keep both daemons alive, inspect only the protected path on the
+            # assisting peer, and recheck the target's actual management state.
+            owner.alive()
+            applicant.alive()
+            path = applicant.share / "private.txt"
+            self.assertFalse(path.exists() or path.is_symlink())
+            if peer_owns:
+                self.assertEqual(applicant.http("GET", applicant_route)["role"], "denied")
+            else:
+                no_grant()
+
+        observe_for("denied applicant cannot receive protected file", quiet_window(5), protected_file_absent)
 
     @requires_version("v3", feature="advanced")
     def test_advanced_owner_denies_pending_enrollment(self):
