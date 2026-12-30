@@ -28,7 +28,14 @@ const MAX_PENDING_PER_IP: usize = 4;
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
 const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const TICK: Duration = Duration::from_millis(5);
-const ACK_TIMEOUT: Duration = Duration::from_millis(250);
+const MIN_RTO: f64 = 0.25;
+const MAX_RTO: f64 = 3.0;
+const OUTBOUND_INITIAL_RTO: f64 = 0.3;
+const MAX_TRANSMISSIONS: u8 = 12;
+const FAST_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(50);
+const BASE_DELAY_WINDOW: Duration = Duration::from_secs(120);
+const TARGET_DELAY_US: i64 = 100_000;
+const MAX_CWND_INCREASE: i64 = 3000;
 
 #[derive(Clone)]
 struct Packet {
@@ -329,6 +336,9 @@ impl Endpoint {
                         2,
                         packet.window as usize,
                     );
+                    // Like the Python initiator, start with its conservative
+                    // post-handshake RTO until the first unambiguous data ACK.
+                    worker.rtt.rto = OUTBOUND_INITIAL_RTO;
                     worker.reply_delay = clock().wrapping_sub(packet.timestamp);
                     let _ = worker.handle(&node.socket, address, packet);
                     let _ = worker.run(&node.socket, address, receiver);
@@ -402,7 +412,53 @@ struct Sent {
     data: Vec<u8>,
     seq: u16,
     time: Instant,
-    retries: u8,
+    // Retain selectively acknowledged packets until the cumulative ACK
+    // advances past them. They no longer consume the send window.
+    sacked: bool,
+    transmissions: u8,
+}
+
+impl Sent {
+    fn bytes(&self) -> usize {
+        self.data.len().max(1)
+    }
+
+    fn timeout(&self, rto: f64) -> Duration {
+        Duration::from_secs_f64(rto * 1.5_f64.powi(i32::from((self.transmissions - 1).min(5))))
+    }
+}
+
+struct Rtt {
+    srtt: f64,
+    rttvar: f64,
+    rto: f64,
+}
+
+impl Default for Rtt {
+    fn default() -> Self {
+        Self {
+            srtt: 0.0,
+            rttvar: 0.0,
+            rto: 0.5,
+        }
+    }
+}
+
+impl Rtt {
+    fn observe(&mut self, sample: Duration) {
+        let sample = sample.as_secs_f64();
+        if sample == 0.0 {
+            return;
+        }
+        if self.srtt == 0.0 {
+            self.srtt = sample;
+            self.rttvar = sample / 2.0;
+        } else {
+            self.rttvar = 0.75 * self.rttvar + 0.25 * (self.srtt - sample).abs();
+            self.srtt = 0.875 * self.srtt + 0.125 * sample;
+        }
+        self.rto = (self.srtt + (4.0 * self.rttvar).max(0.05)).clamp(MIN_RTO, MAX_RTO);
+    }
 }
 
 struct Connection {
@@ -412,7 +468,10 @@ struct Connection {
     next: u16,
     window: usize,
     cwnd: usize,
-    base_delay: Option<u32>,
+    base_delay: Option<(u32, Instant)>,
+    rtt: Rtt,
+    dup_acks: u8,
+    last_ack_seen: Option<u16>,
     reply_delay: u32,
     tx: VecDeque<Sent>,
     rx: VecDeque<Vec<u8>>,
@@ -435,6 +494,9 @@ impl Connection {
             window,
             cwnd: SEGMENT * 8,
             base_delay: None,
+            rtt: Rtt::default(),
+            dup_acks: 0,
+            last_ack_seen: None,
             reply_delay: 0,
             tx: VecDeque::new(),
             rx: VecDeque::new(),
@@ -487,6 +549,162 @@ impl Connection {
         Ok(())
     }
 
+    fn inflight_bytes(&self) -> usize {
+        self.tx
+            .iter()
+            .filter(|item| !item.sacked)
+            .map(Sent::bytes)
+            .sum()
+    }
+
+    fn update_ledbat(&mut self, delay: u32, released: usize, now: Instant) {
+        if released == 0 || delay == 0 {
+            return;
+        }
+        let excess = match self.base_delay {
+            Some((base, at))
+                if now.saturating_duration_since(at) < BASE_DELAY_WINDOW
+                    && (delay.wrapping_sub(base) as i32) >= 0 =>
+            {
+                delay.wrapping_sub(base)
+            }
+            _ => {
+                self.base_delay = Some((delay, now));
+                0
+            }
+        };
+        let off_target =
+            (TARGET_DELAY_US - i64::from(excess)).clamp(-TARGET_DELAY_US, TARGET_DELAY_US);
+        let change = off_target * MAX_CWND_INCREASE * released as i64
+            / (TARGET_DELAY_US * self.cwnd.max(SEGMENT) as i64);
+        self.cwnd =
+            (self.cwnd as i64 + change).clamp((2 * SEGMENT) as i64, MAX_WINDOW as i64) as usize;
+    }
+
+    fn retransmit(
+        &mut self,
+        socket: &UdpSocket,
+        address: SocketAddr,
+        index: usize,
+        now: Instant,
+    ) -> Result<()> {
+        let item = &self.tx[index];
+        self.transmit(socket, address, item.kind, item.seq, &item.data)?;
+        let item = &mut self.tx[index];
+        item.time = now;
+        item.transmissions += 1;
+        self.since_send = now;
+        self.cwnd = (self.cwnd / 2).max(2 * SEGMENT);
+        Ok(())
+    }
+
+    fn handle_ack(
+        &mut self,
+        socket: &UdpSocket,
+        address: SocketAddr,
+        packet: &Packet,
+        now: Instant,
+    ) -> Result<()> {
+        // The send queue is ordered and spans fewer than half the sequence
+        // space. Ignore ACKs outside [oldest - 1, next - 1] even across wrap.
+        if self
+            .tx
+            .front()
+            .is_none_or(|oldest| distance(packet.ack, oldest.seq.wrapping_sub(1)) < 0)
+            || distance(self.next, packet.ack) <= 0
+        {
+            return Ok(());
+        }
+
+        let mut released = 0;
+        let mut cumulative = false;
+        while self
+            .tx
+            .front()
+            .is_some_and(|item| distance(packet.ack, item.seq) >= 0)
+        {
+            let item = self.tx.pop_front().unwrap();
+            cumulative = true;
+            if !item.sacked {
+                released += item.bytes();
+                // Karn: a retransmitted packet gives no unambiguous RTT sample.
+                if item.transmissions == 1 {
+                    self.rtt.observe(now.saturating_duration_since(item.time));
+                }
+            }
+        }
+
+        let mut sacked_count = 0;
+        for item in &mut self.tx {
+            let ahead = distance(item.seq, packet.ack);
+            if ahead < 2 {
+                continue;
+            }
+            let bit = ahead as usize - 2;
+            if packet
+                .sack
+                .get(bit / 8)
+                .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+            {
+                sacked_count += 1;
+                if !item.sacked {
+                    item.sacked = true;
+                    released += item.bytes();
+                    if item.transmissions == 1 {
+                        self.rtt.observe(now.saturating_duration_since(item.time));
+                    }
+                }
+            }
+        }
+        // Credit every packet exactly once, even when a later cumulative
+        // ACK covers a packet previously reported by SACK.
+        self.update_ledbat(packet.delay, released, now);
+
+        if cumulative {
+            self.dup_acks = 0;
+            self.last_ack_seen = Some(packet.ack);
+        } else if !self.tx.is_empty() && packet.kind == STATE {
+            self.dup_acks = if self.last_ack_seen == Some(packet.ack) {
+                self.dup_acks.saturating_add(1)
+            } else {
+                self.last_ack_seen = Some(packet.ack);
+                1
+            };
+            if self.dup_acks >= 3 || sacked_count >= 3 {
+                if let Some(index) = self.tx.iter().position(|item| !item.sacked) {
+                    let item = &self.tx[index];
+                    if item.transmissions < MAX_TRANSMISSIONS
+                        && now.saturating_duration_since(item.time) >= FAST_RETRANSMIT_INTERVAL
+                    {
+                        self.retransmit(socket, address, index, now)?;
+                        self.dup_acks = 0;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_timeout(
+        &mut self,
+        socket: &UdpSocket,
+        address: SocketAddr,
+        now: Instant,
+    ) -> Result<()> {
+        // Recover only the oldest eligible missing packet per timer tick.
+        // Retained SACK entries must never be retransmitted.
+        if let Some(index) = self.tx.iter().position(|item| {
+            !item.sacked && now.saturating_duration_since(item.time) >= item.timeout(self.rtt.rto)
+        }) {
+            if self.tx[index].transmissions >= MAX_TRANSMISSIONS {
+                let _ = self.transmit(socket, address, RESET, self.next, &[]);
+                anyhow::bail!("uTP peer did not acknowledge the stream");
+            }
+            self.retransmit(socket, address, index, now)?;
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, socket: &UdpSocket, address: SocketAddr, packet: Packet) -> Result<()> {
         ensure!(packet.kind != RESET, "uTP peer reset the stream");
         self.since_receive = Instant::now();
@@ -495,33 +713,7 @@ impl Connection {
         if packet.kind == SYN {
             return self.transmit(socket, address, STATE, self.next, &[]);
         }
-        let bytes_before: usize = self.tx.iter().map(|item| item.data.len()).sum();
-        if distance(self.next, packet.ack) > 0 {
-            self.tx.retain(|item| {
-                let ahead = distance(item.seq, packet.ack);
-                ahead > 0
-                    && (ahead < 2
-                        || packet
-                            .sack
-                            .get((ahead as usize - 2) / 8)
-                            .is_none_or(|byte| byte & (1 << ((ahead as usize - 2) % 8)) == 0))
-            });
-        }
-        let released = bytes_before - self.tx.iter().map(|item| item.data.len()).sum::<usize>();
-        if released > 0 && packet.delay != 0 {
-            let base = self.base_delay.unwrap_or(packet.delay);
-            let base = if (packet.delay.wrapping_sub(base) as i32) < 0 {
-                packet.delay
-            } else {
-                base
-            };
-            self.base_delay = Some(base);
-            let excess = packet.delay.wrapping_sub(base).min(200_000);
-            let change = (100_000 - i64::from(excess)) * 3000 * released as i64
-                / (100_000 * self.cwnd as i64);
-            self.cwnd =
-                (self.cwnd as i64 + change).clamp((2 * SEGMENT) as i64, MAX_WINDOW as i64) as usize;
-        }
+        self.handle_ack(socket, address, &packet, self.since_receive)?;
         if matches!(packet.kind, DATA | FIN) {
             let ahead = distance(packet.seq, self.ack.wrapping_add(1));
             if !self.remote_fin
@@ -587,7 +779,7 @@ impl Connection {
                     return Ok(());
                 }
             }
-            let mut used: usize = self.tx.iter().map(|item| item.data.len()).sum();
+            let mut used = self.inflight_bytes();
             if !self.local_fin && used >= self.cwnd.min(self.window) {
                 // A peeking read detects EOF even when the data window is closed,
                 // without discarding application bytes still queued for delivery.
@@ -609,7 +801,8 @@ impl Connection {
                         data: Vec::new(),
                         seq: next,
                         time: self.since_send,
-                        retries: 0,
+                        sacked: false,
+                        transmissions: 1,
                     });
                 }
             }
@@ -635,29 +828,12 @@ impl Connection {
                     data: data[..size].to_vec(),
                     seq: next,
                     time: self.since_send,
-                    retries: 0,
+                    sacked: false,
+                    transmissions: 1,
                 });
-                used += size;
+                used += size.max(1);
             }
-            if self
-                .tx
-                .iter()
-                .any(|item| item.time.elapsed() >= ACK_TIMEOUT * (1 << item.retries.min(3)))
-            {
-                let mut tx = std::mem::take(&mut self.tx);
-                for item in &mut tx {
-                    if item.time.elapsed() < ACK_TIMEOUT * (1 << item.retries.min(3)) {
-                        continue;
-                    }
-                    ensure!(item.retries < 8, "uTP peer did not acknowledge the stream");
-                    self.transmit(socket, address, item.kind, item.seq, &item.data)?;
-                    item.time = Instant::now();
-                    item.retries += 1;
-                    self.since_send = item.time;
-                }
-                self.tx = tx;
-                self.cwnd = (self.cwnd / 2).max(2 * SEGMENT);
-            }
+            self.check_timeout(socket, address, Instant::now())?;
             if self.since_send.elapsed() >= Duration::from_secs(5)
                 || before > self.queued && before > MAX_WINDOW / 2
             {
@@ -674,5 +850,268 @@ impl Connection {
                 "uTP peer stopped responding"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct AckFixture {
+        conn: Connection,
+        send: UdpSocket,
+        recv: UdpSocket,
+        address: SocketAddr,
+        now: Instant,
+    }
+
+    impl AckFixture {
+        fn new(first: u16, count: u16) -> Self {
+            let (_app, bridge) = UnixStream::pair().unwrap();
+            let send = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            recv.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let address = recv.local_addr().unwrap();
+            let now = Instant::now();
+            let mut conn = Connection::new(bridge, 7, 0, first.wrapping_add(count), MAX_WINDOW);
+            for offset in 0..count {
+                conn.tx.push_back(Sent {
+                    kind: DATA,
+                    data: vec![offset as u8; SEGMENT],
+                    seq: first.wrapping_add(offset),
+                    time: now,
+                    sacked: false,
+                    transmissions: 1,
+                });
+            }
+            Self {
+                conn,
+                send,
+                recv,
+                address,
+                now,
+            }
+        }
+
+        fn ack(&mut self, ack: u16, sack: &[u8], elapsed: Duration) {
+            let packet = Packet {
+                kind: STATE,
+                connection: 7,
+                timestamp: 0,
+                delay: 10_000,
+                window: MAX_WINDOW as u32,
+                seq: 10,
+                ack,
+                sack: sack.to_vec(),
+                payload: Vec::new(),
+            };
+            self.conn
+                .handle_ack(&self.send, self.address, &packet, self.now + elapsed)
+                .unwrap();
+        }
+
+        fn timer(&mut self, elapsed: Duration) -> Result<()> {
+            self.conn
+                .check_timeout(&self.send, self.address, self.now + elapsed)
+        }
+
+        fn read(&self) -> Packet {
+            let mut data = [0; 1500];
+            let (size, from) = self.recv.recv_from(&mut data).unwrap();
+            assert_eq!(from, self.send.local_addr().unwrap());
+            Packet::parse(&data[..size]).unwrap()
+        }
+
+        fn no_packet(&self) {
+            self.recv.set_nonblocking(true).unwrap();
+            let result = self.recv.recv_from(&mut [0; 1500]);
+            self.recv.set_nonblocking(false).unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
+    fn duplicate_acks_fast_retransmit_before_rto_and_are_throttled() {
+        let mut f = AckFixture::new(10, 3);
+        let early = Duration::from_millis(49);
+        for _ in 0..3 {
+            f.ack(9, &[], early);
+        }
+        f.no_packet();
+        let before = f.conn.cwnd;
+        f.ack(9, &[], FAST_RETRANSMIT_INTERVAL);
+        let packet = f.read();
+        assert_eq!(
+            (packet.kind, packet.seq, packet.payload),
+            (DATA, 10, vec![0; SEGMENT])
+        );
+        assert_eq!(f.conn.cwnd, before / 2);
+        assert_eq!(f.conn.tx[0].transmissions, 2);
+        assert_eq!(f.conn.rtt.srtt, 0.0);
+        for _ in 0..3 {
+            f.ack(9, &[], Duration::from_millis(99));
+        }
+        f.no_packet();
+        f.ack(9, &[], Duration::from_millis(100));
+        assert_eq!(f.read().seq, 10);
+        assert_eq!(f.conn.tx[0].transmissions, 3);
+    }
+
+    #[test]
+    fn state_packets_trigger_fast_retransmit_on_the_wire() {
+        // Exercise the actual packet handler, not just the timer helper.
+        // The same wire observation fails on the former implementation
+        // because it sends nothing in response to duplicate ACKs.
+        let mut f = AckFixture::new(10, 3);
+        for item in &mut f.conn.tx {
+            item.time = f.now - Duration::from_millis(100);
+        }
+        let duplicate = Packet {
+            kind: STATE,
+            connection: 7,
+            timestamp: 0,
+            delay: 10_000,
+            window: MAX_WINDOW as u32,
+            seq: 10,
+            ack: 9,
+            sack: Vec::new(),
+            payload: Vec::new(),
+        };
+        for _ in 0..3 {
+            f.conn
+                .handle(&f.send, f.address, duplicate.clone())
+                .unwrap();
+        }
+        assert_eq!(f.read().seq, 10);
+        f.no_packet();
+    }
+
+    #[test]
+    fn sack_wrap_retains_packets_and_credits_once_without_retransmitting_them() {
+        let mut f = AckFixture::new(65534, 5);
+        // SACK starts at cumulative ACK + 2, i.e. 65535, then wraps to 0, 1.
+        f.ack(65533, &[7, 0, 0, 0], Duration::from_millis(80));
+        assert_eq!(f.read().seq, 65534);
+        assert_eq!(f.conn.tx.len(), 5);
+        assert_eq!(f.conn.inflight_bytes(), 2 * SEGMENT);
+        assert!(f.conn.tx.iter().skip(1).take(3).all(|item| item.sacked));
+        assert!(!f.conn.tx[0].sacked);
+        let credited = (f.conn.cwnd, f.conn.rtt.srtt, f.conn.rtt.rttvar);
+        // Repeating the SACK cannot provide extra congestion or RTT credit,
+        // or bypass the fast retransmission spacing.
+        f.ack(65533, &[7, 0, 0, 0], Duration::from_millis(81));
+        f.no_packet();
+        assert_eq!((f.conn.cwnd, f.conn.rtt.srtt, f.conn.rtt.rttvar), credited);
+        // Cumulative ACK releases just the retransmitted hole; already
+        // credited packets must not distort congestion control or RTT.
+        f.ack(1, &[], Duration::from_millis(90));
+        assert_eq!(f.conn.tx.len(), 1);
+        assert_eq!(f.conn.tx[0].seq, 2);
+        assert_eq!(
+            (f.conn.rtt.srtt, f.conn.rtt.rttvar),
+            (credited.1, credited.2)
+        );
+        assert_eq!(
+            f.conn.cwnd,
+            credited.0 + MAX_CWND_INCREASE as usize * SEGMENT / credited.0
+        );
+    }
+
+    #[test]
+    fn invalid_acks_and_unadvertised_sack_bits_do_not_release_or_retransmit() {
+        let mut f = AckFixture::new(10, 2);
+        let delay = Duration::from_millis(80);
+        f.ack(12, &[255], delay); // future ACK
+        f.ack(8, &[255], delay); // older than oldest - 1
+        assert_eq!(f.conn.tx.len(), 2);
+        assert_eq!(f.conn.inflight_bytes(), 2 * SEGMENT);
+        assert_eq!(f.conn.dup_acks, 0);
+        f.ack(9, &[0b1111_1110], delay); // no outstanding sequences
+        f.no_packet();
+        assert_eq!(f.conn.tx.len(), 2);
+        assert_eq!(f.conn.inflight_bytes(), 2 * SEGMENT);
+    }
+
+    #[test]
+    fn rtt_uses_smoothed_rtt_variance_and_bounded_rto() {
+        let mut rtt = Rtt::default();
+        assert_eq!(rtt.rto, 0.5);
+        rtt.observe(Duration::from_millis(200));
+        assert!((rtt.srtt - 0.2).abs() < 1e-9);
+        assert!((rtt.rttvar - 0.1).abs() < 1e-9);
+        assert!((rtt.rto - 0.6).abs() < 1e-9);
+        rtt.observe(Duration::from_millis(400));
+        assert!((rtt.srtt - 0.225).abs() < 1e-9);
+        assert!((rtt.rttvar - 0.125).abs() < 1e-9);
+        assert!((rtt.rto - 0.725).abs() < 1e-9);
+        let mut low = Rtt::default();
+        low.observe(Duration::from_millis(1));
+        assert_eq!(low.rto, MIN_RTO);
+        let mut high = Rtt::default();
+        high.observe(Duration::from_secs(10));
+        assert_eq!(high.rto, MAX_RTO);
+    }
+
+    #[test]
+    fn timeout_retransmits_one_eligible_packet_and_backs_off_to_twelve_transmissions() {
+        let mut f = AckFixture::new(10, 3);
+        f.conn.tx[1].sacked = true;
+        f.timer(Duration::from_millis(499)).unwrap();
+        f.no_packet();
+        f.timer(Duration::from_millis(500)).unwrap();
+        assert_eq!(f.read().seq, 10);
+        f.no_packet(); // even though seq 12 is also overdue
+        f.timer(Duration::from_millis(505)).unwrap();
+        assert_eq!(f.read().seq, 12);
+        f.no_packet();
+        f.timer(Duration::from_millis(1249)).unwrap();
+        f.no_packet();
+        f.timer(Duration::from_millis(1250)).unwrap();
+        assert_eq!(f.read().seq, 10);
+        // ACKing earlier holes leaves only the last unsacked packet. Verify
+        // the exact threshold and capped exponent without sleeping.
+        let mut f = AckFixture::new(20, 1);
+        f.conn.tx[0].transmissions = 11;
+        let due = f.conn.tx[0].timeout(f.conn.rtt.rto);
+        assert_eq!(due, Duration::from_micros(3_796_875));
+        f.timer(due - Duration::from_millis(1)).unwrap();
+        f.no_packet();
+        f.timer(due).unwrap();
+        assert_eq!(f.read().seq, 20);
+        assert_eq!(f.conn.tx[0].transmissions, MAX_TRANSMISSIONS);
+        for _ in 0..3 {
+            f.ack(19, &[], due + Duration::from_millis(100));
+        }
+        f.no_packet(); // fast retransmit must respect the same bound
+        f.timer(due * 2).unwrap_err();
+        assert_eq!(f.read().kind, RESET);
+    }
+
+    #[test]
+    fn ledbat_ages_base_delay_and_clamps_queue_penalty_and_timestamp_wrap() {
+        let mut f = AckFixture::new(1, 0);
+        let start = f.now;
+        f.conn.update_ledbat(10_000, SEGMENT, start);
+        let initial = f.conn.cwnd;
+        f.conn
+            .update_ledbat(500_000, SEGMENT, start + Duration::from_secs(119));
+        assert_eq!(f.conn.base_delay, Some((10_000, start)));
+        assert_eq!(
+            f.conn.cwnd,
+            initial - MAX_CWND_INCREASE as usize * SEGMENT / initial
+        );
+        let before = f.conn.cwnd;
+        let aged = start + BASE_DELAY_WINDOW;
+        f.conn.update_ledbat(500_000, SEGMENT, aged);
+        assert_eq!(f.conn.base_delay, Some((500_000, aged)));
+        assert!(f.conn.cwnd > before);
+        f.conn.base_delay = Some((u32::MAX - 100, aged));
+        f.conn
+            .update_ledbat(100, SEGMENT, aged + Duration::from_secs(1));
+        assert_eq!(f.conn.base_delay, Some((u32::MAX - 100, aged)));
+        let lower = aged + Duration::from_secs(2);
+        f.conn.update_ledbat(u32::MAX - 200, SEGMENT, lower);
+        assert_eq!(f.conn.base_delay, Some((u32::MAX - 200, lower)));
     }
 }
