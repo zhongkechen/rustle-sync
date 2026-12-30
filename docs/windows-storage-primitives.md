@@ -73,6 +73,41 @@ vectors, and matching native file observations across edits and replacement.
 The actual NTFS test may observe a wide identity: it compares the complete
 raw identity and requires both platforms' projections to refuse it
 consistently. On Unix the standalone runner explicitly skips the native
-Windows observation case. The Windows CI job requires all seven cases.
+Windows observation case. The Windows CI job requires all nine cases.
 These results cannot be counted as sync, cross-OS interoperability or
 state-volume compatibility.
+
+## Foreign online-only content (policy slice for #535)
+
+The Windows source prototype checks native file attributes and the reparse
+tag with a metadata-only handle, before requesting content access. Both
+opens use OPEN_NO_RECALL and OPEN_REPARSE_POINT; the data handle is
+reopened from the same object and retains read-only/no-write/delete sharing.
+Both implementations refuse OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS,
+PINNED and UNPINNED attributes or any CLOUD through CLOUD_F reparse tag.
+We conservatively reject even hydrated cloud-tagged files and directories
+(and the EA/RECALL_ON_OPEN bit overlap). Unknown reparse points are also
+unsupported. A source becoming unavailable fails the read, not an empty
+successful result. These classifications do not depend on a filename or
+the Rustle `.rsls` marker suffix.
+
+For the future scanner and selective-sync port, decline provider-managed
+roots, subdirectories and entries; classify refusal as unavailable, retain
+prior signed index entries and local files, do not emit tombstones, request
+hydration, traverse an unavailable subtree, replace a foreign placeholder,
+or evict it. An explicit supported local root must be validated before
+enumeration. An ordinary metadata result does not certify ancestor/root
+traversal, or distinguish a valid Rustle marker from an arbitrary file.
+The source helper accepts only an already trusted parent and checks
+availability again on its pinned data handle before each data read and
+after the piece. No daemon traversal, provider-registration detection,
+provider callback, dehydration/hydration race guarantee, actual index
+integration or selective-sync support is asserted by this prototype.
+
+The cross-language synthetic vectors cover Windows attribute bits and
+all 16 CLOUD tags. The native probe uses disposable ordinary local files
+and a directory junction to check actual metadata and safe refusal.
+It does not register a cloud provider or simulate its behavior by
+changing flags on a user's files. Real provider/root detection and
+hydration/dehydration/rename/delete lifecycle acceptance (e.g. OneDrive)
+remain necessary before enabling the Windows scanner.

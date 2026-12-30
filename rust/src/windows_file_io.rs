@@ -5,12 +5,20 @@
 //! signed hashes separately. Not a live daemon path traversal API.
 
 use crate::windows_identity::{observe_file, Observation};
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 const MAX_PIECE: usize = 2 * 1024 * 1024;
+const NO_RECALL_REPARSE: u32 = 0x00100000 | 0x00200000;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ReOpenFile(handle: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
+}
 
 fn busy(error: io::Error) -> io::Error {
     if matches!(error.raw_os_error(), Some(32 | 33)) {
@@ -29,13 +37,31 @@ impl WindowsFileSource {
     /// Read-only and existing, deny write/delete sharing, never follow the
     /// final reparse point. observe_file rejects nonregular disk handles.
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(1) // FILE_SHARE_READ
-            .custom_flags(0x00200000) // FILE_FLAG_OPEN_REPARSE_POINT
+        // Metadata-only access first. In particular, never request file data
+        // for an entry with OFFLINE, recall, or Cloud Files metadata.
+        let metadata = OpenOptions::new()
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .share_mode(1)
+            .custom_flags(NO_RECALL_REPARSE | 0x02000000) // BACKUP_SEMANTICS
             .open(path)
             .map_err(busy)?;
+        let before = observe_file(&metadata).map_err(busy)?;
+        // Reopen the *same file object*, not a potentially substituted path.
+        // Preserve the existing source-sharing rule and no-recall/reparse flags.
+        // SAFETY: metadata owns a valid handle; successful ReOpenFile returns
+        // a new owned handle, while INVALID_HANDLE_VALUE must not be adopted.
+        let raw = unsafe { ReOpenFile(metadata.as_raw_handle(), 0x80000000, 1, NO_RECALL_REPARSE) };
+        if raw as isize == -1 {
+            return Err(busy(io::Error::last_os_error()));
+        }
+        let file = unsafe { File::from_raw_handle(raw) };
         let observation = observe_file(&file).map_err(busy)?;
+        if observation != before {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows source changed while opening",
+            ));
+        }
         Ok(Self { file, observation })
     }
 
@@ -57,15 +83,15 @@ impl WindowsFileSource {
                 "invalid piece range",
             ));
         }
-        if observe_file(&self.file).map_err(busy)? != self.observation {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Windows source changed before reading",
-            ));
-        }
         let mut bytes = vec![0; length];
         let mut read = 0;
         while read < length {
+            if observe_file(&self.file).map_err(busy)? != self.observation {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Windows source changed before reading",
+                ));
+            }
             match self
                 .file
                 .seek_read(&mut bytes[read..], offset + read as u64)
