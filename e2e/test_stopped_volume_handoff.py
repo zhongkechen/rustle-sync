@@ -9,8 +9,14 @@ from profiles import requires_version
 from sync_scenarios import wait_for, write
 
 
+def deployment_check(case):
+    case.deployment_check = True
+    return case
+
+
 class StoppedVolumeHandoffTests(DaemonTestCase):
-    @requires_version("v2", feature="recovery", deployment_check=True)
+    @deployment_check
+    @requires_version("v2", feature="recovery")
     def test_ab_stopped_volume_round_trip(self):
         initial = self.start_node("first-target")
         follower = self.start_node("independent-follower", command=self.peer_command)

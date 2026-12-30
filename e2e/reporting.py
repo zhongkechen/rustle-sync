@@ -17,6 +17,8 @@ class CaseReport:
 
     def add(self, test, feature, name, kind, case, *, peer_fixture=None):
         row = {"name": name, "feature": feature, "kind": kind, "result": "not-run"}
+        if kind == "workflow" and getattr(getattr(test, test._testMethodName), "deployment_check", False):
+            row["scope"] = "Stopped-volume target → alternate target → target; independent peer stays online"
         if kind == "catalog":
             for field in ("tier", "role", "share_format", "mode"):
                 value = getattr(case, field, None)

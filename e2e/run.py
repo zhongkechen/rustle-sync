@@ -31,7 +31,11 @@ def test_method(test):
     return getattr(test, test.id().rsplit(".", 1)[-1])
 
 
-def select_workflows(profile, *, deployment=False):
+def select_workflows(profile):
+    return _select_workflows(profile)
+
+
+def _select_workflows(profile, *, deployment=False):
     tier = "rustle" if profile == "all" else profile
     directory = str(Path(__file__).resolve().parent)
     tasks = []
@@ -74,15 +78,15 @@ class VerboseResult(unittest.TextTestResult):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--deployment-checks", action="store_true",
+                        help="Select stopped-volume deployment checks instead of the ordinary wire suite")
+    parser.add_argument("--alternate-target-command", metavar="PATH",
+                        help="Second implementation executable for a stopped-volume round trip")
     parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
     parser.add_argument("--jobs", type=int, default=1, metavar="N",
                         help="Run up to N cases in separate processes (default: 1, serial)")
-    parser.add_argument("--deployment-checks", action="store_true",
-                        help="Select stopped-volume deployment checks instead of the ordinary wire suite")
-    parser.add_argument("--alternate-target-command", metavar="PATH",
-                        help="Second implementation executable for a stopped-volume round trip")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
@@ -112,7 +116,7 @@ def main(argv=None):
     if args.alternate_target_command and not args.deployment_checks:
         parser.error("--alternate-target-command requires --deployment-checks")
     cases = () if args.deployment_checks else select_cases(args.profile)
-    workflows = (select_workflows(args.profile, deployment=True) if args.deployment_checks
+    workflows = (_select_workflows(args.profile, deployment=True) if args.deployment_checks
                  else select_workflows(args.profile))
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
     entries.extend((test_method(case).feature, case.id().rsplit(".", 1)[-1], "workflow", case)
@@ -165,6 +169,10 @@ def main(argv=None):
             parser.error(f"{role}: {error}")
         factory = AdapterSpec if role == "target" else PeerSpec
         specs.append((role, factory(adapter_class, options)))
+    args.jobs = min(args.jobs, len(entries))
+    if args.jobs > 1 and any(spec.adapter.required_lan_port is not None for role, spec in specs
+                             if role == "target" or needs_peer):
+        parser.error("adapters requiring a fixed LAN port must run with --jobs 1")
     if args.deployment_checks:
         if not args.alternate_target_command or not args.target_command:
             parser.error("deployment checks require two explicit target executables")
@@ -176,10 +184,6 @@ def main(argv=None):
             parser.error("deployment checks require distinct target executables")
         specs.append(("alternate_target", AdapterSpec(specs[0][1].adapter,
                                                        {"command": [str(alternate)]})))
-    args.jobs = min(args.jobs, len(entries))
-    if args.jobs > 1 and any(spec.adapter.required_lan_port is not None for role, spec in specs
-                             if role == "target" or needs_peer):
-        parser.error("adapters requiring a fixed LAN port must run with --jobs 1")
     if args.logs:
         args.logs.mkdir(parents=True, exist_ok=True)
 
@@ -191,18 +195,14 @@ def main(argv=None):
                                 quiet_time=quiet_time, logs=args.logs)
         else:
             test = case
+            if args.deployment_checks:
+                test.alternate_target_command = specs[2][1]
             test.cli_command = specs[0][1]
             test.peer_cli_command = None if fixture_peers[name] else specs[1][1]
             test.logs = args.logs
-            if args.deployment_checks:
-                test.alternate_target_command = specs[2][1]
         selected.addTest(test)
         if report is not None:
             report.add(test, feature, name, kind, case, peer_fixture=fixture_peers.get(name))
-            if args.deployment_checks:
-                report.cases[id(test)]["scope"] = (
-                    "Stopped-volume target → alternate target → target; independent peer stays online"
-                )
 
     try:
         if args.jobs > 1:
