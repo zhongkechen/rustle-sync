@@ -1,0 +1,58 @@
+name: Windows named-stream policy
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'python/rustle_sync/windows_stream_policy.py'
+      - 'python/tests/test_windows_stream_policy.py'
+      - 'rust/src/windows_stream_policy.rs'
+      - 'rust/src/windows-stream-policy.tsv'
+      - 'resources/test-vectors/windows-stream-policy.tsv'
+      - '.github/workflows/windows-stream-policy.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'python/rustle_sync/windows_stream_policy.py'
+      - 'python/tests/test_windows_stream_policy.py'
+      - 'rust/src/windows_stream_policy.rs'
+      - 'rust/src/windows-stream-policy.tsv'
+      - 'resources/test-vectors/windows-stream-policy.tsv'
+      - '.github/workflows/windows-stream-policy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-stream-policy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    name: Native Windows ADS policy
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Verify Windows x64 and run native Python ADS probe
+        run: |
+          python -c "import os, platform; assert os.name == 'nt' and platform.machine().upper() in ('AMD64','X86_64'); print(platform.platform())"
+          python -m unittest discover -s python/tests -p test_windows_stream_policy.py -v
+      - name: Compile and run the Rust policy and native ADS probe
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The checked-out Git symlink can be a text stub on Windows.
+          Remove-Item -LiteralPath rust/src/windows-stream-policy.tsv
+          Copy-Item resources/test-vectors/windows-stream-policy.tsv rust/src/windows-stream-policy.tsv
+          rustup run stable-x86_64-pc-windows-msvc rustc --edition 2024 --test rust/src/windows_stream_policy.rs -o "$env:RUNNER_TEMP\windows-stream-policy.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\windows-stream-policy.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
