@@ -12,8 +12,8 @@ from client_adapters import HTTP, LOOPBACK
 from sync_scenarios import wait_for
 
 
-def raw_request(port, method, path, *, headers=None, body=None):
-    conn = http.client.HTTPConnection(LOOPBACK, port, timeout=5)
+def raw_request(port, method, path, *, headers=None, body=None, timeout=5):
+    conn = http.client.HTTPConnection(LOOPBACK, port, timeout=timeout)
     try:
         conn.request(method, path, body=body, headers=headers or {})
         response = conn.getresponse()

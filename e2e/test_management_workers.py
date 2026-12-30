@@ -2,9 +2,10 @@
 
 """Normal concurrent HTTPS requests and management shutdown."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import base64
 import http.client
+import json
 import socket
 import ssl
 import subprocess
@@ -160,3 +161,68 @@ class ManagementWorkerTests(DaemonTestCase):
             for sock in held:
                 sock.close()
         self.assertEqual(self.status(node), 200)
+
+    @requires_version("v2", feature="diagnostics")
+    def test_diagnostics_events_wake_on_new_settings_and_quiet_timeout(self):
+        node = self.start_node("event-long-poll")
+        cursor = node.http("GET", "events")["next"]
+        route = "events?kind=management&q=settings"
+        timeout = 15
+
+        def poll():
+            # The usual adapter's three-second HTTP timeout is deliberately
+            # shorter than this server-side long poll.
+            started = time.monotonic()
+            status, _, body = raw_request(
+                node.http_port, "GET", f"/api/v2/{route}&after={cursor}&timeout={timeout}",
+                timeout=timeout + 5,
+            )
+            return status, json.loads(body), time.monotonic() - started
+
+        # Both implementations expose an eight-waiter bound. A ninth
+        # simultaneous request must receive HTTP 429 while the other eight
+        # are outstanding. This public observation establishes that the
+        # server has entered its event wait path before we change settings;
+        # merely submitting a future or sleeping cannot establish that.
+        with ThreadPoolExecutor(max_workers=9) as workers:
+            pending = set(workers.submit(poll) for _ in range(9))
+            done, pending = wait(pending, timeout=5, return_when=FIRST_COMPLETED)
+            self.assertEqual(len(done), 1, "Expected the waiter-capacity response")
+            status, _, _ = done.pop().result()
+            self.assertEqual(status, 429)
+            self.assertEqual(len(pending), 8)
+            self.assertFalse(any(future.done() for future in pending))
+
+            node.http("PATCH", "client/settings", {"dlrate": 1234})
+            # The event is new, matching and delivered before the configured
+            # timeout to every waiter in the already-admitted cohort.
+            batches = []
+            for future in pending:
+                status, payload, elapsed = future.result(timeout=5)
+                self.assertEqual(status, 200)
+                self.assertLess(elapsed, timeout)
+                batch = payload["data"]
+                self.assertEqual(len(batch["events"]), 1)
+                event, = batch["events"]
+                self.assertEqual(event["kind"], "management")
+                self.assertEqual(event["message"], "Client settings updated")
+                self.assertGreater(event["id"], cursor)
+                self.assertGreaterEqual(batch["next"], event["id"])
+                self.assertFalse(batch["truncated"])
+                self.assertFalse(batch["has_more"])
+                batches.append((event["id"], batch["next"]))
+
+        self.assertEqual(len(set(batches)), 1, "Waiters must see the same new event and cursor")
+        self.assertEqual(node.http("GET", "client/settings")["dlrate"], 1234)
+        next_cursor = batches[0][1]
+        follow_up = node.http("GET", f"{route}&after={next_cursor}")
+        self.assertEqual(follow_up["events"], [])
+        self.assertGreaterEqual(follow_up["next"], next_cursor)
+
+        started = time.monotonic()
+        quiet = node.http("GET", f"{route}&after={follow_up['next']}&timeout=1")
+        self.assertGreaterEqual(time.monotonic() - started, 1)
+        self.assertEqual(quiet["events"], [])
+        self.assertGreaterEqual(quiet["next"], follow_up["next"])
+        self.assertFalse(quiet["has_more"])
+        self.assertFalse(quiet["truncated"])
