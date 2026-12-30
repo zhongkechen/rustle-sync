@@ -313,7 +313,6 @@ class DashboardTests(DaemonTestCase):
             share = owner.control("share_create", path=str(source), force=True, **share_options,
                                   searchlan=False, searchdht=False, usetracker=False, relay=False)
             (source / "payload.txt").write_bytes(payload)
-            self.assertTrue(share["rosecret"].startswith(expected_key_prefix))
             cases.append({"name": name, "enabled": enabled, "path": str(destination),
                           "key": share["rosecret"], "host": f"{LOOPBACK}:{owner.peer_port}"})
 
@@ -326,6 +325,13 @@ class DashboardTests(DaemonTestCase):
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         folders = {folder["name"]: folder["id"] for folder in receiver.http("GET", "folders")["folders"]}
+        def check_imported_types():
+            for case in cases:
+                detail = receiver.http("GET", f"folders/{folders[case['name']]}")
+                self.assertEqual(detail["secrettype"], expected_key_prefix)
+                self.assertIs(detail["iswritable"], False)
+
+        check_imported_types()
         selective_file = receiver.share / "selective" / "payload.txt"
         full_file = receiver.share / "full" / "payload.txt"
 
@@ -339,6 +345,7 @@ class DashboardTests(DaemonTestCase):
         self.assertFalse(selective_file.exists())
         receiver.stop()
         receiver.start(10)
+        check_imported_types()
         for case in cases:
             detail = receiver.http("GET", f"folders/{folders[case['name']]}")
             self.assertIs(detail["selectivesync"], case["enabled"])
