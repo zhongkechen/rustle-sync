@@ -4,12 +4,17 @@
 from contextlib import ExitStack
 import errno
 import multiprocessing
+import os
+from pathlib import Path
 import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from client_adapters import allocate_lan_port, reserve_port, fixture_port_range
+from client_adapters import allocate_lan_port, reserve_port, fixture_port_range, port_lease_scope
 
 
 def endpoint(port=None):
@@ -65,6 +70,61 @@ class LanPortTests(TestCase):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             with socket.socket(socket.AF_INET, kind) as probe:
                 probe.bind(("127.0.0.1", port))
+
+    def test_independent_runner_cannot_reuse_port_during_restart_gap(self):
+        # Use two real independently launched interpreters with distinct
+        # runner temp directories. Force the same candidate order to
+        # reproduce the old bind-and-release race deterministically.
+        with ExitStack() as probes:
+            first = reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM)
+            second = reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM)
+
+        script = """
+from contextlib import ExitStack
+import socket
+import sys
+from unittest.mock import patch
+from client_adapters import port_lease_scope, reserve_port
+
+with port_lease_scope(), patch("client_adapters.random.sample",
+                              return_value=list(map(int, sys.argv[1:]))):
+    with ExitStack() as probes:
+        print(reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM))
+"""
+        with TemporaryDirectory() as other_tmp:
+            env = {**os.environ, "TMPDIR": other_tmp,
+                   "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+
+            def independent_allocation():
+                got = subprocess.run(
+                    [sys.executable, "-c", script, str(first), str(second)],
+                    env=env, check=True, capture_output=True, text=True, timeout=10,
+                )
+                return int(got.stdout.strip())
+
+            with port_lease_scope(), patch("client_adapters.random.sample", return_value=[first]):
+                with ExitStack() as probes:
+                    self.assertEqual(reserve_port(probes, "127.0.0.1", socket.AF_INET,
+                                                  socket.SOCK_STREAM), first)
+                # The original daemon can be stopped here: both real socket
+                # probes are gone, but the lease must still exclude a new suite.
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                    listener.bind(("127.0.0.1", first))
+                self.assertEqual(independent_allocation(), second)
+            self.assertEqual(independent_allocation(), first)
+
+    def test_port_lease_released_if_case_raises(self):
+        with ExitStack() as probes:
+            port = reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM)
+        with patch("client_adapters.random.sample", return_value=[port]):
+            with self.assertRaisesRegex(RuntimeError, "injected case error"):
+                with port_lease_scope(), ExitStack() as probes:
+                    self.assertEqual(reserve_port(probes, "127.0.0.1", socket.AF_INET,
+                                                  socket.SOCK_STREAM), port)
+                    raise RuntimeError("injected case error")
+            with port_lease_scope(), ExitStack() as probes:
+                self.assertEqual(reserve_port(probes, "127.0.0.1", socket.AF_INET,
+                                              socket.SOCK_STREAM), port)
 
     @patch("client_adapters.socket.socket")
     def test_fixed_ipv4(self, sock):
