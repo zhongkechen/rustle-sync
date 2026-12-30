@@ -185,16 +185,11 @@ class RequiredChecks(unittest.TestCase):
 
     def test_image_names(self):
         actions = WORKFLOWS.parent / "actions"
-        containers = WORKFLOWS.parents[1] / "packaging/containers"
         build = (actions / "build-container/action.yml").read_text()
         publish = (actions / "publish-container/action.yml").read_text()
-        smoke = (containers / "smoke.sh").read_text()
-        for impl in ("rust", "python"):
-            dockerfile = (containers / f"{impl}.Dockerfile").read_text()
-            self.assertIn(f'LABEL io.github.zhongkechen.rustle-sync.implementation="{impl}"', dockerfile)
         self.assertIn("name: image-${{ inputs.implementation }}-${{ inputs.arch }}", build)
+        self.assertIn('io.github.zhongkechen.rustle-sync.implementation', build)
         self.assertIn('bash packaging/containers/smoke.sh "$image" "$IMPLEMENTATION"', build)
-        self.assertIn('io.github.zhongkechen.rustle-sync.implementation', smoke)
         self.assertIn("pattern: image-${{ inputs.implementation }}-*", publish)
         self.assertIn("images/image-$IMPLEMENTATION-$arch/image.tar.gz", publish)
         self.assertEqual(publish.count('io.github.zhongkechen.rustle-sync.implementation'), 2)
