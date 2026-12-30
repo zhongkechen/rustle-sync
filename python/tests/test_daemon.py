@@ -247,7 +247,7 @@ class DaemonTests(unittest.TestCase):
         renamed = "moved/nested/renamed"
         self.eventually(lambda: renamed in indexed() and relative not in indexed())
 
-        (root / ".sync").mkdir()
+        self.assertTrue((root / ".sync" / "ID").is_file())
         rules = root / ".sync" / "IgnoreList"
         rules.write_bytes(b"/moved/**/renamed\n")
         self.eventually(lambda: renamed not in indexed())
@@ -308,23 +308,34 @@ class DaemonTests(unittest.TestCase):
         a.add_folder(str(source), key, searchlan=False)
         folder = b.add_folder(str(output), StandardKey(key.read_key), searchlan=False,
                               hosts=[f"127.0.0.1:{a.peer_port}"], override=True)
+        # Publish complete fixture versions atomically. Writing directly into
+        # a scanned directory can expose a legitimate transient zero-byte
+        # version before write_bytes() writes the intended payload.
+        def publish(path, content):
+            staging = self.root / "ignore-test-staging"
+            staging.write_bytes(content)
+            os.replace(staging, path)
+
         remote_tree = source / "a-tree"
         remote_tree.mkdir()
-        (remote_tree / "shared.txt").write_bytes(b"shared subtree")
-        (source / "protected.txt").write_bytes(b"initial contents")
+        publish(remote_tree / "shared.txt", b"shared subtree")
+        publish(source / "protected.txt", b"initial contents")
         protected = output / "protected.txt"
-        self.eventually(lambda: protected.is_file() and (b"protected.txt",) in folder.tree().entries)
-        self.eventually(lambda: (output / "a-tree" / "shared.txt").is_file())
+        self.eventually(lambda: protected.is_file() and protected.read_bytes() == b"initial contents"
+                        and (b"protected.txt",) in folder.tree().entries)
+        shared = output / "a-tree" / "shared.txt"
+        self.eventually(lambda: shared.is_file() and shared.read_bytes() == b"shared subtree")
         (output / ".sync").mkdir(exist_ok=True)
-        (output / ".sync" / "IgnoreList").write_bytes(b"protected.txt\n*.drop\n")
+        publish(output / ".sync" / "IgnoreList", b"protected.txt\n*.drop\n")
         self.eventually(lambda: (b"protected.txt",) not in folder.tree().entries)
         retained = output / "a-tree" / "local.drop"
-        retained.write_bytes(b"keep in the deleted remote directory")
+        publish(retained, b"keep in the deleted remote directory")
 
-        (source / "protected.txt").write_bytes(b"different remote version")
-        (source / "incoming.drop").write_bytes(b"should never be downloaded")
-        (source / "kept").write_bytes(b"ordinary update")
-        self.eventually(lambda: (output / "kept").is_file())
+        publish(source / "protected.txt", b"different remote version")
+        publish(source / "incoming.drop", b"should never be downloaded")
+        publish(source / "kept", b"ordinary update")
+        kept = output / "kept"
+        self.eventually(lambda: kept.is_file() and kept.read_bytes() == b"ordinary update")
         self.assertEqual(protected.read_bytes(), b"initial contents")
         self.assertFalse((output / "incoming.drop").exists())
 

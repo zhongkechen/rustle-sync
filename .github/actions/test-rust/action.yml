@@ -1,0 +1,28 @@
+name: Check Rust formatting and run Rust tests
+description: Check Rust formatting and run Rust tests
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      if: runner.environment == 'github-hosted'
+      with:
+        python-version: '3.13'
+    - name: Check source versions
+      shell: bash
+      run: python packaging/check_release_version.py
+    - name: Configure OpenSSL on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -d "$openssl_dir/lib" ]]; then
+          brew install openssl@3
+          openssl_dir="$(brew --prefix openssl@3)"
+        fi
+        printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+        printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
+    - name: Run Rust implementation tests
+      working-directory: rust
+      shell: bash
+      run: |
+        rustup run stable cargo fmt --check
+        rustup run stable cargo test --locked

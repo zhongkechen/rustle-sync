@@ -13,10 +13,12 @@ from tempfile import TemporaryDirectory
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .codec import decode, sha
-from .encrypted import crypt_piece_slice, decrypt_epart, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash
+from .encrypted import ciphertext_stream_path, crypt_piece_slice, decrypt_epart, decrypt_epieces, decrypt_manifest_main, decrypt_path, encrypted_meta_hash
 from .filesystem import link_destination, open_source, safe_path, safe_share_symlink, safe_symlink_target
 from .protocol import MAX_RECORD, StandardKey
+from .portable_recovery import is_portable, PortableReplica
 from .tree import is_sync_path
+from .streams import MAX_XATTR, write_xattr
 
 
 def _read_database(path):
@@ -45,9 +47,18 @@ def _rustle_entries(db, key, replica, public):
     folders = []
     for folder_id, raw in db.execute("SELECT id, config FROM folders"):
         config = json.loads(raw)
-        folder_key = StandardKey(config["key"])
-        if config.get("path") and folder_key.is_ciphertext_only and folder_key.share == key.share:
-            folders.append((folder_id, Path(config["path"]).resolve() == replica))
+        secret, directory = config.get("key"), config.get("path")
+        # Advanced shares have an empty key, not a StandardKey. Only F
+        # folders are recovery candidates; unrelated rows must not block
+        # restoring a matching replica. Match Rust's candidate selection.
+        if not isinstance(secret, str) or not secret.startswith("F") or not isinstance(directory, str) or not directory:
+            continue
+        try:
+            folder_key = StandardKey(secret)
+        except (UnicodeError, ValueError):
+            continue
+        if folder_key.share == key.share:
+            folders.append((folder_id, Path(directory).resolve() == replica))
     exact = [folder for folder, matches in folders if matches]
     choices = exact or [folder for folder, _ in folders]
     if len(choices) != 1:
@@ -172,9 +183,11 @@ def _reference_entries(db, db_path, key, replica, public):
             yield wire, logical, info
 
 
-def _plaintext(src, logical, info, enc_key):
+def _plaintext(src, logical, info, enc_key, *, source_size=None):
     size = logical.get(b"size", 0)
-    if type(size) is not int or size < 0 or os.fstat(src.fileno()).st_size != size:
+    if source_size is None:
+        source_size = os.fstat(src.fileno()).st_size
+    if type(size) is not int or size < 0 or source_size != size:
         raise ValueError("Ciphertext length does not match the manifest")
     if size:
         if not isinstance(info, dict) or encrypted_meta_hash(info) != logical[b"hash"]:
@@ -209,11 +222,12 @@ def _plaintext(src, logical, info, enc_key):
         raise ValueError("Encrypted file grew during recovery")
 
 
-def _export(entries, key, replica, stage):
+def _export(entries, key, replica, stage, *, source=None, restore_xattrs=True):
     count = 0
     skipped_attrs = 0
     directories = []
     links = []
+    attributes = []
     seen = set()
     for wire, logical, info in entries:
         safe_path(wire)
@@ -224,7 +238,14 @@ def _export(entries, key, replica, stage):
         target = stage.joinpath(*(os.fsdecode(part) for part in path))
         kind = logical[b"type"]
         if kind == 5:
-            skipped_attrs += 1
+            if restore_xattrs:
+                if len(path) < 2 or not 0 < logical.get(b"size", 0) <= MAX_XATTR:
+                    raise ValueError("Invalid encrypted stream entry")
+                # The parent may occur later in a database iteration. Verify and
+                # install its attributes only after all regular files exist.
+                attributes.append((wire, path, logical, info))
+            else:
+                skipped_attrs += 1
             continue
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if kind == 2:
@@ -238,14 +259,23 @@ def _export(entries, key, replica, stage):
                 raise ValueError("Decrypted symbolic link would point outside the restored directory")
             links.append((path, target, link))
         elif kind == 1:
-            with open_source(replica, wire) as src, target.open("xb") as dst:
+            with (open_source(replica, wire) if source is None else source(wire)) as src, target.open("xb") as dst:
                 os.fchmod(dst.fileno(), 0o600)
-                for chunk in _plaintext(src, logical, info, key.enc_key):
+                for chunk in _plaintext(src, logical, info, key.enc_key,
+                                        source_size=logical.get(b"size", 0) if source else None):
                     dst.write(chunk)
             _mtime(target, logical.get(b"mtime"))
             count += 1
         else:
             raise ValueError("Unsupported decrypted entry")
+    for wire, path, logical, info in attributes:
+        parent = stage.joinpath(*(os.fsdecode(part) for part in path[:-1]))
+        if not parent.is_file() or parent.is_symlink():
+            raise ValueError("Missing regular parent for restored extended attribute")
+        with open_source(replica, ciphertext_stream_path(wire)) as src:
+            value = b"".join(_plaintext(src, logical, info, key.enc_key))
+        if not write_xattr(parent, path[-1], value):
+            skipped_attrs += 1
     for _, target, link in links:
         target.symlink_to(os.fsdecode(link))
     for path, _, link in links:
@@ -273,9 +303,10 @@ def decrypt_replica(secret, database, encrypted_folder, output, *, public_key=No
         raise ValueError("Public signing key does not match the replica share key")
     public = key.public or public_key
     database = Path(database).resolve()
-    if database.is_dir():
-        database = (database / "rustle-sync.sqlite3").resolve()
     replica = Path(encrypted_folder).resolve(strict=True)
+    portable = is_portable(database, replica)
+    if database.is_dir() and not portable:
+        database = (database / "rustle-sync.sqlite3").resolve()
     output = Path(output)
     if output.is_symlink():
         raise ValueError("Output must not be a symbolic link")
@@ -284,19 +315,24 @@ def decrypt_replica(secret, database, encrypted_folder, output, *, public_key=No
         raise ValueError("Choose an output directory separate from the encrypted replica and database")
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError("Output directory must be new or empty")
-    with closing(_read_database(database)) as db:
-        if _has_table(db, "folders") and _has_table(db, "files"):
-            entries = _rustle_entries(db, key, replica, public)
-        elif _has_table(db, "meta"):
-            entries = _reference_entries(db, database, key, replica, public)
-        else:
-            raise ValueError("Unrecognized encrypted replica database")
+    def restore(entries, source=None, *, restore_xattrs=True):
         with TemporaryDirectory(prefix=".rustle-restore-", dir=output.parent) as scratch:
             stage = Path(scratch) / "data"
             stage.mkdir(mode=0o700)
             with closing(entries):
-                report = _export(entries, key, replica, stage)
+                report = _export(entries, key, replica, stage,
+                                 source=source, restore_xattrs=restore_xattrs)
             if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
                 raise ValueError("Output directory changed during recovery")
             stage.rename(output)
-    return report
+        return report
+
+    if portable:
+        recovery = PortableReplica(replica, key, public)
+        return restore(recovery.entries(), recovery.open, restore_xattrs=False)
+    with closing(_read_database(database)) as db:
+        if _has_table(db, "folders") and _has_table(db, "files"):
+            return restore(_rustle_entries(db, key, replica, public), restore_xattrs=True)
+        if _has_table(db, "meta"):
+            return restore(_reference_entries(db, database, key, replica, public), restore_xattrs=False)
+        raise ValueError("Unrecognized encrypted replica database")

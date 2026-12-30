@@ -2,7 +2,7 @@
 
 [English](rustle-sync-daemon.md) | 简体中文
 
-在 Linux 上，从仓库根目录运行 `python3 -m pip install ./python` 安装 Python 守护进程。原生构建步骤见 [Rust 守护进程指南](../rust/README.md)。为每个节点指定单独的状态目录。
+请先通过[安装渠道](installation.zh-CN.md)在 Linux 或 Apple Silicon macOS 上安装 Rustle Sync，或从仓库源码构建（Python 可运行 `python3 -m pip install ./python`；原生构建见 [Rust 守护进程指南](../rust/README.md)）。为每个节点指定单独的状态目录。
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
@@ -20,7 +20,16 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 ## 启动配置
 
-使用 `rustle-sync serve --config /path/to/config.json` 加载 JSON。以下路径为占位符，请换成你有权访问的目录：
+全部启动字段、类型、全新状态默认值及持久化设置请参见[配置参考](configuration-reference.zh-CN.md)。
+
+使用 `rustle-sync serve --config /path/to/config.json` 加载配置文件。启动配置文件支持 JSONC 注释（`//` 和 `/* ... */`）。如需生成带注释的配置模板，或在启动前校验配置并输出去掉注释的标准 JSON，可运行：
+
+```sh
+rustle-sync serve --dump-sample-config > config.json
+rustle-sync serve --config /path/to/config.json --print-config
+```
+
+以下路径为占位符，请换成你有权访问的目录：
 
 ```json
 {
@@ -36,6 +45,8 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 ```
 
 两种实现均在打开状态目录之前校验启动 JSON。标志使用 JSON 布尔值，端口及计数使用 JSON 整数，其余按文档使用字符串、对象或数组；可选字段应省略而非设置为 `null`。未知字段名（包括嵌套配置字段）、同时使用同一字段的两种别名及错误的字段类型都会被拒绝，并报告相应字段路径。合法的显式命令行选项仍优先于 JSON 设置。此校验仅针对启动配置，不涉及单独保存的共享状态或下载的 Hub 配置。
+
+排查连接或重复传输问题时，可为 `rustle-sync serve` 传入 `--verbose` 输出更详细的连接、同步协调和入站文件提议摘要日志。分享日志片段前请先移除真实密钥、密码和令牌。
 
 若需要非回环监听，须配置管理认证。可配置 `webui.login` 与密码，或为 REST 使用 `webui.api_key`；跨主机管理应使用 TLS 或受控隧道。不要将真实凭据提交到仓库。
 

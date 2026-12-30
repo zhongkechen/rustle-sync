@@ -37,6 +37,12 @@ impl AttributeStamp {
         }
     }
 
+    pub(super) fn rebase_device(&mut self, old: u64, new: u64) {
+        if self.dev == old {
+            self.dev = new;
+        }
+    }
+
     pub(super) fn value(self) -> Result<Value> {
         Ok(Value::List(vec![
             bytes(b"xattr"),
@@ -353,6 +359,100 @@ pub(crate) struct PendingAttribute {
 }
 
 impl Folder {
+    fn wants_ciphertext_stream(&self, entry: &Value, index: &Index) -> Result<bool> {
+        let wire = entry_path(entry, &self.key)?;
+        let main = entry.field("main")?;
+        if self.key.kind != b'F'
+            || !self.running()
+            || !self.visible_on_volume(&wire)
+            || (main.num("state")? == 1
+                && !(1..=MAX_XATTR as i64).contains(&main.number_or("size", 0)?))
+        {
+            return Ok(false);
+        }
+        if let Some(prior) = index.entries.get(&wire) {
+            if prior.entry.data("sig")? == entry.data("sig")? {
+                let actual = crate::crypto::ciphertext_stream_path(&wire);
+                let observed = super::open_share_file(&self.root, &actual)
+                    .and_then(|file| Ok(stamp(&file.metadata()?)))
+                    .ok();
+                return Ok(
+                    main.num("state")? == 1 && (prior.stamp.is_none() || prior.stamp != observed)
+                );
+            }
+            return newer(entry, &prior.entry, &self.key);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn begin_ciphertext_stream(&self, entry: &Value) -> Result<bool> {
+        self.wants_ciphertext_stream(entry, &self.index.lock().unwrap())
+    }
+
+    pub(crate) fn finish_ciphertext_stream(
+        &self,
+        entry: &Value,
+        payload: Option<(Vec<u8>, Value)>,
+    ) -> Result<()> {
+        let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
+        if !self.wants_ciphertext_stream(entry, &index)? {
+            return Ok(());
+        }
+        let wire = entry_path(entry, &self.key)?;
+        let actual = crate::crypto::ciphertext_stream_path(&wire);
+        let (name, parents) = actual.split_last().context("missing stream path")?;
+        let mut dir = OpenDirectory::root(&self.root)?;
+        let mut missing = false;
+        for part in parents {
+            match dir.child(part, payload.is_some()) {
+                Ok(child) => dir = child,
+                Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) => {
+                    missing = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let (stamp, info) = if let Some((ciphertext, info)) = payload {
+            ensure!(
+                !missing && entry.field("main")?.num("size")? == ciphertext.len() as i64,
+                "invalid ciphertext stream length"
+            );
+            if let Some(existing) = dir.status(name)? {
+                ensure!(
+                    existing.is_file(),
+                    "ciphertext stream is not a regular file"
+                );
+            }
+            dir.save(name, &ciphertext)?;
+            let file = dir.open_file(name)?;
+            (Some(stamp(&file.metadata()?)), Some(info))
+        } else {
+            if !missing {
+                if let Some(status) = dir.status(name)? {
+                    ensure!(status.is_file(), "ciphertext stream is not a regular file");
+                    dir.remove_file(name)?;
+                    dir.0.sync_all()?;
+                }
+            }
+            (None, None)
+        };
+        self.record_entries(
+            &mut index,
+            vec![(
+                wire,
+                Record {
+                    entry: entry.clone(),
+                    stamp,
+                    attribute_stamp: None,
+                    info,
+                },
+            )],
+            true,
+        )
+    }
+
     fn read_attribute_path(&self, path: &RelativePath) -> Result<Option<(File, Vec<u8>)>> {
         let (attr, parent) = path
             .split_last()
@@ -430,6 +530,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         let Some(current) = self.attribute_plan(&pending.entry, &index)? else {
             return Ok(());
         };

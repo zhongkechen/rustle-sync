@@ -2,7 +2,7 @@
 
 English | [简体中文](cli.zh-CN.md)
 
-On Linux with Python 3.13 or later, install from the repository root:
+The `cli`, `decrypt`, and `migrate` subcommands work identically in both the Rust and Python executables on Linux and Apple Silicon macOS. Install a released package or binary from [Quick Start](../../docs/installation.md), or install the Python package from a repository checkout with Python 3.13 or later:
 
 ```sh
 python3 -m pip install ./python
@@ -63,8 +63,12 @@ The destination's parent must exist, and the destination must be new or empty.
 The command reads only local state, does not modify the replica, and only
 publishes the output directory after recovery succeeds. It restores live
 files and directories, including empty files, and relative symlinks that stay
-inside the output. It does not restore deleted versions, incomplete files or
-extended attributes. An F key alone cannot decrypt.
+inside the output. It does not restore deleted versions or incomplete files.
+Database-backed recovery from a Rustle Sync v1 SQLite database also restores
+supported extended attributes on filesystems that support them (reporting any
+skipped attributes when the destination filesystem does not); split-format
+database recovery and portable `.sync/Recovery` recovery skip extended
+attributes. An F key alone cannot decrypt.
 
 Recovery verifies each split index entry's Ed25519 manifest signature. A D key supplies
 the signing public key. For an E key with a split database, pass
@@ -72,6 +76,35 @@ the signing public key. For an E key with a split database, pass
 key as 64 hexadecimal characters. It must match the E key's share identity. A v1 database
 can still supply its stored public key. Unsigned split indexes cannot be restored. A valid
 signature does not establish that the snapshot is complete or current.
+
+### Portable F recovery without daemon state
+
+Both implementations publish committed F-replica ciphertext and signed
+wire entries to `.sync/Recovery/` during a completed local scan. Before stopping
+a replica, allow a full rescan after synchronization and check that
+`.sync/Recovery/CURRENT` selects the intended generation. A failed publication
+does not replace the previous selection. Copy the complete
+`.sync/Recovery/` directory to a trusted device, preserving its location inside
+the replica directory. No daemon database, local volume unlock credential or
+mutable ciphertext files are needed:
+
+```sh
+rustle-sync decrypt --key-file ./recovery-key ./ciphertext/.sync/Recovery ./ciphertext ./recovered
+```
+
+A D or E key is required; the stored verification key must match that share.
+The command checks signatures, signed ciphertext piece hashes, local block
+digests and restored plaintext hashes. It refuses invalid selectors,
+signatures, missing blocks and corrupt data without publishing partial output.
+Portable recovery skips extended attributes; if you need them, retain the
+Rustle Sync state database and use database-backed recovery above.
+F authenticates individual signed entries, not their global inventory;
+an untrusted copy may omit records or replay older signed records or
+generations. Keep separate trusted backups of recovery generations.
+The index is bounded to 16 MiB and the bencode node limit. An incomplete
+replica or failed publication retains the previous generation, if any.
+At least one signed entry is required. Immutable blocks are retained without
+automatic garbage collection, so reserve disk space for history.
 
 ## Migrate a stopped client's state
 

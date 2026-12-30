@@ -2,7 +2,7 @@
 
 English | [简体中文](rustle-sync-daemon.zh-CN.md)
 
-On Linux, install the Python daemon with `python3 -m pip install ./python` from the repository root. For a native build, see the [Rust daemon guide](../rust/README.md). Give each node its own state directory.
+Install Rustle Sync on Linux or Apple Silicon macOS using one of the [installation channels](installation.md), or build from a checkout (`python3 -m pip install ./python` for Python; see the [Rust daemon guide](../rust/README.md) for a native build). Give each node its own state directory.
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
@@ -20,7 +20,16 @@ For long-running service deployment, the archive includes a [reference unit](../
 
 ## Startup configuration
 
-Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration. Replace the placeholder paths with directories you have permission to use:
+See the [configuration reference](configuration-reference.md) for all startup fields, types, fresh-state defaults, and persisted settings.
+
+Use `rustle-sync serve --config /path/to/config.json` to load a configuration file. Startup configuration files support JSONC comments (`//` and `/* ... */`). To generate a commented template or validate a file and print normalized standard JSON (with comments stripped), run:
+
+```sh
+rustle-sync serve --dump-sample-config > config.json
+rustle-sync serve --config /path/to/config.json --print-config
+```
+
+Replace the placeholder paths with directories you have permission to use:
 
 ```json
 {
@@ -36,6 +45,8 @@ Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration
 ```
 
 Both implementations validate the startup JSON before opening the state directory. Use JSON booleans for flags, JSON integers for ports and counts, and the documented string, object or array types; omit optional fields instead of setting them to `null`. Unknown field names (including nested configuration fields), duplicate alias spellings and invalid field types are rejected with the offending field path. A valid explicit command-line option still takes precedence over its JSON setting. This validation applies to the startup configuration, not the separately stored share state or downloaded Hub configuration.
+
+Pass `--verbose` to `rustle-sync serve` when troubleshooting to emit additional connection, reconcile, and incoming file-offer summaries in daemon logs. Keep real share keys, passwords, and tokens out of shared log excerpts.
 
 Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
 

@@ -2,9 +2,10 @@
 
 [English](README.md) | 简体中文
 
-项目计划采用 `zhongkechen/homebrew-tap`（#93、#94），本仓库不直接发布该
-tap。仅接受已发布的 **稳定版** `vX.Y.Z`；Alpha、Beta、RC 仍使用
-[README 中的直接安装渠道](../../README.zh-CN.md#安装)。项目 tap 接受现有的 ad-hoc 签名应用，
+[项目 tap](https://github.com/zhongkechen/homebrew-tap) 自 `v0.6.0` 起分发已验证的稳定版
+（相关验收跟踪见 #93、#94）。仅接受已发布的 **稳定版** `vX.Y.Z`。
+Alpha、Beta、RC 仍使用
+[安装指南中的直接安装渠道](../../docs/installation.zh-CN.md)。项目 tap 接受现有的 ad-hoc 签名应用，
 Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包的发布前提。
 本 tap 不是 Homebrew 官方 cask 仓库。不得关闭 Gatekeeper、自动移除隔离属性
 或使用未校验的 DMG。ad-hoc 签名只提供完整性校验，不能证明开发者身份。
@@ -19,8 +20,7 @@ Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包
 
 ## 准备与提出更新
 
-稳定版的 macOS 发布工作流附加最终 DMG 与校验文件后，
-[Homebrew 工作流](../../.github/workflows/homebrew.yml) 生成只读更新产物。它会拒绝
+[Release 工作流](../../.github/workflows/release.yml) 为稳定版附加最终 DMG 与校验文件后，生成并验证更新产物，待双平台检查全部通过后自动提交 tap 更新 PR。它会拒绝
 预发布、缺失或不完整下载、SHA-256 不匹配、源码与标签或锁文件版本不一致、
 资源缺失、应用代码签名无效或测试失败的情况。源码 SHA-256 独立计算自
 固定版本标签的 GitHub 源码压缩包，不使用 DMG 的摘要；已固定标签的源码压缩包
@@ -28,21 +28,35 @@ Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包
 Developer ID）、应用标识、版本、架构、最低系统版本和内置 CLI 版本；macOS 和 Linux
 执行样式检查、在线审计及 formula 构建和测试。Cask 审计只排除官方 tap 的
 Gatekeeper 签名审计（`--except=signing`），仍强制校验应用代码签名。
-macOS 任务同时安装两个软件包，校验安装后的应用代码签名及独立 CLI，
-再卸载 cask 检查独立 CLI；不会启动带隔离属性的应用代码或修改 Gatekeeper 设置。
-所有检查期间不修改 tap。
 
-创建并初始化公开 tap 后，在本仓库配置 `homebrew-tap` environment（建议要求
-维护者审批），设置只允许该 tap 的 contents 与 pull-request 写入权限的
-细粒度 `HOMEBREW_TAP_TOKEN` secret。不应设置可访问无关仓库的令牌。发布
-触发的工作流不会使用该 secret。
+稳定版发布的 macOS 验证使用安装了 Homebrew 和 GitHub CLI 的隔离自建 Apple Silicon Mac，
+Linux 验证和提交 tap PR 使用 GitHub 托管 Ubuntu 机器。
+发布 Mac 上不能有已安装的 Rustle Sync、服务文件、配置、数据或现有的
+`rustle-ci/packaging` tap。任务在安装前锁定 Homebrew 前缀，结束后清理测试环境。
+若任务中断或清理失败，复用该机器前请检查安装状态和 `$(brew --prefix)/var/.rustle-sync-release` 锁文件。
 
-需要提出更新时，维护者从 `master` 手动运行 **Prepare stable Homebrew tap update**，
-填入已发布的稳定版本标签并选择 `propose=true`。工作流重新验证，随后在已有 tap
-中提出以版本命名的分支 PR，拒绝降级、无法识别的版本以及对相同已固定版本
-的修改。不会自动创建 tap、强推或合并 PR。若分支已推送但创建 PR 失败，
-请先检查该分支。无 tap 凭据时，等待两个平台的任务均通过，下载验证后的产物，
-以普通 tap PR 提交两份定义。
+首次安装后检查状态目录
+和默认配置，再使用需要认证的回环接口和关闭发现功能的临时共享。若有可用的
+launchd 或 systemd 用户服务管理器，则确认安装不会自动注册服务，启动后
+验证重启会更换进程 PID，停止后验证服务已注销且监听端口已关闭。若无可用的
+用户服务管理器，任务会发出警告并直接运行已安装的守护进程，此时仍需人工
+验证 `brew services`。
+
+两种情况下都会卸载并重新编译安装 formula，检查命令行程序版本、设备身份、
+修改过的配置、共享注册和文件内容。macOS 在此期间保留 cask，安装和重装
+cask 时都验证应用签名、版本及两个可执行文件，每次卸载后都检查独立 CLI。
+工作流不会启动带隔离属性的应用代码或修改 Gatekeeper 设置。macOS 和 Linux 验证期间均不修改 tap。
+
+在本仓库中配置 `homebrew-tap` 环境（如希望开 PR 前再做人工确认，可为该环境设置审批人）。
+细粒度密钥 `HOMEBREW_TAP_TOKEN` 应仅授权该 tap 的 Contents 和 Pull requests 读写权限，
+仅在双平台验证均通过后由 [Release 工作流](../../.github/workflows/release.yml) 中的 Ubuntu
+`homebrew-propose` 任务使用。
+
+`homebrew-propose` 运行时，会在已有 tap 中提出以版本命名的分支 PR，拒绝降级、无法识别的版本
+以及对相同已固定版本的修改。不会自动创建 tap、强推或合并 PR。如因临时故障中断，
+可在 Release 工作流中重跑失败任务；若分支已推送但创建 PR 失败，请先检查该分支。
+无 tap 凭据时，或已打标签后需临时补修模板而不想发布新版本时，可下载验证后的产物
+或按下方本地命令校验后，以普通 tap PR 提交两份定义。
 
 本地验证已下载文件（输出目录必须不存在）：
 
@@ -61,7 +75,7 @@ macOS。请将示例替换为已发布的实际稳定版本。
 
 ## 真实平台剩余验收
 
-tap 已创建且符合条件的稳定版发布后，使用新账号和临时状态数据进行测试，
+tap 收录符合条件的稳定版后，使用新账号和临时状态数据进行测试，
 macOS 保持正常安全保护：
 
 - 执行 `brew style` 与 `brew audit --cask --online --except=signing`，在 Apple Silicon
@@ -80,5 +94,5 @@ macOS 保持正常安全保护：
   [formula](https://docs.brew.sh/Formula-Cookbook)、
   [cask](https://docs.brew.sh/Cask-Cookbook) 规则维护独立审查的 tap。
 
-完成 #93、#94 仍须通过这些真实平台及发布生命周期验收，不得将当前预发布版
+完成 #93、#94 仍须通过这些真实平台及发布生命周期验收，不得将任何预发布版
 当作稳定包发布。

@@ -1,0 +1,80 @@
+name: Test Rust and mixed peer pairs
+description: Test Rust and mixed peer pairs
+inputs:
+  target:
+    description: Target implementation
+    required: true
+  peer:
+    description: Peer implementation
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      if: runner.environment == 'github-hosted'
+      with:
+        python-version: '3.13'
+    - name: Check source versions
+      shell: bash
+      run: python packaging/check_release_version.py
+    - name: Configure OpenSSL on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -d "$openssl_dir/lib" ]]; then
+          brew install openssl@3
+          openssl_dir="$(brew --prefix openssl@3)"
+        fi
+        printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+        printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
+    - name: Build Rust CLI
+      working-directory: rust
+      shell: bash
+      run: rustup run stable cargo build --locked
+    - name: Install Python and run the E2E feature matrix cell
+      shell: bash
+      env:
+        TARGET_IMPL: ${{ inputs.target }}
+        PEER_IMPL: ${{ inputs.peer }}
+      run: |
+        python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
+        python -m venv "$RUNNER_TEMP/rustle-peer"
+        "$RUNNER_TEMP/rustle-peer/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+        node --version
+        browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
+        if [[ -z "$browser" ]]; then
+          echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
+          exit 1
+        fi
+        "$browser" --version
+        py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+        rs="$PWD/rust/target/debug/rustle-sync"
+        target="$rs"
+        peer="$rs"
+        if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
+        if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
+        adapter=rustle_adapter:RustleAdapter
+        "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --jobs 2 --verbose --profile all \
+          --target-adapter "$adapter" --peer-adapter "$adapter" \
+          --target-command "$target" --peer-command "$peer" \
+          --report-json "$RUNNER_TEMP/e2e-results.json"
+
+    - name: Native Linux filesystem identity (ext4, XFS, Btrfs)
+      if: runner.os == 'Linux' && inputs.target != inputs.peer
+      shell: bash
+      env:
+        TARGET_IMPL: ${{ inputs.target }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends xfsprogs btrfs-progs e2fsprogs
+        py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+        rs="$PWD/rust/target/debug/rustle-sync"
+        target="$rs"
+        peer="$py"
+        if [[ "$TARGET_IMPL" == python ]]; then target="$py"; peer="$rs"; fi
+        bash e2e/linux_root_identity.sh "$RUNNER_TEMP/rustle-peer/bin/python" "$target" "$peer"
+
+    - name: Add E2E case results to job summary
+      if: ${{ always() }}
+      shell: bash
+      run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"

@@ -3,22 +3,26 @@ name: "CodeQL Advanced"
 on:
   push:
     branches: [ "master" ]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'Package.swift'
+    paths:
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '**/*.py'
+      - '**/*.pyi'
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '**/pyproject.toml'
+      - '**/*.swift'
+      - '**/*.js'
+      - '**/*.mjs'
+      - '**/*.cjs'
+      - '**/*.jsx'
+      - '**/*.ts'
+      - '**/*.tsx'
+      - '**/*.html'
+  # CodeQL is a required PR check. Keep all five analysis categories.
   pull_request:
     branches: [ "master" ]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'Package.swift'
   schedule:
     - cron: '42 6 * * 1'
   workflow_dispatch:
@@ -31,9 +35,42 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  select-swift-runner:
+    name: Select Swift runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      labels: ${{ steps.route.outputs.labels || '"macos-15"' }}
+    env:
+      ALLOW_SELF_HOSTED: >-
+        ${{ github.actor == github.repository_owner &&
+            ((github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.login == github.repository_owner) ||
+             ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+               github.event_name == 'schedule') && github.ref == 'refs/heads/master')) &&
+            vars.MACOS_RUNNER_MODE != 'hosted' }}
+    steps:
+      # Only the selector needs the inventory credential. Use the trusted base
+      # revision for routing, then analyze the PR merge commit in the matrix.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.ALLOW_SELF_HOSTED == 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - id: route
+        if: env.ALLOW_SELF_HOSTED == 'true'
+        env:
+          MACOS_RUNNER_MODE: ${{ vars.MACOS_RUNNER_MODE || 'auto' }}
+          MACOS_RUNNER_LABEL: ${{ vars.MACOS_RUNNER_LABEL }}
+          MACOS_RUNNER_READ_TOKEN: ${{ (vars.MACOS_RUNNER_MODE || 'auto') == 'auto' && secrets.MACOS_RUNNER_READ_TOKEN || '' }}
+        run: python3 .github/ci/macos_runner.py
+
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ubuntu-latest
+    needs: select-swift-runner
+    runs-on: ${{ matrix.language == 'swift' && fromJSON(needs.select-swift-runner.outputs.labels) || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       security-events: write
@@ -52,11 +89,37 @@ jobs:
           build-mode: none
         - language: rust
           build-mode: none
+        - language: swift
+          build-mode: autobuild
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+
+    - name: Select supported Xcode for Swift CodeQL
+      if: matrix.language == 'swift'
+      shell: bash
+      run: |
+        # The standalone command line tools may point to SDK 27 even
+        # when a compatible Xcode is installed. Select it only for this job.
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+        else
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+        fi
+        test -d "$DEVELOPER_DIR"
+        sw_vers
+        xcodebuild -version
+        xcrun swift --version
+        sdk=$(xcrun --sdk macosx --show-sdk-version)
+        echo "macOS SDK $sdk"
+        if (( ${sdk%%.*} >= 27 )); then
+          echo "::error::Swift CodeQL tracing requires a compatible Xcode 26 toolchain."
+          exit 1
+        fi
+        arch -x86_64 xcrun swift --version
+        printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
     - name: Initialize CodeQL
       uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

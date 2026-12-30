@@ -20,9 +20,9 @@ brew install openssl@3
 bash packaging/macos/build-dmg.sh
 ```
 
-The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [Quick Start](../README.md#installation).
+The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [installation guide](installation.md).
 
-Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
+Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds under [`packaging/containers/`](../packaging/containers/) copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
 | Area | Source |
 | --- | --- |
@@ -102,6 +102,17 @@ still manages the real target daemon and observes its files and public API.
 The selective availability probe also uses the configured assisting peer.
 Install `./python` for these protocol fixtures even when testing the Rust target.
 Fixture failures fail the selected case and are not filtered.
+
+The offline split-index recovery cases also use an isolated Python subprocess
+to generate a synthetic signed D/E/F replica and key files. They run
+`decrypt` with the selected target CLI, never initialize a network peer,
+and check successful recovery, key and corruption rejection, and unchanged
+inputs. Select them with `--profile v2 --feature encrypted-replicas --case '*split_index*'`
+and inspect the ordinary JSON report or CI Summary. They test an index format
+contract, not interoperability with a running Resilio client or an actual
+Resilio snapshot.
+
+The changing-snapshot CLI fixture intentionally switches from the advertised signed root to a freshly scanned signed tree while a list is in progress, covering both a new file and a deletion tombstone. The client must reject the inconsistent snapshot with no stdout; only the read-only list readiness poll can request a fresh, fully verified listing within its existing deadline. Signature failures, partial stdout and persistent inconsistency still fail; non-polling operations and failed writes are never retried. This fixture tests the client and harness, not a third-party peer.
 
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
@@ -246,7 +257,16 @@ python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$ada
 python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
-Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+Add `--jobs 2` to run up to two cases concurrently, as Linux and macOS CI do
+inside each existing E2E job. The default is `--jobs 1` (serial). Each worker
+starts a fresh Python interpreter, enters its adapter contexts once and takes
+the next case when free. Workers coordinate dynamic port allocation in an explicit listener range outside
+the usual ephemeral client ports and probe both TCP and UDP. Use
+`--jobs 1` for adapters requiring a fixed LAN port or other exclusive resources.
+The parent writes one report in `--list` order. A worker crash, missing result,
+skip or failure makes the command fail.
+
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Parallel traces include a worker name. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
 
 Use `--report-json /path/to/results.json` to record selected case names, features, elapsed times and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
 The **Summary** tab of each Python or Rust CI run shows this table for each E2E job, including failed or unrun cases when a report is available.
@@ -343,7 +363,10 @@ payloads, a truncated stream and trailing data.
 A separate `state_notify` can arrive before the merge stream's `id`.
 It grants no access. Check `peer` and `share` against the tunnel even when
 an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
-and write grants. Standard shares still require the public key.
+and write grants. Standard shares require a verified writer public key.
+A new reader may omit `pk` on its first request. Accept this only when the
+local key matches the share. Keep the tunnel identity and manifest signature
+checks in both directions.
 
 Members advertising `tunnel_revocation=1` can receive a tunnel rejection
 inside TLS. For other members the owner signals revocation during client
@@ -632,20 +655,27 @@ release's output.
 
 ## Release versions and publishing
 
-Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `pypi.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
+Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `release.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
 
 Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.2` maps to `0.5.0-alpha.2` and `0.5.0a2`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
 
-The shared release gate checks all three source versions, the tag/ref and the GitHub prerelease flag and runs the existing Python and Rust CI workflows on the exact release commit, including Rust formatting and mixed-implementation E2E tests. Release workflows select the test platform explicitly:
+The [Release workflow](../.github/workflows/release.yml) checks all three source versions, the tag/ref and the GitHub prerelease flag once. Its Linux and macOS jobs run the same test actions as CI on the release commit, including Rust formatting and mixed-implementation E2E tests.
 
 | Distribution | Required release checks |
 | --- | --- |
-| Standalone Linux binaries | Linux Rust CI, native packaging and smoke tests on x86_64 and ARM64 |
+| Standalone Linux binaries | Linux Python and Rust CI, native packaging and smoke tests on x86_64 and ARM64 |
 | PyPI and crates.io | Linux Python and Rust CI, plus distribution checks or the crate dry-run |
 | GHCR Python and Rust images | Linux Python and Rust CI, plus native image smoke tests on amd64 and arm64 |
 | macOS Apple Silicon DMG | macOS Python implementation tests and both mixed Rust/Python E2E cells (including Rust tests), plus DMG build and verification |
+| Homebrew tap (stable releases only) | Offline Homebrew checks, macOS cask/formula/service verification on self-hosted Apple Silicon and Linux formula verification, followed by an automated tap update PR in the `homebrew-tap` environment |
 
-Regular push and PR CI still run the complete Linux and macOS matrices. A failed check blocks publishing only for channels that depend on it; a macOS runner delay or test failure does not block Linux distributions or package registries. A release is not rolled back if another distribution job fails after a successful publication. Reusable release workflows operate on the tagged source; changes on master do not retroactively replace the workflows for an existing tag.
+Configure the `master` ruleset to require **Rust CI Gate**, **Python CI Gate**, **macOS CI Gate** and **Packaging CI Gate**. Add a new gate after its first successful run so PRs that do not yet report it are not left waiting, and remove the retired **Homebrew CI Gate** once **Packaging CI Gate** is active. Enforce CodeQL separately through **Require code scanning results**, with thresholds of Error for regular alerts and High or higher for security alerts.
+
+[Packaging CI](../.github/workflows/packaging-ci.yml) handles PR checks, path-filtered `master` push checks (including publishing the rolling `master` Python and Rust GHCR images), and manual read-only dry runs for all six packaging jobs (standalone Linux archives, Python and Rust container images, PyPI builds, crates.io dry runs and offline Homebrew checks). Linux archives and container images are tested on both architectures. PRs and manual runs never publish packages or images; only the `master` push container publish jobs receive `packages: write`.
+
+The four gates check individual results against the [full diff](../.github/ci/required.py). Selected jobs must succeed and all others must be skipped. A Python test change alone runs Python unit tests and macOS verification, skipping Linux E2E, DMG and image builds. A Homebrew formula template change selects offline tests in Packaging CI. Editing the DMG verifier also selects the native fixture in macOS CI. Mixed changes select the union. Run `python3 -m unittest discover -s .github/ci` to check selection and dependencies.
+
+Push workflows keep their path filters. Release checks run independently of PR selection. A failed check blocks publishing only for channels that depend on it; a macOS runner delay or test failure does not block Linux distributions or package registries. A release is not rolled back if another distribution job fails after a successful publication. The release runs on the tagged source. Changes on master do not retroactively replace the workflows for an existing tag.
 
 | Channel | Stable release | Prerelease |
 | --- | --- | --- |
@@ -653,17 +683,36 @@ Regular push and PR CI still run the complete Linux and macOS matrices. A failed
 | crates.io | Publishes crate | Publishes prerelease crate (opt in to the prerelease version) |
 | GHCR | Publishes SemVer-tagged Python and Rust images | Publishes SemVer-tagged Python and Rust images |
 | GitHub Release | Attaches verified Linux binaries and Apple Silicon DMG with checksums | Attaches verified Linux binaries and Apple Silicon DMG with checksums |
+| Homebrew tap | Verifies cask/formula on macOS and Linux, then proposes a tap update PR via the `homebrew-tap` environment | Skipped |
 
-Rust on Linux remains the alpha deployment focus; prerelease packages do not imply stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
+Experimental features and prerelease packages do not establish stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
 
 Before a release, verify the proposed event locally without creating a tag or uploading:
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.5.0-alpha.2 --ref refs/tags/v0.5.0-alpha.2 --prerelease true
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
-For package dry-runs, choose the intended branch in **Actions → PyPI → Run workflow** (Linux release CI, package build, strict Twine check, no upload), and **Actions → Publish to crates.io → Run workflow** (Linux release CI and `cargo publish --locked --registry crates-io --dry-run` only). Neither workflow publishes on manual dispatch; ordinary pushes do not publish packages. Pull requests changing release workflows or version metadata also run package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Existing PyPI Trusted Publisher and crates.io token configuration remain unchanged. Container dispatch on master is not a package dry-run: it still publishes the master image.
+For read-only package dry-runs or downloadable Linux build artifacts, choose the intended branch in **Actions → Packaging CI → Run workflow** (builds and checks standalone Linux archives, container images without pushing, Python distributions with strict Twine checks, `cargo publish --locked --registry crates-io --dry-run` and offline Homebrew tests; never publishes). Ordinary pushes do not publish PyPI or crates.io packages; `master` pushes touching container inputs publish the rolling `master` GHCR images. Pull requests changing release workflows or version metadata also run the selected package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Check that the PyPI Trusted Publisher matches the publishing workflow, `release.yml`.
+
+## macOS runner routing
+
+The native macOS E2E job can run on an isolated Apple Silicon self-hosted runner while the independent DMG build continues on GitHub-hosted macOS in auto mode. Explicit self-hosted mode also routes owner-initiated CI DMG builds to the isolated runner; the E2E and DMG jobs may queue on the same machine. For Homebrew-only PRs, [macOS CI](../.github/workflows/macos-ci.yml) runs only the native DMG fixture test and can use the same self-hosted runner; when macOS E2E is also selected, auto mode keeps the fixture hosted to prioritize E2E, while explicit self-hosted mode queues the fixture there as well.
+
+For published releases, macOS compatibility checks, DMG builds and stable Homebrew validation require `self-hosted`, `macOS`, `ARM64` and the optional `MACOS_RUNNER_LABEL`. These jobs queue until a matching Mac is free, regardless of the regular CI setting `MACOS_RUNNER_MODE`. Only Ubuntu jobs get write access for attaching the DMG or proposing the Homebrew tap update PR. Install GitHub CLI on the isolated Mac and keep it clean for [Homebrew validation](../packaging/homebrew/README.md).
+
+CodeQL scans all five languages on every pull request. Actions, JavaScript/TypeScript, Python and Rust run on hosted Ubuntu. Swift uses `autobuild` and follows the macOS runner mode below for owner-initiated pushes, manual runs and scheduled scans on `master`, and for same-repository PRs opened and triggered by the owner. Other scans use GitHub-hosted `macos-15` with Xcode 26.3.
+
+On each eligible self-hosted Mac, install Rosetta 2 and a compatible Xcode 26 at `/Applications/Xcode.app`. Swift CodeQL sets `DEVELOPER_DIR` for the job only, so other jobs can keep using newer standalone command line tools. The pinned CodeQL version cannot trace builds on macOS 27 or with SDK 27 or Swift 6.4. Check the selected SDK and Intel compatibility in the toolchain step if extraction fails.
+
+Self-hosted CI reuses an available Rust stable toolchain with rustfmt. If rustup is missing, it uses the existing Homebrew rustup keg or installs that formula; it installs stable and rustfmt when needed. The workflow selects the toolchain explicitly without unlinking standalone Homebrew Rust or changing the user's default channel. Native arm64 is required for both tests and packaging.
+
+The default routing mode for ordinary CI is `auto`. For automatic selection, create a fine-grained token limited to this repository with **Administration: Read-only** and save it as the repository Actions secret `MACOS_RUNNER_READ_TOKEN`. The Ubuntu selector uses it solely to list runners; it is never passed to the Mac. With no credential, an unavailable inventory, an offline/busy runner or no matching Apple Silicon runner, the selector uses `macos-15`. An idle self-hosted runner must have the default `self-hosted`, `macOS` and `ARM64` labels. Optionally set the repository variable `MACOS_RUNNER_LABEL` to an additional label such as `rustle-macos`. Set `MACOS_RUNNER_MODE=hosted` to disable self-hosted routing or `MACOS_RUNNER_MODE=self-hosted` to select the isolated Mac explicitly without an inventory credential (this mode may queue while it is unavailable). Auto selection is a snapshot, not a reservation: another workflow can claim the runner before a job starts. Re-run with hosted mode if needed; a cancelled or failed test never counts as successful.
+
+Use only a disposable or isolated Mac/VM without personal data, persistent credentials, access to sensitive networks or signing keys; public repository workflows may be able to target registered self-hosted runners. The owner/same-repository/event checks in the selector are defense in depth, not an isolation boundary for untrusted workflow changes. GitHub [recommends using self-hosted runners only on private repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners). External fork PRs take the GitHub-hosted route in the checked-in workflow. Install Xcode Command Line Tools, Homebrew with OpenSSL 3, stable Rust and rustfmt, Python 3.13 (`brew install python@3.13`), Node and Chrome or Chromium. The self-hosted E2E job uses Python 3.13 from the runner user's PATH or Homebrew, installing the Homebrew formula if missing. It adds the standard Apple Silicon Homebrew and rustup paths for launchd services and creates a job-local virtual environment. Only GitHub-hosted machines run `actions/setup-python`; do not create or change permissions on `/Users/runner` on your Mac. Ensure the runner user can write its temporary directory and uses disposable test data. Only GitHub-hosted macOS E2E and DMG jobs use the remote Rust cache action. Self-hosted jobs reuse the persistent local Cargo registry and omit remote restore/save to avoid post-job cache timeouts; compilation, tests and artifact validation remain required.
+
+For physical cross-host interoperability, an installed DMG and minimum supported macOS acceptance, use the [manual macOS / Linux checklist](macos-linux-acceptance.md). Same-host CI does not replace those results.
 
 [Back to the documentation index](../README.md#more-documentation)

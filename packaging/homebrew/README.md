@@ -2,10 +2,10 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The project tap is planned at `zhongkechen/homebrew-tap` (issues #93 and
-#94). It is not published by this repository. Only a **published stable**
-`vX.Y.Z` release is eligible; alpha, beta and RC builds remain available via
-the direct channels in the [README](../../README.md#installation). The project
+The [project tap](https://github.com/zhongkechen/homebrew-tap) publishes verified
+stable releases starting with `v0.6.0` (tracked in #93 and #94). Only a
+**published stable** `vX.Y.Z` release is eligible; alpha, beta and RC builds
+remain available via the direct channels in the [installation guide](../../docs/installation.md). The project
 tap accepts the existing ad-hoc signed app; Developer ID signing and Apple
 notarization (#85) are optional, not prerequisites for either package.
 This is not the official Homebrew cask tap. Do not disable Gatekeeper, remove
@@ -24,9 +24,10 @@ The prepared tap includes:
 
 ## Prepare and propose an update
 
-After the stable macOS release workflow has attached the final DMG and checksum,
-the [Homebrew workflow](../../.github/workflows/homebrew.yml) prepares a
-read-only update artifact. It refuses missing or incomplete assets,
+After attaching the final DMG and checksum for a stable version,
+the [Release workflow](../../.github/workflows/release.yml) prepares and
+verifies a tap update artifact, then proposes a tap update PR automatically
+once both platform checks pass. It refuses missing or incomplete assets,
 prereleases, incorrect SHA-256 checksums, source/tag/lock mismatches, missing
 bundled resources, invalid app code signatures or failed tests.
 The source SHA-256 is computed independently from the versioned GitHub tag
@@ -36,28 +37,51 @@ Developer ID), bundle identifier, version, architecture, minimum OS and
 bundled CLI version on a macOS runner, and runs style and online audits plus
 formula build/test on macOS and Linux. The cask audit excludes only the
 official tap's Gatekeeper signing audit (`--except=signing`); app code signature
-verification remains mandatory. The macOS job also installs and uninstalls
-the cask alongside the formula, verifies the installed app's code seals and
-the independent formula CLI, without launching quarantined app code or
-changing Gatekeeper settings.
-No tap content is changed during these checks.
+verification remains mandatory.
 
-After creating an appropriately initialized public tap, configure the
-`homebrew-tap` environment in this repository, ideally with required reviewer
-approval. Add a fine-grained `HOMEBREW_TAP_TOKEN` secret restricted to this one
-tap, with contents and pull-request write permissions. Do not supply a token
-with access to unrelated repositories. The release-driven workflow never uses
-it.
+Stable releases use an isolated self-hosted Apple Silicon Mac with Homebrew
+and GitHub CLI for macOS verification; Linux verification and tap PR proposal
+use GitHub-hosted Ubuntu runners. The release Mac must have no
+Rustle Sync installation, service files, configuration, data or existing
+`rustle-ci/packaging` tap. The job reserves the prefix before installing
+anything from the tap and removes its fixture afterward. After interruption
+or cleanup failure, inspect the installation and `$(brew --prefix)/var/.rustle-sync-release`
+lock before reusing that Mac.
 
-To propose a tap PR after the checks, a maintainer deliberately dispatches
-**Prepare stable Homebrew tap update** from `master`, enters the published tag
-and selects `propose=true`. It repeats verification before proposing a
-version-named branch on the existing tap, refusing downgrades, unrecognized
+The workflow checks that the formula
+starts with fresh state and a default configuration. It uses an authenticated
+loopback endpoint and a temporary share with discovery disabled. With a
+per-user launchd or systemd manager it checks for unwanted service registration,
+starts the service, requires a new PID on restart and checks that stop removes
+the registration and closes the listener. Without a user manager the job warns
+and runs the installed daemon directly. In that case `brew services` still
+needs manual verification.
+
+Both paths uninstall and rebuild the formula and verify the linked CLI version,
+peer identity, edited configuration, share registration and file contents.
+On macOS the cask stays installed during this check. The job verifies the app
+signature, bundle version and both executables on install and reinstall, then
+checks the standalone CLI after each removal. It leaves Gatekeeper settings
+intact and never launches quarantined code.
+
+No tap content is changed during the macOS or Linux verification jobs.
+
+Configure the `homebrew-tap` environment in this repository (optionally with a
+required reviewer for maintainer approval before opening the tap PR). Keep the
+fine-grained `HOMEBREW_TAP_TOKEN` secret restricted to this one tap, with
+contents and pull-request write permissions. Only the Ubuntu `homebrew-propose`
+job in [Release](../../.github/workflows/release.yml) uses it, after both
+platform verification jobs succeed.
+
+When `homebrew-propose` runs for a published stable release, it opens a
+version-named branch PR on the existing tap, refusing downgrades, unrecognized
 versions and changes to already pinned version files. It never creates the
-tap, replaces an existing branch by force or merges any PR. If a branch was
-already pushed but PR creation failed, inspect it before retrying. Without the
-tap credential, download the verified artifact after both platform jobs pass
-and submit its two definitions as a conventional tap PR.
+tap, replaces an existing branch by force or merges any PR. If a transient
+error interrupted a run, re-run failed jobs in the Release workflow; if a
+branch was already pushed but PR creation failed, inspect it before retrying.
+Without the tap credential, or if post-tag template fixes are needed without
+cutting a new release, download the verified artifact or run the local checks
+below and submit the two definitions as a conventional tap PR.
 
 For local validation of downloaded files, with a new output directory:
 
@@ -78,7 +102,7 @@ with an actual published stable release.
 
 ## Remaining acceptance on real platforms
 
-Once the tap exists and an eligible stable release is available, test
+Once the tap contains an eligible stable release, test
 using a fresh account and disposable state, with ordinary macOS security
 protections enabled:
 
@@ -104,4 +128,4 @@ protections enabled:
   maintaining the separately reviewed tap.
 
 These platform and release-lifecycle checks remain required before declaring
-#93 and #94 complete. Do not point a stable package at the current prerelease.
+#93 and #94 complete. Never point a stable package at a prerelease.

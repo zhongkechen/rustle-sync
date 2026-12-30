@@ -4,10 +4,11 @@ English | [简体中文](0001-local-storage-format.zh-CN.md)
 
 **Status** Draft · **Format** v1 · **SQLite baseline** [#7](https://github.com/zhongkechen/rustle-sync/pull/7)
 
-This draft defines the **target v1 format** for both daemons. Rustle Sync
-has no stable release. Earlier development volumes carry no compatibility
-or migration requirement. Rust and Python at the same revision must agree
-on the whole format, including interrupted operations.
+This draft defines the **target v1 format** for both daemons. The SQLite
+baseline shipped in `v0.6.0`, while the protected-volume and encryption
+extensions below remain draft and unimplemented. Earlier development volumes
+carry no compatibility or migration requirement. Rust and Python at the same
+revision must agree on the whole format, including interrupted operations.
 
 **Implementation status.** The daemons share a SQLite schema. The protected
 layout, recovery generations, snapshot records and other requirements below
@@ -80,6 +81,7 @@ With separate files, writers must order payload and metadata updates carefully.
   .sync/<path-hash>.!sync
   .sync/Archive/
   .sync/Recovery/
+  .sync/EncryptedStreams/<path-hash>
 ```
 
 `daemon.lock` is the process lock. Keep SQLite sidecars beside the database.
@@ -320,7 +322,9 @@ nor a volume unlock credential grants share decryption rights on a replica.
 Never sync this local recovery directory as user files.
 
 Use `CURRENT` in `.sync/Recovery/` to select one complete generation.
-Store its 32-byte ID as 64 lowercase hex characters and LF. The selected
+Store its 32-byte ID as 64 lowercase hex characters and LF. For F, use the
+SHA-256 of the canonical encoded index as the generation ID (a local locator,
+not a share signature). The selected
 `<id>/index` is a bencoded dictionary with `format` (`F` or `v5`), raw
 `share_id` and the following format-specific fields.
 
@@ -373,11 +377,53 @@ must leave that checkpoint and the live working tree untouched.
 
 ## Identity and folder registrations
 
-A connected writable registration can persist a local root identity in
+Connected numeric share registrations persist local root observations in
 `folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
-This is local observation state, not part of the signed network history.
-A missing or different root must not produce deletions. An explicit reconnect
-can clear this observation together with the earlier root's file fingerprints.
+For a newly verified registration, create `.sync/ID` atomically via a
+temporary file and no-replace rename or hard link if absent (falling back to
+exclusive creation on volumes that support neither, such as exFAT): the actual
+share identifier followed by the signed 64-bit local folder ID in little-endian
+order (28 bytes for a normal A/B share). Never overwrite an existing ID. On
+first-time binding, an existing share-only marker or a marker for the same
+share with an earlier 8-byte local folder ID is accepted and its full hash is
+bound. Store the SHA-256 of the complete observed ID bytes in
+`folders.config.root_id_hash` (64 lowercase hex characters). Missing,
+truncated, changed or symbolic-link markers cannot authorize a bound root.
+These fields are local observations, not signed network history.
+
+`root_volume_uuid` is a verified nonzero 16-byte filesystem volume UUID as
+32 lowercase hex characters, queried from the opened root directory: APFS
+on macOS, ext-family and XFS on Linux. Linux uses FS_IOC_GETFSUUID or the
+filesystem-specific ext4/XFS ABI when available. Btrfs additionally requires
+`root_subvolume` (48 lowercase hex characters: 8-byte little-endian tree ID
+followed by 16-byte subvolume UUID; when `BTRFS_IOC_GET_SUBVOL_INFO` is
+unavailable unprivileged, `statx(STATX_SUBVOL)` supplies the nonzero tree ID
+with a zero UUID).
+No path, mount name, ephemeral device number or generic statfs ID is treated
+as a persistent volume identifier. Unsupported filesystems or inaccessible
+ioctls retain the exact pair check; they cannot automatically accept a
+renumbered device.
+
+Only a previously verified matching complete ID hash, filesystem UUID,
+optional Btrfs subvolume and inode allow a changed device number. Copying
+only the ID onto a new directory or volume never authorizes it. Rebase the
+device component of file observations and partial predecessor fingerprints
+on that old root device in one SQLite transaction with the new root pair.
+Leave other devices, other fingerprint fields and signed entries unchanged.
+A known UUID/subvolume that is missing or differs also fails when the
+numeric pair matches. A legacy record lacking the ID hash or UUID must
+match its full prior pair before backfill; a populated index without a
+pair still requires the existing local file witness. The full observed
+identity must remain unchanged during a scan or signed removal.
+
+A missing or different root must not produce deletions. Restore the actual
+mount and original ID, or independently verify the intended directory and
+explicitly disconnect/reconnect to reset its local identity and observations.
+Do not copy an ID as a substitute for that verification. A byte-for-byte
+clone retaining filesystem UUID, inode, subvolume and ID is not
+distinguishable by these identifiers; avoid duplicate filesystem UUIDs.
+Older binaries do not enforce the new fields; use updated implementations
+for handoffs relying on this protection.
 
 Persist device settings, pause state, folder preferences, selections and
 exclusions across handoffs. In this document, `settings.peer_id` means
@@ -522,7 +568,7 @@ A fingerprint is a bencoded list used to detect local changes.
 | Regular file | `[device, inode, size, mtime_ns, ctime_ns]` |
 | Directory | `[device, inode, mode]` |
 | Symlink | `[device, inode, target_bytes]` |
-| Extended attribute | Uses `[b"xattr", device, inode, SHA-1(value)]` |
+| Extended attribute | Uses `[b"xattr", device, inode, SHA-1(value)]`; an F replica ciphertext stream uses the regular file fingerprint. |
 
 Device, inode and size are nonnegative integers. Both times are signed
 nanoseconds since the Unix epoch. A missing or changed fingerprint calls
@@ -637,6 +683,21 @@ in the index and the backing files under their wire ciphertext names.
 Reopen them in place. Never reconstruct a missing version by scanning the
 payloads as plaintext. A D or E key can restore data from the F index and
 payloads. An F key alone cannot decrypt them.
+
+A type-5 wire path names an attribute beneath a regular file, so it cannot
+be stored directly at that path. An F replica stores the verified ciphertext
+attribute value as a regular file under `.sync/EncryptedStreams/<path-hash>`.
+The lowercase 64-character hexadecimal name is SHA-256 of the canonical
+bencoded list of already encrypted wire path components. Keep the original
+signed path and piece metadata in the index, with the regular file
+fingerprint of this ciphertext stream. A verified update atomically replaces
+the ciphertext value; a signed tombstone removes the sidecar but retains its
+index record. Never store plaintext attribute names or values on the F peer.
+D/E offline recovery verifies both ciphertext and plaintext pieces, then
+sets attributes on restored regular files. Unsupported output filesystems
+report skipped attributes. Existing F replicas must resynchronize with an
+authorized source that still holds the attributes to recover data omitted by
+older versions.
 
 In a mixed volume, select the credential parser by `format` and check the
 service flag and associated record. An advanced registration

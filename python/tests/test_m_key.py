@@ -428,5 +428,130 @@ class LocalFolderLabelTests(unittest.TestCase):
                 self.assertIsNone(local_folder_label(invalid))
         self.assertEqual(local_folder_label(" Résumés "), "Résumés")
 
+
+class MShareV3DirectTorrentTests(unittest.TestCase):
+    def test_m_key_tunnel_negotiates_36_byte_or_ciphertext_only(self):
+        import ipaddress
+        from rustle_sync.protocol import Tunnel, Wire
+
+        m_key = StandardKey.generate(master=True)
+        f_key = StandardKey(m_key.encrypt_key)
+
+        for label, client_key, expected_full in (
+            ("M-to-M", m_key, True),
+            ("F-to-M", f_key, False),
+        ):
+            with self.subTest(case=label):
+                left, right = socket.socketpair()
+                results = {}
+
+                def run_server():
+                    with right.makefile("rb") as inc, right.makefile("wb") as out:
+                        accepted = Tunnel.accept(
+                            Wire(inc, out),
+                            lambda share: m_key if share == m_key.share else None,
+                            bytes([2]) * 20,
+                        )
+                        results["server"] = accepted.full_encryption_auth
+
+                thread = Thread(target=run_server, daemon=True)
+                thread.start()
+                try:
+                    with left.makefile("rb") as inc, left.makefile("wb") as out:
+                        opened = Tunnel(
+                            Wire(inc, out),
+                            ipaddress.ip_address("127.0.0.1"),
+                            1234,
+                            client_key,
+                            peer_id=bytes([1]) * 20,
+                            verbose=False,
+                        )
+                        results["client"] = opened.full_encryption_auth
+                finally:
+                    thread.join(timeout=5)
+                    left.close()
+                    right.close()
+
+                self.assertEqual(results, {"client": expected_full, "server": expected_full})
+
+    def test_download_file_plain_encrypted_verifies_ciphertext_metadata(self):
+        from rustle_sync.codec import encode, sha
+        from rustle_sync.download import download_file
+        from rustle_sync.encrypted import (
+            encrypt_manifest_main, encrypt_path, encrypt_piece_metadata, encrypted_meta_hash,
+        )
+
+        m_key = StandardKey.generate(master=True)
+        plaintext = b"d4:name9:TestSharee"
+        logical_path = (b"folders", b"1", b"info.dat")
+        wire_path = encrypt_path(logical_path, m_key.enc_key)
+        info = encrypt_piece_metadata(
+            lambda off, amt: plaintext[off:off + amt], len(plaintext), 32768, m_key.enc_key,
+        )
+        plain_main = {
+            b"path": list(logical_path),
+            b"type": 1,
+            b"state": 1,
+            b"size": len(plaintext),
+            b"npieces": 1,
+            b"hash": encrypted_meta_hash(info),
+            b"owner": bytes([1]) * 20,
+            b"otime": 1,
+            b"time": 1,
+            b"mtime": 1,
+            b"perm": 0o644,
+            b"write_times": 1,
+        }
+        wire_main = encrypt_manifest_main(plain_main, m_key.enc_key)
+        entry = {b"main": wire_main, b"sig": m_key.sign_manifest(wire_main)}
+        digest = sha(encode(wire_main))
+        verifier = m_key.signer.public_key()
+
+        class FakeTunnel:
+            share = m_key.share
+            peer = bytes([9]) * 20
+            wire = type("W", (), {"content_limit": lambda *a, **kw: None})()
+
+            def __init__(self, payload):
+                self.payload = payload
+                self.sent = []
+                self.closed = False
+
+            def open(self):
+                return b"\x00\x00\x00\x01"
+
+            def mux(self, op, ch, data=b""):
+                if op == 3:
+                    self.sent.append(data)
+                elif op == 4:
+                    self.closed = True
+
+            def record(self, ch):
+                return {b"data": self.payload, b"meta": encode({b"info": info})}
+
+        fake = FakeTunnel(plaintext)
+        got = download_file(
+            fake, verifier, digest, entry,
+            encrypted=True, enc_key=m_key.enc_key,
+            plain_encrypted=True, login_path=logical_path,
+        )
+        self.assertEqual(got, plaintext)
+        self.assertTrue(fake.closed)
+        from rustle_sync.codec import decode
+        prefix = b"\x13BitTorrent proto v3"
+        self.assertTrue(fake.sent[0].startswith(prefix))
+        login = decode(fake.sent[0][len(prefix) + 4:])
+        self.assertEqual(login[b"f"], b"folders/1/info.dat")
+        self.assertEqual(login[b"i"], sha(m_key.share + b"\0".join(wire_path) + wire_main[b"hash"]))
+
+        tampered = FakeTunnel(b"d4:name9:Tamperede!")
+        with self.assertRaises(ValueError):
+            download_file(
+                tampered, verifier, digest, entry,
+                encrypted=True, enc_key=m_key.enc_key,
+                plain_encrypted=True, login_path=logical_path,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

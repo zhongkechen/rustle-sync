@@ -3,136 +3,104 @@ name: Rust CI
 on:
   push:
     branches: [master]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'packaging/homebrew/**'
-      - '.github/workflows/macos-*.yml'
-      - '.github/workflows/crates-io.yml'
-      - '.github/workflows/pypi.yml'
+    paths:
+      - '.github/actions/test-peers/**'
+      - '.github/actions/test-rust/**'
+      - '.github/ci/required.py'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/rust-ci.yml'
+      - 'e2e/**'
+      - 'packaging/check_release_version.py'
+      - 'python/LICENSE'
+      - 'python/README.md'
+      - 'python/pyproject.toml'
+      - 'python/rustle_sync/**'
+      - 'resources/**'
+      - 'rust/.cargo/**'
+      - 'rust/Cargo.lock'
+      - 'rust/Cargo.toml'
+      - 'rust/assets'
+      - 'rust/build.rs'
+      - 'rust/src/**'
+      - 'rust/tests/**'
   pull_request:
     branches: [master]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/PULL_REQUEST_TEMPLATE.md'
-      - 'packaging/macos/**'
-      - 'packaging/homebrew/**'
-      - '.github/workflows/macos-*.yml'
-      - '.github/workflows/crates-io.yml'
-      - '.github/workflows/pypi.yml'
-  workflow_call:
-    inputs:
-      platform:
-        description: Platform to verify (all, linux, or macos)
-        type: string
-        default: all
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: rust-ci-${{ inputs.platform || 'linux' }}-${{ github.event.pull_request.number || github.ref }}
+  group: rust-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust-compatibility:
-    name: E2E / ${{ matrix.os }} / ${{ matrix.target }} → ${{ matrix.peer }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS runs inside the dedicated macOS CI workflow unless requested via workflow_call.
-        os: ${{ fromJSON(inputs.platform == 'all' && '["ubuntu-24.04","macos-15"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04"]') }}
-        target: [rust, python]
-        peer: [rust, python]
-        exclude:
-          # Python -> Python is covered by Python CI; macOS uses the mixed pairs.
-          - {target: python, peer: python}
-          - {os: macos-15, target: rust, peer: rust}
+  changes:
+    name: Select Rust checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      selected: ${{ steps.select.outputs.selected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
-      - name: Check source versions
-        run: python packaging/check_release_version.py
-      - name: Configure OpenSSL on macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          if ! openssl_dir="$(brew --prefix openssl@3 2>/dev/null)" || [[ ! -d "$openssl_dir/lib" ]]; then
-            brew install openssl@3
-            openssl_dir="$(brew --prefix openssl@3)"
-          fi
-          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
-          printf '%s/bin\n' "$openssl_dir" >> "$GITHUB_PATH"
-      - name: Run Rust implementation tests
-        if: matrix.target == 'rust' && matrix.peer == 'python'
-        working-directory: rust
-        run: |
-          cargo +stable fmt --check
-          cargo +stable test --locked
-      - name: Build Rust CLI
-        working-directory: rust
-        run: cargo +stable build --locked
-      - name: Install Python and run the E2E feature matrix cell
-        shell: bash
+          fetch-depth: 0
+          sparse-checkout: .github
+      - id: select
         env:
-          TARGET_IMPL: ${{ matrix.target }}
-          PEER_IMPL: ${{ matrix.peer }}
-        run: |
-          python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
-          python -m venv "$RUNNER_TEMP/rustle-peer"
-          "$RUNNER_TEMP/rustle-peer/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
-          node --version
-          browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
-          if [[ -z "$browser" ]]; then
-            echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
-            exit 1
-          fi
-          "$browser" --version
-          py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
-          rs="$PWD/rust/target/debug/rustle-sync"
-          target="$rs"
-          peer="$rs"
-          if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
-          if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
-          adapter=rustle_adapter:RustleAdapter
-          "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --profile all \
-            --target-adapter "$adapter" --peer-adapter "$adapter" \
-            --target-command "$target" --peer-command "$peer" \
-            --report-json "$RUNNER_TEMP/e2e-results.json"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 .github/ci/required.py rust-ci
 
-      - name: Verify signed split-replica recovery with D and E keys
-        if: matrix.target == 'rust' && matrix.peer == 'python'
-        env:
-          RUSTLE_SYNC_DECRYPT_TEST_COMMAND: rust/target/debug/rustle-sync
-        run: |
-          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_restore_split
-          "$RUNNER_TEMP/rustle-peer/bin/python" -m unittest discover -s python/tests -p test_decrypt.py -k test_e_requires
-
-      - name: Add E2E case results to job summary
-        if: ${{ always() }}
-        shell: bash
-        run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"
-
-  protected-storage-contract:
-    name: Protected storage component conformance
+  unit-tests:
+    name: Rust unit tests
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.selected), 'unit-tests')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/test-rust
+
+  rust-e2e:
+    needs: [changes, unit-tests]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          (needs.unit-tests.result == 'success' || needs.unit-tests.result == 'skipped') &&
+          contains(fromJSON(needs.changes.outputs.selected), 'rust-e2e') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: rust, peer: rust}
+          - {target: rust, peer: python}
+          - {target: python, peer: rust}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/test-peers
+        with:
+          target: ${{ matrix.target }}
+          peer: ${{ matrix.peer }}
+
+  protected-storage-contract:
+    name: Protected storage component conformance
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.selected), 'protected-storage-contract')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -142,3 +110,19 @@ jobs:
         run: |
           RUSTLE_SQLCIPHER_PYTHON="$(command -v python)" \
             cargo +stable test --locked --manifest-path rust/Cargo.toml --features protected-db --test protected_db
+
+  gate:
+    name: Rust CI Gate
+    if: always() && github.event_name == 'pull_request'
+    needs: [changes, unit-tests, rust-e2e, protected-storage-contract]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - name: Require all selected checks to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/ci/required.py rust-ci gate

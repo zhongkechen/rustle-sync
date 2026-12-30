@@ -611,7 +611,11 @@ try {
         const missing = expected.filter(text => !lastText.includes(text));
         if (missing.length) throw new Error("Dashboard did not render: " + missing.join(", "));
         if (process.env.RUSTLE_BROWSER_CHECK_DIAGNOSTICS === "1") {
-            await evaluate("document.querySelector('#btn-diagnostics').click()");
+            // Exercise the native launcher's one-click deep link as well as
+            // the live diagnostics workflow.
+            await evaluate("location.hash = '#diagnostics'");
+            await until("diagnostics opens from the launcher fragment",
+                "!document.querySelector('#modal-diagnostics').classList.contains('hidden') && location.hash === ''");
             await until("diagnostics history and session rendering",
                 "document.querySelector('#diagnostics-history').textContent.includes('Folder added') && " +
                 "document.querySelector('#diagnostics-session').textContent.includes('已结束的同步隧道')");
@@ -651,6 +655,9 @@ try {
             if (error.code !== "ESRCH" && error.code !== "EPERM") throw error;
         }
     }
+    // Browser helpers on macOS can inherit stderr even after the parent
+    // has been killed. Closing our read end prevents a post-test pipe hang.
+    browser.stderr.destroy();
     browser.stdio[3].destroy();
     browser.stdio[4].destroy();
 }

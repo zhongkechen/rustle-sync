@@ -31,6 +31,7 @@ class VolumeBehavior:
     case_insensitive: bool = False
     unicode_normalizing: bool = False
     utf8_only: bool = False
+    name_max: int | None = None
 
     @property
     def folds_names(self):
@@ -62,6 +63,17 @@ class VolumeBehavior:
     def unrepresentable_path(self, path):
         return self.utf8_only and any(_utf8(part) is None for part in path)
 
+    def encrypted_name_error(self, path):
+        # F replica components are ASCII Base32. Unlike arbitrary Unicode
+        # filenames, their byte lengths can be compared directly with NAME_MAX.
+        if self.name_max is not None:
+            for depth, part in enumerate(path, 1):
+                if len(part) > self.name_max:
+                    return (f"Cannot store encrypted name: component {depth} has {len(part)} bytes, "
+                            f"exceeding destination NAME_MAX={self.name_max}; "
+                            "F replica incomplete, signed remote entry retained")
+        return None
+
     def reserved_alias(self, name):
         if internal_name(name):
             return True
@@ -85,6 +97,11 @@ UTF8_ONLY = VolumeBehavior(utf8_only=True)
 def detect_volume(root):
     """Probe the destination directory instead of assuming behavior from the OS."""
     root = Path(root)
+    try:
+        limit = os.pathconf(root, "PC_NAME_MAX")
+        name_max = limit if limit > 0 else None
+    except (OSError, ValueError):
+        name_max = None
     probe = root / f"{PROBE_PREFIX}{secrets.token_hex(8)}"
     case_insensitive = False
     unicode_normalizing = False
@@ -111,9 +128,9 @@ def detect_volume(root):
             os.unlink(non_utf8)
         except OSError as error:
             utf8_only = error.errno == getattr(errno, "EILSEQ", None)
-        return VolumeBehavior(case_insensitive, unicode_normalizing, utf8_only)
+        return VolumeBehavior(case_insensitive, unicode_normalizing, utf8_only, name_max)
     except OSError:
-        return CASE_SENSITIVE
+        return VolumeBehavior(name_max=name_max)
     finally:
         try:
             for entry in os.scandir(probe):

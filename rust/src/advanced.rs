@@ -1001,6 +1001,12 @@ mod tests {
         db.execute(
             "UPDATE advanced_shares SET data=?1 WHERE folder='share'",
             rusqlite::params![encode(&dict([
+                ("protocol", bytes("advanced")),
+                ("version", Value::Int(1)),
+                ("identity", owner.identity.private_pkcs8()?),
+                ("owner", Value::Int(1)),
+                ("root", bytes(owner.root.to_der()?)),
+                ("access", bytes(owner.access.to_der()?)),
                 (
                     "acl",
                     dict([
