@@ -28,6 +28,10 @@ const MAX_PENDING_PER_IP: usize = 4;
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
 const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const TICK: Duration = Duration::from_millis(5);
+const RECEIVE_BATCH: usize = 128;
+// Unknown connection RESETs are unauthenticated UDP replies. Keep the shared
+// socket's global reply budget bounded without maintaining per-source state.
+const UNKNOWN_RESETS_PER_SECOND: u8 = 32;
 const MIN_RTO: f64 = 0.25;
 const MAX_RTO: f64 = 3.0;
 const OUTBOUND_INITIAL_RTO: f64 = 0.3;
@@ -125,6 +129,60 @@ struct PendingSyn {
     started: Instant,
 }
 
+struct ResetBudget {
+    since: Instant,
+    remaining: u8,
+}
+
+impl ResetBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            remaining: UNKNOWN_RESETS_PER_SECOND,
+        }
+    }
+
+    fn allows(&mut self, address: SocketAddr, now: Instant) -> bool {
+        let ip = address.ip();
+        if address.port() == 0
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast())
+        {
+            return false;
+        }
+        if now.saturating_duration_since(self.since) >= Duration::from_secs(1) {
+            self.since = now;
+            self.remaining = UNKNOWN_RESETS_PER_SECOND;
+        }
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+
+    fn reply(&mut self, socket: &UdpSocket, address: SocketAddr, packet: &Packet) {
+        if matches!(packet.kind, DATA | FIN | STATE) && self.allows(address, Instant::now()) {
+            // Like the Python endpoint, echo the received connection ID and
+            // sequence. No payload/extension, no new link and no response to
+            // RESET; the reply is never larger than the parsed request.
+            let _ = Packet {
+                kind: RESET,
+                connection: packet.connection,
+                timestamp: 0,
+                delay: clock().wrapping_sub(packet.timestamp),
+                window: 0,
+                seq: 0,
+                ack: packet.seq,
+                sack: Vec::new(),
+                payload: Vec::new(),
+            }
+            .send(socket, address);
+        }
+    }
+}
+
 type Links = BTreeMap<(SocketAddr, u16), mpsc::SyncSender<Packet>>;
 pub(crate) type Handler = Arc<dyn Fn(UnixStream, SocketAddr) + Send + Sync>;
 pub(crate) type DatagramHandler = Arc<dyn Fn(&[u8], SocketAddr) -> Option<Vec<u8>> + Send + Sync>;
@@ -214,6 +272,7 @@ impl Endpoint {
     ) -> Result<()> {
         let mut data = [0; 4096];
         let mut pending: BTreeMap<(SocketAddr, u16), PendingSyn> = BTreeMap::new();
+        let mut resets = ResetBudget::new(Instant::now());
         loop {
             let (len, address) = self.socket.recv_from(&mut data)?;
             let address = crate::tracker::canonical_address(address);
@@ -246,11 +305,11 @@ impl Endpoint {
                 let _ = active.try_send(packet);
                 continue;
             }
-            let Some(handler) = incoming.as_ref() else {
-                continue;
-            };
             pending.retain(|_, syn| syn.started.elapsed() < PENDING_TIMEOUT);
             if packet.kind == SYN {
+                if incoming.is_none() {
+                    continue;
+                }
                 let syn = if let Some(&known) = pending.get(&key) {
                     if known.incoming_seq != packet.seq {
                         continue;
@@ -290,6 +349,10 @@ impl Endpoint {
                 continue;
             }
             let Some(&syn) = pending.get(&key) else {
+                resets.reply(&self.socket, address, &packet);
+                continue;
+            };
+            let Some(handler) = incoming.as_ref() else {
                 continue;
             };
             if !matches!(packet.kind, DATA | FIN | STATE)
@@ -329,19 +392,11 @@ impl Endpoint {
             Ok(packet) => {
                 let node = Arc::clone(self);
                 thread::spawn(move || {
-                    let mut worker = Connection::new(
-                        bridge,
-                        id.wrapping_add(1),
-                        packet.seq.wrapping_sub(1),
-                        2,
-                        packet.window as usize,
-                    );
-                    // Like the Python initiator, start with its conservative
-                    // post-handshake RTO until the first unambiguous data ACK.
-                    worker.rtt.rto = OUTBOUND_INITIAL_RTO;
-                    worker.reply_delay = clock().wrapping_sub(packet.timestamp);
-                    let _ = worker.handle(&node.socket, address, packet);
-                    let _ = worker.run(&node.socket, address, receiver);
+                    if let Ok(mut worker) =
+                        Connection::from_handshake(bridge, id, &node.socket, address, packet)
+                    {
+                        let _ = worker.run(&node.socket, address, receiver);
+                    }
                     node.links.lock().unwrap().remove(&(address, id));
                 });
                 Ok(stream)
@@ -473,6 +528,7 @@ struct Connection {
     dup_acks: u8,
     last_ack_seen: Option<u16>,
     reply_delay: u32,
+    need_ack: bool,
     tx: VecDeque<Sent>,
     rx: VecDeque<Vec<u8>>,
     future: BTreeMap<u16, (u8, Vec<u8>)>,
@@ -498,6 +554,7 @@ impl Connection {
             dup_acks: 0,
             last_ack_seen: None,
             reply_delay: 0,
+            need_ack: false,
             tx: VecDeque::new(),
             rx: VecDeque::new(),
             future: BTreeMap::new(),
@@ -508,6 +565,37 @@ impl Connection {
             local_fin: false,
             fin_started: None,
         }
+    }
+
+    fn from_handshake(
+        bridge: UnixStream,
+        id: u16,
+        socket: &UdpSocket,
+        address: SocketAddr,
+        packet: Packet,
+    ) -> Result<Self> {
+        let mut worker = Self::new(
+            bridge,
+            id.wrapping_add(1),
+            packet.seq.wrapping_sub(1),
+            2,
+            packet.window as usize,
+        );
+        // The SYN acknowledgement is not a data ACK. Preserve the initial
+        // RTO, window and reply delay, but process piggybacked DATA normally.
+        worker.rtt.rto = OUTBOUND_INITIAL_RTO;
+        worker.reply_delay = clock().wrapping_sub(packet.timestamp);
+        if packet.kind == DATA {
+            worker.handle(socket, address, packet)?;
+        }
+        Ok(worker)
+    }
+
+    fn send_state(&mut self, socket: &UdpSocket, address: SocketAddr) -> Result<()> {
+        self.transmit(socket, address, STATE, self.next, &[])?;
+        self.need_ack = false;
+        self.since_send = Instant::now();
+        Ok(())
     }
 
     fn transmit(
@@ -711,7 +799,7 @@ impl Connection {
         self.reply_delay = clock().wrapping_sub(packet.timestamp);
         self.window = packet.window as usize;
         if packet.kind == SYN {
-            return self.transmit(socket, address, STATE, self.next, &[]);
+            return self.send_state(socket, address);
         }
         self.handle_ack(socket, address, &packet, self.since_receive)?;
         if matches!(packet.kind, DATA | FIN) {
@@ -736,7 +824,15 @@ impl Connection {
                     }
                 }
             }
-            self.transmit(socket, address, STATE, self.next, &[])?;
+            if !self.remote_fin && (1..512).contains(&ahead) {
+                // A gap is loss evidence: SACK now, not at batch end.
+                // This also acknowledges any earlier in-order data.
+                self.send_state(socket, address)?;
+            } else {
+                // In-order data, FIN and old duplicates all need a cumulative
+                // ACK. One STATE is sufficient for the entire drained batch.
+                self.need_ack = true;
+            }
         }
         Ok(())
     }
@@ -752,7 +848,7 @@ impl Connection {
         loop {
             if let Ok(packet) = packets.recv_timeout(TICK) {
                 self.handle(socket, address, packet)?;
-                for packet in packets.try_iter().take(512) {
+                for packet in packets.try_iter().take(RECEIVE_BATCH - 1) {
                     self.handle(socket, address, packet)?;
                 }
             }
@@ -772,6 +868,12 @@ impl Connection {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error.into()),
                 }
+            }
+            // Flush before the graceful-close condition, after releasing
+            // received bytes to advertise the current available window.
+            let acknowledged_batch = self.need_ack;
+            if acknowledged_batch {
+                self.send_state(socket, address)?;
             }
             if self.remote_fin && self.rx.is_empty() {
                 let _ = self.bridge.shutdown(Shutdown::Write);
@@ -835,10 +937,9 @@ impl Connection {
             }
             self.check_timeout(socket, address, Instant::now())?;
             if self.since_send.elapsed() >= Duration::from_secs(5)
-                || before > self.queued && before > MAX_WINDOW / 2
+                || !acknowledged_batch && before > self.queued && before > MAX_WINDOW / 2
             {
-                self.transmit(socket, address, STATE, self.next, &[])?;
-                self.since_send = Instant::now();
+                self.send_state(socket, address)?;
             }
             ensure!(
                 self.fin_started
@@ -929,6 +1030,319 @@ mod tests {
             self.recv.set_nonblocking(false).unwrap();
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         }
+    }
+
+    fn incoming_packet(kind: u8, id: u16, seq: u16, ack: u16, payload: &[u8]) -> Packet {
+        Packet {
+            kind,
+            connection: id,
+            timestamp: clock(),
+            delay: 0,
+            window: MAX_WINDOW as u32,
+            seq,
+            ack,
+            sack: Vec::new(),
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn cumulative_ack_coalesces_a_wrapping_data_and_fin_batch() {
+        let mut f = AckFixture::new(1, 0);
+        let (mut app, bridge) = UnixStream::pair().unwrap();
+        bridge.set_nonblocking(true).unwrap();
+        f.conn.bridge = bridge;
+        f.conn.ack = 65533;
+        // Local FIN was already acknowledged. The final cumulative ACK
+        // must reach the wire before the worker returns on the remote FIN.
+        f.conn.local_fin = true;
+        let (send, receive) = mpsc::channel();
+        for (kind, seq, bytes) in [
+            (DATA, 65534, &b"first"[..]),
+            (DATA, 65535, &b"second"[..]),
+            (FIN, 0, &b""[..]),
+        ] {
+            send.send(incoming_packet(kind, 8, seq, 0, bytes)).unwrap();
+        }
+        f.conn.run(&f.send, f.address, receive).unwrap();
+        let ack = f.read();
+        assert_eq!((ack.kind, ack.ack), (STATE, 0));
+        assert!(ack.sack.is_empty());
+        f.no_packet();
+        let mut received = Vec::new();
+        app.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"firstsecond");
+    }
+
+    #[test]
+    fn out_of_order_data_sacks_immediately_then_coalesces_gap_repair() {
+        let mut f = AckFixture::new(1, 0);
+        let (mut app, bridge) = UnixStream::pair().unwrap();
+        bridge.set_nonblocking(true).unwrap();
+        f.conn.bridge = bridge;
+        f.conn.ack = 9;
+        f.conn.local_fin = true;
+        // A future packet must be acknowledged immediately, before any
+        // subsequent packet arrives or the worker flushes its batch.
+        f.conn
+            .handle(
+                &f.send,
+                f.address,
+                incoming_packet(DATA, 8, 11, 0, b"second"),
+            )
+            .unwrap();
+        let sack = f.read();
+        assert_eq!((sack.kind, sack.ack), (STATE, 9));
+        assert_eq!(sack.sack, vec![1, 0, 0, 0]);
+        f.no_packet();
+
+        let (send, receive) = mpsc::channel();
+        send.send(incoming_packet(DATA, 8, 10, 0, b"first"))
+            .unwrap();
+        send.send(incoming_packet(FIN, 8, 12, 0, b"")).unwrap();
+        f.conn.run(&f.send, f.address, receive).unwrap();
+        let ack = f.read();
+        assert_eq!((ack.kind, ack.ack), (STATE, 12));
+        assert!(ack.sack.is_empty());
+        f.no_packet();
+        let mut received = Vec::new();
+        app.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"firstsecond");
+    }
+
+    #[test]
+    fn unknown_connections_reply_with_header_only_reset_even_without_listener() {
+        let endpoint = Endpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint
+            .socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = endpoint.address().unwrap();
+        let worker = thread::spawn(move || endpoint.run(None, None));
+        let mut data = [0; 1500];
+        for kind in [DATA, FIN, STATE] {
+            let payload = if kind == DATA {
+                &b"payload"[..]
+            } else {
+                &b""[..]
+            };
+            incoming_packet(kind, 65535, 23, 5, payload)
+                .send(&peer, address)
+                .unwrap();
+            let (size, from) = peer
+                .recv_from(&mut data)
+                .expect("unknown connection must return RESET");
+            assert_eq!(from, address);
+            assert_eq!(size, HEADER);
+            let reset = Packet::parse(&data[..size]).unwrap();
+            assert_eq!(
+                (
+                    reset.kind,
+                    reset.connection,
+                    reset.seq,
+                    reset.ack,
+                    reset.window
+                ),
+                (RESET, 65535, 0, 23, 0)
+            );
+        }
+        peer.set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        incoming_packet(RESET, 65535, 23, 5, b"")
+            .send(&peer, address)
+            .unwrap();
+        assert!(matches!(
+            peer.recv_from(&mut data).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        // Non-uTP datagrams must not produce a RESET on the shared socket.
+        peer.send_to(b"not uTP", address).unwrap();
+        assert!(matches!(
+            peer.recv_from(&mut data).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn unknown_reset_budget_is_global_bounded_and_refills() {
+        let start = Instant::now();
+        let mut budget = ResetBudget::new(start);
+        for invalid in [
+            "0.0.0.0:10",
+            "224.0.0.1:10",
+            "255.255.255.255:10",
+            "[ff02::1]:10",
+            "[::]:10",
+            "127.0.0.1:0",
+        ] {
+            assert!(!budget.allows(invalid.parse().unwrap(), start));
+        }
+        for port in 1..=UNKNOWN_RESETS_PER_SECOND {
+            assert!(budget.allows(SocketAddr::from(([127, 0, 0, port], 1000)), start));
+        }
+        // New source addresses cannot bypass the socket-wide budget.
+        let peer = "127.0.0.1:4000".parse().unwrap();
+        assert!(!budget.allows(peer, start + Duration::from_millis(999)));
+        assert!(budget.allows(peer, start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn pending_syn_and_active_links_are_not_reset_but_closed_link_is() {
+        let endpoint = Endpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint
+            .socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = endpoint.address().unwrap();
+        let (accepted, app) = mpsc::channel();
+        let handler: Handler = Arc::new(move |stream, _| {
+            let _ = accepted.send(stream);
+        });
+        let worker_endpoint = Arc::clone(&endpoint);
+        let worker = thread::spawn(move || worker_endpoint.run(Some(handler), None));
+        let mut buf = [0; 1500];
+        incoming_packet(SYN, 65535, 10, 0, b"")
+            .send(&peer, address)
+            .unwrap();
+        let (size, from) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(from, address);
+        let challenge = Packet::parse(&buf[..size]).unwrap();
+        assert_eq!(
+            (challenge.kind, challenge.connection, challenge.ack),
+            (STATE, 65535, 10)
+        );
+
+        // A mismatched return packet must not consume or reset the pending
+        // challenge, including across the connection-ID wrap.
+        peer.set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        incoming_packet(DATA, 0, 12, challenge.seq, b"wrong")
+            .send(&peer, address)
+            .unwrap();
+        assert!(matches!(
+            peer.recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        assert!(app.try_recv().is_err());
+
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        incoming_packet(DATA, 0, 11, challenge.seq, b"right")
+            .send(&peer, address)
+            .unwrap();
+        let mut stream = app.recv_timeout(Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut received = [0; 5];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"right");
+        let (size, _) = peer.recv_from(&mut buf).unwrap();
+        let ack = Packet::parse(&buf[..size]).unwrap();
+        assert_eq!((ack.kind, ack.connection, ack.ack), (STATE, 65535, 11));
+
+        // Close the established connection, wait for its removal, and send
+        // a stale DATA packet. Only now must a RESET be returned.
+        incoming_packet(RESET, 0, 12, challenge.seq, b"")
+            .send(&peer, address)
+            .unwrap();
+        assert_eq!(stream.read(&mut received).unwrap(), 0);
+        let key = (peer.local_addr().unwrap(), 0);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while endpoint.links.lock().unwrap().contains_key(&key) {
+            assert!(Instant::now() < deadline, "closed link was not removed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        incoming_packet(DATA, 0, 11, challenge.seq, b"stale")
+            .send(&peer, address)
+            .unwrap();
+        let (size, _) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(size, HEADER);
+        let reset = Packet::parse(&buf[..size]).unwrap();
+        assert_eq!((reset.kind, reset.connection, reset.ack), (RESET, 0, 11));
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn initial_state_only_establishes_sequence_window_without_data_ack() {
+        let f = AckFixture::new(1, 0);
+        let (_app, bridge) = UnixStream::pair().unwrap();
+        let mut state = incoming_packet(STATE, 7, 0, 1, b"");
+        state.window = 8048;
+        state.delay = 10000;
+        state.sack = vec![255, 255, 255, 255];
+        let conn = Connection::from_handshake(bridge, 7, &f.send, f.address, state).unwrap();
+        assert_eq!(
+            (conn.send_id, conn.ack, conn.next, conn.window),
+            (8, 65535, 2, 8048)
+        );
+        assert_eq!(conn.rtt.rto, OUTBOUND_INITIAL_RTO);
+        assert_eq!(conn.rtt.srtt, 0.0);
+        assert_eq!(conn.cwnd, SEGMENT * 8);
+        assert_eq!(conn.dup_acks, 0);
+        assert_eq!(conn.last_ack_seen, None);
+        assert!(conn.base_delay.is_none() && conn.tx.is_empty() && !conn.need_ack);
+        f.no_packet();
+    }
+
+    #[test]
+    fn initial_data_reply_is_delivered_and_acknowledged_normally() {
+        let f = AckFixture::new(1, 0);
+        let (mut app, bridge) = UnixStream::pair().unwrap();
+        bridge.set_nonblocking(true).unwrap();
+        let initial = incoming_packet(DATA, 65535, 52, 1, b"initial");
+        let mut conn =
+            Connection::from_handshake(bridge, 65535, &f.send, f.address, initial).unwrap();
+        assert_eq!((conn.send_id, conn.ack, conn.next), (0, 52, 2));
+        assert_eq!(conn.rtt.rto, OUTBOUND_INITIAL_RTO);
+        assert!(conn.need_ack);
+        f.no_packet();
+        conn.local_fin = true;
+        let (send, receive) = mpsc::channel();
+        send.send(incoming_packet(FIN, 65535, 53, 1, b"")).unwrap();
+        conn.run(&f.send, f.address, receive).unwrap();
+        let ack = f.read();
+        assert_eq!((ack.kind, ack.connection, ack.ack), (STATE, 0, 53));
+        f.no_packet();
+        let mut received = Vec::new();
+        app.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"initial");
+    }
+
+    #[test]
+    fn cumulative_ack_flushes_at_batch_bound_and_reacks_old_duplicates() {
+        let mut f = AckFixture::new(1, 0);
+        let (mut app, bridge) = UnixStream::pair().unwrap();
+        bridge.set_nonblocking(true).unwrap();
+        f.conn.bridge = bridge;
+        f.conn.local_fin = true;
+        let (send, receive) = mpsc::channel();
+        for seq in 1..=RECEIVE_BATCH as u16 {
+            send.send(incoming_packet(DATA, 8, seq, 0, b"x")).unwrap();
+        }
+        // The next batch starts with an old duplicate, then a FIN.
+        send.send(incoming_packet(DATA, 8, 1, 0, b"x")).unwrap();
+        send.send(incoming_packet(FIN, 8, RECEIVE_BATCH as u16 + 1, 0, b""))
+            .unwrap();
+        f.conn.run(&f.send, f.address, receive).unwrap();
+        assert_eq!(f.read().ack, RECEIVE_BATCH as u16);
+        assert_eq!(f.read().ack, RECEIVE_BATCH as u16 + 1);
+        f.no_packet();
+        let mut received = Vec::new();
+        app.read_to_end(&mut received).unwrap();
+        assert_eq!(received, vec![b'x'; RECEIVE_BATCH]);
     }
 
     #[test]
