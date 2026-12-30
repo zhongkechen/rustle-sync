@@ -96,6 +96,23 @@ Windows daemon execution, launcher process-tree ownership, sign-out/close
 deadlines, disk metrics and synchronization recovery are not certified by
 these fixtures. The ordinary E2E suite still requires Linux or macOS.
 
+### Windows launcher ownership foundation
+
+The initial native launcher component in [packaging/windows](../packaging/windows)
+holds an exclusive handle to an instance-lock file in its own per-user state
+directory, separate from daemon data. It launches only its selected executable
+with explicit config, storage and IPv4 loopback management port; it never
+attaches to or stops an independent daemon. A port already in use is an error.
+A child must own the listener in the Windows TCP table before a custom HTTP
+or HTTPS URL is exposed; this does not yet certify HTTP/TLS readiness.
+
+The Windows CI uses a standalone disposable native executable with the daemon
+console handler from the shutdown foundation to verify ownership, normal exit,
+port release and instance lock release. It does not install or launch a full
+Windows daemon or tray UI. Configuration parsing, private ACL provisioning,
+log retention, HTTP/TLS readiness, tray controls, startup preferences, child
+process trees and sign-out/crash recovery remain open work.
+
 ### Discover tests
 
 Use the shared runner to list cases, run the full suite, or select a single
