@@ -57,5 +57,5 @@ python e2e/platform/test_storage_primitives.py --rust-probe "$env:TEMP/storage-p
 共用转换向量，以及真实文件修改及替换后的两端原生身份观测一致性。
 实际 NTFS 文件可能具有超宽身份；测试比较完整的原始身份，
 且要求两种实现一致拒绝不可表示的指纹。在 Unix 上独立测试器明确跳过 Windows
-原生观测场景。Windows CI 要求五项全部通过。这些结果不算同步、跨系统互操作
+原生观测场景。Windows CI 要求七项全部通过。这些结果不算同步、跨系统互操作
 或状态卷兼容性验收。
