@@ -20,6 +20,8 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 ## 启动配置
 
+全部启动字段、类型、全新状态默认值及持久化设置请参见[配置参考](configuration-reference.zh-CN.md)。
+
 使用 `rustle-sync serve --config /path/to/config.json` 加载配置文件。启动配置文件支持 JSONC 注释（`//` 和 `/* ... */`）。如需生成带注释的配置模板，或在启动前校验配置并输出去掉注释的标准 JSON，可运行：
 
 ```sh

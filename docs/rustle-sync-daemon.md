@@ -20,6 +20,8 @@ For long-running service deployment, the archive includes a [reference unit](../
 
 ## Startup configuration
 
+See the [configuration reference](configuration-reference.md) for all startup fields, types, fresh-state defaults, and persisted settings.
+
 Use `rustle-sync serve --config /path/to/config.json` to load a configuration file. Startup configuration files support JSONC comments (`//` and `/* ... */`). To generate a commented template or validate a file and print normalized standard JSON (with comments stripped), run:
 
 ```sh

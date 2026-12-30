@@ -434,11 +434,28 @@ type PeerHistory = BTreeMap<(Vec<u8>, PeerId), PeerStatus>;
 struct PeerStatus {
     name: Option<String>,
     sessions: usize,
+    direct_sessions: usize,
     last_seen: i64,
     transport: &'static str,
     address: Option<SocketAddr>,
     last_direct: Option<Instant>,
     last_reconciled: Option<Instant>,
+}
+
+fn peer_contact_status(
+    history: &PeerHistory,
+    share: &[u8],
+    peer: Option<PeerId>,
+) -> (bool, bool, Option<Instant>) {
+    peer.and_then(|peer| {
+        let status = history.get(&(share.to_vec(), peer))?;
+        Some((
+            status.sessions != 0,
+            status.sessions != 0 && status.direct_sessions == 0,
+            status.last_direct,
+        ))
+    })
+    .unwrap_or_default()
 }
 
 /// The authenticated session already decided whether its failure was
@@ -503,6 +520,9 @@ struct Contacts {
     // A relay reaches a peer ID, not one of its advertised addresses.
     // Keep its lease and idle/backoff history independent of direct routes.
     relays: HashMap<RelayContactKey, (bool, ContactAttempt)>,
+    // Last successful outbound direct route. Keep it preferred between polls,
+    // but discard it on failure or when its discovery disappears.
+    preferred_direct: HashMap<RelayContactKey, ContactKey>,
 }
 
 impl Contacts {
@@ -1417,6 +1437,23 @@ impl Node {
                         || active.contains(key)
                 });
             }
+            let known_routes: HashSet<_> = candidates
+                .iter()
+                .filter_map(|candidate| {
+                    Some(((candidate.id.to_owned(), candidate.peer?), candidate.key()))
+                })
+                .collect();
+            attempts
+                .preferred_direct
+                .retain(|peer, route| known_routes.contains(&(peer.clone(), route.clone())));
+            candidates.retain(|candidate| {
+                candidate.peer.is_none_or(|peer| {
+                    attempts
+                        .preferred_direct
+                        .get(&(candidate.id.to_owned(), peer))
+                        .is_none_or(|route| *route == candidate.key())
+                })
+            });
             candidates.sort_by_cached_key(|contact| {
                 attempts
                     .started
@@ -1614,16 +1651,7 @@ impl Node {
         folder: &Folder,
         peer: Option<PeerId>,
     ) -> (bool, bool, Option<Instant>) {
-        peer.and_then(|peer| {
-            let history = self.peer_history.lock().unwrap();
-            let status = history.get(&(folder.key.share.clone(), peer))?;
-            Some((
-                status.sessions != 0,
-                status.transport == "relay",
-                status.last_direct,
-            ))
-        })
-        .unwrap_or_default()
+        peer_contact_status(&self.peer_history.lock().unwrap(), &folder.key.share, peer)
     }
 
     fn connect(
@@ -1636,6 +1664,24 @@ impl Node {
         standard_lan: bool,
         dht_only: bool,
     ) -> Result<Option<bool>> {
+        let route = (hex::encode(&folder.key.share), host.id(), utp_only);
+        let peer_route = expected.map(|peer| (route.0.clone(), peer));
+        let direct_active = || {
+            let (active, relaying, _) = self.contact_status(&folder, expected);
+            active && !relaying
+        };
+        let remember_direct = |result: &Result<bool>| {
+            if let Some(peer) = &peer_route {
+                let mut contacts = self.contacts.lock().unwrap();
+                if result.is_ok() {
+                    contacts
+                        .preferred_direct
+                        .insert(peer.clone(), route.clone());
+                } else if contacts.preferred_direct.get(peer) == Some(&route) {
+                    contacts.preferred_direct.remove(peer);
+                }
+            }
+        };
         let mut self_dial = None;
         let mut skipped_self = false;
         if self.tcp_enabled && !utp_only {
@@ -1647,11 +1693,16 @@ impl Node {
                         skipped_self = true;
                         continue;
                     }
+                    if direct_active() {
+                        return Ok(Some(false));
+                    }
                     if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
                     {
                         match self.connect_tunnel(stream.into(), &folder, expected, standard_lan) {
                             Ok(tunnel) => {
-                                return self.sync_session(tunnel, folder, false).map(Some)
+                                let result = self.sync_session(tunnel, folder, false);
+                                remember_direct(&result);
+                                return result.map(Some);
                             }
                             Err(error) if error.is::<crate::wire::LocalPeerError>() => {
                                 self.record_self_endpoint(address);
@@ -1678,6 +1729,9 @@ impl Node {
                         skipped_self = true;
                         continue;
                     }
+                    if direct_active() {
+                        return Ok(Some(false));
+                    }
                     if let Ok(stream) = endpoint.connect(address) {
                         match self.connect_tunnel(
                             Stream::Utp(stream, address),
@@ -1686,7 +1740,9 @@ impl Node {
                             false,
                         ) {
                             Ok(tunnel) => {
-                                return self.sync_session(tunnel, folder, false).map(Some)
+                                let result = self.sync_session(tunnel, folder, false);
+                                remember_direct(&result);
+                                return result.map(Some);
                             }
                             Err(error) if error.is::<crate::wire::LocalPeerError>() => {
                                 self.record_self_endpoint(address);
@@ -1695,6 +1751,12 @@ impl Node {
                         }
                     }
                 }
+            }
+        }
+        if let Some(peer) = &peer_route {
+            let mut contacts = self.contacts.lock().unwrap();
+            if contacts.preferred_direct.get(peer) == Some(&route) {
+                contacts.preferred_direct.remove(peer);
             }
         }
         let (active, _, direct) = self.contact_status(&folder, expected);
@@ -1847,6 +1909,7 @@ impl Node {
                 let status = peers.entry(id.clone()).or_insert(PeerStatus {
                     name: None,
                     sessions: 0,
+                    direct_sessions: 0,
                     last_seen: 0,
                     transport: tunnel.transport(),
                     address: tunnel.address(),
@@ -1854,6 +1917,7 @@ impl Node {
                     last_reconciled: None,
                 });
                 status.sessions += 1;
+                status.direct_sessions += usize::from(direct);
                 status.last_seen = crate::folder::now();
                 status.transport = tunnel.transport();
                 status.address = tunnel.address();
@@ -1945,6 +2009,7 @@ impl Node {
         }
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
             status.sessions = status.sessions.saturating_sub(1);
+            status.direct_sessions = status.direct_sessions.saturating_sub(usize::from(direct));
             status.last_seen = crate::folder::now();
             if direct
                 && (result.is_ok()
@@ -3639,6 +3704,56 @@ mod management_io_tests {
     }
 
     #[test]
+    fn contact_status_uses_live_direct_sessions_not_last_transport() {
+        let mut history = PeerHistory::new();
+        let share = vec![1; 20];
+        let peer = [2; 20];
+        let last_direct = Some(Instant::now());
+        history.insert(
+            (share.clone(), peer),
+            PeerStatus {
+                name: None,
+                sessions: 2,
+                direct_sessions: 1,
+                last_seen: 0,
+                transport: "relay", // Last opened tunnel does not describe all live sessions.
+                address: None,
+                last_direct,
+                last_reconciled: None,
+            },
+        );
+        assert_eq!(
+            peer_contact_status(&history, &share, Some(peer)),
+            (true, false, last_direct)
+        );
+        assert_eq!(
+            peer_contact_status(&history, &share, None),
+            (false, false, None)
+        );
+        assert_eq!(
+            peer_contact_status(&history, &[9; 20], Some(peer)),
+            (false, false, None)
+        );
+        assert_eq!(
+            peer_contact_status(&history, &share, Some([9; 20])),
+            (false, false, None)
+        );
+        let status = history.get_mut(&(share.clone(), peer)).unwrap();
+        status.sessions -= 1;
+        status.direct_sessions -= 1;
+        status.transport = "tcp"; // Last direct session closed; a relay remains.
+        assert_eq!(
+            peer_contact_status(&history, &share, Some(peer)),
+            (true, true, last_direct)
+        );
+        history.get_mut(&(share.clone(), peer)).unwrap().sessions = 0;
+        assert_eq!(
+            peer_contact_status(&history, &share, Some(peer)),
+            (false, false, last_direct)
+        );
+    }
+
+    #[test]
     fn transient_peer_alert_requires_recent_other_reconciliation() -> Result<()> {
         let mut history = PeerHistory::new();
         let share = vec![1; 20];
@@ -3647,6 +3762,7 @@ mod management_io_tests {
         let status = |last_reconciled| PeerStatus {
             name: None,
             sessions: 1,
+            direct_sessions: 1,
             last_seen: crate::folder::now(),
             transport: "tcp",
             address: None,
