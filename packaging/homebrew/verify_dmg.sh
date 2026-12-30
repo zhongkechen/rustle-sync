@@ -26,7 +26,17 @@ hdiutil verify "$dmg"
 mount="$(mktemp -d)"
 cleanup() {
     if [[ "${mounted:-0}" == 1 ]]; then
-        hdiutil detach "$mount" >&2 || return
+        local detached=0 attempt
+        for attempt in 1 2 3 4 5; do
+            if hdiutil detach "$mount" >&2; then
+                detached=1
+                break
+            fi
+            sleep 1
+        done
+        if [[ "$detached" == 0 ]]; then
+            hdiutil detach "$mount" -force >&2 || return
+        fi
     fi
     rmdir "$mount"
 }

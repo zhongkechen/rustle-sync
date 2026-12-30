@@ -793,7 +793,6 @@ pub(crate) struct Folder {
     volume_cache: Mutex<Option<VolumeBehavior>>,
     name_conflicts: Mutex<BTreeMap<RelativePath, String>>,
     install_errors: Mutex<BTreeSet<RelativePath>>,
-    remote_live: Mutex<Option<BTreeSet<RelativePath>>>,
 }
 
 struct ApplyPlan {
@@ -806,7 +805,7 @@ struct ApplyPlan {
     conflict: Option<String>,
 }
 
-pub(crate) struct Incoming(ApplyPlan);
+pub(crate) struct Incoming(ApplyPlan, Option<Arc<BTreeSet<RelativePath>>>);
 
 impl Incoming {
     pub(crate) fn baseline(&self) -> Option<Stamp> {
@@ -853,7 +852,6 @@ impl Folder {
             volume_cache: Mutex::new(None),
             name_conflicts: Mutex::new(BTreeMap::new()),
             install_errors: Mutex::new(BTreeSet::new()),
-            remote_live: Mutex::new(None),
         })
     }
 
@@ -889,7 +887,6 @@ impl Folder {
             volume_cache: Mutex::new(None),
             name_conflicts: Mutex::new(BTreeMap::new()),
             install_errors: Mutex::new(BTreeSet::new()),
-            remote_live: Mutex::new(None),
         })
     }
 
@@ -943,10 +940,6 @@ impl Folder {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn set_remote_live(&self, paths: Option<BTreeSet<RelativePath>>) {
-        *self.remote_live.lock().unwrap() = paths;
     }
 
     pub(crate) fn name_conflict_message(&self) -> Option<String> {
@@ -1333,7 +1326,6 @@ impl Folder {
         if !self.running() {
             return Ok(());
         }
-        self.set_remote_live(None);
         let mut index = self.index.lock().unwrap();
         if !self.key.can_write() {
             let identity = if self.stored.is_some() {
@@ -1936,15 +1928,12 @@ impl Folder {
         Ok(prior == current)
     }
 
-    fn plan(&self, entry: &Value, index: &Index) -> Result<Option<ApplyPlan>> {
-        self.plan_with_rules(entry, index, None)
-    }
-
-    pub(super) fn plan_with_rules(
+    fn plan_with_rules(
         &self,
         entry: &Value,
         index: &Index,
         preloaded_rules: Option<&IgnoreRules>,
+        remote_live: Option<&BTreeSet<RelativePath>>,
     ) -> Result<Option<ApplyPlan>> {
         if let Some(advanced) = &self.key.advanced {
             advanced.verify(entry)?;
@@ -2041,8 +2030,7 @@ impl Folder {
                         .is_some_and(|path| path == existing)
                 });
                 let remote_existing_live = {
-                    let remote_live = self.remote_live.lock().unwrap();
-                    remote_live.as_ref().is_none_or(|live| {
+                    remote_live.is_none_or(|live| {
                         live.iter().any(|path| {
                             path != &disk_path
                                 && (path == &existing
@@ -2054,6 +2042,12 @@ impl Folder {
                         })
                     })
                 };
+                if logical.num("state")? == 1 && local_existing_live && remote_live.is_none() {
+                    // A completed local partial has no offering peer's live
+                    // names. Wait for reconciliation rather than permanently
+                    // recording a conflict from missing evidence.
+                    return Ok(None);
+                }
                 if logical.num("state")? == 1 && local_existing_live && remote_existing_live {
                     conflict = Some(volume::conflict_message(&disk_path, &existing));
                 } else if logical.num("state")? == 1
@@ -2188,8 +2182,16 @@ impl Folder {
     }
 
     pub(crate) fn begin(&self, entry: &Value) -> Result<Option<Incoming>> {
+        self.begin_with_remote_live(entry, None)
+    }
+
+    pub(crate) fn begin_with_remote_live(
+        &self,
+        entry: &Value,
+        remote_live: Option<Arc<BTreeSet<RelativePath>>>,
+    ) -> Result<Option<Incoming>> {
         let mut index = self.index.lock().unwrap();
-        let Some(plan) = self.plan(entry, &index)? else {
+        let Some(plan) = self.plan_with_rules(entry, &index, None, remote_live.as_deref())? else {
             return Ok(None);
         };
         if let Some(message) = plan.conflict.clone() {
@@ -2197,7 +2199,9 @@ impl Folder {
             self.record(&mut index, plan, None, None)?;
             return Ok(None);
         }
-        Ok(Some(Incoming(plan)))
+        // Keep the exact offering peer's immutable snapshot through download
+        // and commit; neither a background scan nor other peer can replace it.
+        Ok(Some(Incoming(plan, remote_live)))
     }
 
     pub(crate) fn locked_files(&self, limit: usize) -> Vec<(RelativePath, i32)> {
@@ -2251,7 +2255,7 @@ impl Folder {
 
     fn finish_inner<G>(
         &self,
-        Incoming(mut plan): Incoming,
+        Incoming(mut plan, remote_live): Incoming,
         info: Value,
         cache: &Pieces,
         commit: impl FnOnce() -> Result<G>,
@@ -2277,7 +2281,7 @@ impl Folder {
         let _commit = commit()?;
         let mut index = self.index.lock().unwrap();
         self.verify_bound_root()?;
-        if !self.current(&plan, &index)? {
+        if !self.current(&plan, &index, remote_live.as_deref())? {
             return Ok(false);
         }
         if let Some(message) = plan.conflict.clone() {
@@ -2317,10 +2321,19 @@ impl Folder {
         Ok(true)
     }
 
-    fn current(&self, plan: &ApplyPlan, index: &Index) -> Result<bool> {
+    fn current(
+        &self,
+        plan: &ApplyPlan,
+        index: &Index,
+        remote_live: Option<&BTreeSet<RelativePath>>,
+    ) -> Result<bool> {
         Ok(self
-            .plan(&plan.entry, index)?
-            .is_some_and(|current| current.initial == plan.initial))
+            .plan_with_rules(&plan.entry, index, None, remote_live)?
+            .is_some_and(|current| {
+                current.initial == plan.initial
+                    && current.rename_from == plan.rename_from
+                    && current.conflict == plan.conflict
+            }))
     }
 
     fn record(
@@ -2392,7 +2405,7 @@ impl Folder {
                     break;
                 }
             }
-            match self.plan_with_rules(entry, &index, rules.as_ref()) {
+            match self.plan_with_rules(entry, &index, rules.as_ref(), None) {
                 Ok(None) => {}
                 Ok(Some(plan)) if plan.initial.is_none() => {
                     affected.push(plan.disk_path);
@@ -2471,16 +2484,25 @@ impl Folder {
     }
 
     pub(crate) fn apply_without_data(&self, entry: &Value) -> Result<()> {
-        self.apply_without_data_inner(entry, true)
+        self.apply_without_data_inner(entry, true, None)
     }
 
-    pub(crate) fn apply_without_data_deferred(&self, entry: &Value) -> Result<()> {
-        self.apply_without_data_inner(entry, false)
+    pub(crate) fn apply_without_data_deferred(
+        &self,
+        entry: &Value,
+        remote_live: &BTreeSet<RelativePath>,
+    ) -> Result<()> {
+        self.apply_without_data_inner(entry, false, Some(remote_live))
     }
 
-    fn apply_without_data_inner(&self, entry: &Value, refresh_placeholders: bool) -> Result<()> {
+    fn apply_without_data_inner(
+        &self,
+        entry: &Value,
+        refresh_placeholders: bool,
+        remote_live: Option<&BTreeSet<RelativePath>>,
+    ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
-        let Some(plan) = self.plan(entry, &index)? else {
+        let Some(plan) = self.plan_with_rules(entry, &index, None, remote_live)? else {
             return Ok(());
         };
         let path = plan.disk_path.clone();
@@ -4567,11 +4589,9 @@ mod volume_name_tests {
         fs::write(root.join("README.md"), b"destination")?;
         folder.scan()?;
         let incoming = signed_file(&rw, &[b"Readme.md"], 0, 0)?;
-        folder.set_remote_live(Some(BTreeSet::from([
-            vec![b"README.md".to_vec()],
-            vec![b"Readme.md".to_vec()],
-        ])));
-        folder.apply_without_data(&incoming)?;
+        let remote_live =
+            BTreeSet::from([vec![b"README.md".to_vec()], vec![b"Readme.md".to_vec()]]);
+        folder.apply_without_data_deferred(&incoming, &remote_live)?;
         assert_eq!(fs::read(root.join("README.md"))?, b"destination");
         assert!(folder.name_conflict_message().is_some());
         folder.scan()?;
@@ -4605,11 +4625,11 @@ mod volume_name_tests {
         fs::write(root.join(&local), b"nfc-bytes")?;
         folder.scan()?;
         let incoming = signed_file(&rw, &[remote.as_bytes()], 0, 0)?;
-        folder.set_remote_live(Some(BTreeSet::from([
+        let remote_live = BTreeSet::from([
             vec![local.as_bytes().to_vec()],
             vec![remote.as_bytes().to_vec()],
-        ])));
-        folder.apply_without_data(&incoming)?;
+        ]);
+        folder.apply_without_data_deferred(&incoming, &remote_live)?;
         assert_eq!(fs::read(root.join(&local))?, b"nfc-bytes");
         assert!(folder.name_conflict_message().is_some());
         Ok(())
@@ -4959,10 +4979,54 @@ mod volume_name_tests {
         });
         fs::write(root.join("foo.txt"), b"rename-payload")?;
         folder.scan()?;
-        let incoming = signed_file(&rw, &[b"Foo.txt"], 14, 1)?;
-        folder.set_remote_live(Some(BTreeSet::from([vec![b"Foo.txt".to_vec()]])));
-        assert!(folder.begin(&incoming)?.is_some());
+        let payload = b"rename-payload";
+        let source = NamedTempFile::new_in(temp.path())?;
+        fs::write(source.path(), payload)?;
+        let info = make_info(source.as_file(), stamp(&source.as_file().metadata()?), &rw)?;
+        let mut main = signed_file(&rw, &[b"Foo.txt"], payload.len(), 1)?
+            .field("main")?
+            .clone();
+        main.put("hash", bytes(content_hash(&info, &rw)?));
+        let entry = rw.sign(main)?;
+        folder
+            .key
+            .verify_entry(Some(&rw.signer.as_ref().unwrap().verifying_key()), &entry)?;
+        let remote_live = Arc::new(BTreeSet::from([vec![b"Foo.txt".to_vec()]]));
+        // Without an offering peer's evidence (e.g. background cached
+        // completion), do not turn an equivalent-name check into a conflict.
+        assert!(folder.begin(&entry)?.is_none());
         assert!(folder.name_conflict_message().is_none());
+        // A scan can occur immediately after the remote list was received.
+        folder.scan()?;
+        let incoming = folder
+            .begin_with_remote_live(&entry, Some(Arc::clone(&remote_live)))?
+            .context("remote rename should have its own live paths")?;
+        let cached = folder
+            .piece_store(&entry, incoming.baseline())?
+            .context("stage")?;
+        cached.metadata(&entry, &info, &folder.key)?;
+        cached.put(0, payload)?;
+        // Another peer's simultaneous view includes both spellings; it is
+        // a conflict under that snapshot, not under the first peer's.
+        let other = BTreeSet::from([vec![b"foo.txt".to_vec()], vec![b"Foo.txt".to_vec()]]);
+        assert!(folder
+            .plan_with_rules(&entry, &folder.index.lock().unwrap(), None, Some(&other))?
+            .context("other peer's collision")?
+            .conflict
+            .is_some());
+        folder.scan()?;
+        assert!(folder.finish(incoming, info, &cached, || Ok(()))?);
+        cached.clear()?;
+        assert!(folder.name_conflict_message().is_none());
+        assert_eq!(fs::read(root.join("Foo.txt"))?, payload);
+        assert!(volume::list_names(&root)
+            .context("directory listing")?
+            .iter()
+            .any(|name| name == b"Foo.txt"));
+        assert!(!volume::list_names(&root)
+            .context("directory listing")?
+            .iter()
+            .any(|name| name == b"foo.txt"));
         Ok(())
     }
 

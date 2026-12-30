@@ -195,7 +195,6 @@ class Folder:
         self._volume = volume
         self.name_conflicts = {}
         self.install_errors = set()
-        self.remote_live = None
         self.locked_files = {}
         self.last_sync = 0
         self.peers = {}
@@ -418,9 +417,6 @@ class Folder:
         return (sys.platform == "win32"
                 or self._volume_override is not None and self._volume_override.windows_names)
 
-    def set_remote_live(self, paths):
-        self.remote_live = None if paths is None else {tuple(path) for path in paths}
-
     def disk_path(self, wire_path):
         if self.key.enc_key is not None:
             return decrypt_path(wire_path, self.key.enc_key)
@@ -480,12 +476,11 @@ class Folder:
                 return candidate
         return None
 
-    def _classify_equivalent(self, root, disk_path, live_paths, volume, *, live=True):
+    def _classify_equivalent(self, root, disk_path, live_paths, volume, *, live=True, remote_live=None):
         actual = self._actual_disk_path(root, disk_path, volume)
         if actual is None or actual == disk_path:
             return None, None, actual
         existing = self._equivalent_live(disk_path, live_paths, volume) or actual
-        remote_live = self.remote_live
         remote_existing_live = remote_live is None or any(
             path != disk_path and (
                 path == existing or (
@@ -496,6 +491,8 @@ class Folder:
             for path in remote_live
         )
         local_existing_live = existing in live_paths
+        if live and local_existing_live and remote_live is None and existing != disk_path:
+            return "defer", existing, actual
         if live and local_existing_live and remote_existing_live and existing != disk_path:
             return "conflict", existing, actual
         if live and not all(volume.normalization_only(left, right) for left, right in zip(actual, disk_path)):
@@ -637,7 +634,6 @@ class Folder:
             self.streams = stream_rules
         markers = {}
         volume = self.volume()
-        self.remote_live = None
         present_disk = observe(
             root, rules, watch,
             ignore_symlinks=True if self.key.is_ciphertext_only else self.ignore_symlinks,
@@ -1268,7 +1264,7 @@ class Folder:
                 )
             return newer(entry, record.entry, hash_fn=self.key.hash_fn)
 
-    def can_download(self, entry, *, snapshot=False):
+    def can_download(self, entry, *, snapshot=False, remote_live=None):
         """Return eligible config and root, optionally pinning the file's local fingerprint."""
         main = entry[b"main"]
         wire_p = tuple(main[b"path"])
@@ -1293,8 +1289,10 @@ class Folder:
                 return None
             live_paths = self._live_disk_paths(self.records)
             kind, existing, actual = self._classify_equivalent(
-                Path(config.path), disk_p, live_paths, volume, live=True,
+                Path(config.path), disk_p, live_paths, volume, live=True, remote_live=remote_live,
             )
+            if kind == "defer":
+                return None
             if kind == "conflict":
                 self.name_conflicts[disk_p] = conflict_message(disk_p, existing)
                 self.error = self.name_conflicts[disk_p]
@@ -1546,10 +1544,10 @@ class Folder:
         with self.lock:
             return NO_CLOBBER_UNSUPPORTED if self.install_errors else ""
 
-    def apply(self, entry, fetch):
+    def apply(self, entry, fetch, *, remote_live=None):
         try:
             self.verify_bound_root()
-            applied = self._apply(entry, fetch)
+            applied = self._apply(entry, fetch, remote_live=remote_live)
         except OSError as error:
             if isinstance(error, NoClobberUnsupported):
                 disk = self.disk_path(tuple(entry[b"main"][b"path"]))
@@ -1569,7 +1567,7 @@ class Folder:
                     self.install_errors.discard(disk)
         return applied
 
-    def _apply(self, entry, fetch):
+    def _apply(self, entry, fetch, *, remote_live=None):
         """Apply one verified remote entry, guarding against edits during transfer."""
         main = entry[b"main"]
         wire_p = tuple(main[b"path"])
@@ -1610,8 +1608,10 @@ class Folder:
                 return False
             live_paths = self._live_disk_paths(self.records)
             kind, existing, actual = self._classify_equivalent(
-                root, disk_p, live_paths, volume, live=logical[b"state"] == 1,
+                root, disk_p, live_paths, volume, live=logical[b"state"] == 1, remote_live=remote_live,
             )
+            if kind == "defer":
+                return False
             if kind == "conflict":
                 self.name_conflicts[disk_p] = conflict_message(disk_p, existing)
                 self.error = self.name_conflicts[disk_p]
