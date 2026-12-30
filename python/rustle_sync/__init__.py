@@ -4,13 +4,17 @@
 
 import sys
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 __all__ = ["Client", "RemoteEntry", "RemoteFile"]
 
 
+def _is_windows():
+    return sys.platform == "win32"
+
+
 def _require_sync_platform():
-    if sys.platform == "win32":
+    if _is_windows():
         raise NotImplementedError(
             "Native Windows sync operations are not supported yet; "
             "only help, version, and startup configuration inspection are available."

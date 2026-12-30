@@ -185,11 +185,14 @@ class RequiredChecks(unittest.TestCase):
 
     def test_image_names(self):
         actions = WORKFLOWS.parent / "actions"
-        self.assertIn("name: image-${{ inputs.implementation }}-${{ inputs.arch }}",
-                      (actions / "build-container/action.yml").read_text())
+        build = (actions / "build-container/action.yml").read_text()
         publish = (actions / "publish-container/action.yml").read_text()
+        self.assertIn("name: image-${{ inputs.implementation }}-${{ inputs.arch }}", build)
+        self.assertIn('io.github.zhongkechen.rustle-sync.implementation', build)
+        self.assertIn('bash packaging/containers/smoke.sh "$image" "$IMPLEMENTATION"', build)
         self.assertIn("pattern: image-${{ inputs.implementation }}-*", publish)
         self.assertIn("images/image-$IMPLEMENTATION-$arch/image.tar.gz", publish)
+        self.assertEqual(publish.count('io.github.zhongkechen.rustle-sync.implementation'), 2)
 
     def test_homebrew_only_full_diff_and_mixed_core_diff(self):
         # Exercise the real CLI and both Git comparison modes.

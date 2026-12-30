@@ -79,11 +79,12 @@ runpy.run_module("rustle_sync", run_name="__main__")
         # the explicit platform diagnostic branch, not Windows sync behavior.
         probe = """
 import sys
+from unittest.mock import patch
 from rustle_sync.__main__ import main
 
-sys.platform = "win32"
 sys.argv = sys.argv[1:]
-main()
+with patch("rustle_sync._is_windows", return_value=True):
+    main()
 """
         with TemporaryDirectory() as work:
             root = Path(work)

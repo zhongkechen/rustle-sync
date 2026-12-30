@@ -1014,14 +1014,14 @@ impl Session {
             );
             sorted.push((order, path, entry, logical));
         }
-        folder.set_remote_live(Some(remote_live));
+        let remote_live = Arc::new(remote_live);
         sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let split = sorted.partition_point(|(order, ..)| order.0 == 0);
         let rest = sorted.split_off(split);
         let mut directories = Vec::new();
         for (_, path, entry, logical) in sorted {
             self.check_peer_authorized()?;
-            match folder.apply_without_data_deferred(&entry) {
+            match folder.apply_without_data_deferred(&entry, &remote_live) {
                 Ok(()) => {
                     if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
                         self.file_error(error)?;
@@ -1050,7 +1050,11 @@ impl Session {
                 .collect();
             if !candidates.is_empty() {
                 let entries: Vec<&Value> = candidates.iter().map(|(_, entry)| *entry).collect();
-                let results = folder.index_unselected_batch(&entries, false)?;
+                let results = folder.index_unselected_batch_with_remote_live(
+                    &entries,
+                    false,
+                    Some(&remote_live),
+                )?;
                 for ((slot, _), handled) in candidates.into_iter().zip(results) {
                     unselected_handled[slot] = handled;
                 }
@@ -1123,7 +1127,7 @@ impl Session {
             }
             let no_data = kind != 1 || size == 0;
             if deleted || no_data {
-                match folder.apply_without_data_deferred(&entry) {
+                match folder.apply_without_data_deferred(&entry, &remote_live) {
                     Ok(()) => {
                         if let Err(error) = folder.restore_indexed_parent_mtime(&path) {
                             self.file_error(error)?;
@@ -1134,7 +1138,9 @@ impl Session {
                     Err(error) => self.file_error(error)?,
                 }
             } else if entry.number_or("have", 0)? > 0 {
-                let Some(incoming) = folder.begin(&entry)? else {
+                let Some(incoming) =
+                    folder.begin_with_remote_live(&entry, Some(Arc::clone(&remote_live)))?
+                else {
                     continue;
                 };
                 let Some(cache) = folder.piece_store(&entry, incoming.baseline())? else {
@@ -1168,7 +1174,6 @@ impl Session {
                 self.file_error(error)?;
             }
         }
-        folder.set_remote_live(None);
         if entry_count > 0 {
             folder.last_sync.store(now(), Ordering::Relaxed);
         }
