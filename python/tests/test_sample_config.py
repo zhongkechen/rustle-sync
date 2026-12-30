@@ -52,3 +52,25 @@ class SampleConfigTests(unittest.TestCase):
             self.assertEqual(parsed["sync_conf_url"], "https://config.example.com/sync.conf")
             self.assertEqual(parsed["webui"]["listen"], "127.0.0.1:9123")
             self.assertTrue(parsed["webui"]["force_https"])
+
+    def test_text_inputs_ignore_locale_not_invalid_bytes(self):
+        from rustle_sync.startup_config import read_config, read_key_file
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "配置.jsonc"
+            payload = '// 注释\r\n{"device_name":"设备"}'.encode("utf-8")
+            for data in (payload, b"\xef\xbb\xbf" + payload):
+                path.write_bytes(data)
+                self.assertEqual(read_config(path), {"device_name": "设备"})
+            for data in (b"// \xff\n{}", b"\xff", b"\xff\xfe{}",
+                         b'{"device_name":"\\ud800"}'):
+                path.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "configuration"):
+                    read_config(path)
+            for data in (b"ExampleToken\r\n", b"\xef\xbb\xbfExampleToken\r\n"):
+                path.write_bytes(data)
+                self.assertEqual(read_key_file(path), b"ExampleToken")
+            for data in (b"\xffExampleToken", "设备".encode("utf-8")):
+                path.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "key file"):
+                    read_key_file(path)

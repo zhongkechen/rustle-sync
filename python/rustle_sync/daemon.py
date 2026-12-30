@@ -68,7 +68,6 @@ from .relay import RelayPool
 from .schedule import rate, schedule_rules
 from .share_links import encode_folder_link, normalize_link_url
 from .store import FolderConfig, FileRecord, Store
-from .startup_config import CONFIG_COMMENT
 from .tracker import (
     DEFAULT_CONFIG_REFRESH, DEFAULT_REFRESH_INTERVAL, TrackerClient,
     format_host_port, normalize_endpoints, parse_host_port, serialize_endpoints,
@@ -3364,12 +3363,11 @@ class Node:
 
 def serve_main(args):
     from .http_api import ManagementServer
-    from .startup_config import validate_startup_config
+    from .startup_config import read_config, validate_startup_config
 
     config = {}
     if args.config:
-        content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
-        config = json.loads(content)
+        config = read_config(args.config)
         validate_startup_config(config)
     web = dict(config.get("webui", {}))
     if args.http is not None:

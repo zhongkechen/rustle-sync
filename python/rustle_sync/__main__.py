@@ -6,6 +6,7 @@ import argparse
 import binascii
 import logging
 import os
+import sys
 from pathlib import Path
 
 from . import __version__, _require_sync_platform
@@ -155,11 +156,12 @@ def _run_cli(args, cli_parser):
 
     from .client import Client
     from .tracker import parse_host_port
+    from .startup_config import read_key_file
 
     try:
         address, port = parse_host_port(args.peer)
         client = Client(
-            address, port, args.key_file.read_bytes(),
+            address, port, read_key_file(args.key_file),
             peer_id_file=args.peer_id_file, docker_network=args.docker_network,
         )
         if args.operation == "list":
@@ -193,6 +195,13 @@ def _run_cli(args, cli_parser):
 
 
 def main():
+    # Text emitted by the CLI is UTF-8 independent of the shell codepage.
+    # WindowsConsoleIO also expects UTF-8; redirected files/pipes keep the
+    # same bytes. Avoid altering nonstandard embedding/test streams.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="\n")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
     parser, subparsers = _build_parser()
     args = parser.parse_args()
 
@@ -204,17 +213,16 @@ def main():
             return
         if args.print_config:
             import json
-            from .startup_config import CONFIG_COMMENT, validate_startup_config
+            from .startup_config import read_config, validate_startup_config
 
             config = {}
             if args.config:
                 try:
-                    content = CONFIG_COMMENT.sub(lambda match: match[1] or " ", args.config.read_text())
-                    config = json.loads(content)
+                    config = read_config(args.config)
                     validate_startup_config(config)
                 except (OSError, ValueError) as error:
                     subparsers["serve"].exit(1, f"{error}\n")
-            print(json.dumps(config))
+            print(json.dumps(config, ensure_ascii=False))
             return
 
     try:
@@ -247,12 +255,13 @@ def main():
         from cryptography.exceptions import InvalidSignature
         from .decrypt import decrypt_replica
         from .portable_recovery import is_portable
+        from .startup_config import read_key_file
 
         try:
-            public = (binascii.unhexlify(args.public_key_file.read_bytes().strip())
+            public = (binascii.unhexlify(read_key_file(args.public_key_file))
                       if args.public_key_file is not None else None)
             files, directories, links, skipped = decrypt_replica(
-                args.key_file.read_bytes(), args.database, args.encrypted_folder, args.output,
+                read_key_file(args.key_file), args.database, args.encrypted_folder, args.output,
                 public_key=public,
             )
         except InvalidSignature:

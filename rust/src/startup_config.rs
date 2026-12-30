@@ -351,7 +351,57 @@ pub(crate) fn strip_json_comments(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn read_config(path: &Path) -> Result<Value> {
+    let data = read_utf8(path, "startup configuration")?;
+    let decoded = strip_json_comments(data.as_bytes())?;
+    serde_json::from_slice(&decoded)
+        .map_err(|_| anyhow::anyhow!("Invalid startup JSON configuration"))
+}
+
+/// The entire file must be valid UTF-8, including discarded JSONC comments.
+/// Accept exactly one UTF-8 BOM at the beginning, but never UTF-16/32.
+pub(crate) fn read_utf8(path: &Path, kind: &str) -> Result<String> {
     let data = fs::read(path)?;
-    let decoded = strip_json_comments(&data)?;
-    Ok(serde_json::from_slice(&decoded).context("invalid startup JSON configuration")?)
+    let data = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data);
+    String::from_utf8(data.to_vec()).map_err(|_| anyhow::anyhow!("Invalid UTF-8 {kind} file"))
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn read_key_file(path: &Path) -> Result<String> {
+    let text = read_utf8(path, "key")?;
+    ensure!(text.is_ascii(), "Invalid ASCII key file");
+    Ok(text)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn utf8_config_and_key_inputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("配置.jsonc");
+        let payload = "// 注释\r\n{\"device_name\":\"设备\"}".as_bytes();
+        fs::write(&file, payload)?;
+        assert_eq!(read_config(&file)?, json!({"device_name": "设备"}));
+        fs::write(&file, [&[0xef, 0xbb, 0xbf], payload].concat())?;
+        assert_eq!(read_config(&file)?, json!({"device_name": "设备"}));
+        for data in [
+            &b"// \xff\n{}"[..],
+            &b"\xff"[..],
+            &b"\xff\xfe{}"[..],
+            &b"{\"device_name\":\"\\ud800\"}"[..],
+        ] {
+            fs::write(&file, data)?;
+            assert!(read_config(&file).is_err());
+        }
+        {
+            fs::write(&file, b"\xef\xbb\xbfExampleToken\r\n")?;
+            assert_eq!(read_key_file(&file)?.trim(), "ExampleToken");
+            for data in [&b"\xffExampleToken"[..], "设备".as_bytes()] {
+                fs::write(&file, data)?;
+                assert!(read_key_file(&file).is_err());
+            }
+        }
+        Ok(())
+    }
 }

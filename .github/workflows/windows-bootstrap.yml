@@ -11,7 +11,7 @@ on:
       - 'resources/**'
   pull_request:
     # Run this stacked PR while its Python bootstrap parent is still open.
-    branches: [master, windows/python-wheel-bootstrap]
+    branches: [master, windows/python-wheel-bootstrap, windows/rust-msvc-bootstrap]
     paths:
       - '.github/workflows/windows-bootstrap.yml'
       - 'packaging/windows/**'
