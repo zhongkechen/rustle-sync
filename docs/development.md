@@ -51,6 +51,35 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
+### Windows transport bridge foundation
+
+The internal Rust uTP and Relay byte streams use a common bridge abstraction.
+Unix keeps its anonymous socket pair. Windows uses a temporary listener bound
+exclusively to IPv4 loopback (the socket enables `SO_EXCLUSIVEADDRUSE` before
+binding) and accepts only the connection whose two kernel-reported endpoint
+addresses match the still-open outgoing connection. It discards other
+connections, bounds setup time, and closes the listener before returning the
+pair. This does not change remote peer addresses or select TCP as the remote
+transport. The Python implementation already uses the portable
+`socket.socketpair()` interface; no wire change is needed.
+
+Until the full Windows backend builds and runs, the **same production Rust
+module and unit tests** can be compiled and executed on native Windows using
+the temporary standalone manifest:
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+```
+
+The [Windows transport bridge check](../.github/workflows/windows-bridge.yml)
+runs these unit tests, including exclusive binding, wrong-connector rejection,
+deadline, nonblocking reads, large transfer and half-close. It neither runs a
+Windows daemon nor demonstrates Windows peer connectivity. Keep issue #116
+open for native daemon integration, socket and interface/route discovery,
+network changes and full cross-platform E2E. Once the normal Rust suite runs
+on Windows, these tests can be run there directly.
+
+
 ## End-to-end tests
 
 The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. The display encoding does not change wire paths. Both daemons persist selections and exclusions as lowercase hex of the full relative local path bytes in the v1 folder configuration (ADR 0001), separate from the display string. The required credential-family `format` field distinguishes new records from pre-release records whose lists held ordinary filesystem strings. After validating existing registrations, daemons upgrade unformatted lists without guessing whether a literal filename is hex. For earlier Python volumes with surrogate-escaped invalid UTF-8 selections, first start and stop the updated Python daemon before handing the volume to Rust, because old JSON may contain isolated surrogates. Do not open an upgraded volume with an older development build. The regression exercises raw-byte and valid Unicode names together, selective download, local eviction, exact stored byte paths and restart. The actual-peer regression exercises UTF-8 Unicode and literal hex-looking names; the [Resilio filename encoding contract](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) specifies UTF-8. Independent Python daemon subprocess fixtures exercise all raw-byte names together for target-side selection, eviction and restart, plus target-to-fixture publication of the exact bytes. The protocol fixtures are reported separately from actual-peer interoperability.

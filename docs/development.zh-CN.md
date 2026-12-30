@@ -51,6 +51,29 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
+### Windows 传输桥接基础
+
+Rust 的 uTP 和 Relay 内部字节流使用同一个桥接抽象。Unix 仍使用匿名套接字对。
+Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
+`SO_EXCLUSIVEADDRUSE`），只接受与仍保持打开的主动连接在内核报告的两端地址上
+完全匹配的连接，丢弃其他连接，限制建立连接的时间，并在返回套接字对之前关闭监听器。
+这不改变远端对端地址，也不将远端传输方式切换为 TCP。Python 已使用可移植的
+`socket.socketpair()` 接口，无需改变网络协议。
+
+在完整 Windows 后端可构建和运行之前，可以用临时的独立 manifest 在原生 Windows
+编译并执行**同一个生产 Rust 模块及其单元测试**：
+
+```powershell
+cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+```
+
+[Windows 传输桥接检查](../.github/workflows/windows-bridge.yml)运行这些单元测试，
+覆盖独占绑定、拒绝错误连接、建立连接的截止时间、非阻塞读取、大数据传输和半关闭。
+这不是 Windows 守护进程或对端互操作测试；#116 仍需完成原生守护进程集成、套接字及
+网络接口与路由发现、网络变化和完整跨平台 E2E。正常 Rust 测试集可在 Windows 运行后，
+即可直接通过该测试集执行这些用例。
+
+
 ## 端到端测试
 
 管理文件列表使用原始字节路径标识文件并合并分片进度。JSON 的 `name` 和 `path` 字段中，每个无效 UTF-8 字节表示为 `\xNN`（小写十六进制）；有效 UTF-8 字符不变。索引文件名不允许反斜杠，因此这些显示名称互不冲突。文件 ID 仍根据原始字节路径计算哈希。该显示编码不改变网络路径。两种守护进程都按 ADR 0001，将选择和排除路径的完整本地相对路径字节持久化为 v1 目录配置中的小写十六进制，独立于显示名称。必需的凭据类型字段 `format` 区分新记录和仍以普通文件系统字符串存放路径的预发布记录。守护进程在验证现有注册后升级无格式字段的列表，不猜测文件名是否为十六进制。旧版 Python 存储卷中若含用代理转义表示的无效 UTF-8 选中路径，需先用新版 Python 启动并停止，再切换至 Rust，因为旧 JSON 可能含孤立代理码位。不要用旧开发版打开已升级的卷。回归测试覆盖原始字节和有效 Unicode 文件名同时存在时的选择下载、本地驱逐、准确持久化字节路径及重启。 真实对端测试覆盖有效 UTF-8 Unicode 文件名及看似十六进制的字面文件名；[Resilio 文件名编码说明](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) 要求 UTF-8。独立的 Python 守护进程子进程夹具覆盖全部原始字节路径的目标端选择、驱逐、重启及由目标端发布精确字节的反向传输。协议夹具与真实对端互操作结果分开报告。

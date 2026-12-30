@@ -4,6 +4,7 @@
 
 mod advanced;
 mod bencode;
+mod bridge_stream;
 pub mod cli;
 mod crypto;
 pub mod daemon;
