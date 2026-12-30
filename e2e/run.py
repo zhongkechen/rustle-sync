@@ -192,9 +192,28 @@ def run_suite(args, specs, needs_peer, selected, report):
     cls = VerboseResult if args.verbose else unittest.TextTestResult
     if report is not None:
         cls = result_type(cls, report)
+
+    class LeasedResult(cls):
+        def startTest(self, test):
+            # Keep leases until unittest has finished all endpoint cleanups.
+            # The suite's stack also handles an interrupted test runner.
+            self.port_scope = suite.enter_context(ExitStack())
+            self.port_scope.enter_context(client_adapters.port_lease_scope())
+            try:
+                super().startTest(test)
+            except BaseException:
+                self.port_scope.close()
+                raise
+
+        def stopTest(self, test):
+            try:
+                super().stopTest(test)
+            finally:
+                self.port_scope.close()
+
     # In parallel the parent prints complete result lines as cases finish.
     verbosity = 1 if args.verbose else (0 if args.jobs > 1 else 2)
-    runner = unittest.TextTestRunner(verbosity=verbosity, resultclass=cls)
+    runner = unittest.TextTestRunner(verbosity=verbosity, resultclass=LeasedResult)
     with wait_overrides(timeout=args.timeout, quiet_time=args.quiet_time), ExitStack() as suite:
         entered = []
         for role, spec in specs:
