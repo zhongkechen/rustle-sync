@@ -383,7 +383,7 @@ class ManagementTests(DaemonTestCase):
             node.start(10)
             assert_settings(updated)
 
-    @requires_version("rustle", feature="management")
+    @requires_version("v2", feature="management")
     def test_receive_directory_prompt_setting_is_shared_and_persistent(self):
         node = self.start_node("receive-directory-prefs")
         first, second = node.share / "first", node.share / "second"
@@ -608,8 +608,7 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(all(event["folder"] == followed["id"] for event in events))
         self.assertNotIn(owner["key"], json.dumps(events))
 
-    @requires_version("v2", feature="management")
-    def test_folder_status_reports_sync_activity_and_preferences(self):
+    def synced_folder_status(self):
         sender = self.start_node("folder-status-source", command=self.peer_cli_command)
         receiver = self.start_node("folder-status-target")
         owned = sender.add("ab")
@@ -624,6 +623,11 @@ class ManagementTests(DaemonTestCase):
             [folder] = receiver.http("GET", "folders")["folders"]
             return folder
         wait_until(lambda: status()["lastsync"] > 0 and status()["onlinepeerscount"] > 0)
+        return receiver, fid, status
+
+    @requires_version("v2", feature="management")
+    def test_folder_status_reports_sync_activity_and_preferences(self):
+        receiver, fid, status = self.synced_folder_status()
         current = status()
         self.assertEqual(current["id"], fid)
         self.assertTrue(current["has_key"])
@@ -633,6 +637,16 @@ class ManagementTests(DaemonTestCase):
         self.assertNotIn("secret", current)
         activity = receiver.http("GET", "folders/activity")["activity"][0]
         self.assertGreater(activity["lastsync"], 0)
+        receiver.http("PATCH", f"folders/{fid}/prefs", {"paused": True})
+        current = status()
+        self.assertTrue(current["paused"])
+        self.assertFalse(current["selectivesync"])
+        self.assertEqual((receiver.share / "status.txt").read_bytes(), b"observable status")
+
+    @requires_version("v3", feature="management")
+    def test_folder_status_preserves_download_when_selective_sync_enabled(self):
+        receiver, fid, status = self.synced_folder_status()
+        self.assertFalse(status()["selectivesync"])
         receiver.http("PATCH", f"folders/{fid}/prefs", {"paused": True})
         receiver.http("PATCH", f"folders/{fid}", {"synclevel": 1})
         current = status()
@@ -1428,7 +1442,7 @@ class ManagementTests(DaemonTestCase):
         self.assertTrue(response["value"]["usetracker"])
         self.assertTrue(response["value"]["relay"])
 
-    @requires_version("v3", feature="management")
+    @requires_version("v2", feature="management")
     def test_folder_known_hosts_can_be_replaced_atomically_and_persisted(self):
         node = self.start_node("replace-folder-hosts")
         fid = node.add("ab")["id"]
