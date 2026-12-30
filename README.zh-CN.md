@@ -45,6 +45,8 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 
 ## 快速开始
 
+首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)开始，完成安装、首次同步验证及长期部署。
+
 ### 安装
 
 从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本，并按需选择下文的一种安装方式。各安装渠道应使用相同的发布版本。以下命令以 `v0.6.0` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
