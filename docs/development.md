@@ -80,6 +80,27 @@ network changes and full cross-platform E2E. Once the normal Rust suite runs
 on Windows, these tests can be run there directly.
 
 
+### Direct CLI Docker process bridge foundation
+
+The Rust direct CLI's `--docker-network` relay now connects its Docker child
+stdio through the same private byte-stream abstraction. Python also forwards
+child pipes through a socket pair, rather than passing pipe handles to
+`select()` (which only accepts sockets on Windows). Both retain internal
+network inspection, `ubuntu:24.04`, and `--pull=never`; regular direct CLI
+commands do not require Docker. Closing the bridge shuts down the socket,
+terminates/reaps the direct child if necessary, and bounds forwarding-worker
+cleanup. Docker-engine container removal and inherited handles of external
+descendants are separate lifecycle concerns.
+
+The native Windows bridge workflow also runs a real child-process fixture
+for both production modules: binary echo over 1 MiB, stdin half-close,
+early exit, cancellation with pending output, and missing executable. The Linux
+CLI command-shim case validates signed listing and binary transfer against a
+real peer, not an actual Docker network. Full installed Windows CLI acceptance
+requires a Windows Docker CLI with a Linux container engine, locally available
+relay image, internal bridge and an isolated peer (see #234/#537). Neither
+the child fixture nor shim establishes Windows synchronization support.
+
 ## End-to-end tests
 
 The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. The display encoding does not change wire paths. Both daemons persist selections and exclusions as lowercase hex of the full relative local path bytes in the v1 folder configuration (ADR 0001), separate from the display string. The required credential-family `format` field distinguishes new records from pre-release records whose lists held ordinary filesystem strings. After validating existing registrations, daemons upgrade unformatted lists without guessing whether a literal filename is hex. For earlier Python volumes with surrogate-escaped invalid UTF-8 selections, first start and stop the updated Python daemon before handing the volume to Rust, because old JSON may contain isolated surrogates. Do not open an upgraded volume with an older development build. The regression exercises raw-byte and valid Unicode names together, selective download, local eviction, exact stored byte paths and restart. The actual-peer regression exercises UTF-8 Unicode and literal hex-looking names; the [Resilio filename encoding contract](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) specifies UTF-8. Independent Python daemon subprocess fixtures exercise all raw-byte names together for target-side selection, eviction and restart, plus target-to-fixture publication of the exact bytes. The protocol fixtures are reported separately from actual-peer interoperability.

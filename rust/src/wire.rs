@@ -307,7 +307,7 @@ impl Stream {
                 Self::Relayed(stream, _) | Self::Utp(stream, _) => {
                     recv(stream, &mut probe[..], flags)
                 }
-                Self::Docker(stream) => recv(&stream.socket, &mut probe[..], flags),
+                Self::Docker(stream) => recv(&stream.bridge.socket, &mut probe[..], flags),
                 Self::Tls(stream) => recv(stream.get_ref(), &mut probe[..], flags),
             };
             if matches!(closed, Ok((_, 0))) {
@@ -322,7 +322,7 @@ impl Stream {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.set_read_timeout(timeout),
-            Self::Docker(stream) => stream.socket.set_read_timeout(timeout),
+            Self::Docker(stream) => stream.bridge.socket.set_read_timeout(timeout),
             Self::Tls(stream) => stream.get_ref().set_read_timeout(timeout),
         }
         .map_err(|error| self.socket_option_error(error))
@@ -339,7 +339,7 @@ impl Stream {
             Self::Relayed(stream, _) | Self::Utp(stream, _) => {
                 stream.set_write_timeout(Some(IO_TIMEOUT))
             }
-            Self::Docker(stream) => stream.socket.set_write_timeout(Some(IO_TIMEOUT)),
+            Self::Docker(stream) => stream.bridge.socket.set_write_timeout(Some(IO_TIMEOUT)),
             Self::Tls(stream) => stream.get_ref().set_write_timeout(Some(IO_TIMEOUT)),
         }
         .map_err(|error| self.socket_option_error(error))
@@ -370,9 +370,20 @@ impl Stream {
                 }
             }
             Self::Docker(stream) => {
-                rustix::net::recv(&stream.socket, &mut [0][..], rustix::net::RecvFlags::PEEK)
+                #[cfg(unix)]
+                {
+                    rustix::net::recv(
+                        &stream.bridge.socket,
+                        &mut [0][..],
+                        rustix::net::RecvFlags::PEEK,
+                    )
                     .map(|(_, length)| length)
                     .map_err(Into::into)
+                }
+                #[cfg(windows)]
+                {
+                    stream.bridge.socket.peek(&mut [0])
+                }
             }
             Self::Tls(stream) => loop {
                 match stream.ssl_peek(&mut [0]) {
@@ -433,7 +444,7 @@ impl Read for Stream {
         match self {
             Self::Tcp(stream) => stream.read(out),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.read(out),
-            Self::Docker(stream) => stream.socket.read(out),
+            Self::Docker(stream) => stream.bridge.socket.read(out),
             Self::Tls(stream) => match stream.read(out) {
                 Ok(size) => Ok(size),
                 Err(error) if is_tls_eof_io(&error) => Ok(0),
@@ -448,7 +459,7 @@ impl Write for Stream {
         match self {
             Self::Tcp(stream) => stream.write(data),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.write(data),
-            Self::Docker(stream) => stream.socket.write(data),
+            Self::Docker(stream) => stream.bridge.socket.write(data),
             Self::Tls(stream) => match stream.write(data) {
                 Ok(size) => Ok(size),
                 Err(error) if is_tls_eof_io(&error) => {
@@ -463,7 +474,7 @@ impl Write for Stream {
         match self {
             Self::Tcp(stream) => stream.flush(),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.flush(),
-            Self::Docker(stream) => stream.socket.flush(),
+            Self::Docker(stream) => stream.bridge.socket.flush(),
             Self::Tls(stream) => stream.flush(),
         }
     }

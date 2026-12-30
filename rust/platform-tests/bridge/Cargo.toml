@@ -13,3 +13,8 @@ path = "../../src/bridge_stream.rs"
 
 [target.'cfg(windows)'.dependencies]
 socket2 = { version = "0.6.7", features = ["all"] }
+
+[[bin]]
+name = "bridge-pipe-fixture"
+path = "pipe_fixture.rs"
+test = false

@@ -17,6 +17,7 @@ mod lan;
 mod links;
 mod management_http;
 mod peer;
+mod process_bridge;
 mod rate;
 mod relay;
 mod tracker;
