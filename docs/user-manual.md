@@ -122,7 +122,7 @@ all these ports publicly.
 | Select files, evict local copies, use placeholders, or store ciphertext | [What each node keeps](rustle-sync-usage.md#choose-what-each-node-keeps) |
 | Pause, resume, limit bandwidth and resume pieces | [Status](rustle-sync-usage.md#check-status-pause-and-resume) and [transfer settings](rustle-sync-usage.md#scanning-bandwidth-limits-and-resuming-from-multiple-sources) |
 | Send files once, archive older versions, recover data | [Transfers and archives](rustle-sync-usage.md#file-transfers-archives-and-recovery) and [offline F recovery](../python/docs/cli.md#offline-recovery-from-an-encrypted-replica) |
-| Automate one-shot list/pull/resume/publish/delete | [Shared CLI guide](../python/docs/cli.md) |
+| Automate one-shot list/pull/resume/publish/delete | [CLI command reference](cli-reference.md), [shared CLI guide](../python/docs/cli.md) |
 | Import a stopped client's data | [Migration](../python/docs/cli.md#migrate-a-stopped-clients-state) |
 | Inspect a problem or automate management | [Diagnostics](rustle-sync-usage.md#status-and-diagnostics), [management API](rustle-sync-usage.md#use-the-management-api), [Python API](../python/docs/python-api.md) |
 
