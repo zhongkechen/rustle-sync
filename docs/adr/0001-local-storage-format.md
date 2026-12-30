@@ -4,10 +4,11 @@ English | [简体中文](0001-local-storage-format.zh-CN.md)
 
 **Status** Draft · **Format** v1 · **SQLite baseline** [#7](https://github.com/zhongkechen/rustle-sync/pull/7)
 
-This draft defines the **target v1 format** for both daemons. Rustle Sync
-has no stable release. Earlier development volumes carry no compatibility
-or migration requirement. Rust and Python at the same revision must agree
-on the whole format, including interrupted operations.
+This draft defines the **target v1 format** for both daemons. The SQLite
+baseline shipped in `v0.6.0`, while the protected-volume and encryption
+extensions below remain draft and unimplemented. Earlier development volumes
+carry no compatibility or migration requirement. Rust and Python at the same
+revision must agree on the whole format, including interrupted operations.
 
 **Implementation status.** The daemons share a SQLite schema. The protected
 layout, recovery generations, snapshot records and other requirements below
