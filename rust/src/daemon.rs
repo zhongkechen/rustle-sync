@@ -43,6 +43,8 @@ pub(crate) mod sqlite_store;
 mod startup_config;
 mod watch;
 mod web;
+#[cfg(windows)]
+mod windows_shutdown;
 
 use discovery::{Discovered, Discovery};
 use jobs::Job;
@@ -82,6 +84,7 @@ fn dht_refresh_interval(configured: Option<f64>) -> Result<Duration> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
+#[cfg(unix)]
 extern "C" fn stop_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
 }
@@ -3328,6 +3331,7 @@ pub fn serve(options: Options) -> Result<()> {
     // Apply any already-visible linked-folder tombstones before serving peers.
     node.log(node.refresh_master());
     // The handlers only set a lock-free flag. The main loop owns shutdown.
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop_signal as *const () as libc::sighandler_t);
         libc::signal(
@@ -3335,6 +3339,8 @@ pub fn serve(options: Options) -> Result<()> {
             stop_signal as *const () as libc::sighandler_t,
         );
     }
+    #[cfg(windows)]
+    windows_shutdown::install().context("install Windows console shutdown handler")?;
     let network_check = config.network_check_interval.unwrap_or(5.0);
     ensure!(
         (0.0..=86400.0).contains(&network_check),

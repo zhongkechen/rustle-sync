@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import signal
 import socket
 import socketserver
 from threading import BoundedSemaphore, Event, RLock, Thread
@@ -60,6 +59,7 @@ from .master import (
 )
 from .nat import DEFAULT_LEASE_DURATION, NATPMP_PORT, PortMapper, SSDP_MULTICAST
 from .peer import accept_peer, sync_peer, sync_peer_connection
+from .shutdown import install_handlers, wait_for_stop
 from .protocol import (
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
     LocalPeerError, SocketWire, StandardKey,
@@ -3390,17 +3390,13 @@ def serve_main(args):
     try:
         node = Node(store, config)
         with ManagementServer(endpoint(web.get("listen", "127.0.0.1:8888"), allow_zero=True), node, web) as http:
-            def stopped(*_):
-                node.stopping.set()
-
-            signal.signal(signal.SIGINT, stopped)
-            signal.signal(signal.SIGTERM, stopped)
+            stop_requested = install_handlers()
             node.start()
             worker = Thread(target=http.serve_forever, name="rustle-sync-http", daemon=True)
             worker.start()
             print(f"Management HTTP {format_host_port(http.server_address[0], http.server_address[1])}", flush=True)
             print(f"Peer TCP {format_host_port(node.peer_server.server_address[0], node.peer_port)}", flush=True)
-            node.stopping.wait()
+            wait_for_stop(node.stopping, stop_requested)
             http.shutdown()
             worker.join()
     finally:
