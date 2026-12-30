@@ -4,6 +4,7 @@
 
 import hashlib
 from ipaddress import IPv6Address
+from contextlib import suppress
 import base64
 import ssl
 import time
@@ -105,11 +106,13 @@ class DiscoveryTests(DaemonTestCase):
             # Cover repeated get_peers replies and the first failed-contact retry.
             observe_for("no self addresses or repeated hairpin dials", 3, check)
 
-    @requires_version("rustle", feature="discovery")
+    @requires_version("v2", feature="discovery")
     def test_tracker_prefers_verified_direct_route_and_recovers_on_loss(self):
         # The Tracker advertises one reachable external endpoint, followed by
         # a distinct unusable local endpoint of the *same* peer. Both fixture
         # listeners are loopback-only: no traffic goes to an actual private LAN.
+        # The selected peer only registers and supplies files. All diagnostic
+        # queries and dial/transfer assertions concern the selected target.
         key = exchange({"operation": "generate"})
         share = bytes.fromhex(key["share"])
         registered = Event()
@@ -117,6 +120,8 @@ class DiscoveryTests(DaemonTestCase):
         primary_lost = Event()
         lock = Lock()
         registrations = {}
+        target_id = None
+        primary_connections = []
         counts = {"primary": 0, "alternate": 0, "replies": 0}
 
         def compact(port):
@@ -130,15 +135,19 @@ class DiscoveryTests(DaemonTestCase):
                         size = struct.unpack("!I", header)[0]
                         if size == 0:
                             continue
+                        if size > 8192:
+                            return
                         request = decode(self.rfile.read(size))
+                        if request.get(b"m") != b"get_peers":
+                            return
                         peers = []
                         if request.get(b"share") == share:
                             pid = request[b"peer"]
                             with lock:
-                                if not registrations:
+                                if target_id is None:
                                     registrations["source"] = pid
                                     registered.set()
-                                elif pid != registrations["source"]:
+                                elif pid == target_id and pid != registrations.get("source"):
                                     item = {b"p": registrations["source"], b"a": compact(primary_port)}
                                     if advertise_alternate.is_set():
                                         item[b"la"] = compact(alternate_port)
@@ -153,22 +162,24 @@ class DiscoveryTests(DaemonTestCase):
         server = socketserver.ThreadingTCPServer((LOOPBACK, 0), Tracker)
         server.daemon_threads = True
         tracker = self.serve_fixture(server)
-        config = {"enable_dht": False, "lan_discovery": False,
-                  "trackers": [f"{LOOPBACK}:{tracker}"], "tracker_protocols": ["tcp"],
-                  "tracker_refresh_interval": 0.5, "tunnel_protocols": ["tcp"],
-                  "folder_rescan_interval": 0.5, "max_parallel_peers": 4}
+        config = {"enable_dht": False, "lan_discovery": False, "enable_utp": False,
+                  "folder_config": {"trackers": [{"addr": f"{LOOPBACK}:{tracker}"}]},
+                  "tunnel_protocols": ["tcp"]}
         prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
         source = self.start_node("direct-source", command=self.peer_command, **config)
         source.control("share_join", path=str(source.share), secret=key["write_key"], **prefs)
-        primary, _ = count_downstream_from(source.peer_port)
-        alternate, _ = count_downstream_from(source.peer_port)
+        primary, primary_bytes = count_downstream_from(source.peer_port)
+        alternate, alternate_bytes = count_downstream_from(source.peer_port)
         primary_port = primary.server_address[1]
         alternate_port = alternate.server_address[1]
 
         def primary_dial(request, address):
             with lock:
                 counts["primary"] += 1
-            return not primary_lost.is_set()
+                if primary_lost.is_set():
+                    return False
+                primary_connections.append(request)
+                return True
 
         def alternate_dial(request, address):
             with lock:
@@ -180,7 +191,13 @@ class DiscoveryTests(DaemonTestCase):
         self.serve_fixture(primary)
         self.serve_fixture(alternate)
         wait_for("source registered on isolated Tracker", 10, registered.is_set)
-        target = self.start_node("direct-target", **config)
+        target = self.start_node("direct-target", tracker_protocols=["tcp"], tracker_refresh_interval=0.5,
+                                 folder_rescan_interval=0.5, max_parallel_peers=4, **config)
+        # Only the target ever receives the synthetic candidate addresses;
+        # any connection to the two proxies is therefore a target-side dial.
+        tested_peer_id = bytes.fromhex(target.http("GET", "client")["peerid"])
+        with lock:
+            target_id = tested_peer_id
         folder = target.http("POST", "folders", {
             "secret": key["read_key"], "path": str(target.share), **prefs,
         })
@@ -189,28 +206,35 @@ class DiscoveryTests(DaemonTestCase):
         first = target.share / "first.txt"
         wait_for("first file and completed direct reconciliation", 20, lambda: (
             first.is_file() and first.read_bytes() == b"first direct route"
+            and counts["primary"] > 0 and bool(primary_bytes)
             and target.http("GET", "client/session")["completed_outbound_tunnels"] >= 1
         ))
-        initial = counts["primary"]
+        initial = sum(primary_bytes)
         advertise_alternate.set()
         wait_for("repeated ambiguous local candidate announcements", 10, lambda: counts["replies"] >= 3)
         (source.share / "second.txt").write_bytes(b"second direct route")
         second = target.share / "second.txt"
         wait_for("new file still uses the direct route", 20, lambda: (
             second.is_file() and second.read_bytes() == b"second direct route"
-            and counts["primary"] > initial
+            and sum(primary_bytes) > initial
         ))
         observe_for("alternate endpoint is not repeatedly dialed", 4,
                     lambda: self.assertEqual(counts["alternate"], 0))
 
         # The preferred route is now broken. The very same local candidate is
         # reachable, and must be retried rather than permanently blacklisted.
-        primary_lost.set()
+        with lock:
+            primary_lost.set()
+            # Break any already-open tunnel too, not just future connects.
+            # The remote peer may keep its TCP session open across updates.
+            for connection in primary_connections:
+                with suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
         (source.share / "third.txt").write_bytes(b"new route after direct loss")
         third = target.share / "third.txt"
         wait_for("fallback to the previously suppressed endpoint", 25, lambda: (
             third.is_file() and third.read_bytes() == b"new route after direct loss"
-            and counts["alternate"] > 0
+            and counts["alternate"] > 0 and bool(alternate_bytes)
         ))
 
     @requires_version("rustle", feature="discovery")
