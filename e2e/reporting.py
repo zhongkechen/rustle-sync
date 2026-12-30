@@ -10,6 +10,12 @@ import sys
 from time import perf_counter
 
 
+# Only publish fixed prerequisite messages, never arbitrary skip diagnostics.
+UNREADABLE_SOURCE_PRECONDITION = (
+    "Mode-000 source is readable under the runner's credentials; use an unprivileged runner"
+)
+
+
 class CaseReport:
     def __init__(self, profile):
         self.profile = profile
@@ -80,7 +86,10 @@ def result_type(base, report):
             super().addError(test, err)
 
         def addSkip(self, test, reason):
-            report.set_result(getattr(test, "test_case", test), "skipped")
+            case = getattr(test, "test_case", test)
+            report.set_result(case, "skipped")
+            if reason == UNREADABLE_SOURCE_PRECONDITION and id(case) in report.cases:
+                report.cases[id(case)]["precondition"] = UNREADABLE_SOURCE_PRECONDITION
             super().addSkip(test, reason)
 
         def addExpectedFailure(self, test, err):
@@ -121,7 +130,7 @@ def render_summary(report):
         seconds = row.get("duration_seconds")
         duration = f"{seconds:.3f} s" if seconds is not None else "—"
         values = (_cell(row["name"]), _cell(row["feature"]), duration, _cell(row["result"]),
-                  _cell(row.get("scope", "—")))
+                  _cell(row.get("precondition", row.get("scope", "—"))))
         lines.append("| " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
 

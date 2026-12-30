@@ -84,6 +84,8 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B his
 Use the shared runner to list cases, run the full suite, or select a single
 case. Listing does not require endpoints; execution requires two explicit adapters.
 
+Run daemon E2E tests without elevated privileges. The unreadable-source test requires a real permission-denied read of a nonempty mode-000 fixture before starting the target. A privileged runner that can still read it records the missing prerequisite in the JSON report and fails the selection; it does not establish coverage. After proving absence while other files publish, the case restores permissions and verifies publication of the exact bytes.
+
 Run E2E tests without `-O` or `PYTHONOPTIMIZE`. The runner refuses optimized test execution because Python removes some assertions; `--list` still works.
 
 ```sh
