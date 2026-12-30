@@ -1,10 +1,20 @@
 # Rustle Sync (`rustle-sync`)
 
+[![GitHub Release](https://img.shields.io/github/v/release/zhongkechen/rustle-sync)](https://github.com/zhongkechen/rustle-sync/releases)
+[![Crates.io](https://img.shields.io/crates/v/rustle-sync)](https://crates.io/crates/rustle-sync)
+[![PyPI](https://img.shields.io/pypi/v/rustle-sync)](https://pypi.org/project/rustle-sync/)
+[![License](https://img.shields.io/github/license/zhongkechen/rustle-sync)](LICENSE)
+[![Rust CI](https://img.shields.io/github/actions/workflow/status/zhongkechen/rustle-sync/rust-ci.yml?branch=master&label=Rust%20CI)](https://github.com/zhongkechen/rustle-sync/actions/workflows/rust-ci.yml)
+[![Python CI](https://img.shields.io/github/actions/workflow/status/zhongkechen/rustle-sync/python-ci.yml?branch=master&label=Python%20CI)](https://github.com/zhongkechen/rustle-sync/actions/workflows/python-ci.yml)
+[![macOS CI](https://img.shields.io/github/actions/workflow/status/zhongkechen/rustle-sync/macos-ci.yml?branch=master&label=macOS%20CI)](https://github.com/zhongkechen/rustle-sync/actions/workflows/macos-ci.yml)
+[![Packaging CI](https://img.shields.io/github/actions/workflow/status/zhongkechen/rustle-sync/packaging-ci.yml?branch=master&label=Packaging%20CI)](https://github.com/zhongkechen/rustle-sync/actions/workflows/packaging-ci.yml)
+[![CodeQL](https://img.shields.io/github/actions/workflow/status/zhongkechen/rustle-sync/codeql.yml?branch=master&label=CodeQL)](https://github.com/zhongkechen/rustle-sync/actions/workflows/codeql.yml)
+
 English | [简体中文](README.zh-CN.md)
 
 ## Project Overview
 
-Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface for setting up and managing sync.
+Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface in 10 languages for setting up and managing sync.
 
 - **Create or join a share easily.** Choose a folder to create a share key. On another device, simply paste the key and choose a local folder to join, with no separate device pairing. The key grants read-only or read-write access.
 - **Send files once.** Create an expiring link without setting up a permanent share.
@@ -39,16 +49,16 @@ New to Rustle Sync? Follow the [user manual](docs/user-manual.md) from installat
 
 ### Installation
 
-Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), including prereleases, and choose one installation method below. Use matching release versions across deployment channels. The commands below use `v0.5.0-alpha.2` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
+Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) and choose one installation method below. Use matching release versions across deployment channels. The commands below use `v0.6.0` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
 
-> The alpha releases focus on Linux and A/B standard-share interoperability with Resilio Sync 3.1.3. Other features and platforms remain experimental; use disposable test data or backed-up directories. Prereleases do not establish stable compatibility guarantees.
+> Stable `v0.6.0` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations. Experimental features and prereleases do not establish stable compatibility guarantees.
 
 #### Standalone Linux binary (recommended)
 
 Download the matching `rustle-sync-<version>-linux-x86_64.tar.gz` or `rustle-sync-<version>-linux-aarch64.tar.gz` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) into the same directory. No separate Rust, OpenSSL or SQLite installation is required; the Web UI is bundled. Supported baseline: glibc 2.35 and Linux kernel 5.15 or newer (Ubuntu 22.04+, Debian 12+); musl and glibc 2.34 (RHEL/Rocky 9) are not supported by these binaries.
 
 ```sh
-version=0.5.0-alpha.2
+version=0.6.0
 arch=$(uname -m)  # x86_64 or aarch64
 archive="rustle-sync-$version-linux-$arch.tar.gz"
 sha256sum -c "$archive.sha256" &&
@@ -66,20 +76,21 @@ Keep `$HOME/.local/bin` in your shell's `PATH`. See [daemon deployment](docs/rus
 Download `rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), when attached to the selected release. In the download directory, verify the checksum before opening the DMG:
 
 ```sh
-shasum -a 256 -c rustle-sync-0.5.0-alpha.2-macos-arm64.dmg.sha256
+shasum -a 256 -c rustle-sync-0.6.0-macos-arm64.dmg.sha256
 ```
 
 Drag `Rustle Sync.app` to `Applications` and launch it. The menu bar app keeps management on loopback; the bundled CLI is `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`.
 
-- **Configuration and logs:** State and `config.json` live in `~/Library/Application Support/Rustle Sync`; logs are written to `~/Library/Logs/Rustle Sync/daemon.log` (automatically rotated at 5 MiB to `daemon.log.1`). Set a custom port or `webui.force_https` (including a local self-signed `ssl_certificate`) in `config.json`, then restart the daemon from the menu.
+- **Configuration and logs:** State and `config.json` live in `~/Library/Application Support/Rustle Sync` (first launch creates a commented `config.json` template if none exists); logs are written to `~/Library/Logs/Rustle Sync/daemon.log` (automatically rotated at 5 MiB to `daemon.log.1`). Set a custom port or `webui.force_https` (including a local self-signed `ssl_certificate`) in `config.json`, then restart the daemon from the menu.
 - **Quick controls:** The menu bar refreshes local status every five seconds, showing pause/error state, recent file-transfer activity (idle does not guarantee every file is synchronized), active shares, and online share-peer counts. Use **Pause Sync** / **Resume Sync**, the **Shares** submenu for opening local folders and rescanning active, unpaused standard shares, or **Status & Diagnostics** for unacknowledged alerts. If management authentication is configured, native controls are disabled and the menu directs you to sign in and manage sync in the Web UI; it never reads or stores credentials.
+- **Selective placeholders:** Opening a `.rsls` placeholder file launches or focuses `Rustle Sync.app` and opens the share view in the Web UI so you can request the download (it does not automatically download on open).
 - **Startup and recovery:** Use **Launch at Login** in the menu bar to manage a per-user LaunchAgent (`~/Library/LaunchAgents/io.github.zhongkechen.rustle-sync.plist`). Unexpected daemon exits are retried with bounded backoff and checked again after system sleep/wake.
 - **macOS permissions:** If macOS blocks access to `Desktop`, `Documents`, `Downloads`, removable volumes, or LAN discovery, enable Rustle Sync under **System Settings → Privacy & Security** (**Files & Folders** / **Full Disk Access** and **Local Network**), then select **Restart Daemon**. Existing files and sync history are preserved while a folder is inaccessible.
 
-#### Homebrew (planned stable-release channel)
+#### Homebrew (macOS and Linux)
 
-These commands apply **only after** the project tap has published a verified
-stable release; the tap is not available yet. For prereleases, use the direct
+The [project tap](https://github.com/zhongkechen/homebrew-tap) publishes verified
+stable releases starting with `v0.6.0`. For prereleases, use the direct
 download/package instructions above and below.
 
 ```sh
@@ -128,24 +139,24 @@ remaining acceptance checks.
 
 #### Python package (PyPI)
 
-On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, install the published package in a virtual environment. The equivalent Python version for the example alpha is `0.5.0a2` (PEP 440):
+On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, install the published package in a virtual environment:
 
 ```sh
 python3 -c 'import ssl; assert ssl.HAS_PSK'
 python3 -m venv .rustle-venv
 . .rustle-venv/bin/activate
-python3 -m pip install 'rustle-sync==0.5.0a2'
+python3 -m pip install 'rustle-sync==0.6.0'
 rustle-sync --version
 ```
 
-See the [PyPI project](https://pypi.org/project/rustle-sync/) for available versions.
+See the [PyPI project](https://pypi.org/project/rustle-sync/) for available versions (prereleases use PEP 440 version strings such as `0.5.0a2`).
 
 #### Rust package (crates.io)
 
 If you prefer to compile the released crate yourself, install it from [crates.io](https://crates.io/crates/rustle-sync) using stable Rust, a C toolchain, pkg-config and OpenSSL development headers/libraries:
 
 ```sh
-cargo install --locked --version '=0.5.0-alpha.2' rustle-sync
+cargo install --locked --version '=0.6.0' rustle-sync
 rustle-sync --version
 ```
 
@@ -172,8 +183,8 @@ rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:808
 ### Container Images
 
 Use the published, version-tagged Linux AMD64/ARM64 images from GitHub Container Registry:
-`ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2` (recommended) or
-`ghcr.io/zhongkechen/rustle-sync-python:v0.5.0-alpha.2`. Replace the example tag
+`ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0` (recommended) or
+`ghcr.io/zhongkechen/rustle-sync-python:v0.6.0`. Replace the example tag
 with the selected [GitHub Release](https://github.com/zhongkechen/rustle-sync/releases).
 Docker selects the architecture automatically. Sign in to GHCR first if the packages are private.
 
@@ -193,7 +204,7 @@ docker run -d --name rustle-sync \
   -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
   -v rustle-sync-data:/data \
   --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
-  ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2
+  ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0
 ```
 
 Open <http://127.0.0.1:8888/gui/>. Keep the management port bound to host loopback.
@@ -204,7 +215,7 @@ Either image also accepts `hub`, `cli`, or other Rustle Sync subcommands.
 
 ### More Documentation
 
-- [Python command-line usage](python/docs/cli.md): list, pull, resume, publish, and delete files.
+- [Command-line usage](python/docs/cli.md): shared Rust/Python `cli`, `decrypt`, and `migrate` commands (list, pull, resume, publish, delete, offline F-replica recovery, and state migration).
 - [Python API](python/docs/python-api.md): use Rustle Sync from Python.
 - [Deploy the daemon](docs/rustle-sync-daemon.md): configure a sync node, listeners, state, and management authentication.
 - [Use a running node](docs/rustle-sync-usage.md): create and join shares, download selectively, restore files, and verify sync with two local nodes.

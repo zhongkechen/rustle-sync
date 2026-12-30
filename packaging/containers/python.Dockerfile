@@ -14,6 +14,7 @@ RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
 RUN useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /usr/sbin/nologin rustle \
     && install -d -o rustle -g rustle -m 0750 /data
 ENV HOME=/data
+LABEL io.github.zhongkechen.rustle-sync.implementation="python"
 WORKDIR /data
 USER 10001:10001
 VOLUME ["/data"]

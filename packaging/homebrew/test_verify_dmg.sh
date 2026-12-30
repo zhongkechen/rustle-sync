@@ -49,7 +49,7 @@ assert_fixture() (
     expected_cli="$3"
     mount="$(mktemp -d)"
     mounted=0
-    trap 'if [[ "$mounted" == 1 ]]; then hdiutil detach "$mount" >&2; fi; rmdir "$mount"' EXIT
+    trap 'if [[ "$mounted" == 1 ]]; then detached=0; for _ in 1 2 3 4 5; do if hdiutil detach "$mount" >&2; then detached=1; break; fi; sleep 1; done; if [[ "$detached" == 0 ]]; then hdiutil detach "$mount" -force >&2; fi; fi; rmdir "$mount"' EXIT
     hdiutil attach "$local_dmg" -readonly -nobrowse -mountpoint "$mount"
     mounted=1
     app="$mount/Rustle Sync.app"

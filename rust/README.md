@@ -15,9 +15,20 @@ offline F replica with the `decrypt` command. Use `migrate` to import supported
 shares and verified data from a stopped client's state into a new Rust state
 directory. The imported daemon starts paused.
 
-## Standalone Linux binary
+## Install
 
-Download the matching `rustle-sync-<version>-linux-x86_64.tar.gz` or `rustle-sync-<version>-linux-aarch64.tar.gz` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases). Verify with `sha256sum -c <archive>.sha256`, then extract with `tar -xzf <archive>` and run the executable with `--help`. The supported baseline is glibc 2.35 and Linux kernel 5.15 or newer (Ubuntu 22.04+, Debian 12+); musl and RHEL/Rocky 9's glibc 2.34 are not supported by these binaries. OpenSSL, SQLite and the Web UI are bundled. See [daemon deployment](../docs/rustle-sync-daemon.md#standalone-linux-binary-and-systemd) for the supplied non-root systemd service example.
+Install the released crate from [crates.io](https://crates.io/crates/rustle-sync) with stable Rust, a C toolchain, `pkg-config`, and OpenSSL development headers/libraries:
+
+```sh
+cargo install --locked rustle-sync
+rustle-sync --version
+```
+
+Prebuilt standalone Linux binaries, Apple Silicon macOS DMG installers, Homebrew packages, and container images are also documented in the [project README](https://github.com/zhongkechen/rustle-sync#installation).
+
+### Standalone Linux binary
+
+Download the matching `rustle-sync-<version>-linux-x86_64.tar.gz` or `rustle-sync-<version>-linux-aarch64.tar.gz` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases). Verify with `sha256sum -c <archive>.sha256`, then extract with `tar -xzf <archive>` and run the executable with `--help`. The supported baseline is glibc 2.35 and Linux kernel 5.15 or newer (Ubuntu 22.04+, Debian 12+); musl and RHEL/Rocky 9's glibc 2.34 are not supported by these binaries. OpenSSL, SQLite and the Web UI are bundled. See [daemon deployment](https://github.com/zhongkechen/rustle-sync/blob/master/docs/rustle-sync-daemon.md#standalone-linux-binary-and-systemd) for the supplied non-root systemd service example.
 
 ## Start a peer
 
@@ -83,6 +94,6 @@ The suite starts separate daemon processes and drives their public APIs. It
 exercises both ownership directions for standard and certificate-based shares,
 device linking, discovery and transport, the Web UI, and recovery across
 process restarts. Install Chromium and Node.js for the browser and link tests.
-See [end-to-end tests](../docs/development.md#end-to-end-tests) for profiles and case selection.
+See [end-to-end tests](https://github.com/zhongkechen/rustle-sync/blob/master/docs/development.md#end-to-end-tests) for profiles and case selection.
 
 The current crate is licensed under [MPL-2.0](LICENSE).
