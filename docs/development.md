@@ -128,6 +128,18 @@ Rust → Python and Python → Rust; the implementation-specific tests and DMG b
 still run on macOS. Tests that exercise only the target, such as invalid volume
 rejection, have the same assertion regardless of peer.
 
+The two `test_non_utf8_filename_*` cases require a Linux filesystem that
+preserves arbitrary invalid UTF-8 basename bytes. They run the selected target
+as sender and receiver separately, verify exact filesystem names and contents,
+then verify that deleting one invalid name does not affect the other or the
+literal Unicode replacement-character name. A Linux filesystem that cannot
+represent the fixture fails; there is no substituted UTF-8 pass. On other host
+platforms these two cases are listed and reported as `not-applicable`, never
+passed. Full profile/feature runs still require every applicable case to pass.
+Explicit `--case` selections containing a non-applicable case return nonzero.
+The four public Linux target/peer pairings exercise real daemon transfers;
+this does not establish third-party raw-filename support.
+
 Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
 and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica
 restart cases, the restarted node uses `--target-adapter`. The owner and any

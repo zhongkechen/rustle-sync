@@ -31,6 +31,10 @@ def test_method(test):
     return getattr(test, test.id().rsplit(".", 1)[-1])
 
 
+def host_platform():
+    return sys.platform
+
+
 def select_workflows(profile):
     tier = "rustle" if profile == "all" else profile
     directory = str(Path(__file__).resolve().parent)
@@ -134,7 +138,16 @@ def main(argv=None):
         name: getattr(test_method(case), "peer_fixture", None)
         for _, name, kind, case in entries if kind == "workflow"
     }
-    needs_peer = any(not fixture_peers.get(name) for _, name, _, _ in entries)
+    platforms = {
+        name: getattr(test_method(case), "platforms", ())
+        for _, name, kind, case in entries if kind == "workflow"
+    }
+    current_platform = host_platform()
+    unavailable = {name for name, supported in platforms.items()
+                   if supported and current_platform not in supported}
+    runnable = len(entries) - len(unavailable)
+    needs_peer = any(not fixture_peers.get(name) for _, name, _, _ in entries
+                     if name not in unavailable)
     specs = []
     for role in ("target", "peer"):
         adapter = getattr(args, role + "_adapter")
@@ -156,7 +169,7 @@ def main(argv=None):
             parser.error(f"{role}: {error}")
         factory = AdapterSpec if role == "target" else PeerSpec
         specs.append((role, factory(adapter_class, options)))
-    args.jobs = min(args.jobs, len(entries))
+    args.jobs = min(args.jobs, runnable)
     if args.jobs > 1 and any(spec.adapter.required_lan_port is not None for role, spec in specs
                              if role == "target" or needs_peer):
         parser.error("adapters requiring a fixed LAN port must run with --jobs 1")
@@ -164,7 +177,7 @@ def main(argv=None):
         args.logs.mkdir(parents=True, exist_ok=True)
 
     selected = unittest.TestSuite()
-    report = CaseReport(args.profile) if args.report_json or args.jobs > 1 else None
+    report = CaseReport(args.profile) if args.report_json or args.jobs > 1 or unavailable else None
     for feature, name, kind, case in entries:
         if kind == "catalog":
             test = CatalogTests(method_name(case), specs=specs, timeout=timeout,
@@ -174,15 +187,27 @@ def main(argv=None):
             test.cli_command = specs[0][1]
             test.peer_cli_command = None if fixture_peers[name] else specs[1][1]
             test.logs = args.logs
-        selected.addTest(test)
         if report is not None:
             report.add(test, feature, name, kind, case, peer_fixture=fixture_peers.get(name))
+            if supported := platforms.get(name):
+                row = report.cases[id(test)]
+                row["platforms"] = list(supported)
+                row["scope"] = "Requires host platform: " + ", ".join(supported)
+        if name in unavailable:
+            report.set_result(test, "not-applicable")
+            print(f"{name} ... not-applicable on {current_platform} "
+                  f"(requires {', '.join(platforms[name])})", file=sys.stderr)
+        else:
+            selected.addTest(test)
 
     try:
+        if not runnable:
+            return 1
         if args.jobs > 1:
             return run_parallel(args, specs, needs_peer, selected, report)
         status, count = run_suite(args, specs, needs_peer, selected, report)
-        return int(status or count != len(entries) or (report is not None and not report.require_pass()))
+        return int(status or count != runnable or (report is not None and not report.require_pass(
+            allow_inapplicable=not args.case)))
     finally:
         if args.report_json:
             report.write(args.report_json)
@@ -294,9 +319,13 @@ def run_parallel(args, specs, needs_peer, selected, report):
         for process in processes:
             process.join()
 
-    failed = any(p.exitcode != 0 for p in processes) or not report.require_pass()
+    failed = any(p.exitcode != 0 for p in processes) or not report.require_pass(
+        allow_inapplicable=not args.case)
     passed = sum(row["result"] == "passed" for row in report.cases.values())
-    print(f"{passed}/{len(report.cases)} passed with {len(processes)} workers "
+    applicable = sum(row["result"] != "not-applicable" for row in report.cases.values())
+    unavailable = len(report.cases) - applicable
+    scope = f", {unavailable} not-applicable" if unavailable else ""
+    print(f"{passed}/{applicable} passed{scope} with {len(processes)} workers "
           f"in {time.monotonic() - started:.3f}s ({'FAILED' if failed else 'OK'})", file=sys.stderr)
     return int(failed)
 
