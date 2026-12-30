@@ -1,0 +1,45 @@
+name: Windows notification primitives
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'python/rustle_sync/windows_watch.py'
+      - 'python/tests/test_windows_watch.py'
+      - '.github/workflows/windows-notification-primitives.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'python/rustle_sync/windows_watch.py'
+      - 'python/tests/test_windows_watch.py'
+      - '.github/workflows/windows-notification-primitives.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-notification-primitives-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native-watch:
+    name: Native recursive Windows watcher (Python ${{ matrix.version }})
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.version }}
+      - name: Verify native Windows x64 environment
+        run: |
+          python -c "import os, platform; assert os.name == 'nt' and platform.machine().upper() in ('AMD64','X86_64'); print(platform.platform())"
+      - name: Run native notification and cancellation checks
+        run: python -m unittest discover -s python/tests -p test_windows_watch.py -v
