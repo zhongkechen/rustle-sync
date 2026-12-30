@@ -4,9 +4,9 @@ English | [简体中文](installation.zh-CN.md)
 
 This guide covers all installation channels and basic running modes. For the fastest way to try Rustle Sync (Docker and the macOS Apple Silicon `.dmg`), see [Quick Start](../README.md#quick-start).
 
-Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) and use matching release versions across deployment channels. The commands below use `v0.6.0` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
+Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) and use matching release versions across deployment channels. The commands below use `v0.6.1` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
 
-> Stable `v0.6.0` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations. Experimental features and prereleases do not establish stable compatibility guarantees.
+> Stable `v0.6.1` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations. Experimental features and prereleases do not establish stable compatibility guarantees.
 
 ## Installation Channels
 
@@ -15,7 +15,7 @@ Choose a published version from [GitHub Releases](https://github.com/zhongkechen
 Download the matching `rustle-sync-<version>-linux-x86_64.tar.gz` or `rustle-sync-<version>-linux-aarch64.tar.gz` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) into the same directory. No separate Rust, OpenSSL or SQLite installation is required; the Web UI is bundled. Supported baseline: glibc 2.35 and Linux kernel 5.15 or newer (Ubuntu 22.04+, Debian 12+); musl and glibc 2.34 (RHEL/Rocky 9) are not supported by these binaries.
 
 ```sh
-version=0.6.0
+version=0.6.1
 arch=$(uname -m)  # x86_64 or aarch64
 archive="rustle-sync-$version-linux-$arch.tar.gz"
 sha256sum -c "$archive.sha256" &&
@@ -33,7 +33,7 @@ Keep `$HOME/.local/bin` in your shell's `PATH`. See [daemon deployment](rustle-s
 Download `rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), when attached to the selected release. In the download directory, verify the checksum before opening the DMG:
 
 ```sh
-shasum -a 256 -c rustle-sync-0.6.0-macos-arm64.dmg.sha256
+shasum -a 256 -c rustle-sync-0.6.1-macos-arm64.dmg.sha256
 ```
 
 Drag `Rustle Sync.app` to `Applications` and launch it. The menu bar app keeps management on loopback; the bundled CLI is `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`.
@@ -77,7 +77,7 @@ On Linux or macOS with Python 3.13 or newer and a PSK-enabled OpenSSL build, ins
 python3 -c 'import ssl; assert ssl.HAS_PSK'
 python3 -m venv .rustle-venv
 . .rustle-venv/bin/activate
-python3 -m pip install 'rustle-sync==0.6.0'
+python3 -m pip install 'rustle-sync==0.6.1'
 rustle-sync --version
 ```
 
@@ -88,7 +88,7 @@ See the [PyPI project](https://pypi.org/project/rustle-sync/) for available vers
 If you prefer to compile the released crate yourself, install it from [crates.io](https://crates.io/crates/rustle-sync) using stable Rust, a C toolchain, pkg-config and OpenSSL development headers/libraries:
 
 ```sh
-cargo install --locked --version '=0.6.0' rustle-sync
+cargo install --locked --version '=0.6.1' rustle-sync
 rustle-sync --version
 ```
 
@@ -96,7 +96,7 @@ To build from a development checkout rather than use a release, see [Development
 
 ### Container images
 
-See [Quick Start — Docker](../README.md#docker-linux-amd64--arm64) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.0` container commands.
+See [Quick Start — Docker](../README.md#docker-linux-amd64--arm64) for the ready-to-run `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1` (recommended) and `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` container commands.
 
 ## Running Modes
 

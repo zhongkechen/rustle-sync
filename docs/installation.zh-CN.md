@@ -4,9 +4,9 @@
 
 本文介绍全部安装渠道与基本运行模式。最快体验路径（Docker 与 macOS Apple Silicon `.dmg`）请参见 [README 快速开始](../README.zh-CN.md#快速开始)。
 
-从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本，各安装渠道应使用相同的发布版本。以下命令以 `v0.6.0` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
+从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本，各安装渠道应使用相同的发布版本。以下命令以 `v0.6.1` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
 
-> 稳定版 `v0.6.0` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。实验性功能和预发布版不代表稳定版本兼容承诺。
+> 稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。实验性功能和预发布版不代表稳定版本兼容承诺。
 
 ## 安装渠道
 
@@ -15,7 +15,7 @@
 从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载匹配架构的 `rustle-sync-<版本>-linux-x86_64.tar.gz` 或 `rustle-sync-<版本>-linux-aarch64.tar.gz` 及其 `.sha256` 文件，放在同一目录。无需另装 Rust、OpenSSL 或 SQLite，Web UI 也已内置。支持基线为 glibc 2.35、Linux 内核 5.15 或以上（Ubuntu 22.04+、Debian 12+）；不支持 musl 或 RHEL/Rocky 9 的 glibc 2.34。
 
 ```sh
-version=0.6.0
+version=0.6.1
 arch=$(uname -m)  # x86_64 或 aarch64
 archive="rustle-sync-$version-linux-$arch.tar.gz"
 sha256sum -c "$archive.sha256" &&
@@ -33,7 +33,7 @@ sha256sum -c "$archive.sha256" &&
 如果所选版本提供 Apple Silicon 安装包，从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 `rustle-sync-<版本>-macos-arm64.dmg` 及其 `.sha256` 文件。在下载目录校验后再打开 DMG：
 
 ```sh
-shasum -a 256 -c rustle-sync-0.6.0-macos-arm64.dmg.sha256
+shasum -a 256 -c rustle-sync-0.6.1-macos-arm64.dmg.sha256
 ```
 
 将 `Rustle Sync.app` 拖入「应用程序」并启动。菜单栏应用的管理端口只绑定回环地址，内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。
@@ -77,7 +77,7 @@ Formula 安装 `rustle-sync`，菜单栏应用继续使用其内置 CLI。若已
 python3 -c 'import ssl; assert ssl.HAS_PSK'
 python3 -m venv .rustle-venv
 . .rustle-venv/bin/activate
-python3 -m pip install 'rustle-sync==0.6.0'
+python3 -m pip install 'rustle-sync==0.6.1'
 rustle-sync --version
 ```
 
@@ -88,7 +88,7 @@ rustle-sync --version
 如需自行编译发布版 crate，请使用稳定版 Rust、C 工具链、pkg-config 和 OpenSSL 开发头文件及库，从 [crates.io](https://crates.io/crates/rustle-sync) 安装：
 
 ```sh
-cargo install --locked --version '=0.6.0' rustle-sync
+cargo install --locked --version '=0.6.1' rustle-sync
 rustle-sync --version
 ```
 
@@ -96,7 +96,7 @@ rustle-sync --version
 
 ### 容器镜像
 
-可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.0` 启动命令请参见 [README 快速开始 — Docker](../README.zh-CN.md#dockerlinux-amd64--arm64)。
+可直接使用的 `ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1`（推荐）与 `ghcr.io/zhongkechen/rustle-sync-python:v0.6.1` 启动命令请参见 [README 快速开始 — Docker](../README.zh-CN.md#dockerlinux-amd64--arm64)。
 
 ## 运行模式
 

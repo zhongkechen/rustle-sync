@@ -381,7 +381,7 @@ push 工作流保留路径过滤，发布检查独立于 PR 的测试选择。�
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.6.0 --ref refs/tags/v0.6.0 --prerelease false
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 

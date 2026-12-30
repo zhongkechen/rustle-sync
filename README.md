@@ -27,7 +27,7 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 
 ## Quick Start
 
-Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) (examples below use `v0.6.0`). Stable `v0.6.0` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations.
+Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) (examples below use `v0.6.1`). Stable `v0.6.1` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations.
 
 ### Docker (Linux `amd64` / `arm64`)
 
@@ -39,7 +39,7 @@ install -d -m 700 rustle-config &&
     -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
     -v rustle-sync-data:/data \
     --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
-    ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0
+    ghcr.io/zhongkechen/rustle-sync-rust:v0.6.1
 ```
 
 Open <http://127.0.0.1:8888/gui/> and sign in with username `admin` and the generated password in `rustle-config/rustle-sync.json`. Keep the management port bound to host loopback, and mount directories to sync at paths writable by UID 10001.
@@ -49,7 +49,7 @@ Open <http://127.0.0.1:8888/gui/> and sign in with username `admin` and the gene
 Download `rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` file from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), verify the checksum, drag `Rustle Sync.app` to `Applications`, and launch it:
 
 ```sh
-shasum -a 256 -c rustle-sync-0.6.0-macos-arm64.dmg.sha256
+shasum -a 256 -c rustle-sync-0.6.1-macos-arm64.dmg.sha256
 ```
 
 Need a **standalone Linux binary**, **Homebrew**, **PyPI**, **crates.io**, **macOS app details**, or **Daemon / Hub mode** instructions? See [Installation and running modes](docs/installation.md).
