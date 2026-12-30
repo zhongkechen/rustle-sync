@@ -121,6 +121,14 @@ rustle-sync cli resume --help
 | `--public-key-file FILE` | — | Hex Ed25519 signing public key for E-key split-index recovery, required for that mode. Must match the share. |
 | `DATABASE ENCRYPTED_FOLDER OUTPUT` | required | Local state directory, SQLite/main split database, or .sync/Recovery; local ciphertext directory; and new/empty output directory. Verify on independent copies. |
 
+For the Windows stopped-snapshot foundation, the isolated SQLite reader accepts
+ordinary absolute Unicode local-drive paths, including spaces, `#` and `%`.
+It rejects UNC/device/verbatim paths, relative paths, ambiguous name components,
+reparse points and non-empty or non-regular recovery sidecars. The reader uses
+read-only immutable SQLite; it does not lock out concurrent writers. Only
+supply a clean stopped snapshot. This is not native Windows `migrate` or
+`decrypt` support: alias-aware source/output overlap, mapped paths, and
+full import/decrypt acceptance remain tracked in #532.
 
 ## Representative operation patterns
 

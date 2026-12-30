@@ -23,6 +23,7 @@ use crate::transfer::validate_info;
 
 pub(crate) mod database;
 pub(crate) mod portable;
+mod snapshot;
 
 pub(super) struct ReplicaEntry {
     wire: RelativePath,

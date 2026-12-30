@@ -114,6 +114,12 @@ rustle-sync cli resume --help
 | `--public-key-file FILE` | — | E 密钥分离索引恢复使用的十六进制 Ed25519 签名公钥，该模式必填；须与共享匹配。 |
 | `DATABASE ENCRYPTED_FOLDER OUTPUT` | 必填 | 本地状态目录、SQLite/主分离数据库或 .sync/Recovery；本地密文目录；新的/空输出目录。先在独立副本验证。 |
 
+Windows 停止状态快照基础组件中的独立 SQLite 读取器支持普通的本地盘符绝对
+Unicode 路径，包括空格、`#` 和 `%`。它拒绝 UNC、设备及 verbatim 路径、相对路径、
+有歧义的路径名称、重解析点以及非空或非普通文件的恢复边车文件。读取器采用只读
+immutable SQLite，不会阻止并发写入；仅可使用干净的停止状态快照。这并不表示
+已支持原生 Windows `migrate` 或 `decrypt`：考虑别名的源和输出路径重叠检测、
+映射路径和完整导入/解密验收仍由 #532 跟踪。
 
 ## 代表性操作方式
 

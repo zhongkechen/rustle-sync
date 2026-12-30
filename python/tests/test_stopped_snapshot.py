@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: MPL-2.0
+
+"""Exercise the real immutable SQLite opener independently of runtime support."""
+
+from contextlib import closing
+import importlib.util
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+
+# Import the exact production source without requiring the daemon's POSIX
+# extension/dependencies to run this isolated Windows foundation test.
+source = Path(__file__).resolve().parents[1] / "rustle_sync" / "snapshot.py"
+spec = importlib.util.spec_from_file_location("snapshot", source)
+snapshot = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(snapshot)
+
+
+class StoppedSnapshotTests(unittest.TestCase):
+    def test_real_main_and_companion_are_read_only_and_movable(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "space # % 雪"
+            root.mkdir()
+            main = root / "share # %.db"
+            companion = main.with_suffix(".files.db")
+            for database, value in ((main, 1), (companion, 2)):
+                # Non-URI creation independently establishes the exact file.
+                with closing(sqlite3.connect(database)) as db:
+                    db.execute("CREATE TABLE sample(n INTEGER)")
+                    db.execute("INSERT INTO sample VALUES (?)", (value,))
+                    db.commit()
+            before = {p.name: p.read_bytes() for p in root.iterdir()}
+            for database, value in ((main, 1), (companion, 2)):
+                with closing(snapshot._read_database(database)) as db:
+                    self.assertEqual(db.execute("SELECT n FROM sample").fetchone(), (value,))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        db.execute("DELETE FROM sample")
+            self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+            root.rename(root.with_name("moved"))
+            self.assertFalse(root.exists())
+
+    def test_pending_and_non_file_sidecars_rejected_without_mutation(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "database.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE sample(n INTEGER)")
+            original = path.read_bytes()
+            for suffix in ("-wal", "-journal"):
+                sidecar = path.with_name(path.name + suffix)
+                sidecar.write_bytes(b"pending")
+                with self.assertRaisesRegex(ValueError, "pending SQLite"):
+                    snapshot._read_database(path)
+                self.assertEqual(sidecar.read_bytes(), b"pending")
+                self.assertEqual(path.read_bytes(), original)
+                sidecar.unlink()
+                sidecar.mkdir()
+                with self.assertRaisesRegex(ValueError, "pending SQLite"):
+                    snapshot._read_database(path)
+                sidecar.rmdir()
+
+    def test_windows_unsupported_spelling(self):
+        for path in (r"C:relative.db", r"\rooted.db", r"\\server\share\db",
+                     r"\\?\C:\db", r"C:\a\..\b", r"C:\a\.\b",
+                     r"C:\A~1\b", r"C:\a\NUL.db", r"C:\a\b.db:stream", r"C:\a\b."):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                snapshot._validate_windows_spelling(path)
+        snapshot._validate_windows_spelling(r"C:\data # %\雪.db")
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows")
+    def test_reparse_sidecar_refused_when_symlinks_available(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "database.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE sample(n INTEGER)")
+            target = path.with_name("empty")
+            target.touch()
+            sidecar = path.with_name(path.name + "-wal")
+            try:
+                sidecar.symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"creating a Windows symlink is unavailable: {exc}")
+            with self.assertRaises(ValueError):
+                snapshot._read_database(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

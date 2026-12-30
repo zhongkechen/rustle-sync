@@ -625,7 +625,7 @@ class CLIWorkflowTests(DaemonTestCase):
     @requires_version("v2", feature="migration")
     def test_migration_report_distinguishes_preview_from_import(self):
         node = self.make_node("migration-report")
-        original = node.root / "old"
+        original = node.root / "old # % 雪"
         stopped_share_fixture(original, node.share)
         destination = node.root / "new-state"
         args = ("migrate", original, destination, "--map", f"/old-share={node.share}")
@@ -647,7 +647,7 @@ class CLIWorkflowTests(DaemonTestCase):
         for kind in ("D", "E", "F"):
             with self.subTest(kind=kind):
                 node = self.make_node("migrate-selective-" + kind)
-                original = node.root / "old"
+                original = node.root / "old # % 雪"
                 result = subprocess.run([sys.executable, str(Path(__file__).with_name("encrypted_migration_fixture.py"))],
                                         input=json.dumps({"original": str(original), "share": str(node.share),
                                                           "kind": kind}),
