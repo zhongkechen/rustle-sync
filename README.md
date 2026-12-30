@@ -12,8 +12,6 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Key-based P2P file sync without vendor servers or device pairing.** Create a share, paste the key on another device, and sync immediately — open source (MPL-2.0) with optional self-hosted discovery and relay.
-
 ![Rustle Sync demo: create an encrypted share, copy the key, paste it on another device, and sync files](docs/assets/demo.gif)
 
 ## Project Overview
