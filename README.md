@@ -25,8 +25,6 @@ Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool.
 - **Connect across networks.** Discover peers on your local network or host your own discovery and relay service when direct connections aren't possible.
 - **Interoperate with some Resilio Sync standard shares.** Connect directly to a known peer to pull or publish files.
 
-![Rustle Sync Web UI showing an active encrypted share with one peer online](docs/assets/webui-screenshot-en.png)
-
 ## Quick Start
 
 Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) (examples below use `v0.6.0`). Stable `v0.6.0` supports Linux (`x86_64` and `aarch64`) and macOS on Apple Silicon (`arm64`). Keep backups before syncing important data and use separate state volumes when testing different implementations.

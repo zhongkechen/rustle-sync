@@ -25,8 +25,6 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 - **跨网络同步。** 在局域网自动发现对端，或自建发现与中继服务，在无法直连时继续传输。
 - **与 Resilio Sync 的部分标准共享互操作。** 通过已知地址直连对端，拉取或发布文件。
 
-![Rustle Sync Web UI：显示一个活跃的加密共享与一个在线对端](docs/assets/webui-screenshot-zh.png)
-
 ## 快速开始
 
 从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本（下文以 `v0.6.0` 为例）。稳定版 `v0.6.0` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。
