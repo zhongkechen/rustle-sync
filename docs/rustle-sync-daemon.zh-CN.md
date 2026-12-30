@@ -2,7 +2,7 @@
 
 [English](rustle-sync-daemon.md) | 简体中文
 
-请先通过[快速开始中的任一安装渠道](../README.zh-CN.md#安装)在 Linux 或 Apple Silicon macOS 上安装 Rustle Sync，或从仓库源码构建（Python 可运行 `python3 -m pip install ./python`；原生构建见 [Rust 守护进程指南](../rust/README.md)）。为每个节点指定单独的状态目录。
+请先通过[安装渠道](installation.zh-CN.md)在 Linux 或 Apple Silicon macOS 上安装 Rustle Sync，或从仓库源码构建（Python 可运行 `python3 -m pip install ./python`；原生构建见 [Rust 守护进程指南](../rust/README.md)）。为每个节点指定单独的状态目录。
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
