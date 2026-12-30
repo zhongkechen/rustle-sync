@@ -560,7 +560,9 @@ def apply_entries(folder, tunnel, verifier, entries):
         logical = folder.logical_main(entry[b"main"])
         if logical[b"state"] == 1:
             remote_live.append(tuple(logical[b"path"]))
-    folder.set_remote_live(remote_live)
+    # One verified offering's names remain local to this reconciliation even
+    # while scanners and other peers work on the same folder.
+    remote_live = frozenset(remote_live)
     for entry in sorted(entries, key=priority):
         main = entry[b"main"]
         wire_path = tuple(main[b"path"])
@@ -581,7 +583,7 @@ def apply_entries(folder, tunnel, verifier, entries):
             )
         )
         if use_v2:
-            eligible = folder.can_download(entry)
+            eligible = folder.can_download(entry, remote_live=remote_live)
             if eligible is not None:
                 config, root = eligible
                 cached = download_v2(
@@ -603,7 +605,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                             )
                             return cached.info
 
-                        if folder.apply({**cached.entry, b"have": cached.count}, install_cached):
+                        if folder.apply({**cached.entry, b"have": cached.count}, install_cached, remote_live=remote_live):
                             folder.restore_indexed_parent_mtime(disk_path)
                             with folder.lock:
                                 folder.last_sync = int(time.time())
@@ -626,7 +628,7 @@ def apply_entries(folder, tunnel, verifier, entries):
                         hash_fn=hash_fn, digest_size=digest_size, sign_raw=sign_raw,
                     )
             elif logical[b"type"] == 1:
-                snapshot = folder.can_download(entry, snapshot=True)
+                snapshot = folder.can_download(entry, snapshot=True, remote_live=remote_live)
                 if snapshot is not None:
                     still_authorized(entry)
                     prefetched = download_file(
@@ -654,7 +656,7 @@ def apply_entries(folder, tunnel, verifier, entries):
             config = folder.config
             if snapshot is not None and config != snapshot[0]:
                 continue
-            if folder.apply(entry, install_prefetched):
+            if folder.apply(entry, install_prefetched, remote_live=remote_live):
                 if not xattr:
                     folder.restore_indexed_parent_mtime(disk_path)
                 if logical[b"state"] == 1 and logical[b"type"] == 2 and config.path:
@@ -664,7 +666,6 @@ def apply_entries(folder, tunnel, verifier, entries):
                 with folder.lock:
                     folder.last_sync = int(time.time())
 
-    folder.set_remote_live(None)
     for _, target, mtime in sorted(dir_mtimes, key=lambda item: len(item[0]), reverse=True):
         if target.is_dir() and not target.is_symlink():
             apply_metadata(target, mtime=mtime, is_dir=True)

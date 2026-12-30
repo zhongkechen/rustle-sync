@@ -2,8 +2,8 @@
 
 [English](README.md) | 简体中文
 
-[项目 tap](https://github.com/zhongkechen/homebrew-tap) 已创建，两个安装文件通过评审
-并合并后即可安装（#93、#94）。仅接受已发布的 **稳定版** `vX.Y.Z`。
+[项目 tap](https://github.com/zhongkechen/homebrew-tap) 自 `v0.6.0` 起分发已验证的稳定版
+（相关验收跟踪见 #93、#94）。仅接受已发布的 **稳定版** `vX.Y.Z`。
 Alpha、Beta、RC 仍使用
 [README 中的直接安装渠道](../../README.zh-CN.md#安装)。项目 tap 接受现有的 ad-hoc 签名应用，
 Developer ID 签名及 Apple 公证（#85）为可选项，不是两个软件包的发布前提。
@@ -94,5 +94,5 @@ macOS 保持正常安全保护：
   [formula](https://docs.brew.sh/Formula-Cookbook)、
   [cask](https://docs.brew.sh/Cask-Cookbook) 规则维护独立审查的 tap。
 
-完成 #93、#94 仍须通过这些真实平台及发布生命周期验收，不得将当前预发布版
+完成 #93、#94 仍须通过这些真实平台及发布生命周期验收，不得将任何预发布版
 当作稳定包发布。
