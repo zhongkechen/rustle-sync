@@ -12,6 +12,10 @@
 
 English | [简体中文](README.zh-CN.md)
 
+**Key-based P2P file sync without vendor servers or device pairing.** Create a share, paste the key on another device, and sync immediately — open source (MPL-2.0) with optional self-hosted discovery and relay.
+
+![Rustle Sync demo: create an encrypted share, copy the key, paste it on another device, and sync files](docs/assets/demo.gif)
+
 ## Project Overview
 
 Rustle Sync is a fully open-source peer-to-peer (P2P) file synchronization tool. It keeps folders in sync across devices without a central server or cloud account, with a built-in web interface in 10 languages for setting up and managing sync.
@@ -44,6 +48,29 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 > **Rustle Sync** is an independent project and is not affiliated with or endorsed by Resilio Sync’s publisher. The product name is used only to identify the product for comparison and to describe interoperability. This repository does not distribute proprietary source code, binaries, or license material from that product.
 
 ## Quick Start
+
+### Fastest way to try
+
+Pick the quickest path for your platform (replace `v0.6.0` with the latest release on [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases)):
+
+- **Docker (Linux `amd64` / `arm64`, single command block):**
+
+  ```sh
+  install -d -m 700 rustle-config &&
+    printf '{"webui":{"login":"admin","password":"%s"}}\n' "$(openssl rand -hex 24)" > rustle-config/rustle-sync.json &&
+    chmod 0644 rustle-config/rustle-sync.json &&
+    docker run -d --name rustle-sync \
+      -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
+      -v rustle-sync-data:/data \
+      --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
+      ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0
+  ```
+
+  Open <http://127.0.0.1:8888/gui/> and sign in with username `admin` and the generated password in `rustle-config/rustle-sync.json`. See [Container images](#container-images) for mounting folders to sync and UID 10001 permissions.
+
+- **macOS (Apple Silicon / M-series `.dmg`):** Download `rustle-sync-0.6.0-macos-arm64.dmg` and its `.sha256` from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases), verify the checksum, drag `Rustle Sync.app` to `Applications`, and launch it. See [macOS app details](#macos-app-apple-silicon--m-series-only) below (or install via [Homebrew](#homebrew-macos-and-linux)).
+
+![Rustle Sync Web UI showing an active encrypted share with one peer online](docs/assets/webui-screenshot-en.png)
 
 ### Installation
 

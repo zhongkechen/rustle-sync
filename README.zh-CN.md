@@ -12,6 +12,10 @@
 
 [English](README.md) | 简体中文
 
+**基于密钥的 P2P 文件同步工具，无需厂商服务器或设备配对。** 创建共享、在另一台设备粘贴密钥即可开始同步——完全开源（MPL-2.0），支持可选的自托管发现与中继。
+
+![Rustle Sync 演示：创建加密共享、复制密钥、在另一台设备粘贴加入并完成同步](docs/assets/demo-zh.gif)
+
 ## 项目概述
 
 Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它能在多台设备之间同步文件夹，无需中心服务器或云盘账号，还可以通过支持 10 种语言的内置网页界面配置和管理同步。
@@ -44,6 +48,29 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 > **Rustle Sync** 是独立项目，与 Resilio Sync 的发行方无关联，也未获其背书。提及该产品仅用于标识对比对象及说明互操作性。本仓库不分发该产品的专有源码、二进制文件或许可证材料。
 
 ## 快速开始
+
+### 最快体验路径
+
+按平台选择最快的启动方式（可将示例中的 `v0.6.0` 替换为 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 上的最新版本）：
+
+- **Docker（Linux `amd64` / `arm64`，一键启动）：**
+
+  ```sh
+  install -d -m 700 rustle-config &&
+    printf '{"webui":{"login":"admin","password":"%s"}}\n' "$(openssl rand -hex 24)" > rustle-config/rustle-sync.json &&
+    chmod 0644 rustle-config/rustle-sync.json &&
+    docker run -d --name rustle-sync \
+      -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
+      -v rustle-sync-data:/data \
+      --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
+      ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0
+  ```
+
+  打开 <http://127.0.0.1:8888/gui/>，使用用户名 `admin` 和 `rustle-config/rustle-sync.json` 中生成的随机密码登录。挂载同步目录及 UID 10001 权限说明参见下方[容器镜像](#容器镜像)。
+
+- **macOS（Apple Silicon / M 系列 `.dmg`）：** 从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 `rustle-sync-0.6.0-macos-arm64.dmg` 及其 `.sha256` 文件，校验后将 `Rustle Sync.app` 拖入「应用程序」并启动。详情参见下方[macOS 应用](#macos-应用仅支持-m-系列处理器)（也可通过 [Homebrew](#homebrewmacos-与-linux) 安装）。
+
+![Rustle Sync Web UI：显示一个活跃的加密共享与一个在线对端](docs/assets/webui-screenshot-zh.png)
 
 ### 安装
 
