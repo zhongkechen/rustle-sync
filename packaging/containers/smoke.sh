@@ -1,9 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-image=${1:?usage: smoke.sh IMAGE}
+image=${1:?usage: smoke.sh IMAGE [IMPLEMENTATION]}
+implementation=${2:-}
 uid=$(docker run --rm --entrypoint id "$image" -u)
 test "$uid" != 0
+if [[ -n $implementation ]]; then
+  label=$(docker image inspect --format '{{index .Config.Labels "io.github.zhongkechen.rustle-sync.implementation"}}' "$image")
+  test "$label" = "$implementation"
+  case "$implementation" in
+    rust)
+      magic=$(docker run --rm --entrypoint sh "$image" -c 'od -An -tx1 -N4 /usr/local/bin/rustle-sync | tr -d " \n"')
+      test "$magic" = "7f454c46"
+      docker run --rm --entrypoint sh "$image" -c '! command -v python3 >/dev/null 2>&1'
+      ;;
+    python)
+      shebang=$(docker run --rm --entrypoint head "$image" -n 1 /usr/local/bin/rustle-sync)
+      [[ $shebang == '#!'*python* ]]
+      docker run --rm --entrypoint python3 "$image" -c 'import rustle_sync; assert rustle_sync.__version__'
+      ;;
+    *)
+      echo "Unsupported implementation: $implementation" >&2
+      exit 1
+      ;;
+  esac
+fi
 docker run --rm "$image" --help >/dev/null
 
 cid=
