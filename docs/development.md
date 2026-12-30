@@ -267,6 +267,8 @@ Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on st
 Use `--report-json /path/to/results.json` to record selected case names, features, elapsed times and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
 The **Summary** tab of each Python or Rust CI run shows this table for each E2E job, including failed or unrun cases when a report is available.
 
+The installed CLI recovery cases (`--feature recovery --case 'test_cli_resume_*'`) forward real TCP traffic through disposable downstream budgets. They check verified cache ranges after interruption, then cap the second invocation below the whole file size. The separate `--fallback-peer` case uses two running peer daemons sharing the same signed version; each connection budget is too small to download the file independently. It requires the backup to start after the primary is cut off, with no incomplete live file. Both cases verify the final digest and retired partial state.
+
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. When supplied,
