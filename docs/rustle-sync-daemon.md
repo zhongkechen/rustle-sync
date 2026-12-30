@@ -106,3 +106,36 @@ This is a JSON fragment to merge into the preceding config. Startup shares can e
 Once the node is running, follow the [usage guide](rustle-sync-usage.md) to create a share, join with a key, and verify sync on two nodes. For self-hosted discovery, relay, and link pages, see the separate [Hub guide](rustle-sync-hub.md).
 
 [Back to the documentation index](../README.md#more-documentation)
+
+### Windows desktop Web UI access foundation (development)
+
+Windows desktop launchers must use a separate per-user directory under the
+trusted local profile, not a shared installation directory. The launcher
+foundation can generate a 256-bit random API key on first run and store it in
+an owner-only, protected Windows ACL configuration file. It does not rewrite
+existing files or replace credentials when validation fails. Reopening uses the
+same private key; the shared dashboard already accepts an API key in its
+authentication modal. A future tray must provide an explicit reveal/copy
+control, not put the key into a URL, process argument, browser history, log or
+environment variable. The dashboard keeps the entered key in memory rather
+than browser storage.
+
+The private launcher mode passes only the configuration filename, binds
+management to IPv4 loopback, and will not return the local Web UI URL unless
+its own child owns the connected endpoint, rejects anonymous API access and
+accepts the configured key. If a port is busy, do not attach to that server:
+select another unused port or report the conflict. Explicit configurations with the same canonical API-key-only object may be
+supplied without changing their bytes, but this foundation requires the same
+private ACL and matching key; general JSONC config import and explicit
+TLS/Basic-only tray readiness are future work. Separately configured
+CLI instances are unchanged. If the generated file is missing, damaged or
+has an unsafe ACL, stop the owned daemon and explicitly recover or reconfigure
+the credential; do not overwrite the file with a silent reset. Do not disclose
+the key to other accounts, and do not treat loopback alone as an access
+boundary on a shared PC.
+
+This is a launcher foundation, not a shipped Windows tray or synchronization
+runtime. Actual two-ordinary-account access, fast switching, sign-out, restart
+and upgrade tests remain necessary. Windows administrators and processes
+running as the same user are not isolated by this design; HTTP loopback
+does not defend against privileged traffic interception.
