@@ -85,7 +85,7 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | 选择文件、移除本地副本、使用占位符、存储密文 | [各节点保留的内容](rustle-sync-usage.zh-CN.md#决定每个节点保留什么) |
 | 暂停、恢复、限速、分片续传 | [状态](rustle-sync-usage.zh-CN.md#查看状态暂停和恢复)和[传输设置](rustle-sync-usage.zh-CN.md#扫描限速和多来源续传) |
 | 一次性发送文件、归档历史版本及恢复 | [文件发送及归档](rustle-sync-usage.zh-CN.md#文件发送归档与恢复)和[离线 F 恢复](../python/docs/cli.zh-CN.md#从加密副本离线恢复) |
-| 自动化一次性列举、拉取、续传、发布及删除 | [共用 CLI 指南](../python/docs/cli.zh-CN.md) |
+| 自动化一次性列举、拉取、续传、发布及删除 | [CLI 命令参考](cli-reference.zh-CN.md)、[共用 CLI 指南](../python/docs/cli.zh-CN.md) |
 | 导入已停止客户端的数据 | [迁移](../python/docs/cli.zh-CN.md#迁移已停止客户端的状态) |
 | 排查问题或自动化管理 | [诊断](rustle-sync-usage.zh-CN.md#状态与诊断)、[管理 API](rustle-sync-usage.zh-CN.md#使用管理-api)、[Python API](../python/docs/python-api.zh-CN.md) |
 
