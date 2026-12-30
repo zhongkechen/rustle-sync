@@ -10,8 +10,8 @@ on:
       - 'rust/**'
       - 'resources/**'
   pull_request:
-    # Run this stacked PR while its Python bootstrap parent is still open.
-    branches: [master, windows/python-wheel-bootstrap]
+    # Run the Windows bootstrap and ZIP checks on their open stack bases.
+    branches: [master, windows/python-wheel-bootstrap, windows/rust-msvc-bootstrap]
     paths:
       - '.github/workflows/windows-bootstrap.yml'
       - 'packaging/windows/**'
@@ -69,4 +69,6 @@ jobs:
         run: python packaging/check_release_version.py
       - name: Build and inspect native MSVC executable
         shell: pwsh
-        run: ./packaging/windows/test_rust_cli.ps1
+        run: |
+          $validateZip = $env:GITHUB_EVENT_NAME -eq 'pull_request'
+          ./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip:$validateZip

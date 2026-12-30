@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # Build and test the MSVC bootstrap only. Never install or publish an artifact.
+param([switch]$ValidateDevelopmentZip)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
@@ -48,6 +50,10 @@ try {
         & $binary serve --print-config
     } finally {
         Pop-Location
+    }
+    if ($ValidateDevelopmentZip) {
+        python -m unittest discover -s $PSScriptRoot -p 'test_cli_bootstrap_zip.py' -v
+        python (Join-Path $PSScriptRoot 'cli_bootstrap_zip.py') $binary (Join-Path $work 'development-zip')
     }
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget
