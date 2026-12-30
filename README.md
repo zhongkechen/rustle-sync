@@ -45,6 +45,8 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 
 ## Quick Start
 
+New to Rustle Sync? Follow the [user manual](docs/user-manual.md) from installation to your first verified sync and production deployment.
+
 ### Installation
 
 Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) and choose one installation method below. Use matching release versions across deployment channels. The commands below use `v0.6.0` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
