@@ -40,6 +40,8 @@ pub(crate) use root_identity::RootIdentity;
 mod selective;
 mod streams;
 mod volume;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_paths;
 pub(crate) use volume::VolumeBehavior;
 
 pub(crate) use partial::{next_partial_data, stage_name, verified_range, Pieces};
