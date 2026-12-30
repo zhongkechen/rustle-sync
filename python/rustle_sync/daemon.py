@@ -68,6 +68,7 @@ from .relay import RelayPool
 from .schedule import rate, schedule_rules
 from .share_links import encode_folder_link, normalize_link_url
 from .store import FolderConfig, FileRecord, Store
+from .startup_config import CONFIG_COMMENT
 from .tracker import (
     DEFAULT_CONFIG_REFRESH, DEFAULT_REFRESH_INTERVAL, TrackerClient,
     format_host_port, normalize_endpoints, parse_host_port, serialize_endpoints,
@@ -78,7 +79,6 @@ from .watch import DirectoryWatcher
 
 
 log = logging.getLogger(__name__)
-CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
 DEFAULT_RESCAN_INTERVAL = 600.0
 MAX_SYNC_INTERVAL = 3.0
 OBSERVATION_TTL = 600

@@ -31,6 +31,25 @@ bash packaging/macos/build-dmg.sh
 | 守护进程、管理接口和界面 | [daemon.py](../python/rustle_sync/daemon.py)、[http_api.py](../python/rustle_sync/http_api.py)、[webui.py](../python/rustle_sync/webui.py) |
 | 本地状态和索引 | [store.py](../python/rustle_sync/store.py)、[index.py](../python/rustle_sync/index.py)、[sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## Windows 启动基础验证（仅开发）
+
+当前尚不支持 Windows 原生同步。作为
+[#110](https://github.com/zhongkechen/rustle-sync/issues/110) 的首个打包步骤，
+Windows x64 runner 在全新环境中构建并安装 Python wheel。使用 PowerShell 7
+和 Python 3.13 或 3.14（x64），在仓库根目录执行：
+
+```powershell
+./packaging/windows/test_python_wheel.ps1
+```
+
+即使 Git 将符号链接检出为普通文件，该脚本也会从 `resources/` 复制唯一的
+Web UI 资源、SQLite 建表脚本以及 TLS 参数。脚本在临时目录中构建 wheel，
+在源码目录之外安装，并验证可执行文件的版本、帮助、子命令发现、配置检查以及
+打包资源的完整字节内容。运行时操作在访问状态目录或启动网络监听之前明确拒绝执行。
+Windows 基础验证工作流不替代现有的 Linux/macOS 必需检查，也不发布版本。
+MSVC Rust 构建、Windows 文件系统与网络操作和完整的原生互操作验证仍由
+[#109](https://github.com/zhongkechen/rustle-sync/issues/109) 跟进。
+
 ## GitHub issue 和 PR 标签
 
 参见 [GitHub issue 和 PR 标签](../CONTRIBUTING.zh-CN.md#github-issue-和-pr-标签)。

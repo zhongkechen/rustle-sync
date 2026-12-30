@@ -7,8 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from rustle_sync.daemon import CONFIG_COMMENT
-from rustle_sync.startup_config import SAMPLE_CONFIG, validate_startup_config
+from rustle_sync.startup_config import CONFIG_COMMENT, SAMPLE_CONFIG, validate_startup_config
 
 
 class SampleConfigTests(unittest.TestCase):
