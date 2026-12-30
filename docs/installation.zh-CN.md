@@ -2,7 +2,7 @@
 
 [English](installation.md) | 简体中文
 
-本文介绍全部安装渠道与基本运行模式。最快体验路径（Docker 与 macOS Apple Silicon `.dmg`）请参见 [README 快速开始](../README.zh-CN.md#快速开始)。
+本文介绍全部安装渠道与基本运行模式。最快体验路径（Docker 与 macOS Apple Silicon 的 Homebrew 安装）请参见 [README 快速开始](../README.zh-CN.md#快速开始)。
 
 从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本，各安装渠道应使用相同的发布版本。以下命令以 `v0.6.1` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
 

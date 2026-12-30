@@ -2,7 +2,7 @@
 
 English | [简体中文](installation.zh-CN.md)
 
-This guide covers all installation channels and basic running modes. For the fastest way to try Rustle Sync (Docker and the macOS Apple Silicon `.dmg`), see [Quick Start](../README.md#quick-start).
+This guide covers all installation channels and basic running modes. For the fastest way to try Rustle Sync (Docker and Homebrew for macOS Apple Silicon), see [Quick Start](../README.md#quick-start).
 
 Choose a published version from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) and use matching release versions across deployment channels. The commands below use `v0.6.1` as an example; replace the version with the published release you choose, and use only assets and packages that are available for that release.
 

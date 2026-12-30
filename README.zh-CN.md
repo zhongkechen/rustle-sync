@@ -27,7 +27,7 @@ Rustle Sync 是一个完全开源的点对点（P2P）文件同步工具。它�
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本（下文以 `v0.6.1` 为例）。稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。
+稳定版 `v0.6.1` 支持 Linux（`x86_64` 与 `aarch64`）及 Apple Silicon macOS（`arm64`）。同步重要数据前请先备份；在不同实现之间测试切换时请使用独立状态卷。
 
 ### Docker（Linux `amd64` / `arm64`）
 
@@ -46,13 +46,11 @@ install -d -m 700 rustle-config &&
 
 ### macOS 应用（仅支持 M 系列处理器）
 
-从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 `rustle-sync-<版本>-macos-arm64.dmg` 及其 `.sha256` 文件，校验后将 `Rustle Sync.app` 拖入「应用程序」并启动：
-
 ```sh
-shasum -a 256 -c rustle-sync-0.6.1-macos-arm64.dmg.sha256
+brew install --cask zhongkechen/tap/rustle-sync
 ```
 
-如需 **Linux 独立二进制**、**Homebrew**、**PyPI**、**crates.io**、**macOS 应用详情**，或 **守护进程 / Hub 模式** 说明，请参见[安装与运行模式](docs/installation.zh-CN.md)。
+如需 **直接下载 `.dmg`**、**Linux 独立二进制**、**PyPI**、**crates.io**、**macOS 应用详情**，或 **守护进程 / Hub 模式** 说明，请参见[安装与运行模式](docs/installation.zh-CN.md)。
 
 ## 设计对比
 
