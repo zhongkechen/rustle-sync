@@ -90,6 +90,8 @@ and [verify sync with two local nodes](rustle-sync-usage.md#verify-sync-with-two
   `serve --config config.json --print-config` to validate it. Do not log
   output containing credentials. Explicit startup CLI options override JSON;
   existing persisted share settings are managed through the Web UI or API.
+- [Complete startup field reference](configuration-reference.md): types, fresh-state defaults,
+  startup vs persisted settings, aliases and transport/management security notes.
 - [Remote management and peer discovery](rustle-sync-daemon.md#choose-how-peers-connect):
   use loopback management and an SSH tunnel, or explicitly configure
   authentication and TLS for remote access. Keep the state and configuration
