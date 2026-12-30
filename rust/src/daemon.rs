@@ -451,6 +451,69 @@ impl std::fmt::Display for PeerSessionFailure {
     }
 }
 
+/// Render diagnostics as a single bounded stderr line, without interpreting
+/// peer-controlled text as terminal control characters.
+fn verbose_peer_error(error: &anyhow::Error) -> String {
+    if let Some(opening) = error.downcast_ref::<crate::wire::InvalidOpeningLength>() {
+        return format!("{error}: length={} prefix=0x{:08x}", opening.0, opening.0);
+    }
+    let text = format!("{error:#}");
+    let mut safe = String::new();
+    for ch in text.chars().take(512) {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            safe.extend(ch.escape_default());
+        } else {
+            safe.push(ch);
+        }
+    }
+    if text.chars().count() > 512 {
+        safe.push_str("...");
+    }
+    // Preserve the I/O kind even when the underlying error has its own text.
+    if let Some(io) = error.downcast_ref::<io::Error>() {
+        format!("{:?}: {safe}", io.kind())
+    } else {
+        safe
+    }
+}
+
+struct SessionExit {
+    started: Instant,
+    transport: &'static str,
+    incoming: bool,
+    peer_tag: String,
+    address: Option<SocketAddr>,
+}
+
+impl SessionExit {
+    fn new(tunnel: &Tunnel, incoming: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            transport: tunnel.transport(),
+            incoming,
+            peer_tag: hex::encode(&tunnel.remote[..4]),
+            address: tunnel.address(),
+        }
+    }
+
+    fn summary(&self, result: &Result<bool>) -> String {
+        let direction = if self.incoming { "inbound" } else { "outbound" };
+        let address = self
+            .address
+            .map_or_else(|| "unknown".to_owned(), |addr| addr.to_string());
+        let outcome = match result {
+            Ok(_) => "ok".to_owned(),
+            Err(error) => format!("error: {}", verbose_peer_error(error)),
+        };
+        format!(
+            "Peer session ended: transport={} direction={direction} peer={} remote={address} elapsed_ms={} outcome={outcome}",
+            self.transport,
+            self.peer_tag,
+            self.started.elapsed().as_millis(),
+        )
+    }
+}
+
 // Contact health is not the UI's five-second online indicator. Allow
 // three missed idle polls and a bounded in-flight operation, but never
 // let a stale or merely discovered peer mask a folder-wide outage.
@@ -1835,6 +1898,7 @@ impl Node {
     }
 
     fn sync_session(&self, tunnel: Tunnel, folder: Arc<Folder>, incoming: bool) -> Result<bool> {
+        let exit = self.verbose.then(|| SessionExit::new(&tunnel, incoming));
         let id = (tunnel.share.clone(), tunnel.remote);
         let direct = tunnel.transport() != "relay";
         {
@@ -1957,6 +2021,9 @@ impl Node {
                 status.last_direct = Some(Instant::now());
             }
         }
+        if let Some(exit) = exit {
+            eprintln!("{}", exit.summary(&result));
+        }
         result.map_err(|error| {
             let context = PeerSessionFailure(error.to_string());
             error.context(context)
@@ -1974,11 +2041,11 @@ impl Node {
     fn log(&self, result: Result<()>) {
         if self.verbose {
             if let Err(error) = result {
-                if !error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof)
-                {
-                    eprintln!("Peer session ended: {error:#}");
+                // Authenticated synchronization sessions already report their
+                // full exit summary, including UnexpectedEof. Other transport
+                // failures (before authentication) still need a diagnostic.
+                if !error.is::<PeerSessionFailure>() {
+                    eprintln!("Peer session ended: {}", verbose_peer_error(&error));
                 }
             }
         }
@@ -3598,6 +3665,44 @@ fn route_snapshot() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
+
+    #[test]
+    fn verbose_session_exit_describes_success_and_error_without_full_peer_id() -> Result<()> {
+        let (tunnel, _remote) = crate::wire::test_tunnels(b"fixture")?;
+        let exit = SessionExit::new(&tunnel, true);
+        let common =
+            "transport=relay direction=inbound peer=02020202 remote=127.0.0.1:1 elapsed_ms=";
+        let ok = exit.summary(&Ok(true));
+        assert!(ok.contains(common));
+        assert!(ok.ends_with(" outcome=ok"));
+        assert!(!ok.contains(&hex::encode(tunnel.remote)));
+        let eof = exit.summary(&Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
+        assert!(eof.contains(common));
+        assert!(eof.contains("outcome=error: UnexpectedEof:"));
+        let other = exit.summary(&Err(anyhow::anyhow!("invalid frame\nsecond line\x1b")));
+        assert!(other.ends_with("outcome=error: invalid frame\\nsecond line\\u{1b}"));
+        assert!(!other.contains('\n'));
+        assert!(!other.contains('\x1b'));
+        assert!(SessionExit::new(&tunnel, false)
+            .summary(&Ok(false))
+            .contains("direction=outbound"));
+        Ok(())
+    }
+
+    #[test]
+    fn verbose_rejected_opening_only_adds_numeric_prefix_to_stderr_formatter() -> Result<()> {
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let prefix = [0x01, 0x02, 0x03, 0x04];
+        let error = Stream::Relayed(stream, "127.0.0.1:1".parse()?)
+            .advanced_opening(prefix)
+            .expect_err("unexpectedly accepted opening");
+        assert_eq!(error.to_string(), "invalid advanced TLS opening length");
+        assert_eq!(
+            verbose_peer_error(&error),
+            "invalid advanced TLS opening length: length=16909060 prefix=0x01020304"
+        );
+        Ok(())
+    }
 
     #[test]
     fn pre_authentication_transport_failure_has_peer_io_context() -> Result<()> {
