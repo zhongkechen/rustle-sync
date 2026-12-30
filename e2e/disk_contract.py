@@ -165,20 +165,35 @@ def verify_signed_acl(document, root_der):
         assert document[b"hash"] == sha1(b"".join(digests)).digest()
 
 
-def verify_ab_history(node, folder, read_key, expected):
-    """Validate a stopped selective A/B volume against v1 and the scenario inputs."""
+def verify_ab_history(node, folder, read_key, expected, *, selective=True, write_key=None):
+    """Validate a stopped A/B volume against v1 and the scenario inputs."""
     db_path = node.state / "rustle-sync.sqlite3"
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("PRAGMA application_id").fetchone() == (0x52534C53,)
         assert db.execute("PRAGMA user_version").fetchone() == (1,)
         verify_schema(db)
-        [(public_hex,)] = db.execute("SELECT value FROM settings WHERE name=?", (f"public:{folder}",))
+        cached_public = db.execute("SELECT value FROM settings WHERE name=?", (f"public:{folder}",)).fetchone()
         rows = db.execute("SELECT path, entry, stamp, info FROM files WHERE folder=? ORDER BY path",
                           (folder,)).fetchall()
 
     # The B key binds the public key via the legacy A/B authorization digest.
     # SHA-1 here verifies the documented compatibility signature, not a new protocol.
-    public = bytes.fromhex(json.loads(public_hex))
+    if write_key is None:
+        assert cached_public is not None
+        public = bytes.fromhex(json.loads(cached_public[0]))
+    else:
+        # Owners derive the public key from their A key and need not cache it.
+        # The RFC 8410 PKCS#8 seed is passed to OpenSSL over stdin only.
+        assert write_key.startswith("A")
+        body = b32decode(write_key[1:])
+        assert len(body) == 20
+        private_der = bytes.fromhex("302e020100300506032b657004220420") + body + bytes(12)
+        public_der = openssl(["pkey", "-inform", "DER", "-pubout", "-outform", "DER"], private_der)
+        prefix = bytes.fromhex("302a300506032b6570032100")
+        assert public_der.startswith(prefix) and len(public_der) == len(prefix) + 32
+        public = public_der[len(prefix):]
+        if cached_public is not None:
+            assert bytes.fromhex(json.loads(cached_public[0])) == public
     assert len(public) == 32 and read_key.startswith("B")
     assert sha1(public).digest() == b32decode(read_key[1:])
     assert {path for path, *_ in rows} == set(expected)
@@ -196,7 +211,10 @@ def verify_ab_history(node, folder, read_key, expected):
             assert type(main[b"time"]) is int and main[b"time"] > 0
             assert type(main[b"otime"]) is int and main[b"otime"] > 0
             assert isinstance(entry[b"sig"], bytes) and len(entry[b"sig"]) == 64
-            assert stamp is None, "selective entries have no local file fingerprint"
+            if selective:
+                assert stamp is None, "selective entries have no local file fingerprint"
+            else:
+                assert (stamp is not None) == (state == 1), "Incorrect local file fingerprint"
             if info is not None:
                 assert isinstance(decode(info), dict), "piece metadata is not canonical"
             digest.write_bytes(sha1(encode(main)).digest())

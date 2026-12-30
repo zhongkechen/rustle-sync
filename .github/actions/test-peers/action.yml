@@ -59,6 +59,23 @@ runs:
           --target-command "$target" --peer-command "$peer" \
           --report-json "$RUNNER_TEMP/e2e-results.json"
 
+    - name: Stopped-volume A/B handoff
+      if: inputs.target != inputs.peer
+      shell: bash
+      env:
+        TARGET_IMPL: ${{ inputs.target }}
+      run: |
+        py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+        rs="$PWD/rust/target/debug/rustle-sync"
+        target="$rs"
+        alternate="$py"
+        if [[ "$TARGET_IMPL" == python ]]; then target="$py"; alternate="$rs"; fi
+        adapter=rustle_adapter:RustleAdapter
+        "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --deployment-checks \
+          --target-adapter "$adapter" --peer-adapter "$adapter" \
+          --target-command "$target" --alternate-target-command "$alternate" --peer-command "$alternate" \
+          --report-json "$RUNNER_TEMP/handoff-results.json"
+
     - name: Native Linux filesystem identity (ext4, XFS, Btrfs)
       if: runner.os == 'Linux' && inputs.target != inputs.peer
       shell: bash
@@ -77,4 +94,8 @@ runs:
     - name: Add E2E case results to job summary
       if: ${{ always() }}
       shell: bash
-      run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"
+      run: |
+        python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"
+        if [[ -f "$RUNNER_TEMP/handoff-results.json" ]]; then
+          python e2e/reporting.py "$RUNNER_TEMP/handoff-results.json" >> "$GITHUB_STEP_SUMMARY"
+        fi

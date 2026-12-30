@@ -553,8 +553,28 @@ For each imported share, explicit startup `shared_folders[].use_tracker` and `us
 
 ### Handoff checklist
 
-This is a manual deployment check for the exact builds you will deploy,
-not a separate automated test set.
+The checklist remains a deployment check for the exact builds you will deploy.
+A first automated slice checks a regular A/B share in the existing E2E runner:
+use explicit deployment-check selection instead of the ordinary v2/v3/all
+wire suite. For the two locally built or installed executables `$py` and `$rs`,
+run both sequences (use absolute paths):
+
+```sh
+adapter=rustle_adapter:RustleAdapter
+python3 e2e/run.py --deployment-checks --target-adapter "$adapter" --peer-adapter "$adapter" \
+  --target-command "$py" --alternate-target-command "$rs" --peer-command "$rs"
+python3 e2e/run.py --deployment-checks --target-adapter "$adapter" --peer-adapter "$adapter" \
+  --target-command "$rs" --alternate-target-command "$py" --peer-command "$py"
+```
+
+The two target executables must be distinct. Each command opens one disposable
+volume in three sequential daemon sessions, with a separate read-only peer
+online throughout. It validates device identity, share and known-host
+registration, preserved signed live records and tombstones before unpausing,
+and new outbound file publication after each switch. The mixed Linux/macOS
+CI cells run these deployment checks and report them separately from ordinary
+wire interoperability. Other share types, archive and partial-transfer state,
+and arbitrary older/newer build combinations remain separate acceptance work.
 
 1. Record both build revisions, the OS, filesystem and share types. Check
    each writer independently before testing a handoff.

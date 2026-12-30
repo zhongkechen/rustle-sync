@@ -308,7 +308,22 @@ Rust 导入磁盘上已不存在的删除记录及未选中文件的元数据时
 
 ### 双向切换验收清单
 
-这是对实际待部署构建执行的手动验收，不是独立的自动化测试集。
+以下仍是对实际待部署构建执行的验收清单。首个自动化场景使用现有 E2E runner
+检查普通 A/B 共享，显式选择 deployment checks，而不是常规的 v2/v3/all 网络互操作测试。
+对于本地构建或安装的两个可执行文件 `$py` 和 `$rs`，使用绝对路径运行两个方向：
+
+```sh
+adapter=rustle_adapter:RustleAdapter
+python3 e2e/run.py --deployment-checks --target-adapter "$adapter" --peer-adapter "$adapter" \
+  --target-command "$py" --alternate-target-command "$rs" --peer-command "$rs"
+python3 e2e/run.py --deployment-checks --target-adapter "$adapter" --peer-adapter "$adapter" \
+  --target-command "$rs" --alternate-target-command "$py" --peer-command "$py"
+```
+
+两个被测可执行文件必须不同。每条命令在同一个可丢弃测试卷上依次运行三个守护进程，
+独立的只读对端始终在线。测试核对设备 ID、共享登记与已知主机、解除暂停前保留的签名有效条目和删除记录，
+以及每次切换后新文件的实际发布。Linux/macOS 混合实现 CI 执行此验收并与常规网络互操作结果分开报告。
+其他共享类型、归档和未完成传输，以及任意新旧构建组合仍需单独验收。
 
 1. 记录两个构建的提交版本、操作系统、文件系统和共享类型。切换前，先分别检查两端写入的数据。
 2. 分别用新建的测试卷执行 Python → Rust → Python 和 Rust → Python → Rust。每次切换前先停止当前守护进程。同一轮内保持状态目录、共享挂载路径和对端地址不变。

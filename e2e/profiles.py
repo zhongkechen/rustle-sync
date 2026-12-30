@@ -77,7 +77,7 @@ def select_cases(profile):
     tiers = PROFILES[:PROFILES.index(profile) + 1]
     return tuple(case for case in CATALOG if case.tier in tiers)
 
-def requires_version(tier, *, feature=None, peer_fixture=None):
+def requires_version(tier, *, feature=None, peer_fixture=None, deployment_check=False):
     if tier not in PROFILES:
         raise ValueError(f"Unknown E2E tier: {tier}")
 
@@ -88,6 +88,7 @@ def requires_version(tier, *, feature=None, peer_fixture=None):
         case.minimum_version = tier
         case.feature = feature
         case.peer_fixture = peer_fixture
+        case.deployment_check = deployment_check
         return case
 
     return tag

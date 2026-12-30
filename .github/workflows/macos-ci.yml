@@ -194,11 +194,27 @@ jobs:
             --target-adapter "$adapter" --peer-adapter "$adapter" \
             --target-command "$py" --peer-command "$rs" \
             --report-json "$RUNNER_TEMP/e2e-python-to-rust.json"
+      - name: Stopped-volume A/B handoff in both directions
+        shell: bash
+        run: |
+          py="$RUNNER_TEMP/rustle-peer/bin/rustle-sync"
+          rs="$PWD/rust/target/debug/rustle-sync"
+          adapter=rustle_adapter:RustleAdapter
+          for initial in rust python; do
+            target="$rs"
+            alternate="$py"
+            if [[ "$initial" == python ]]; then target="$py"; alternate="$rs"; fi
+            "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --verbose --deployment-checks \
+              --target-adapter "$adapter" --peer-adapter "$adapter" \
+              --target-command "$target" --alternate-target-command "$alternate" --peer-command "$alternate" \
+              --report-json "$RUNNER_TEMP/handoff-$initial.json"
+          done
       - name: Add E2E case results to job summary
         if: ${{ always() }}
         shell: bash
         run: |
-          for report in "$RUNNER_TEMP/e2e-rust-to-python.json" "$RUNNER_TEMP/e2e-python-to-rust.json"; do
+          for report in "$RUNNER_TEMP/e2e-rust-to-python.json" "$RUNNER_TEMP/e2e-python-to-rust.json" \
+                        "$RUNNER_TEMP/handoff-rust.json" "$RUNNER_TEMP/handoff-python.json"; do
             if [[ -f "$report" ]]; then
               python e2e/reporting.py "$report" >> "$GITHUB_STEP_SUMMARY"
             fi
