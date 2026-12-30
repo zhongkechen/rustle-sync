@@ -14,6 +14,7 @@ import socket
 import stat
 import secrets
 import subprocess
+import sys
 from urllib.request import ProxyHandler, build_opener
 
 from sync_scenarios import progress, wait_for
@@ -73,11 +74,42 @@ def acquire_port_lease(stack, port):
             os.close(fd)
 
 
+def macos_fixture_port_range():
+    # Older checkouts on another self-hosted runner do not honor our port
+    # leases. Avoid their dynamic range, as well as both native ephemeral
+    # ranges, without changing the user's host sysctl settings.
+    keys = ("first", "last", "hifirst", "hilast")
+    values = subprocess.check_output(
+        ["/usr/sbin/sysctl", "-n", *(f"net.inet.ip.portrange.{key}" for key in keys)],
+        text=True, timeout=5,
+    ).split()
+    first, last, high_first, high_last = map(int, values)
+    if not all(1 <= port <= 65535 for port in (first, last, high_first, high_last)):
+        raise RuntimeError("Invalid macOS ephemeral port range")
+    blocked = sorted(((20000, 29999), tuple(sorted((first, last))),
+                      tuple(sorted((high_first, high_last)))))
+    available = []
+    cursor = 1024
+    for start, end in blocked:
+        if cursor < start:
+            available.append(range(cursor, start))
+        cursor = max(cursor, end + 1)
+    if cursor <= 65535:
+        available.append(range(cursor, 65536))
+    if not available:
+        raise RuntimeError("No macOS E2E listener ports outside ephemeral and legacy ranges")
+    # Prefer the same dedicated region on default macOS hosts, then choose
+    # the largest remaining range on hosts with custom ephemeral settings.
+    return max(available, key=len)
+
+
 @lru_cache(maxsize=1)
 def fixture_port_range():
-    """Choose explicit listener ports outside the usual ephemeral range."""
-    # Linux normally allocates ephemeral ports from 32768; macOS from
-    # 49152. Respect a customized Linux range without changing host sysctls.
+    """Choose explicit listener ports outside the host's ephemeral range."""
+    if sys.platform == "darwin":
+        return macos_fixture_port_range()
+    # Linux normally allocates ephemeral ports from 32768. Respect a
+    # customized Linux range without changing host sysctls.
     try:
         first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
     except (OSError, ValueError):

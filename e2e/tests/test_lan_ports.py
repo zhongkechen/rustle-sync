@@ -52,10 +52,40 @@ class LanPortTests(TestCase):
     def test_linux_custom_ephemeral_range_is_excluded(self):
         fixture_port_range.cache_clear()
         try:
-            with patch("client_adapters.Path.read_text", return_value="18000 40000"):
+            with (patch("client_adapters.sys.platform", "linux"),
+                  patch("client_adapters.Path.read_text", return_value="18000 40000")):
                 ports = fixture_port_range()
                 self.assertTrue(ports)
                 self.assertTrue(ports.stop <= 18000 or ports.start > 40000)
+        finally:
+            fixture_port_range.cache_clear()
+
+    def test_macos_ranges_exclude_legacy_checkouts_and_ephemeral_ports(self):
+        fixture_port_range.cache_clear()
+        try:
+            with (patch("client_adapters.sys.platform", "darwin"),
+                  patch("client_adapters.subprocess.check_output",
+                        return_value="49152\n65535\n49152\n65535\n") as sysctl):
+                ports = fixture_port_range()
+                self.assertEqual(ports, range(30000, 49152))
+                sysctl.assert_called_once_with(
+                    ["/usr/sbin/sysctl", "-n", "net.inet.ip.portrange.first",
+                     "net.inet.ip.portrange.last", "net.inet.ip.portrange.hifirst",
+                     "net.inet.ip.portrange.hilast"], text=True, timeout=5)
+        finally:
+            fixture_port_range.cache_clear()
+
+    def test_macos_custom_normal_and_high_ranges_never_overlap(self):
+        fixture_port_range.cache_clear()
+        try:
+            with (patch("client_adapters.sys.platform", "darwin"),
+                  patch("client_adapters.subprocess.check_output",
+                        return_value="18000\n38000\n46000\n65535\n")):
+                ports = fixture_port_range()
+                self.assertTrue(ports)
+                self.assertFalse(set(ports) & set(range(18000, 38001)))
+                self.assertFalse(set(ports) & set(range(20000, 30000)))
+                self.assertFalse(set(ports) & set(range(46000, 65536)))
         finally:
             fixture_port_range.cache_clear()
 
