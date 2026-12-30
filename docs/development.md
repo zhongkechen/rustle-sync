@@ -279,6 +279,8 @@ protocol timers, socket I/O limits, subprocess limits, or the overall CI job
 deadline. All browser cases use the same Chromium or Google Chrome discovery
 (on macOS this includes the standard application bundles) and require Node.js.
 
+By default the Docker command-shim case checks argument construction, refusal of a non-internal network, and a real CLI/peer exchange over loopback; JSON and CI Summary explicitly identify it as **not** real Docker networking. For the real bridge case use `--docker --case test_direct_cli_lists_with_real_docker_bridge` with a Linux Docker daemon supporting isolated bridge gateway mode, and pre-pull `ubuntu:24.04` (the CLI relay image) and `python:3.13-slim` (the test gateway). GitHub Linux E2E enables this case in all four pairings. The assisting daemon remains a generic adapter on host loopback; only its temporary private Unix socket is mounted into a container forwarding real protocol bytes on a disposable internal bridge. The CLI must list and download exact data from the internal-only destination, which is not reachable directly from the host, and reject a real non-internal bridge. No Docker socket is mounted and no host ports are published. Specify `--docker` to include the case in a full local run or in `--list`; selecting its exact name also runs it. Missing prerequisites fail a selected run rather than count as passing; ordinary macOS runs do not select this Linux-only case.
+
 The bundled RustleAdapter uses the public `serve` flags and REST endpoints
 for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.

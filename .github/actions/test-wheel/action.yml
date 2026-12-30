@@ -33,12 +33,22 @@ runs:
         fi
         "$browser" --version
 
+    - name: Prepare real internal Docker bridge images
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        docker info --format '{{.ServerVersion}}'
+        docker pull ubuntu:24.04
+        docker pull python:3.13-slim
+
     - name: Run all E2E profiles against the installed wheel
       shell: bash
       run: |
         cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
         adapter=rustle_adapter:RustleAdapter
-        "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --jobs 2 --profile all \
+        docker_args=()
+        if [[ "$RUNNER_OS" == Linux ]]; then docker_args=(--docker); fi
+        "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --jobs 2 --profile all "${docker_args[@]}" \
           --target-adapter "$adapter" --peer-adapter "$adapter" \
           --target-command "$cli" --peer-command "$cli" \
           --report-json "$RUNNER_TEMP/e2e-results.json"

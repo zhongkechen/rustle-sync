@@ -31,6 +31,9 @@ class CaseReport:
         if peer_fixture is not None:
             row["peer_fixture"] = peer_fixture
             row["scope"] = f"Target against protocol fixture: {peer_fixture}"
+        elif kind == "workflow" and (scope := getattr(getattr(test, test._testMethodName),
+                                                    "workflow_scope", None)):
+            row["scope"] = scope
         elif kind == "catalog" and case.kind == "sync" and case.mode == "read-only" and case.behavior is None:
             row["scope"] = ("Owner sends to a read-only peer" if case.role == "target"
                             else "Read-only target receives and does not publish local edits")

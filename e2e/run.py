@@ -78,6 +78,8 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=1, metavar="N",
                         help="Run up to N cases in separate processes (default: 1, serial)")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
+    parser.add_argument("--docker", action="store_true",
+                        help="Include the real Linux Docker bridge case (requires Docker and its images)")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float,
@@ -107,7 +109,9 @@ def main(argv=None):
     workflows = select_workflows(args.profile)
     entries = [(case.feature, case.name, "catalog", case) for case in cases]
     entries.extend((test_method(case).feature, case.id().rsplit(".", 1)[-1], "workflow", case)
-                   for case in workflows)
+                   for case in workflows
+                   if args.docker or not getattr(test_method(case), "requires_docker", False)
+                   or case.id().rsplit(".", 1)[-1] in (args.case or ()))
     names = [name for _, name, _, _ in entries]
     if len(set(names)) != len(names):
         parser.error("Duplicate test case names in the selected profile")

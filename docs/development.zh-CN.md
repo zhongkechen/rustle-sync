@@ -152,6 +152,8 @@ Python 和 Rust CI 的 **Summary** 页面会为每个端到端任务展示此表
 
 可重复传入 `--feature` 选择多个功能，再用 `--case` 匹配 `--list` 列出的名称。用引号包住通配符，例如 `--case 'advanced-*'`。模式无匹配、测试失败或选中用例被跳过时，执行结果均为失败。显式指定 `--timeout` 时，会设置目录用例的每次就绪或同步轮询等待时长，并作为工作流等待时长下限，保留用例中更长的时限；`--quiet-time` 同样覆盖检查意外传输时的观察时长。未传入参数时，目录用例默认分别为 60 秒和 5 秒，工作流保留各用例默认值。这些参数不会更改协议计时器、套接字 I/O 时限、子进程时限或整个 CI 作业的上限。所有浏览器用例共用 Chromium 或 Google Chrome 的查找逻辑（包括 macOS 的标准应用包），并要求 Node.js。
 
+默认的 Docker 命令替身用例检查命令参数构造、拒绝非 internal 网络，以及被测 CLI 与真实对端在回环网络上的通信；JSON 和 CI Summary 明确标注它**不代表真实 Docker 网络**。在 Linux 上，使用支持 isolated bridge gateway 模式的 Docker daemon，并预先拉取 `ubuntu:24.04`（CLI 中继镜像）及 `python:3.13-slim`（测试网关镜像），通过 `--docker --case test_direct_cli_lists_with_real_docker_bridge` 运行真实网桥用例。GitHub Linux E2E 的四种组合均启用该用例。真实对端仍由通用适配器在宿主机回环网络上运行，仅将临时私有 Unix socket 挂载至隔离网桥中的转发容器，转发真实协议数据。被测 CLI 必须从宿主机无法直接访问的 internal 网络地址列出并下载精确数据，并拒绝真实的非 internal 网桥；网关容器不挂载 Docker socket，也不映射宿主机端口。整个本地测试和 `--list` 可显式添加 `--docker`，单独指定该用例的精确名称也会运行它。选中用例但缺少前置条件时，不能记录为通过；常规 macOS 测试不选择此 Linux 专用用例。
+
 随仓库提供的 RustleAdapter使用公开的 `serve` 参数和 REST 接口检查就绪状态、创建或加入共享、配置已知主机。子进程在临时目录中运行，请使用绝对路径。命令前缀可以包含多个参数，执行时不经过 shell。只运行可信的客户端和适配器。
 
 ### 测试覆盖范围

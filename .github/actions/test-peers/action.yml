@@ -31,6 +31,14 @@ runs:
       working-directory: rust
       shell: bash
       run: rustup run stable cargo build --locked
+    - name: Prepare real internal Docker bridge images
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        docker info --format '{{.ServerVersion}}'
+        docker pull ubuntu:24.04
+        docker pull python:3.13-slim
+
     - name: Install Python and run the E2E feature matrix cell
       shell: bash
       env:
@@ -54,7 +62,9 @@ runs:
         if [[ "$TARGET_IMPL" == python ]]; then target="$py"; fi
         if [[ "$PEER_IMPL" == python ]]; then peer="$py"; fi
         adapter=rustle_adapter:RustleAdapter
-        "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --jobs 2 --verbose --profile all \
+        docker_args=()
+        if [[ "$RUNNER_OS" == Linux ]]; then docker_args=(--docker); fi
+        "$RUNNER_TEMP/rustle-peer/bin/python" e2e/run.py --jobs 2 --verbose --profile all "${docker_args[@]}" \
           --target-adapter "$adapter" --peer-adapter "$adapter" \
           --target-command "$target" --peer-command "$peer" \
           --report-json "$RUNNER_TEMP/e2e-results.json"

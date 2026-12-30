@@ -3,12 +3,15 @@
 """Direct CLI operations against a separate running peer."""
 
 import os
+import socket
 import subprocess
 import sys
 from client_adapters import LOOPBACK, cli_invocation
 from hashlib import shake_256
 
 from cli_helpers import cli_output, wait_for_cli_list
+from docker_bridge_fixture import (BRIDGE_SCOPE, SHIM_SCOPE, docker_scope,
+                                   isolated_docker_peer, missing_docker_prerequisite)
 from fixtures import DaemonTestCase
 from profiles import requires_version
 from sync_scenarios import wait_for, write
@@ -16,25 +19,32 @@ from sync_scenarios import wait_for, write
 
 class DirectCliTests(DaemonTestCase):
     @requires_version("v2", feature="sync")
-    def test_direct_cli_lists_through_internal_docker_bridge(self):
+    @docker_scope(SHIM_SCOPE)
+    def test_direct_cli_docker_command_shim_with_real_peer(self):
         server = self.start_node("bridge-peer", command=self.peer_cli_command)
         created = server.add("ab")
         (server.share / "bridge.txt").write_bytes(b"data across a process bridge")
-        key = self.root / "key"
-        key.write_text(created["read_key"], encoding="ascii")
-        key.chmod(0o600)
 
         docker = self.root / "docker"
         docker.write_text(f"#!{sys.executable}\n" + """import os
 import select
 import socket
 import sys
+from pathlib import Path
 
 args = sys.argv[1:]
 if args[:2] == ["network", "inspect"]:
+    assert args[:4] == ["network", "inspect", "--format", "{{.Internal}}"]
+    assert args[4:-1] in ([], ["--"])
+    assert args[-1] in ("private-test", "public-test")
     print("true" if args[-1] == "private-test" else "false")
     raise SystemExit(0)
-assert args[:6] == ["run", "-i", "--rm", "--pull=never", "--network", "private-test"]
+with Path("docker-shim-runs").open("a") as runs:
+    runs.write("run\\n")
+assert args == ["run", "-i", "--rm", "--pull=never", "--network", "private-test",
+                "ubuntu:24.04", "bash", "-c",
+                "exec 3<>/dev/tcp/$1/$2; cat <&3 & cat >&3",
+                "relay", "127.0.0.1", os.environ["RUSTLE_SHIM_PEER_PORT"]]
 with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
     while True:
         ready, _, _ = select.select([0, peer], [], [], 10)
@@ -52,12 +62,14 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
             os.write(1, data)
 """, encoding="utf-8")
         docker.chmod(0o700)
-        env = {**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
-        prefix = cli_invocation(self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}", "--key-file", str(key))
+        env = {**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+               "RUSTLE_SHIM_PEER_PORT": str(server.peer_port)}
+        prefix = cli_invocation(self.command, "cli", "--peer", f"127.0.0.1:{server.peer_port}", "--key-file", "/dev/stdin")
 
         def run(network):
             return subprocess.run([*prefix, "--docker-network", network, "list"],
-                                  cwd=self.root, env=env, capture_output=True, text=True, timeout=20)
+                                  cwd=self.root, env=env, input=created["read_key"],
+                                  capture_output=True, text=True, timeout=20)
 
         def listed():
             accepted = run("private-test")
@@ -67,10 +79,51 @@ with socket.create_connection((args[-2], int(args[-1])), timeout=5) as peer:
 
         # Allow the peer's initial scan to finish, but observe readiness
         # through the target CLI rather than the peer's own file index.
-        wait_for_cli_list("file listed by the target over the internal bridge", 10, listed)
+        wait_for_cli_list("real file listed through the Docker command shim", 10, listed)
+        runs = self.root / "docker-shim-runs"
+        before = runs.read_bytes()
+        self.assertTrue(before)
         rejected = run("public-test")
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("internal", rejected.stderr)
+        cli_output(rejected, protected_keys=(created["key"], created["read_key"]),
+                   expected_error="internal")
+        self.assertFalse(rejected.stdout)
+        self.assertEqual(runs.read_bytes(), before)
+
+    @requires_version("v2", feature="sync")
+    @docker_scope(BRIDGE_SCOPE, requires_docker=True)
+    def test_direct_cli_lists_with_real_docker_bridge(self):
+        missing = missing_docker_prerequisite()
+        if missing:
+            self.skipTest(missing)
+        server = self.start_node("real-bridge-peer", command=self.peer_command)
+        created = server.add("ab")
+        payload = b"real internal Docker network transfer fixture"
+        write(server, "bridge.txt", payload)
+        keys = (created["key"], created["read_key"])
+        with isolated_docker_peer(self.root, server.peer_port) as (address, port, internal, public):
+            # A host-direct connection to the actual container destination
+            # may not reach it. Otherwise the CLI could ignore its bridge.
+            with self.assertRaises(OSError):
+                with socket.create_connection((address, port), timeout=2):
+                    self.fail("Internal bridge destination is reachable directly from the host")
+
+            def call(network, *args):
+                return subprocess.run(cli_invocation(
+                    self.command, "cli", "--peer", f"{address}:{port}", "--key-file", "/dev/stdin",
+                    "--docker-network", network, *args), cwd=self.root, input=created["read_key"],
+                    capture_output=True, text=True, timeout=30)
+
+            expected = f"'bridge.txt'\t{len(payload)}\t1/1"
+            wait_for_cli_list("exact signed listing through real Docker network", 20, lambda:
+                cli_output(call(internal, "list"), protected_keys=keys, polling=True).strip() == expected)
+            cli_output(call(internal, "pull", str(self.root / "downloaded")), protected_keys=keys)
+            self.assertEqual((self.root / "downloaded" / "bridge.txt").read_bytes(), payload)
+
+            # This is an actual ordinary Docker bridge, not a fake inspect
+            # result. The CLI must reject it before attempting any relay.
+            rejected = call(public, "list")
+            cli_output(rejected, protected_keys=keys, expected_error="internal")
+            self.assertFalse(rejected.stdout)
 
     @requires_version("v2", feature="sync")
     def test_direct_cli_publishes_lists_downloads_and_deletes(self):
