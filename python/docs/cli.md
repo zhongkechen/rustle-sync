@@ -2,9 +2,13 @@
 
 English | [简体中文](cli.zh-CN.md)
 
-This guide covers both the Rust and Python executables. Install either using the [user manual](../../docs/user-manual.md#choose-an-installation). The Python package requires Python 3.13 or later with PSK-enabled OpenSSL for direct incoming A/B TLS-PSK interoperability.
+On Linux with Python 3.13 or later, install from the repository root:
 
-Use `rustle-sync cli` for one-off operations or `rustle-sync serve` for continuous sync. With the Python installation, you can also run `python3 -m rustle_sync cli ...`. The CLI accepts `IPv4:port` and `[IPv6]:port`. The examples use addresses reserved for documentation. Replace them with the addresses and key files for peers you have permission to access:
+```sh
+python3 -m pip install ./python
+```
+
+Use `rustle-sync cli` for one-off operations or `rustle-sync serve` for continuous sync. You can also run `python3 -m rustle_sync cli ...`. The CLI accepts `IPv4:port` and `[IPv6]:port`. The examples use addresses reserved for documentation. Replace them with the addresses and key files for peers you have permission to access:
 
 ```sh
 rustle-sync cli --peer 192.0.2.10:36481 --key-file ./share-key list --all

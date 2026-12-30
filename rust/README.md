@@ -7,14 +7,13 @@ uTP, or a Relay and discover each other through LAN announcements, DHT, or a
 Tracker. The management interface includes the browser UI, REST API, and
 one-time file transfers.
 
-Python and Rust peers use the same share keys and wire protocol, and share a v1 SQLite state-format baseline ([ADR 0001](../docs/adr/0001-local-storage-format.md)). Use separate state directories for simultaneously running nodes. Before switching a stopped device between implementations, [verify both handoff directions](../docs/development.md#verify-local-storage) for the deployed versions and keep a backup. Rust verifies signed manifests and pieces before
+Python and Rust peers use the same share keys and wire protocol with separate
+local state directories. Rust verifies signed manifests and pieces before
 installing a file. It retains verified pieces and in-progress block data across
 restarts, can assemble a file from complementary peers, and can restore an
 offline F replica with the `decrypt` command. Use `migrate` to import supported
 shares and verified data from a stopped client's state into a new Rust state
 directory. The imported daemon starts paused.
-
-Read the [user manual](../docs/user-manual.md) for installation, configuration, daily operation and deployment.
 
 ## Standalone Linux binary
 
@@ -46,7 +45,7 @@ Use the returned folder ID to add the other peer's TCP address.
 ```sh
 curl -fsS http://127.0.0.1:8888/api/v2/folders/FOLDER_ID/knownhosts \
   -H 'Content-Type: application/json' \
-  -d '{"host":"192.0.2.10","port":36481}'
+  -d '{"host":"192.168.1.10","port":36481}'
 ```
 
 Pass `--config` with a JSON file to set the allowed `directory_root`, the

@@ -2,7 +2,7 @@
 
 [English](rustle-sync-daemon.md) | 简体中文
 
-部署前请[选择安装方式](user-manual.zh-CN.md#选择安装方式)。两种可执行程序共用守护进程命令和 Web UI；长期部署推荐原生 Rust 二进制。为每个节点指定单独的状态目录。
+在 Linux 上，从仓库根目录运行 `python3 -m pip install ./python` 安装 Python 守护进程。原生构建步骤见 [Rust 守护进程指南](../rust/README.md)。为每个节点指定单独的状态目录。
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
@@ -20,15 +20,7 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 ## 启动配置
 
-两种实现均可生成带注释的示例配置，并在不启动守护进程的情况下验证配置：
-
-```sh
-umask 077
-rustle-sync serve --dump-sample-config > config.json
-rustle-sync serve --config config.json --print-config
-```
-
-第二条命令输出标准 JSON；如果配置包含凭据，请勿记录输出。请保护编辑后的配置文件。使用 `rustle-sync serve --config /path/to/config.json` 加载 JSON。以下路径为占位符，请换成你有权访问的目录：
+使用 `rustle-sync serve --config /path/to/config.json` 加载 JSON。以下路径为占位符，请换成你有权访问的目录：
 
 ```json
 {

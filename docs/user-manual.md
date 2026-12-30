@@ -23,7 +23,7 @@ for the versions deployed. Never run two daemons on the same state volume.
 | Linux/macOS, using Python | [Python 3.13+ / PyPI](../README.md#python-package-pypi) |
 | Build your own native executable | [crates.io](../README.md#rust-package-cratesio) or [source checkout](development.md#set-up-a-checkout) |
 | Linux containers | [Version-tagged GHCR images](../README.md#container-images) |
-| Homebrew | [Planned channel](../README.md#homebrew-planned-stable-release-channel); wait for the verified project tap |
+| Homebrew | [Project tap](https://github.com/zhongkechen/homebrew-tap) (v0.6.0 definitions available); check the tap for current installation instructions |
 | Windows | Native support is still [tracked separately](https://github.com/zhongkechen/rustle-sync/issues/109); not a supported deployment target yet |
 
 Verify downloaded archives against the supplied SHA-256 checksum and run

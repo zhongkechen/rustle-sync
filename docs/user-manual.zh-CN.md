@@ -15,7 +15,7 @@
 | Linux/macOS，使用 Python | [Python 3.13+ / PyPI](../README.zh-CN.md#python-包pypi) |
 | 自行编译原生程序 | [crates.io](../README.zh-CN.md#rust-包cratesio) 或[源码构建](development.zh-CN.md#开发入口) |
 | Linux 容器 | [带版本标签的 GHCR 镜像](../README.zh-CN.md#容器镜像) |
-| Homebrew | [计划中的渠道](../README.zh-CN.md#homebrew计划中的稳定版渠道)，等待项目 tap 完成验证 |
+| Homebrew | [项目 tap](https://github.com/zhongkechen/homebrew-tap)（已提供 0.6.0 定义）；实际安装支持以该仓库为准 |
 | Windows | 原生支持仍在[单独跟踪](https://github.com/zhongkechen/rustle-sync/issues/109)，目前尚非受支持的部署目标 |
 
 下载压缩包后先校验配套 SHA-256，再运行 `rustle-sync --version` 确认安装。若安装了 macOS 应用，可从菜单栏打开 Web UI，或用绝对路径调用内置程序。对于预发布版及实验功能，先用独立测试数据验证所需流程。
