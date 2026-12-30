@@ -136,6 +136,10 @@ class RequiredChecks(unittest.TestCase):
             job = pr.split(f"\n  {name}:\n", 1)[1].split("\n\n", 1)[0]
             for source in (job, release):
                 self.assertIn(f"      - uses: ./.github/actions/{action}", source.splitlines())
+            if name == "homebrew-offline":
+                offline_action = (WORKFLOWS.parent / "actions" / "homebrew-offline/action.yml").read_text()
+                self.assertIn('brew style "$tap/Casks/rustle-sync.rb" "$tap/Formula/rustle-sync-cli.rb"',
+                              offline_action)
             if name == "linux-release":
                 self.assertEqual(re.findall(r"arch: (\w+)}", job), ["x86_64", "aarch64"])
             if not name.startswith("container-"):

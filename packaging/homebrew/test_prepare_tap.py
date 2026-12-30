@@ -102,11 +102,16 @@ class PrepareTapTests(unittest.TestCase):
         self.assertNotIn("zap ", cask)
         self.assertNotIn("\n  binary ", cask)
         self.assertIn('uninstall quit: "io.github.zhongkechen.rustle-sync"', cask)
+        self.assertIn("depends_on :macos", cask)
+        self.assertLess(cask.index("uninstall quit:"), cask.index("caveats <<~EOS"))
         self.assertIn("class RustleSyncCli < Formula", formula)
         self.assertIn('var/"rustle-sync-cli"', formula)
         self.assertIn('"listening_port": 36482', formula)
         self.assertIn('127.0.0.1:8889', formula)
-        self.assertIn('"--locked"', formula)
+        self.assertIn('formula_opt_prefix("openssl@3")', formula)
+        self.assertIn('system "cargo", "install", *std_cargo_args(path: "rust")', formula)
+        self.assertIn("post_install_steps do", formula)
+        self.assertNotIn("def post_install", formula)
 
     def test_ineligible_tag(self):
         for tag in ("v0.6.0-alpha.1", "v0.06.0", "0.6.0", "v0.6.0;evil", "v0.6.0\n"):
