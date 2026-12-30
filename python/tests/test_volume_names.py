@@ -155,8 +155,8 @@ class VolumeNameTests(unittest.TestCase):
             (root / "README.md").write_bytes(b"destination")
             folder.scan()
             incoming, _ = self.signed(folder, b"Readme.md", b"source-bytes")
-            folder.set_remote_live([(b"README.md",), (b"Readme.md",)])
-            applied = folder.apply(incoming, lambda *args: None)
+            remote_live = frozenset({(b"README.md",), (b"Readme.md",)})
+            applied = folder.apply(incoming, lambda *args: None, remote_live=remote_live)
             self.assertTrue(applied)
             self.assertEqual((root / "README.md").read_bytes(), b"destination")
             self.assertIn("equivalent names", folder.error)
@@ -173,8 +173,8 @@ class VolumeNameTests(unittest.TestCase):
             (root / os.fsdecode(local)).write_bytes(b"nfc-bytes")
             folder.scan()
             incoming, _ = self.signed(folder, remote, b"nfd-bytes")
-            folder.set_remote_live([(local,), (remote,)])
-            self.assertTrue(folder.apply(incoming, lambda *args: None))
+            remote_live = frozenset({(local,), (remote,)})
+            self.assertTrue(folder.apply(incoming, lambda *args: None, remote_live=remote_live))
             remaining = (root / os.fsdecode(local)).read_bytes()
             self.assertEqual(remaining, b"nfc-bytes")
             self.assertIn("equivalent names", folder.error)
@@ -196,8 +196,7 @@ class VolumeNameTests(unittest.TestCase):
             folder.scan()
             self.assertEqual(self.live_paths(folder), {(b"docs",), (b"docs", b"a.txt")})
             incoming = self.signed_dir(folder, (b".SYNC",))
-            folder.set_remote_live([(b".SYNC",)])
-            self.assertFalse(folder.apply(incoming, lambda *args: None))
+            self.assertFalse(folder.apply(incoming, lambda *args: None, remote_live=frozenset({(b".SYNC",)})))
             self.assertEqual(marker.read_bytes(), expected_marker)
             self.assertTrue((root / ".sync").is_dir())
 
@@ -250,8 +249,11 @@ class VolumeNameTests(unittest.TestCase):
             folder.scan()
             incoming, data = self.signed(folder, b"Foo.txt", b"rename-payload")
             info = metadata(data)
-            folder.set_remote_live([(b"Foo.txt",)])
-            snapshot = folder.can_download(incoming, snapshot=True)
+            remote_live = frozenset({(b"Foo.txt",)})
+            self.assertIsNone(folder.can_download(incoming))
+            self.assertFalse(folder.error)
+            folder.scan()
+            snapshot = folder.can_download(incoming, snapshot=True, remote_live=remote_live)
             self.assertIsNotNone(snapshot)
             self.assertFalse(folder.error)
 
@@ -259,7 +261,12 @@ class VolumeNameTests(unittest.TestCase):
                 install_chunks(dest_root, (b"Foo.txt",), (data,), before_replace=check_install)
                 return info
 
-            self.assertTrue(folder.apply(incoming, fetch))
+            other = frozenset({(b"foo.txt",), (b"Foo.txt",)})
+            self.assertEqual(folder._classify_equivalent(
+                root, (b"Foo.txt",), folder._live_disk_paths(folder.records), CASE_INSENSITIVE,
+                remote_live=other)[0], "conflict")
+            folder.scan()
+            self.assertTrue(folder.apply(incoming, fetch, remote_live=remote_live))
             self.assertFalse(folder.error)
             self.assertEqual((root / "Foo.txt").read_bytes(), b"rename-payload")
             listed = {os.fsencode(entry.name) for entry in os.scandir(root)}

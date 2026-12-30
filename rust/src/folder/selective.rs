@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
@@ -723,10 +723,20 @@ impl Folder {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn index_unselected_batch(
         &self,
         entries: &[&Value],
         refresh_placeholders: bool,
+    ) -> Result<Vec<bool>> {
+        self.index_unselected_batch_with_remote_live(entries, refresh_placeholders, None)
+    }
+
+    pub(crate) fn index_unselected_batch_with_remote_live(
+        &self,
+        entries: &[&Value],
+        refresh_placeholders: bool,
+        remote_live: Option<&BTreeSet<RelativePath>>,
     ) -> Result<Vec<bool>> {
         let mut handled = vec![false; entries.len()];
         for (batch, result) in entries
@@ -735,7 +745,7 @@ impl Folder {
         {
             // Drop the index guard after each committed batch. Concurrent
             // management requests can change selection before the next one.
-            self.index_unselected_chunk(batch, result)?;
+            self.index_unselected_chunk(batch, result, remote_live)?;
         }
         if refresh_placeholders && handled.iter().any(|&handled| handled) {
             self.refresh_markers_if_needed()?;
@@ -743,7 +753,12 @@ impl Folder {
         Ok(handled)
     }
 
-    fn index_unselected_chunk(&self, entries: &[&Value], handled: &mut [bool]) -> Result<()> {
+    fn index_unselected_chunk(
+        &self,
+        entries: &[&Value],
+        handled: &mut [bool],
+        remote_live: Option<&BTreeSet<RelativePath>>,
+    ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
         if !self.running() || !self.preferences().selective {
             return Ok(());
@@ -765,7 +780,8 @@ impl Folder {
                     }
                 }
             }
-            let Some(mut plan) = self.plan_with_rules(entry, &index, Some(&rules))? else {
+            let Some(mut plan) = self.plan_with_rules(entry, &index, Some(&rules), remote_live)?
+            else {
                 continue;
             };
             if self.wanted(&index, &plan.disk_path)
