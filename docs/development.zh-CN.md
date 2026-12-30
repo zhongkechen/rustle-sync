@@ -47,7 +47,19 @@ Web UI 资源、SQLite 建表脚本以及 TLS 参数。脚本在临时目录中�
 在源码目录之外安装，并验证可执行文件的版本、帮助、子命令发现、配置检查以及
 打包资源的完整字节内容。运行时操作在访问状态目录或启动网络监听之前明确拒绝执行。
 Windows 基础验证工作流不替代现有的 Linux/macOS 必需检查，也不发布版本。
-MSVC Rust 构建、Windows 文件系统与网络操作和完整的原生互操作验证仍由
+Windows MSVC Rust **配置检查基础版** 与 Unix 守护进程共用命令行参数定义及启动配置
+校验器。在 Windows x64 上安装 PowerShell 7、Python 3.13 和 rustup 后执行：
+
+```powershell
+./packaging/windows/test_rust_cli.ps1
+```
+
+脚本复制规范 Rust 前端资源、SQL 建表脚本、TLS 参数及测试向量，使用锁定依赖和
+`x86_64-pc-windows-msvc` 工具链构建及测试，验证源码包资源与 PE 架构，并在源码
+目录之外运行实际 Release 模式可执行文件。支持帮助、版本和启动配置检查；同步
+操作在读取状态、密钥或绑定端口前明确拒绝执行。此基础版本尚未链接 Unix 专属的
+OpenSSL/SQLite 后端，不能运行 Windows 原生同步。不会安装或发布正式版本。
+Windows 文件系统与网络操作、后端依赖和完整的原生互操作验证仍由
 [#109](https://github.com/zhongkechen/rustle-sync/issues/109) 跟进。
 
 ## GitHub issue 和 PR 标签

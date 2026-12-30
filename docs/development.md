@@ -49,8 +49,26 @@ verifies the executable's version, help and command discovery, configuration
 inspection, and exact bundled resources. Runtime operations explicitly refuse
 to run before accessing state or starting network listeners. The Windows
 bootstrap workflow does not replace existing Linux/macOS gates or publish a
-release. MSVC Rust builds, Windows filesystem and network operations, and full
-native interoperability remain future work tracked by
+release.
+
+The Windows MSVC Rust **inspection bootstrap** uses the same CLI argument
+definitions and startup config validator as the Unix daemon. On Windows x64,
+with PowerShell 7, Python 3.13 and rustup installed, execute:
+
+```powershell
+./packaging/windows/test_rust_cli.ps1
+```
+
+The script stages canonical Rust assets, SQL schema, TLS parameters and test
+vectors; builds and tests with `x86_64-pc-windows-msvc` and locked dependencies;
+checks the archive resource bytes and PE architecture; then runs the actual
+release-mode executable outside the checkout. Help, version and startup
+configuration inspection are available. All runtime operations refuse before
+opening state or keys or binding any listeners. This does not yet link the
+Unix-only OpenSSL/SQLite backend or run peer synchronization on Windows.
+It does not install or publish a release. Windows filesystem and network
+operations, backend dependencies, and full native interoperability remain
+future work tracked by
 [#109](https://github.com/zhongkechen/rustle-sync/issues/109).
 
 ## GitHub issue and PR labels
