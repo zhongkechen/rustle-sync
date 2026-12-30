@@ -39,7 +39,9 @@ runs:
           oci="$RUNNER_TEMP/oci-$arch"
           gzip -dc "$RUNNER_TEMP/images/image-$IMPLEMENTATION-$arch/image.tar.gz" > "$archive"
           skopeo copy --format oci "docker-archive:$archive" "oci:$oci:tested"
-          test "$(skopeo inspect --config "oci:$oci:tested" | jq -er '.os + "/" + .architecture')" = "linux/$arch"
+          config=$(skopeo inspect --config "oci:$oci:tested")
+          test "$(jq -er '.os + "/" + .architecture' <<<"$config")" = "linux/$arch"
+          test "$(jq -er '.config.Labels["io.github.zhongkechen.rustle-sync.implementation"]' <<<"$config")" = "$IMPLEMENTATION"
           digest=$(jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest") end' "$oci/index.json")
           # Push untagged child manifests; only the combined image is tagged.
           ref="$image@$digest"
@@ -50,5 +52,10 @@ runs:
         done
 
         docker buildx imagetools create --tag "$image:$tag" "${images[@]}"
-        docker buildx imagetools inspect --raw "$image:$tag" |
-          jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
+        index=$(docker buildx imagetools inspect --raw "$image:$tag")
+        jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]' <<<"$index"
+        while IFS=$'\t' read -r platform child_digest; do
+          published_config=$(skopeo inspect --authfile "$HOME/.docker/config.json" --config "docker://$image@$child_digest")
+          test "$(jq -er '.os + "/" + .architecture' <<<"$published_config")" = "$platform"
+          test "$(jq -er '.config.Labels["io.github.zhongkechen.rustle-sync.implementation"]' <<<"$published_config")" = "$IMPLEMENTATION"
+        done < <(jq -r '.manifests[] | (.platform.os + "/" + .platform.architecture) + "\t" + .digest' <<<"$index")

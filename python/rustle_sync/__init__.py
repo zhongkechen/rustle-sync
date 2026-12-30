@@ -2,7 +2,7 @@
 
 """Direct peer client for standard (A/B, G/H), encrypted (D/E/F), and master (M) shares."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 from .client import Client, RemoteEntry, RemoteFile
 
