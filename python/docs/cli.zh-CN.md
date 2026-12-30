@@ -2,13 +2,9 @@
 
 [English](cli.md) | 简体中文
 
-在 Linux 上使用 Python 3.13 或以上版本，从本仓库根目录安装：
+本指南适用于 Rust 和 Python 两种可执行程序。请按照[用户手册](../../docs/user-manual.zh-CN.md#选择安装方式)安装任一实现。Python 包需要 Python 3.13 或更新版本；A/B TLS-PSK 直连入站互操作还需要启用 PSK 的 OpenSSL。
 
-```sh
-python3 -m pip install ./python
-```
-
-`rustle-sync cli` 执行一次性操作；需要持续同步时使用 `rustle-sync serve`。也可通过 `python3 -m rustle_sync cli ...` 调用。CLI 接受 `IPv4:port` 或 `[IPv6]:port`。以下是文档保留地址，运行前请换成你有权访问的节点与密钥文件：
+`rustle-sync cli` 执行一次性操作；需要持续同步时使用 `rustle-sync serve`。使用 Python 安装方式时，也可通过 `python3 -m rustle_sync cli ...` 调用。CLI 接受 `IPv4:port` 或 `[IPv6]:port`。以下是文档保留地址，运行前请换成你有权访问的节点与密钥文件：
 
 ```sh
 rustle-sync cli --peer 192.0.2.10:36481 --key-file ./share-key list --all

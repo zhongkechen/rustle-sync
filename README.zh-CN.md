@@ -35,18 +35,20 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 
 ## 快速开始
 
+首次使用 Rustle Sync？请从[用户手册](docs/user-manual.zh-CN.md)开始，完成安装、首次同步验证及长期部署。
+
 ### 安装
 
-从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本（包括预发布版），选择下文的一种安装方式。各安装渠道应使用相同的发布版本。以下命令以 `v0.5.0-alpha.2` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
+从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 选择已发布的版本（包括预发布版），选择下文的一种安装方式。各安装渠道应使用相同的发布版本。以下命令以 `v0.6.0` 为例，请替换为实际发布的版本，并仅使用该版本已提供的安装包和镜像。
 
-> Alpha 版本以 Linux 上的 A/B 标准共享及与 Resilio Sync 3.1.3 的互操作为主要目标，其他功能和平台仍处于实验阶段。请使用可丢弃的测试数据或已备份的目录；预发布版不代表稳定版本兼容承诺。
+> 0.6.0 提供 Linux 与 Apple Silicon macOS 发布包。当前实现的功能和限制见[发布说明](https://github.com/zhongkechen/rustle-sync/releases/tag/v0.6.0)。请先使用可丢弃的测试数据并保留独立备份；实验功能和预发布版不代表稳定版本兼容承诺。
 
 #### Linux 独立二进制（推荐）
 
 从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载匹配架构的 `rustle-sync-<版本>-linux-x86_64.tar.gz` 或 `rustle-sync-<版本>-linux-aarch64.tar.gz` 及其 `.sha256` 文件，放在同一目录。无需另装 Rust、OpenSSL 或 SQLite，Web UI 也已内置。支持基线为 glibc 2.35、Linux 内核 5.15 或以上（Ubuntu 22.04+、Debian 12+）；不支持 musl 或 RHEL/Rocky 9 的 glibc 2.34。
 
 ```sh
-version=0.5.0-alpha.2
+version=0.6.0
 arch=$(uname -m)  # x86_64 或 aarch64
 archive="rustle-sync-$version-linux-$arch.tar.gz"
 sha256sum -c "$archive.sha256" &&
@@ -64,7 +66,7 @@ sha256sum -c "$archive.sha256" &&
 如果所选版本提供 Apple Silicon 安装包，从 [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases) 下载 `rustle-sync-<版本>-macos-arm64.dmg` 及其 `.sha256` 文件。在下载目录校验后再打开 DMG：
 
 ```sh
-shasum -a 256 -c rustle-sync-0.5.0-alpha.2-macos-arm64.dmg.sha256
+shasum -a 256 -c rustle-sync-0.6.0-macos-arm64.dmg.sha256
 ```
 
 将 `Rustle Sync.app` 拖入「应用程序」并启动。菜单栏应用的管理端口只绑定回环地址，内置 CLI 位于 `/Applications/Rustle Sync.app/Contents/MacOS/rustle-sync`。
@@ -120,13 +122,13 @@ Python CLI，使用 `command -v rustle-sync` 检查 PATH，或显式调用
 
 #### Python 包（PyPI）
 
-在 Linux 或 macOS 上使用 Python 3.13 或更新版本及支持 PSK 的 OpenSSL 构建，在虚拟环境中安装已发布的包。示例 Alpha 对应的 Python 版本号为 `0.5.0a2`（PEP 440）：
+在 Linux 或 macOS 上使用 Python 3.13 或更新版本及支持 PSK 的 OpenSSL 构建，在虚拟环境中安装已发布的包。示例正式版对应的 Python 包版本号为 `0.6.0`（预发布版采用 PEP 440 的不同版本拼写）：
 
 ```sh
 python3 -c 'import ssl; assert ssl.HAS_PSK'
 python3 -m venv .rustle-venv
 . .rustle-venv/bin/activate
-python3 -m pip install 'rustle-sync==0.5.0a2'
+python3 -m pip install 'rustle-sync==0.6.0'
 rustle-sync --version
 ```
 
@@ -137,7 +139,7 @@ rustle-sync --version
 如需自行编译发布版 crate，请使用稳定版 Rust、C 工具链、pkg-config 和 OpenSSL 开发头文件及库，从 [crates.io](https://crates.io/crates/rustle-sync) 安装：
 
 ```sh
-cargo install --locked --version '=0.5.0-alpha.2' rustle-sync
+cargo install --locked --version '=0.6.0' rustle-sync
 rustle-sync --version
 ```
 
@@ -164,8 +166,8 @@ rustle-sync hub --tracker 0.0.0.0:3000 --relay 0.0.0.0:3001 --conf 127.0.0.1:808
 ### 容器镜像
 
 使用 GitHub Container Registry 中带发布版本标签的 Linux AMD64/ARM64 镜像：
-`ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2`（推荐）或
-`ghcr.io/zhongkechen/rustle-sync-python:v0.5.0-alpha.2`。将示例标签替换为实际选择的
+`ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0`（推荐）或
+`ghcr.io/zhongkechen/rustle-sync-python:v0.6.0`。将示例标签替换为实际选择的
 [GitHub Release](https://github.com/zhongkechen/rustle-sync/releases) 标签。Docker 会自动选用对应架构。若镜像是私有的，请先登录 GHCR。
 
 先设置管理界面的登录凭据。配置文件须能被容器内的 UID 10001 读取，
@@ -183,7 +185,7 @@ docker run -d --name rustle-sync \
   -p 127.0.0.1:8888:8888 -p 36481:36481/tcp -p 36481:36481/udp \
   -v rustle-sync-data:/data \
   --mount "type=bind,src=$PWD/rustle-config/rustle-sync.json,dst=/config/rustle-sync.json,readonly" \
-  ghcr.io/zhongkechen/rustle-sync-rust:v0.5.0-alpha.2
+  ghcr.io/zhongkechen/rustle-sync-rust:v0.6.0
 ```
 
 打开 <http://127.0.0.1:8888/gui/>。管理端口应保持绑定在宿主机的回环地址。
@@ -193,7 +195,8 @@ docker run -d --name rustle-sync \
 
 ### 更多详细文档
 
-- [Python 命令行用法](python/docs/cli.zh-CN.md)：列举、拉取、续传、发布与删除文件。
+- [用户手册与阅读顺序](docs/user-manual.zh-CN.md)
+- [Rust 和 Python 共用的命令行用法](python/docs/cli.zh-CN.md)：列举、拉取、续传、发布与删除文件。
 - [Python API](python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
 - [守护进程部署](docs/rustle-sync-daemon.zh-CN.md)：启动节点、配置监听地址、状态目录和管理认证。
 - [守护进程日常使用](docs/rustle-sync-usage.zh-CN.md)：创建和加入共享、选择性下载、恢复文件和双节点验证。

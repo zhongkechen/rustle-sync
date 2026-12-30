@@ -2,7 +2,7 @@
 
 English | [简体中文](rustle-sync-daemon.zh-CN.md)
 
-On Linux, install the Python daemon with `python3 -m pip install ./python` from the repository root. For a native build, see the [Rust daemon guide](../rust/README.md). Give each node its own state directory.
+[Choose an installation](user-manual.md#choose-an-installation) before deploying. Both executables use the same daemon commands and shared Web UI; the native Rust binary is recommended for long-running deployments. Give each node its own state directory.
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
@@ -20,7 +20,15 @@ For long-running service deployment, the archive includes a [reference unit](../
 
 ## Startup configuration
 
-Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration. Replace the placeholder paths with directories you have permission to use:
+Both implementations can generate a commented sample configuration and validate it without starting a daemon:
+
+```sh
+umask 077
+rustle-sync serve --dump-sample-config > config.json
+rustle-sync serve --config config.json --print-config
+```
+
+The second command prints standard JSON; avoid recording its output when the file contains credentials. Keep the edited configuration private. Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration. Replace the placeholder paths with directories you have permission to use:
 
 ```json
 {

@@ -15,7 +15,7 @@ In a share’s **Files** tab, use the arrows to expand or collapse folders. Hove
 
 ## Advanced sharing
 
-Use advanced sharing to approve members individually, change one member’s permissions, or revoke their access. An invitation lets the recipient request access; it does not grant access to files. In the Python daemon’s Web UI, open **高级共享** (Advanced sharing) in the top bar. Members connect to the owner over TCP. Enter an address or leave it blank to discover the owner over LAN or a self-hosted Tracker configured on both nodes. Discovery does not grant access. Use **刷新状态** (Refresh status) to check for new requests or approval.
+Use advanced sharing to approve members individually, change one member’s permissions, or revoke their access. An invitation lets the recipient request access; it does not grant access to files. In either daemon’s shared Web UI, open **Advanced Shares** (高级共享) in the top bar. Members connect to the owner over TCP. Enter an address or leave it blank to discover the owner over LAN or a self-hosted Tracker configured on both nodes. Discovery does not grant access. Use **刷新状态** (Refresh status) to check for new requests or approval.
 
 1. As owner, create the share and send the invitation. If the member needs a direct address, also send the reachable **sync address** (host and TCP port, not the Web UI address).
 2. As member, join with the invitation, specify an empty directory on the daemon’s host, and wait for approval.
