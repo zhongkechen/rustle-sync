@@ -75,21 +75,35 @@ class StoppedSnapshotTests(unittest.TestCase):
                 snapshot._validate_windows_spelling(path)
         snapshot._validate_windows_spelling(r"C:\data # %\雪.db")
 
-    @unittest.skipUnless(os.name == "nt", "requires native Windows")
-    def test_reparse_sidecar_refused_when_symlinks_available(self):
+    def test_symlink_sidecars_rejected_without_following_or_mutating(self):
         with self.temporary_directory() as directory:
             path = Path(directory) / "database.db"
             with closing(sqlite3.connect(path)) as db:
                 db.execute("CREATE TABLE sample(n INTEGER)")
+            original = path.read_bytes()
             target = path.with_name("empty")
-            target.touch()
-            sidecar = path.with_name(path.name + "-wal")
-            try:
-                sidecar.symlink_to(target)
-            except OSError as exc:
-                self.skipTest(f"creating a Windows symlink is unavailable: {exc}")
-            with self.assertRaisesRegex(ValueError, "pending SQLite"):
-                snapshot._read_database(path)
+            # A zero-byte target would be accepted as an ordinary sidecar;
+            # the link itself (including a dangling link) must be rejected
+            # on POSIX as well as the native Windows reparse-point path.
+            for suffix in ("-wal", "-journal"):
+                sidecar = path.with_name(path.name + suffix)
+                for dangling in (False, True):
+                    with self.subTest(suffix=suffix, dangling=dangling):
+                        if dangling:
+                            target.unlink()
+                        else:
+                            target.touch()
+                        sidecar.symlink_to(target)
+                        self.assertTrue(sidecar.is_symlink())
+                        self.assertEqual(target.exists(), not dangling)
+                        with self.assertRaisesRegex(ValueError, "pending SQLite"):
+                            snapshot._read_database(path)
+                        self.assertEqual(path.read_bytes(), original)
+                        self.assertTrue(sidecar.is_symlink())
+                        self.assertEqual(target.exists(), not dangling)
+                        if not dangling:
+                            self.assertEqual(target.read_bytes(), b"")
+                        sidecar.unlink()
 
 
 if __name__ == "__main__":
