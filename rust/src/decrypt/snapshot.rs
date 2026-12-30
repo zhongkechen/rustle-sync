@@ -165,6 +165,12 @@ mod tests {
 
     #[test]
     fn actual_sqlite_main_companion_are_readonly_and_movable() {
+        // The hosted Windows TEMP can use a short-name alias, which the
+        // production reader deliberately rejects. Use an actual checkout path
+        // rather than weakening the alias policy or canonicalizing the fixture.
+        #[cfg(windows)]
+        let temporary = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        #[cfg(not(windows))]
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("space # % 雪");
         fs::create_dir(&root).unwrap();

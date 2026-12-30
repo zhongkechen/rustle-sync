@@ -19,8 +19,15 @@ spec.loader.exec_module(snapshot)
 
 
 class StoppedSnapshotTests(unittest.TestCase):
+    @staticmethod
+    def temporary_directory():
+        # Windows runner TEMP can include a short-name alias. The opener
+        # deliberately refuses such spellings; use the checkout drive for
+        # positive fixtures so we don't confuse a fixture alias with a DB error.
+        return TemporaryDirectory(dir=Path.cwd() if os.name == "nt" else None)
+
     def test_real_main_and_companion_are_read_only_and_movable(self):
-        with TemporaryDirectory() as directory:
+        with self.temporary_directory() as directory:
             root = Path(directory) / "space # % 雪"
             root.mkdir()
             main = root / "share # %.db"
@@ -42,7 +49,7 @@ class StoppedSnapshotTests(unittest.TestCase):
             self.assertFalse(root.exists())
 
     def test_pending_and_non_file_sidecars_rejected_without_mutation(self):
-        with TemporaryDirectory() as directory:
+        with self.temporary_directory() as directory:
             path = Path(directory) / "database.db"
             with closing(sqlite3.connect(path)) as db:
                 db.execute("CREATE TABLE sample(n INTEGER)")
@@ -70,7 +77,7 @@ class StoppedSnapshotTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows")
     def test_reparse_sidecar_refused_when_symlinks_available(self):
-        with TemporaryDirectory() as directory:
+        with self.temporary_directory() as directory:
             path = Path(directory) / "database.db"
             with closing(sqlite3.connect(path)) as db:
                 db.execute("CREATE TABLE sample(n INTEGER)")
@@ -81,7 +88,7 @@ class StoppedSnapshotTests(unittest.TestCase):
                 sidecar.symlink_to(target)
             except OSError as exc:
                 self.skipTest(f"creating a Windows symlink is unavailable: {exc}")
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "pending SQLite"):
                 snapshot._read_database(path)
 
 
