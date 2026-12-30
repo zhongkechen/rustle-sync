@@ -60,6 +60,7 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 - [守护进程与 systemd](rustle-sync-daemon.zh-CN.md#linux-独立二进制与-systemd)：使用专用非 root 服务账户与私有持久状态目录。
 - [容器部署](../README.zh-CN.md#容器镜像)：持久化 `/data`，只读挂载配置，仅授予 UID 10001 对所需共享目录的权限。
 - [启动 JSON 与校验](rustle-sync-daemon.zh-CN.md#启动配置)：用 `serve --dump-sample-config` 生成带注释的模板，用 `serve --config config.json --print-config` 校验；不要记录包含凭据的输出。显式启动命令行选项覆盖 JSON，已经持久保存的共享设置通过 Web UI 或 API 管理。
+- [启动配置完整字段参考](configuration-reference.zh-CN.md)：类型、全新状态默认值、启动与持久化设置、别名及安全说明。
 - [远程管理及对端发现](rustle-sync-daemon.zh-CN.md#选择对端连接方式)：管理界面保持回环监听并通过 SSH 隧道访问，或显式配置认证及 TLS。保护状态和配置，限制 `directory_root` 到服务应管理的目录。
 - [自托管 Hub](rustle-sync-hub.zh-CN.md)：直接连接不足时，可分别配置 Tracker、中继和 HTTP 发现，并在每个共享上按需开启。
 
@@ -84,7 +85,7 @@ rustle-sync serve --storage "$B_STATE" --listen 127.0.0.1:36482 --http 127.0.0.1
 | 选择文件、移除本地副本、使用占位符、存储密文 | [各节点保留的内容](rustle-sync-usage.zh-CN.md#决定每个节点保留什么) |
 | 暂停、恢复、限速、分片续传 | [状态](rustle-sync-usage.zh-CN.md#查看状态暂停和恢复)和[传输设置](rustle-sync-usage.zh-CN.md#扫描限速和多来源续传) |
 | 一次性发送文件、归档历史版本及恢复 | [文件发送及归档](rustle-sync-usage.zh-CN.md#文件发送归档与恢复)和[离线 F 恢复](../python/docs/cli.zh-CN.md#从加密副本离线恢复) |
-| 自动化一次性列举、拉取、续传、发布及删除 | [共用 CLI 指南](../python/docs/cli.zh-CN.md) |
+| 自动化一次性列举、拉取、续传、发布及删除 | [CLI 命令参考](cli-reference.zh-CN.md)、[共用 CLI 指南](../python/docs/cli.zh-CN.md) |
 | 导入已停止客户端的数据 | [迁移](../python/docs/cli.zh-CN.md#迁移已停止客户端的状态) |
 | 排查问题或自动化管理 | [诊断](rustle-sync-usage.zh-CN.md#状态与诊断)、[管理 API](rustle-sync-usage.zh-CN.md#使用管理-api)、[Python API](../python/docs/python-api.zh-CN.md) |
 
