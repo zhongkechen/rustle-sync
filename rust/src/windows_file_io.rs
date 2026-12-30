@@ -5,20 +5,13 @@
 //! signed hashes separately. Not a live daemon path traversal API.
 
 use crate::windows_identity::{observe_file, Observation};
-use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 const MAX_PIECE: usize = 2 * 1024 * 1024;
 const NO_RECALL_REPARSE: u32 = 0x00100000 | 0x00200000;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn ReOpenFile(handle: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
-}
 
 fn busy(error: io::Error) -> io::Error {
     if matches!(error.raw_os_error(), Some(32 | 33)) {
@@ -46,15 +39,16 @@ impl WindowsFileSource {
             .open(path)
             .map_err(busy)?;
         let before = observe_file(&metadata).map_err(busy)?;
-        // Reopen the *same file object*, not a potentially substituted path.
-        // Preserve the existing source-sharing rule and no-recall/reparse flags.
-        // SAFETY: metadata owns a valid handle; successful ReOpenFile returns
-        // a new owned handle, while INVALID_HANDLE_VALUE must not be adopted.
-        let raw = unsafe { ReOpenFile(metadata.as_raw_handle(), 0x80000000, 1, NO_RECALL_REPARSE) };
-        if raw as isize == -1 {
-            return Err(busy(io::Error::last_os_error()));
-        }
-        let file = unsafe { File::from_raw_handle(raw) };
+        // ReOpenFile with the two safety flags fails on native NTFS;
+        // reopen the trusted-parent path with CreateFile instead. Neither
+        // open follows the final reparse point or requests recall. A
+        // substituted file must pass metadata/identity checks before data I/O.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(NO_RECALL_REPARSE)
+            .open(path)
+            .map_err(busy)?;
         let observation = observe_file(&file).map_err(busy)?;
         if observation != before {
             return Err(io::Error::new(

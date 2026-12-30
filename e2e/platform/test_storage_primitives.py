@@ -270,7 +270,8 @@ class StoragePrimitives(unittest.TestCase):
             for language in ("python", "rust"):
                 with self.subTest(language=language):
                     got = subprocess.run(self.command(language, "read", source, 0, len(payload)),
-                                         check=True, capture_output=True, text=True, timeout=15)
+                                         capture_output=True, text=True, timeout=15)
+                    self.assertEqual(got.returncode, 0, got.stderr)
                     self.assertEqual(json.loads(got.stdout), [list(payload)])
                     for entry in (outside, junction):
                         refused = subprocess.run(self.command(language, "read", entry, 0, 1),
@@ -292,8 +293,9 @@ class StoragePrimitives(unittest.TestCase):
         ranges = [4096, 31, 0, 64, len(original) - 12, 12, 2000, 1024]
         for language in ("python", "rust"):
             with self.subTest(language=language):
-                got = subprocess.run(self.command(language, "read", source, *ranges), check=True,
+                got = subprocess.run(self.command(language, "read", source, *ranges),
                                      text=True, capture_output=True, timeout=15)
+                self.assertEqual(got.returncode, 0, got.stderr)
                 wanted = [list(original[offset:offset + length])
                           for offset, length in zip(ranges[::2], ranges[1::2])]
                 self.assertEqual(json.loads(got.stdout), wanted)

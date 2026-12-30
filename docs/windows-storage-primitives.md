@@ -82,7 +82,8 @@ state-volume compatibility.
 The Windows source prototype checks native file attributes and the reparse
 tag with a metadata-only handle, before requesting content access. Both
 opens use OPEN_NO_RECALL and OPEN_REPARSE_POINT; the data handle is
-reopened from the same object and retains read-only/no-write/delete sharing.
+reopened at the trusted-parent path and its full observation must match
+the metadata handle before reading. It retains read-only/no-write/delete sharing.
 Both implementations refuse OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS,
 PINNED and UNPINNED attributes or any CLOUD through CLOUD_F reparse tag.
 We conservatively reject even hydrated cloud-tagged files and directories

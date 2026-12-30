@@ -31,8 +31,6 @@ def _open_source(path):
     kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
                                    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.ReOpenFile.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
-    kernel.ReOpenFile.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
 
@@ -49,8 +47,10 @@ def _open_source(path):
     handle = None
     try:
         before = observe_handle(metadata)
-        # Reopen the same object, denying concurrent write/delete sharing.
-        reopened = kernel.ReOpenFile(metadata, 0x80000000, 1, flags)
+        # ReOpenFile rejects the safety flags on native NTFS. Reopen the
+        # trusted-parent path, preserving no-recall/reparse and source sharing.
+        # Verify both policy and full observation before any content read.
+        reopened = kernel.CreateFileW(name, 0x80000000, 1, None, 3, flags, None)
         if reopened == ctypes.c_void_p(-1).value:
             raise _busy_error(ctypes.WinError(ctypes.get_last_error()))
         handle = reopened

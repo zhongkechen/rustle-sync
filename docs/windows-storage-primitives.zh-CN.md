@@ -63,8 +63,8 @@ python e2e/platform/test_storage_primitives.py --rust-probe "$env:TEMP/storage-p
 ## 第三方仅联机文件（#535 的策略阶段）
 
 Windows 源文件原型先以仅元数据句柄检查原生属性和重解析标签，再请求内容读取。
-两次打开均使用 OPEN_NO_RECALL 和 OPEN_REPARSE_POINT；数据句柄从同一对象重新打开，
-保持只读并拒绝写入及删除共享。两种实现都拒绝具有 OFFLINE、
+两次打开均使用 OPEN_NO_RECALL 和 OPEN_REPARSE_POINT；数据句柄在已受信任的父目录路径重新打开，
+读取前验证其完整观测与元数据句柄一致，保持只读并拒绝写入及删除共享。两种实现都拒绝具有 OFFLINE、
 RECALL_ON_OPEN、RECALL_ON_DATA_ACCESS、PINNED、UNPINNED 属性的条目，
 或者带 CLOUD 至 CLOUD_F 任一重解析标签的条目。为安全起见，即使云文件已下载也拒绝；
 EA 与 RECALL_ON_OPEN 共用的位也保守拒绝。未知重解析点同样不支持。
