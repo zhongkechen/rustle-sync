@@ -106,6 +106,114 @@ class DiscoveryTests(DaemonTestCase):
             observe_for("no self addresses or repeated hairpin dials", 3, check)
 
     @requires_version("rustle", feature="discovery")
+    def test_tracker_prefers_verified_direct_route_and_recovers_on_loss(self):
+        # The Tracker advertises one reachable external endpoint, followed by
+        # a distinct unusable local endpoint of the *same* peer. Both fixture
+        # listeners are loopback-only: no traffic goes to an actual private LAN.
+        key = exchange({"operation": "generate"})
+        share = bytes.fromhex(key["share"])
+        registered = Event()
+        advertise_alternate = Event()
+        primary_lost = Event()
+        lock = Lock()
+        registrations = {}
+        counts = {"primary": 0, "alternate": 0, "replies": 0}
+
+        def compact(port):
+            return socket.inet_aton(LOOPBACK) + struct.pack("!H", port)
+
+        class Tracker(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.request.settimeout(5)
+                try:
+                    while header := self.rfile.read(4):
+                        size = struct.unpack("!I", header)[0]
+                        if size == 0:
+                            continue
+                        request = decode(self.rfile.read(size))
+                        peers = []
+                        if request.get(b"share") == share:
+                            pid = request[b"peer"]
+                            with lock:
+                                if not registrations:
+                                    registrations["source"] = pid
+                                    registered.set()
+                                elif pid != registrations["source"]:
+                                    item = {b"p": registrations["source"], b"a": compact(primary_port)}
+                                    if advertise_alternate.is_set():
+                                        item[b"la"] = compact(alternate_port)
+                                        item[b"la_list"] = encode([compact(alternate_port)])
+                                        counts["replies"] += 1
+                                    peers = [item]
+                        reply = encode({b"m": b"peers", b"share": request[b"share"], b"peers": peers})
+                        self.wfile.write(struct.pack("!I", len(reply)) + reply)
+                except (OSError, EOFError):
+                    return
+
+        server = socketserver.ThreadingTCPServer((LOOPBACK, 0), Tracker)
+        server.daemon_threads = True
+        tracker = self.serve_fixture(server)
+        config = {"enable_dht": False, "lan_discovery": False,
+                  "trackers": [f"{LOOPBACK}:{tracker}"], "tracker_protocols": ["tcp"],
+                  "tracker_refresh_interval": 0.5, "tunnel_protocols": ["tcp"],
+                  "folder_rescan_interval": 0.5, "max_parallel_peers": 4}
+        prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
+        source = self.start_node("direct-source", command=self.peer_command, **config)
+        source.control("share_join", path=str(source.share), secret=key["write_key"], **prefs)
+        primary, _ = count_downstream_from(source.peer_port)
+        alternate, _ = count_downstream_from(source.peer_port)
+        primary_port = primary.server_address[1]
+        alternate_port = alternate.server_address[1]
+
+        def primary_dial(request, address):
+            with lock:
+                counts["primary"] += 1
+            return not primary_lost.is_set()
+
+        def alternate_dial(request, address):
+            with lock:
+                counts["alternate"] += 1
+            return primary_lost.is_set()
+
+        primary.verify_request = primary_dial
+        alternate.verify_request = alternate_dial
+        self.serve_fixture(primary)
+        self.serve_fixture(alternate)
+        wait_for("source registered on isolated Tracker", 10, registered.is_set)
+        target = self.start_node("direct-target", **config)
+        folder = target.http("POST", "folders", {
+            "secret": key["read_key"], "path": str(target.share), **prefs,
+        })
+        self.assertEqual(target.http("GET", f"folders/{folder['id']}/knownhosts")["knownhosts"], [])
+        (source.share / "first.txt").write_bytes(b"first direct route")
+        first = target.share / "first.txt"
+        wait_for("first file and completed direct reconciliation", 20, lambda: (
+            first.is_file() and first.read_bytes() == b"first direct route"
+            and target.http("GET", "client/session")["completed_outbound_tunnels"] >= 1
+        ))
+        initial = counts["primary"]
+        advertise_alternate.set()
+        wait_for("repeated ambiguous local candidate announcements", 10, lambda: counts["replies"] >= 3)
+        (source.share / "second.txt").write_bytes(b"second direct route")
+        second = target.share / "second.txt"
+        wait_for("new file still uses the direct route", 20, lambda: (
+            second.is_file() and second.read_bytes() == b"second direct route"
+            and counts["primary"] > initial
+        ))
+        observe_for("alternate endpoint is not repeatedly dialed", 4,
+                    lambda: self.assertEqual(counts["alternate"], 0))
+
+        # The preferred route is now broken. The very same local candidate is
+        # reachable, and must be retried rather than permanently blacklisted.
+        primary_lost.set()
+        (source.share / "third.txt").write_bytes(b"new route after direct loss")
+        third = target.share / "third.txt"
+        wait_for("fallback to the previously suppressed endpoint", 25, lambda: (
+            third.is_file() and third.read_bytes() == b"new route after direct loss"
+            and counts["alternate"] > 0
+        ))
+
+    @requires_version("rustle", feature="discovery")
     def test_dht_rechecks_cached_candidates_after_tracker_observation(self):
         with socket.socket() as mapped:
             mapped.bind((LOOPBACK, 0))
