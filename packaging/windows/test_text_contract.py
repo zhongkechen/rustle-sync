@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Test real CLI text bytes over pipes and shell redirection (not sync runtime)."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -30,21 +31,33 @@ def check(executable):
             stdout.unlink(missing_ok=True)
             stderr.unlink(missing_ok=True)
             shell, page = mode.split("-")
+            # Hosted runners may not have an attached console; chcp and
+            # Console.OutputEncoding need one. Use a disposable hidden console.
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
+            options = {"cwd": root, "creationflags": subprocess.CREATE_NEW_CONSOLE,
+                       "startupinfo": startup}
             if shell == "cmd":
                 # Environment expansion keeps the command itself ASCII and
                 # passes NT Unicode paths independently of the active page.
                 command = (f'chcp {page} >nul && "%RUSTLE_TEST_EXE%" serve --config '
-                           '"%RUSTLE_TEST_CONFIG%" --print-config > "%RUSTLE_TEST_STDOUT%" '
-                           '2> "%RUSTLE_TEST_STDERR%"')
-                args = ["cmd.exe", "/d", "/c", command]
+                           '"%RUSTLE_TEST_CONFIG%" --print-config > stdout.bin 2> stderr.bin')
+                # cmd /s /c strips the outer quotes. Pass one exact command
+                # line: list2cmdline's CRT backslash-escaping is not cmd syntax.
+                args = f'cmd.exe /d /s /c "{command}"'
             else:
                 # Native redirection in PowerShell >=7.4 preserves stdout bytes.
                 command = (f'[Console]::OutputEncoding = [Text.Encoding]::GetEncoding({page}); '
-                           '$ErrorActionPreference = "Stop"; '
+                           '$ErrorActionPreference = "Stop"; $PSNativeCommandUseErrorActionPreference = $false; '
                            '& $env:RUSTLE_TEST_EXE serve --config $env:RUSTLE_TEST_CONFIG --print-config '
-                           '> $env:RUSTLE_TEST_STDOUT 2> $env:RUSTLE_TEST_STDERR; exit $LASTEXITCODE')
-                args = ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command]
-            result = subprocess.run(args, env=env, capture_output=True, check=False)
+                           '> stdout.bin 2> stderr.bin; exit $LASTEXITCODE')
+                encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+                args = ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+            result = subprocess.run(args, env=env, capture_output=True, check=False, **options)
+            if not stdout.exists() or not stderr.exists():
+                raise AssertionError(f"{mode} shell redirection failed ({result.returncode}): "
+                                     f"{(result.stdout + result.stderr).decode('ascii', 'backslashreplace')}")
             return result.returncode, stdout.read_bytes(), stderr.read_bytes()
 
         modes = ["pipe"]
