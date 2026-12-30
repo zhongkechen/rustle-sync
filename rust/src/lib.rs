@@ -18,8 +18,12 @@ mod management_http;
 mod peer;
 mod rate;
 mod relay;
+mod storage_lock;
 mod tracker;
 mod transfer;
 mod udp_limits;
 mod utp;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
+mod windows_identity;
 mod wire;
