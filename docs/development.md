@@ -188,7 +188,17 @@ The TCP and UDP binding tests in both languages exercise same-port
 cross-family conflict, family-specific coexistence, real loopback
 payloads, UDP fallback/shared/dedicated port selection and release/rebind
 of listeners without active connections. Rust also checks combined Tracker
-allocation failure releases its TCP socket. These are production module
+allocation failure releases its TCP socket. The same standalone suite also
+compiles the production Rust uTP endpoint (portable OS randomness and
+mapped-address canonicalization are shared with the original Unix callers).
+It launches a real Python endpoint with the project's socket binding and uTP
+modules, testing Rust-to-Python and Python-to-Rust only. Each initiator uses
+IPv4 and IPv6 on the same dual-stack wildcard UDP socket per endpoint, bound
+to its actual TCP port; both sides assert the recognized peer port/family,
+exchange exact 128 KiB+17 byte payloads in both directions and check FIN/
+half-close. Python 3.13 must be available (set `RUSTLE_TEST_PYTHON` if needed).
+The transport test does not run Tracker or DHT protocol discovery, TLS, the
+daemon or any share synchronization. These are production module
 tests, not a running Windows daemon or installed Hub; keep #557 and #116
 open for actual installed-client/Hub E2E, active connection shutdown/rebind,
 advertisement and failure-policy acceptance, interface/route discovery

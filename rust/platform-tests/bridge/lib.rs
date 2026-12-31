@@ -11,3 +11,15 @@ mod udp_listener;
 #[cfg(test)]
 #[path = "../../src/tcp_listener.rs"]
 mod tcp_listener;
+
+#[cfg(test)]
+mod mixed_utp;
+#[cfg(test)]
+#[path = "../../src/os_random.rs"]
+mod os_random;
+#[cfg(test)]
+#[path = "../../src/socket_wait.rs"]
+mod socket_wait;
+#[cfg(test)]
+#[path = "../../src/utp.rs"]
+mod utp;

@@ -6,6 +6,16 @@
 use std::io;
 use std::net::{SocketAddr, SocketAddrV6, UdpSocket};
 
+pub(crate) fn canonical_address(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V6(mapped) => mapped
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(address, |ip| SocketAddr::from((ip, mapped.port()))),
+        _ => address,
+    }
+}
+
 pub(crate) fn wire_target(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
     match (local, remote) {
         (SocketAddr::V6(bound), SocketAddr::V4(v4)) if bound.ip().is_unspecified() => {
