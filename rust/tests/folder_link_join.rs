@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![cfg(unix)]
+
 //! HTTP API coverage for joining a folder from a browser link.
 
 use std::collections::HashSet;

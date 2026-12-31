@@ -16,7 +16,7 @@ from profiles import requires_version
 
 class SplitIndexRecoveryTests(DaemonTestCase):
     def fixture(self, *, link="../empty"):
-        self.input = self.root / "input"
+        self.input = self.root / "input # % 雪"
         self.replica = self.input / "ciphertext"
         self.database = self.input / "share.db"
         self.output = self.root / "restored"

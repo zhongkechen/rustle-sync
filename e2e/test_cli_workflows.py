@@ -346,16 +346,17 @@ class CLIWorkflowTests(DaemonTestCase):
     def test_cli_list_has_exact_rows_and_symlink_target(self):
         daemon = self.start_node("cli-list", command=self.peer_command)
         owner = daemon.add("ab")
-        key_file = self.root / "read.key"
-        with open(key_file, "x", encoding="ascii",
+        key_file = self.root / "读取.key"
+        with open(key_file, "x", encoding="utf-8-sig", newline="",
                   opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
-            out.write(owner["read_key"])
+            out.write(owner["read_key"] + "\r\n")
         prefix = cli_invocation(self.command, "cli", "--peer",
                                 f"{LOOPBACK}:{daemon.peer_port}", "--key-file", str(key_file))
 
         def listing(*args, polling=False):
             result = subprocess.run([*prefix, "list", *args], cwd=self.root,
-                                    capture_output=True, text=True, timeout=40)
+                                    capture_output=True, encoding="utf-8", timeout=40,
+                                    env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp437"})
             stdout = cli_output(result, polling=polling,
                                 protected_keys=(owner["key"], owner["read_key"]))
             self.assertEqual(result.stderr, "")
@@ -625,7 +626,7 @@ class CLIWorkflowTests(DaemonTestCase):
     @requires_version("v2", feature="migration")
     def test_migration_report_distinguishes_preview_from_import(self):
         node = self.make_node("migration-report")
-        original = node.root / "old"
+        original = node.root / "old # % 雪"
         stopped_share_fixture(original, node.share)
         destination = node.root / "new-state"
         args = ("migrate", original, destination, "--map", f"/old-share={node.share}")
@@ -647,7 +648,7 @@ class CLIWorkflowTests(DaemonTestCase):
         for kind in ("D", "E", "F"):
             with self.subTest(kind=kind):
                 node = self.make_node("migrate-selective-" + kind)
-                original = node.root / "old"
+                original = node.root / "old # % 雪"
                 result = subprocess.run([sys.executable, str(Path(__file__).with_name("encrypted_migration_fixture.py"))],
                                         input=json.dumps({"original": str(original), "share": str(node.share),
                                                           "kind": kind}),
@@ -747,8 +748,10 @@ class CLIWorkflowTests(DaemonTestCase):
                 raw = encode(state)
                 (original / "sync.dat").write_bytes(
                     b"d10:.fileguard40:" + sha1(raw).hexdigest().encode() + raw[1:])
-                config = node.root / "original.json"
-                config.write_text(json.dumps({"shared_folders": [{"dir": "/old-share", **startup}]}))
+                config = node.root / "原始配置.json"
+                config.write_bytes(("\ufeff// 原始配置\r\n" + json.dumps(
+                    {"shared_folders": [{"dir": "/old-share", **startup}]}, ensure_ascii=False
+                )).encode("utf-8"))
                 args = ("migrate", original, node.state, "--map",
                         f"/old-share={node.share}", "--config", config)
                 source = original / "sync.dat"
