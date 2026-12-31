@@ -528,9 +528,16 @@ class SelectiveReconcileTests(unittest.TestCase):
                 requests = []
                 last_paths.clear()
 
+                case = self
+
                 class ObservedSession(PeerSession):
                     def state(self, channel_id, channel, message, record_size):
                         kind = message.get(b"m")
+                        if getattr(channel, "availability_exchanged", False):
+                            case.assertNotIn(kind, (b"get_nodes", b"get_files", b"get_files_next", b"files"),
+                                             "metadata reused the completed availability substream")
+                        if kind == b"get_have_pieces" and channel.same_root:
+                            channel.availability_exchanged = True
                         if kind in (b"get_files", b"get_have_pieces"):
                             requests.append((kind, message.get(b"prev_hash")))
                         if kind == b"get_files":
@@ -540,6 +547,19 @@ class SelectiveReconcileTests(unittest.TestCase):
                             self.tunnel.message(channel_id, {b"m": b"have_pieces", b"hash": digest,
                                                              b"prev_hash": message[b"prev_hash"]})
                             return
+                        if kind == b"get_have_pieces" and channel.same_root and getattr(self, "seen_remote_availability", None) is None:
+                            send = self.tunnel.message
+
+                            def observe_reply(reply_channel, reply):
+                                if reply.get(b"m") == b"have_pieces":
+                                    case.assertEqual(reply[b"prev_hash"], bytes(20))
+                                return send(reply_channel, reply)
+
+                            self.tunnel.message = observe_reply
+                            try:
+                                return super().state(channel_id, channel, message, record_size)
+                            finally:
+                                self.tunnel.message = send
                         return super().state(channel_id, channel, message, record_size)
 
                 client, server = socket.socketpair()
@@ -558,19 +578,20 @@ class SelectiveReconcileTests(unittest.TestCase):
                 receiver.scan()
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     done = executor.submit(respond)
-                    with client:
-                        tunnel = Tunnel(SocketWire(client, timeout=3), IPv4Address("127.0.0.1"),
-                                        38380, read_key, peer_id=REMOTE_PEER, verbose=False)
-                        with PeerSession(tunnel, receiver, b"destination", incoming=False) as session:
-                            reconcile(session)
-                            if check_notice:
-                                notice = {b"m": b"state_notify", b"tree_hash": full.root,
-                                          b"have_pieces_hash": remote_hash}
-                                self.assertTrue(session.unchanged_selective_notice(notice))
-                                self.assertFalse(session.unchanged_selective_notice(
-                                    {**notice, b"have_pieces_hash": b"X" * 20}))
-
-                    done.result(timeout=5)
+                    try:
+                        with client:
+                            tunnel = Tunnel(SocketWire(client, timeout=3), IPv4Address("127.0.0.1"),
+                                            38380, read_key, peer_id=REMOTE_PEER, verbose=False)
+                            with PeerSession(tunnel, receiver, b"destination", incoming=False) as session:
+                                reconcile(session)
+                                if check_notice:
+                                    notice = {b"m": b"state_notify", b"tree_hash": full.root,
+                                              b"have_pieces_hash": remote_hash}
+                                    self.assertTrue(session.unchanged_selective_notice(notice))
+                                    self.assertFalse(session.unchanged_selective_notice(
+                                        {**notice, b"have_pieces_hash": b"X" * 20}))
+                    finally:
+                        done.result(timeout=5)
                 return requests
 
             self.assertTrue(receiver.try_metadata_import(full.root))
@@ -635,6 +656,16 @@ class SelectiveReconcileTests(unittest.TestCase):
                              [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
             self.assertEqual(set(last_paths), {b"/compat.txt//", b"/new.txt//", b"/live.txt//", b"/old.txt//"})
             self.assertEqual(receiver.tree().root, owner.tree().root)
+
+            # Ordinary demand on the same signed snapshot must download
+            # previously unselected data without a metadata query on the
+            # availability stream (or any metadata query with valid bits).
+            receiver.configure(replace(receiver.config, selective=False))
+            self.assertFalse((destination / "compat.txt").exists())
+            requests = round_trip()
+            self.assertEqual([kind for kind, _ in requests], [b"get_have_pieces"])
+            self.assertEqual((destination / "compat.txt").read_bytes(), b"fallback")
+            self.assertEqual((destination / "new.txt").read_bytes(), b"new signed manifest")
 
 
 class ClientTests(unittest.TestCase):

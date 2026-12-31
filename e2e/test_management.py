@@ -581,6 +581,10 @@ class ManagementTests(DaemonTestCase):
         counters = node.http("POST", "client/session/reset", {})
         self.assertEqual(counters["completed_tunnels"], 0)
         self.assertEqual(counters["completed_outbound_tunnels"], 0)
+        self.assertEqual(counters["outbound_contacts"], dict.fromkeys((
+            "direct_attempts", "direct_failures", "direct_reconciled",
+            "direct_skipped", "relay_attempts", "relay_deferrals", "worker_threads",
+        ), 0))
         self.assertGreater(counters["since"], 0)
         wait_until(lambda: node.http("GET", "debug/metrics")["samples"])
         self.assertTrue(node.http("GET", "debug/log.json")["lines"])

@@ -64,7 +64,7 @@ JSONC 支持行注释和块注释。采用 JSON 布尔及数字类型（勿使�
 | `max_parallel_peers` | `u64` | 10 | 单共享并行外连 1–16 个对端；不是成员列表或全部入站连接的上限；--max-parallel-peers 优先。 |
 | `sync_max_time_diff` | `u64` | 0 | 允许的对端时钟偏差，单位秒；0 表示关闭检查。 |
 | `folder_rescan_interval` | `number` | 600 | 周期扫描间隔（秒，0.1–86400）；--interval 优先；启用通知可提早扫描。 |
-| `enable_file_system_notifications` | `bool` | true | 可用时使用文件系统通知；周期扫描仍作为后备。 |
+| `enable_file_system_notifications` | `bool` | true | 可用时使用文件系统通知；周期扫描仍作为后备。Windows 已有只请求扫描的原生递归通知适配器，但尚未启用 Windows 守护进程。 |
 | `ignore_symlinks` | `bool` | false | 忽略符号链接条目，而非同步受支持的链接表示。 |
 | `sync_extended_attributes` | `bool` | true | 开关扩展属性处理；属性名仍须符合共享 StreamsList 规则。示例中的 false 是覆盖值，不是默认值。 |
 | `posix_fs_acl_mode` | `u8` | 0 | 0：只同步权限位；1：按数字 UID/GID；2：解析名称。请参见守护进程指南中的所有者/组安全警告。 |
