@@ -6,6 +6,14 @@ on:
     paths:
       - '.github/workflows/windows-ci.yml'
       - 'e2e/client_adapters.py'
+      - 'e2e/windows_port_lease.py'
+      - 'e2e/windows_mixed_run.py'
+      - 'e2e/browser_helpers.py'
+      - 'e2e/test_file_permissions.py'
+      - 'e2e/test_management.py'
+      - 'e2e/tests/test_lan_ports.py'
+      - 'e2e/tests/test_runner_waits_and_browser.py'
+      - 'e2e/tests/test_windows_mixed_run.py'
       - 'e2e/platform/**'
       - 'e2e/process_control.py'
       - 'e2e/test_management_workers.py'
@@ -20,6 +28,14 @@ on:
     paths:
       - '.github/workflows/windows-ci.yml'
       - 'e2e/client_adapters.py'
+      - 'e2e/windows_port_lease.py'
+      - 'e2e/windows_mixed_run.py'
+      - 'e2e/browser_helpers.py'
+      - 'e2e/test_file_permissions.py'
+      - 'e2e/test_management.py'
+      - 'e2e/tests/test_lan_ports.py'
+      - 'e2e/tests/test_runner_waits_and_browser.py'
+      - 'e2e/tests/test_windows_mixed_run.py'
       - 'e2e/platform/**'
       - 'e2e/process_control.py'
       - 'e2e/test_management_workers.py'
@@ -89,6 +105,19 @@ jobs:
           rustup run stable-x86_64-pc-windows-msvc rustc --edition 2024 --test rust/src/windows_stream_policy.rs -o "$env:RUNNER_TEMP\windows-stream-policy.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\windows-stream-policy.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compare Rust and Python ordinary directory names on native NTFS
+        shell: pwsh
+        run: |
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $drive = [IO.Path]::GetPathRoot($env:TEMP).Substring(0, 1)
+          $volume = Get-Volume -DriveLetter $drive
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'Native name tests require NTFS' }
+          rustup run stable-x86_64-pc-windows-msvc rustc --edition 2024 e2e/platform/windows_names_probe.rs -o "$env:RUNNER_TEMP\windows-names-probe.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python e2e/platform/test_windows_names.py --rust-probe "$env:RUNNER_TEMP\windows-names-probe.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   rust-native-watch:
@@ -256,6 +285,31 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s e2e/tests -p test_process_control.py -v
+      - name: Check native Windows E2E runner prerequisites (not daemon acceptance)
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = Join-Path $PWD "e2e"
+          foreach ($test in @("test_lan_ports.py", "test_runner_waits_and_browser.py", "test_windows_mixed_run.py")) {
+            python -m unittest discover -s e2e/tests -p $test -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          node --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from browser_helpers import find_browser; browser=find_browser(); assert browser, 'Chrome/Chromium/Edge missing'; print(browser)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python e2e/run.py --profile all --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test native Windows process metrics
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "python"
+          python -m unittest discover -s python/tests -p test_windows_metrics.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $test = Join-Path $env:RUNNER_TEMP "process metrics tests.exe"
+          rustc --edition 2021 --target=x86_64-pc-windows-msvc --test rust/src/process_metrics.rs -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test directly launched daemon ownership foundation
         shell: pwsh
         run: |
