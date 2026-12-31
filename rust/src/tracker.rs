@@ -538,7 +538,19 @@ fn datagram_reply(mut reply: Value, limit: usize) -> Option<Vec<u8>> {
     Some([DATAGRAM, &encode(&reply)].concat())
 }
 
+#[cfg(unix)]
 pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<()> {
+    let endpoint = udp
+        .then(|| utp::Endpoint::bind(listener.local_addr()?))
+        .transpose()?;
+    serve_with_endpoint(listener, ttl, endpoint)
+}
+
+pub(crate) fn serve_with_endpoint(
+    listener: TcpListener,
+    ttl: Duration,
+    endpoint: Option<Arc<utp::Endpoint>>,
+) -> Result<()> {
     let peers = Arc::new(Peers::default());
     let sessions = Arc::new(ConnectionBudget::default());
     let weak = Arc::downgrade(&peers);
@@ -549,8 +561,7 @@ pub(crate) fn serve(listener: TcpListener, ttl: Duration, udp: bool) -> Result<(
             thread::sleep(Duration::from_secs(1));
         }
     });
-    if udp {
-        let endpoint = utp::Endpoint::bind(listener.local_addr()?)?;
+    if let Some(endpoint) = endpoint {
         let peers = Arc::clone(&peers);
         let sessions = Arc::clone(&sessions);
         let raw = Arc::clone(&peers);

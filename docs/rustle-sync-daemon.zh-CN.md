@@ -2,7 +2,7 @@
 
 [English](rustle-sync-daemon.md) | 简体中文
 
-请先通过[快速开始中的任一安装渠道](../README.zh-CN.md#安装)在 Linux 或 Apple Silicon macOS 上安装 Rustle Sync，或从仓库源码构建（Python 可运行 `python3 -m pip install ./python`；原生构建见 [Rust 守护进程指南](../rust/README.md)）。为每个节点指定单独的状态目录。
+请先通过[安装渠道](installation.zh-CN.md)在 Linux 或 Apple Silicon macOS 上安装 Rustle Sync，或从仓库源码构建（Python 可运行 `python3 -m pip install ./python`；原生构建见 [Rust 守护进程指南](../rust/README.md)）。为每个节点指定单独的状态目录。
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
@@ -19,6 +19,8 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 长期运行时可参考随包附带的 [systemd 单元](../packaging/linux/rustle-sync.service)。把已校验的可执行文件安装至 `/usr/local/bin/rustle-sync`，创建专用非 root 用户及组 `rustle-sync`，并创建该账户及管理员可读的 `/etc/rustle-sync/config.json`（例如权限 0640）。将 `directory_root` 设为用户主目录之外的可写专用目录，例如 `/srv/rustle-sync`，仅授予必要访问权限。单元使用 `StateDirectory=rustle-sync` 并将管理端口保持在回环地址；如需跨主机同步可单独配置同步监听地址。审阅并安装示例至 `/etc/systemd/system/rustle-sync.service` 后，以管理员身份运行 `systemctl daemon-reload` 和 `systemctl enable --now rustle-sync.service`。通过 `journalctl -u rustle-sync.service` 查看日志。详见[安装包说明](../packaging/linux/README.md)。
 
 ## 启动配置
+
+全部启动字段、类型、全新状态默认值及持久化设置请参见[配置参考](configuration-reference.zh-CN.md)。
 
 使用 `rustle-sync serve --config /path/to/config.json` 加载配置文件。启动配置文件支持 JSONC 注释（`//` 和 `/* ... */`）。如需生成带注释的配置模板，或在启动前校验配置并输出去掉注释的标准 JSON，可运行：
 
@@ -104,3 +106,23 @@ rustle-sync serve --config /path/to/config.json --print-config
 节点运行后，请看[日常使用指南](rustle-sync-usage.zh-CN.md)，从创建共享、用密钥加入到双节点验证。需要自建发现、中继或链接落地页时，另看 [Hub 指南](rustle-sync-hub.zh-CN.md)。
 
 [返回文档目录](../README.zh-CN.md#更多详细文档)
+
+### Windows 桌面 Web UI 访问基础（开发中）
+
+Windows 桌面启动器必须使用可信本地用户配置目录下独立的每用户目录，而非共享安装目录。
+启动器基础在首次运行时可生成 256 位随机 API 密钥，并将其保存在采用仅当前用户可访问的受保护 Windows ACL 配置文件中。
+已有文件不会被覆盖，验证失败时不会替换凭据。再次打开时使用相同的私有密钥；
+共享 Web UI 已支持在认证对话框中输入 API 密钥。未来托盘应用应提供用户主动触发的显示或复制功能，
+而不是将密钥放入 URL、进程参数、浏览器历史、日志或环境变量。Web UI 将输入的密钥保存在内存中，而不是浏览器存储中。
+
+私有启动器模式仅传入配置文件名，将管理端点绑定至 IPv4 回环地址；
+只有自己的子进程拥有已连接的端点、拒绝匿名 API 访问且接受所配置的密钥时，才返回 Web UI URL。
+若端口被占用，不应连接到已有服务器，应选择未占用端口或报告冲突。
+只接受格式与生成文件一致的、仅含 API 密钥的显式配置，不修改配置文件且须满足相同的私有 ACL 要求；
+通用 JSONC 配置导入、显式 TLS 和仅 Basic 认证仍待实现。单独配置的 CLI 实例不受影响。
+生成的文件丢失、损坏或 ACL 不安全时，应停止所管理的守护进程并显式恢复或重新配置凭据，
+而不是静默覆盖重置。不要向其他账户泄露密钥，也不要将回环地址本身视为共享电脑上的访问隔离边界。
+
+目前仅为启动器基础，而非已发布的 Windows 托盘或同步运行时。仍须验证两个普通 Windows 账户的访问隔离、
+快速用户切换、注销、独立重启和升级。该设计不隔离 Windows 管理员或同一用户身份运行的进程，
+回环 HTTP 也不能抵御特权流量截获。
