@@ -2630,6 +2630,7 @@ impl Session {
         root: &[u8],
     ) -> Result<Tree> {
         let mut entries = BTreeMap::new();
+        let mut unauthorized = BTreeSet::new();
         if root.iter().any(|&byte| byte != 0) {
             ensure!(
                 public.is_some() || self.folder.key.advanced.is_some(),
@@ -2651,12 +2652,20 @@ impl Session {
                 let more = response.number_or("more", 0)?;
                 ensure!(more >= 0, "invalid manifest page count");
                 for entry in files {
-                    let wire = self.verify_session_entry(public.as_ref(), entry)?;
+                    let (wire, authorized) = if let Some(advanced) = &self.folder.key.advanced {
+                        let authorized = advanced.verify_allow_unauthorized(entry)?;
+                        (entry.clone(), authorized)
+                    } else {
+                        (self.verify_session_entry(public.as_ref(), entry)?, true)
+                    };
                     let path = if self.plain_manifest() {
                         read_path(entry.field("main")?.field("path")?)?
                     } else {
                         entry_path(&wire, &self.folder.key)?
                     };
+                    if !authorized {
+                        unauthorized.insert(path.clone());
+                    }
                     ensure!(
                         entries.insert(path, entry.clone()).is_none(),
                         "duplicate path in remote snapshot"
@@ -2678,7 +2687,18 @@ impl Session {
             tree.root() == root,
             "signed manifests differ from the advertised folder root"
         );
-        Ok(tree)
+        if unauthorized.is_empty() {
+            return Ok(tree);
+        }
+        // Keep the full signed snapshot only to authenticate `root`. Drop
+        // validly signed entries from active members lacking a write grant so
+        // read-only/demoted peers announcing local files do not break sync.
+        let filtered = tree
+            .entries
+            .into_iter()
+            .filter(|(path, _)| !unauthorized.contains(path))
+            .collect();
+        Tree::new(filtered, &self.folder.key)
     }
 }
 
