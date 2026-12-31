@@ -92,15 +92,7 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 
 - [Development and tests](docs/development.md): local setup, end-to-end tests, and storage checks.
 - [Contributing](CONTRIBUTING.md): Rust and Python parity, data safety, and verification.
-
-### Architecture decision records (ADRs)
-
-- [ADR 0001](docs/adr/0001-local-storage-format.md): shared v1 storage draft. Local encryption and key protection are planned. Current volumes and backups may contain readable keys.
-- [ADR 0004](docs/adr/0004-snapshot-replay-and-rollback-protection.md): signed parent references and durable checkpoints to prevent replay of old snapshots and deletions.
-- [ADR 0005](docs/adr/0005-post-quantum-advanced-sharing.md): post-quantum advanced sharing with per-device signatures, revocable grants and explicit migration from existing advanced shares.
-- [ADR 0006](docs/adr/0006-web-ui-form-login.md): default Web UI login form, optional HTTP Basic Auth prompt and continued support for existing management API clients.
-- [ADR 0007](docs/adr/0007-dht-peer-discovery.md): how to enable DHT discovery, what it reveals and how to verify it without fallback.
-- [ADR 0008](docs/adr/0008-quic-direct-transport.md): optional QUIC direct peer transport.
+- [Architecture decision records (ADRs)](docs/adr/README.md): index of storage, transport, post-quantum sharing, authentication, and discovery design records.
 
 ## License
 
