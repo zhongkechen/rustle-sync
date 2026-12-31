@@ -94,3 +94,21 @@ class WindowsInteropAcceptanceTests(unittest.TestCase):
         row.update(status="blocked", reason="native-runtime-unavailable",
                    endpoint_evidence="none", route=None, versions={}, observations=[])
         self.assertEqual(validate(self.report)[1], 1)
+
+    def test_windows_windows_scope_is_reported_separately_from_cross_os(self):
+        for row in self.rows:
+            if row["placement"] == "windows-windows":
+                self.mark_pass(row)
+        win_counts, win_incomplete = validate(self.report, placement_scope="windows-windows")
+        self.assertEqual(win_counts, {"passed": 24})
+        self.assertEqual(win_incomplete, 0)
+        cross_counts, cross_incomplete = validate(self.report, placement_scope="cross-os")
+        self.assertEqual(cross_counts, {"not-run": 48})
+        self.assertEqual(cross_incomplete, 48)
+        all_counts, all_incomplete = validate(self.report, placement_scope="all")
+        self.assertEqual(all_counts, {"not-run": 48, "passed": 24})
+        self.assertEqual(all_incomplete, 48)
+
+    def test_invalid_placement_scope_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "placement scope"):
+            validate(self.report, placement_scope="unknown")

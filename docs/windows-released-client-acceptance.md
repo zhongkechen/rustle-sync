@@ -2,12 +2,16 @@
 
 English | [简体中文](windows-released-client-acceptance.zh-CN.md)
 
-This is the **manual acceptance procedure, not a passed test report** for
-[#538](https://github.com/zhongkechen/rustle-sync/issues/538) and
-[#120](https://github.com/zhongkechen/rustle-sync/issues/120). Native
-Rustle Sync synchronization on Windows is not yet supported. An executable
-that only prints help/configuration and refuses `serve` is a **blocked
-prerequisite**, not a successful peer.
+This is a **manual acceptance procedure, not a passed test report**.
+Milestone `0.7` covers native single-host tests on existing runners, including
+the Rust/Python pairings in [#120](https://github.com/zhongkechen/rustle-sync/issues/120).
+Cross-OS peer tests (`linux-windows` and `macos-windows`) are deferred beyond
+`0.7` in [#563](https://github.com/zhongkechen/rustle-sync/issues/563), and
+multi-host or additional-infrastructure labs are tracked in
+[#566](https://github.com/zhongkechen/rustle-sync/issues/566). Native Rustle
+Sync synchronization on Windows is not yet supported. An executable that only
+prints help/configuration and refuses `serve` is a **blocked prerequisite**,
+not a successful peer.
 
 Use an authorized, independently installed released Resilio Sync build of
 a supported version and edition. Record the exact version, build and
@@ -22,11 +26,11 @@ Use two independently controlled hosts or isolated VMs on a trusted private
 lab network. Test the released client on Windows with Rustle Python and
 Rust targets separately:
 
-| Rustle target | Released client | Purpose |
+| Rustle target | Released client | Purpose and scope |
 | --- | --- | --- |
-| Windows x64, local NTFS | Separate Windows host, NTFS | Native Windows acceptance, mandatory when full runtime is available |
-| Linux, specified filesystem | Windows, NTFS | Isolate cross-OS protocol behavior from the Windows Rustle port |
-| macOS, specified APFS behavior | Windows, NTFS | Cross-OS protocol behavior and name handling |
+| Windows x64, local NTFS | Separate Windows host, NTFS | Windows-to-Windows acceptance, reported separately (multi-host lab tracked under [#566](https://github.com/zhongkechen/rustle-sync/issues/566)) |
+| Linux, specified filesystem | Windows, NTFS | Cross-OS protocol behavior, deferred beyond `0.7` under [#563](https://github.com/zhongkechen/rustle-sync/issues/563) |
+| macOS, specified APFS behavior | Windows, NTFS | Cross-OS protocol behavior and name handling, deferred beyond `0.7` under [#563](https://github.com/zhongkechen/rustle-sync/issues/563) |
 
 Run each cell for both Rustle implementations and every supported reference
 version/edition you claim. Repeat for other OS builds or filesystems separately.
@@ -125,14 +129,20 @@ the cases or certify a result. Each record starts as `not-run`.
 python e2e/windows_interop_acceptance.py --template > windows-interop.json
 # Edit the disposable report as cases are actually run.
 python e2e/windows_interop_acceptance.py --check windows-interop.json
-python e2e/windows_interop_acceptance.py --check windows-interop.json --require-complete
+python e2e/windows_interop_acceptance.py --check windows-interop.json --scope windows-windows --require-complete
+python e2e/windows_interop_acceptance.py --check windows-interop.json --scope cross-os --require-complete
 ```
 
 Use PowerShell 7 for UTF-8 redirection or explicitly write the report as
-UTF-8 without BOM. The first check validates only declared data; the second
-returns nonzero until all mandatory rows are marked passed and each optional
-row is either passed or genuinely unsupported by the observed build/edition.
-An incomplete report is normal until the Windows runtime and lab exist.
+UTF-8 without BOM. The first check validates only declared data. Use
+`--scope windows-windows --require-complete` to evaluate the Windows-to-Windows
+rows separately (24 rows, 10 required), and `--scope cross-os --require-complete`
+for the deferred cross-OS rows tracked under `#563` (48 rows, 20 required).
+Omitting `--scope` checks all 72 rows together. Each scoped completion check
+returns nonzero until all mandatory rows in that scope are marked passed and
+each optional row is either passed or genuinely unsupported by the observed
+build/edition. An incomplete report is normal until the Windows runtime and
+lab exist.
 
 - For **passed**, record the actual declared endpoint category `both-real`,
   Rustle and released-client version/build, edition, OS build, architecture,
@@ -152,5 +162,5 @@ OS/filesystem, route, results and limitations. Never include binaries,
 license data, device/share IDs, credentials, real share paths, complete
 links, endpoint commands, raw captures, or unredacted logs. Do not commit a
 report fabricated from the template. The current template contains **zero
-successful native reference-client results**. Keep the issue open until
-actual evidence is recorded.
+successful native reference-client results**. Keep deferred cross-OS rows
+marked `not-run` until executed under [#563](https://github.com/zhongkechen/rustle-sync/issues/563).

@@ -2,8 +2,7 @@
 
 [English](windows-released-client-acceptance.md) | 简体中文
 
-这是 [#538](https://github.com/zhongkechen/rustle-sync/issues/538) 和
-[#120](https://github.com/zhongkechen/rustle-sync/issues/120) 的**手工验收流程，不是通过报告**。Rustle Sync 尚不支持完整 Windows 原生同步。只能查看帮助/配置并拒绝 `serve` 的程序表示**前置条件阻塞**，不能当作成功运行的对等端。
+这是一份**手工验收流程，不是通过报告**。`0.7` 里程碑仅包含现有 runner 上的单机原生测试（含 [#120](https://github.com/zhongkechen/rustle-sync/issues/120) 中的 Rust/Python 配对）。跨系统对端测试（`linux-windows` 与 `macos-windows`）已推迟到 `0.7` 之后，在 [#563](https://github.com/zhongkechen/rustle-sync/issues/563) 跟踪；需要多主机或额外基础设施的实验环境在 [#566](https://github.com/zhongkechen/rustle-sync/issues/566) 跟踪。Rustle Sync 尚不支持完整 Windows 原生同步。只能查看帮助/配置并拒绝 `serve` 的程序表示**前置条件阻塞**，不能当作成功运行的对等端。
 
 使用独立安装且有合法授权的受支持 Resilio Sync 已发布版本。记录实际版本、构建及版本权益；不要将二进制、凭据或许可材料放入仓库。`v2`、`v3` 仅代表[能力基线](development.zh-CN.md#端到端测试)，不代表实际安装的客户端、权益或真实端点参与证据。
 
@@ -11,11 +10,11 @@
 
 在可信、隔离的实验网络使用两台独立主机或隔离虚拟机。Windows 上运行已发布客户端，分别以 Rustle Python 与 Rust 为被测端：
 
-| Rustle 被测端 | 已发布客户端 | 用途 |
+| Rustle 被测端 | 已发布客户端 | 用途与范围 |
 | --- | --- | --- |
-| Windows x64，本地 NTFS | 独立 Windows 主机，NTFS | 完整运行时可用后的必需原生验收 |
-| Linux，记录文件系统 | Windows，NTFS | 将跨系统协议验证与 Rustle Windows 移植分离 |
-| macOS，记录 APFS 行为 | Windows，NTFS | 跨系统协议及名称行为 |
+| Windows x64，本地 NTFS | 独立 Windows 主机，NTFS | Windows-to-Windows 验收，单独报告（多主机实验环境见 [#566](https://github.com/zhongkechen/rustle-sync/issues/566)） |
+| Linux，记录文件系统 | Windows，NTFS | 跨系统协议验证，已推迟至 `0.7` 之后（[#563](https://github.com/zhongkechen/rustle-sync/issues/563)） |
+| macOS，记录 APFS 行为 | Windows，NTFS | 跨系统协议及名称行为，已推迟至 `0.7` 之后（[#563](https://github.com/zhongkechen/rustle-sync/issues/563)） |
 
 每个组合对两种 Rustle 实现及所宣称支持的每个已发布版本/权益分别测试。其他 OS 构建及文件系统单独重复。记录实际程序版本、Windows 构建、架构、文件系统和权益；每个守护进程使用独立本地账户及状态卷。不得使用生产共享、真实用户资料、公共 Wi-Fi、在线状态卷切换或带第三方授权的公开 runner。跨主机拓扑与 Mac/Linux 设置见[实机验收清单](macos-linux-acceptance.zh-CN.md)。
 
@@ -77,14 +76,15 @@ Get-FileHash -Path $File -Algorithm SHA256
 python e2e/windows_interop_acceptance.py --template > windows-interop.json
 # 实际运行用例后编辑可丢弃的报告。
 python e2e/windows_interop_acceptance.py --check windows-interop.json
-python e2e/windows_interop_acceptance.py --check windows-interop.json --require-complete
+python e2e/windows_interop_acceptance.py --check windows-interop.json --scope windows-windows --require-complete
+python e2e/windows_interop_acceptance.py --check windows-interop.json --scope cross-os --require-complete
 ```
 
-使用 PowerShell 7 的 UTF-8 重定向，或明确将报告保存为不带 BOM 的 UTF-8。第一个校验只检查声明数据；第二个校验在所有必需用例通过、可选用例通过或由实际构建/权益确认不支持之前返回非零。原生运行时或实验环境不可用时，报告不完整是正常结果。
+使用 PowerShell 7 的 UTF-8 重定向，或明确将报告保存为不带 BOM 的 UTF-8。第一个校验只检查声明数据；使用 `--scope windows-windows --require-complete` 单独校验 Windows-to-Windows 行（24 行，10 项必需），使用 `--scope cross-os --require-complete` 校验 `#563` 下已推迟的跨系统行（48 行，20 项必需）。省略 `--scope` 会同时校验全部 72 行。各范围的完成校验在该范围所有必需用例通过、可选用例通过或由实际构建/权益确认不支持之前返回非零。原生运行时或实验环境不可用时，报告不完整是正常结果。
 
 - **passed**：记录实际端点类别 `both-real`、Rustle 和已发布客户端版本/构建、权益、OS 构建、架构、文件系统、实际路线及该行要求的所有观察项。独立观察前不得勾选。
 - 实际失败使用 **failed**；缺少前置条件用 **blocked**；尚未执行用 **not-run**。
 - 可选项只有在记录实际版本/权益、确认官方支持范围后才可用 **unsupported** 排除。本应支持的普通共享不可标为不支持。
 - **fixture-only** 或 **rustle-only** 分别标记协议模拟或仅 Rustle 检查，均不得算作已发布端点互操作成功。工具无法判定声明是否真实。
 
-本地详细记录保持私密，对外仅发布脱敏版本、角色、OS/文件系统、路线、结果和限制。禁止包含二进制、许可数据、设备/共享 ID、凭据、真实共享路径、完整链接、端点命令、原始捕获或未脱敏日志。不得提交从空模板捏造的报告。当前模板有 **零个实际已发布客户端原生成功结果**，取得真实证据前保持 issue 开放。
+本地详细记录保持私密，对外仅发布脱敏版本、角色、OS/文件系统、路线、结果和限制。禁止包含二进制、许可数据、设备/共享 ID、凭据、真实共享路径、完整链接、端点命令、原始捕获或未脱敏日志。不得提交从空模板捏造的报告。当前模板有 **零个实际已发布客户端原生成功结果**；在 [#563](https://github.com/zhongkechen/rustle-sync/issues/563) 执行前，请保持已推迟的跨系统行标记为 `not-run`。

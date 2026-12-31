@@ -12,10 +12,16 @@ import re
 import sys
 
 # All reference endpoints run on Windows; the first placement component is
-# the Rustle endpoint. Separate Windows hosts/accounts are required for the
-# Windows-Windows cells. The Windows target cannot be replaced by a fixture.
+# the Rustle endpoint. Report Windows-Windows cells separately from cross-OS
+# cells (linux-windows, macos-windows), which are deferred beyond 0.7 (#563).
+# The Windows target cannot be replaced by a fixture.
 BACKENDS = ("python", "rust")
 PLACEMENTS = ("windows-windows", "linux-windows", "macos-windows")
+PLACEMENT_SCOPES = {
+    "all": PLACEMENTS,
+    "windows-windows": ("windows-windows",),
+    "cross-os": ("linux-windows", "macos-windows"),
+}
 BASE_OBSERVATIONS = ("actual_route_observed", "exact_files", "rustle_index", "restart")
 SCENARIOS = {
     "ab-rw": (True, "both", ("both_publish", "both_delete")),
@@ -75,7 +81,10 @@ def fail(case, field):
     raise ValueError(f"{case}: invalid or missing {field}")
 
 
-def validate(data):
+def validate(data, *, placement_scope="all"):
+    if placement_scope not in PLACEMENT_SCOPES:
+        fail("report", "placement scope")
+    selected_placements = set(PLACEMENT_SCOPES[placement_scope])
     if not isinstance(data, dict) or set(data) != {"schema", "scope", "cases"}:
         fail("report", "top-level fields")
     if type(data["schema"]) is not int or data["schema"] != 1 or data["scope"] != "manual-windows-released-client":
@@ -145,6 +154,8 @@ def validate(data):
         elif status == "unsupported" and (
                 set(versions) != FIELDS or evidence != "both-real"):
             fail(case, "unsupported requires observed version/entitlement")
+        if row["placement"] not in selected_placements:
+            continue
         counts[status] += 1
         # Feature-specific unsupported cases can be excluded only with named
         # release/entitlement evidence. No failed/blocked/fixture row passes.
@@ -158,16 +169,21 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--template", action="store_true", help="write all cases as not-run")
     mode.add_argument("--check", type=Path, help="validate declared fields, not actual evidence")
+    parser.add_argument("--scope", choices=tuple(PLACEMENT_SCOPES), default="all",
+                        help="placement subset to count and check for completion (default: all)")
     parser.add_argument("--require-complete", action="store_true",
-                        help="return 1 unless the entire matrix is accounted for")
+                        help="return 1 unless the selected scope is accounted for")
     args = parser.parse_args(argv)
     if args.template:
-        if args.require_complete:
-            parser.error("--require-complete requires --check")
+        if args.require_complete or args.scope != "all":
+            parser.error("--scope and --require-complete require --check")
         print(json.dumps(template(), indent=2))
         return 0
     try:
-        counts, incomplete = validate(json.loads(args.check.read_text(encoding="utf-8")))
+        counts, incomplete = validate(
+            json.loads(args.check.read_text(encoding="utf-8")),
+            placement_scope=args.scope,
+        )
     except (OSError, ValueError) as error:
         # JSON decoding text can include paths/content. Emit fixed error or
         # our validator's fixed matrix message, not an input line.
@@ -176,7 +192,7 @@ def main(argv=None):
         else:
             print(error, file=sys.stderr)
         return 2
-    print(f"Manual declaration only: {counts}; incomplete={incomplete}")
+    print(f"Manual declaration only ({args.scope}): {counts}; incomplete={incomplete}")
     return int(args.require_complete and incomplete != 0)
 
 
