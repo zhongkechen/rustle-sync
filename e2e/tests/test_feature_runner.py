@@ -300,6 +300,7 @@ os._exit(0)
             "test_daemon_discovers_and_syncs_via_sync_conf_and_tcp_tracker",
             "test_tracker_prefers_verified_direct_route_and_recovers_on_loss",
             "test_tracker_refresh_preserves_retry_and_serializes_unverified_routes",
+            "test_relay_fallback_preserves_failed_direct_retry_history",
             "test_background_bidirectional_updates_large_file_and_delete",
             "test_ignore_rules_protect_local_files_from_peer_updates_and_deletes",
             "test_daemon_g_to_g_bidirectional_sync",

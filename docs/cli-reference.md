@@ -121,6 +121,14 @@ rustle-sync cli resume --help
 | `--public-key-file FILE` | — | Hex Ed25519 signing public key for E-key split-index recovery, required for that mode. Must match the share. |
 | `DATABASE ENCRYPTED_FOLDER OUTPUT` | required | Local state directory, SQLite/main split database, or .sync/Recovery; local ciphertext directory; and new/empty output directory. Verify on independent copies. |
 
+For the Windows stopped-snapshot foundation, the isolated SQLite reader accepts
+ordinary absolute Unicode local-drive paths, including spaces, `#` and `%`.
+It rejects UNC/device/verbatim paths, relative paths, ambiguous name components,
+reparse points and non-empty or non-regular recovery sidecars. The reader uses
+read-only immutable SQLite; it does not lock out concurrent writers. Only
+supply a clean stopped snapshot. This is not native Windows `migrate` or
+`decrypt` support: alias-aware source/output overlap, mapped paths, and
+full import/decrypt acceptance remain tracked in #532.
 
 ## Representative operation patterns
 
@@ -159,3 +167,15 @@ and [migration limitations](../python/docs/cli.md#migrate-a-stopped-clients-stat
 The ordinary read-only CLI does not grant write access: only a writable key
 permits publication/deletion. Do not assume imported, recovered or copied
 state is globally complete or current; compare it against a trusted source.
+
+### Text encoding
+
+Configuration JSON/JSONC and textual key files use strict UTF-8. One leading
+UTF-8 BOM is accepted; CRLF and LF line endings are accepted. UTF-16 and
+malformed UTF-8 are rejected, even inside JSONC comments. Key tokens themselves
+remain ASCII; the peer-ID file keeps its separate raw-byte or legacy hexadecimal format.
+CLI inspection and list output are UTF-8 without a BOM, with LF line endings,
+including when redirected to a file or pipe. PowerShell 7.4+ native stdout
+redirection preserves these bytes; older shells may transcode output themselves.
+Native Windows verification currently covers installed CLI inspection only;
+synchronization, daemon startup and migration remain unsupported on Windows.

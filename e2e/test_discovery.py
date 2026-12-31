@@ -361,6 +361,149 @@ class DiscoveryTests(DaemonTestCase):
         ))
         print("Retry backoff maintained; one outstanding direct dial before authentication", flush=True)
 
+    @requires_version("v2", feature="discovery")
+    def test_relay_fallback_preserves_failed_direct_retry_history(self):
+        # Only the tested target receives the synthetic Tracker addresses.
+        # The two loopback listeners reject actual TCP handshakes; the real
+        # assisting peer supplies data over the real relay and later TCP.
+        key = exchange({"operation": "generate"})
+        share = bytes.fromhex(key["share"])
+        registered, recover = Event(), Event()
+        lock = Lock()
+        source_id = target_id = None
+        failed_times = [[], []]
+        failed_ports = []
+
+        def compact(port):
+            return socket.inet_aton(LOOPBACK) + struct.pack("!H", port)
+
+        class Tracker(socketserver.StreamRequestHandler):
+            def handle(self):
+                nonlocal source_id
+                self.request.settimeout(5)
+                try:
+                    while header := self.rfile.read(4):
+                        size = struct.unpack("!I", header)[0]
+                        if size == 0:
+                            continue
+                        if size > 8192:
+                            return
+                        request = decode(self.rfile.read(size))
+                        if request.get(b"m") != b"get_peers":
+                            continue
+                        peers = []
+                        if request.get(b"share") == share:
+                            with lock:
+                                pid = request[b"peer"]
+                                if target_id is None:
+                                    source_id = pid
+                                    registered.set()
+                                elif pid == target_id and source_id:
+                                    routes = [*failed_ports]
+                                    if recover.is_set():
+                                        routes.insert(0, recovered_port)
+                                    peers = [{b"p": source_id, b"a": compact(routes[0]),
+                                              b"la_list": encode([compact(port) for port in routes[1:]])}]
+                        reply = encode({b"m": b"peers", b"share": request[b"share"], b"peers": peers})
+                        self.wfile.write(struct.pack("!I", len(reply)) + reply)
+                except (OSError, EOFError):
+                    return
+
+        tracker_server = socketserver.ThreadingTCPServer((LOOPBACK, 0), Tracker)
+        tracker_server.daemon_threads = True
+        tracker = self.serve_fixture(tracker_server)
+        relay_port, conf_port = next(self.ports)
+        with self.start_hub(conf_port, "--no-tracker", "--public-host", LOOPBACK, relay_port=relay_port):
+            settings = {
+                "enable_dht": False, "lan_discovery": False, "enable_utp": False,
+                "folder_config": {"trackers": [{"addr": f"{LOOPBACK}:{tracker}"}]},
+                "relays": [f"{LOOPBACK}:{relay_port}"],
+                "tunnel_protocols": ["tcp", "relay"],
+                "relay_fallback_delay": 0.3, "direct_upgrade_interval": 0.5,
+                "tracker_protocols": ["tcp"], "tracker_refresh_interval": 0.5,
+                "folder_rescan_interval": 0.5,
+            }
+            prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": True}
+            source = self.start_node("relay-retry-source", command=self.peer_command, **settings)
+            source.control("share_join", path=str(source.share), secret=key["write_key"], **prefs)
+            for i in range(2):
+                rejected, _ = count_downstream_from(source.peer_port)
+
+                def reject(request, address, i=i):
+                    with lock:
+                        failed_times[i].append(time.monotonic())
+                    return False
+
+                rejected.verify_request = reject
+                failed_ports.append(self.serve_fixture(rejected))
+            recovered, _ = count_downstream_from(source.peer_port)
+            recovered_port = self.serve_fixture(recovered)
+            wait_for("assisting peer registered", 10, registered.is_set)
+            target = self.start_node("relay-retry-target", **settings)
+            with lock:
+                target_id = bytes.fromhex(target.http("GET", "client")["peerid"])
+            folder = target.http("POST", "folders", {
+                "secret": key["read_key"], "path": str(target.share), **prefs,
+            })
+            payload = b"relay data while two direct routes fail"
+            (source.share / "via-relay.txt").write_bytes(payload)
+            received = target.share / "via-relay.txt"
+            wait_for("first direct attempt", 10, lambda: any(failed_times))
+            with lock:
+                deadline = min(times[0] for times in failed_times if times) + 12
+            wait_for("relay delivery with two unreachable direct routes", 25,
+                     lambda: received.is_file() and received.read_bytes() == payload)
+            # Hold the same twelve-second workload on both the old and fixed
+            # implementations, regardless of how quickly a retry is attempted.
+            time.sleep(max(0, deadline - time.monotonic()))
+            with lock:
+                counts = [sum(t < deadline for t in times) for times in failed_times]
+                print(f"Target direct dials in 12 seconds: {counts}", flush=True)
+            window_stats = target.http("GET", "client/session").get("outbound_contacts")
+            if window_stats is not None:
+                print(f"Target outbound contact totals at 12 seconds: {window_stats}", flush=True)
+            wait_for("three direct attempts per route", 25,
+                     lambda: all(len(times) >= 3 for times in failed_times))
+            with lock:
+                intervals = [[round(b - a, 3) for a, b in zip(times, times[1:])] for times in failed_times]
+                print(f"Target direct retry intervals (seconds): {intervals}", flush=True)
+                for gaps in intervals:
+                    self.assertGreaterEqual(gaps[0], 1.8, "Relay reset first direct failure")
+                    self.assertGreaterEqual(gaps[1], 3.8, "Relay reset second direct failure")
+
+            # Both routes should now be cooling down for at least eight seconds.
+            # A new file must still arrive over the relay, without needing a
+            # direct retry to wake the independently scheduled relay poll.
+            with lock:
+                before = [len(times) for times in failed_times]
+            (source.share / "relay-update.txt").write_bytes(b"independent relay poll")
+            target.http("POST", f"folders/{folder['id']}/rescan")
+            updated = target.share / "relay-update.txt"
+            wait_for("relay update independent of direct retries", 7,
+                     lambda: updated.is_file() and updated.read_bytes() == b"independent relay poll")
+            with lock:
+                for observed, times in zip(before, failed_times):
+                    if len(times) > observed and observed >= 3:
+                        self.assertGreaterEqual(times[observed] - times[observed - 1], 7.8)
+
+            stats = target.http("GET", "client/session")["outbound_contacts"]
+            self.assertGreaterEqual(stats["direct_failures"], 6)
+            self.assertGreater(stats["relay_attempts"], 0)
+            self.assertEqual(stats["direct_attempts"],
+                             stats["direct_failures"] + stats["direct_reconciled"])
+            print(f"Target outbound contact totals: {stats}", flush=True)
+            # A newly advertised real route must not inherit the failed routes'
+            # backoff or wait for their deadlines.
+            recover.set()
+            wait_for("new reachable route reconciles directly", 15, lambda: any(
+                row.get("online") and row.get("transport") == "tcp"
+                for row in target.http("GET", f"folders/{folder['id']}/peers")["peers"]
+            ))
+            (source.share / "direct-update.txt").write_bytes(b"after direct recovery")
+            direct = target.share / "direct-update.txt"
+            wait_for("exact content after direct recovery", 15,
+                     lambda: direct.is_file() and direct.read_bytes() == b"after direct recovery")
+
     @requires_version("rustle", feature="discovery")
     def test_dht_rechecks_cached_candidates_after_tracker_observation(self):
         with socket.socket() as mapped:

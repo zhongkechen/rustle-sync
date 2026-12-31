@@ -17,6 +17,7 @@ import subprocess
 import sys
 from urllib.request import ProxyHandler, build_opener
 
+from process_control import start_endpoint, stop_endpoint
 from sync_scenarios import progress, wait_for
 
 
@@ -293,14 +294,12 @@ class PeerAdapter:
     def stop(self):
         if self.process is not None and self.process.poll() is None:
             progress(f"STOP node {self.role} pid={self.process.pid}")
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                progress(f"KILL node {self.role} after 8s")
-                self.process.kill()
-                self.process.wait()
+            forced = stop_endpoint(
+                self.process, on_forced=lambda: progress(f"KILL node {self.role} after 8s"),
+            )
             progress(f"STOPPED node {self.role} status={self.process.returncode}")
+            if sys.platform == "win32" and (forced or self.process.returncode != 0):
+                raise RuntimeError(f"{self.role} did not shut down gracefully on Windows")
 
     @classmethod
     def suite_context(cls, options):
@@ -351,8 +350,8 @@ class TargetAdapter(PeerAdapter):
         command = self.launch_command()
         with self.log.open("ab") as log:
             start_log = log.tell()
-            self.process = subprocess.Popen(command, cwd=self.root, stdout=log, stderr=log,
-                                            stdin=subprocess.DEVNULL)
+            self.process = start_endpoint(command, cwd=self.root, stdout=log, stderr=log,
+                                          stdin=subprocess.DEVNULL)
         try:
             wait_for(f"{self.role} readiness", timeout, self.ready)
         except RuntimeError as error:

@@ -95,7 +95,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 ## Scanning, bandwidth limits, and resuming from multiple sources
 
 - OS file notifications (inotify on Linux and FSEvents on macOS) can trigger rescans. `folder_rescan_interval` controls periodic scans. Edit `.sync/IgnoreList` at the root of the share to filter files on this node; on macOS, consider ignoring Finder and Spotlight metadata such as `.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, and `.fseventsd` if you do not want to sync them. `.sync/StreamsList` controls syncing of supported Linux and macOS extended attributes (up to 64 KiB per attribute; larger values such as oversized macOS `com.apple.ResourceFork` streams are skipped without blocking sync). Test your rules on a small directory to make sure needed files aren't excluded.
-- `download_limit` and `upload_limit` set startup limits in KiB/s, where `0` means unlimited. You can change limits in global settings while the node is running or use a weekly schedule. Schedules use the node's local time. In a schedule, `-1` means unlimited and `0` pauses transfers in that direction.
+- `download_limit` and `upload_limit` set startup limits in KiB/s, where `0` means unlimited. You can change limits in global settings while the node is running or use a weekly schedule. Schedules use the node's local time. A skipped daylight-saving hour does not run; a repeated hour follows the same rule both times. If the clock cannot be read, global limits apply, without clearing manual pause. In a schedule, `-1` means unlimited and `0` pauses transfers in that direction.
 - After a download interruption, a node can reuse verified pieces. If another source has the same signed version, the node can fetch missing pieces from that source. Back up the state directory before moving or clearing it.
 
 ## File transfers, archives, and recovery
@@ -135,6 +135,8 @@ Legacy diagnostics also include:
 These are Rustle management responses; exact original-client success payloads and persistence behavior remain unverified.
 
 ## Use the management API
+
+See the [management HTTP API reference](management-api.md) for routes, authentication, response conventions and a read-only automation example.
 
 Creating a folder or generating a new key without choosing a format defaults to D/E/F. Use `version: 2` for A/B or `version: 4` for G/H. Joining with an existing key or link keeps its format. One-time file transfers still default to v4. `POST /api/v2/folders` rejects `"master": true` and supplied M keys with HTTP 400; create or join a linked-device identity with `POST /api/v2/master`.
 

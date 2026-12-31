@@ -816,6 +816,12 @@ pub(super) fn available_folder_path(
         local_folder_label(name) == Some(name),
         "Invalid folder name"
     );
+    #[cfg(windows)]
+    if !crate::folder::windows_paths::valid_windows_directory_component(name) {
+        // A linked share may have a valid protocol label with no local
+        // Windows directory representation. Leave it disconnected.
+        return Ok(None);
+    }
     let base = base.canonicalize()?;
     let advanced = node.advanced.lock().unwrap();
     if !base.starts_with(&node.directory)
@@ -855,6 +861,46 @@ pub(super) fn available_folder_path(
         return Ok(Some(target));
     }
     Ok(None)
+}
+
+/// Suggest an existing, ordinary child for an explicit user reconnect.
+pub(super) fn existing_folder_path(
+    node: &Node,
+    folders: &BTreeMap<String, Registration>,
+    base: &Path,
+    name: &str,
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        local_folder_label(name) == Some(name),
+        "Invalid folder name"
+    );
+    #[cfg(windows)]
+    if !crate::folder::windows_paths::valid_windows_directory_component(name) {
+        return Ok(None);
+    }
+    let base = base.canonicalize()?;
+    let target = base.join(name);
+    if !target.starts_with(&node.directory)
+        || target.starts_with(&node.storage)
+        || node.storage.starts_with(&target)
+        || node.advanced.lock().unwrap().overlaps(&target)
+        || folders.values().any(|folder| {
+            !folder.disconnected
+                && (target.starts_with(&folder.path) || folder.path.starts_with(&target))
+        })
+    {
+        return Ok(None);
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => (),
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    if target.canonicalize()? != target {
+        return Ok(None);
+    }
+    Ok(Some(target))
 }
 
 pub(super) fn local_folder_label(name: &str) -> Option<&str> {

@@ -29,6 +29,33 @@ class RetryBackoffTests(unittest.TestCase):
         node.direct_upgrade_interval = 600.0
         self.assertEqual(node._direct_upgrade_delay(2), 600.0)
 
+    def test_relay_availability_never_shortens_direct_failure_deadline(self):
+        node, folder = self._folder()
+        node.direct_upgrade_interval = 0.5
+        peer = "01" * 20
+        address = "127.0.0.1:1234"
+        keys = (address, f"utp:{address}")
+        now = 100.0
+        for delay in (2, 4, 8, 16, 32, 64, 128, 256, 300, 300):
+            for endpoint in keys:
+                previous = folder.peers.get(endpoint, {})
+                folder.peers[endpoint] = node._direct_failure_state(previous, "unreachable", now)
+            # Authenticating or completing a relay belongs to its separate
+            # endpoint. In particular the short upgrade interval cannot
+            # override the ordinary direct deadline.
+            folder.set_peer_endpoint(f"relay:{peer}", {"id": peer, "online": True, "transport": "relay"})
+            folder.finish_contact(f"relay:{peer}", True, folder.sync_revision, now)
+            for endpoint in keys:
+                state = folder.peers[endpoint]
+                self.assertEqual(state["retry_at"], now + delay)
+                self.assertGreaterEqual(node._direct_retry_due(state, True), now + delay)
+                self.assertEqual(node._direct_retry_due(state, False), now + delay)
+            now += 310
+        folder.set_peer_endpoint(address, {"id": peer, "online": True, "transport": "tcp"})
+        self.assertEqual(node._direct_retry_due(folder.peers[address], True), 0)
+        self.assertEqual(node._direct_failure_state(folder.peers[address], "lost", now)["retry_at"], now + 2)
+        self.assertEqual(folder.peers[f"utp:{address}"]["failures"], 9)
+
     def test_incoming_direct_uses_live_authenticated_session_and_share(self):
         node = Node.__new__(Node)
         node.lock = RLock()
