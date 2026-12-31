@@ -2,24 +2,61 @@
 
 //! Native Rustle Sync daemon for standard shares over direct TCP.
 
+pub mod arguments;
+pub mod startup_config;
+
+#[cfg(unix)]
 mod advanced;
+#[cfg(unix)]
 mod bencode;
+mod bridge_stream;
+#[cfg(unix)]
 pub mod cli;
+#[cfg(unix)]
 mod crypto;
+#[cfg(unix)]
 pub mod daemon;
+#[cfg(unix)]
 pub mod decrypt;
+#[cfg(unix)]
 mod dht;
+#[cfg(unix)]
 mod folder;
+#[cfg(unix)]
 pub mod hub;
+#[cfg(unix)]
 mod hub_io;
+#[cfg(unix)]
 mod lan;
+#[cfg(unix)]
 mod links;
+#[cfg(any(unix, all(windows, test)))]
+mod local_clock;
+#[cfg(unix)]
 mod management_http;
+#[cfg(unix)]
 mod peer;
+#[cfg(unix)]
 mod rate;
+#[cfg(unix)]
 mod relay;
+mod storage_lock;
+#[cfg(unix)]
 mod tracker;
+#[cfg(unix)]
 mod transfer;
+#[cfg(unix)]
 mod udp_limits;
+#[cfg(unix)]
 mod utp;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
+mod windows_file_io;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod windows_identity;
+#[cfg(unix)]
 mod wire;
+
+#[cfg(test)]
+mod windows_stream_policy;

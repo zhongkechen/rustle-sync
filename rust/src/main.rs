@@ -4,7 +4,11 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use rustle_sync::daemon::{migrate_state, print_config, serve, Migration, Options, SAMPLE_CONFIG};
+use rustle_sync::arguments::{Direct, Hub, Migration};
+#[cfg(unix)]
+use rustle_sync::daemon::{migrate_state, serve, Options};
+use rustle_sync::startup_config::{print_config, SAMPLE_CONFIG};
+#[cfg(unix)]
 use rustle_sync::{cli, decrypt, hub};
 
 #[derive(Parser)]
@@ -14,12 +18,13 @@ struct Cli {
     command: Command,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Subcommand)]
 enum Command {
     /// Run a one-shot command against a peer.
-    Cli(cli::Direct),
+    Cli(Direct),
     /// Host Tracker, relay, and configuration services.
-    Hub(hub::Hub),
+    Hub(Hub),
     /// Import a stopped client's signed share state.
     Migrate(Migration),
     /// Run a synchronization peer and its local management API.
@@ -83,7 +88,12 @@ fn configure_allocator() {}
 
 fn main() -> Result<()> {
     configure_allocator();
-    match Cli::parse().command {
+    run(Cli::parse().command)
+}
+
+#[cfg(unix)]
+fn run(command: Command) -> Result<()> {
+    match command {
         Command::Cli(options) => cli::run(options),
         Command::Hub(options) => hub::serve(options),
         Command::Migrate(options) => {
@@ -153,5 +163,22 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(not(unix))]
+fn run(command: Command) -> Result<()> {
+    match command {
+        Command::Serve { dump_sample_config: true, .. } => {
+            print!("{SAMPLE_CONFIG}");
+            Ok(())
+        }
+        Command::Serve { config, print_config: true, .. } => {
+            println!("{}", print_config(config.as_deref())?);
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "Native Windows sync operations are not supported yet; only help, version, and startup configuration inspection are available."
+        ),
     }
 }

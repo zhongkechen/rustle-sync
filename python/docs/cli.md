@@ -2,7 +2,7 @@
 
 English | [简体中文](cli.zh-CN.md)
 
-The `cli`, `decrypt`, and `migrate` subcommands work identically in both the Rust and Python executables on Linux and Apple Silicon macOS. Install a released package or binary from [Quick Start](../../README.md#installation), or install the Python package from a repository checkout with Python 3.13 or later:
+The `cli`, `decrypt`, and `migrate` subcommands work identically in both the Rust and Python executables on Linux and Apple Silicon macOS. Install a released package or binary from [Quick Start](../../docs/installation.md), or install the Python package from a repository checkout with Python 3.13 or later:
 
 ```sh
 python3 -m pip install ./python

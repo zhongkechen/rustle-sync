@@ -2,7 +2,7 @@
 
 [English](cli.md) | 简体中文
 
-`cli`、`decrypt` 和 `migrate` 子命令在 Linux 和 Apple Silicon macOS 的 Rust 与 Python 可执行文件中行为一致。可通过[快速开始](../../README.zh-CN.md#安装)中的任一渠道安装已发布版本，或在仓库根目录使用 Python 3.13 或以上版本从源码安装：
+`cli`、`decrypt` 和 `migrate` 子命令在 Linux 和 Apple Silicon macOS 的 Rust 与 Python 可执行文件中行为一致。可通过[安装与运行模式](../../docs/installation.zh-CN.md)中的任一渠道安装已发布版本，或在仓库根目录使用 Python 3.13 或以上版本从源码安装：
 
 ```sh
 python3 -m pip install ./python

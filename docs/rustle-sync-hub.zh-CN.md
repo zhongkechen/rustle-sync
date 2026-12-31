@@ -8,7 +8,7 @@ Tracker 和 Relay 会限制连接数、待确认路由数、发现记录及发�
 
 ## 在本机试跑
 
-先按 [README](../README.zh-CN.md#安装) 安装 Rustle Sync。打开一个终端启动 Hub：
+先按 [安装与运行模式](installation.zh-CN.md) 安装 Rustle Sync。打开一个终端启动 Hub：
 
 ~~~sh
 rustle-sync hub --tracker 127.0.0.1:3000 --relay 127.0.0.1:3001 --conf 127.0.0.1:8080

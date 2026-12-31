@@ -69,6 +69,17 @@
     return payload.data;
   }
 
+  async function suggestedFolderPath(foldername, existing = false) {
+    try {
+      const response = await api("POST", "/api/v2/client/suggestedfolderpath", { foldername, existing });
+      return typeof response.path === "string" ? response.path : "";
+    } catch {
+      // A missing or occupied default is not a reason to prevent manual
+      // selection of a valid server path. Do not invent a client-side path.
+      return "";
+    }
+  }
+
   function formatBytes(n) {
     if (!Number.isFinite(n) || n < 0) return "0 B";
     const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -238,17 +249,21 @@
       connBtn.type = "button";
       connBtn.textContent = "连接目录";
       connBtn.addEventListener("click", async () => {
-        const suggested = state.settings && state.settings.folders_storage_path
-          ? `${state.settings.folders_storage_path}/${folder.name || folder.id}`
-          : "";
-        const target = window.prompt(`为 “${folder.name || folder.id}” 输入本地目录绝对路径：`, suggested);
-        if (!target || !target.trim()) return;
+        connBtn.disabled = true;
         try {
+          // The browser may be running on a different OS than the daemon.
+          // Ask the server for a safe suggestion; the user can still select
+          // an existing directory manually for a disconnected share.
+          const suggested = await suggestedFolderPath(folder.name || folder.id, true);
+          const target = window.prompt(`为 “${folder.name || folder.id}” 输入已存在的本地目录绝对路径：`, suggested);
+          if (!target || !target.trim()) return;
           await api("PATCH", `/api/v2/folders/${encodeURIComponent(folder.id)}`, { path: target.trim() });
           toast(`已连接目录: ${folder.name}`);
           await refreshAll();
         } catch (err) {
           toast(err.message, true);
+        } finally {
+          connBtn.disabled = false;
         }
       });
       actions.appendChild(connBtn);
@@ -1611,15 +1626,18 @@
       localStorage.setItem("rustle_sync_theme", next);
     });
 
+    let pathHintRequest = 0;
     const openAdd = () => {
       $("form-add-folder").reset();
       $("add-force").checked = true;
       $("add-lan").checked = true;
-      if (state.settings && state.settings.folders_storage_path) {
-        $("add-path").placeholder = `${state.settings.folders_storage_path}/my-share`;
-      }
+      $("add-path").placeholder = "";
+      const request = ++pathHintRequest;
       setAddMode("create");
       openModal("modal-add");
+      suggestedFolderPath("my-share").then((path) => {
+        if (request === pathHintRequest) $("add-path").placeholder = path;
+      });
     };
     $("btn-add-folder").addEventListener("click", openAdd);
     $("btn-empty-add").addEventListener("click", openAdd);
