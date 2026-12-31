@@ -3,9 +3,12 @@
 //! Local, bounded diagnostic history. Management payloads and share keys are never recorded.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -15,6 +18,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::management_http::Method;
+use crate::process_metrics::{counter_rate, cpu_percent};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
@@ -159,7 +163,7 @@ struct Data {
     compressed_tx_raw_bytes: u64,
     compressed_tx_wire_bytes: u64,
     samples: VecDeque<Value>,
-    previous: Option<(Instant, f64, Option<u64>, Option<u64>, u64, u64)>,
+    previous: Option<(Instant, Option<f64>, Option<u64>, Option<u64>, u64, u64)>,
 }
 
 pub(super) struct Diagnostics {
@@ -521,50 +525,23 @@ impl Diagnostics {
         let down = node.rates.download.statistics(false).2;
         let mut state = self.state.lock().unwrap();
         let stamp = Instant::now();
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        let cpu = if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
-            let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
-            Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
-        } else {
-            None
-        };
-        let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
-        let disk = CString::new(storage.as_os_str().as_bytes())
-            .ok()
-            .and_then(|path| {
-                (unsafe { libc::statvfs(path.as_ptr(), &mut fs) } == 0).then(|| {
-                    let blocks = fs.f_blocks as u64;
-                    let free = fs.f_bfree as u64;
-                    let frsize = fs.f_frsize as u64;
-                    (
-                        blocks.saturating_sub(free).saturating_mul(frsize),
-                        blocks.saturating_mul(frsize),
-                    )
-                })
-            });
+        let cpu = process_cpu_seconds();
+        let disk = disk_capacity(storage);
         let (read, write) = process_disk_io();
         let mut point = json!({
             "time": now(), "cpu_percent": null, "disk_read_bps": null, "disk_write_bps": null,
-            "disk_used_bytes": disk.map(|pair| pair.0), "disk_total_bytes": disk.map(|pair| pair.1),
+            "disk_used_bytes": disk.map(|pair| pair.1), "disk_total_bytes": disk.map(|pair| pair.0),
             "download_bps": null, "upload_bps": null,
         });
-        if let Some(cpu) = cpu {
-            if let Some((previous, old_cpu, old_read, old_write, old_up, old_down)) = state.previous
-            {
-                let elapsed = stamp.duration_since(previous).as_secs_f64().max(0.001);
-                let speed = |new: Option<u64>, old: Option<u64>| {
-                    new.zip(old)
-                        .map(|(new, old)| new.saturating_sub(old) as f64 / elapsed)
-                };
-                point["upload_bps"] = json!((up.saturating_sub(old_up) as f64 / elapsed) as u64);
-                point["download_bps"] =
-                    json!((down.saturating_sub(old_down) as f64 / elapsed) as u64);
-                point["cpu_percent"] = json!(100.0 * (cpu - old_cpu).max(0.0) / elapsed);
-                point["disk_read_bps"] = json!(speed(read, old_read));
-                point["disk_write_bps"] = json!(speed(write, old_write));
-            }
-            state.previous = Some((stamp, cpu, read, write, up, down));
+        if let Some((previous, old_cpu, old_read, old_write, old_up, old_down)) = state.previous {
+            let elapsed = stamp.duration_since(previous).as_secs_f64().max(0.001);
+            point["upload_bps"] = json!((up.saturating_sub(old_up) as f64 / elapsed) as u64);
+            point["download_bps"] = json!((down.saturating_sub(old_down) as f64 / elapsed) as u64);
+            point["cpu_percent"] = json!(cpu_percent(cpu, old_cpu, elapsed));
+            point["disk_read_bps"] = json!(counter_rate(read, old_read, elapsed));
+            point["disk_write_bps"] = json!(counter_rate(write, old_write, elapsed));
         }
+        state.previous = Some((stamp, cpu, read, write, up, down));
         if state.samples.len() >= 180 {
             state.samples.pop_front();
         }
@@ -622,19 +599,9 @@ impl Diagnostics {
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
-            let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+            let Some((total, used, free)) = disk_capacity(&path) else {
                 continue;
             };
-            let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statvfs(name.as_ptr(), &mut stats) } != 0 {
-                continue;
-            }
-            let size = stats.f_frsize as u64;
-            let total = (stats.f_blocks as u64).saturating_mul(size);
-            let used = (stats.f_blocks as u64)
-                .saturating_sub(stats.f_bfree as u64)
-                .saturating_mul(size);
-            let free = (stats.f_bavail as u64).saturating_mul(size);
             rows.entry(meta.dev())
                 .or_insert(json!({"id": meta.dev().to_string(), "path": path,
                 "total": total, "used": used, "free": free}));
@@ -983,6 +950,36 @@ fn number(
     Ok(value)
 }
 
+#[cfg(windows)]
+use crate::process_metrics::{disk_capacity, process_cpu_seconds, process_disk_io};
+
+#[cfg(unix)]
+fn process_cpu_seconds() -> Option<f64> {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+        let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+        Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn disk_capacity(storage: &Path) -> Option<(u64, u64, u64)> {
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    let path = CString::new(storage.as_os_str().as_bytes()).ok()?;
+    (unsafe { libc::statvfs(path.as_ptr(), &mut stats) } == 0).then(|| {
+        let blocks = stats.f_blocks as u64;
+        let free = stats.f_bfree as u64;
+        let size = stats.f_frsize as u64;
+        (
+            blocks.saturating_mul(size),
+            blocks.saturating_sub(free).saturating_mul(size),
+            (stats.f_bavail as u64).saturating_mul(size),
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn process_disk_io() -> (Option<u64>, Option<u64>) {
     let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
@@ -1017,7 +1014,7 @@ fn process_disk_io() -> (Option<u64>, Option<u64>) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn process_disk_io() -> (Option<u64>, Option<u64>) {
     (None, None)
 }

@@ -10,9 +10,14 @@ on:
       - 'e2e/tests/test_process_control.py'
       - 'e2e/tests/fixtures/windows_shutdown_probe.rs'
       - 'python/rustle_sync/shutdown.py'
+      - 'python/rustle_sync/diagnostics.py'
+      - 'python/rustle_sync/windows_metrics.py'
+      - 'python/tests/test_windows_metrics.py'
       - 'python/rustle_sync/daemon.py'
       - 'rust/src/daemon.rs'
       - 'rust/src/daemon/windows_shutdown.rs'
+      - 'rust/src/daemon/diagnostics.rs'
+      - 'rust/src/process_metrics.rs'
       - 'packaging/windows/launcher_lifecycle.rs'
       - 'packaging/windows/launcher_probe.rs'
       - 'packaging/windows/webui_access.rs'
@@ -47,6 +52,17 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s e2e/tests -p test_process_control.py -v
+      - name: Test native Windows process metrics
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "python"
+          python -m unittest discover -s python/tests -p test_windows_metrics.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $test = Join-Path $env:RUNNER_TEMP "process metrics tests.exe"
+          rustc --edition 2021 --target=x86_64-pc-windows-msvc --test rust/src/process_metrics.rs -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test directly launched daemon ownership foundation
         shell: pwsh
         run: |

@@ -14,6 +14,8 @@ from shutil import disk_usage
 from threading import BoundedSemaphore, Condition, Lock
 import time
 
+from . import windows_metrics
+
 
 MAX_EVENTS = 4096
 MAX_AGE = 7 * 86400
@@ -66,6 +68,8 @@ def _darwin_rusage():
 
 
 def _process_disk_bytes():
+    if sys.platform == "win32":
+        return windows_metrics.process_disk_io()
     if sys.platform == "darwin":
         function = _darwin_rusage()
         if function is not None:
@@ -87,6 +91,25 @@ def _process_disk_bytes():
             return None
 
     return counter("read_bytes"), counter("write_bytes")
+
+
+def _process_cpu_seconds():
+    if sys.platform == "win32":
+        return windows_metrics.process_cpu_seconds()
+    return time.process_time()
+
+
+def _disk_capacity(path):
+    if sys.platform == "win32":
+        return windows_metrics.disk_capacity(path)
+    usage = disk_usage(path)
+    return usage.total, usage.used, usage.free
+
+
+def _counter_rate(new, old, duration):
+    if new is None or old is None:
+        return None
+    return max(0, new - old) / duration
 
 
 class Diagnostics:
@@ -235,24 +258,29 @@ class Diagnostics:
             return {"interval_seconds": 5, "samples": list(self.samples)}
 
     def sample_metrics(self):
-        now, cpu = time.monotonic(), time.process_time()
-        usage = disk_usage(self.store.directory)
+        now, cpu = time.monotonic(), _process_cpu_seconds()
+        usage = _disk_capacity(self.store.directory)
         read, written = _process_disk_bytes()
         up, down = self.node.upload.statistics()[2], self.node.download.statistics()[2]
         with self.stats_lock:
-            point = {"time": int(time.time()), "disk_used_bytes": usage.used, "disk_total_bytes": usage.total,
+            point = {"time": int(time.time()), "disk_used_bytes": usage[1] if usage else None,
+                     "disk_total_bytes": usage[0] if usage else None,
                      "cpu_percent": None, "disk_read_bps": None, "disk_write_bps": None,
                      "download_bps": None, "upload_bps": None}
             if self.previous is not None:
                 old, old_cpu, old_rd, old_wr, old_up, old_down = self.previous
                 duration = max(0.001, now - old)
-                point["upload_bps"] = int((up - old_up) / duration)
-                point["download_bps"] = int((down - old_down) / duration)
-                point["cpu_percent"] = round(100 * (cpu - old_cpu) / duration, 2)
-                if read is not None and old_rd is not None:
-                    point["disk_read_bps"] = max(0, round((read - old_rd) / duration))
-                if written is not None and old_wr is not None:
-                    point["disk_write_bps"] = max(0, round((written - old_wr) / duration))
+                point["upload_bps"] = int(max(0, up - old_up) / duration)
+                point["download_bps"] = int(max(0, down - old_down) / duration)
+                cpu_rate = _counter_rate(cpu, old_cpu, duration)
+                if cpu_rate is not None:
+                    point["cpu_percent"] = round(100 * cpu_rate, 2)
+                read_rate = _counter_rate(read, old_rd, duration)
+                write_rate = _counter_rate(written, old_wr, duration)
+                if read_rate is not None:
+                    point["disk_read_bps"] = round(read_rate)
+                if write_rate is not None:
+                    point["disk_write_bps"] = round(write_rate)
             self.samples.append(point)
             self.previous = now, cpu, read, written, up, down
 
@@ -274,11 +302,13 @@ class Diagnostics:
         for path in paths:
             try:
                 device = os.stat(path).st_dev
-                usage = disk_usage(path)
+                usage = _disk_capacity(path)
             except OSError:
                 continue
-            rows.setdefault(device, {"id": str(device), "path": path, "total": usage.total,
-                                     "used": usage.used, "free": usage.free})
+            if usage is None:
+                continue
+            rows.setdefault(device, {"id": str(device), "path": path, "total": usage[0],
+                                     "used": usage[1], "free": usage[2]})
         return [rows[k] for k in sorted(rows)]
 
     def performance_warnings(self):
