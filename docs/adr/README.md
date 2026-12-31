@@ -14,4 +14,4 @@ This index lists all architecture decision records for Rustle Sync. Each ADR app
 | [ADR 0006](0006-web-ui-form-login.md) | Proposed | Default Web UI login form, optional HTTP Basic Auth prompt and continued support for existing management API clients. |
 | [ADR 0007](0007-dht-peer-discovery.md) | Implemented | Opt-in per-folder BEP 5 DHT peer discovery, privacy tradeoffs and fallback-free verification. |
 | [ADR 0008](0008-quic-direct-transport.md) | Proposed | Optional QUIC v1 direct peer transport over UDP alongside TCP and uTP. |
-| [ADR 0009](0009-legacy-readonly-egress-for-pq-shares.md) | Proposed | Optional node-local, strictly one-way legacy read-only egress (`G/H`, `A/B`, `D/E/F`) for post-quantum shares during client migration. |
+| [ADR 0009](0009-legacy-readonly-egress-for-pq-shares.md) | Proposed | Optional node-local, strictly one-way legacy read-only egress (`G/H`, `A/B`, `D/E/F`) for post-quantum shares, including in-place upgrade from an existing legacy read-write share while retaining compatibility for existing read-only subscribers. |
