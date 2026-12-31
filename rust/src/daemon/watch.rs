@@ -240,6 +240,8 @@ mod platform {
         ) -> FSEventStreamRef;
         fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueue);
         fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> u8;
+        #[cfg(test)]
+        fn FSEventStreamFlushSync(stream_ref: FSEventStreamRef);
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
@@ -503,6 +505,16 @@ mod platform {
             let mut pending = lock.lock().expect("FSEvents pending queue");
             pending.expected_test_path = Some(path.as_os_str().as_bytes().to_vec());
             pending.seen_test_path = false;
+        }
+
+        #[cfg(test)]
+        pub(super) fn flush_test_events(&self) {
+            assert!(!self.stream.is_null(), "FSEvents stream did not start");
+            // SAFETY: the stream is started. This is called by the test thread,
+            // not the callback queue, and without holding the pending mutex.
+            // FlushSync delivers callbacks for events already occurred before
+            // it returns, including separate notifications for one operation.
+            unsafe { FSEventStreamFlushSync(self.stream) };
         }
 
         #[cfg(test)]
@@ -835,18 +847,19 @@ mod tests {
             "FSEvents did not reconcile both registered roots"
         );
 
-        // A directory-creation record can arrive after the stream starts.
-        // Wait for a later real callback in the sibling, then atomically
-        // discard that callback's batch along with earlier startup events.
+        // Directory-creation records can arrive after the stream starts.
+        // Prove the sibling is watched, then drain the entire startup phase.
         let timeout = Duration::from_secs(4);
-        // Creating and writing a file can deliver two callbacks. A late
-        // write to the sibling would pollute the next root-only assertion.
+        // Even one mkdir can produce separate inode and creation callbacks.
+        // Without the native flush barrier a late sibling marker notification
+        // would pollute the next root-only assertion.
         let marker = sibling.join("watch-ready");
         let canonical_sibling = sibling.canonicalize().expect("canonical sibling");
         watch
             .0
             .expect_test_event(&canonical_sibling.join("watch-ready"));
         fs::create_dir(&marker).expect("create startup marker");
+        watch.0.flush_test_events();
         assert!(
             watch
                 .0
