@@ -23,3 +23,6 @@ mod transfer;
 mod udp_limits;
 mod utp;
 mod wire;
+
+#[cfg(test)]
+mod windows_stream_policy;
