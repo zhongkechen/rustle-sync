@@ -3,10 +3,10 @@
 //! Foreground daemon and its REST management interface.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -44,6 +44,8 @@ use crate::startup_config::{self, read_config};
 pub use crate::startup_config::{print_config, SAMPLE_CONFIG};
 mod watch;
 mod web;
+#[cfg(windows)]
+mod windows_shutdown;
 
 use discovery::{Discovered, Discovery};
 use jobs::Job;
@@ -83,6 +85,7 @@ fn dht_refresh_interval(configured: Option<f64>) -> Result<Duration> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
+#[cfg(unix)]
 extern "C" fn stop_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
 }
@@ -1190,13 +1193,13 @@ impl Node {
     }
 
     fn accept_standard_tls(self: &Arc<Self>, socket: TcpStream) -> Result<()> {
+        use crate::socket_wait::{self, Interest};
         use data_encoding::BASE32_NOPAD;
         use openssl::dh::Dh;
         use openssl::ssl::{
             ErrorCode, Ssl, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
             SslStream, SslVersion,
         };
-        use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -1248,23 +1251,18 @@ impl Node {
             );
             let flags = match tls.accept() {
                 Ok(()) => break,
-                Err(error) if error.code() == ErrorCode::WANT_READ => PollFlags::IN,
-                Err(error) if error.code() == ErrorCode::WANT_WRITE => PollFlags::OUT,
+                Err(error) if error.code() == ErrorCode::WANT_READ => Interest::Read,
+                Err(error) if error.code() == ErrorCode::WANT_WRITE => Interest::Write,
                 Err(error) => {
                     return Err(anyhow::anyhow!(
                         "standard TLS-PSK authentication failed: {error}"
                     ))
                 }
             };
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1));
-            let timeout = Timespec::try_from(remaining)?;
-            let mut fds = [PollFd::new(tls.get_ref(), flags)];
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
+            socket_wait::wait_tcp_until(tls.get_ref(), flags, deadline, || {
+                self.stopping.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire)
+            })
+            .context("standard TLS-PSK handshake interrupted")?;
         }
         tls.get_ref().set_nonblocking(false)?;
         let folder = selected
@@ -2460,13 +2458,26 @@ fn route_request_internal(
                 .as_str()
                 .and_then(master::local_folder_label)
                 .ok_or(RequestError(400, "Invalid folder name"))?;
-            let target =
+            let existing = body
+                .get("existing")
+                .map(|value| value.as_bool().context("existing must be a boolean"))
+                .transpose()?
+                .unwrap_or(false);
+            let target = if existing {
+                master::existing_folder_path(node, &state.persisted.folders, dir, name)?.ok_or(
+                    RequestError(
+                        400,
+                        "No existing directory is available beneath the default folder path",
+                    ),
+                )?
+            } else {
                 master::available_folder_path(node, &state.persisted.folders, dir, name, false)?
                     .ok_or(RequestError(
                         400,
                         "No safe directory is available beneath the default folder path",
-                    ))?;
-            Ok(json!({"path": target}))
+                    ))?
+            };
+            Ok(json!({"path": web::display_server_path(&target)?}))
         }
         (Method::Get | Method::Patch | Method::Put, ["client"]) => {
             if method != &Method::Get {
@@ -3185,13 +3196,7 @@ pub fn serve(options: Options) -> Result<()> {
         .mode(0o700)
         .create(&storage)?;
     let storage = storage.canonicalize()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .write(true)
-        .open(storage.join("daemon.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
+    let _lock = crate::storage_lock::lock_storage(&storage)?;
     match fs::symlink_metadata(storage.join("state.json")) {
         Ok(_) => bail!("Legacy Rust volume is not supported; v1 requires a separate volume"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3213,23 +3218,9 @@ pub fn serve(options: Options) -> Result<()> {
             Err(_) => format!("{host}:{port}"),
         }
     });
-    let peer = if config.enable_ipv6.unwrap_or(true) {
-        if let Ok(SocketAddr::V4(ip)) = address.parse::<SocketAddr>() {
-            if ip.ip().is_unspecified() {
-                bind_tcp_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, ip.port())))
-                    .or_else(|_| TcpListener::bind(&address))
-            } else {
-                TcpListener::bind(&address)
-            }
-        } else if let Ok(addr) = address.parse::<SocketAddr>() {
-            bind_tcp_listener(addr)
-        } else {
-            TcpListener::bind(&address)
-        }
-    } else {
-        TcpListener::bind(&address)
-    }
-    .with_context(|| format!("cannot bind peer listener at {address}"))?;
+    let enable_ipv6 = config.enable_ipv6.unwrap_or(true);
+    let peer = crate::tcp_listener::bind_peer(&address, enable_ipv6)
+        .with_context(|| format!("cannot bind peer listener at {address}"))?;
     let web = config.webui.clone().unwrap_or_default();
     let address = options
         .http
@@ -3245,7 +3236,8 @@ pub fn serve(options: Options) -> Result<()> {
         address.ip().is_loopback() || auth.configured(),
         "a non-loopback HTTP listener requires credentials"
     );
-    let listener = TcpListener::bind(address).context("cannot bind management listener")?;
+    let listener =
+        crate::tcp_listener::bind_tcp(address, false).context("cannot bind management listener")?;
     let tls = if auth.config.force_https {
         let certificate = fs::read(
             auth.config
@@ -3273,14 +3265,17 @@ pub fn serve(options: Options) -> Result<()> {
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
     let dht_interval = dht_refresh_interval(config.dht_refresh_interval)?;
+    // Keep explicit IPv6-only peer socket selection consistent on Windows.
+    // Unix retains the existing UDP wildcard behavior.
+    let dual_wildcard_udp = !cfg!(windows) || enable_ipv6;
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
     {
-        Some(
-            utp::Endpoint::bind(peer_endpoint)
-                .or_else(|_| utp::Endpoint::bind(SocketAddr::new(peer_endpoint.ip(), 0)))?,
-        )
+        Some(crate::udp_listener::bind_peer_udp(
+            peer_endpoint,
+            |address| utp::Endpoint::bind_with_policy(address, dual_wildcard_udp),
+        )?)
     } else {
         None
     };
@@ -3296,11 +3291,10 @@ pub fn serve(options: Options) -> Result<()> {
     );
     let dht_bootstrap = crate::dht::expand_bootstrap_nodes(dht_bootstrap);
     // Compare with the actual uTP binding, which can differ from the TCP port.
-    let shared_udp = match (&utp, config.dht_port) {
-        (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
-        (Some(_), None) => true,
-        (None, _) => false,
-    };
+    let shared_udp = crate::udp_listener::dht_uses_peer_socket(
+        utp.as_ref().map(|endpoint| endpoint.port()),
+        config.dht_port,
+    );
     // Hold a connection under the volume lock for the daemon lifetime.
     // Otherwise short-lived worker connections checkpoint the WAL on every
     // last close, turning small-file commits back into synchronous rewrites.
@@ -3314,10 +3308,11 @@ pub fn serve(options: Options) -> Result<()> {
         );
         let socket = match utp.as_ref().filter(|_| shared_udp) {
             Some(endpoint) => endpoint.socket()?,
-            None => utp::bind_udp(SocketAddr::new(
-                peer_endpoint.ip(),
-                config.dht_port.unwrap_or(0),
-            ))?,
+            None => {
+                let mut address = peer_endpoint;
+                address.set_port(config.dht_port.unwrap_or(0));
+                crate::udp_listener::bind_udp_with_policy(address, dual_wildcard_udp)?
+            }
         };
         Some(
             Dht::new(
@@ -3354,6 +3349,7 @@ pub fn serve(options: Options) -> Result<()> {
     // Apply any already-visible linked-folder tombstones before serving peers.
     node.log(node.refresh_master());
     // The handlers only set a lock-free flag. The main loop owns shutdown.
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop_signal as *const () as libc::sighandler_t);
         libc::signal(
@@ -3361,6 +3357,8 @@ pub fn serve(options: Options) -> Result<()> {
             stop_signal as *const () as libc::sighandler_t,
         );
     }
+    #[cfg(windows)]
+    windows_shutdown::install().context("install Windows console shutdown handler")?;
     let network_check = config.network_check_interval.unwrap_or(5.0);
     ensure!(
         (0.0..=86400.0).contains(&network_check),
@@ -3587,25 +3585,6 @@ pub fn serve(options: Options) -> Result<()> {
     result
 }
 
-fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
-    if let SocketAddr::V6(v6) = address {
-        if v6.ip().is_unspecified() {
-            let fd = rustix::net::socket(
-                rustix::net::AddressFamily::INET6,
-                rustix::net::SocketType::STREAM,
-                None,
-            )?;
-            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
-            let _ = rustix::net::sockopt::set_socket_reuseaddr(&fd, true);
-            let _ = rustix::net::sockopt::set_ipv6_v6only(&fd, false);
-            rustix::net::bind(&fd, &address)?;
-            rustix::net::listen(&fd, 128)?;
-            return Ok(TcpListener::from(fd));
-        }
-    }
-    TcpListener::bind(address)
-}
-
 fn route_snapshot() -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
@@ -3665,7 +3644,7 @@ mod management_io_tests {
 
     #[test]
     fn pre_authentication_transport_failure_has_peer_io_context() -> Result<()> {
-        let (socket, remote) = std::os::unix::net::UnixStream::pair()?;
+        let (socket, remote) = crate::bridge_stream::pair()?;
         drop(remote);
         let key = ShareKey::generate(Some(2), None)?;
         let result = Tunnel::connect(
@@ -3682,7 +3661,7 @@ mod management_io_tests {
         // On macOS the kernel may reject setsockopt on a closed socket
         // before the greeting write. Compare the actual OS error with an
         // independent, identical socket setup rather than relaxing it.
-        let (mut control, closed) = std::os::unix::net::UnixStream::pair()?;
+        let (mut control, closed) = crate::bridge_stream::pair()?;
         drop(closed);
         let expected = control
             .set_write_timeout(Some(crate::wire::IO_TIMEOUT))

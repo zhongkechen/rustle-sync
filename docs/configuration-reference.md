@@ -207,6 +207,11 @@ A rule contains day (Monday = 0 through Sunday = 6), start and end hours
 (0–24, nonempty half-open interval), down_limit and up_limit in KiB/s.
 Rules on the same day cannot overlap; unmatched hours use global limits.
 Time follows the daemon host's local clock, not the browser timezone.
+A daylight-saving hour that does not occur is skipped; a repeated hour
+uses the same rule on both occurrences. If local time cannot be read,
+the daemon uses the global limits for that evaluation; manual pause is
+unchanged. These clock semantics do not imply native Windows daemon or
+transfer support.
 See [transfer settings](rustle-sync-usage.md#scanning-bandwidth-limits-and-resuming-from-multiple-sources).
 
 ## Per-share files and safety

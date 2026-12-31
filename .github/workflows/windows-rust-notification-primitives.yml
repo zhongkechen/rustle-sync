@@ -1,0 +1,54 @@
+name: Windows Rust notification primitives
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'rust/src/daemon/watch.rs'
+      - 'rust/src/daemon/watch/windows.rs'
+      - '.github/workflows/windows-rust-notification-primitives.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'rust/src/daemon/watch.rs'
+      - 'rust/src/daemon/watch/windows.rs'
+      - '.github/workflows/windows-rust-notification-primitives.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-rust-notification-primitives-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native-watch:
+    name: Native Rust recursive Windows watcher
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile production watcher module with the native MSVC toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc rustc -vV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup run stable-x86_64-pc-windows-msvc rustc --edition=2021 --test rust/src/daemon/watch/windows.rs -o "$env:RUNNER_TEMP/rustle-watch-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run native NTFS notification, overflow and cancellation checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $drive = [IO.Path]::GetPathRoot($env:TEMP).Substring(0, 1)
+          $volume = Get-Volume -DriveLetter $drive
+          if ($volume.FileSystemType -ne 'NTFS') { throw 'Native watcher tests require an actual NTFS volume' }
+          & "$env:RUNNER_TEMP/rustle-watch-tests.exe" --test-threads=1
+          exit $LASTEXITCODE
