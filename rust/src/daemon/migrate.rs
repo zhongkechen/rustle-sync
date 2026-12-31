@@ -8,7 +8,6 @@ use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use clap::Args;
 use ed25519_dalek::VerifyingKey;
 use rusqlite::Connection;
 use serde_json::Value as Json;
@@ -32,25 +31,7 @@ use super::{sqlite_store::SqliteStore, Config, Registration, Settings, State};
 type Report = BTreeMap<&'static str, usize>;
 type IndexFields<'a> = BTreeMap<u8, Field<'a>>;
 
-/// Import a stopped client's supported standard shares into a separate state directory.
-#[derive(Args)]
-pub struct Migration {
-    source: PathBuf,
-    output: PathBuf,
-    #[arg(long)]
-    config: Option<PathBuf>,
-    #[arg(long = "map", value_name = "OLD=NEW")]
-    maps: Vec<String>,
-    #[arg(long)]
-    dry_run: bool,
-}
-
-impl Migration {
-    /// Whether the migration only previews the import without publishing it.
-    pub fn is_dry_run(&self) -> bool {
-        self.dry_run
-    }
-}
+pub use crate::arguments::Migration;
 
 /// Validate source state and persist a new, paused Rust daemon state directory.
 pub fn migrate_state(options: Migration) -> Result<Report> {
