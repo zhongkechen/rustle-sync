@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// These are the actual production modules, not a duplicate test implementation.
+#[cfg(test)]
+#[path = "../../src/bridge_stream.rs"]
+mod bridge_stream;
+#[cfg(test)]
+#[path = "../../src/udp_listener.rs"]
+mod udp_listener;

@@ -19,6 +19,24 @@ pub(crate) fn pair() -> std::io::Result<(BridgeStream, BridgeStream)> {
     }
 }
 
+/// Probe a bridge endpoint already configured as nonblocking. A pending
+/// byte or WouldBlock is not EOF. Never consume buffered application data.
+pub(crate) fn nonblocking_eof(stream: &BridgeStream) -> bool {
+    #[cfg(unix)]
+    {
+        rustix::net::recv(
+            stream,
+            &mut [0][..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+        )
+        .is_ok_and(|(_, n)| n == 0)
+    }
+    #[cfg(windows)]
+    {
+        stream.peek(&mut [0]).is_ok_and(|n| n == 0)
+    }
+}
+
 // Exercise the same TCP fallback on Unix in unit tests, while production
 // Unix builds retain the original anonymous socketpair.
 #[cfg(any(windows, test))]
@@ -248,5 +266,45 @@ fn platform_pair_preserves_bytes_and_half_close() -> std::io::Result<()> {
     data.clear();
     app.read_to_end(&mut data)?;
     assert_eq!(data, b"reply");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn nonblocking_eof_never_consumes_pending_bytes() -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::time::{Duration, Instant};
+
+    let (mut app, mut bridge) = pair()?;
+    bridge.set_nonblocking(true)?;
+    app.set_write_timeout(Some(Duration::from_secs(2)))?;
+    assert!(!nonblocking_eof(&bridge));
+    app.write_all(b"x")?;
+    app.shutdown(Shutdown::Write)?;
+    // Poll actual bytes because the Windows loopback packet can arrive
+    // asynchronously. A short read deadline bounds this test on every OS.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    'read: loop {
+        assert!(!nonblocking_eof(&bridge), "pending byte is not EOF");
+        let mut data = [0];
+        match bridge.read(&mut data) {
+            Ok(1) => {
+                assert_eq!(data, [b'x']);
+                break 'read;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+            other => panic!("expected pending byte: {other:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bridge payload was not delivered"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while !nonblocking_eof(&bridge) {
+        assert!(Instant::now() < deadline, "bridge EOF was not observed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     Ok(())
 }

@@ -128,7 +128,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-### Windows transport bridge foundation
+### Windows transport bridge and UDP socket foundation
 
 The internal Rust uTP and Relay byte streams use a common bridge abstraction.
 Unix keeps its anonymous socket pair. Windows uses a temporary listener bound
@@ -140,8 +140,17 @@ pair. This does not change remote peer addresses or select TCP as the remote
 transport. The Python implementation already uses the portable
 `socket.socketpair()` interface; no wire change is needed.
 
+The Windows uTP/DHT listener creates its own exclusive UDP socket, explicitly
+clearing `IPV6_V6ONLY` for an unspecified IPv6 address before binding. Failure
+to enable dual-stack operation is returned as an error instead of silently
+yielding an IPv6-only listener. Explicit addresses stay in their original
+family. The existing Unix bind and IPv4-mapped peer-address conversion remain
+unchanged. DHT and uTP can clone the same listener handle. LAN multicast
+sockets keep their separate reuse policy. The uTP closed-window EOF probe
+also uses the platform bridge without consuming any pending bytes.
+
 Until the full Windows backend builds and runs, the **same production Rust
-module and unit tests** can be compiled and executed on native Windows using
+modules and unit tests** can be compiled and executed on native Windows using
 the temporary standalone manifest:
 
 ```powershell
@@ -150,7 +159,11 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 
 The [Windows transport bridge check](../.github/workflows/windows-bridge.yml)
 runs these unit tests, including exclusive binding, wrong-connector rejection,
-deadline, nonblocking reads, large transfer and half-close. It neither runs a
+deadline, nonblocking reads, large transfer and half-close. The UDP tests use
+real IPv4 and IPv6 loopback datagrams in both directions on a single wildcard
+socket, check the unchanged source port through cloned handles, and test
+explicit-family binding; there is no alternate listener or skipped family.
+The check neither runs a
 Windows daemon nor demonstrates Windows peer connectivity. Keep issue #116
 open for native daemon integration, socket and interface/route discovery,
 network changes and full cross-platform E2E. Once the normal Rust suite runs

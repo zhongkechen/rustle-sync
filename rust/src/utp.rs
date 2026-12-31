@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, SocketAddrV6, UdpSocket};
+use std::net::{Shutdown, SocketAddr, UdpSocket};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
-use rustix::net::{self, sockopt, AddressFamily, SocketType};
 
 use crate::bridge_stream::{self, BridgeStream};
 use crate::crypto::random;
+pub(crate) use crate::udp_listener::{bind_udp, wire_target};
 
 const DATA: u8 = 0;
 const FIN: u8 = 1;
@@ -186,29 +186,6 @@ impl ResetBudget {
 type Links = BTreeMap<(SocketAddr, u16), mpsc::SyncSender<Packet>>;
 pub(crate) type Handler = Arc<dyn Fn(BridgeStream, SocketAddr) + Send + Sync>;
 pub(crate) type DatagramHandler = Arc<dyn Fn(&[u8], SocketAddr) -> Option<Vec<u8>> + Send + Sync>;
-
-pub(crate) fn wire_target(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
-    match (local, remote) {
-        (SocketAddr::V6(bound), SocketAddr::V4(v4)) if bound.ip().is_unspecified() => {
-            let ip = v4.ip().to_ipv6_mapped();
-            SocketAddr::V6(SocketAddrV6::new(ip, v4.port(), 0, 0))
-        }
-        _ => remote,
-    }
-}
-
-pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
-    if let SocketAddr::V6(v6) = address {
-        if v6.ip().is_unspecified() {
-            let fd = net::socket(AddressFamily::INET6, SocketType::DGRAM, None)?;
-            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
-            let _ = sockopt::set_ipv6_v6only(&fd, false);
-            net::bind(&fd, &address)?;
-            return Ok(UdpSocket::from(fd));
-        }
-    }
-    UdpSocket::bind(address)
-}
 
 pub(crate) struct Endpoint {
     socket: UdpSocket,
@@ -885,13 +862,7 @@ impl Connection {
             if !self.local_fin && used >= self.cwnd.min(self.window) {
                 // A peeking read detects EOF even when the data window is closed,
                 // without discarding application bytes still queued for delivery.
-                if rustix::net::recv(
-                    &self.bridge,
-                    &mut [0][..],
-                    rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
-                )
-                .is_ok_and(|(_, n)| n == 0)
-                {
+                if bridge_stream::nonblocking_eof(&self.bridge) {
                     let next = self.next;
                     self.transmit(socket, address, FIN, next, &[])?;
                     self.next = next.wrapping_add(1);
