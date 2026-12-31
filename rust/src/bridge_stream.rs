@@ -3,6 +3,8 @@
 //! Private bidirectional byte streams used inside the relay and uTP bridges.
 //! These endpoints are not peers and do not replace remote peer addresses.
 
+use std::io;
+
 #[cfg(unix)]
 pub(crate) type BridgeStream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
@@ -17,6 +19,49 @@ pub(crate) fn pair() -> std::io::Result<(BridgeStream, BridgeStream)> {
     {
         tcp::pair()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadState {
+    Idle,
+    Data,
+    Eof,
+}
+
+/// For the **single owner of the nonblocking bridge endpoint** only (uTP).
+/// The bridge is already nonblocking; on Windows MSG_PEEK has no per-call
+/// DONTWAIT equivalent. Never toggle mode on a shared socket to probe it.
+pub(crate) fn nonblocking_bridge_state(socket: &BridgeStream) -> io::Result<ReadState> {
+    #[cfg(unix)]
+    let result = rustix::net::recv(
+        socket,
+        &mut [0][..],
+        rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+    )
+    .map(|(_, n)| n)
+    .map_err(io::Error::from);
+    #[cfg(windows)]
+    let result = socket.peek(&mut [0]);
+
+    match result {
+        Ok(0) => Ok(ReadState::Eof),
+        Ok(_) => Ok(ReadState::Data),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(ReadState::Idle)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Retain the existing bridge regression API against the shared production probe.
+#[cfg(test)]
+pub(crate) fn nonblocking_eof(stream: &BridgeStream) -> bool {
+    nonblocking_bridge_state(stream).is_ok_and(|state| state == ReadState::Eof)
 }
 
 // Exercise the same TCP fallback on Unix in unit tests, while production
@@ -248,5 +293,45 @@ fn platform_pair_preserves_bytes_and_half_close() -> std::io::Result<()> {
     data.clear();
     app.read_to_end(&mut data)?;
     assert_eq!(data, b"reply");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn nonblocking_eof_never_consumes_pending_bytes() -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::time::{Duration, Instant};
+
+    let (mut app, mut bridge) = pair()?;
+    bridge.set_nonblocking(true)?;
+    app.set_write_timeout(Some(Duration::from_secs(2)))?;
+    assert!(!nonblocking_eof(&bridge));
+    app.write_all(b"x")?;
+    app.shutdown(Shutdown::Write)?;
+    // Poll actual bytes because the Windows loopback packet can arrive
+    // asynchronously. A short read deadline bounds this test on every OS.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    'read: loop {
+        assert!(!nonblocking_eof(&bridge), "pending byte is not EOF");
+        let mut data = [0];
+        match bridge.read(&mut data) {
+            Ok(1) => {
+                assert_eq!(data, [b'x']);
+                break 'read;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+            other => panic!("expected pending byte: {other:?}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bridge payload was not delivered"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while !nonblocking_eof(&bridge) {
+        assert!(Instant::now() < deadline, "bridge EOF was not observed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     Ok(())
 }

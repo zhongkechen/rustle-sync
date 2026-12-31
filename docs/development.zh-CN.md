@@ -113,7 +113,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
-### Windows 传输桥接基础
+### Windows 传输桥接和 UDP 套接字基础
 
 Rust 的 uTP 和 Relay 内部字节流使用同一个桥接抽象。Unix 仍使用匿名套接字对。
 Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
@@ -122,8 +122,14 @@ Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
 这不改变远端对端地址，也不将远端传输方式切换为 TCP。Python 已使用可移植的
 `socket.socketpair()` 接口，无需改变网络协议。
 
+Windows 的 uTP/DHT 监听器创建自己的独占 UDP 套接字；绑定未指定 IPv6 地址前显式清除
+`IPV6_V6ONLY`。如果无法启用双栈则返回错误，而非静默返回仅支持 IPv6 的监听器。
+显式地址保持原来的地址族。现有 Unix 绑定以及 IPv4 映射的对端地址转换保持不变。
+DHT 和 uTP 可以克隆同一监听器句柄。LAN 组播套接字保留独立的复用策略。
+uTP 在窗口关闭时通过平台桥接探测 EOF，不消费待处理的字节。
+
 在完整 Windows 后端可构建和运行之前，可以用临时的独立 manifest 在原生 Windows
-编译并执行**同一个生产 Rust 模块及其单元测试**：
+编译并执行**相同的生产 Rust 模块及单元测试**：
 
 ```powershell
 cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
@@ -131,6 +137,8 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 
 [Windows 传输桥接检查](../.github/workflows/windows-bridge.yml)运行这些单元测试，
 覆盖独占绑定、拒绝错误连接、建立连接的截止时间、非阻塞读取、大数据传输和半关闭。
+UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数据报进行双向通信，通过克隆的句柄
+核对源端口不变，并测试显式地址族绑定；没有其他监听器作为回退，也不跳过任一地址族。
 这不是 Windows 守护进程或对端互操作测试；#116 仍需完成原生守护进程集成、套接字及
 网络接口与路由发现、网络变化和完整跨平台 E2E。正常 Rust 测试集可在 Windows 运行后，
 即可直接通过该测试集执行这些用例。
@@ -163,6 +171,49 @@ python -m unittest discover -s python/tests -p test_socket_wait.py -v
 
 管理文件列表使用原始字节路径标识文件并合并分片进度。JSON 的 `name` 和 `path` 字段中，每个无效 UTF-8 字节表示为 `\xNN`（小写十六进制）；有效 UTF-8 字符不变。索引文件名不允许反斜杠，因此这些显示名称互不冲突。文件 ID 仍根据原始字节路径计算哈希。该显示编码不改变网络路径。两种守护进程都按 ADR 0001，将选择和排除路径的完整本地相对路径字节持久化为 v1 目录配置中的小写十六进制，独立于显示名称。必需的凭据类型字段 `format` 区分新记录和仍以普通文件系统字符串存放路径的预发布记录。守护进程在验证现有注册后升级无格式字段的列表，不猜测文件名是否为十六进制。旧版 Python 存储卷中若含用代理转义表示的无效 UTF-8 选中路径，需先用新版 Python 启动并停止，再切换至 Rust，因为旧 JSON 可能含孤立代理码位。不要用旧开发版打开已升级的卷。回归测试覆盖原始字节和有效 Unicode 文件名同时存在时的选择下载、本地驱逐、准确持久化字节路径及重启。 真实对端测试覆盖有效 UTF-8 Unicode 文件名及看似十六进制的字面文件名；[Resilio 文件名编码说明](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) 要求 UTF-8。独立的 Python 守护进程子进程夹具覆盖全部原始字节路径的目标端选择、驱逐、重启及由目标端发布精确字节的反向传输。协议夹具与真实对端互操作结果分开报告。
 
+**Windows 文件名策略基础（仅开发）。**
+
+[#111](https://github.com/zhongkechen/rustle-sync/issues/111) 的普通文件命名空间策略只接受
+可以在常规 Win32 路径中无损表示的 UTF-8 字节组件，不重写 Unicode 拼写。策略拒绝设备名
+（包括带扩展名的 DOS 设备名以及 COM/LPT 的上标数字）、备用数据流冒号、非法标点和控制字符、
+末尾空格或点，以及超过保守 NTFS 上限 255 个 UTF-16 代码单元（或显式指定的更小卷限制）的组件。
+该策略不将 Windows 限制施加到 Linux 或 macOS，也不更改协议名称或 Unicode 规范化规则。
+内部元数据的别名仍由目录实测的名称等价规则保护。Rust 和 Python 共同使用
+[`windows-names.json`](../resources/test-vectors/windows-names.json) 中的有效及无效协议字节向量。
+
+当 daemon 的卷行为选择 Windows 命名策略时，不可表示的普通文件会在路径 I/O 之前被隔离：
+保留原始字节和签名记录，允许更新为更新的已签名版本，远端已签名删除仅清除冲突而不删除本地别名。
+扫描不能因该不兼容名称推断删除；重启后从索引重建警告。测试在临时宿主文件系统目录中验证策略，
+不是 Windows 文件系统行为测试。Windows 原生支持仍需要基于文件句柄的目录遍历、卷和长度查询、
+每目录大小写敏感性查询、短名称与重解析点别名检查（#112），命名数据流的独立安全命名空间（#114），
+以及直接 CLI、迁移和离线解密的同等检查。不能以这些策略测试证明支持 NTFS 或 Windows peer。
+参见 Microsoft 的 [Win32 命名规则](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+和 [路径长度限制](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation)。
+
+**Windows 服务端路径策略基础（仅开发）。** [#118](https://github.com/zhongkechen/rustle-sync/issues/118)
+构建在上述普通文件名组件策略之上。共享向量
+[`windows-server-paths.json`](../resources/test-vectors/windows-server-paths.json)
+覆盖盘符绝对路径（`C:\Reports`）、同时含服务器和共享名的 UNC 路径
+（`\\server\share\Reports`）、空格、Unicode 及 UTF-16 组件长度限制。
+词法解析允许正斜杠分隔符和末尾分隔符，但拒绝盘符相对路径（`C:Reports`）、
+根相对路径、不完整 UNC 路径、设备命名空间、显式扩展路径前缀、内部空组件、
+点路径段和无法表示的名称。显示辅助函数仅在确认普通路径的名称可表示时，
+才从原生规范化后的盘符或 UNC 路径中去除内部扩展前缀。这两个辅助函数均
+不能证明物理目录归属、大小写/短名称标识或重解析点安全性，仍需基于原生句柄
+的文件系统检查（#112/#113）。不能以词法测试证明原生 Windows/UNC 支持，
+也不能因此启用 Windows daemon。
+
+旧版目录操作对显式 Windows 输入和显示路径应用上述词法策略；服务端继续限制
+配置的目录根。添加共享的路径提示和重新连接对话框现在请求
+`/api/v2/client/suggestedfolderpath`，不再由浏览器拼接路径分隔符。
+默认目录缺失或不适用时提示为空。创建建议路径会避开已有目录；带 `existing: true`
+的重新连接建议只选择存在的普通子目录，且不与其他已挂载共享或 daemon 存储重叠。
+建议路径仅供参考，不会创建目录或授权文件系统操作；用户仍可明确选择其他已有目录。
+真实浏览器流程验证默认位置已被占用时
+返回不同建议路径、手动重新连接原目录，以及重启后数据保留。
+Windows 原生访问权限和容量指标、盘符选择、UNC 可用性、通过 junction 检测
+重叠目录、所有 REST/CLI/配置入口以及真实 NTFS/SMB I/O 仍是 #118 的后续工作。
+
 标准共享的 REST 注册和偏好更新使用相同的偏好解析规则：开关使用 JSON 布尔值，`transferpriority` 使用 0 到 4 的整数。发现相关的规范字段 `searchlan`、`searchdht`、`usetracker` 和 `relay` 优先于别名 `search_lan`、`use_dht`、`use_tracker` 和 `use_relay_server`。初始暂停的共享在恢复前不得扫描或同步。管理回归用例验证无效注册、偏好优先级、重启后的持久化，以及恢复后才收到完整文件。
 
 签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513），并在 JSON 报告和 CI Summary 中明确标注。只选中该用例时，不启动或初始化指定的对端。其结果只验证被测接收端处理分页边界的行为，不证明与指定对端互通；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
@@ -183,6 +234,35 @@ CLI 批量发布用例核对完整目录和每个文件的内容。`test_cli_bul
 | 按功能选择被测端与对端组合 | [选择测试范围](#选择测试范围) |
 | 接入使用不同管理接口的客户端 | [外部适配器](#外部适配器) |
 | 核对功能的磁盘格式契约 | [验证本地存储](#验证本地存储) |
+
+### Windows 控制台关闭基础
+
+共享运行器明确区分正常关闭与进程崩溃。Linux 和 macOS 使用
+`SIGTERM`；Windows 启动独立的受控控制台进程组，并发送
+`CTRL_BREAK_EVENT`，因为 Windows 的 `Popen.terminate()` 和 `kill()`
+都会强制终止进程。管理接口关闭测试仍要求退出码为零，不能以强制终止
+代替正常关闭。Windows 端点若需要强制退出，运行器会报告该情况并使
+正常关闭检查失败。
+
+原生 **Windows shutdown primitives** CI 使用 CPython 3.13/3.14
+及 MSVC 编译的 Rust 控制台处理器夹具，验证真实子进程、监听端口、
+正常关闭完成标记和强制退出。它只验证处理器与运行器的进程生命周期；
+Windows 完整守护进程、启动器进程树管理、注销/关闭时限、磁盘指标及
+同步恢复尚未验收。普通 E2E 测试仍需要 Linux 或 macOS。
+
+### Windows 启动器所有权基础
+
+[packaging/windows](../packaging/windows) 中的原生启动器组件在独立的
+每用户状态目录内持有实例锁文件的独占句柄，不与守护进程的数据目录
+混用。它仅启动指定的可执行程序，并明确传递配置、状态目录及 IPv4
+回环管理端口；不会附加或停止独立启动的守护进程。端口已被占用时返回错误。
+只有 Windows TCP 表确认监听器属于其子进程后，才提供自定义 HTTP 或
+HTTPS URL；这不等于 HTTP/TLS 已可用。
+
+Windows CI 使用采用守护进程控制台处理器的一次性原生可执行程序，
+验证所有权、正常退出、端口与实例锁释放，而非安装或运行完整 Windows
+守护进程或托盘界面。配置解析、私有 ACL 配置、日志清理、HTTP/TLS
+就绪检测、托盘操作、登录启动、子进程树及注销/崩溃恢复仍待实现。
 
 ### 查找和运行用例
 

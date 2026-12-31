@@ -8,6 +8,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use crate::bridge_stream::BridgeStream;
+pub(crate) use crate::bridge_stream::{nonblocking_bridge_state, ReadState};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Interest {
@@ -150,43 +151,6 @@ pub(crate) fn bridge_peek(socket: &BridgeStream) -> io::Result<usize> {
     #[cfg(windows)]
     {
         socket.peek(&mut [0])
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ReadState {
-    Idle,
-    Data,
-    Eof,
-}
-
-/// For the **single owner of the nonblocking bridge endpoint** only (uTP).
-/// The bridge is already nonblocking; on Windows MSG_PEEK has no per-call
-/// DONTWAIT equivalent. Never toggle mode on a shared socket to probe it.
-pub(crate) fn nonblocking_bridge_state(socket: &BridgeStream) -> io::Result<ReadState> {
-    #[cfg(unix)]
-    let result = rustix::net::recv(
-        socket,
-        &mut [0][..],
-        rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
-    )
-    .map(|(_, n)| n)
-    .map_err(io::Error::from);
-    #[cfg(windows)]
-    let result = socket.peek(&mut [0]);
-
-    match result {
-        Ok(0) => Ok(ReadState::Eof),
-        Ok(_) => Ok(ReadState::Data),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(ReadState::Idle)
-        }
-        Err(error) => Err(error),
     }
 }
 
