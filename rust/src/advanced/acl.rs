@@ -198,7 +198,11 @@ impl Acl {
             .flatten()
     }
 
-    pub(super) fn manifest_signer(&self, main: &Value, signature: &[u8]) -> Result<(VerifyingKey, bool)> {
+    pub(super) fn manifest_signer(
+        &self,
+        main: &Value,
+        signature: &[u8],
+    ) -> Result<(VerifyingKey, bool)> {
         let user = main.data("user")?.try_into()?;
         let member = self
             .member(&user)

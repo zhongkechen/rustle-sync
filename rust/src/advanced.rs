@@ -1257,7 +1257,11 @@ mod tests {
         assert!(owner.verify_allow_unauthorized(&demoted).is_err());
 
         // Owner with active write grant returns Ok(true).
-        let owned = sign(&owner.identity, b"demotion-barrier.txt", crate::folder::now() + 1)?;
+        let owned = sign(
+            &owner.identity,
+            b"demotion-barrier.txt",
+            crate::folder::now() + 1,
+        )?;
         assert!(owner.verify_allow_unauthorized(&owned)?);
         Ok(())
     }
