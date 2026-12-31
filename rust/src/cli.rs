@@ -14,7 +14,6 @@ use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
-use clap::{Args, Subcommand};
 
 use crate::bencode::{bytes, dict, int, Value};
 use crate::crypto::{
@@ -31,59 +30,8 @@ use crate::wire::{PeerId, Stream, Tunnel};
 
 pub(crate) mod docker;
 
-/// Arguments for the direct peer CLI.
-#[derive(Args)]
-pub struct Direct {
-    #[arg(long)]
-    peer: String,
-    #[arg(long)]
-    key_file: PathBuf,
-    #[arg(long)]
-    peer_id_file: Option<PathBuf>,
-    #[arg(long)]
-    docker_network: Option<String>,
-    #[command(subcommand)]
-    command: Operation,
-}
-
-#[derive(Subcommand)]
-enum Operation {
-    /// List the peer's signed directory snapshot.
-    List {
-        #[arg(long)]
-        all: bool,
-    },
-    /// Download the peer's live directory snapshot.
-    Pull {
-        output: PathBuf,
-        #[arg(long)]
-        delete: bool,
-        #[arg(long)]
-        cache: Option<PathBuf>,
-    },
-    /// Download one file, reusing verified pieces from previous attempts.
-    Resume {
-        name: String,
-        output: PathBuf,
-        cache: PathBuf,
-        #[arg(long = "fallback-peer")]
-        fallback: Vec<String>,
-    },
-    /// Publish a regular file, symlink, or directory.
-    Publish {
-        source: PathBuf,
-        #[arg(long)]
-        remote_path: Option<String>,
-        #[arg(long)]
-        replace: bool,
-    },
-    /// Send signed deletion records.
-    Delete {
-        path: String,
-        #[arg(long)]
-        recursive: bool,
-    },
-}
+pub use crate::arguments::Direct;
+use crate::arguments::Operation;
 
 fn peer_id(path: Option<&Path>) -> Result<PeerId> {
     let Some(path) = path else {

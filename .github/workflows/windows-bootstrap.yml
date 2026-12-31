@@ -7,13 +7,15 @@ on:
       - '.github/workflows/windows-bootstrap.yml'
       - 'packaging/windows/**'
       - 'python/**'
+      - 'rust/**'
       - 'resources/**'
   pull_request:
-    branches: [master]
+    branches: [master, windows/rust-msvc-bootstrap]
     paths:
       - '.github/workflows/windows-bootstrap.yml'
       - 'packaging/windows/**'
       - 'python/**'
+      - 'rust/**'
       - 'resources/**'
   workflow_dispatch:
 
@@ -47,3 +49,23 @@ jobs:
       - name: Build and inspect installed wheel
         shell: pwsh
         run: ./packaging/windows/test_python_wheel.ps1
+
+
+  rust-cli:
+    name: Windows x64 / MSVC Rust CLI bootstrap
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Check source versions
+        shell: pwsh
+        run: python packaging/check_release_version.py
+      - name: Build and inspect native MSVC executable
+        shell: pwsh
+        run: ./packaging/windows/test_rust_cli.ps1
