@@ -39,7 +39,8 @@ Windows 原型查询的是*已固定的文件句柄*，不是路径字符串。
 
 ## 根目录身份（第二阶段）
 
-根目录辅助函数仅以元数据权限打开绝对路径末端目录，使用
+根目录辅助函数打开绝对路径末端目录进行观测，申请 FILE_LIST_DIRECTORY 权限
+以确保共享限制生效（不实际枚举目录），并使用
 `OPEN_REPARSE_POINT`、`OPEN_NO_RECALL` 和 `BACKUP_SEMANTICS`，
 拒绝提供者管理、非目录、待删除、未知身份及重解析点。它从同一句柄获取本地
 NTFS 卷 GUID（使用带 `VOLUME_NAME_GUID` 的 `GetFinalPathNameByHandleW`），

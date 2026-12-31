@@ -225,9 +225,11 @@ def open_root(path, expected=None):
     kernel.GetFinalPathNameByHandleW.argtypes = [
         wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
     kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    # FILE_READ_ATTRIBUTES, share read/write but not delete, BACKUP_SEMANTICS,
+    # FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY (without enumeration),
+    # because attribute-only opens do not enforce share restrictions.
+    # Share read/write but not delete, BACKUP_SEMANTICS,
     # OPEN_REPARSE_POINT, OPEN_NO_RECALL. No content reads or writes.
-    handle = kernel.CreateFileW(os.fspath(path), 0x80, 3, None, 3, 0x02300000, None)
+    handle = kernel.CreateFileW(os.fspath(path), 0x81, 3, None, 3, 0x02300000, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:

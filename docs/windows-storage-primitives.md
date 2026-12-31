@@ -48,7 +48,8 @@ deletion or overwriting data.
 
 ## Root directory identity (second slice)
 
-The root helper opens an absolute terminal directory for metadata only, with
+The root helper opens an absolute terminal directory for observation, requesting
+FILE_LIST_DIRECTORY to enforce sharing (without actually enumerating), with
 `OPEN_REPARSE_POINT`, `OPEN_NO_RECALL` and `BACKUP_SEMANTICS`, refusing
 provider-managed, non-directory, delete-pending, unknown and reparse-point
 observations. It obtains the local NTFS volume GUID from the same handle

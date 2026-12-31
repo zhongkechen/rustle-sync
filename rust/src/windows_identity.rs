@@ -310,7 +310,9 @@ mod native {
             return Err(invalid("expected absolute Windows root path"));
         }
         let file = std::fs::OpenOptions::new()
-            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            // Attribute-only opens do not enforce share restrictions; request
+            // FILE_LIST_DIRECTORY without enumerating, so deny-delete is real.
+            .access_mode(0x81) // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
             .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, deny delete
             .custom_flags(0x02000000 | 0x00200000 | 0x00100000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL
             .open(path)?;
