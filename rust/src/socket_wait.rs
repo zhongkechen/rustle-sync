@@ -30,7 +30,10 @@ fn poll_once(socket: &TcpStream, interest: Interest, wait: Duration) -> io::Resu
     let flags = match interest {
         Interest::Read => PollFlags::IN,
         Interest::Write => PollFlags::OUT,
-        Interest::Disconnect => PollFlags::empty(),
+        // Darwin poll installs its kqueue read filter when POLLHUP is
+        // requested; an empty interest can miss a reset. Match the Python
+        // status probe and request terminal events explicitly.
+        Interest::Disconnect => PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL,
     };
     let mut fds = [PollFd::new(socket, flags)];
     let timeout = Timespec::try_from(wait).map_err(io::Error::other)?;
