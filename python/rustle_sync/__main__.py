@@ -8,10 +8,7 @@ import logging
 import os
 from pathlib import Path
 
-from cryptography.exceptions import InvalidSignature
-
-from . import Client, __version__
-from .tracker import parse_host_port
+from . import __version__, _require_sync_platform
 
 
 def _entry_kind(entry_type):
@@ -154,6 +151,11 @@ def _build_parser():
 
 
 def _run_cli(args, cli_parser):
+    from cryptography.exceptions import InvalidSignature
+
+    from .client import Client
+    from .tracker import parse_host_port
+
     try:
         address, port = parse_host_port(args.peer)
         client = Client(
@@ -202,8 +204,7 @@ def main():
             return
         if args.print_config:
             import json
-            from .daemon import CONFIG_COMMENT
-            from .startup_config import validate_startup_config
+            from .startup_config import CONFIG_COMMENT, validate_startup_config
 
             config = {}
             if args.config:
@@ -215,6 +216,13 @@ def main():
                     subparsers["serve"].exit(1, f"{error}\n")
             print(json.dumps(config))
             return
+
+    try:
+        _require_sync_platform()
+    except NotImplementedError as error:
+        subparsers[args.command].exit(1, f"{error}\n")
+
+    if args.command == "serve":
         from .daemon import serve_main
 
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
@@ -236,6 +244,7 @@ def main():
 
     if args.command == "decrypt":
         import sqlite3
+        from cryptography.exceptions import InvalidSignature
         from .decrypt import decrypt_replica
         from .portable_recovery import is_portable
 

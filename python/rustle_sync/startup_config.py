@@ -4,6 +4,10 @@
 
 import ipaddress
 import math
+import re
+
+
+CONFIG_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', re.S)
 
 
 SAMPLE_CONFIG = """// Rustle Sync sample configuration (JSON with // and /* */ comments).
