@@ -17,6 +17,40 @@ use std::path::Path;
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let mode = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
+    if mode == "root-token" {
+        for line in io::stdin().lock().lines() {
+            let line = line.unwrap();
+            let parts: Vec<_> = line.split_whitespace().collect();
+            let mut id = [0; 16];
+            for (index, pair) in parts[2].as_bytes().chunks_exact(2).enumerate() {
+                id[index] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+            }
+            println!(
+                "{}",
+                windows_identity::root_token(parts[0], parts[1].parse().unwrap(), id)
+                    .unwrap_or_else(|_| "unknown".to_owned())
+            );
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if mode == "root-observe" || mode == "root-verify" || mode == "root-hold" {
+        let expected = args.get(3).and_then(|arg| arg.to_str());
+        match windows_identity::open_root(Path::new(&args[2]), expected) {
+            Ok((_pinned, token)) => {
+                println!("{token}");
+                io::stdout().flush().unwrap();
+                if mode == "root-hold" {
+                    io::stdin().read_exact(&mut [0u8]).unwrap();
+                }
+            }
+            Err(error) => {
+                eprintln!("root refused: {error}");
+                std::process::exit(4);
+            }
+        }
+        return;
+    }
     if mode == "source-policy" {
         for line in io::stdin().lock().lines() {
             let line = line.unwrap();
