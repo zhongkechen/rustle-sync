@@ -63,6 +63,36 @@ OpenSSL/SQLite 后端，不能运行 Windows 原生同步。不会安装或发�
 Windows 文件系统与网络操作、后端依赖和完整的原生互操作验证仍由
 [#109](https://github.com/zhongkechen/rustle-sync/issues/109) 跟进。
 
+### Windows 开发版 CLI ZIP（不是安装包或正式版本）
+
+作为 [#121](https://github.com/zhongkechen/rustle-sync/issues/121) 的初始打包验证，
+使用前述工作流实际生成的 MSVC 配置检查可执行文件，可在临时目录内构建和验证
+开发版独立 CLI ZIP：
+
+```powershell
+./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip
+```
+
+PR CI 自动执行此可选检查。它校验源码和可执行文件版本、AMD64 PE32+ 架构，并
+打包程序、MPL-2.0 许可证、开发版说明以及文件摘要清单。验证 SHA-256 校验文件、
+ZIP 文件集合与全部内容，并在全新目录中运行解压的可执行文件。对于相同的输入
+字节，ZIP 字节可重复，不代表 Rust 编译产物本身可重复。此基础版无需前端资源、
+SQL 建表脚本或 TLS 参数，这些规范资源仍在源码包中单独验证。任务清理阶段删除
+临时 ZIP；不会签名、安装、上传 GitHub、发布或修改 PATH。
+
+仅用于本地开发，可检查已构建的 MSVC 基础可执行文件，并将临时 ZIP 保存在新目录：
+
+```powershell
+python packaging/windows/cli_bootstrap_zip.py ./rustle-sync.exe ./development-output
+```
+
+可选的 `--tag vX.Y.Z --ref refs/tags/vX.Y.Z` 参数只校验预期标签与源码版本是否
+一致，不会发布任何版本。生成的压缩包始终标记为开发版；脚本拒绝在实际标签工作流
+中运行，也拒绝已启用同步功能的可执行文件。SHA-256 只能校验完整性，不是可信发布者
+签名。正式 Windows 版本仍需经验证的完整守护进程和 CLI、托盘应用与每用户安装包、
+可信 Authenticode 签名及时间戳、签名及最终校验和验证，以及干净 Windows 虚拟机的
+安装、同步、升级和卸载实测。WinGet 另行评估，须在首个直接下载版本行为验证之后。
+
 ## GitHub issue 和 PR 标签
 
 参见 [GitHub issue 和 PR 标签](../CONTRIBUTING.zh-CN.md#github-issue-和-pr-标签)。
