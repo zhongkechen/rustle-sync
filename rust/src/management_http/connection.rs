@@ -172,7 +172,7 @@ impl ConfigListenAddr {
 
     pub(crate) fn bind(&self) -> std::io::Result<Listener> {
         match self {
-            Self::IP(a) => TcpListener::bind(a.as_slice()).map(Listener::from),
+            Self::IP(a) => crate::tcp_listener::bind_tcp(a.as_slice(), false).map(Listener::from),
             #[cfg(unix)]
             Self::Unix(a) => unix_net::UnixListener::bind(a).map(Listener::from),
         }

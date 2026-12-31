@@ -1,0 +1,15 @@
+[package]
+name = "rustle-stopped-snapshot-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../rust/src/decrypt/snapshot.rs"
+
+[dependencies]
+anyhow = "1"
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"

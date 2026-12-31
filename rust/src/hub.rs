@@ -2,13 +2,14 @@
 
 //! Self-hosted service discovery and rendezvous services.
 
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+#[cfg(unix)]
+use std::net::UdpSocket;
+use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::Duration;
 
 use crate::management_http::{Header, Method, Request, Response, Server};
 use anyhow::{anyhow, ensure, Context, Result};
-use clap::Args;
 use data_encoding::BASE64;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,38 +20,7 @@ const PAGE: &[u8] = include_bytes!("../assets/link.html");
 const STYLE: &[u8] = include_bytes!("../assets/link.css");
 const SCRIPT: &[u8] = include_bytes!("../assets/link.js");
 
-/// Options for a self-hosted Rustle Sync hub.
-#[derive(Args)]
-pub struct Hub {
-    #[arg(long, default_value = "0.0.0.0:3000")]
-    tracker: String,
-    #[arg(long, default_value = "0.0.0.0:3001")]
-    relay: String,
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    conf: String,
-    #[arg(long)]
-    dht: Option<String>,
-    #[arg(long)]
-    public_host: Option<String>,
-    #[arg(long)]
-    public_host6: Option<String>,
-    #[arg(long, default_value_t = 3600)]
-    refresh: u64,
-    #[arg(long, default_value_t = 600.0)]
-    peer_ttl: f64,
-    #[arg(long)]
-    no_tracker: bool,
-    #[arg(long)]
-    no_relay: bool,
-    #[arg(long)]
-    no_conf: bool,
-    #[arg(long, default_value = "/link")]
-    link_path: String,
-    #[arg(long)]
-    no_link: bool,
-    #[arg(long)]
-    verbose: bool,
-}
+pub use crate::arguments::Hub;
 
 /// Run a Tracker, relay and synchronization configuration server.
 pub fn serve(args: Hub) -> Result<()> {
@@ -72,7 +42,16 @@ pub fn serve(args: Hub) -> Result<()> {
         .map(|address| {
             let address: SocketAddr = address.parse()?;
             Dht::new(
-                UdpSocket::bind(address)?,
+                {
+                    #[cfg(unix)]
+                    {
+                        UdpSocket::bind(address)?
+                    }
+                    #[cfg(windows)]
+                    {
+                        crate::udp_listener::bind_udp(address)?
+                    }
+                },
                 random(),
                 &[],
                 Duration::from_secs(60),
@@ -81,14 +60,35 @@ pub fn serve(args: Hub) -> Result<()> {
             )
         })
         .transpose()?;
+    #[cfg(unix)]
     let tracker = (!args.no_tracker)
-        .then(|| TcpListener::bind(&args.tracker))
+        .then(|| crate::tcp_listener::bind_tcp(&args.tracker, true))
         .transpose()?;
+    #[cfg(windows)]
+    let (tracker, tracker_endpoint) = if args.no_tracker {
+        (None, None)
+    } else {
+        // A Tracker advertises one service port for TCP and uTP. Reserve
+        // both before starting workers or exposing /sync.conf on Windows.
+        let (tcp, udp) =
+            crate::tcp_listener::bind_tracker(&args.tracker, crate::utp::Endpoint::bind)?;
+        (Some(tcp), Some(udp))
+    };
     let relay = (!args.no_relay)
-        .then(|| TcpListener::bind(&args.relay))
+        .then(|| crate::tcp_listener::bind_tcp(&args.relay, true))
         .transpose()?;
     let http = (!args.no_conf)
-        .then(|| Server::http(&args.conf))
+        .then(|| {
+            #[cfg(unix)]
+            {
+                Server::http(&args.conf)
+            }
+            #[cfg(windows)]
+            {
+                let listener = crate::tcp_listener::bind_tcp(&args.conf, true)?;
+                Server::from_listener(listener, None)
+            }
+        })
         .transpose()
         .map_err(|error| anyhow!("cannot start hub HTTP server: {error}"))?;
     ensure!(
@@ -124,7 +124,11 @@ pub fn serve(args: Hub) -> Result<()> {
         let ttl = Duration::from_secs_f64(args.peer_ttl);
         eprintln!("Tracker TCP {}", listener.local_addr()?);
         thread::spawn(move || {
-            if let Err(error) = tracker::serve(listener, ttl, true) {
+            #[cfg(unix)]
+            let result = tracker::serve(listener, ttl, true);
+            #[cfg(windows)]
+            let result = tracker::serve_with_endpoint(listener, ttl, tracker_endpoint);
+            if let Err(error) = result {
                 eprintln!("Tracker stopped: {error:#}");
             }
         });

@@ -7,6 +7,7 @@ import errno
 import hashlib
 import logging
 import os
+import sys
 from pathlib import Path
 import secrets
 import stat
@@ -39,7 +40,7 @@ from .streams import (
     MAX_XATTR, StreamRules, confirms_xattr_absence, list_xattrs, read_xattr, remove_xattr, write_xattr,
 )
 from .tree import Tree, is_sync_path, newer
-from .volume import CASE_SENSITIVE, actual_name, conflict_message, detect_volume, unrepresentable_message
+from .volume import CASE_SENSITIVE, actual_name, conflict_message, detect_volume
 
 
 log = logging.getLogger(__name__)
@@ -85,7 +86,8 @@ def observe(root, rules, watch=None, *, ignore_symlinks=False, stream_rules=None
             for entry in entries:
                 part = os.fsencode(entry.name)
                 path = (*prefix, part)
-                if not is_sync_path(path) or any(volume.reserved_alias(part) for part in path):
+                if (not is_sync_path(path) or any(volume.reserved_alias(part) for part in path)
+                        or volume.windows_names and volume.unrepresentable_path(path)):
                     continue
                 marker = read_marker(root, path)
                 if marker is not None:
@@ -411,6 +413,10 @@ class Folder:
             self._volume = detect_volume(self.config.path)
         return self._volume or CASE_SENSITIVE
 
+    def _windows_names_enabled(self):
+        return (sys.platform == "win32"
+                or self._volume_override is not None and self._volume_override.windows_names)
+
     def disk_path(self, wire_path):
         if self.key.enc_key is not None:
             return decrypt_path(wire_path, self.key.enc_key)
@@ -714,6 +720,10 @@ class Folder:
                     continue
                 if old_type == 3 and self.ignore_symlinks:
                     continue
+                if volume.windows_names and volume.unrepresentable_path(
+                    disk_p[:-1] if old_type == 5 else disk_p
+                ):
+                    continue  # An unsupported name is not evidence of deletion.
                 if old_type == 5:
                     if (previous.stamp[:1] != (b"xattr",) or not self.sync_extended_attributes
                             or not stream_rules.includes(disk_p[-1]) or not self.visible_entry(disk_p, 5)):
@@ -789,6 +799,14 @@ class Folder:
                             message = volume.encrypted_name_error(path)
                             if message:
                                 self.name_conflicts[path] = message
+                if volume.windows_names:
+                    for record in self.records.values():
+                        logical = self.logical_main(record.entry[b"main"])
+                        if logical[b"state"] == 1 and logical[b"type"] != 5:
+                            disk_path = tuple(logical[b"path"])
+                            message = volume.unrepresentable_message(disk_path)
+                            if message:
+                                self.name_conflicts[disk_path] = message
                 if self.name_conflicts:
                     self.error = next(iter(self.name_conflicts.values()))
                 if self._placeholders_enabled() or markers:
@@ -1157,6 +1175,12 @@ class Folder:
             entry_type = logical[b"type"] if logical is not None else 1
             if config.path is None or config.paused or not self.visible_entry(disk_p, entry_type):
                 raise ValueError("Requested signed file is unavailable")
+            if self._windows_names_enabled():
+                volume = self.volume()
+                path_for_io = (disk_p[:-1] if entry_type == 5 and not self.key.is_ciphertext_only
+                               else (ciphertext_stream_path(path) if entry_type == 5 else disk_p))
+                if volume.unrepresentable_path(path_for_io):
+                    raise ValueError("Requested signed file is unavailable")
             cached = self.partials.get(path)
             if cached is not None and cached.entry[b"sig"] == signature and self.wanted(config, disk_p):
                 pieces = cached.available()
@@ -1214,11 +1238,13 @@ class Folder:
                 return False
             logical = self.logical_main(entry[b"main"])
             if logical[b"state"] == 1 and (path in self.name_conflicts or disk_p in self.name_conflicts):
-                # An impossible F name cannot be materialized, but a genuinely
-                # newer signed record must still replace the indexed version.
-                encrypted_limit = self.key.is_ciphertext_only and self.volume().encrypted_name_error(disk_p)
+                # An impossible destination name cannot be materialized, but
+                # a genuinely newer signed record must still replace it.
+                permanent = ((logical[b"type"] != 5 and self._windows_names_enabled()
+                              and self.volume().unrepresentable_path(disk_p))
+                             or (self.key.is_ciphertext_only and self.volume().encrypted_name_error(disk_p)))
                 previous = self.records.get(path)
-                if not encrypted_limit or previous is None or previous.entry[b"sig"] == entry[b"sig"]:
+                if not permanent or previous is None or previous.entry[b"sig"] == entry[b"sig"]:
                     return False
             cached = self.partials.get(path)
             if (cached is not None and self.entry_is_authorized(cached.entry)
@@ -1229,6 +1255,9 @@ class Folder:
             if record is None or not self.entry_is_authorized(record.entry):
                 return True
             if record.entry[b"sig"] == entry[b"sig"]:
+                if (logical[b"type"] != 5 and self._windows_names_enabled()
+                        and self.volume().unrepresentable_path(disk_p)):
+                    return logical[b"state"] == 1  # Restore the conflict without local path I/O.
                 return entry[b"main"][b"state"] == 1 and (
                     self.present is not None and self.present.get(path) != record.stamp
                     or record.stamp is None and self.wanted(self.config, disk_p)
@@ -1246,12 +1275,15 @@ class Folder:
         with self.lock:
             config = self.config
             if (config.path is None or config.paused or not self.visible(disk_p)
-                    or not self.remote_wins(entry) or not self.wanted(config, disk_p)):
+                    or not self.remote_wins(entry)):
                 return None
             volume = self.volume()
             limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
-            if limit_error or volume.unrepresentable_path(disk_p):
-                self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
+            name_error = limit_error or volume.unrepresentable_message(disk_p)
+            if not (volume.windows_names and name_error) and not self.wanted(config, disk_p):
+                return None
+            if name_error:
+                self.name_conflicts[disk_p] = name_error
                 self.error = self.name_conflicts[disk_p]
                 self.commit({wire_p: FileRecord(entry)})
                 return None
@@ -1559,9 +1591,10 @@ class Folder:
             root = Path(config.path)
             volume = self.volume()
             limit_error = self.key.is_ciphertext_only and volume.encrypted_name_error(disk_p)
-            if limit_error or volume.unrepresentable_path(disk_p):
+            name_error = limit_error or volume.unrepresentable_message(disk_p)
+            if name_error:
                 if logical[b"state"] == 1:
-                    self.name_conflicts[disk_p] = limit_error or unrepresentable_message(disk_p)
+                    self.name_conflicts[disk_p] = name_error
                     self.error = self.name_conflicts[disk_p]
                     self.commit({wire_p: FileRecord(entry)})
                     return True

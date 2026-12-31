@@ -24,13 +24,16 @@ const selectiveMode = process.env.RUSTLE_SELECTIVE_MODE_BROWSER_CASE
 const fileTree = process.env.RUSTLE_FILE_TREE_BROWSER_CASE === "1";
 const addShare = process.env.RUSTLE_ADD_SHARE_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_ADD_SHARE_BROWSER_CASE) : null;
+const serverPaths = process.env.RUSTLE_SERVER_PATHS_BROWSER_CASE
+    ? JSON.parse(process.env.RUSTLE_SERVER_PATHS_BROWSER_CASE) : null;
 const folderLink = process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE
     ? JSON.parse(process.env.RUSTLE_FOLDER_LINK_BROWSER_CASE) : null;
 const apiKeyCase = process.env.RUSTLE_API_KEY_BROWSER_CASE || "";
 const checkLanguage = process.env.RUSTLE_BROWSER_CHECK_LANGUAGE === "1";
 const authStatuses = [];
-const deadline = Date.now() + (advanced || roster || selective || selectiveMode || fileTree || addShare || folderLink ? 75_000 : 45_000);
+const deadline = Date.now() + (advanced || roster || selective || selectiveMode || fileTree || addShare || folderLink || serverPaths ? 75_000 : 45_000);
 let acceptedDialogs = 0;
+let reconnectPromptOpened = false;
 const outstanding = new Map();
 const pageErrors = [];
 let nextId = 0;
@@ -79,6 +82,13 @@ browser.stdio[4].setEncoding("utf8").on("data", chunk => {
                 if (p.type !== "confirm") pageErrors.push("Unexpected dialog: " + p.type);
                 acceptedDialogs++;
                 call("Page.handleJavaScriptDialog", {accept: true}, sessionId)
+                    .catch(error => pageErrors.push(error.message));
+            } else if (serverPaths && message.method === "Page.javascriptDialogOpening") {
+                if (p.type !== "prompt" || p.defaultPrompt !== serverPaths.reconnectHint) {
+                    pageErrors.push("Reconnect prompt did not use the server-provided directory hint");
+                }
+                reconnectPromptOpened = true;
+                call("Page.handleJavaScriptDialog", {accept: true, promptText: serverPaths.reconnectPath}, sessionId)
                     .catch(error => pageErrors.push(error.message));
             } else if (message.method === "Runtime.exceptionThrown") {
                 pageErrors.push(p.exceptionDetails.exception?.description ?? p.exceptionDetails.text);
@@ -273,6 +283,23 @@ async function peerRosterWorkflow() {
     await until("empty share has no peers and no stale error", `document.querySelector('#peers-error').classList.contains('hidden') &&
         document.querySelector('#peers-list .peers-empty')?.textContent === '暂无已知对端记录' &&
         document.querySelectorAll('#peers-list tbody tr').length === 0`);
+}
+
+async function serverPathsWorkflow() {
+    await until("connected dashboard settings", `[...document.querySelectorAll('.folder-row')]
+        .some(row => row.querySelector('.folder-name')?.textContent === ${JSON.stringify(serverPaths.name)})`);
+    await evaluate(`document.querySelector('#btn-add-folder').click()`);
+    await until("add share path hint comes from server", `document.querySelector('#add-path').placeholder ===
+        ${JSON.stringify(serverPaths.addHint)} && document.querySelector('#add-path').value === ""`);
+    await evaluate(`document.querySelector('#modal-add [data-close="modal-add"]').click()`);
+    await until("add share modal closed", `document.querySelector('#modal-add').classList.contains('hidden')`);
+    await evaluate(`[...document.querySelectorAll('.folder-row')]
+        .find(row => row.querySelector('.folder-name')?.textContent === ${JSON.stringify(serverPaths.name)})
+        .querySelector('.folder-actions .primary').click()`);
+    await until("explicit existing path reconnected", `[...document.querySelectorAll('.folder-row')]
+        .some(row => row.querySelector('.folder-name')?.textContent === ${JSON.stringify(serverPaths.name)}
+            && row.querySelector('.folder-path')?.textContent === ${JSON.stringify(serverPaths.reconnectPath)})`);
+    if (!reconnectPromptOpened) throw new Error("Expected a real reconnect path prompt");
 }
 
 async function addShareWorkflow() {
@@ -595,6 +622,10 @@ try {
         if (folderLink) await folderLinkJoin();
         if (fileTree) await fileTreeWorkflow();
         if (addShare) await addShareWorkflow();
+        if (serverPaths) {
+            await call("Page.enable", {}, sessionId);
+            await serverPathsWorkflow();
+        }
         while (Date.now() < deadline) {
             const evaluated = await call("Runtime.evaluate", {
                 expression: "document.body?.innerText ?? ''", returnByValue: true,
