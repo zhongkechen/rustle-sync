@@ -1490,11 +1490,9 @@ impl Session {
             } else {
                 None
             };
-            let cached_reply = response.get("bitlist").is_none()
-                && cached.as_ref().is_some_and(|hint| hint.hash == remote_hash);
-            if compact_enabled && validated.is_none() && !cached_reply {
-                observed = None;
-            }
+            // A digest-only observation is a scheduling hint, not a source of
+            // piece counts. A previously verified full fallback can settle
+            // this exact peer/root/digest while the local selection is idle.
             let same_settled_state = observed.is_some()
                 && checkpoint.as_ref().is_some_and(|state| {
                     state.remote == remote_hash && state.settled.as_deref() == Some(hash)
@@ -1566,7 +1564,12 @@ impl Session {
                 self.close(channel)?;
                 (channel, public, root) = self.open_state(tree.root())?;
                 root_match = root == tree.root();
-                observed = None;
+                // Preserve the independently observed digest only for the
+                // same signed root. The fallback verifies the manifest and
+                // never treats an unvalidated bitlist as piece counts.
+                if !root_match {
+                    observed = None;
+                }
             }
         }
 
@@ -1677,7 +1680,7 @@ impl Session {
             availability_only,
         )?;
         if let Some(observed) = observed.filter(|_| root == local_session.root()) {
-            let settled = if attempted && availability_only {
+            let settled = if attempted && availability_only && self.folder.selective_idle(&local)? {
                 Some(local_session.availability(&self.folder.key)?.0.to_vec())
             } else {
                 None
@@ -3421,6 +3424,17 @@ mod tests {
         omit_bitlist.set(true);
         assert_eq!(round([4; 20], true)?, (1, vec![vec![0; 20]]));
         assert!(!dest.join("live.txt").exists());
+        // The first verified fallback settles only the observed digest for
+        // this peer, even without compact counts. Repeated connections must
+        // not pull the same signed manifest indefinitely.
+        for _ in 0..4 {
+            assert_eq!(round([4; 20], true)?, (0, vec![vec![0; 20]]));
+        }
+        assert!(receiver.peer_bitlist([4; 20], full.root()).is_none());
+        assert_eq!(round([4; 20], false)?, (1, vec![vec![0; 20]]));
+        assert_eq!(round([4; 20], false)?, (0, vec![vec![0; 20]]));
+        assert_eq!(round([4; 20], true)?, (1, vec![vec![0; 20]]));
+        assert_eq!(round([4; 20], true)?, (0, vec![vec![0; 20]]));
         omit_bitlist.set(false);
         assert_eq!(round([2; 20], false)?, (0, vec![remote_hash.clone()]));
         let paused_hash = owner.key.hash(&[full.root(), &[2, 2]].concat());
@@ -3429,8 +3443,13 @@ mod tests {
 
         let id = hex::encode(crate::crypto::sha1(&[b"live.txt"]));
         assert!(receiver.select(&id, true, false)?);
-        assert_eq!(round([2; 20], true)?, (0, vec![remote_hash]));
+        omit_bitlist.set(true);
+        // A newly selected file must invalidate even a settled legacy
+        // checkpoint; a verified fallback must fetch the wanted bytes.
+        assert_eq!(round([4; 20], true)?, (1, vec![vec![0; 20]]));
         assert_eq!(std::fs::read(dest.join("live.txt"))?, contents);
+        omit_bitlist.set(false);
+        assert_eq!(round([2; 20], true)?, (0, vec![remote_hash]));
 
         std::fs::write(source.join("new.txt"), b"new signed manifest")?;
         owner.scan()?;

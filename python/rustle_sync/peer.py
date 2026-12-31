@@ -958,9 +958,9 @@ def reconcile_inner(session):
         avail_match = "true" if remote_hash == availability else "false"
         if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
             observed = remote_hash
-        cached_reply = b"bitlist" not in response and cached and cached[0] == remote_hash
-        if compact_enabled and counts is None and not cached_reply:
-            observed = None
+        # A digest-only observation is a scheduling hint, not piece counts.
+        # A verified full fallback may settle this exact peer/root/digest
+        # while the local selection is idle.
         same_settled_state = observed is not None and observed == previous and settled == availability
         if remote_hash == availability:
             idle_ready = True
@@ -995,7 +995,10 @@ def reconcile_inner(session):
             session.channels.pop(channel, None)
             channel, verifier, root = start_state()
             root_match = root == session.tree.root
-            observed = None
+            # Preserve the observation only for the same signed root.
+            # The full fallback independently verifies the manifest.
+            if not root_match:
+                observed = None
     elif checkpoint_enabled:
         folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
     # Do not allocate concurrent full manifests for an empty-selection
@@ -1133,7 +1136,8 @@ def reconcile_inner(session):
         tunnel.flush_compressed()
         session.channels.pop(channel, None)
     if observed is not None and root == local_session.root:
-        settled = local_session.availability()[0] if attempted and availability_only else None
+        settled = (local_session.availability()[0]
+                   if attempted and availability_only and folder.selective_idle(local_wire) else None)
         folder.remember_availability(peer, root, observed, settled, settled is not None and bool(offers))
     detail = f' inc_err="{inc_err}"' if inc_err is not None else ""
     log.debug(

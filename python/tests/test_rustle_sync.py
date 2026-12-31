@@ -620,6 +620,17 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
                              [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
             self.assertFalse((destination / "live.txt").exists())
+            # Hash-only responses from this peer may settle a verified
+            # fallback, but cannot manufacture or borrow compact counts.
+            for _ in range(4):
+                self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
+                                 [(b"get_have_pieces", bytes(20))])
+            self.assertIsNone(receiver.peer_bitlist(b"R" * 20, full.root))
+            for uploader in (Mock(limit=0), None):
+                self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True, uploader=uploader),
+                                 [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+                self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True, uploader=uploader),
+                                 [(b"get_have_pieces", bytes(20))])
 
             # Changing peer availability without changing the root invalidates
             # the settled checkpoint. The next request carries the new hash.
@@ -633,8 +644,10 @@ class SelectiveReconcileTests(unittest.TestCase):
             # Selection changes demand, even though neither the root nor the
             # peer's availability hash changes. The transfer must still run.
             receiver.configure(replace(receiver.config, selected=("live.txt",)))
-            self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash)])
+            self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
+                             [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
             self.assertEqual((destination / "live.txt").read_bytes(), data)
+            self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash)])
 
             (source / "new.txt").write_bytes(b"new signed manifest")
             owner.scan()
