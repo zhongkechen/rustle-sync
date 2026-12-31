@@ -108,7 +108,7 @@ Open **Manage → Peers** for a standard or advanced share. The list updates whi
 
 Open **Diagnostics** in the Web UI top bar. Filter history by kind or text, mark notifications as read, inspect and acknowledge alerts, or rescan an affected folder. Acknowledging an alert does not fix it; the alert clears after recovery. Resetting session counters does not disconnect shares or clear history.
 
-CPU usage measures the daemon process. Disk occupancy refers to the filesystem containing daemon state, not individual shares. On Linux and macOS the metrics API also provides process disk read/write rates when available. Structured history retains up to 4,096 events for seven days. Export and cleanup apply to this journal, not system logs. It does not record credentials or request bodies, but may include relative file paths, so review it before sharing.
+CPU usage measures the daemon process. Disk occupancy refers to the filesystem containing daemon state, not individual shares. On Linux and macOS the metrics API also provides process disk read/write rates when available. The Windows port has native diagnostic primitives for CPU time, caller-available disk capacity, and process I/O transfer counters (which include cached file reads/writes and network/device traffic, not physical disk traffic alone). These primitives do not yet enable the native Windows daemon. Structured history retains up to 4,096 events for seven days. Export and cleanup apply to this journal, not system logs. It does not record credentials or request bodies, but may include relative file paths, so review it before sharing.
 
 | Operation | Management API (`/api/v2`) |
 | --- | --- |
