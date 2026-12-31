@@ -8,6 +8,11 @@ on:
       - 'rust/platform-tests/bridge/**'
       - 'rust/src/bridge_stream.rs'
       - 'rust/src/udp_listener.rs'
+      - 'rust/src/process_bridge.rs'
+      - 'rust/src/cli/docker.rs'
+      - 'python/rustle_sync/process_bridge.py'
+      - 'python/rustle_sync/protocol.py'
+      - 'python/tests/test_process_bridge.py'
       - 'rust/src/tcp_listener.rs'
       - 'python/rustle_sync/socket_binding.py'
       - 'python/tests/test_socket_binding.py'
@@ -17,6 +22,11 @@ on:
       - 'rust/platform-tests/bridge/**'
       - 'rust/src/bridge_stream.rs'
       - 'rust/src/udp_listener.rs'
+      - 'rust/src/process_bridge.rs'
+      - 'rust/src/cli/docker.rs'
+      - 'python/rustle_sync/process_bridge.py'
+      - 'python/rustle_sync/protocol.py'
+      - 'python/tests/test_process_bridge.py'
       - 'rust/src/tcp_listener.rs'
       - 'python/rustle_sync/socket_binding.py'
       - 'python/tests/test_socket_binding.py'
@@ -47,6 +57,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup run stable-x86_64-pc-windows-msvc cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
           exit $LASTEXITCODE
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Test the production Python process bridge
+        shell: pwsh
+        run: python -m unittest discover -s python/tests -p test_process_bridge.py -v
 
   native-python-bindings:
     name: WinSock Python listeners / ${{ matrix.python }} / Windows x64
