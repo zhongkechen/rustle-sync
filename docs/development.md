@@ -20,7 +20,7 @@ brew install openssl@3
 bash packaging/macos/build-dmg.sh
 ```
 
-The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [Quick Start](../README.md#installation).
+The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [installation guide](installation.md).
 
 Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds under [`packaging/containers/`](../packaging/containers/) copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
@@ -30,6 +30,83 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 | Publishing, writing files, and local filtering | [publish.py](../python/rustle_sync/publish.py), [filesystem.py](../python/rustle_sync/filesystem.py), [ignore.py](../python/rustle_sync/ignore.py) |
 | Daemon, management API, and web interface | [daemon.py](../python/rustle_sync/daemon.py), [http_api.py](../python/rustle_sync/http_api.py), [webui.py](../python/rustle_sync/webui.py) |
 | Local state and indexes | [store.py](../python/rustle_sync/store.py), [index.py](../python/rustle_sync/index.py), [sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
+
+## Windows bootstrap (development only)
+
+Native Windows synchronization is not yet supported. For the first packaging
+step of [#110](https://github.com/zhongkechen/rustle-sync/issues/110), a Windows
+x64 runner builds and installs the Python wheel in a clean environment. With
+PowerShell 7 and Python 3.13 or 3.14 (x64), run from the repository root:
+
+```powershell
+./packaging/windows/test_python_wheel.ps1
+```
+
+The script stages the canonical Web UI assets, SQLite schema and TLS parameters
+from `resources/` even if Git checked out symlinks as regular files. It builds
+a wheel into a disposable directory, installs it outside the checkout and
+verifies the executable's version, help and command discovery, configuration
+inspection, and exact bundled resources. Runtime operations explicitly refuse
+to run before accessing state or starting network listeners. The Windows
+bootstrap workflow does not replace existing Linux/macOS gates or publish a
+release.
+
+The Windows MSVC Rust **inspection bootstrap** uses the same CLI argument
+definitions and startup config validator as the Unix daemon. On Windows x64,
+with PowerShell 7, Python 3.13 and rustup installed, execute:
+
+```powershell
+./packaging/windows/test_rust_cli.ps1
+```
+
+The script stages canonical Rust assets, SQL schema, TLS parameters and test
+vectors; builds and tests with `x86_64-pc-windows-msvc` and locked dependencies;
+checks the archive resource bytes and PE architecture; then runs the actual
+release-mode executable outside the checkout. Help, version and startup
+configuration inspection are available. All runtime operations refuse before
+opening state or keys or binding any listeners. This does not yet link the
+Unix-only OpenSSL/SQLite backend or run peer synchronization on Windows.
+It does not install or publish a release. Windows filesystem and network
+operations, backend dependencies, and full native interoperability remain
+future work tracked by
+[#109](https://github.com/zhongkechen/rustle-sync/issues/109).
+
+### Windows development CLI ZIP (not an installer or release)
+
+The first packaging fixture for [#121](https://github.com/zhongkechen/rustle-sync/issues/121)
+can validate a disposable development-only standalone CLI ZIP using the actual MSVC
+bootstrap executable from the preceding workflow:
+
+```powershell
+./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip
+```
+
+PR CI runs this optional check automatically. It validates the aligned source and
+executable versions, AMD64 PE32+ format, and packages the binary, MPL-2.0 license,
+development notice and machine-readable member digests. It verifies the SHA-256
+sidecar, exact member set and bytes, and runs the extracted executable in a fresh
+directory. For identical input bytes, ZIP output is deterministic, not a promise of
+bit-for-bit reproducible Rust compiler output. The standalone bootstrap does not
+need the dashboard/schema/TLS files: the staged source crate independently checks
+their canonical contents. The temporary archive is deleted at job cleanup; no
+artifact is signed, installed, uploaded to GitHub or published, and no PATH changes.
+
+For local development only, inspect an already built MSVC bootstrap and keep a
+disposable ZIP in a new directory:
+
+```powershell
+python packaging/windows/cli_bootstrap_zip.py ./rustle-sync.exe ./development-output
+```
+
+Optional `--tag vX.Y.Z --ref refs/tags/vX.Y.Z` arguments validate the proposed tag
+against source versions without creating any release. The development artifact is
+always marked as such, and the script refuses actual tag workflows as well as
+runtime-enabled binaries. Its SHA-256 is an integrity check, not proof of a trusted
+publisher. Public release packaging still requires a verified full daemon/CLI,
+tray integration and per-user installer, trusted Authenticode signing and
+timestamping followed by signature and final-checksum verification, then clean
+Windows VM install, sync, upgrade and uninstall tests. WinGet remains separate
+until the first direct-download release behavior is verified.
 
 ## GitHub issue and PR labels
 
@@ -720,7 +797,7 @@ Before a release, verify the proposed event locally without creating a tag or up
 
 ```bash
 python3 packaging/check_release_version.py
-python3 packaging/check_release_version.py --tag v0.6.0 --ref refs/tags/v0.6.0 --prerelease false
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
 python3 -m unittest discover -s e2e/tests -p test_release_version.py
 ```
 
@@ -743,5 +820,7 @@ The default routing mode for ordinary CI is `auto`. For automatic selection, cre
 Use only a disposable or isolated Mac/VM without personal data, persistent credentials, access to sensitive networks or signing keys; public repository workflows may be able to target registered self-hosted runners. The owner/same-repository/event checks in the selector are defense in depth, not an isolation boundary for untrusted workflow changes. GitHub [recommends using self-hosted runners only on private repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners). External fork PRs take the GitHub-hosted route in the checked-in workflow. Install Xcode Command Line Tools, Homebrew with OpenSSL 3, stable Rust and rustfmt, Python 3.13 (`brew install python@3.13`), Node and Chrome or Chromium. The self-hosted E2E job uses Python 3.13 from the runner user's PATH or Homebrew, installing the Homebrew formula if missing. It adds the standard Apple Silicon Homebrew and rustup paths for launchd services and creates a job-local virtual environment. Only GitHub-hosted machines run `actions/setup-python`; do not create or change permissions on `/Users/runner` on your Mac. Ensure the runner user can write its temporary directory and uses disposable test data. Only GitHub-hosted macOS E2E and DMG jobs use the remote Rust cache action. Self-hosted jobs reuse the persistent local Cargo registry and omit remote restore/save to avoid post-job cache timeouts; compilation, tests and artifact validation remain required.
 
 For physical cross-host interoperability, an installed DMG and minimum supported macOS acceptance, use the [manual macOS / Linux checklist](macos-linux-acceptance.md). Same-host CI does not replace those results.
+
+For a repeatable **manual** Windows released-client acceptance matrix (not a passing report), see the [Windows interoperability checklist](windows-released-client-acceptance.md).
 
 [Back to the documentation index](../README.md#more-documentation)
