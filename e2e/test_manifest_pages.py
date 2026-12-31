@@ -27,12 +27,12 @@ def serve_fixture():
         if kind not in (b"get_files", b"get_files_next"):
             return ordinary(self, chan, channel, message, record_size)
         if kind == b"get_files":
-            channel.files = (channel.tree or self.tree).query(message[b"paths"])
-            channel.offset = 0
+            channel.manifest = (channel.tree or self.tree).manifest_cursor(message[b"paths"])
         limit = int(Path("page-size").read_text())
-        page = channel.files[channel.offset:channel.offset + limit]
-        channel.offset += len(page)
-        more = len(channel.files) - channel.offset
+        page = channel.manifest.page(limit) if channel.manifest is not None else []
+        more = channel.manifest.remaining if channel.manifest is not None else 0
+        if not more:
+            channel.manifest = None
         self.tunnel.message(chan, {b"m": b"files", b"files": page, b"more": more})
         with Path("pages-sent").open("a") as handle:
             print(kind.decode(), len(page), more, file=handle)

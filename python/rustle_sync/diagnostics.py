@@ -206,7 +206,27 @@ class Diagnostics:
             self.node.upload.statistics(reset=True)
             self.node.download.statistics(reset=True)
             self.session = {"since": int(time.time()), "completed_tunnels": 0, "completed_outbound_tunnels": 0,
-                            "compressed_tx_raw_bytes": 0, "compressed_tx_wire_bytes": 0}
+                            "compressed_tx_raw_bytes": 0, "compressed_tx_wire_bytes": 0,
+                            "outbound_contacts": dict.fromkeys((
+                                "direct_attempts", "direct_failures", "direct_reconciled",
+                                "direct_skipped", "relay_attempts", "relay_deferrals",
+                                "worker_threads",
+                            ), 0)}
+
+    def count_direct(self, outcome):
+        with self.stats_lock:
+            counters = self.session["outbound_contacts"]
+            if outcome != "skipped":
+                counters["direct_attempts"] += 1
+            counters["direct_" + outcome] += 1
+
+    def count_relay(self, attempted):
+        with self.stats_lock:
+            self.session["outbound_contacts"]["relay_attempts" if attempted else "relay_deferrals"] += 1
+
+    def count_outbound_worker(self):
+        with self.stats_lock:
+            self.session["outbound_contacts"]["worker_threads"] += 1
 
     def tunnel_completed(self, tunnel, *, incoming):
         with self.stats_lock:
@@ -228,7 +248,8 @@ class Diagnostics:
 
     def statistics(self):
         with self.stats_lock:
-            return {**self.session, **self._traffic_statistics()}
+            return {**self.session, "outbound_contacts": self.session["outbound_contacts"].copy(),
+                    **self._traffic_statistics()}
 
     def metrics(self):
         with self.stats_lock:

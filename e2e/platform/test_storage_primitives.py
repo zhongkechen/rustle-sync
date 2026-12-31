@@ -39,6 +39,16 @@ identity = source_module("windows_identity")
 
 
 def child(mode, path, *args):
+    if mode in ("root-observe", "root-verify", "root-hold"):
+        try:
+            with identity.open_root(path, *args) as token:
+                print(token, flush=True)
+                if mode == "root-hold" and not sys.stdin.read(1):
+                    return 2
+            return 0
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 4
     if mode == "observe":
         with open(path, "rb") as file:
             values = identity.observe_file(file)
@@ -448,6 +458,85 @@ class StoragePrimitives(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b"Z" * 1_048_577)
                 self.assertFalse(stage.exists())
                 self.assertEqual(list(parent.iterdir()), [target])
+
+    def test_lossless_root_token_vectors(self):
+        guid = "12345678-ABCD-1234-abcd-0123456789ef"
+        rows = [
+            (guid, 2**64 - 1, (2**127 + 42).to_bytes(16, "little")),
+            (guid.lower(), 2**64 - 1, (2**127 + 42).to_bytes(16, "little")),
+            (guid, 2**64 - 1, (42).to_bytes(16, "little")),
+            (guid, 0, bytes.fromhex("01" * 16)),
+            (guid, 1, bytes(16)),
+            ("00000000-0000-0000-0000-000000000000", 1, bytes.fromhex("01" * 16)),
+            ("12345678-xbcd-1234-abcd-0123456789ef", 1, bytes.fromhex("01" * 16)),
+            ("12345678abcd1234abcd0123456789ef", 1, bytes.fromhex("01" * 16)),
+        ]
+        wire = "".join(f"{g} {v} {i.hex()}\n" for g, v, i in rows)
+        rust = subprocess.run(self.command("rust", "root-token"), input=wire, check=True,
+                              capture_output=True, text=True, timeout=15).stdout.splitlines()
+        py = []
+        for row in rows:
+            try:
+                py.append(identity.root_token(*row))
+            except ValueError:
+                py.append("unknown")
+        self.assertEqual(rust, py)
+        self.assertEqual(py[0], guid.lower() + ":ffffffffffffffff:2a" + "00" * 14 + "80")
+        self.assertEqual(py[0], py[1])
+        self.assertNotEqual(py[0], py[2])
+        self.assertEqual(py[3:], ["unknown"] * 5)
+
+    def test_native_windows_root_restart_rename_and_replacement(self):
+        if os.name != "nt":
+            self.skipTest("native Windows root observations require Windows")
+        original = self.root / "shared"
+        original.mkdir()
+        (original / "sentinel").write_bytes(b"keep this")
+        moved = self.root / "moved"
+        record = self.root / "registered.json"
+
+        def run(language, mode, path, *args, expected=0):
+            result = subprocess.run(self.command(language, mode, path, *args),
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout.strip()
+
+        token = run("python", "root-observe", original)
+        self.assertRegex(token, r"^[0-9a-f-]{36}:[0-9a-f]{16}:[0-9a-f]{32}$")
+        record.write_text(json.dumps(token), encoding="utf-8")
+        for language in ("rust", "python"):
+            saved = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(run(language, "root-verify", original, saved), token)
+            p = subprocess.Popen(self.command(language, "root-hold", original, saved),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            self.addCleanup(self.cleanup, p)
+            received = queue.Queue()
+            threading.Thread(target=lambda: received.put(p.stdout.readline().strip()),
+                             daemon=True).start()
+            self.assertEqual(received.get(timeout=15), token)
+            with self.assertRaises(OSError):
+                original.rename(moved)
+            p.stdin.write("x")
+            p.stdin.flush()
+            self.assertEqual(p.wait(timeout=15), 0)
+        original.rename(moved)
+        original.mkdir()
+        junction = self.root / "junction"
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junction), str(moved)],
+                       check=True, capture_output=True, text=True, timeout=15)
+        try:
+            for language in ("rust", "python"):
+                self.assertEqual(run(language, "root-verify", moved, token), token)
+                self.assertNotEqual(run(language, "root-observe", original), token)
+                for invalid in (original, junction, self.root / "missing", moved / "sentinel"):
+                    run(language, "root-verify", invalid, token, expected=4)
+                run(language, "root-verify", moved, "", expected=4)
+            self.assertEqual((moved / "sentinel").read_bytes(), b"keep this")
+            self.assertEqual(list(original.iterdir()), [])
+            self.assertEqual(json.loads(record.read_text(encoding="utf-8")), token)
+        finally:
+            junction.rmdir()
 
     def test_native_windows_file_id_and_change_time(self):
         if os.name != "nt":

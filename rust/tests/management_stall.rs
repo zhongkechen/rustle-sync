@@ -4,19 +4,58 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const AUTH: &str = "Basic YWRtaW46Zml4dHVyZS1wYXNzd29yZA==";
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+// Ask the daemon to bind its listeners itself. Releasing a test-selected
+// ephemeral port before spawn allows another daemon to take it.
+fn announced_http_port(log: &str) -> Option<u16> {
+    let (peer, http) = log.split_inclusive('\n').find_map(|line| {
+        line.strip_suffix('\n')?
+            .strip_prefix("Rustle Sync listening for peers at ")
+            .and_then(|line| line.split_once(" and management requests at "))
+    })?;
+    let peer: SocketAddr = peer.parse().ok()?;
+    let http: SocketAddr = http.parse().ok()?;
+    if peer.ip() != Ipv4Addr::LOCALHOST
+        || http.ip() != Ipv4Addr::LOCALHOST
+        || peer.port() == 0
+        || http.port() == 0
+        || peer.port() == http.port()
+    {
+        return None;
+    }
+    Some(http.port())
+}
+
+#[test]
+fn announced_http_port_requires_distinct_bound_ipv4_loopback_endpoints() {
+    let line = |peer, http| {
+        format!("Rustle Sync listening for peers at {peer} and management requests at {http}\n")
+    };
+    assert_eq!(
+        announced_http_port(&line("127.0.0.1:34567", "127.0.0.1:34568")),
+        Some(34568)
+    );
+    for (peer, http) in [
+        ("127.0.0.1:34567", "127.0.0.1:34567"),
+        ("127.0.0.1:0", "127.0.0.1:34568"),
+        ("127.0.0.1:34567", "127.0.0.1:0"),
+        ("0.0.0.0:34567", "127.0.0.1:34568"),
+        ("127.0.0.1:34567", "[::1]:34568"),
+        ("127.0.0.1:34567", "127.0.0.1:"),
+    ] {
+        assert_eq!(announced_http_port(&line(peer, http)), None);
+    }
+    assert_eq!(announced_http_port("not ready"), None);
+    assert_eq!(
+        announced_http_port(line("127.0.0.1:34567", "127.0.0.1:34568").trim_end()),
+        None
+    );
 }
 
 struct Daemon {
@@ -28,8 +67,6 @@ struct Daemon {
 impl Daemon {
     fn start() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let http_port = free_port();
-        let peer_port = free_port();
         let config = root.path().join("config.json");
         fs::write(
             &config,
@@ -39,6 +76,7 @@ impl Daemon {
             ),
         )
         .unwrap();
+        let log = root.path().join("startup.log");
         let child = Command::new(env!("CARGO_BIN_EXE_rustle-sync"))
             .args([
                 "serve",
@@ -47,34 +85,45 @@ impl Daemon {
                 "--storage",
                 root.path().join("state").to_str().unwrap(),
                 "--listen",
-                &format!("127.0.0.1:{peer_port}"),
+                "127.0.0.1:0",
                 "--http",
-                &format!("127.0.0.1:{http_port}"),
+                "127.0.0.1:0",
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let daemon = Self {
+        // Own the child before checking readiness, including early exits.
+        let mut daemon = Self {
             child,
-            http_port,
+            http_port: 0,
             _root: root,
         };
-        daemon.wait_ready();
+        daemon.wait_ready(&log);
         daemon
     }
 
-    fn wait_ready(&self) {
+    fn wait_ready(&mut self, log: &std::path::Path) {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
-            if http_exchange(self.http_port, "GET", "/api/v2/client", "", "")
-                .is_ok_and(|response| response.starts_with("HTTP/1.1 200"))
-            {
-                return;
+            let startup = fs::read_to_string(log).unwrap();
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("daemon exited before management readiness ({status}): {startup}");
+            }
+            if let Some(port) = announced_http_port(&startup) {
+                self.http_port = port;
+                if http_exchange(self.http_port, "GET", "/api/v2/client", "", "")
+                    .is_ok_and(|response| response.starts_with("HTTP/1.1 200"))
+                {
+                    return;
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
-        panic!("management listener did not become ready");
+        panic!(
+            "management listener did not become ready: {}",
+            fs::read_to_string(log).unwrap()
+        );
     }
 
     fn terminate(&mut self) {

@@ -40,7 +40,7 @@ from .protocol import (
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
 from .socket_wait import wait_readable
-from .tree import Tree, is_sync_path, newer
+from .tree import ManifestCursor, Tree, is_sync_path, newer
 
 log = logging.getLogger(__name__)
 
@@ -115,8 +115,7 @@ class Channel:
     tree: Tree | None = None
     seen_identity: bool = False
     same_root: bool = False
-    files: list = field(default_factory=list)
-    offset: int = 0
+    manifest: ManifestCursor | None = None
     upload: V2Upload | None = None
     sent_v3: bool = False
     path: tuple = ()
@@ -228,6 +227,9 @@ class PeerSession:
         self.refresh_tree()
         self.channels = {}
         self.served = set()
+        # A validated folder cache is useful data, not proof a fresh
+        # authenticated tunnel has exchanged the peer's summary.
+        self.seen_remote_availability = None
         self.offers = PendingOffers()
         self.tunnel.on_unmatched = self.frame
         self.tunnel.extra_buffered = self.buffered_bytes
@@ -438,8 +440,7 @@ class PeerSession:
             # between get_root and the queries for this particular snapshot.
             channel.tree = self.tree
             channel.same_root = message.get(b"hash") == channel.tree.root
-            channel.files = []
-            channel.offset = 0
+            channel.manifest = None
             root = {b"m": b"root", b"hash": channel.tree.root, b"time": now,
                     b"your_time": message.get(b"time", 0), b"extra": {}}
             if self.advanced is not None:
@@ -497,11 +498,12 @@ class PeerSession:
                 if (not isinstance(paths, list) or len(paths) > MAX_QUERY_PATHS
                         or any(not isinstance(path, bytes) for path in paths)):
                     raise ValueError("Invalid manifest query")
-                channel.files = (channel.tree or self.tree).query(paths)
-                channel.offset = 0
-            page = channel.files[channel.offset:channel.offset + FILE_PAGE]
-            channel.offset += len(page)
-            send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
+                channel.manifest = (channel.tree or self.tree).manifest_cursor(paths)
+            page = channel.manifest.page(FILE_PAGE) if channel.manifest is not None else []
+            remaining = channel.manifest.remaining if channel.manifest is not None else 0
+            if not remaining:
+                channel.manifest = None
+            send(channel_id, {b"m": b"files", b"files": page, b"more": remaining})
             self.mark_last_sync()
         elif kind == b"get_have_pieces":
             if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):
@@ -511,8 +513,8 @@ class PeerSession:
             reverse = previous
             if (channel.seen_identity and channel.same_root and channel.tree is not None
                     and isinstance(self.folder.key, StandardKey) and self.folder.key.kind in ("A", "B")):
-                cached = self.folder.peer_bitlist(self.tunnel.remote_peer, channel.tree.root)
-                reverse = cached[0] if cached else bytes(self.folder.key.digest_size)
+                seen = self.seen_remote_availability
+                reverse = seen[1] if seen and seen[0] == channel.tree.root else bytes(self.folder.key.digest_size)
             response = {b"m": b"have_pieces", b"hash": availability, b"prev_hash": reverse}
             if bits and availability != message.get(b"prev_hash"):
                 response[b"bitlist"] = bits
@@ -534,6 +536,7 @@ class PeerSession:
                 except (ValueError, KeyError, TypeError):
                     pass
                 else:
+                    self.seen_remote_availability = (channel.tree.root, message[b"hash"])
                     self.folder.remember_peer_bitlist(self.tunnel.remote_peer, channel.tree.root,
                                                       message[b"hash"], bits)
             return
@@ -819,6 +822,12 @@ def reconcile_same_root(session, channel, verifier, root, remote_hash, counts, p
     """Reuse verified local signed metadata; transmit only availability and real offers."""
     folder, tunnel = session.folder, session.tunnel
     tree = session.wire_tree
+    # Retire the availability stream before transfers or offers.
+    tunnel.mux(4, channel)
+    tunnel.flush_compressed()
+    session.channels.pop(channel, None)
+    if len(counts) != len(tree.entries):
+        raise ValueError("Availability count length changed")
     if not folder.selective_idle(tree):
         # Real demand still goes through the existing installation and
         # conflict checks, keeping its complete remote-live context.
@@ -828,9 +837,7 @@ def reconcile_same_root(session, channel, verifier, root, remote_hash, counts, p
     session.apply_offers()
     session.refresh_tree()
     local = session.wire_tree
-    if local.root != root:
-        tunnel.mux(4, channel)
-        session.channels.pop(channel, None)
+    if local.root != root or sorted(local.entries) != sorted(tree.entries):
         return False
     session.served.clear()
     offers = []
@@ -845,24 +852,25 @@ def reconcile_same_root(session, channel, verifier, root, remote_hash, counts, p
     offers.sort(key=apply_order)
     deadline = time.monotonic() + OPERATION_TIMEOUT
     attempted = True
+    channel = None
     for start in range(0, len(offers), 128):
-        if start:
+        if channel is not None:
             tunnel.mux(4, channel)
             session.channels.pop(channel, None)
-            if time.monotonic() >= deadline:
-                attempted = False
-                channel = None
-                break
-            channel, _, advertised_root = open_state(
-                tunnel, public, folder.key.password, root,
-                share_public=folder.public, verify_public=folder.key.verify_public,
-                name=session.name, max_time_diff=session.max_time_diff,
-                on_identity=session.remember_identity,
-            )
-            session.channels[channel] = Channel(kind="state")
-            if advertised_root != root:
-                attempted = False
-                break
+            channel = None
+        if time.monotonic() >= deadline:
+            attempted = False
+            break
+        channel, _, advertised_root = open_state(
+            tunnel, public, folder.key.password, root,
+            share_public=folder.public, verify_public=folder.key.verify_public,
+            name=session.name, max_time_diff=session.max_time_diff,
+            on_identity=session.remember_identity,
+        )
+        session.channels[channel] = Channel(kind="state")
+        if advertised_root != root:
+            attempted = False
+            break
         page = offers[start:start + 128]
         tunnel.message(channel, {b"m": b"files", b"files": page})
         if not serve_offered(session, pending.intersection(
@@ -874,9 +882,13 @@ def reconcile_same_root(session, channel, verifier, root, remote_hash, counts, p
         tunnel.mux(4, channel)
         tunnel.flush_compressed()
         session.channels.pop(channel, None)
-    settled = local.availability()[0] if attempted else None
-    folder.remember_availability(tunnel.remote_peer, root, remote_hash, settled,
-                                 settled is not None and bool(offers))
+    if folder.config.selective:
+        session.refresh_tree()
+        current = session.wire_tree
+        settled = (current.availability()[0] if attempted and current.root == root
+                   and folder.selective_idle(current) else None)
+        folder.remember_availability(tunnel.remote_peer, root, remote_hash, settled,
+                                     settled is not None and bool(offers))
     log.debug("Peer reconcile: root_match=true avail_match=false mode=availability fetched=0 offers=%d attempted=%s",
               len(offers), attempted)
     return False
@@ -923,8 +935,8 @@ def reconcile_inner(session):
         availability, local_bits = session.tree.availability()
         previous, settled, advertised = (folder.availability_checkpoint(peer, root) if checkpoint_enabled
                                          else (availability, None, False))
-        compact_enabled = checkpoint_enabled and folder.key.kind == "B"
         plain_standard = isinstance(folder.key, StandardKey) and folder.key.kind in ("A", "B")
+        compact_enabled = plain_standard
         cached = folder.peer_bitlist(peer, root) if plain_standard else None
         known = cached[0] if cached else bytes(digest_size) if compact_enabled else previous or bytes(digest_size)
         tunnel.message(channel, {b"m": b"get_have_pieces", b"prev_hash": known})
@@ -941,10 +953,14 @@ def reconcile_inner(session):
             except (ValueError, TypeError, KeyError):
                 pass
             else:
+                session.seen_remote_availability = (root, remote_hash)
                 folder.remember_peer_bitlist(peer, root, remote_hash, bits)
         avail_match = "true" if remote_hash == availability else "false"
         if checkpoint_enabled and isinstance(remote_hash, bytes) and len(remote_hash) == folder.key.digest_size:
             observed = remote_hash
+        cached_reply = b"bitlist" not in response and cached and cached[0] == remote_hash
+        if compact_enabled and counts is None and not cached_reply:
+            observed = None
         same_settled_state = observed is not None and observed == previous and settled == availability
         if remote_hash == availability:
             idle_ready = True
@@ -972,6 +988,14 @@ def reconcile_inner(session):
                 counts = same_root_counts(session.tree, cached[1])
             if counts is not None:
                 return reconcile_same_root(session, channel, verifier, root, remote_hash, counts, public)
+            # An unusable summary may require compatibility fallback, but
+            # never request metadata on the finished availability stream.
+            tunnel.mux(4, channel)
+            tunnel.flush_compressed()
+            session.channels.pop(channel, None)
+            channel, verifier, root = start_state()
+            root_match = root == session.tree.root
+            observed = None
     elif checkpoint_enabled:
         folder.availability_checkpoint(peer, root)  # Discard a hint for a different manifest.
     # Do not allocate concurrent full manifests for an empty-selection

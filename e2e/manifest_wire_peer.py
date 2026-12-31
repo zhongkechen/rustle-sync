@@ -145,6 +145,7 @@ def directory_queries(self, port, read_key, dirs, counts, expected):
         # Complete two manifest cursors without losing empty directories
         # or duplicating entries at the 1,000-path boundary.
         fetched = set()
+        encoded_manifest = {}
         for batch in (paths[:1000], paths[1000:]):
             tunnel.message(channel, {b"m": b"get_files", b"paths": batch})
             remaining = sum(1 + counts.get(path[1:-1].decode(), 0) for path in batch)
@@ -156,11 +157,49 @@ def directory_queries(self, port, read_key, dirs, counts, expected):
                 self.assertEqual(len(page[b"files"]), len(entries))
                 self.assertFalse(entries & fetched)
                 fetched.update(entries)
+                for entry in page[b"files"]:
+                    path = tuple(entry[b"main"][b"path"])
+                    encoded_manifest[path] = encode(entry)
                 remaining -= len(entries)
                 self.assertEqual(page[b"more"], remaining)
                 if remaining:
                     tunnel.message(channel, {b"m": b"get_files_next"})
         self.assertEqual(fetched, expected)
+        # Prefix unions keep component boundaries, deduplicate ancestors and
+        # repeated queries, and preserve exactly the signed bytes and order.
+        # Include a 300-file subtree so this exercises continuation too.
+        for requested in (
+            [paths[1] + b"file-0001", paths[1], paths[1], paths[0], b"/dir-000/"],
+            [paths[1], b"//", paths[0]],
+        ):
+            prefixes = [tuple(part for part in raw.split(b"/") if part) for raw in requested]
+            expected_rows = [(path, entry) for path, entry in sorted(encoded_manifest.items())
+                             if any(path[:len(prefix)] == prefix for prefix in prefixes)]
+            remaining = len(expected_rows)
+            returned = []
+            tunnel.message(channel, {b"m": b"get_files", b"paths": requested})
+            while True:
+                page = tunnel.expect(channel, b"files")
+                self.assertEqual(len(page[b"files"]), min(256, remaining))
+                for entry in page[b"files"]:
+                    returned.append((tuple(entry[b"main"][b"path"]), encode(entry)))
+                remaining -= len(page[b"files"])
+                self.assertEqual(page[b"more"], remaining)
+                if not remaining:
+                    break
+                tunnel.message(channel, {b"m": b"get_files_next"})
+            self.assertEqual(returned, expected_rows)
+
+        # New root publication on this channel invalidates the old cursor.
+        # The interleaved-state test separately covers a different channel.
+        tunnel.message(channel, {b"m": b"get_files", b"paths": [b"/"]})
+        self.assertGreater(tunnel.expect(channel, b"files")[b"more"], 0)
+        tunnel.message(channel, {b"m": b"get_root", b"time": int(time.time())})
+        tunnel.expect(channel, b"root")
+        tunnel.message(channel, {b"m": b"get_files_next"})
+        exhausted = tunnel.expect(channel, b"files")
+        self.assertEqual((exhausted[b"files"], exhausted[b"more"]), ([], 0))
+
         tunnel.message(channel, {b"m": b"get_files", b"paths": []})
         empty = tunnel.expect(channel, b"files")
         self.assertEqual((empty[b"files"], empty[b"more"]), ([], 0))

@@ -260,6 +260,18 @@ class DaemonTests(unittest.TestCase):
         self.eventually(lambda: renamed not in indexed())
         self.assertEqual(folder.records[(b"moved", b"nested", b"renamed")].entry[b"main"][b"state"], 2)
 
+    def test_periodic_scans_continue_without_notifications(self):
+        node, _ = self.start_node("state", folder_rescan_interval=0.5,
+                                  enable_file_system_notifications=False)
+        self.assertIsNone(node.watcher)
+        root = self.root / "share"
+        root.mkdir()
+        folder = node.add_folder(str(root), StandardKey.generate(version=2), searchlan=False)
+        self.eventually(lambda: folder.present is not None)
+        (root / "later").write_bytes(b"periodic scan")
+        self.eventually(lambda: (b"later",) in folder.tree().entries)
+        self.assertEqual((root / "later").read_bytes(), b"periodic scan")
+
     def test_fsevents_matcher_filters_visible_and_rule_files(self):
         roots = {"f1": b"/private/tmp/share"}
         self.assertEqual(_match_fsevents([(b"/private/tmp/share/hello.txt", 0)], roots), {"f1"})
