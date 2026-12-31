@@ -201,6 +201,8 @@ class Folder:
         self.peer_names = {}
         self.retired_peers = {}
         self._peer_availability = {}
+        self._peer_bitlists = {}
+        self._metadata_import_roots = set()
         self._peer_reconciled = {}
         self._active_peer_sessions = {}
         self.sync_revision = 0
@@ -271,6 +273,41 @@ class Folder:
         # identity is available. Never treat it as successful evidence.
         peer = getattr(error, "reconcile_peer_id", candidate)
         return self.alternate_healthy_peer(peer)
+
+    def metadata_only_reader(self):
+        with self.lock:
+            return (isinstance(self.key, StandardKey) and self.key.kind == "B"
+                    and self.config.selective and not self.config.selected)
+
+    def try_metadata_import(self, root):
+        with self.lock:
+            if root in self._metadata_import_roots:
+                return False
+            self._metadata_import_roots.add(root)
+            return True
+
+    def finish_metadata_import(self, root):
+        with self.lock:
+            self._metadata_import_roots.remove(root)
+
+    def peer_bitlist(self, peer, root):
+        with self.lock:
+            cached = self._peer_bitlists.get(peer)
+            if cached is not None and cached[0] == root:
+                return cached[1:]
+            self._peer_bitlists.pop(peer, None)
+            return None
+
+    def remember_peer_bitlist(self, peer, root, digest, bits):
+        # Only digest-checked, fully decoded summaries enter this cache.
+        # Bound to 64 * 128 KiB per folder; never retain a remote tree.
+        with self.lock:
+            self._peer_bitlists.pop(peer, None)
+            if len(bits) > 128 * 1024:
+                return
+            if len(self._peer_bitlists) == 64:
+                del self._peer_bitlists[next(iter(self._peer_bitlists))]
+            self._peer_bitlists[peer] = (root, digest, bits)
 
     def availability_checkpoint(self, peer, root):
         with self.lock:
