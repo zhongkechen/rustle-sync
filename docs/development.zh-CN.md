@@ -148,7 +148,7 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 python -m unittest discover -s python/tests -p test_socket_binding.py -v
 ```
 
-[Windows 传输桥接检查](../.github/workflows/windows-bridge.yml)运行这些单元测试，
+[Windows 传输桥接检查](../.github/workflows/windows-ci.yml)运行这些单元测试，
 覆盖独占绑定、拒绝错误连接、建立连接的截止时间、非阻塞读取、大数据传输和半关闭。
 UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数据报进行双向通信，通过克隆的句柄
 核对源端口不变，并测试显式地址族绑定；没有其他监听器作为回退，也不跳过任一地址族。

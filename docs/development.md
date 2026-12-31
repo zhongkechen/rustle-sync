@@ -178,7 +178,7 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 python -m unittest discover -s python/tests -p test_socket_binding.py -v
 ```
 
-The [Windows transport bridge check](../.github/workflows/windows-bridge.yml)
+The [Windows transport bridge check](../.github/workflows/windows-ci.yml)
 runs these unit tests, including exclusive binding, wrong-connector rejection,
 deadline, nonblocking reads, large transfer and half-close. The UDP tests use
 real IPv4 and IPv6 loopback datagrams in both directions on a single wildcard
