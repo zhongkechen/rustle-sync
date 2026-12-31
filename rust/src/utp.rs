@@ -11,7 +11,8 @@ use anyhow::{ensure, Result};
 
 use crate::bridge_stream::{self, BridgeStream};
 use crate::crypto::random;
-pub(crate) use crate::udp_listener::{bind_udp, wire_target};
+use crate::udp_listener::bind_udp;
+pub(crate) use crate::udp_listener::wire_target;
 
 const DATA: u8 = 0;
 const FIN: u8 = 1;
@@ -131,7 +132,17 @@ pub(crate) struct Endpoint {
 
 impl Endpoint {
     pub(crate) fn bind(address: SocketAddr) -> Result<Arc<Self>> {
-        let socket = bind_udp(address)?;
+        Self::from_socket(bind_udp(address)?)
+    }
+
+    pub(crate) fn bind_with_policy(address: SocketAddr, dual_wildcard: bool) -> Result<Arc<Self>> {
+        Self::from_socket(crate::udp_listener::bind_udp_with_policy(
+            address,
+            dual_wildcard,
+        )?)
+    }
+
+    fn from_socket(socket: UdpSocket) -> Result<Arc<Self>> {
         let local = socket.local_addr()?;
         Ok(Arc::new(Self {
             socket,

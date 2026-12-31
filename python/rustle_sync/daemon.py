@@ -68,6 +68,7 @@ from .relay import RelayPool
 from .schedule import rate, schedule_rules
 from .share_links import encode_folder_link, normalize_link_url
 from .store import FolderConfig, FileRecord, Store
+from .socket_binding import bind_tcp_server, bind_peer_udp, dht_uses_peer_socket
 from .tracker import (
     DEFAULT_CONFIG_REFRESH, DEFAULT_REFRESH_INTERVAL, TrackerClient,
     format_host_port, normalize_endpoints, parse_host_port, serialize_endpoints,
@@ -224,18 +225,16 @@ class PeerServer(socketserver.ThreadingTCPServer):
     daemon_threads = False
     allow_reuse_address = True
 
-    def __init__(self, address, node):
+    def __init__(self, address, node, *, dual_wildcard=True):
         self.node = node
+        self.dual_wildcard = dual_wildcard
         self._incoming = BoundedSemaphore(64)
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, PeerHandler)
 
     def server_bind(self):
-        if self.address_family == socket.AF_INET6 and self.server_address[0] in ("::", ""):
-            with suppress(OSError):
-                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
+        bind_tcp_server(self, dual_wildcard=self.dual_wildcard)
 
     def process_request(self, request, address):
         if self._incoming.acquire(blocking=False):
@@ -533,39 +532,39 @@ class Node:
             self._publish_local_master_records()
         listen_host = config.get("listening_address", "0.0.0.0")
         listen_port = int(config.get("listening_port", 0))
-        if listen_host == "0.0.0.0" and config.get("enable_ipv6", True) and socket.has_ipv6:
+        enable_ipv6 = config.get("enable_ipv6", True)
+        dual_wildcard = enable_ipv6 if os.name == "nt" else True
+        if listen_host == "0.0.0.0" and enable_ipv6 and socket.has_ipv6:
             try:
                 self.peer_server = PeerServer(("::", listen_port), self)
             except OSError:
                 self.peer_server = PeerServer((listen_host, listen_port), self)
         else:
-            self.peer_server = PeerServer((listen_host, listen_port), self)
+            self.peer_server = PeerServer((listen_host, listen_port), self, dual_wildcard=dual_wildcard)
         self.peer_port = self.peer_server.server_address[1]
         self.advertised_port = self.external_port or self.peer_port
         if self.enable_utp:
             utp_host = self.peer_server.server_address[0]
             try:
-                self.utp = UtpEndpoint(
+                self.utp = bind_peer_udp(
                     (utp_host, self.peer_port),
-                    on_incoming=self.handle_utp_peer,
-                    enable_ipv6=self.peer_server.address_family == socket.AF_INET6,
-                    udp_socket=utp_socket,
-                )
-            except OSError:
-                try:
-                    self.utp = UtpEndpoint(
-                        (utp_host, 0),
+                    lambda address: UtpEndpoint(
+                        address,
                         on_incoming=self.handle_utp_peer,
                         enable_ipv6=self.peer_server.address_family == socket.AF_INET6,
+                        dual_wildcard=dual_wildcard,
                         udp_socket=utp_socket,
-                    )
-                except OSError as exc:
-                    log.warning("uTP UDP listener unavailable: %s", exc)
+                    ),
+                )
+            except OSError as exc:
+                log.warning("uTP UDP listener unavailable: %s", exc)
             if self.utp is not None:
                 self.udp_port = self.utp.port
         if self.enable_dht:
             saved_dht_nodes = store.setting("dht_nodes", [])
-            shared_udp = self.utp is not None and self._configured_dht_port in (None, self.udp_port)
+            shared_udp = dht_uses_peer_socket(
+                self.udp_port if self.utp is not None else None, self._configured_dht_port,
+            )
             dht_kwargs = dict(
                 node_id=self.dht_node_id,
                 bootstrap_nodes=self._dht_bootstrap_nodes,
@@ -585,7 +584,7 @@ class Node:
                 dht_host = self.peer_server.server_address[0]
                 dht_bind_port = 0 if self._configured_dht_port is None else self._configured_dht_port
                 try:
-                    self.dht = DhtNode(bind_address=(dht_host, dht_bind_port), **dht_kwargs)
+                    self.dht = DhtNode(bind_address=(dht_host, dht_bind_port), dual_wildcard=dual_wildcard, **dht_kwargs)
                 except OSError as exc:
                     log.warning("DHT UDP listener unavailable: %s", exc)
             if self.dht is not None:

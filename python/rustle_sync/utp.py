@@ -13,6 +13,8 @@ import struct
 from threading import Event, RLock, Thread
 import time
 
+from .socket_binding import open_udp_socket
+
 
 log = logging.getLogger(__name__)
 
@@ -287,6 +289,7 @@ class UtpEndpoint:
         on_datagram=None,
         enable_ipv6: bool = True,
         udp_socket=None,
+        dual_wildcard: bool = True,
     ):
         self.on_incoming = on_incoming
         self.on_datagram = on_datagram
@@ -303,7 +306,14 @@ class UtpEndpoint:
             self._sock = udp_socket
             self._is_ipv6 = self._sock.family == socket.AF_INET6
         else:
-            self._sock, self._is_ipv6 = self._open_udp_socket(bind_address, enable_ipv6=enable_ipv6)
+            try:
+                self._sock, self._is_ipv6 = self._open_udp_socket(
+                    bind_address, enable_ipv6=enable_ipv6, dual_wildcard=dual_wildcard,
+                )
+            except BaseException:
+                self._wake_r.close()
+                self._wake_w.close()
+                raise
         self._sock.setblocking(False)
         self.bind_host = self._sock.getsockname()[0]
         self.port = int(self._sock.getsockname()[1])
@@ -312,27 +322,21 @@ class UtpEndpoint:
         self._thread.start()
 
     @staticmethod
-    def _open_udp_socket(bind_address: tuple[str, int], *, enable_ipv6: bool) -> tuple[socket.socket, bool]:
+    def _open_udp_socket(bind_address: tuple[str, int], *, enable_ipv6: bool,
+                         dual_wildcard: bool = True) -> tuple[socket.socket, bool]:
         host, port = bind_address
         want_v6 = (":" in host) or (host == "0.0.0.0" and enable_ipv6 and socket.has_ipv6)
         if want_v6:
             try:
-                sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                if host in ("0.0.0.0", "::", ""):
-                    with suppress(OSError):
-                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-                    sock.bind(("::", port))
-                else:
-                    sock.bind((host, port))
+                sock = open_udp_socket(
+                    ("::" if host in ("0.0.0.0", "::", "") else host, port),
+                    socket.AF_INET6, reuse_address=True, dual_wildcard=dual_wildcard,
+                )
                 return sock, True
             except OSError:
                 if ":" in host:
                     raise
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
-        return sock, False
+        return open_udp_socket((host, port), socket.AF_INET, reuse_address=True), False
 
     def _wake(self) -> None:
         with suppress(OSError):

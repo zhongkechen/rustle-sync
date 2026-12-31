@@ -7,3 +7,7 @@ mod bridge_stream;
 #[cfg(test)]
 #[path = "../../src/udp_listener.rs"]
 mod udp_listener;
+
+#[cfg(test)]
+#[path = "../../src/tcp_listener.rs"]
+mod tcp_listener;

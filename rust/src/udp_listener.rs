@@ -17,9 +17,17 @@ pub(crate) fn wire_target(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
 }
 
 pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    bind_udp_with_policy(address, true)
+}
+
+pub(crate) fn bind_udp_with_policy(
+    address: SocketAddr,
+    dual_wildcard: bool,
+) -> io::Result<UdpSocket> {
     #[cfg(unix)]
     {
         use rustix::net::{self, sockopt, AddressFamily, SocketType};
+        let _ = dual_wildcard;
         // Preserve the existing Unix binding behavior, including FD_CLOEXEC
         // and the attempt to clear IPV6_V6ONLY before binding the wildcard.
         if let SocketAddr::V6(v6) = address {
@@ -47,15 +55,35 @@ pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
         // WinSock otherwise lets a competing SO_REUSEADDR socket divert
         // datagrams sent to an already-bound peer port.
         socket.set_exclusive_address(true)?;
-        if matches!(address, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
+        if let SocketAddr::V6(v6) = address {
             // Windows defaults to IPv6-only. Enable both address families
             // before bind; propagate failure instead of accepting a
             // silently IPv6-only socket or switching to a different port.
-            socket.set_only_v6(false)?;
+            socket.set_only_v6(!(v6.ip().is_unspecified() && dual_wildcard))?;
         }
         socket.bind(&address.into())?;
         Ok(socket.into())
     }
+}
+
+/// uTP first requests the actual TCP listener port, not the configured
+/// (possibly zero) port. If an independent UDP owner already occupies it,
+/// fall back to a new port without changing the chosen address family.
+pub(crate) fn bind_peer_udp<T, E>(
+    peer: SocketAddr,
+    mut bind: impl FnMut(SocketAddr) -> Result<T, E>,
+) -> Result<T, E> {
+    bind(peer).or_else(|_| {
+        let mut fallback = peer;
+        fallback.set_port(0); // preserve a configured IPv6 scope ID as well
+        bind(fallback)
+    })
+}
+
+/// Omission shares the real uTP socket. Explicit zero requests a separate
+/// automatically assigned socket, while an explicit actual uTP port shares.
+pub(crate) fn dht_uses_peer_socket(utp_port: Option<u16>, configured: Option<u16>) -> bool {
+    utp_port.is_some_and(|port| configured.is_none() || configured == Some(port))
 }
 
 #[cfg(test)]
@@ -157,6 +185,82 @@ mod tests {
             wire_target(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), remote4),
             remote4
         );
+        Ok(())
+    }
+
+    #[test]
+    fn peer_udp_fallback_and_dht_plan_use_the_actual_ports() -> io::Result<()> {
+        use crate::tcp_listener::bind_tcp;
+        for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+            // Same numeric TCP/UDP port can be owned concurrently. Hold a
+            // real UDP blocker so fallback is necessary, not simulated.
+            let blocker = bind_udp(SocketAddr::new(ip, 0))?;
+            let tcp = bind_tcp(blocker.local_addr()?, false)?;
+            let peer = tcp.local_addr()?;
+            assert_eq!(peer, blocker.local_addr()?);
+            let utp = bind_peer_udp(peer, bind_udp)?;
+            let actual = utp.local_addr()?;
+            assert_eq!(actual.ip(), peer.ip());
+            assert_ne!(actual.port(), peer.port());
+            assert_ne!(actual.port(), 0);
+
+            assert!(dht_uses_peer_socket(Some(actual.port()), None));
+            assert!(dht_uses_peer_socket(
+                Some(actual.port()),
+                Some(actual.port())
+            ));
+            assert!(!dht_uses_peer_socket(
+                Some(actual.port()),
+                Some(peer.port())
+            ));
+            assert!(!dht_uses_peer_socket(Some(actual.port()), Some(0)));
+            assert!(!dht_uses_peer_socket(None, None));
+            let shared = utp.try_clone()?;
+            assert_eq!(shared.local_addr()?, actual);
+            let dedicated = bind_udp(SocketAddr::new(ip, 0))?;
+            assert_ne!(dedicated.local_addr()?.port(), actual.port());
+            assert!(
+                bind_udp(peer).is_err(),
+                "dedicated explicit DHT port must not steal the blocker"
+            );
+
+            let sender = bind_udp(SocketAddr::new(ip, 0))?;
+            bounded(&sender)?;
+            bounded(&shared)?;
+            sender.send_to(b"fallback-port", actual)?;
+            let mut data = [0; 32];
+            let (size, source) = shared.recv_from(&mut data)?;
+            assert_eq!(&data[..size], b"fallback-port");
+            assert_eq!(source, sender.local_addr()?);
+
+            drop(blocker);
+            // Release/rebind the original UDP port without disturbing TCP.
+            let preferred = bind_peer_udp(peer, bind_udp)?;
+            assert_eq!(preferred.local_addr()?, peer);
+            assert_eq!(tcp.local_addr()?, peer);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v6_only_udp_wildcard_does_not_claim_ipv4_port() -> io::Result<()> {
+        let v6 = bind_udp_with_policy(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), false)?;
+        let port = v6.local_addr()?.port();
+        let v4 = bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+        bounded(&v6)?;
+        bounded(&v4)?;
+        let source_v6 = bind_udp(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))?;
+        let source_v4 = bind_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        source_v4.send_to(b"ipv4", (Ipv4Addr::LOCALHOST, port))?;
+        source_v6.send_to(b"ipv6", (Ipv6Addr::LOCALHOST, port))?;
+        let mut buffer = [0; 8];
+        let (size, remote) = v4.recv_from(&mut buffer)?;
+        assert_eq!(&buffer[..size], b"ipv4");
+        assert_eq!(remote, source_v4.local_addr()?);
+        let (size, remote) = v6.recv_from(&mut buffer)?;
+        assert_eq!(&buffer[..size], b"ipv6");
+        assert_eq!(remote, source_v6.local_addr()?);
         Ok(())
     }
 
