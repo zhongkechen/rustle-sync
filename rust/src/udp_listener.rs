@@ -200,12 +200,11 @@ mod tests {
 
     #[test]
     fn peer_udp_fallback_and_dht_plan_use_the_actual_ports() -> io::Result<()> {
-        use crate::tcp_listener::bind_tcp;
+        use crate::tcp_listener::test_bind_tcp_udp_pair;
         for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
             // Same numeric TCP/UDP port can be owned concurrently. Hold a
             // real UDP blocker so fallback is necessary, not simulated.
-            let blocker = bind_udp(SocketAddr::new(ip, 0))?;
-            let tcp = bind_tcp(blocker.local_addr()?, false)?;
+            let (tcp, blocker) = test_bind_tcp_udp_pair(ip)?;
             let peer = tcp.local_addr()?;
             assert_eq!(peer, blocker.local_addr()?);
             let utp = bind_peer_udp(peer, bind_udp)?;

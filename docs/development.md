@@ -459,8 +459,27 @@ recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
 capability filter, not an implementation or a separate test suite.
 Public CI runs all four Python/Rust pairings on Linux. On macOS it runs only
 Rust → Python and Python → Rust; the implementation-specific tests and DMG build
-still run on macOS. Tests that exercise only the target, such as invalid volume
+still run on macOS. Windows #120 uses the same two ordered mixed-backend E2E
+directions once both native runtimes are available; same-backend Windows
+E2E runs are not required. Native module tests remain independent. Tests that exercise only the target, such as invalid volume
 rejection, have the same assertion regardless of peer.
+
+The native Windows E2E foundation checks actual kernel port leases across
+independent test processes (including process failure), detects configured
+IPv4/IPv6 TCP/UDP dynamic port ranges without changing the host, and discovers
+Chromium, Chrome or Edge plus Node. It lists the entire shared case set
+without running unsupported daemons. Once both genuinely installed x64
+runtime artifacts work, run on a Windows runner using PowerShell:
+
+```powershell
+python e2e/windows_mixed_run.py --rust-exe "C:\fixture\Rustle Rust\rustle-sync.exe" --python-venv "C:\fixture\Rustle Python" --report-dir "C:\fixture\mixed-results"
+```
+
+This entry point invokes the full profile twice, with distinct target and
+peer commands and separate reports, and returns failure if either direction
+fails or a report is absent. It does not turn an inspection-only executable
+into a passing E2E run. POSIX-specific fixture requirements still need
+native Windows equivalents before #120 can be closed.
 
 Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
 and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica
@@ -493,6 +512,38 @@ transport tests measure completed direct and outbound relay tunnels over 25
 seconds, verify actual delivery after local/remote edits, and keep the original
 relay-to-direct upgrade regression. Advanced and internal service shares
 retain their normal polling policy.
+
+Periodic Tracker, LAN and DHT refreshes of an already observed route do not
+reset its failed-connection retry timer. A new or reappearing route can be
+considered independently, and network changes invalidate old direct retry
+state. Outbound candidates attributed to one known peer of one share are
+tried without overlapping direct dial workers; independent peer IDs and
+anonymous/manual routes are not globally suppressed. Relay fallback retains
+its independent lease, and authentication still verifies the observed
+identity. The shared Tracker regression counts real refused TCP attempts
+under repeated announcements, holds two freshly advertised forwarding routes
+before authentication, requires only one active dial, then releases the gate
+and verifies exact file delivery from the selected peer.
+
+Direct route outcomes and Relay outcomes are accounted independently:
+a failed route waits 2, 4, 8, 16, 32, 64, 128, 256, then 300 seconds
+from the end of its trial even if a Relay lease is held, deferred, fails
+or succeeds. A skipped dial leaves prior direct retry and idle history
+unchanged; only an actual successful direct reconciliation resets failure
+history. Relay polls have their own peer-scoped lease, cooldown and
+revision-sensitive idle cadence, and do not depend on an eligible direct dial.
+Both consume the same bounded outbound worker capacity in Rust. A newly
+discovered valid route and network reload still wake direct attempts.
+The authenticated `GET /api/v2/client/session` aggregate
+`outbound_contacts` counters distinguish completed direct route trials (not
+individual TCP SYNs), failures, reconciliations and skips; relay starts and
+eligible lease/cooldown/capacity deferrals; and newly started outbound
+worker threads (Rust contact workers, Python parallel TCP peer-pool threads).
+The counters contain no endpoints or peer identities and reset with existing
+session counters. The shared v2 regression uses two rejected loopback routes
+and an actual assisting peer over a real Relay, then discovers a valid direct
+route. It counts target-side dials and verifies exact received file bytes,
+without asserting the peer implementation's scheduler.
 
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
@@ -813,6 +864,10 @@ clients, adapter implementations, invocations and logs outside the public reposi
 
 ## Benchmark large signed-history imports
 
+For the opt-in glibc versus jemalloc comparison using an identical Rust release
+executable, distinct real peers and post-import idle measurements, see
+[allocator retention benchmark](../benchmarks/allocator.md).
+
 This opt-in benchmark creates and deletes disposable files through a real
 loopback sender, then imports into an empty selective Rustle receiver with
 placeholders enabled. Use release builds and the same sender and filesystem
@@ -838,6 +893,8 @@ live-file metadata in transactions of at most 128 candidates, releasing the
 folder index lock between batches. Placeholder reconciliation is coalesced
 across the incoming update, rather than repeated for each row.
 
+
+For the separate manifest-serving cursor experiment with a stopped signed history, see the [benchmark and measured results](../benchmarks/tombstone_manifest.md).
 
 ## Verify local storage
 

@@ -105,6 +105,36 @@ where
     Ok((tcp, udp))
 }
 
+/// Test fixture: a port assigned by the UDP allocator may be occupied or
+/// excluded for TCP (and vice versa), especially on Windows hosted runners.
+/// Reserve both protocols before exercising the behavior under test. Retry
+/// only setup collisions, never the operation or the checks being tested.
+#[cfg(test)]
+pub(crate) fn test_bind_tcp_udp_pair(
+    ip: std::net::IpAddr,
+) -> io::Result<(TcpListener, std::net::UdpSocket)> {
+    let mut rejected = Vec::new();
+    let mut latest_error = None;
+    for _ in 0..32 {
+        let tcp = bind_tcp(SocketAddr::new(ip, 0), false)?;
+        let address = tcp.local_addr()?;
+        match crate::udp_listener::bind_udp(address) {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    || (cfg!(windows) && error.raw_os_error() == Some(10013)) =>
+            {
+                // Keep rejected candidates reserved for this setup, so the
+                // OS cannot assign the same unusable port over and over.
+                latest_error = Some(error);
+                rejected.push(tcp);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(latest_error.expect("fixture failed to reserve a TCP/UDP port"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,9 +237,19 @@ mod tests {
     #[test]
     fn tracker_pair_uses_actual_port_and_drops_tcp_on_udp_collision() -> io::Result<()> {
         use crate::udp_listener::bind_udp;
-        let blocker = bind_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let (reservation, blocker) = test_bind_tcp_udp_pair(Ipv4Addr::LOCALHOST.into())?;
         let address = blocker.local_addr()?;
-        assert!(bind_tracker(address, bind_udp).is_err());
+        assert_eq!(reservation.local_addr()?, address);
+        drop(reservation);
+        let mut reached_udp = false;
+        assert!(bind_tracker(address, |bound| {
+            reached_udp = true;
+            assert_eq!(bound, address);
+            bind_udp(bound)
+        })
+        .is_err());
+        // Prove it was a real UDP collision, not an unrelated TCP bind error.
+        assert!(reached_udp);
         // The failed combined allocation must not retain the TCP listener.
         let available = bind_tcp(address, false)?;
         assert_eq!(available.local_addr()?, address);
