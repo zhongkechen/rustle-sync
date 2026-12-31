@@ -64,6 +64,10 @@ mod windows_identity;
 #[cfg(unix)]
 mod wire;
 
+#[cfg(windows)]
+#[allow(dead_code)] // Read-only name observation foundation.
+mod windows_name_observation;
+
 #[cfg(any(windows, test))]
 #[allow(dead_code)] // Foundation; not enabled by the daemon.
 mod windows_stream_policy;
