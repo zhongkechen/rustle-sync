@@ -56,6 +56,7 @@ try {
         python -m unittest discover -s $PSScriptRoot -p 'test_cli_bootstrap_zip.py' -v
         python (Join-Path $PSScriptRoot 'cli_bootstrap_zip.py') $binary (Join-Path $work 'development-zip')
     }
+    & (Join-Path $PSScriptRoot 'test_rust_native_dependencies.ps1') -Stage $stage -Work $work -Toolchain $toolchain -Target $target
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget
     Remove-Item -LiteralPath $work -Recurse -Force
