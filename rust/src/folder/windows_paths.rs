@@ -75,10 +75,10 @@ mod tests {
         assert!(valid_windows_directory_component("New reports"));
         assert!(!valid_windows_directory_component("C:reports"));
         assert!(!valid_windows_directory_component("CON"));
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../resources/test-vectors/windows-server-paths.json");
+        // Use the canonical fixture embedded in the Rust source package; it
+        // must also work in staged native bootstrap and packaged builds.
         let cases: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+            serde_json::from_str(include_str!("../windows-server-paths.json")).unwrap();
         for (kind, parser) in [
             (
                 "input",

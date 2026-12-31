@@ -484,6 +484,38 @@ seconds, verify actual delivery after local/remote edits, and keep the original
 relay-to-direct upgrade regression. Advanced and internal service shares
 retain their normal polling policy.
 
+Periodic Tracker, LAN and DHT refreshes of an already observed route do not
+reset its failed-connection retry timer. A new or reappearing route can be
+considered independently, and network changes invalidate old direct retry
+state. Outbound candidates attributed to one known peer of one share are
+tried without overlapping direct dial workers; independent peer IDs and
+anonymous/manual routes are not globally suppressed. Relay fallback retains
+its independent lease, and authentication still verifies the observed
+identity. The shared Tracker regression counts real refused TCP attempts
+under repeated announcements, holds two freshly advertised forwarding routes
+before authentication, requires only one active dial, then releases the gate
+and verifies exact file delivery from the selected peer.
+
+Direct route outcomes and Relay outcomes are accounted independently:
+a failed route waits 2, 4, 8, 16, 32, 64, 128, 256, then 300 seconds
+from the end of its trial even if a Relay lease is held, deferred, fails
+or succeeds. A skipped dial leaves prior direct retry and idle history
+unchanged; only an actual successful direct reconciliation resets failure
+history. Relay polls have their own peer-scoped lease, cooldown and
+revision-sensitive idle cadence, and do not depend on an eligible direct dial.
+Both consume the same bounded outbound worker capacity in Rust. A newly
+discovered valid route and network reload still wake direct attempts.
+The authenticated `GET /api/v2/client/session` aggregate
+`outbound_contacts` counters distinguish completed direct route trials (not
+individual TCP SYNs), failures, reconciliations and skips; relay starts and
+eligible lease/cooldown/capacity deferrals; and newly started outbound
+worker threads (Rust contact workers, Python parallel TCP peer-pool threads).
+The counters contain no endpoints or peer identities and reset with existing
+session counters. The shared v2 regression uses two rejected loopback routes
+and an actual assisting peer over a real Relay, then discovers a valid direct
+route. It counts target-side dials and verifies exact received file bytes,
+without asserting the peer implementation's scheduler.
+
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
 excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
@@ -828,6 +860,8 @@ live-file metadata in transactions of at most 128 candidates, releasing the
 folder index lock between batches. Placeholder reconciliation is coalesced
 across the incoming update, rather than repeated for each row.
 
+
+For the separate manifest-serving cursor experiment with a stopped signed history, see the [benchmark and measured results](../benchmarks/tombstone_manifest.md).
 
 ## Verify local storage
 

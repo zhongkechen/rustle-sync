@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use super::{
     claim_slot,
     sqlite_store::{SqliteStore, SCHEMA},
-    Node, NotFound, RequestError,
+    DirectOutcome, Node, NotFound, RequestError,
 };
 use crate::folder::now;
 
@@ -149,6 +149,19 @@ impl PendingJournal {
     }
 }
 
+// Process-local session counters, with no addresses or peer identifiers.
+// A direct attempt is one completed route trial (TCP and/or uTP), not a SYN.
+#[derive(Default, Serialize)]
+struct OutboundContacts {
+    direct_attempts: u64,
+    direct_failures: u64,
+    direct_reconciled: u64,
+    direct_skipped: u64,
+    relay_attempts: u64,
+    relay_deferrals: u64,
+    worker_threads: u64,
+}
+
 #[derive(Default)]
 struct Data {
     journal: Journal,
@@ -156,6 +169,7 @@ struct Data {
     since: i64,
     completed: u64,
     completed_outbound: u64,
+    outbound_contacts: OutboundContacts,
     compressed_tx_raw_bytes: u64,
     compressed_tx_wire_bytes: u64,
     samples: VecDeque<Value>,
@@ -322,6 +336,37 @@ impl Diagnostics {
         }
         state.compressed_tx_raw_bytes = state.compressed_tx_raw_bytes.saturating_add(raw);
         state.compressed_tx_wire_bytes = state.compressed_tx_wire_bytes.saturating_add(wire);
+    }
+
+    pub(super) fn count_direct(&self, outcome: DirectOutcome) {
+        let mut state = self.state.lock().unwrap();
+        let counts = &mut state.outbound_contacts;
+        if outcome != DirectOutcome::Skipped {
+            counts.direct_attempts = counts.direct_attempts.saturating_add(1);
+        }
+        let counter = match outcome {
+            DirectOutcome::Skipped => &mut counts.direct_skipped,
+            DirectOutcome::Failed => &mut counts.direct_failures,
+            DirectOutcome::Reconciled { .. } => &mut counts.direct_reconciled,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    pub(super) fn count_relay(&self, attempted: bool) {
+        let mut state = self.state.lock().unwrap();
+        let counts = &mut state.outbound_contacts;
+        let counter = if attempted {
+            &mut counts.relay_attempts
+        } else {
+            &mut counts.relay_deferrals
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    pub(super) fn count_outbound_worker(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.outbound_contacts.worker_threads =
+            state.outbound_contacts.worker_threads.saturating_add(1);
     }
 
     pub(super) fn folder_error(&self, id: &str) -> Value {
@@ -804,6 +849,7 @@ impl Diagnostics {
                     "since": state.since,
                     "completed_tunnels": state.completed,
                     "completed_outbound_tunnels": state.completed_outbound,
+                    "outbound_contacts": state.outbound_contacts,
                     "compressed_tx_raw_bytes": state.compressed_tx_raw_bytes,
                     "compressed_tx_wire_bytes": state.compressed_tx_wire_bytes,
                 }))
@@ -815,6 +861,7 @@ impl Diagnostics {
                     node.rates.download.statistics(true);
                     state.completed = 0;
                     state.completed_outbound = 0;
+                    state.outbound_contacts = OutboundContacts::default();
                     state.compressed_tx_raw_bytes = 0;
                     state.compressed_tx_wire_bytes = 0;
                     state.since = now();

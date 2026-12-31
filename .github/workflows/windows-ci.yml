@@ -59,7 +59,9 @@ jobs:
         run: |
           python -c "import os, platform; assert os.name == 'nt' and platform.machine().upper() in ('AMD64','X86_64'); print(platform.platform())"
       - name: Run native notification and cancellation checks
-        run: python -m unittest discover -s python/tests -p test_windows_watch.py -v
+        run: |
+          $env:PYTHONPATH = "python"
+          python -m unittest discover -s python/tests -p test_windows_watch.py -v
 
   named-stream-policy:
     name: Native Windows ADS policy

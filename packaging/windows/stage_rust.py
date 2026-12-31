@@ -17,7 +17,7 @@ FILES.update({
     f"src/{name}": f"test-vectors/{name}"
     for name in (
         "advanced-records.json", "availability-v4.json", "native-master-records.json",
-        "posix-acl-publication.json", "posix-acl.json",
+        "posix-acl-publication.json", "posix-acl.json", "windows-server-paths.json",
     )
 })
 
