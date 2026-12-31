@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MPL-2.0
 
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
-from windows_mixed_run import ADAPTER, PAIRINGS, mixed_commands
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    from windows_mixed_run import ADAPTER, PAIRINGS, mixed_commands
 
 
 class WindowsMixedPlanTests(unittest.TestCase):

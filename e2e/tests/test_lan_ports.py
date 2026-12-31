@@ -15,7 +15,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from client_adapters import allocate_lan_port, reserve_port, fixture_port_range, port_lease_scope
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    from client_adapters import allocate_lan_port, reserve_port, fixture_port_range, port_lease_scope
 
 
 def endpoint(port=None):
@@ -190,12 +191,11 @@ with port_lease_scope(), patch("client_adapters.random.sample",
                 self.assertEqual(reserve_port(probes, "127.0.0.1", socket.AF_INET,
                                               socket.SOCK_STREAM), port)
 
-    def test_native_windows_lease_released_after_forced_process_exit(self):
-        if sys.platform != "win32":
-            self.skipTest("Native Windows kernel mutex test")
-        with ExitStack() as probes:
-            port = reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM)
-        script = """
+    if sys.platform == "win32":
+        def test_native_windows_lease_released_after_forced_process_exit(self):
+            with ExitStack() as probes:
+                port = reserve_port(probes, "127.0.0.1", socket.AF_INET, socket.SOCK_STREAM)
+            script = """
 import sys, time
 from contextlib import ExitStack
 from windows_port_lease import acquire_port_lease
@@ -204,21 +204,21 @@ with ExitStack() as lease:
     print("held", flush=True)
     time.sleep(30)
 """
-        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
-        with subprocess.Popen([sys.executable, "-c", script, str(port)], stdout=subprocess.PIPE,
-                              text=True, env=env) as child, ThreadPoolExecutor(max_workers=1) as pool:
-            try:
-                self.assertEqual(pool.submit(child.stdout.readline).result(timeout=5).strip(), "held")
-                from windows_port_lease import acquire_port_lease
-                with ExitStack() as blocked:
-                    self.assertFalse(acquire_port_lease(blocked, port))
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                child.wait(timeout=5)
-        with ExitStack() as lease, ExitStack() as second:
-            self.assertTrue(acquire_port_lease(lease, port))
-            self.assertFalse(acquire_port_lease(second, port))  # no recursion in one thread
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+            with subprocess.Popen([sys.executable, "-c", script, str(port)], stdout=subprocess.PIPE,
+                                  text=True, env=env) as child, ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    self.assertEqual(pool.submit(child.stdout.readline).result(timeout=5).strip(), "held")
+                    from windows_port_lease import acquire_port_lease
+                    with ExitStack() as blocked:
+                        self.assertFalse(acquire_port_lease(blocked, port))
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=5)
+            with ExitStack() as lease, ExitStack() as second:
+                self.assertTrue(acquire_port_lease(lease, port))
+                self.assertFalse(acquire_port_lease(second, port))  # no recursion in one thread
 
     @patch("client_adapters.socket.socket")
     def test_fixed_ipv4(self, sock):
