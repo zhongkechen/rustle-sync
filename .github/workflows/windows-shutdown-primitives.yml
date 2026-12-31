@@ -13,6 +13,8 @@ on:
       - 'python/rustle_sync/daemon.py'
       - 'rust/src/daemon.rs'
       - 'rust/src/daemon/windows_shutdown.rs'
+      - 'packaging/windows/launcher_lifecycle.rs'
+      - 'packaging/windows/launcher_probe.rs'
   workflow_dispatch:
 
 permissions:
@@ -43,3 +45,16 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s e2e/tests -p test_process_control.py -v
+      - name: Test directly launched daemon ownership foundation
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "Rustle launcher lifecycle ${{ matrix.version }}"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:RUSTLE_LAUNCHER_TEST_ROOT = $root
+          $env:RUSTLE_LAUNCHER_TEST_PROBE = Join-Path $root "launcher probe.exe"
+          $test = Join-Path $root "launcher lifecycle tests.exe"
+          rustc --edition 2021 --target=x86_64-pc-windows-msvc packaging/windows/launcher_probe.rs -o $env:RUSTLE_LAUNCHER_TEST_PROBE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition 2021 --target=x86_64-pc-windows-msvc --test packaging/windows/launcher_lifecycle.rs -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test --nocapture
