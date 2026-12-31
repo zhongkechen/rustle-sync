@@ -148,7 +148,7 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 python -m unittest discover -s python/tests -p test_socket_binding.py -v
 ```
 
-[Windows 传输桥接检查](../.github/workflows/windows-bridge.yml)运行这些单元测试，
+[Windows 传输桥接检查](../.github/workflows/windows-ci.yml)运行这些单元测试，
 覆盖独占绑定、拒绝错误连接、建立连接的截止时间、非阻塞读取、大数据传输和半关闭。
 UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数据报进行双向通信，通过克隆的句柄
 核对源端口不变，并测试显式地址族绑定；没有其他监听器作为回退，也不跳过任一地址族。
@@ -169,7 +169,7 @@ Windows 后端使用 Winsock `WSAPoll`，而非 POSIX 文件描述符。就绪�
 MSG_PEEK，以免在拥塞窗口关闭时误将待发送数据判断为 FIN。Rust 标准 TLS 握手的
 等待使用统一的单调时钟截止时间；入站握手在空闲期间每隔至多 250 毫秒检查暂停或停止。
 
-[原生套接字等待检查](../.github/workflows/windows-socket-wait.yml)使用真实套接字
+[原生套接字等待检查](../.github/workflows/windows-ci.yml)使用真实套接字
 测试生产模块，覆盖截止时间、取消、未读数据、异常关闭、半关闭、反复连接/断开，
 以及受限缓冲区和慢速读取下的双向 2 MiB 数据传输。在原生 Windows 运行：
 
