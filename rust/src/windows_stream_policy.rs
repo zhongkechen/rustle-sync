@@ -397,7 +397,8 @@ pub(crate) mod native {
             if identity(&file, false)? != self.identity.1 || !self.list()?.contains_key(key) {
                 return Err(invalid());
             }
-            let mut delete = 1i32; // Win32 FILE_DISPOSITION_INFO.DeleteFile
+            // Win32 FILE_DISPOSITION_INFO.DeleteFile.
+            let mut delete = 1i32;
             // SAFETY: valid selected named-stream handle with DELETE access;
             // never set disposition on the ordinary file handle.
             if unsafe {
@@ -555,15 +556,13 @@ mod tests {
             .chain(&identity.1)
             .map(|b| format!("{b:02x}"))
             .collect();
-        assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("native_named_data_stream_is_not_an_ordinary_path")
-                .env("RUSTLE_ADS_RESTART_PATH", &base)
-                .env("RUSTLE_ADS_RESTART_ID", id)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("native_named_data_stream_is_not_an_ordinary_path")
+            .env("RUSTLE_ADS_RESTART_PATH", &base)
+            .env("RUSTLE_ADS_RESTART_ID", id)
+            .status()
+            .unwrap()
+            .success());
         {
             let streams = native::Streams::open(&base, Some(identity)).unwrap();
             assert_eq!(
