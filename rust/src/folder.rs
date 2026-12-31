@@ -771,6 +771,35 @@ pub(crate) struct AvailabilityCheckpoint {
     pub(crate) advertised: bool,
 }
 
+// Availability hints are independent of the reconciliation checkpoint.
+// Keep at most 8 MiB of compact summaries per folder, not signed trees.
+const MAX_PEER_BITLIST: usize = 128 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct PeerBitlist {
+    root: Vec<u8>,
+    pub(crate) hash: Vec<u8>,
+    pub(crate) bits: Arc<[u8]>,
+}
+
+/// An empty-selection reader needs only one import of an announced root.
+pub(crate) struct MetadataImport<'a> {
+    roots: &'a Mutex<BTreeSet<Vec<u8>>>,
+    root: Vec<u8>,
+}
+
+impl MetadataImport<'_> {
+    pub(crate) fn root(&self) -> &[u8] {
+        &self.root
+    }
+}
+
+impl Drop for MetadataImport<'_> {
+    fn drop(&mut self) {
+        self.roots.lock().unwrap().remove(&self.root);
+    }
+}
+
 pub(crate) struct Folder {
     pub(crate) root: PathBuf,
     pub(crate) key: ShareKey,
@@ -787,6 +816,8 @@ pub(crate) struct Folder {
     stored: Option<StoredIndex>,
     tree_cache: Mutex<Option<CachedTree>>,
     peer_availability: Mutex<VecDeque<(PeerId, AvailabilityCheckpoint)>>,
+    peer_bitlists: Mutex<VecDeque<(PeerId, PeerBitlist)>>,
+    importing_metadata: Mutex<BTreeSet<Vec<u8>>>,
     placeholder_state: Mutex<Option<PlaceholderState>>,
     locked_files: Mutex<BTreeMap<RelativePath, i32>>,
     volume_override: Mutex<Option<VolumeBehavior>>,
@@ -846,6 +877,8 @@ impl Folder {
             stored: None,
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
+            peer_bitlists: Mutex::new(VecDeque::new()),
+            importing_metadata: Mutex::new(BTreeSet::new()),
             placeholder_state: Mutex::new(None),
             locked_files: Mutex::new(BTreeMap::new()),
             volume_override: Mutex::new(None),
@@ -881,6 +914,8 @@ impl Folder {
             stored: Some(stored),
             tree_cache: Mutex::new(None),
             peer_availability: Mutex::new(VecDeque::new()),
+            peer_bitlists: Mutex::new(VecDeque::new()),
+            importing_metadata: Mutex::new(BTreeSet::new()),
             placeholder_state: Mutex::new(None),
             locked_files: Mutex::new(BTreeMap::new()),
             volume_override: Mutex::new(None),
@@ -1549,6 +1584,59 @@ impl Folder {
         } else {
             Ok(StreamRules::default())
         }
+    }
+
+    pub(crate) fn metadata_only_reader(&self) -> bool {
+        self.key.kind == b'B'
+            && self.preferences().selective
+            && self.index.lock().unwrap().selected.is_empty()
+    }
+
+    pub(crate) fn try_metadata_import(&self, root: &[u8]) -> Option<MetadataImport<'_>> {
+        let mut roots = self.importing_metadata.lock().unwrap();
+        // Distinct roots never wait on an unrelated peer. This state is
+        // bounded by the number of concurrently admitted peer sessions.
+        roots.insert(root.to_vec()).then(|| MetadataImport {
+            roots: &self.importing_metadata,
+            root: root.to_vec(),
+        })
+    }
+
+    pub(crate) fn peer_bitlist(&self, peer: PeerId, root: &[u8]) -> Option<PeerBitlist> {
+        let mut cache = self.peer_bitlists.lock().unwrap();
+        let i = cache.iter().position(|(id, _)| *id == peer)?;
+        if cache[i].1.root == root {
+            Some(cache[i].1.clone())
+        } else {
+            cache.remove(i);
+            None
+        }
+    }
+
+    // Call only with a digest-checked, completely decoded summary for this root.
+    pub(crate) fn remember_peer_bitlist(
+        &self,
+        peer: PeerId,
+        root: &[u8],
+        hash: &[u8],
+        bits: Arc<[u8]>,
+    ) {
+        let mut cache = self.peer_bitlists.lock().unwrap();
+        cache.retain(|(id, _)| *id != peer);
+        if bits.len() > MAX_PEER_BITLIST {
+            return;
+        }
+        if cache.len() == 64 {
+            cache.pop_front();
+        }
+        cache.push_back((
+            peer,
+            PeerBitlist {
+                root: root.to_vec(),
+                hash: hash.to_vec(),
+                bits,
+            },
+        ));
     }
 
     pub(crate) fn availability_checkpoint(
