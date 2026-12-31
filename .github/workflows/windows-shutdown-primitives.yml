@@ -5,6 +5,14 @@ on:
     paths:
       - '.github/workflows/windows-shutdown-primitives.yml'
       - 'e2e/client_adapters.py'
+      - 'e2e/windows_port_lease.py'
+      - 'e2e/windows_mixed_run.py'
+      - 'e2e/browser_helpers.py'
+      - 'e2e/test_file_permissions.py'
+      - 'e2e/test_management.py'
+      - 'e2e/tests/test_lan_ports.py'
+      - 'e2e/tests/test_runner_waits_and_browser.py'
+      - 'e2e/tests/test_windows_mixed_run.py'
       - 'e2e/process_control.py'
       - 'e2e/test_management_workers.py'
       - 'e2e/tests/test_process_control.py'
@@ -47,6 +55,20 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s e2e/tests -p test_process_control.py -v
+      - name: Check native Windows E2E runner prerequisites (not daemon acceptance)
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = Join-Path $PWD "e2e"
+          foreach ($test in @("test_lan_ports.py", "test_runner_waits_and_browser.py", "test_windows_mixed_run.py")) {
+            python -m unittest discover -s e2e/tests -p $test -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          node --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from browser_helpers import find_browser; browser=find_browser(); assert browser, 'Chrome/Chromium/Edge missing'; print(browser)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python e2e/run.py --profile all --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test directly launched daemon ownership foundation
         shell: pwsh
         run: |

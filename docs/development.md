@@ -398,8 +398,27 @@ recovery, metadata, devices, diagnostics) and **ordered endpoint pairing**
 capability filter, not an implementation or a separate test suite.
 Public CI runs all four Python/Rust pairings on Linux. On macOS it runs only
 Rust → Python and Python → Rust; the implementation-specific tests and DMG build
-still run on macOS. Tests that exercise only the target, such as invalid volume
+still run on macOS. Windows #120 uses the same two ordered mixed-backend E2E
+directions once both native runtimes are available; same-backend Windows
+E2E runs are not required. Native module tests remain independent. Tests that exercise only the target, such as invalid volume
 rejection, have the same assertion regardless of peer.
+
+The native Windows E2E foundation checks actual kernel port leases across
+independent test processes (including process failure), detects configured
+IPv4/IPv6 TCP/UDP dynamic port ranges without changing the host, and discovers
+Chromium, Chrome or Edge plus Node. It lists the entire shared case set
+without running unsupported daemons. Once both genuinely installed x64
+runtime artifacts work, run on a Windows runner using PowerShell:
+
+```powershell
+python e2e/windows_mixed_run.py --rust-exe "C:\fixture\Rustle Rust\rustle-sync.exe" --python-venv "C:\fixture\Rustle Python" --report-dir "C:\fixture\mixed-results"
+```
+
+This entry point invokes the full profile twice, with distinct target and
+peer commands and separate reports, and returns failure if either direction
+fails or a report is absent. It does not turn an inspection-only executable
+into a passing E2E run. POSIX-specific fixture requirements still need
+native Windows equivalents before #120 can be closed.
 
 Choose the commands by role. In the CLI workflow, `--target-adapter` runs the CLI
 and `--peer-adapter` runs its server. In the linked-device and ciphertext-replica

@@ -304,7 +304,15 @@ python3 -m unittest discover -s e2e/tests -v
 
 ### 选择测试范围
 
-矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 在 Linux 上运行 Python 与 Rust 的四种组合，在 macOS 上只运行 Rust → Python 和 Python → Rust 两组；macOS 上仍运行各实现的测试并构建 DMG。拒绝非法卷等只操作目标端的测试不受对端选择影响。
+矩阵有两个维度：**功能**（例如同步、高级共享、归档、恢复、元数据、设备关联、诊断）和**有序客户端组合**（`--target-adapter` 为被测实现，`--peer-adapter` 为配合测试的实现）。各档位是累加的能力筛选器，不代表某种实现或一套独立用例。公开 CI 在 Linux 上运行 Python 与 Rust 的四种组合，在 macOS 上只运行 Rust → Python 和 Python → Rust 两组；macOS 上仍运行各实现的测试并构建 DMG。Windows #120 在两个原生运行时可用后同样仅运行这两个混合方向，不要求 Windows 上两种同实现端到端组合；原生模块测试仍独立运行。拒绝非法卷等只操作目标端的测试不受对端选择影响。
+
+Windows runner 基础检查实际内核端口租约（包括独立进程及异常退出）、IPv4/IPv6 TCP/UDP 动态端口范围、Chromium/Chrome/Edge 和 Node，并成功列出共享用例，不运行尚不支持的守护进程。两个真正安装的 x64 运行时可用后，在 PowerShell 中执行：
+
+```powershell
+python e2e/windows_mixed_run.py --rust-exe "C:\fixture\Rustle Rust\rustle-sync.exe" --python-venv "C:\fixture\Rustle Python" --report-dir "C:\fixture\mixed-results"
+```
+
+入口分别执行两个方向的完整档位并写出独立报告；任一方向失败或报告缺失均返回失败。不把仅供检查的可执行文件算作通过的端到端测试。POSIX 专用夹具仍需 Windows 原生等价测试才能关闭 #120。
 
 用例只按指定的档位、功能和名称筛选，不能因选择某个端点命令而被移除。不要用 `supported_peers` 或实现名称隐藏失败。只需要 target 的用例可以不启动 peer。已选用例需要的操作如果不受支持，该用例须失败并保留在报告中。
 
