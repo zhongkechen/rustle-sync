@@ -37,6 +37,8 @@ mod management_http;
 #[cfg(unix)]
 mod peer;
 mod process_bridge;
+#[cfg_attr(windows, allow(dead_code))] // Windows daemon integration remains gated.
+mod process_metrics;
 #[cfg(unix)]
 mod rate;
 #[cfg(unix)]
@@ -62,5 +64,6 @@ mod windows_identity;
 #[cfg(unix)]
 mod wire;
 
-#[cfg(test)]
+#[cfg(any(windows, test))]
+#[allow(dead_code)] // Foundation; not enabled by the daemon.
 mod windows_stream_policy;

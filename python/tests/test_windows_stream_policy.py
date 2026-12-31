@@ -79,24 +79,99 @@ if os.name == "nt":
                 root = Path(directory)
                 base = root / "ordinary.dat"
                 base.write_bytes(b"base file")
-                attribute = policy.stream_to_attribute(b"rustle.user.label")
-                stream_name = policy.attribute_to_stream(attribute).decode("ascii")
-                # Test-only disposable path; production needs checked native handles.
-                stream = Path(str(base) + ":" + stream_name + ":$DATA")
-                stream.write_bytes(b"first")
-                self.assertEqual(stream.read_bytes(), b"first")
-                listed = self.streams(base)
-                self.assertIn(b"::\x24DATA", listed)
-                self.assertIn(b":rustle.user.label:$DATA", listed)
-                self.assertEqual([mapped for raw in listed
-                                  if (mapped := policy.stream_record_to_attribute(raw)) is not None], [attribute])
-                stream.write_bytes(b"second")
-                self.assertEqual(stream.read_bytes(), b"second")
+                attr = b"user.rustle.ntfs.label"
+                external = Path(str(base) + ":Zone.Identifier:$DATA")
+                external.write_bytes(b"local metadata")
+                with policy.NativeStreams(base) as streams:
+                    identity = streams.identity
+                    self.assertEqual(streams.list(), {})
+                    self.assertIsNone(streams.read(attr))
+                    self.assertFalse(streams.remove_staged(attr))
+                    streams.write_staged(attr, b"first")
+                    self.assertEqual(streams.read(attr), b"first")
+                    self.assertEqual(streams.list(), {attr: 5})
+                    streams.write_staged(attr, b"2")
+                    self.assertEqual(streams.read(attr), b"2")
+                    self.assertIn(b":rustle.user.label:$DATA", self.streams(base))
+                    self.assertEqual(base.read_bytes(), b"base file")
+                    self.assertEqual(external.read_bytes(), b"local metadata")
+                    self.assertEqual(list(root.iterdir()), [base])
+                    with self.assertRaises(OSError):
+                        streams.write_staged(b"user.Zone.Identifier", b"x")
+                    with self.assertRaises(OSError):
+                        streams.remove_staged(b"user.Zone.Identifier")
+                    for invalid in (b"", bytes(65537)):
+                        with self.assertRaises(OSError):
+                            streams.write_staged(attr, invalid)
+                    self.assertEqual(streams.read(attr), b"2")
+                # A fresh process opens the same NTFS file using the retained identity.
+                import subprocess
+                import sys
+                subprocess.run([
+                    sys.executable, "-c",
+                    "import importlib.util,sys; "
+                    "spec=importlib.util.spec_from_file_location('policy',sys.argv[1]); "
+                    "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                    "s=m.NativeStreams(sys.argv[2],tuple(bytes.fromhex(x) for x in sys.argv[3:])); "
+                    "assert s.read(b'user.rustle.ntfs.label') == b'2'; s.close()",
+                    str(ROOT / "python" / "rustle_sync" / "windows_stream_policy.py"),
+                    str(base), *(part.hex() for part in identity),
+                ], check=True)
+                with policy.NativeStreams(base, identity) as restarted:
+                    self.assertEqual(restarted.read(attr), b"2")
+                    self.assertTrue(restarted.remove_staged(attr))
+                    self.assertIsNone(restarted.read(attr))
+                self.assertEqual(external.read_bytes(), b"local metadata")
                 self.assertEqual(base.read_bytes(), b"base file")
-                self.assertEqual(list(root.iterdir()), [base])
-                stream.unlink()
-                self.assertNotIn(b":rustle.user.label:$DATA", self.streams(base))
-                self.assertEqual(base.read_bytes(), b"base file")
+                # Keep old base allocated so its file ID cannot be reused.
+                moved = root / "old.dat"
+                base.rename(moved)
+                base.write_bytes(b"replacement")
+                with self.assertRaises(OSError):
+                    policy.NativeStreams(base, identity)
+
+        def test_native_unavailable_is_not_missing(self):
+            with tempfile.TemporaryDirectory() as directory:
+                base = Path(directory) / "base.dat"
+                base.write_bytes(b"base")
+                attr = b"user.rustle.ntfs.label"
+                owned = Path(str(base) + ":rustle.user.label:$DATA")
+                for value in (b"", bytes(65537)):
+                    owned.write_bytes(value)
+                    with policy.NativeStreams(base) as streams:
+                        with self.assertRaises(OSError):
+                            streams.list()
+                        with self.assertRaises(OSError):
+                            streams.read(attr)
+                    owned.unlink()
+                owned.write_bytes(b"locked")
+                with policy.NativeStreams(base) as streams:
+                    handle = streams._open(str(owned), 0x40000000, 0, 3)
+                    try:
+                        with self.assertRaises(OSError):
+                            streams.read(attr)
+                    finally:
+                        streams._kernel.CloseHandle(handle)
+                    self.assertEqual(streams.read(attr), b"locked")
+                linked = Path(directory) / "linked.dat"
+                os.link(base, linked)
+                with policy.NativeStreams(base) as streams:
+                    with self.assertRaises(OSError):
+                        streams.write_staged(attr, b"no")
+                    with self.assertRaises(OSError):
+                        streams.remove_staged(attr)
+                self.assertEqual(owned.read_bytes(), b"locked")
+                linked.unlink()
+                owned.unlink()
+                alias = Path(str(base) + ":RUSTLE.USER.LABEL:$DATA")
+                alias.write_bytes(b"unchanged")
+                with policy.NativeStreams(base) as streams:
+                    with self.assertRaises(OSError):
+                        streams.write_staged(attr, b"new")
+                self.assertEqual(alias.read_bytes(), b"unchanged")
+                with self.assertRaises(OSError):
+                    policy.NativeStreams(owned)
+
 elif hasattr(os, "setxattr"):
     class NativeUnixMetadataPolicyTests(unittest.TestCase):
         def test_mapped_linux_xattr_is_supported_on_a_disposable_file(self):

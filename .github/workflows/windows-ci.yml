@@ -286,6 +286,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python e2e/run.py --profile all --list
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test native Windows process metrics
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "python"
+          python -m unittest discover -s python/tests -p test_windows_metrics.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $test = Join-Path $env:RUNNER_TEMP "process metrics tests.exe"
+          rustc --edition 2021 --target=x86_64-pc-windows-msvc --test rust/src/process_metrics.rs -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test directly launched daemon ownership foundation
         shell: pwsh
         run: |
