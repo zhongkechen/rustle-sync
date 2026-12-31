@@ -7,8 +7,17 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $toolchain = 'stable-x86_64-pc-windows-msvc'
 $target = 'x86_64-pc-windows-msvc'
-$work = Join-Path ([System.IO.Path]::GetTempPath()) ("rustle-msvc-" + [guid]::NewGuid())
+# Vendored OpenSSL generates deeply nested source and object paths. Use the
+# runner-owned short temp root (e.g. D:\a\_temp) rather than the much longer
+# per-user TEMP directory on Actions. Keep a fresh, random work directory for
+# both the bootstrap and source probe; never reuse an existing build tree.
+$tempRoot = [System.IO.Path]::GetTempPath()
+if ($env:RUNNER_TEMP -and (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
+    $tempRoot = $env:RUNNER_TEMP
+}
+$work = Join-Path $tempRoot ('rs-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
 New-Item -ItemType Directory -Path $work | Out-Null
+Write-Host "MSVC bootstrap work directory: $work"
 $previousTarget = $env:CARGO_TARGET_DIR
 try {
     rustup toolchain install $toolchain --profile minimal
