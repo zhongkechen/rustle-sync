@@ -278,6 +278,19 @@ class AdvancedMembershipTests(unittest.TestCase):
     def member_key(self):
         return AdvancedKey(Enrollment(self.enrollment.root, self.member_certificate, self.granted), self.member)
 
+    def test_advanced_folders_never_enter_standard_metadata_import_gate(self):
+        with TemporaryDirectory() as temp, closing(Store(Path(temp) / "state")) as store:
+            for name, key in (("owner", self.owner_key), ("member", self.member_key())):
+                root = Path(temp) / name
+                root.mkdir()
+                for selective in (False, True):
+                    config = FolderConfig(name + str(selective), "", name, str(root), selective=selective)
+                    store.put_folder(config)
+                    folder = Folder(config, store, b"m" * 20, key=key)
+                    self.assertFalse(folder.metadata_only_reader())
+                    self.assertTrue(folder.try_metadata_import(b"R" * 20))
+                    folder.finish_metadata_import(b"R" * 20)
+
     def test_advanced_mtls_enforces_tls_1_2_minimum_in_both_roles(self):
         member = self.member_key()
         owner = AdvancedKey(Enrollment(self.enrollment.root, self.enrollment.access, self.granted), self.owner)
