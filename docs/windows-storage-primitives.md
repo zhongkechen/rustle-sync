@@ -130,3 +130,30 @@ It does not register a cloud provider or simulate its behavior by
 changing flags on a user's files. Real provider/root detection and
 hydration/dehydration/rename/delete lifecycle acceptance (e.g. OneDrive)
 remain necessary before enabling the Windows scanner.
+
+### Local directory browsing
+
+The read-only Windows browse foundation reuses the native NTFS identity
+primitive for every ancestor. It refuses non-ordinary server paths and
+junction/provider entries, and rejects short-name aliases when the native
+normalized display spelling differs. It holds the opened directory handles,
+validates the configured root and excluded directories by complete native
+identity chains (including overlap in either direction), and enumerates
+entries directly through the pinned directory handle. No child is followed.
+Returns ordinary drive paths, current volume free bytes available to caller,
+and read/add/traverse access observations without writing probe files. The
+list is a point-in-time view, not authorization to install files or update
+sync state. Child reparse/provider/invalid names are omitted from the
+ordinary directory listing.
+
+A future caller supplies the explicit configured browsing root; the fixed
+local drive enumeration lets that caller select a drive when no restricted
+root is configured. UNC syntax remains distinct but native network-share I/O
+is explicitly unsupported, never attempted as a fallback. This does not
+enable the full native daemon, adddir, persisted configuration, browser
+workflow, signed-state writes, or real cross-host UNC acceptance. The
+existing native storage probe tests both implementations with actual NTFS
+folders, spaces/Unicode names, ACL-denied add access, fixed drive enumeration,
+identity-restricted and excluded roots, junction exclusion, and rejects
+unavailable UNC before network I/O. A second-drive contents test and 8.3
+alias test can only be claimed when the runner provides those facilities.

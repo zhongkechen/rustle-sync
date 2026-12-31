@@ -306,13 +306,22 @@ mod native {
     /// closing it ends rename/delete protection. This does not validate
     /// ancestors or the registered .sync/ID marker.
     pub(crate) fn open_root(path: &Path, expected: Option<&str>) -> io::Result<(File, String)> {
+        open_root_access(path, expected, 0x81)
+    }
+
+    /// Same identity verification with explicit non-mutating access rights
+    /// (for example, FILE_LIST_DIRECTORY or testing FILE_ADD_FILE access).
+    pub(crate) fn open_root_access(
+        path: &Path,
+        expected: Option<&str>,
+        access: u32,
+    ) -> io::Result<(File, String)> {
         if !path.is_absolute() {
             return Err(invalid("expected absolute Windows root path"));
         }
         let file = std::fs::OpenOptions::new()
-            // Attribute-only opens do not enforce share restrictions; request
-            // FILE_LIST_DIRECTORY without enumerating, so deny-delete is real.
-            .access_mode(0x81) // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+            // Attribute-only opens do not enforce share restrictions.
+            .access_mode(access | 0x81)
             .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, deny delete
             .custom_flags(0x02000000 | 0x00200000 | 0x00100000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL
             .open(path)?;
@@ -348,4 +357,4 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::{observe_file, open_root, Observation};
+pub(crate) use native::{observe_file, open_root, open_root_access, Observation};

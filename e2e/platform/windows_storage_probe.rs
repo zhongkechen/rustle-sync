@@ -6,6 +6,9 @@
 #[path = "../../rust/src/storage_lock.rs"]
 mod storage_lock;
 #[cfg(windows)]
+#[path = "../../rust/src/windows_browse.rs"]
+mod windows_browse;
+#[cfg(windows)]
 #[path = "../../rust/src/windows_file_io.rs"]
 mod windows_file_io;
 #[path = "../../rust/src/windows_identity.rs"]
@@ -13,6 +16,12 @@ mod windows_identity;
 #[cfg(windows)]
 #[path = "../../rust/src/windows_install.rs"]
 mod windows_install;
+#[cfg(windows)]
+#[path = "../../rust/src/windows_names.rs"]
+mod windows_names;
+#[cfg(windows)]
+#[path = "../../rust/src/folder/windows_paths.rs"]
+mod windows_paths;
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -20,6 +29,41 @@ use std::path::Path;
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let mode = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
+    #[cfg(windows)]
+    if mode == "browse-drives" {
+        match windows_browse::local_drive_roots() {
+            Ok(roots) => roots.iter().for_each(|root| println!("{root}")),
+            Err(error) => {
+                eprintln!("drive browse refused: {error}");
+                std::process::exit(4);
+            }
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if mode == "browse" {
+        let root = args[3].to_str().unwrap();
+        let excluded: Vec<String> = args[4..]
+            .iter()
+            .map(|arg| arg.to_str().unwrap().to_owned())
+            .collect();
+        match windows_browse::browse(args[2].to_str().unwrap(), root, &excluded) {
+            Ok((path, available, read, write, exec, rows)) => {
+                println!(
+                    "{path}\t{available}\t{}\t{}\t{}",
+                    read as u8, write as u8, exec as u8
+                );
+                for (kind, name, path) in rows {
+                    println!("{kind}\t{name}\t{path}");
+                }
+            }
+            Err(error) => {
+                eprintln!("directory browse refused: {error}");
+                std::process::exit(4);
+            }
+        }
+        return;
+    }
     if mode == "root-token" {
         for line in io::stdin().lock().lines() {
             let line = line.unwrap();
