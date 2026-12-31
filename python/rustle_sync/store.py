@@ -6,7 +6,6 @@ from binascii import unhexlify
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,7 @@ from threading import RLock
 from .codec import decode, encode
 from .identity import generate_peer_id
 from .root_identity import ROOT_UNAVAILABLE, RootIdentity, rebase_fingerprint
+from .storage_lock import lock_storage
 from .state_contract import (
     APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, folder_format,
     read_folder_selection, read_record, valid_folder_id, write_folder_selection, write_record,
@@ -192,13 +192,7 @@ class Store(StageProgress):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = RLock()
-        lock_fd = os.open(self.directory / "daemon.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        self._lock_file = os.fdopen(lock_fd, "r+b")
-        try:
-            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self._lock_file.close()
-            raise RuntimeError("The storage directory is already in use") from None
+        self._lock_file = lock_storage(self.directory)
         path = self.directory / "rustle-sync.sqlite3"
         try:
             # Do not read or initialize plaintext SQLite when a protection header

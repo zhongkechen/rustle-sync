@@ -9,6 +9,7 @@ pub mod startup_config;
 mod advanced;
 #[cfg(unix)]
 mod bencode;
+mod bridge_stream;
 #[cfg(unix)]
 pub mod cli;
 #[cfg(unix)]
@@ -29,6 +30,8 @@ mod hub_io;
 mod lan;
 #[cfg(unix)]
 mod links;
+#[cfg(any(unix, all(windows, test)))]
+mod local_clock;
 #[cfg(unix)]
 mod management_http;
 #[cfg(unix)]
@@ -49,16 +52,26 @@ pub mod protected_selection;
 mod rate;
 #[cfg(unix)]
 mod relay;
+mod socket_wait;
+mod storage_lock;
+mod tcp_listener;
 #[cfg(unix)]
 mod tracker;
 #[cfg(unix)]
 mod transfer;
 #[cfg(unix)]
 mod udp_limits;
+mod udp_listener;
 #[cfg(unix)]
 mod utp;
 #[cfg(unix)]
 pub mod volume_key;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
+mod windows_file_io;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod windows_identity;
 #[cfg(unix)]
 mod wire;
 

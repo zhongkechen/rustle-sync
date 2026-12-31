@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import secrets
 import socket
-import socketserver
 import sqlite3
 import ssl
 import sys
@@ -30,6 +29,8 @@ from .daemon import ManagementError, endpoint, host_list, validate_default_sync_
 from .diagnostics import PREFERENCES, integer, preferences
 from .protocol import StandardKey
 from .schedule import rate
+from .socket_binding import bind_tcp_server
+from .windows_paths import windows_display_path, windows_server_path
 from .share_links import parse_folder_link
 from .tracker import format_host_port
 from .tree import is_sync_path
@@ -209,7 +210,7 @@ class ManagementServer(ThreadingHTTPServer):
         self.cookie = f"GUID_{secrets.token_hex(8)}_{self.server_port}"
 
     def server_bind(self):
-        socketserver.TCPServer.server_bind(self)
+        bind_tcp_server(self)
         host, port = self.server_address[:2]
         self.server_name = host
         self.server_port = port
@@ -968,22 +969,32 @@ class ManagementHandler(BaseHTTPRequestHandler):
             return value({"folderid": fid})
         raise ManagementError("Unknown management action", status=404)
 
-    def dir_action(self, action, params):
+    def dir_action(self, action, params, *, existing=False):
         node = self.node
+
+        def user_path(raw):
+            return windows_server_path(raw) if sys.platform == "win32" else raw
+
+        def display_path(path):
+            return windows_display_path(str(path)) if sys.platform == "win32" else str(path)
+
         if action == "getsuggestedpath":
-            return {"status": 200, "path": str(node.suggested_folder_path(params.get("foldername")))}
+            return {"status": 200, "path": display_path(node.suggested_folder_path(
+                params.get("foldername"), existing=existing))}
         if action == "getattr":
-            path = node.path(params["path"])
+            path = node.path(user_path(params["path"]))
             return {"status": 200, "read": os.access(path, os.R_OK), "write": os.access(path, os.W_OK),
                     "exec": os.access(path, os.X_OK), "dir": path.is_dir(),
                     "available_space": os.statvfs(path).f_bavail * os.statvfs(path).f_frsize if path.exists() else 0}
-        path = node.path(params.get("dir") or params.get("path") or str(node.directory_root))
+        raw = params.get("dir") or params.get("path")
+        path = node.path(user_path(raw) if raw else str(node.directory_root))
         if action == "adddir":
+            displayed = display_path(path)
             path.mkdir()
-            return {"status": 200, "path": str(path)}
+            return {"status": 200, "path": displayed}
         parts = sorted(path.iterdir())
-        return {"status": 200, "folders": [{"name": entry.name, "path": str(entry)} for entry in parts if entry.is_dir()],
-                "files": [{"name": entry.name, "path": str(entry)} for entry in parts if entry.is_file()]
+        return {"status": 200, "folders": [{"name": entry.name, "path": display_path(entry)} for entry in parts if entry.is_dir()],
+                "files": [{"name": entry.name, "path": display_path(entry)} for entry in parts if entry.is_file()]
                 if flag(params.get("files", False)) else []}
 
     def record_management_event(self, path, result):
@@ -1072,7 +1083,10 @@ class ManagementHandler(BaseHTTPRequestHandler):
             node.stopping.set()
             return {}
         if path == ("client", "suggestedfolderpath") and method == "POST":
-            return {"path": self.dir_action("getsuggestedpath", params)["path"]}
+            existing = params.get("existing", False)
+            if not isinstance(existing, bool):
+                raise ValueError("existing must be a boolean")
+            return {"path": self.dir_action("getsuggestedpath", params, existing=existing)["path"]}
         if path == ("secret",) and method == "POST":
             return self.secret(params)
         if path[0] == "advanced":

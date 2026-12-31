@@ -70,6 +70,37 @@ class DiskContractTests(unittest.TestCase):
                     finally:
                         upgraded.close()
 
+    def test_storage_lock_refuses_second_store_and_preserves_identity(self):
+        with TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "daemon.lock"
+            marker.write_bytes(b"persistent lock inode")
+            store = Store(tmp)
+            try:
+                identity = store.peer_id()
+                with self.assertRaisesRegex(RuntimeError, "already in use"):
+                    Store(tmp)
+                self.assertEqual(store.peer_id(), identity)
+            finally:
+                store.close()
+            reopened = Store(tmp)
+            try:
+                self.assertEqual(reopened.peer_id(), identity)
+                self.assertEqual(marker.read_bytes(), b"persistent lock inode")
+            finally:
+                reopened.close()
+
+    def test_storage_lock_refuses_symlink_before_creating_database(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "state"
+            directory.mkdir()
+            target = Path(tmp) / "outside"
+            target.write_bytes(b"preserve outside")
+            (directory / "daemon.lock").symlink_to(target)
+            with self.assertRaises(OSError):
+                Store(directory)
+            self.assertFalse((directory / "rustle-sync.sqlite3").exists())
+            self.assertEqual(target.read_bytes(), b"preserve outside")
+
     def test_folder_update_keeps_extension_fields(self):
         with TemporaryDirectory() as tmp:
             store = Store(tmp)

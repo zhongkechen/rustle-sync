@@ -458,6 +458,9 @@ impl Folder {
             .split_last()
             .context("invalid extended attribute path")?;
         ensure!(!parent.is_empty(), "extended attribute has no parent file");
+        if self.windows_names_enabled() && self.volume().unrepresentable_path(parent) {
+            return Ok(None);
+        }
         let root = OpenDirectory::root(&self.root)?;
         if !StreamRules::read(&root)?.includes(attr) || IgnoreRules::read(&root)?.excludes(parent) {
             return Ok(None);
