@@ -29,6 +29,8 @@ mod hub_io;
 mod lan;
 #[cfg(unix)]
 mod links;
+#[cfg(any(unix, all(windows, test)))]
+mod local_clock;
 #[cfg(unix)]
 mod management_http;
 #[cfg(unix)]

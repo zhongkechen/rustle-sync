@@ -69,15 +69,10 @@ impl Schedule {
         if !self.enabled || self.rules.is_empty() {
             return None;
         }
-        let now: libc::time_t = crate::folder::now().try_into().ok()?;
-        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-        // localtime_r initializes the caller-owned structure on success.
-        let local = unsafe { libc::localtime_r(&now, local.as_mut_ptr()).as_ref()? };
-        let day = (local.tm_wday + 6) % 7;
-        self.rules.iter().find(|rule| {
-            i32::from(rule.day) == day
-                && (i32::from(rule.start)..i32::from(rule.end)).contains(&local.tm_hour)
-        })
+        let local = crate::local_clock::current_local_hour()?;
+        self.rules
+            .iter()
+            .find(|rule| local.matches(rule.day, rule.start, rule.end))
     }
 }
 

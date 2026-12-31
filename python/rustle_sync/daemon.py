@@ -65,7 +65,7 @@ from .protocol import (
     LocalPeerError, SocketWire, StandardKey,
 )
 from .relay import RelayPool
-from .schedule import rate, schedule_rules
+from .schedule import current_rule, rate, schedule_rules
 from .share_links import encode_folder_link, normalize_link_url
 from .store import FolderConfig, FileRecord, Store
 from .tracker import (
@@ -3333,12 +3333,9 @@ class Node:
 
     def _refresh_transfer_policy(self):
         download, upload = self.rates["dlrate"], self.rates["ulrate"]
-        if self.schedule_enabled and self.rules:
-            now = localtime()
-            for rule in self.rules:
-                if rule.day == now.tm_wday and rule.start <= now.tm_hour < rule.end:
-                    download, upload = rule.down_limit, rule.up_limit
-                    break
+        rule = current_rule(self.schedule_enabled, self.rules, localtime)
+        if rule is not None:
+            download, upload = rule.down_limit, rule.up_limit
         self.schedule_paused = download == upload == 0
         paused = self.manual_paused or self.schedule_paused
         directions_changed = (download == 0, upload == 0) != (self.download.limit == 0, self.upload.limit == 0)
