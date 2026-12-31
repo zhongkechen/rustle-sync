@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import errno
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from rustle_sync.protocol import StandardKey
 from rustle_sync.store import FolderConfig, Store
 from rustle_sync.volume import (
     CASE_INSENSITIVE, CASE_SENSITIVE, INSENSITIVE_NORMALIZING, UTF8_ONLY, VolumeBehavior, detect_volume,
+    windows_component_error,
 )
 
 
@@ -93,6 +95,69 @@ class VolumeNameTests(unittest.TestCase):
             limit = os.pathconf(root, "PC_NAME_MAX")
             self.assertEqual(detected.name_max, limit if limit > 0 else None)
 
+    def test_windows_name_vectors(self):
+        fixture = Path(__file__).resolve().parents[2] / "resources/test-vectors/windows-names.json"
+        vectors = json.loads(fixture.read_text(encoding="utf-8"))
+        volume = VolumeBehavior(windows_names=True)
+        for case in vectors["components"]:
+            name = bytes.fromhex(case["hex"])
+            with self.subTest(label=case["label"]):
+                self.assertEqual(windows_component_error(name), case["reason"])
+                self.assertEqual(volume.unrepresentable_path((b"nested", name)), case["reason"] is not None)
+                self.assertFalse(CASE_SENSITIVE.unrepresentable_path((name,)))
+                if case["reason"]:
+                    self.assertIn("component 2", volume.unrepresentable_message((b"nested", name)))
+        for case in vectors["aliases"]:
+            with self.subTest(alias=case):
+                behavior = VolumeBehavior(windows_names=True, case_insensitive=case["insensitive"])
+                self.assertEqual(behavior.reserved_alias(bytes.fromhex(case["hex"])), case["reserved"])
+        self.assertIsNotNone(windows_component_error(b"abc", limit=2))
+
+    def test_windows_name_policy_preserves_signed_history_and_local_file(self):
+        # Apply Windows name policy on a real disposable directory. This
+        # exercises index safety, not Win32/NTFS directory semantics.
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            volume = VolumeBehavior(windows_names=True)
+            root, folder, store, config, key = self.make_folder(work, volume=volume)
+            (root / "document").write_bytes(b"local")
+            folder.scan()
+            bad_name = b"document."
+            bad, _ = self.signed(folder, bad_name, b"remote")
+            self.assertIsNone(folder.can_download(bad))
+            self.assertIn("trailing space or dot", folder.error)
+            self.assertEqual(folder.records[(bad_name,)].entry[b"sig"], bad[b"sig"])
+            self.assertFalse(folder.remote_wins(bad))
+            self.assertEqual((root / "document").read_bytes(), b"local")
+            self.assertNotIn(bad_name, {os.fsencode(p.name) for p in root.iterdir()})
+
+            # A later signed version of this impossible name must retain its
+            # exact bytes and current signature without making a disk write.
+            newer_main = {**bad[b"main"], b"time": 201, b"otime": 2}
+            newer = {b"main": newer_main, b"sig": key.sign_manifest(newer_main)}
+            self.assertIsNone(folder.can_download(newer))
+            self.assertEqual(folder.records[(bad_name,)].entry[b"sig"], newer[b"sig"])
+            sibling, _ = self.signed(folder, b"sibling.txt", b"")
+            self.assertTrue(folder.apply(sibling, lambda *args: None))
+            self.assertTrue((root / "sibling.txt").is_file())
+
+            folder.scan()
+            restarted = self.reopen(config, store, key, volume=volume)
+            restarted.scan()
+            self.assertIn("trailing space or dot", restarted.error)
+            retained = restarted.records[(bad_name,)].entry
+            self.assertEqual(retained[b"main"][b"path"], [bad_name])
+            self.assertEqual(retained[b"sig"], newer[b"sig"])
+            self.assertEqual(retained[b"main"][b"state"], 1)
+            self.assertIsNone(restarted.can_download(newer))
+            deleted_main = {**newer_main, b"state": 2, b"size": 0, b"time": 202, b"otime": 3}
+            deleted = {b"main": deleted_main, b"sig": key.sign_manifest(deleted_main)}
+            self.assertTrue(restarted.apply(deleted, lambda *args: None))
+            self.assertEqual(restarted.records[(bad_name,)].entry[b"sig"], deleted[b"sig"])
+            self.assertNotIn((bad_name,), restarted.name_conflicts)
+            self.assertEqual((root / "document").read_bytes(), b"local")
+            self.assertTrue((root / "sibling.txt").is_file())
+
     def test_f_replica_component_boundary(self):
         from rustle_sync.encrypted import encrypt_path
         key = StandardKey.generate(encrypted=True)
@@ -155,8 +220,8 @@ class VolumeNameTests(unittest.TestCase):
             (root / "README.md").write_bytes(b"destination")
             folder.scan()
             incoming, _ = self.signed(folder, b"Readme.md", b"source-bytes")
-            folder.set_remote_live([(b"README.md",), (b"Readme.md",)])
-            applied = folder.apply(incoming, lambda *args: None)
+            remote_live = frozenset({(b"README.md",), (b"Readme.md",)})
+            applied = folder.apply(incoming, lambda *args: None, remote_live=remote_live)
             self.assertTrue(applied)
             self.assertEqual((root / "README.md").read_bytes(), b"destination")
             self.assertIn("equivalent names", folder.error)
@@ -173,8 +238,8 @@ class VolumeNameTests(unittest.TestCase):
             (root / os.fsdecode(local)).write_bytes(b"nfc-bytes")
             folder.scan()
             incoming, _ = self.signed(folder, remote, b"nfd-bytes")
-            folder.set_remote_live([(local,), (remote,)])
-            self.assertTrue(folder.apply(incoming, lambda *args: None))
+            remote_live = frozenset({(local,), (remote,)})
+            self.assertTrue(folder.apply(incoming, lambda *args: None, remote_live=remote_live))
             remaining = (root / os.fsdecode(local)).read_bytes()
             self.assertEqual(remaining, b"nfc-bytes")
             self.assertIn("equivalent names", folder.error)
@@ -187,7 +252,8 @@ class VolumeNameTests(unittest.TestCase):
             root, folder, *_ = self.make_folder(work, volume=CASE_INSENSITIVE)
             (root / ".sync").mkdir()
             marker = root / ".sync" / "ID"
-            marker.write_bytes(b"keep-metadata")
+            expected_marker = folder.key.share + int(folder.config.id).to_bytes(8, "little", signed=True)
+            marker.write_bytes(expected_marker)
             (root / "Docs").mkdir()
             (root / "Docs" / "a.txt").write_bytes(b"dir")
             folder.scan()
@@ -195,9 +261,8 @@ class VolumeNameTests(unittest.TestCase):
             folder.scan()
             self.assertEqual(self.live_paths(folder), {(b"docs",), (b"docs", b"a.txt")})
             incoming = self.signed_dir(folder, (b".SYNC",))
-            folder.set_remote_live([(b".SYNC",)])
-            self.assertFalse(folder.apply(incoming, lambda *args: None))
-            self.assertEqual(marker.read_bytes(), b"keep-metadata")
+            self.assertFalse(folder.apply(incoming, lambda *args: None, remote_live=frozenset({(b".SYNC",)})))
+            self.assertEqual(marker.read_bytes(), expected_marker)
             self.assertTrue((root / ".sync").is_dir())
 
     def test_unrepresentable_non_utf8_path_is_isolated_on_utf8_only_volume(self):
@@ -249,8 +314,11 @@ class VolumeNameTests(unittest.TestCase):
             folder.scan()
             incoming, data = self.signed(folder, b"Foo.txt", b"rename-payload")
             info = metadata(data)
-            folder.set_remote_live([(b"Foo.txt",)])
-            snapshot = folder.can_download(incoming, snapshot=True)
+            remote_live = frozenset({(b"Foo.txt",)})
+            self.assertIsNone(folder.can_download(incoming))
+            self.assertFalse(folder.error)
+            folder.scan()
+            snapshot = folder.can_download(incoming, snapshot=True, remote_live=remote_live)
             self.assertIsNotNone(snapshot)
             self.assertFalse(folder.error)
 
@@ -258,7 +326,12 @@ class VolumeNameTests(unittest.TestCase):
                 install_chunks(dest_root, (b"Foo.txt",), (data,), before_replace=check_install)
                 return info
 
-            self.assertTrue(folder.apply(incoming, fetch))
+            other = frozenset({(b"foo.txt",), (b"Foo.txt",)})
+            self.assertEqual(folder._classify_equivalent(
+                root, (b"Foo.txt",), folder._live_disk_paths(folder.records), CASE_INSENSITIVE,
+                remote_live=other)[0], "conflict")
+            folder.scan()
+            self.assertTrue(folder.apply(incoming, fetch, remote_live=remote_live))
             self.assertFalse(folder.error)
             self.assertEqual((root / "Foo.txt").read_bytes(), b"rename-payload")
             listed = {os.fsencode(entry.name) for entry in os.scandir(root)}

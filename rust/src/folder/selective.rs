@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
@@ -17,7 +17,7 @@ use crate::crypto::{random, read_path, sha1, RelativePath};
 
 use super::{
     rename_file_noclobber, stamp, Folder, IgnoreRules, Index, OpenDirectory, PlaceholderState,
-    Record, Stamp, INDEX_IMPORT_BATCH,
+    Record, RootIdentity, Stamp, INDEX_IMPORT_BATCH,
 };
 
 pub(super) const SUFFIX: &[u8] = b".rsls";
@@ -553,13 +553,10 @@ impl Folder {
             let root = OpenDirectory::root(&self.root)?;
             let stored = self.stored.as_ref().context("missing persisted folder")?;
             let store = crate::daemon::sqlite_store::SqliteStore::open(&stored.state)?;
-            let identity = store
-                .folder_config(&stored.id)?
-                .and_then(|config| config.get("root_identity").cloned())
-                .map(serde_json::from_value::<[u64; 2]>)
-                .transpose()?;
+            let expected = RootIdentity::from_config(store.folder_config(&stored.id)?.as_ref())?;
+            let identity = root.root_identity()?;
             ensure!(
-                identity == Some(root.identity()?),
+                expected.is_some_and(|prior| prior.accepts(identity)),
                 "shared root identity could not be verified"
             );
             ensure!(
@@ -573,7 +570,7 @@ impl Folder {
                     .any(|(partial, _)| partial == &wire),
                 "removal requires a complete observed file"
             );
-            identity
+            Some(identity)
         } else {
             None
         };
@@ -657,7 +654,7 @@ impl Folder {
                         "selected file changed during removal"
                     );
                     ensure!(
-                        removal_identity == Some(OpenDirectory::root(&self.root)?.identity()?),
+                        removal_identity == Some(OpenDirectory::root(&self.root)?.root_identity()?),
                         "shared root identity changed during removal"
                     );
                     staged_stamp = Some(stamp(&status));
@@ -726,10 +723,20 @@ impl Folder {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn index_unselected_batch(
         &self,
         entries: &[&Value],
         refresh_placeholders: bool,
+    ) -> Result<Vec<bool>> {
+        self.index_unselected_batch_with_remote_live(entries, refresh_placeholders, None)
+    }
+
+    pub(crate) fn index_unselected_batch_with_remote_live(
+        &self,
+        entries: &[&Value],
+        refresh_placeholders: bool,
+        remote_live: Option<&BTreeSet<RelativePath>>,
     ) -> Result<Vec<bool>> {
         let mut handled = vec![false; entries.len()];
         for (batch, result) in entries
@@ -738,7 +745,7 @@ impl Folder {
         {
             // Drop the index guard after each committed batch. Concurrent
             // management requests can change selection before the next one.
-            self.index_unselected_chunk(batch, result)?;
+            self.index_unselected_chunk(batch, result, remote_live)?;
         }
         if refresh_placeholders && handled.iter().any(|&handled| handled) {
             self.refresh_markers_if_needed()?;
@@ -746,11 +753,17 @@ impl Folder {
         Ok(handled)
     }
 
-    fn index_unselected_chunk(&self, entries: &[&Value], handled: &mut [bool]) -> Result<()> {
+    fn index_unselected_chunk(
+        &self,
+        entries: &[&Value],
+        handled: &mut [bool],
+        remote_live: Option<&BTreeSet<RelativePath>>,
+    ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
         if !self.running() || !self.preferences().selective {
             return Ok(());
         }
+        self.verify_bound_root()?;
         let rules = if self.key.kind == b'F' {
             IgnoreRules::default()
         } else {
@@ -767,7 +780,8 @@ impl Folder {
                     }
                 }
             }
-            let Some(mut plan) = self.plan_with_rules(entry, &index, Some(&rules))? else {
+            let Some(mut plan) = self.plan_with_rules(entry, &index, Some(&rules), remote_live)?
+            else {
                 continue;
             };
             if self.wanted(&index, &plan.disk_path)

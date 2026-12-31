@@ -1,0 +1,231 @@
+{
+  "input": [
+    {
+      "label": "drive-root",
+      "input": "C:\\",
+      "output": "C:\\"
+    },
+    {
+      "label": "drive-unicode",
+      "input": "D:\\照片 and files\\😀",
+      "output": "D:\\照片 and files\\😀"
+    },
+    {
+      "label": "drive-forward-slashes",
+      "input": "e:/Reports/2026/",
+      "output": "e:\\Reports\\2026"
+    },
+    {
+      "label": "drive-mixed-separators",
+      "input": "c:/Reports\\June",
+      "output": "c:\\Reports\\June"
+    },
+    {
+      "label": "unc-root",
+      "input": "\\\\server\\Share",
+      "output": "\\\\server\\Share"
+    },
+    {
+      "label": "unc-forward",
+      "input": "//server.example.test/share/Reports/",
+      "output": "\\\\server.example.test\\share\\Reports"
+    },
+    {
+      "label": "unc-unicode",
+      "input": "\\\\Server\\Share\\文件",
+      "output": "\\\\Server\\Share\\文件"
+    },
+    {
+      "label": "unc-admin-share",
+      "input": "\\\\server\\C$\\Reports",
+      "output": "\\\\server\\C$\\Reports"
+    },
+    {
+      "label": "drive-relative",
+      "input": "C:Reports",
+      "output": null
+    },
+    {
+      "label": "drive-only",
+      "input": "D:",
+      "output": null
+    },
+    {
+      "label": "root-relative",
+      "input": "\\Reports",
+      "output": null
+    },
+    {
+      "label": "relative",
+      "input": "Reports\\June",
+      "output": null
+    },
+    {
+      "label": "unix",
+      "input": "/Reports",
+      "output": null
+    },
+    {
+      "label": "non-ascii-drive",
+      "input": "é:/Reports",
+      "output": null
+    },
+    {
+      "label": "unc-incomplete",
+      "input": "\\\\server",
+      "output": null
+    },
+    {
+      "label": "unc-missing-share",
+      "input": "\\\\server\\",
+      "output": null
+    },
+    {
+      "label": "unc-empty-server",
+      "input": "\\\\\\share",
+      "output": null
+    },
+    {
+      "label": "unc-empty-interior",
+      "input": "\\\\server\\Share\\\\Report",
+      "output": null
+    },
+    {
+      "label": "drive-empty-interior",
+      "input": "C:\\Reports\\\\June",
+      "output": null
+    },
+    {
+      "label": "drive-dot",
+      "input": "C:\\Reports\\.\\June",
+      "output": null
+    },
+    {
+      "label": "drive-traversal",
+      "input": "C:\\Reports\\..\\June",
+      "output": null
+    },
+    {
+      "label": "unc-traversal",
+      "input": "\\\\server\\Share\\..\\other",
+      "output": null
+    },
+    {
+      "label": "drive-stream",
+      "input": "C:\\file:stream",
+      "output": null
+    },
+    {
+      "label": "unc-device",
+      "input": "\\\\server\\Share\\CON.txt",
+      "output": null
+    },
+    {
+      "label": "reserved-device",
+      "input": "C:\\NUL",
+      "output": null
+    },
+    {
+      "label": "trailing-dot",
+      "input": "C:\\Reports.",
+      "output": null
+    },
+    {
+      "label": "trailing-space",
+      "input": "C:\\Reports ",
+      "output": null
+    },
+    {
+      "label": "control",
+      "input": "C:\\Reports\u0000",
+      "output": null
+    },
+    {
+      "label": "wildcard",
+      "input": "C:\\*.txt",
+      "output": null
+    },
+    {
+      "label": "verbatim-drive-input",
+      "input": "\\\\?\\C:\\Reports",
+      "output": null
+    },
+    {
+      "label": "verbatim-unc-input",
+      "input": "\\\\?\\UNC\\server\\Share",
+      "output": null
+    },
+    {
+      "label": "device-namespace",
+      "input": "\\\\.\\PhysicalDrive0",
+      "output": null
+    },
+    {
+      "label": "long-component",
+      "input": "C:\\xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "output": null
+    },
+    {
+      "label": "utf16-component-boundary",
+      "input": "C:\\😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀a",
+      "output": "C:\\😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀a"
+    },
+    {
+      "label": "utf16-component-too-long",
+      "input": "C:\\😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "output": null
+    }
+  ],
+  "display": [
+    {
+      "label": "canonical-drive",
+      "input": "\\\\?\\D:\\Reports\\文件",
+      "output": "D:\\Reports\\文件"
+    },
+    {
+      "label": "canonical-unc",
+      "input": "\\\\?\\UNC\\server\\Share\\A B",
+      "output": "\\\\server\\Share\\A B"
+    },
+    {
+      "label": "canonical-unc-lower",
+      "input": "\\\\?\\unc\\server\\Share",
+      "output": "\\\\server\\Share"
+    },
+    {
+      "label": "ordinary-drive",
+      "input": "D:\\Reports",
+      "output": "D:\\Reports"
+    },
+    {
+      "label": "ordinary-unc",
+      "input": "\\\\server\\Share",
+      "output": "\\\\server\\Share"
+    },
+    {
+      "label": "unknown-volume",
+      "input": "\\\\?\\Volume{1234}\\Reports",
+      "output": null
+    },
+    {
+      "label": "verbatim-trailing-dot",
+      "input": "\\\\?\\C:\\Reports.",
+      "output": null
+    },
+    {
+      "label": "verbatim-nonordinary",
+      "input": "\\\\?\\GLOBALROOT\\Device",
+      "output": null
+    },
+    {
+      "label": "verbatim-unc-missing-share",
+      "input": "\\\\?\\UNC\\server",
+      "output": null
+    },
+    {
+      "label": "device-namespace",
+      "input": "\\\\.\\PhysicalDrive0",
+      "output": null
+    }
+  ]
+}

@@ -2,7 +2,6 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
@@ -14,7 +13,11 @@ use openssl::ssl::{ErrorCode, SslAlert, SslStream};
 use subtle::ConstantTimeEq;
 
 use crate::bencode::{bytes, decode, dict, frame, int, Value, MAX_RECORD};
+#[cfg(test)]
+use crate::bridge_stream;
+use crate::bridge_stream::BridgeStream;
 use crate::crypto::{random, sha1};
+use crate::socket_wait::{self, Interest};
 
 const MODULUS: &str = concat!(
     "d77946826e811914b39401d56a0a7843a8e7575d738c672a090ab1187d690dc4",
@@ -258,8 +261,8 @@ fn receive_plain(stream: &mut Stream) -> Result<Value> {
 
 pub(crate) enum Stream {
     Tcp(TcpStream),
-    Relayed(UnixStream, SocketAddr),
-    Utp(UnixStream, SocketAddr),
+    Relayed(BridgeStream, SocketAddr),
+    Utp(BridgeStream, SocketAddr),
     Docker(crate::cli::docker::DockerStream),
     Tls(Box<SslStream<TcpStream>>),
 }
@@ -301,6 +304,7 @@ impl Stream {
     // as a peer failure: corroborate the OS error with nonblocking EOF.
     // The one-byte MSG_PEEK never consumes an unread protocol frame.
     fn socket_option_error(&self, error: io::Error) -> anyhow::Error {
+        #[cfg(unix)]
         if error.raw_os_error() == Some(libc::EINVAL) {
             use rustix::net::{recv, RecvFlags};
             let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
@@ -310,7 +314,7 @@ impl Stream {
                 Self::Relayed(stream, _) | Self::Utp(stream, _) => {
                     recv(stream, &mut probe[..], flags)
                 }
-                Self::Docker(stream) => recv(&stream.socket, &mut probe[..], flags),
+                Self::Docker(stream) => recv(&stream.bridge.socket, &mut probe[..], flags),
                 Self::Tls(stream) => recv(stream.get_ref(), &mut probe[..], flags),
             };
             if matches!(closed, Ok((_, 0))) {
@@ -325,7 +329,7 @@ impl Stream {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.set_read_timeout(timeout),
-            Self::Docker(stream) => stream.socket.set_read_timeout(timeout),
+            Self::Docker(stream) => stream.bridge.socket.set_read_timeout(timeout),
             Self::Tls(stream) => stream.get_ref().set_read_timeout(timeout),
         }
         .map_err(|error| self.socket_option_error(error))
@@ -342,7 +346,7 @@ impl Stream {
             Self::Relayed(stream, _) | Self::Utp(stream, _) => {
                 stream.set_write_timeout(Some(IO_TIMEOUT))
             }
-            Self::Docker(stream) => stream.socket.set_write_timeout(Some(IO_TIMEOUT)),
+            Self::Docker(stream) => stream.bridge.socket.set_write_timeout(Some(IO_TIMEOUT)),
             Self::Tls(stream) => stream.get_ref().set_write_timeout(Some(IO_TIMEOUT)),
         }
         .map_err(|error| self.socket_option_error(error))
@@ -360,15 +364,22 @@ impl Stream {
     fn peek(&mut self) -> io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.peek(&mut [0]),
-            Self::Relayed(stream, _) | Self::Utp(stream, _) => {
-                rustix::net::recv(stream, &mut [0][..], rustix::net::RecvFlags::PEEK)
-                    .map(|(_, length)| length)
-                    .map_err(Into::into)
-            }
+            Self::Relayed(stream, _) | Self::Utp(stream, _) => socket_wait::bridge_peek(stream),
             Self::Docker(stream) => {
-                rustix::net::recv(&stream.socket, &mut [0][..], rustix::net::RecvFlags::PEEK)
+                #[cfg(unix)]
+                {
+                    rustix::net::recv(
+                        &stream.bridge.socket,
+                        &mut [0][..],
+                        rustix::net::RecvFlags::PEEK,
+                    )
                     .map(|(_, length)| length)
                     .map_err(Into::into)
+                }
+                #[cfg(windows)]
+                {
+                    stream.bridge.socket.peek(&mut [0])
+                }
             }
             Self::Tls(stream) => loop {
                 match stream.ssl_peek(&mut [0]) {
@@ -410,10 +421,10 @@ impl Stream {
     }
 
     pub(crate) fn advanced_opening(mut self, length: [u8; 4]) -> Result<(TcpStream, [u8; 32])> {
-        ensure!(
-            u32::from_be_bytes(length) == 44,
-            "invalid advanced TLS opening length"
-        );
+        let length = u32::from_be_bytes(length);
+        if length != 44 {
+            return Err(InvalidOpeningLength(length).into());
+        }
         let mut greeting = [0; 44];
         read_exact(&mut self, &mut greeting)?;
         let share = decode(&greeting)?.data("share")?.try_into()?;
@@ -424,12 +435,24 @@ impl Stream {
     }
 }
 
+/// Keep the ordinary error text independent of the untrusted opening bytes.
+#[derive(Debug)]
+pub(crate) struct InvalidOpeningLength(pub(crate) u32);
+
+impl std::fmt::Display for InvalidOpeningLength {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("invalid advanced TLS opening length")
+    }
+}
+
+impl std::error::Error for InvalidOpeningLength {}
+
 impl Read for Stream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.read(out),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.read(out),
-            Self::Docker(stream) => stream.socket.read(out),
+            Self::Docker(stream) => stream.bridge.socket.read(out),
             Self::Tls(stream) => match stream.read(out) {
                 Ok(size) => Ok(size),
                 Err(error) if is_tls_eof_io(&error) => Ok(0),
@@ -444,7 +467,7 @@ impl Write for Stream {
         match self {
             Self::Tcp(stream) => stream.write(data),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.write(data),
-            Self::Docker(stream) => stream.socket.write(data),
+            Self::Docker(stream) => stream.bridge.socket.write(data),
             Self::Tls(stream) => match stream.write(data) {
                 Ok(size) => Ok(size),
                 Err(error) if is_tls_eof_io(&error) => {
@@ -459,7 +482,7 @@ impl Write for Stream {
         match self {
             Self::Tcp(stream) => stream.flush(),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => stream.flush(),
-            Self::Docker(stream) => stream.socket.flush(),
+            Self::Docker(stream) => stream.bridge.socket.flush(),
             Self::Tls(stream) => stream.flush(),
         }
     }
@@ -712,7 +735,6 @@ impl Tunnel {
             ErrorCode, Ssl, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
             SslVerifyMode, SslVersion,
         };
-        use rustix::event::{poll, PollFd, PollFlags, Timespec};
         ensure!(
             share.len() == 20 && password.len() == 20,
             "invalid standard TLS-PSK credential"
@@ -746,17 +768,12 @@ impl Tunnel {
             );
             let flags = match tls.connect() {
                 Ok(()) => break,
-                Err(error) if error.code() == ErrorCode::WANT_READ => PollFlags::IN,
-                Err(error) if error.code() == ErrorCode::WANT_WRITE => PollFlags::OUT,
+                Err(error) if error.code() == ErrorCode::WANT_READ => Interest::Read,
+                Err(error) if error.code() == ErrorCode::WANT_WRITE => Interest::Write,
                 Err(error) => bail!("standard TLS-PSK authentication failed: {error}"),
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout = Timespec::try_from(remaining)?;
-            let mut fds = [PollFd::new(tls.get_ref(), flags)];
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
+            socket_wait::wait_tcp_until(tls.get_ref(), flags, deadline, || false)
+                .context("standard TLS-PSK handshake wait failed")?;
         }
         tls.get_ref().set_nonblocking(false)?;
         let stream = Stream::Tls(Box::new(tls));
@@ -1242,7 +1259,7 @@ fn socket_bytes(address: SocketAddr) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
-    let (a, b) = UnixStream::pair()?;
+    let (a, b) = bridge_stream::pair()?;
     let endpoint = |socket, local, remote| Tunnel {
         stream: Stream::Relayed(socket, "127.0.0.1:1".parse().unwrap()),
         tx: None,
@@ -1264,7 +1281,7 @@ pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
 
 #[test]
 fn invalid_socket_option_is_transient_only_after_confirmed_eof() -> Result<()> {
-    let (socket, mut remote) = UnixStream::pair()?;
+    let (socket, mut remote) = bridge_stream::pair()?;
     let stream = Stream::Relayed(socket, "127.0.0.1:1".parse()?);
     let invalid_option = || io::Error::from_raw_os_error(libc::EINVAL);
     let live = stream.socket_option_error(invalid_option());

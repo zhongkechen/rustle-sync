@@ -23,6 +23,7 @@ from .codec import decode, encode, frame, number, pack, sha, sha256, uint
 from .encrypted import keccak256
 from .identity import generate_peer_id
 from .pq_transcript import GREETING, SRP_DICTIONARY_LIMIT
+from .process_bridge import process_bridge
 
 
 MODULUS = bytes.fromhex(
@@ -372,11 +373,6 @@ class Tunnel:
         self.compressed_tx_raw_bytes = 0
         self.compressed_tx_wire_bytes = 0
         if secure_share is None:
-            if isinstance(password, StandardKey) and password.is_master:
-                # Native 3.1.3 sends plaintext manifests on 36-byte M-share SRP
-                # sessions while signing the encrypted wire_main; use type=4
-                # ciphertext transport until plaintext-manifest verification lands.
-                password = password.for_manifest_transport()
             self.share, self.tx, self.rx, session, self.full_encryption_auth = _authenticate(
                 wire, password, share=share,
             )
@@ -442,13 +438,8 @@ class Tunnel:
         tunnel.compressed_tx_raw_bytes = 0
         tunnel.compressed_tx_wire_bytes = 0
         if secure_share is None:
-            def transport_key(share):
-                key = get_password(share)
-                if isinstance(key, StandardKey) and key.is_master:
-                    return key.for_manifest_transport()
-                return key
             tunnel.share, tunnel.tx, tunnel.rx, session, tunnel.full_encryption_auth = _authenticate_responder(
-                wire, transport_key,
+                wire, get_password,
             )
             tunnel.invite_binding = sha256(session)
         else:
@@ -717,8 +708,8 @@ def open_state(tunnel, public, password, local_root=None, *, version=VERSION,
     if advanced_key is None:
         hash_fn = sha256 if len(password) == 32 else sha
         check_pk = (lambda pk: len(pk) == 32 and hash_fn(pk) == password) if verify_public is None else verify_public
-        remote_public = remote[b"pk"]
-        if not check_pk(remote_public):
+        remote_public = remote.get(b"pk")
+        if remote_public is None or not check_pk(remote_public):
             if share_public is None or not check_pk(share_public):
                 raise ValueError("Remote identity does not match the authorized share")
             remote_public = share_public
@@ -931,7 +922,7 @@ def open_share(wire, address, port, key, *, peer_id=None, verbose=True):
 def transport(address, port, network=None, *, relay_address=None):
     if network:
         internal = subprocess.check_output(
-            ["docker", "network", "inspect", "--format", "{{.Internal}}", network],
+            ["docker", "network", "inspect", "--format", "{{.Internal}}", "--", network],
             text=True,
         ).strip()
         if internal != "true":
@@ -946,17 +937,8 @@ def transport(address, port, network=None, *, relay_address=None):
             'exec 3<>/dev/tcp/$1/$2; cat <&3 & cat >&3',
             "relay", str(address), str(port),
         ])
-        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
-            try:
-                yield Wire(process.stdout, process.stdin)
-            finally:
-                with suppress(BrokenPipeError):
-                    process.stdin.close()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.terminate()
-                    process.wait(timeout=5)
+        with process_bridge(argv) as sock:
+            yield SocketWire(sock)
     else:
         if relay_address is not None:
             raise ValueError("A relay address requires an internal Docker network")

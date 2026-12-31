@@ -4,10 +4,11 @@ English | [简体中文](0001-local-storage-format.zh-CN.md)
 
 **Status** Draft · **Format** v1 · **SQLite baseline** [#7](https://github.com/zhongkechen/rustle-sync/pull/7)
 
-This draft defines the **target v1 format** for both daemons. Rustle Sync
-has no stable release. Earlier development volumes carry no compatibility
-or migration requirement. Rust and Python at the same revision must agree
-on the whole format, including interrupted operations.
+This draft defines the **target v1 format** for both daemons. The SQLite
+baseline shipped in `v0.6.0`, while the protected-volume and encryption
+extensions below remain draft and unimplemented. Earlier development volumes
+carry no compatibility or migration requirement. Rust and Python at the same
+revision must agree on the whole format, including interrupted operations.
 
 **Implementation status.** The daemons share a SQLite schema. The protected
 layout, recovery generations, snapshot records and other requirements below
@@ -313,11 +314,53 @@ must leave that checkpoint and the live working tree untouched.
 
 ## Identity and folder registrations
 
-A connected writable registration can persist a local root identity in
+Connected numeric share registrations persist local root observations in
 `folders.config.root_identity` as two unsigned integers `[st_dev, st_ino]`.
-This is local observation state, not part of the signed network history.
-A missing or different root must not produce deletions. An explicit reconnect
-can clear this observation together with the earlier root's file fingerprints.
+For a newly verified registration, create `.sync/ID` atomically via a
+temporary file and no-replace rename or hard link if absent (falling back to
+exclusive creation on volumes that support neither, such as exFAT): the actual
+share identifier followed by the signed 64-bit local folder ID in little-endian
+order (28 bytes for a normal A/B share). Never overwrite an existing ID. On
+first-time binding, an existing share-only marker or a marker for the same
+share with an earlier 8-byte local folder ID is accepted and its full hash is
+bound. Store the SHA-256 of the complete observed ID bytes in
+`folders.config.root_id_hash` (64 lowercase hex characters). Missing,
+truncated, changed or symbolic-link markers cannot authorize a bound root.
+These fields are local observations, not signed network history.
+
+`root_volume_uuid` is a verified nonzero 16-byte filesystem volume UUID as
+32 lowercase hex characters, queried from the opened root directory: APFS
+on macOS, ext-family and XFS on Linux. Linux uses FS_IOC_GETFSUUID or the
+filesystem-specific ext4/XFS ABI when available. Btrfs additionally requires
+`root_subvolume` (48 lowercase hex characters: 8-byte little-endian tree ID
+followed by 16-byte subvolume UUID; when `BTRFS_IOC_GET_SUBVOL_INFO` is
+unavailable unprivileged, `statx(STATX_SUBVOL)` supplies the nonzero tree ID
+with a zero UUID).
+No path, mount name, ephemeral device number or generic statfs ID is treated
+as a persistent volume identifier. Unsupported filesystems or inaccessible
+ioctls retain the exact pair check; they cannot automatically accept a
+renumbered device.
+
+Only a previously verified matching complete ID hash, filesystem UUID,
+optional Btrfs subvolume and inode allow a changed device number. Copying
+only the ID onto a new directory or volume never authorizes it. Rebase the
+device component of file observations and partial predecessor fingerprints
+on that old root device in one SQLite transaction with the new root pair.
+Leave other devices, other fingerprint fields and signed entries unchanged.
+A known UUID/subvolume that is missing or differs also fails when the
+numeric pair matches. A legacy record lacking the ID hash or UUID must
+match its full prior pair before backfill; a populated index without a
+pair still requires the existing local file witness. The full observed
+identity must remain unchanged during a scan or signed removal.
+
+A missing or different root must not produce deletions. Restore the actual
+mount and original ID, or independently verify the intended directory and
+explicitly disconnect/reconnect to reset its local identity and observations.
+Do not copy an ID as a substitute for that verification. A byte-for-byte
+clone retaining filesystem UUID, inode, subvolume and ID is not
+distinguishable by these identifiers; avoid duplicate filesystem UUIDs.
+Older binaries do not enforce the new fields; use updated implementations
+for handoffs relying on this protection.
 
 Persist device settings, pause state, folder preferences, selections and
 exclusions across handoffs. In this document, `settings.peer_id` means

@@ -11,12 +11,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from cli_helpers import cli_output, wait_for_cli_list
+from cli_helpers import SNAPSHOT_CHANGED_ERRORS, cli_output, wait_for_cli_list
 from client_adapters import cli_invocation
 from client_adapters import LOOPBACK
 from disk_contract import decode, encode
 from fixtures import DaemonTestCase
 from profiles import requires_version
+from rustle_adapter import rustle_spec
 from sync_scenarios import wait_for, write
 from xattr_helpers import getxattr, listxattr, setxattr
 
@@ -99,13 +100,57 @@ def stopped_partial_fixture(original, share, *, share_local_index):
     return name.decode(), payload, stage
 
 
+def serve_changing_snapshot_fixture():
+    """Advertise a real signed root, then change one file before serving its tree."""
+    from rustle_sync.__main__ import main
+    from rustle_sync.peer import PeerSession
+
+    ordinary = PeerSession.state
+    marker = Path("snapshot-change")
+
+    def state(self, channel_id, channel, message, record_size):
+        ordinary(self, channel_id, channel, message, record_size)
+        if message.get(b"m") != b"get_root" or not marker.exists():
+            return
+        action = marker.read_text()
+        if action not in ("add", "delete"):
+            return
+        # This fixture intentionally violates the normal immutable state-channel
+        # snapshot contract. Both generations come from real filesystem scans;
+        # no signature or client verification is modified or mocked.
+        with self.folder.lock:
+            advertised = channel.tree.root
+            root = Path(self.folder.config.path)
+            if action == "add":
+                (root / "new.txt").write_bytes(b"new")
+            else:
+                (root / "gone.txt").unlink()
+            self.folder.scan()
+            self.refresh_tree()
+            channel.tree = self.tree
+            if advertised == channel.tree.root:
+                raise AssertionError("Fixture did not change the signed root")
+            marker.write_text(f"changed-{action}")
+
+    PeerSession.state = state
+    main()
+
+
 class CLIWorkflowTests(DaemonTestCase):
     port_pairs = 4  # Two importer directions, each with and without a source ID.
 
-    def run_cli(self, *args, polling=False, protected_keys=()):
+    def run_cli(self, *args, protected_keys=()):
         result = subprocess.run(cli_invocation(self.command, *map(str, args)), cwd=self.root,
                                 capture_output=True, text=True, timeout=40)
-        return cli_output(result, polling=polling, protected_keys=protected_keys)
+        return cli_output(result, protected_keys=protected_keys)
+
+    def poll_cli_list(self, peer, *, all_entries=False, protected_keys=()):
+        # Construct a read-only command here. Generic run_cli (including
+        # publish/delete) cannot opt into snapshot retries.
+        args = (*peer, "list", *(("--all",) if all_entries else ()))
+        result = subprocess.run(cli_invocation(self.command, *map(str, args)), cwd=self.root,
+                                capture_output=True, text=True, timeout=40)
+        return cli_output(result, polling=True, protected_keys=protected_keys)
 
     @requires_version("v2", feature="management")
     def test_serve_parallel_peer_limit_uses_cli_override_and_validates_range(self):
@@ -153,8 +198,8 @@ class CLIWorkflowTests(DaemonTestCase):
         self.assertEqual(nested.read_bytes(), note.read_bytes())
 
         def root_file_visible(name):
-            listing = self.run_cli(*peer, "list", polling=True,
-                                   protected_keys=(owner["key"], owner["read_key"]))
+            listing = self.poll_cli_list(peer,
+                                         protected_keys=(owner["key"], owner["read_key"]))
             return any(line.split("\t", 1)[0] in (name, repr(name))
                        for line in listing.splitlines())
 
@@ -239,20 +284,79 @@ class CLIWorkflowTests(DaemonTestCase):
             self.run_cli(*args)
             self.assertEqual(peer_id_file.read_bytes(), stored)
 
+    @requires_version("v2", feature="sync", peer_fixture="changing signed snapshot sender")
+    def test_cli_readiness_retries_only_changed_signed_snapshot(self):
+        directory = str(Path(__file__).resolve().parent)
+        bootstrap = (f"import sys; sys.path.insert(0, {directory!r}); "
+                     "from test_cli_workflows import serve_changing_snapshot_fixture; "
+                     "serve_changing_snapshot_fixture()")
+        owner = self.make_node("changing-snapshot",
+                               command=rustle_spec([sys.executable, "-c", bootstrap]))
+        owner.start(10)
+        (owner.share / "stable.txt").write_bytes(b"stable")
+        (owner.share / "gone.txt").touch()
+        share = owner.add("ab")
+        key_file = self.root / "read.key"
+        with open(key_file, "x", encoding="ascii",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+            out.write(share["read_key"])
+        prefix = cli_invocation(self.command, "cli", "--peer",
+                                f"{LOOPBACK}:{owner.peer_port}", "--key-file", str(key_file))
+        protected = (share["key"], share["read_key"])
+
+        def run(*args):
+            return subprocess.run([*prefix, "list", *args], cwd=self.root,
+                                  capture_output=True, text=True, timeout=40)
+
+        initial = ("file\tlive\t'gone.txt'\t0\t0/0\n"
+                   "file\tlive\t'stable.txt'\t6\t1/1\n")
+        wait_for_cli_list("initial signed snapshot", 15,
+                          lambda: cli_output(run("--all"), protected_keys=protected,
+                                             polling=True) == initial)
+        added = ("file\tlive\t'gone.txt'\t0\t0/0\n"
+                 "file\tlive\t'new.txt'\t3\t1/1\n"
+                 "file\tlive\t'stable.txt'\t6\t1/1\n")
+        deleted = added.replace("file\tlive\t'gone.txt'", "file\tdeleted\t'gone.txt'")
+        marker = owner.root / "snapshot-change"
+        for action, expected in (("add", added), ("delete", deleted)):
+            with self.subTest(action=action):
+                marker.write_text(action)
+                attempts = []
+
+                def listed():
+                    result = run("--all")
+                    # Keep only the rejection shape (not keys or output).
+                    attempts.append((result.returncode, bool(result.stdout),
+                                     result.stderr.strip() in SNAPSHOT_CHANGED_ERRORS))
+                    return cli_output(result, protected_keys=protected, polling=True) == expected
+
+                wait_for_cli_list(f"verified snapshot after {action}", 15, listed)
+                self.assertEqual(marker.read_text(), f"changed-{action}")
+                self.assertEqual(attempts[0], (1, False, True))
+                self.assertEqual(attempts[-1], (0, True, False))
+                self.assertEqual(cli_output(run("--all"), protected_keys=protected), expected)
+
+        self.assertEqual(cli_output(run(), protected_keys=protected),
+                         "'new.txt'\t3\t1/1\n'stable.txt'\t6\t1/1\n")
+        self.assertEqual((owner.share / "stable.txt").read_bytes(), b"stable")
+        self.assertEqual((owner.share / "new.txt").read_bytes(), b"new")
+        self.assertFalse((owner.share / "gone.txt").exists())
+
     @requires_version("v2", feature="sync")
     def test_cli_list_has_exact_rows_and_symlink_target(self):
         daemon = self.start_node("cli-list", command=self.peer_command)
         owner = daemon.add("ab")
-        key_file = self.root / "read.key"
-        with open(key_file, "x", encoding="ascii",
+        key_file = self.root / "读取.key"
+        with open(key_file, "x", encoding="utf-8-sig", newline="",
                   opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
-            out.write(owner["read_key"])
+            out.write(owner["read_key"] + "\r\n")
         prefix = cli_invocation(self.command, "cli", "--peer",
                                 f"{LOOPBACK}:{daemon.peer_port}", "--key-file", str(key_file))
 
         def listing(*args, polling=False):
             result = subprocess.run([*prefix, "list", *args], cwd=self.root,
-                                    capture_output=True, text=True, timeout=40)
+                                    capture_output=True, encoding="utf-8", timeout=40,
+                                    env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp437"})
             stdout = cli_output(result, polling=polling,
                                 protected_keys=(owner["key"], owner["read_key"]))
             self.assertEqual(result.stderr, "")
@@ -324,8 +428,9 @@ class CLIWorkflowTests(DaemonTestCase):
         # Readiness is the same wire-visible behavior the user sees, not an
         # index or management operation implemented by the assisting peer.
         wait_for_cli_list("CLI list to show the published fixture", 15,
-                          lambda: name in self.run_cli(*peer, "list", "--all", polling=True,
-                                                      protected_keys=(owner["key"], owner["read_key"])))
+                          lambda: name in self.poll_cli_list(
+                              peer, all_entries=True,
+                              protected_keys=(owner["key"], owner["read_key"])))
         pulled = self.root / "pulled"
         self.run_cli(*peer, "pull", pulled)
         self.assertEqual((pulled / name).read_bytes(), fixture)
@@ -388,8 +493,8 @@ class CLIWorkflowTests(DaemonTestCase):
         peer = ("cli", "--peer", f"{LOOPBACK}:{daemon.peer_port}", "--key-file", key_file)
         daemon.control("share_rescan", id=owner["id"])
         wait_for_cli_list("receiver StreamsList policy to be indexed", 15,
-                          lambda: "receiver-policy-probe.txt/user.policy-probe" in self.run_cli(
-                              *peer, "list", "--all", polling=True,
+                          lambda: "receiver-policy-probe.txt/user.policy-probe" in self.poll_cli_list(
+                              peer, all_entries=True,
                               protected_keys=(owner["key"], owner["read_key"])))
         self.assertEqual(rules.read_text(), "user.*\n")
         self.run_cli(*peer, "publish", source, "--remote-path", "attrs")
@@ -521,7 +626,7 @@ class CLIWorkflowTests(DaemonTestCase):
     @requires_version("v2", feature="migration")
     def test_migration_report_distinguishes_preview_from_import(self):
         node = self.make_node("migration-report")
-        original = node.root / "old"
+        original = node.root / "old # % 雪"
         stopped_share_fixture(original, node.share)
         destination = node.root / "new-state"
         args = ("migrate", original, destination, "--map", f"/old-share={node.share}")
@@ -543,7 +648,7 @@ class CLIWorkflowTests(DaemonTestCase):
         for kind in ("D", "E", "F"):
             with self.subTest(kind=kind):
                 node = self.make_node("migrate-selective-" + kind)
-                original = node.root / "old"
+                original = node.root / "old # % 雪"
                 result = subprocess.run([sys.executable, str(Path(__file__).with_name("encrypted_migration_fixture.py"))],
                                         input=json.dumps({"original": str(original), "share": str(node.share),
                                                           "kind": kind}),
@@ -643,8 +748,10 @@ class CLIWorkflowTests(DaemonTestCase):
                 raw = encode(state)
                 (original / "sync.dat").write_bytes(
                     b"d10:.fileguard40:" + sha1(raw).hexdigest().encode() + raw[1:])
-                config = node.root / "original.json"
-                config.write_text(json.dumps({"shared_folders": [{"dir": "/old-share", **startup}]}))
+                config = node.root / "原始配置.json"
+                config.write_bytes(("\ufeff// 原始配置\r\n" + json.dumps(
+                    {"shared_folders": [{"dir": "/old-share", **startup}]}, ensure_ascii=False
+                )).encode("utf-8"))
                 args = ("migrate", original, node.state, "--map",
                         f"/old-share={node.share}", "--config", config)
                 source = original / "sync.dat"

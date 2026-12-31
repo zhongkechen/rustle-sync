@@ -19,6 +19,7 @@ RUN useradd --uid 10001 --user-group --home-dir /data --no-create-home --shell /
     && install -d -o rustle -g rustle -m 0750 /data
 ENV HOME=/data
 ENV MALLOC_ARENA_MAX=2
+LABEL io.github.zhongkechen.rustle-sync.implementation="rust"
 WORKDIR /data
 USER 10001:10001
 VOLUME ["/data"]

@@ -37,6 +37,12 @@ impl AttributeStamp {
         }
     }
 
+    pub(super) fn rebase_device(&mut self, old: u64, new: u64) {
+        if self.dev == old {
+            self.dev = new;
+        }
+    }
+
     pub(super) fn value(self) -> Result<Value> {
         Ok(Value::List(vec![
             bytes(b"xattr"),
@@ -389,6 +395,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         if !self.wants_ciphertext_stream(entry, &index)? {
             return Ok(());
         }
@@ -451,6 +458,9 @@ impl Folder {
             .split_last()
             .context("invalid extended attribute path")?;
         ensure!(!parent.is_empty(), "extended attribute has no parent file");
+        if self.windows_names_enabled() && self.volume().unrepresentable_path(parent) {
+            return Ok(None);
+        }
         let root = OpenDirectory::root(&self.root)?;
         if !StreamRules::read(&root)?.includes(attr) || IgnoreRules::read(&root)?.excludes(parent) {
             return Ok(None);
@@ -523,6 +533,7 @@ impl Folder {
         payload: Option<(Vec<u8>, Value)>,
     ) -> Result<()> {
         let mut index = self.index.lock().unwrap();
+        self.verify_bound_root()?;
         let Some(current) = self.attribute_plan(&pending.entry, &index)? else {
             return Ok(());
         };

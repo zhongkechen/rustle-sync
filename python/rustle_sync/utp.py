@@ -13,6 +13,8 @@ import struct
 from threading import Event, RLock, Thread
 import time
 
+from .socket_binding import open_udp_socket
+
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +40,8 @@ UTP_MAX_CWND_INCREASE = 3000   # BEP 29 MAX_CWND_INCREASE_PACKETS_PER_RTT
 UTP_BASE_DELAY_WINDOW = 120.0
 UTP_MIN_RTO = 0.25
 UTP_MAX_RTO = 3.0
+UTP_MAX_TRANSMISSIONS = 12
+UTP_FAST_RETRANSMIT_INTERVAL = 0.05
 UTP_KEEPALIVE_INTERVAL = 15.0
 UTP_IDLE_TIMEOUT = 45.0
 UTP_HALF_CLOSE_TIMEOUT = 8.0
@@ -287,6 +291,7 @@ class UtpEndpoint:
         on_datagram=None,
         enable_ipv6: bool = True,
         udp_socket=None,
+        dual_wildcard: bool = True,
     ):
         self.on_incoming = on_incoming
         self.on_datagram = on_datagram
@@ -303,7 +308,14 @@ class UtpEndpoint:
             self._sock = udp_socket
             self._is_ipv6 = self._sock.family == socket.AF_INET6
         else:
-            self._sock, self._is_ipv6 = self._open_udp_socket(bind_address, enable_ipv6=enable_ipv6)
+            try:
+                self._sock, self._is_ipv6 = self._open_udp_socket(
+                    bind_address, enable_ipv6=enable_ipv6, dual_wildcard=dual_wildcard,
+                )
+            except BaseException:
+                self._wake_r.close()
+                self._wake_w.close()
+                raise
         self._sock.setblocking(False)
         self.bind_host = self._sock.getsockname()[0]
         self.port = int(self._sock.getsockname()[1])
@@ -312,27 +324,21 @@ class UtpEndpoint:
         self._thread.start()
 
     @staticmethod
-    def _open_udp_socket(bind_address: tuple[str, int], *, enable_ipv6: bool) -> tuple[socket.socket, bool]:
+    def _open_udp_socket(bind_address: tuple[str, int], *, enable_ipv6: bool,
+                         dual_wildcard: bool = True) -> tuple[socket.socket, bool]:
         host, port = bind_address
         want_v6 = (":" in host) or (host == "0.0.0.0" and enable_ipv6 and socket.has_ipv6)
         if want_v6:
             try:
-                sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                if host in ("0.0.0.0", "::", ""):
-                    with suppress(OSError):
-                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-                    sock.bind(("::", port))
-                else:
-                    sock.bind((host, port))
+                sock = open_udp_socket(
+                    ("::" if host in ("0.0.0.0", "::", "") else host, port),
+                    socket.AF_INET6, reuse_address=True, dual_wildcard=dual_wildcard,
+                )
                 return sock, True
             except OSError:
                 if ":" in host:
                     raise
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
-        return sock, False
+        return open_udp_socket((host, port), socket.AF_INET, reuse_address=True), False
 
     def _wake(self) -> None:
         with suppress(OSError):
@@ -467,6 +473,12 @@ class UtpEndpoint:
 
     def _handle_ack(self, conn: _UtpConn, pkt: UtpPacket, now: float) -> None:
         conn.peer_wnd = pkt.wnd_size
+        if not conn.inflight:
+            return
+        # Ignore stale/future ACKs outside the bounded send sequence range.
+        oldest = next(iter(conn.inflight))
+        if _seq_diff(pkt.ack_nr, (oldest - 1) & 0xFFFF) < 0 or _seq_diff(conn.seq_nr, pkt.ack_nr) <= 0:
+            return
         acked_bytes = 0
         acked_any = False
 
@@ -474,10 +486,12 @@ class UtpEndpoint:
         for seq in list(conn.inflight):
             if _seq_diff(pkt.ack_nr, seq) >= 0:
                 entry = conn.inflight.pop(seq)
-                acked_bytes += max(1, len(entry.payload))
                 acked_any = True
-                if entry.transmissions == 1:
-                    conn.update_rtt(now - entry.sent_at)
+                # SACK already credited these bytes and the first RTT sample.
+                if not entry.sacked:
+                    acked_bytes += max(1, len(entry.payload))
+                    if entry.transmissions == 1:
+                        conn.update_rtt(now - entry.sent_at)
 
         # SACK bitmask processing (BEP 29 extension type 1)
         sacked_count = 0
@@ -490,10 +504,13 @@ class UtpEndpoint:
                     if val & (1 << bit_idx):
                         s_seq = (base + byte_idx * 8 + bit_idx) & 0xFFFF
                         entry = conn.inflight.get(s_seq)
-                        if entry is not None and not entry.sacked:
-                            entry.sacked = True
-                            acked_bytes += max(1, len(entry.payload))
-                        sacked_count += 1
+                        if entry is not None:
+                            sacked_count += 1
+                            if not entry.sacked:
+                                entry.sacked = True
+                                acked_bytes += max(1, len(entry.payload))
+                                if entry.transmissions == 1:
+                                    conn.update_rtt(now - entry.sent_at)
 
         if acked_bytes > 0:
             conn.update_ledbat(pkt.timestamp_diff_us, acked_bytes, now)
@@ -514,7 +531,8 @@ class UtpEndpoint:
                     key=lambda e: _seq_diff(e.seq_nr, (pkt.ack_nr + 1) & 0xFFFF),
                     default=None,
                 )
-                if oldest is not None and now - oldest.sent_at >= 0.05:
+                if (oldest is not None and oldest.transmissions < UTP_MAX_TRANSMISSIONS
+                        and now - oldest.sent_at >= UTP_FAST_RETRANSMIT_INTERVAL):
                     conn.cwnd = max(UTP_MIN_CWND, conn.cwnd // 2)
                     oldest.sent_at = now
                     oldest.transmissions += 1
@@ -759,7 +777,7 @@ class UtpEndpoint:
                         conn.failed = True
                         self._teardown_conn(conn, send_reset=False)
                         break
-                    if entry.transmissions >= 12:
+                    if entry.transmissions >= UTP_MAX_TRANSMISSIONS:
                         conn.failed = True
                         self._teardown_conn(conn, send_reset=True)
                         break

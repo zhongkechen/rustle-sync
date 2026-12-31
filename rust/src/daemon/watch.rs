@@ -544,7 +544,13 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "windows", test))]
+#[path = "watch/windows.rs"]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows as platform;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod platform {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -578,11 +584,11 @@ impl Watch {
 
     /// None means no notification; an inner None requests a full scan.
     pub(super) fn wait(&mut self, timeout: Duration) -> Option<Option<BTreeSet<PathBuf>>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.0.wait(timeout).map(Some)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             self.0.wait(timeout).then_some(None)
         }

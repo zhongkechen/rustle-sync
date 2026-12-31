@@ -14,6 +14,7 @@ from threading import Condition, Event, RLock, Thread
 import time
 
 from .codec import decode, encode, sha
+from .socket_binding import open_udp_socket
 from .tracker import format_host_port, parse_host_port
 from .udp_limits import ResponseBudget
 
@@ -393,6 +394,7 @@ class DhtNode:
         peer_ttl: float = DEFAULT_PEER_TTL,
         query_timeout: float = QUERY_TIMEOUT,
         initial_nodes=(),
+        dual_wildcard: bool = True,
     ):
         self.node_id = secrets.token_bytes(NODE_ID_LEN) if node_id is None else bytes(node_id)
         if len(self.node_id) != NODE_ID_LEN:
@@ -446,17 +448,9 @@ class DhtNode:
         else:
             host, port = bind_address
             self.bind_host = host
-            if ":" in host:
-                sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-                if host in ("::", ""):
-                    with suppress(OSError):
-                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-                sock.bind((host, port))
-                self._sock_family = socket.AF_INET6
-            else:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.bind((host, port))
-                self._sock_family = socket.AF_INET
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            sock = open_udp_socket((host, port), family, dual_wildcard=dual_wildcard)
+            self._sock_family = family
             sock.setblocking(False)
             self._sock = sock
             self.port = sock.getsockname()[1]

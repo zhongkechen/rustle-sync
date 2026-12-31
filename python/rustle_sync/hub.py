@@ -2,14 +2,14 @@
 
 """Lightweight Tracker, Relay, configuration and share-link HTTP server."""
 
-from contextlib import suppress
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import signal
 import socket
-import socketserver
 from threading import Event, Thread
 
+from .socket_binding import bind_tcp_server
 from .daemon import endpoint
 from .dht import DhtNode
 from .relay import RelayServer
@@ -75,10 +75,7 @@ class SyncConfServer(ThreadingHTTPServer):
         super().__init__(server_address, _SyncConfHandler)
 
     def server_bind(self):
-        if self.address_family == socket.AF_INET6 and self.server_address[0] in ("::", ""):
-            with suppress(OSError):
-                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        socketserver.TCPServer.server_bind(self)
+        bind_tcp_server(self, dual_wildcard=True)
         host, port = self.server_address[:2]
         self.server_name = host
         self.server_port = port
@@ -114,14 +111,27 @@ class HubServer:
         self.public_host = public_host
         self.public_host6 = public_host6.strip("[]") if public_host6 else None
         self.refresh = int(refresh)
-        self.tracker = TrackerServer(tracker_address, peer_ttl=peer_ttl) if tracker_address is not None else None
-        self.relay = RelayServer(relay_address) if relay_address is not None else None
-        self.dht = DhtNode(bind_address=dht_address, peer_ttl=peer_ttl) if dht_address is not None else None
-        self.conf = (
-            SyncConfServer(conf_address, self.sync_conf_payload, link_enabled=link_enabled, link_path=link_path)
-            if conf_address is not None else None
-        )
-        self._threads: list[Thread] = []
+        # Do not leave previously bound services (including Tracker's
+        # active uTP endpoint) behind if a later startup bind fails. At
+        # this point serve_forever has not started; shutdown would block.
+        with ExitStack() as cleanup:
+            self.tracker = TrackerServer(tracker_address, peer_ttl=peer_ttl) if tracker_address is not None else None
+            if self.tracker is not None:
+                cleanup.callback(self.tracker.server_close)
+            self.relay = RelayServer(relay_address) if relay_address is not None else None
+            if self.relay is not None:
+                cleanup.callback(self.relay.server_close)
+            self.dht = DhtNode(bind_address=dht_address, peer_ttl=peer_ttl) if dht_address is not None else None
+            if self.dht is not None:
+                cleanup.callback(self.dht.stop)
+            self.conf = (
+                SyncConfServer(conf_address, self.sync_conf_payload, link_enabled=link_enabled, link_path=link_path)
+                if conf_address is not None else None
+            )
+            if self.conf is not None:
+                cleanup.callback(self.conf.server_close)
+            self._threads: list[Thread] = []
+            cleanup.pop_all()
 
     def _endpoint_entry(self, bind_host: str, port: int) -> dict[str, str]:
         entry: dict[str, str] = {}

@@ -454,13 +454,13 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertEqual(root, receiver.tree().root)
             self.assertNotEqual(seed.tree().availability()[0], receiver.tree().availability()[0])
             first = round_trip(seed, receiver)
-            self.assertIn(b"get_files", first)
+            self.assertNotIn(b"get_files", first)
             self.assertIn(b"files", first)
             for _ in range(2):
                 self.assertEqual(round_trip(seed, receiver), [b"get_have_pieces"])
             self.assertFalse((dest / "live.txt").exists())
 
-            self.assertIn(b"get_files", round_trip(receiver, seed))
+            self.assertNotIn(b"get_files", round_trip(receiver, seed))
             self.assertEqual(round_trip(receiver, seed), [b"get_have_pieces"])
 
             # Selection changes availability (08 -> 02) before any pieces
@@ -472,7 +472,7 @@ class SelectiveReconcileTests(unittest.TestCase):
             self.assertEqual(bits[0], 2)
             self.assertNotEqual(waiting, before)
             self.assertEqual(receiver.tree().root, root)
-            self.assertIn(b"get_files", round_trip(receiver, seed))
+            self.assertNotIn(b"get_files", round_trip(receiver, seed))
             self.assertEqual((dest / "live.txt").read_bytes(), data)
             self.assertNotEqual(receiver.tree().availability()[0], before)
             self.assertEqual(round_trip(seed, receiver), [b"get_have_pieces"])
@@ -483,7 +483,7 @@ class SelectiveReconcileTests(unittest.TestCase):
             (dest / "live.txt").unlink()
             receiver.scan()
             self.assertEqual(receiver.tree().root, root)
-            self.assertIn(b"get_files", round_trip(seed, receiver))
+            self.assertNotIn(b"get_files", round_trip(seed, receiver))
             self.assertEqual(round_trip(seed, receiver), [b"get_have_pieces"])
             self.assertFalse((dest / "live.txt").exists())
 
@@ -524,7 +524,7 @@ class SelectiveReconcileTests(unittest.TestCase):
 
             last_paths = []
 
-            def round_trip(owner_id=PEER, *, uploader=None, omit_bitlist=False):
+            def round_trip(owner_id=PEER, *, uploader=None, omit_bitlist=False, check_notice=False):
                 requests = []
                 last_paths.clear()
 
@@ -563,37 +563,67 @@ class SelectiveReconcileTests(unittest.TestCase):
                                         38380, read_key, peer_id=REMOTE_PEER, verbose=False)
                         with PeerSession(tunnel, receiver, b"destination", incoming=False) as session:
                             reconcile(session)
+                            if check_notice:
+                                notice = {b"m": b"state_notify", b"tree_hash": full.root,
+                                          b"have_pieces_hash": remote_hash}
+                                self.assertTrue(session.unchanged_selective_notice(notice))
+                                self.assertFalse(session.unchanged_selective_notice(
+                                    {**notice, b"have_pieces_hash": b"X" * 20}))
+
                     done.result(timeout=5)
                 return requests
 
+            self.assertTrue(receiver.try_metadata_import(full.root))
+            try:
+                self.assertTrue(receiver.metadata_only_reader())
+                self.assertFalse(receiver.try_metadata_import(full.root))
+                self.assertTrue(receiver.try_metadata_import(b"Z" * 20))
+                receiver.finish_metadata_import(b"Z" * 20)
+                self.assertEqual(round_trip(), [])
+                self.assertEqual(round_trip(b"Q" * 20), [])
+                self.assertEqual(receiver.tree().entries, {})
+            finally:
+                receiver.finish_metadata_import(full.root)
             self.assertEqual(round_trip(), [(b"get_files", None)])
             self.assertEqual(receiver.tree().root, full.root)
             self.assertFalse((destination / "live.txt").exists())
             first = round_trip()
-            self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash)])
-            self.assertEqual(first, [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            self.assertEqual(round_trip(check_notice=True), [(b"get_have_pieces", remote_hash)])
+            self.assertEqual(first, [(b"get_have_pieces", bytes(20))])
 
             # A second peer cannot borrow the original peer's checkpoint.
-            self.assertEqual(round_trip(b"Q" * 20), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            self.assertEqual(round_trip(b"Q" * 20), [(b"get_have_pieces", bytes(20))])
+            self.assertEqual(owner.peer_bitlist(REMOTE_PEER, full.root)[0], receiver.tree().availability()[0])
+            # A hash-only reply from a new peer must fall back to an
+            # authenticated manifest rather than borrow another peer's bits.
+            self.assertEqual(round_trip(b"R" * 20, omit_bitlist=True),
+                             [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            self.assertFalse((destination / "live.txt").exists())
 
             # Changing peer availability without changing the root invalidates
             # the settled checkpoint. The next request carries the new hash.
             paused_hash, _ = owner.tree(allow_upload=False).availability()
             self.assertNotEqual(remote_hash, paused_hash)
             self.assertEqual(round_trip(uploader=Mock(limit=0)),
-                             [(b"get_have_pieces", remote_hash), (b"get_files", None)])
+                             [(b"get_have_pieces", remote_hash)])
             self.assertEqual(round_trip(uploader=Mock(limit=0)), [(b"get_have_pieces", paused_hash)])
-            self.assertEqual(round_trip(), [(b"get_have_pieces", paused_hash), (b"get_files", None)])
+            self.assertEqual(round_trip(), [(b"get_have_pieces", paused_hash)])
 
             # Selection changes demand, even though neither the root nor the
             # peer's availability hash changes. The transfer must still run.
             receiver.configure(replace(receiver.config, selected=("live.txt",)))
-            self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash), (b"get_files", None)])
+            self.assertEqual(round_trip(), [(b"get_have_pieces", remote_hash)])
             self.assertEqual((destination / "live.txt").read_bytes(), data)
 
             (source / "new.txt").write_bytes(b"new signed manifest")
             owner.scan()
-            self.assertEqual(round_trip(), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            changed_root = owner.tree().root
+            self.assertTrue(receiver.try_metadata_import(changed_root))
+            try:
+                self.assertFalse(receiver.metadata_only_reader())
+                self.assertEqual(round_trip(), [(b"get_have_pieces", bytes(20)), (b"get_files", None)])
+            finally:
+                receiver.finish_metadata_import(changed_root)
             self.assertEqual(last_paths, [b"/new.txt//"])
             self.assertEqual(receiver.tree().root, owner.tree().root)
 
@@ -1357,7 +1387,7 @@ class PeerIdAndCliTests(unittest.TestCase):
         key_file.write_bytes(WRITE_KEY)
         peer_file = self.folder / "peer.id"
         with (
-            patch("rustle_sync.__main__.Client") as mock_client_cls,
+            patch("rustle_sync.client.Client") as mock_client_cls,
             patch("sys.argv", [
                 "rustle_sync", "cli", "--peer", f"{ADDRESS}:{PORT}",
                 "--key-file", str(key_file),
@@ -1394,7 +1424,7 @@ class PeerIdAndCliTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 2)
 
         with (
-            patch("rustle_sync.__main__.Client") as mock_v6_cls,
+            patch("rustle_sync.client.Client") as mock_v6_cls,
             patch("sys.argv", [
                 "rustle_sync", "cli", "--peer", "[2001:db8::1]:36481",
                 "--key-file", str(key_file), "list",
@@ -1742,6 +1772,37 @@ class LanAndMultiSourceTests(unittest.TestCase):
         t_b.join(timeout=10)
         self.assertEqual(out_path.read_bytes(), data)
 
+    def test_reader_identity_without_pk_requires_verified_local_public_key(self):
+        pk = PUBLIC.public_bytes_raw()
+        tunnel = Mock(peer=PEER, remote_peer=REMOTE_PEER, share=bytes(20))
+        identity = {b"m": b"id", b"peer": REMOTE_PEER, b"share": tunnel.share}
+        session = Mock(tunnel=tunnel, advanced=None)
+        session.folder.key = StandardKey(READ_KEY)
+        session.folder.public = pk
+        PeerSession.state(session, b"stat", Mock(), identity, 0)
+        session.folder.remember_public.assert_not_called()
+        tunnel.message.assert_called_once_with(b"stat", session.peer_record.return_value)
+        for field in (b"peer", b"share"):
+            with self.assertRaisesRegex(ValueError, "authenticated tunnel"):
+                PeerSession.state(session, b"stat", Mock(), {**identity, field: b"wrong"}, 0)
+        for unknown in (None, bytes(32)):
+            session.folder.public = unknown
+            with self.assertRaisesRegex(ValueError, "verified share public key"):
+                PeerSession.state(session, b"stat", Mock(), identity, 0)
+        tunnel.message.assert_called_once()
+
+    def test_open_state_checks_local_public_key_when_peer_omits_pk(self):
+        pk = PUBLIC.public_bytes_raw()
+        tunnel = Mock(peer=PEER, remote_peer=REMOTE_PEER, share=bytes(20))
+        identity = {b"m": b"id", b"peer": REMOTE_PEER, b"share": tunnel.share}
+        for unknown in (None, bytes(32)):
+            tunnel.expect.side_effect = [identity]
+            with self.assertRaisesRegex(ValueError, "authorized share"):
+                open_state(tunnel, pk, codec.sha(pk), share_public=unknown)
+        tunnel.expect.side_effect = [identity, {b"m": b"root", b"hash": bytes(20)}]
+        _, verifier, _ = open_state(tunnel, pk, codec.sha(pk), share_public=pk)
+        self.assertEqual(verifier.public_bytes_raw(), pk)
+
     def test_open_state_rejects_excessive_clock_skew(self):
         tunnel = Mock(peer=PEER, remote_peer=REMOTE_PEER, share=bytes(20))
         tunnel.open.return_value = b"stat"
@@ -1773,7 +1834,7 @@ class LanAndMultiSourceTests(unittest.TestCase):
         self.assertEqual(mock_resume.call_args_list[1].args[1:3], (IPv4Address("192.0.2.11"), 36482))
 
         with (
-            patch("rustle_sync.__main__.Client") as mock_cls,
+            patch("rustle_sync.client.Client") as mock_cls,
             patch("sys.argv", [
                 "rustle_sync", "cli", "--peer", f"{ADDRESS}:{PORT}", "--key-file", str(key_file),
                 "resume", "nested/demo.bin", str(out_dir), str(cache_dir),

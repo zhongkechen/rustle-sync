@@ -6,7 +6,6 @@ from binascii import unhexlify
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,6 +14,8 @@ from threading import RLock
 
 from .codec import decode, encode
 from .identity import generate_peer_id
+from .root_identity import ROOT_UNAVAILABLE, RootIdentity, rebase_fingerprint
+from .storage_lock import lock_storage
 from .state_contract import (
     APPLICATION_ID, SCHEMA_VERSION, FOLDER_FIELDS, FOLDER_REQUIRED, folder_format,
     read_folder_selection, read_record, valid_folder_id, write_folder_selection, write_record,
@@ -135,13 +136,7 @@ class Store(StageProgress):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = RLock()
-        lock_fd = os.open(self.directory / "daemon.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        self._lock_file = os.fdopen(lock_fd, "r+b")
-        try:
-            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self._lock_file.close()
-            raise RuntimeError("The storage directory is already in use") from None
+        self._lock_file = lock_storage(self.directory)
         path = self.directory / "rustle-sync.sqlite3"
         try:
             if os.path.lexists(self.directory / "state.json"):
@@ -239,6 +234,9 @@ class Store(StageProgress):
         row = json.loads(saved[0]) if saved else {}
         if (config.path is not None and row.get("path") != config.path) or row.get("key") != config.key:
             row.pop("root_identity", None)
+            row.pop("root_volume_uuid", None)
+            row.pop("root_id_hash", None)
+            row.pop("root_subvolume", None)
         row.update(write_record(config, FOLDER_FIELDS, arrays=_FOLDER_ARRAYS))
         row["format"] = folder_format(config.key)
         for field in ("selected", "excluded"):
@@ -260,18 +258,67 @@ class Store(StageProgress):
                 db.execute("DELETE FROM partial_files WHERE folder = ?", (config.id,))
                 db.execute("DELETE FROM partial_stage_progress WHERE folder = ?", (config.id,))
 
-    def root_identity(self, folder_id):
+    def root_identity(self, folder_id, *, path=None):
         with self.transaction() as db:
             row = db.execute("SELECT config FROM folders WHERE id=?", (folder_id,)).fetchone()
-        return json.loads(row[0]).get("root_identity") if row else None
+        try:
+            if row:
+                config = json.loads(row[0])
+                if path is None or config.get("path") == path:
+                    return RootIdentity.from_config(config)
+            return None
+        except (ValueError, TypeError) as error:
+            raise OSError(ROOT_UNAVAILABLE) from error
 
     def bind_root_identity(self, folder_id, identity):
         with self.transaction() as db:
             row = db.execute("SELECT config FROM folders WHERE id=?", (folder_id,)).fetchone()
             if row is not None:
                 data = json.loads(row[0])
-                data["root_identity"] = identity
+                previous = RootIdentity.from_config(data)
+                if previous is not None and not previous.accepts(identity):
+                    raise OSError(ROOT_UNAVAILABLE)
+                renumbering = previous.renumbering(identity) if previous is not None else None
+                if renumbering:
+                    for table, field, partial in (
+                        ("files", "stamp", False), ("partial_files", "baseline", True)
+                    ):
+                        self._rebase_fingerprints(db, folder_id, table, field, partial, *renumbering)
+                data["root_identity"] = list(identity.pair)
+                if identity.volume_uuid is None:
+                    data.pop("root_volume_uuid", None)
+                else:
+                    data["root_volume_uuid"] = identity.volume_uuid
+                for field, value in (("root_id_hash", identity.marker), ("root_subvolume", identity.subvolume)):
+                    if value is None:
+                        data.pop(field, None)
+                    else:
+                        data[field] = value
                 db.execute("UPDATE folders SET config=? WHERE id=?", (json.dumps(data), folder_id))
+
+    @staticmethod
+    def _rebase_fingerprints(db, folder, table, field, partial, old, new):
+        # Strictly advancing cursor and bounded batches under one transaction.
+        # Signed entries, partial contents and progress are not rewritten.
+        after = None
+        while True:
+            rows = db.execute(
+                f"SELECT path, {field} FROM {table} WHERE folder=? AND {field} IS NOT NULL "
+                "AND (? IS NULL OR path>?) ORDER BY path LIMIT 256",
+                (folder, after, after),
+            ).fetchall()
+            if not rows:
+                break
+            for path, raw in rows:
+                fields = decode(raw)
+                if not isinstance(fields, list):
+                    raise ValueError("Invalid local fingerprint")
+                before = tuple(fields)
+                rebased = rebase_fingerprint(before, old, new, partial=partial)
+                if rebased != before:
+                    db.execute(f"UPDATE {table} SET {field}=? WHERE folder=? AND path=?",
+                               (encode(list(rebased)), folder, path))
+                after = path
 
     def advanced_share(self, folder_id):
         with self.transaction() as db:

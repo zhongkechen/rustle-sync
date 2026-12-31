@@ -8,15 +8,15 @@ cask "rustle-sync" do
   homepage "https://github.com/zhongkechen/rustle-sync"
 
   depends_on arch: :arm64
-  depends_on macos: :big_sur
+  depends_on :macos
 
   app "Rustle Sync.app"
+
+  uninstall quit: "io.github.zhongkechen.rustle-sync"
 
   caveats <<~EOS
     This app may be ad-hoc signed and not notarized by Apple.
     If macOS blocks the first launch, verify the release source and checksum
     before using the per-app Open Anyway option in Privacy & Security.
   EOS
-
-  uninstall quit: "io.github.zhongkechen.rustle-sync"
 end

@@ -504,7 +504,7 @@ class AdvancedShares:
             if existing is None:
                 remaining = _invite_remaining(self.state[fid], tunnel.share)
                 if remaining == 0:
-                    raise EOFError("Advanced invitation is unavailable")
+                    raise EOFError("Advanced invitation exhausted")
                 outstanding = sum(
                     b"access_cert" not in record and not record.get(b"denied")
                     for record in members.values()
