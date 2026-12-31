@@ -479,6 +479,10 @@ clients, adapter implementations, invocations and logs outside the public reposi
 
 ## Benchmark large signed-history imports
 
+For the opt-in glibc versus jemalloc comparison using an identical Rust release
+executable, distinct real peers and post-import idle measurements, see
+[allocator retention benchmark](../benchmarks/allocator.md).
+
 This opt-in benchmark creates and deletes disposable files through a real
 loopback sender, then imports into an empty selective Rustle receiver with
 placeholders enabled. Use release builds and the same sender and filesystem
