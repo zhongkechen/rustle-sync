@@ -4,7 +4,6 @@
 
 from contextlib import contextmanager, suppress
 import ctypes
-import fcntl
 import ipaddress
 import logging
 from pathlib import Path
@@ -13,6 +12,11 @@ import socket
 import struct
 import sys
 import time
+
+if sys.platform != "win32":
+    import fcntl
+else:
+    from . import windows_adapters
 
 from .codec import decode, encode
 from .nat import route_snapshot
@@ -169,6 +173,11 @@ def _proc_if_inet6(path: str | Path = "/proc/net/if_inet6"):
 
 
 def _system_ipv6_interfaces():
+    if sys.platform == "win32":
+        try:
+            return [(a.address, a.index, a.name) for a in windows_adapters.addresses() if a.address.version == 6]
+        except OSError:
+            return []
     if sys.platform == "darwin":
         _, ipv6 = _darwin_ifaddrs()
         return ipv6
@@ -186,6 +195,14 @@ def resolve_bind_interface(bind_interface, sock=None):
     """Resolve `bind_interface` (IPv4 literal or interface name) to packed 4-byte IPv4."""
     if not bind_interface:
         return None
+    if sys.platform == "win32":
+        try:
+            selected = windows_adapters.select(windows_adapters.addresses(), bind_interface, False)
+        except OSError:
+            selected = None
+        if selected is None:
+            raise ValueError(f"Unknown or ambiguous IPv4 interface: {bind_interface!r}")
+        return selected.address.packed
     try:
         return ipaddress.IPv4Address(bind_interface).packed
     except ValueError:
@@ -215,6 +232,12 @@ def resolve_bind_interface6(bind_interface):
     """Resolve `bind_interface` (IPv6 literal or interface name) to `(ipv6_str, if_index)`."""
     if not bind_interface:
         return None
+    if sys.platform == "win32":
+        try:
+            selected = windows_adapters.select(windows_adapters.addresses(), bind_interface, True)
+        except OSError:
+            selected = None
+        return (str(selected.address), selected.index) if selected is not None else None
     clean = bind_interface.strip().strip("[]")
     scope_name = None
     if "%" in clean:
@@ -250,6 +273,14 @@ def validate_bind_interface(bind_interface):
     """Validate `bind_interface` as an IPv4 literal, IPv6 literal, or configured interface name."""
     if not bind_interface:
         return
+    if sys.platform == "win32":
+        try:
+            addresses = windows_adapters.addresses()
+        except OSError as exc:
+            raise ValueError("Unable to enumerate Windows network interfaces") from exc
+        if any(windows_adapters.select(addresses, bind_interface, ipv6) for ipv6 in (False, True)):
+            return
+        raise ValueError(f"Unknown or ambiguous network interface: {bind_interface!r}")
     clean = bind_interface.strip().strip("[]")
     try:
         ipaddress.IPv4Address(clean)
@@ -274,6 +305,21 @@ def validate_bind_interface(bind_interface):
 
 def interfaces(sock, *, bind_interface=None):
     """Return `(ipv4_bytes, broadcast_str)` pairs for LAN discovery interfaces."""
+    if sys.platform == "win32":
+        try:
+            addresses = windows_adapters.addresses()
+        except OSError:
+            return []
+        if bind_interface:
+            selected = windows_adapters.select(addresses, bind_interface, False)
+            addresses = [selected] if selected is not None else []
+        else:
+            addresses = [a for a in addresses if a.address.version == 4 and _is_usable_ipv4(a.address.packed)]
+        entries = []
+        for a in addresses:
+            broadcast = a.broadcast()
+            entries.append((a.address.packed, str(broadcast or ipaddress.IPv4Address("255.255.255.255"))))
+        return list(dict.fromkeys(entries))
     if sys.platform == "darwin":
         ipv4, _ = _darwin_ifaddrs()
         if bind_interface:

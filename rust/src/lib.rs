@@ -28,6 +28,8 @@ pub mod hub;
 mod hub_io;
 #[cfg(unix)]
 mod lan;
+#[cfg(windows)]
+mod windows_adapters;
 #[cfg(unix)]
 mod links;
 #[cfg(any(unix, all(windows, test)))]

@@ -9,7 +9,9 @@ on:
       - 'rust/src/bridge_stream.rs'
       - 'rust/src/udp_listener.rs'
       - 'rust/src/tcp_listener.rs'
+      - 'rust/src/windows_adapters.rs'
       - 'python/rustle_sync/socket_binding.py'
+      - 'python/rustle_sync/windows_adapters.py'
       - 'python/tests/test_socket_binding.py'
   pull_request:
     paths:
@@ -18,7 +20,9 @@ on:
       - 'rust/src/bridge_stream.rs'
       - 'rust/src/udp_listener.rs'
       - 'rust/src/tcp_listener.rs'
+      - 'rust/src/windows_adapters.rs'
       - 'python/rustle_sync/socket_binding.py'
+      - 'python/rustle_sync/windows_adapters.py'
       - 'python/tests/test_socket_binding.py'
   workflow_dispatch:
 

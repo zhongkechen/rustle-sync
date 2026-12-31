@@ -148,6 +148,10 @@ def route_snapshot() -> tuple[str, ...] | None:
 
 def default_gateway_ipv4(route_table: str | Path = "/proc/net/route") -> str | None:
     """Return the default IPv4 gateway from Linux /proc/net/route or macOS SystemConfiguration, or None."""
+    if sys.platform == "win32" and str(route_table) == "/proc/net/route":
+        from .windows_adapters import default_gateway
+        gateway = default_gateway()
+        return str(gateway) if gateway is not None else None
     if sys.platform == "darwin" and str(route_table) == "/proc/net/route":
         state = _darwin_ipv4_route_state()
         return state[0] if state is not None else None
