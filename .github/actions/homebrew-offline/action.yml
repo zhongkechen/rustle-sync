@@ -1,0 +1,50 @@
+name: Check Homebrew definitions
+description: Run offline Homebrew packaging unit tests, DMG script syntax checks and brew style.
+runs:
+  using: composite
+  steps:
+    - name: Run Homebrew packaging unit tests
+      shell: bash
+      run: python3 -m unittest discover -s packaging/homebrew -p 'test_*.py'
+    - name: Check Homebrew DMG shell script syntax
+      shell: bash
+      run: |
+        bash -n packaging/homebrew/verify_dmg.sh
+        bash -n packaging/homebrew/test_verify_dmg.sh
+    - name: Style-check rendered Homebrew templates
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: 1
+      run: |
+        set -euo pipefail
+        if ! command -v brew >/dev/null 2>&1 && [[ -x /home/linuxbrew/.linuxbrew/bin/brew ]]; then
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+        fi
+        brew tap-new --no-git rustle-ci/style-check
+        trap 'brew untap rustle-ci/style-check >/dev/null 2>&1 || true' EXIT
+        tap="$(brew --repository rustle-ci/style-check)"
+        mkdir -p "$tap/Casks" "$tap/Formula"
+        python3 - "$tap" <<'PY'
+        import hashlib
+        from pathlib import Path
+        import re
+        import sys
+        import tomllib
+
+        tap = Path(sys.argv[1])
+        version = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        version = version.split("-", 1)[0]
+        dmg_sha = hashlib.sha256(b"rustle-sync-dmg-style-check").hexdigest()
+        src_sha = hashlib.sha256(b"rustle-sync-source-style-check").hexdigest()
+        for rel in ("Casks/rustle-sync.rb", "Formula/rustle-sync-cli.rb"):
+            content = Path("packaging/homebrew", rel + ".in").read_text(encoding="utf-8")
+            content = (
+                content.replace("@VERSION@", version)
+                .replace("@DMG_SHA256@", dmg_sha)
+                .replace("@SOURCE_SHA256@", src_sha)
+            )
+            if re.search(r"@[A-Z_0-9]+@", content):
+                raise SystemExit(f"Unresolved template token in {rel}")
+            (tap / rel).write_text(content, encoding="utf-8")
+        PY
+        brew style "$tap/Casks/rustle-sync.rb" "$tap/Formula/rustle-sync-cli.rb"

@@ -122,7 +122,12 @@ verify_system_dylibs_only "$RUST_BIN"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rustle-sync-dmg.XXXXXX")"
 MOUNT_DIR=""
+SMOKE_PID=""
 cleanup() {
+    if [[ -n "$SMOKE_PID" ]]; then
+        kill -TERM "$SMOKE_PID" 2>/dev/null || true
+        wait "$SMOKE_PID" || true
+    fi
     if [[ -n "$MOUNT_DIR" && -d "$MOUNT_DIR" ]]; then
         hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
     fi
@@ -133,13 +138,13 @@ trap cleanup EXIT
 APP_DIR="$WORK_DIR/stage/Rustle Sync.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-echo "Checking Apple Silicon launcher management address..."
-swiftc -D LAUNCH_CONFIG_CHECK -target arm64-apple-macos11.0 -framework Cocoa \
+echo "Checking Apple Silicon launcher management status, requests, and lifecycle..."
+swiftc -D LAUNCH_CONFIG_CHECK -target arm64-apple-macos11.0 -framework Cocoa -framework Security \
     "$SCRIPT_DIR/RustleSyncApp.swift" -o "$WORK_DIR/launcher-config-check"
 "$WORK_DIR/launcher-config-check"
 
 echo "Compiling Apple Silicon menu bar launcher..."
-swiftc -O -target arm64-apple-macos11.0 -framework Cocoa \
+swiftc -O -target arm64-apple-macos11.0 -framework Cocoa -framework Security \
     "$SCRIPT_DIR/RustleSyncApp.swift" \
     -o "$APP_DIR/Contents/MacOS/RustleSync"
 verify_arm64_only "$APP_DIR/Contents/MacOS/RustleSync"
@@ -217,6 +222,121 @@ test "$(readlink "$MOUNT_DIR/Applications")" = "/Applications"
 verify_arm64_only "$MOUNT_DIR/Rustle Sync.app/Contents/MacOS/rustle-sync"
 verify_arm64_only "$MOUNT_DIR/Rustle Sync.app/Contents/MacOS/RustleSync"
 "$MOUNT_DIR/Rustle Sync.app/Contents/MacOS/rustle-sync" --help >/dev/null
+
+echo "Smoke-testing bundled Rustle Sync.app startup, self-signed HTTPS readiness, and SIGTERM shutdown..."
+SMOKE_APP="$WORK_DIR/smoke-app/Rustle Sync.app"
+mkdir -p "$WORK_DIR/smoke-app" "$WORK_DIR/smoke-storage" "$WORK_DIR/smoke-logs"
+cp -R "$MOUNT_DIR/Rustle Sync.app" "$SMOKE_APP"
+OPENSSL_BIN="${OPENSSL_DIR:-/opt/homebrew/opt/openssl@3}/bin/openssl"
+if [[ ! -x "$OPENSSL_BIN" ]]; then
+    OPENSSL_BIN="$(command -v openssl)"
+fi
+"$OPENSSL_BIN" req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$WORK_DIR/smoke-storage/key.pem" \
+    -out "$WORK_DIR/smoke-storage/cert.pem" \
+    -days 1 -subj "/CN=127.0.0.1" \
+    -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+read -r SMOKE_PEER_PORT SMOKE_HTTP_PORT <<<"$(python3 -c '
+import socket
+socks = []
+for _ in range(2):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    socks.append(s)
+print(socks[0].getsockname()[1], socks[1].getsockname()[1])
+for s in socks:
+    s.close()
+')"
+cat > "$WORK_DIR/smoke-storage/config.json" <<EOF
+{
+  "listening_address": "127.0.0.1",
+  "listening_port": $SMOKE_PEER_PORT,
+  "lan_discovery": false,
+  "enable_dht": false,
+  "use_upnp": false,
+  "webui": {
+    "listen": "127.0.0.1:$SMOKE_HTTP_PORT",
+    "force_https": true,
+    "ssl_certificate": "$WORK_DIR/smoke-storage/cert.pem",
+    "ssl_private_key": "$WORK_DIR/smoke-storage/key.pem"
+  }
+}
+EOF
+SMOKE_READY="$WORK_DIR/smoke-ready"
+SMOKE_STATUS="$WORK_DIR/smoke-status"
+launch_smoke_app() {
+    rm -f "$SMOKE_READY" "$SMOKE_STATUS"
+    RUSTLE_SYNC_APP_STORAGE_DIR="$WORK_DIR/smoke-storage" \
+    RUSTLE_SYNC_APP_LOG_DIR="$WORK_DIR/smoke-logs" \
+    RUSTLE_SYNC_APP_READY_FILE="$SMOKE_READY" \
+    RUSTLE_SYNC_APP_STATUS_FILE="$SMOKE_STATUS" \
+    RUSTLE_SYNC_APP_NO_BROWSER=1 \
+    RUSTLE_SYNC_APP_NO_UI_ALERTS=1 \
+    RUSTLE_SYNC_APP_ALLOW_MULTI=1 \
+        "$SMOKE_APP/Contents/MacOS/RustleSync" &
+    SMOKE_PID=$!
+    for _ in $(seq 1 100); do
+        if [[ -f "$SMOKE_READY" ]]; then
+            return 0
+        fi
+        if ! kill -0 "$SMOKE_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.15
+    done
+    echo "Error: Bundled Rustle Sync.app did not become ready over self-signed HTTPS." >&2
+    cat "$WORK_DIR/smoke-logs/daemon.log" >&2 || true
+    return 1
+}
+stop_smoke_app() {
+    kill -TERM "$SMOKE_PID"
+    wait "$SMOKE_PID"
+    SMOKE_PID=""
+    # The app cancels the menu timer and management session before exiting.
+    test "$(cat "$SMOKE_STATUS")" = "Stopped"
+}
+wait_for_smoke_status() {
+    local expected="$1"
+    for _ in $(seq 1 100); do
+        if [[ -f "$SMOKE_STATUS" && "$(cat "$SMOKE_STATUS")" == "$expected" ]]; then
+            return 0
+        fi
+        if ! kill -0 "$SMOKE_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.15
+    done
+    echo "Error: expected menu status '$expected', got '$(cat "$SMOKE_STATUS" 2>/dev/null || true)'." >&2
+    return 1
+}
+
+launch_smoke_app
+echo "Checking live menu status, pause/resume and rescan over the same pinned loopback HTTPS endpoint..."
+mkdir -p "$WORK_DIR/smoke-share"
+share_json="$(python3 -c 'import json, sys; print(json.dumps({"path": sys.argv[1], "version": 4, "searchlan": False, "searchdht": False, "usetracker": False, "relay": False}))' "$WORK_DIR/smoke-share")"
+curl --fail --silent --show-error --noproxy '*' --max-time 5 \
+    --cacert "$WORK_DIR/smoke-storage/cert.pem" -H 'Content-Type: application/json' \
+    --data "$share_json" "https://127.0.0.1:$SMOKE_HTTP_PORT/api/v2/folders" >/dev/null
+"$WORK_DIR/launcher-config-check" --live-menu-check "$WORK_DIR/smoke-storage/config.json" "$SMOKE_STATUS"
+stop_smoke_app
+
+# Authentication must not be bypassed or mistaken for a dead daemon.
+echo "Checking authenticated daemon startup and unavailable native controls..."
+python3 - "$WORK_DIR/smoke-storage/config.json" <<'PYTHON_AUTH'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+config = json.loads(path.read_text())
+config["webui"].update({"login": "smoke", "password": "disposable-test-password"})
+path.write_text(json.dumps(config))
+PYTHON_AUTH
+launch_smoke_app
+wait_for_smoke_status "Authentication required"
+stop_smoke_app
+test -f "$WORK_DIR/smoke-logs/daemon.log"
+
 hdiutil detach "$MOUNT_DIR" >/dev/null
 MOUNT_DIR=""
 

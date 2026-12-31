@@ -70,17 +70,20 @@ class Client:
         mat = self._material
         with transport(self.address, self.port, self.docker_network) as wire:
             tunnel, channel, verifier, tree = open_share(
-                wire, self.address, self.port, self._key, peer_id=self.peer_id,
+                wire, self.address, self.port, self._key, peer_id=self.peer_id, verbose=False,
             )
             root = node_children(tunnel, channel, (), tree, hash_fn=mat.hash_fn, digest_size=mat.digest_size)
             files = []
             for path, entry, digest in file_entries(
                 tunnel, channel, root, hash_fn=mat.hash_fn, digest_size=mat.digest_size,
             ):
-                verify_entry(entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw)
+                verify_entry(
+                    entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw,
+                    enc_key=mat.enc_key if getattr(tunnel, "full_encryption_auth", False) else None,
+                )
                 main = entry[b"main"]
                 if mat.enc_key is not None:
-                    logical = decrypt_manifest_main(main, mat.enc_key)
+                    logical = decrypt_manifest_main(main, mat.enc_key) if b"epart" in main else main
                     if logical[b"type"] != 1:
                         continue
                     display_path = tuple(logical[b"path"])
@@ -102,7 +105,7 @@ class Client:
         mat = self._material
         with transport(self.address, self.port, self.docker_network) as wire:
             tunnel, channel, verifier, tree = open_share(
-                wire, self.address, self.port, self._key, peer_id=self.peer_id,
+                wire, self.address, self.port, self._key, peer_id=self.peer_id, verbose=False,
             )
             root = node_children(tunnel, channel, (), tree, hash_fn=mat.hash_fn, digest_size=mat.digest_size)
             entries = []
@@ -112,10 +115,13 @@ class Client:
                 include_symlinks=True, include_xattrs=True,
                 hash_fn=mat.hash_fn, digest_size=mat.digest_size,
             ):
-                verify_entry(entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw)
+                verify_entry(
+                    entry, verifier, digest, hash_fn=mat.hash_fn, sign_raw=mat.sign_raw,
+                    enc_key=mat.enc_key if getattr(tunnel, "full_encryption_auth", False) else None,
+                )
                 main = entry[b"main"]
                 if self._material.enc_key is not None:
-                    logical = decrypt_manifest_main(main, self._material.enc_key)
+                    logical = decrypt_manifest_main(main, self._material.enc_key) if b"epart" in main else main
                     display_path = tuple(logical[b"path"])
                 else:
                     logical = main
@@ -208,11 +214,11 @@ class Client:
                     replace=replace, peer_id=self.peer_id,
                 )
         if source.is_dir():
-            with transport(self.address, self.port, self.docker_network) as wire:
-                return publish_directory(
-                    wire, self.address, self.port, self._key, source,
-                    remote_path=remote_path, replace=replace, peer_id=self.peer_id,
-                )
+            return publish_directory(
+                lambda: transport(self.address, self.port, self.docker_network),
+                self.address, self.port, self._key, source,
+                remote_path=remote_path, replace=replace, peer_id=self.peer_id,
+            )
         if not source.is_file():
             raise ValueError("Expected a regular source file or directory")
         if read_marker(source.parent.resolve(), (os.fsencode(source.name),)) is not None:

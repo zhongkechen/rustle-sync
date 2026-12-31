@@ -3,25 +3,49 @@
 """Normal concurrent HTTPS requests and management shutdown."""
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import http.client
+import socket
 import ssl
 import subprocess
 import time
 
 from client_adapters import LOOPBACK
 from fixtures import DaemonTestCase
+from http_helpers import raw_request
 from profiles import requires_version
 
 
 class ManagementWorkerTests(DaemonTestCase):
-    @requires_version("v2", feature="management")
-    def test_concurrent_https_status_requests_and_shutdown(self):
+    def certificate(self):
         certificate, private_key = self.root / "localhost.pem", self.root / "localhost.key"
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
             "-subj", "/CN=localhost", "-addext", f"subjectAltName=IP:{LOOPBACK}",
             "-keyout", str(private_key), "-out", str(certificate),
         ], check=True, capture_output=True)
+        return certificate, private_key
+
+    def status(self, node, *, tls=None, timeout=5, key=None):
+        if tls is None:
+            client = http.client.HTTPConnection(LOOPBACK, node.http_port, timeout=timeout)
+        else:
+            client = http.client.HTTPSConnection(
+                LOOPBACK, node.http_port,
+                context=ssl.create_default_context(cafile=str(tls)), timeout=timeout)
+        try:
+            api_key = key if key is not None else node.api_key
+            headers = {"X-Api-Key": api_key} if api_key else {}
+            client.request("GET", "/api/v2/client", headers=headers)
+            response = client.getresponse()
+            response.read()
+            return response.status
+        finally:
+            client.close()
+
+    @requires_version("v2", feature="management")
+    def test_concurrent_https_status_requests_and_shutdown(self):
+        certificate, private_key = self.certificate()
         key = "fixture-management-api-key"
         node = self.make_node("management-workers", webui={
             "api_key": key, "force_https": True,
@@ -56,3 +80,83 @@ class ManagementWorkerTests(DaemonTestCase):
         self.assertEqual(statuses, [200] * 6)
         node.process.terminate()
         self.assertEqual(node.process.wait(timeout=8), 0)
+
+    @requires_version("v2", feature="management")
+    def test_stalled_management_clients_do_not_block_requests_or_shutdown(self):
+        node = self.make_node("management-stall", api_key="stall-api-key")
+        node.start(10)
+        idle = socket.create_connection((LOOPBACK, node.http_port), timeout=2)
+        stalled = socket.create_connection((LOOPBACK, node.http_port), timeout=2)
+        try:
+            stalled.sendall(
+                b"PATCH /api/v2/client HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"X-Api-Key: stall-api-key\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 100\r\n\r\n"
+            )
+            self.assertEqual(self.status(node), 200)
+            node.process.terminate()
+            self.assertEqual(node.process.wait(timeout=8), 0)
+        finally:
+            idle.close()
+            stalled.close()
+
+    @requires_version("v2", feature="management")
+    def test_https_handshake_stall_does_not_block_requests_or_shutdown(self):
+        certificate, private_key = self.certificate()
+        key = "fixture-management-api-key"
+        node = self.make_node("management-https-stall", webui={
+            "api_key": key, "force_https": True,
+            "ssl_certificate": str(certificate), "ssl_private_key": str(private_key),
+        })
+
+        def ready():
+            node.alive()
+            try:
+                return self.status(node, tls=certificate, key=key) == 200
+            except OSError:
+                return False
+
+        node.ready = ready
+        node.start(10)
+        stalled = socket.create_connection((LOOPBACK, node.http_port), timeout=2)
+        try:
+            self.assertEqual(self.status(node, tls=certificate, key=key), 200)
+            node.process.terminate()
+            self.assertEqual(node.process.wait(timeout=8), 0)
+        finally:
+            stalled.close()
+
+    @requires_version("v2", feature="management")
+    def test_encoded_and_form_event_polls_do_not_block_management(self):
+        node = self.start_node("management-events", api_key="events-api-key")
+        auth = "Basic " + base64.b64encode(f"fixture:{node.http_password}".encode()).decode()
+        status, headers, body = raw_request(
+            node.http_port, "GET", "/gui/token.html", headers={"Authorization": auth})
+        self.assertEqual(status, 200)
+        token = body.decode().split(">")[2].split("<")[0]
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        request_headers = {"Authorization": auth, "Cookie": cookie}
+        status, _, encoded = raw_request(
+            node.http_port, "GET", f"/gui/?action=event%73&token={token}&timeout=0",
+            headers=request_headers)
+        self.assertEqual(status, 200)
+        self.assertIn(b'"status"', encoded)
+        status, _, form = raw_request(
+            node.http_port, "POST", f"/gui/?token={token}&timeout=0",
+            headers={**request_headers, "Content-Type": "application/x-www-form-urlencoded"},
+            body=b"action=events")
+        self.assertEqual(status, 200)
+        self.assertIn(b'"status"', form)
+        self.assertEqual(self.status(node), 200)
+
+    @requires_version("v2", feature="management")
+    def test_management_concurrency_limit_recovers_after_idle_clients(self):
+        node = self.make_node("management-load", api_key="load-api-key")
+        node.start(10)
+        held = [socket.create_connection((LOOPBACK, node.http_port), timeout=2) for _ in range(16)]
+        try:
+            self.assertEqual(self.status(node), 200)
+        finally:
+            for sock in held:
+                sock.close()
+        self.assertEqual(self.status(node), 200)

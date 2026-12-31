@@ -20,6 +20,35 @@ use super::{Config, Contact, KnownHost, Node, Preferences, Registered};
 type PeerAddresses = (String, Option<PeerId>, SocketAddr, bool);
 pub(super) type Discovered = HashMap<PeerAddresses, Observation>;
 
+const OBSERVATION_TTL: Duration = Duration::from_secs(600);
+const SELF_DIAL_TTL: Duration = Duration::from_secs(3600);
+const MAX_SELF_ENDPOINTS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct SelfEndpoints(HashMap<SocketAddr, Instant>);
+
+impl SelfEndpoints {
+    fn remember(&mut self, address: SocketAddr, expires: Instant) {
+        let address = tracker::canonical_address(address);
+        if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
+            return;
+        }
+        if self.0.len() >= MAX_SELF_ENDPOINTS && !self.0.contains_key(&address) {
+            if let Some((&oldest, _)) = self.0.iter().min_by_key(|(_, expires)| **expires) {
+                self.0.remove(&oldest);
+            }
+        }
+        self.0
+            .entry(address)
+            .and_modify(|old| *old = (*old).max(expires))
+            .or_insert(expires);
+    }
+
+    fn contains(&self, address: SocketAddr, now: Instant) -> bool {
+        self.0.get(&address).is_some_and(|&expires| expires > now)
+    }
+}
+
 pub(super) struct Observation {
     first_seen: Instant,
     expires: Instant,
@@ -89,7 +118,7 @@ impl Discovery {
             "empty sync.conf source"
         );
         let refresh = config.config_refresh_interval.unwrap_or(3600.0);
-        let mode = config.tracker_mode.as_deref().unwrap_or("lb");
+        let mode = config.tracker_mode.as_deref().unwrap_or("ha");
         ensure!(matches!(mode, "lb" | "ha"), "tracker_mode must be lb or ha");
         let interval = config.tracker_refresh_interval.unwrap_or(300.0);
         ensure!(
@@ -198,8 +227,11 @@ impl Discovery {
                         .take(16)
                     {
                         match node.query_tracker(endpoint, &share) {
-                            Ok(candidates) => {
-                                for candidate in candidates {
+                            Ok(reply) => {
+                                if let Some(address) = reply.external {
+                                    node.observe_external(address);
+                                }
+                                for candidate in reply.candidates {
                                     node.tracker_found(&share, candidate, interval);
                                 }
                                 contacted = true;
@@ -249,17 +281,11 @@ impl Node {
         if self.tcp_enabled {
             (self.advertised_port(self.mapped_address()), false)
         } else {
-            let port = self
-                .utp
-                .as_ref()
-                .filter(|_| self.utp_tunnels)
-                .and_then(|endpoint| endpoint.address().ok())
-                .map_or(0, |address| address.port());
-            (port, shared)
+            (self.utp_port(), shared)
         }
     }
 
-    fn query_tracker(&self, tracker: &Endpoint, share: &[u8]) -> Result<Vec<tracker::Candidate>> {
+    fn query_tracker(&self, tracker: &Endpoint, share: &[u8]) -> Result<tracker::TrackerReply> {
         let announced = self.mapped_address();
         let port = if self.tcp_enabled || self.relay_enabled {
             self.advertised_port(announced)
@@ -431,12 +457,82 @@ impl Node {
             .collect()
     }
 
+    fn utp_port(&self) -> u16 {
+        self.utp
+            .as_ref()
+            .filter(|_| self.utp_tunnels)
+            .map_or(0, |udp| udp.port())
+    }
+
+    pub(super) fn observe_external(&self, address: SocketAddr) {
+        let address = tracker::canonical_address(address);
+        let (announced, _) = self.dht_announcement(false);
+        let expires = Instant::now() + OBSERVATION_TTL;
+        let mut endpoints = self.self_endpoints.lock().unwrap();
+        endpoints.remember(address, expires);
+        // The observed source and the announced listener can have different
+        // ports. Other devices behind the same NAT still need to be reachable.
+        for port in [announced, self.external_port] {
+            endpoints.remember(SocketAddr::new(address.ip(), port), expires);
+        }
+    }
+
+    pub(super) fn record_self_endpoint(&self, address: SocketAddr) {
+        let address = tracker::canonical_address(address);
+        self.self_endpoints
+            .lock()
+            .unwrap()
+            .remember(address, Instant::now() + SELF_DIAL_TTL);
+        self.discovered_peers
+            .lock()
+            .unwrap()
+            .retain(|(_, peer, addr, _), _| !(peer.is_none() && *addr == address));
+    }
+
+    pub(super) fn is_self_endpoint(&self, address: SocketAddr, now: Instant) -> bool {
+        if self.self_endpoints.lock().unwrap().contains(address, now) {
+            return true;
+        }
+        let mapped = self.mapped_address();
+        let port = address.port();
+        let ip = address.ip();
+        if mapped.is_some_and(|external| {
+            external.ip() == ip
+                && (port == external.port()
+                    || port == self.external_port
+                    || (!self.tcp_enabled && port == self.utp_port()))
+        }) {
+            return true;
+        }
+        if port != self.peer_endpoint.port()
+            && port != self.utp_port()
+            && port != self.external_port
+        {
+            return false;
+        }
+        let bound = tracker::canonical_address(self.peer_endpoint).ip();
+        ip == bound
+            || (bound.is_unspecified()
+                && (ip.is_loopback()
+                    || self
+                        .network
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, local)| *local == ip)))
+    }
+
     pub(super) fn dht_found(&self, hash: [u8; 20], address: SocketAddr) {
-        if address.port() == self.peer_endpoint.port() && address.ip() == self.peer_endpoint.ip() {
+        let address = tracker::canonical_address(address);
+        if self.is_self_endpoint(address, Instant::now()) {
             return;
         }
         let state = self.registered.lock().unwrap();
         let mut peers = self.discovered_peers.lock().unwrap();
+        // A late external observation can race with the first filter.
+        if self.is_self_endpoint(address, Instant::now()) {
+            return;
+        }
         for (id, folder) in &state.folders {
             if state.persisted.folders[id].prefs.searchdht && folder.key.share[..20] == hash {
                 Observation::observe(
@@ -479,7 +575,11 @@ impl Node {
                 } else {
                     prefs.searchdht
                 };
-                if enabled && id == share && observation.expires > now {
+                if enabled
+                    && id == share
+                    && observation.expires > now
+                    && (peer.is_some() || !self.is_self_endpoint(*address, now))
+                {
                     candidates.push((*peer, *address, observation.last_seen));
                 }
             }
@@ -490,8 +590,10 @@ impl Node {
     pub(super) fn discovered_contacts<'a>(&self, state: &'a Registered) -> Vec<Contact<'a>> {
         let mut peers = self.discovered_peers.lock().unwrap();
         let now = Instant::now();
-        peers.retain(|(id, _, _, _), observation| {
-            observation.expires > now && state.folders.contains_key(id)
+        peers.retain(|(id, peer, address, _), observation| {
+            observation.expires > now
+                && state.folders.contains_key(id)
+                && (peer.is_some() || !self.is_self_endpoint(*address, now))
         });
         let mut contacts = Vec::with_capacity(peers.len());
         for ((id, peer, address, utp), observation) in peers.iter() {
@@ -516,6 +618,7 @@ impl Node {
                 utp_only: *utp,
                 tracker_seen: peer.map(|_| observation.first_seen),
                 standard_lan: false,
+                dht_only: peer.is_none(),
             });
         }
         contacts
@@ -560,6 +663,33 @@ fn append_candidate_roster(
 #[cfg(test)]
 mod roster_tests {
     use super::*;
+
+    #[test]
+    fn self_endpoints_are_exact_canonical_bounded_and_temporary() {
+        let mut endpoints = SelfEndpoints::default();
+        let now = Instant::now();
+        let expires = now + OBSERVATION_TTL;
+        let local = "192.0.2.42:1234".parse().unwrap();
+        endpoints.remember("[::ffff:192.0.2.42]:1234".parse().unwrap(), expires);
+        assert!(endpoints.contains(local, now));
+        assert!(!endpoints.contains("192.0.2.42:1235".parse().unwrap(), now));
+        assert!(!endpoints.contains("192.0.2.43:1234".parse().unwrap(), now));
+        assert!(!endpoints.contains(local, expires));
+        for invalid in ["[::]:1", "0.0.0.0:1", "[ff02::1]:1", "192.0.2.42:0"] {
+            endpoints.remember(invalid.parse().unwrap(), expires);
+        }
+        assert_eq!(endpoints.0.len(), 1);
+        let later = now + Duration::from_secs(1);
+        for port in 1..=MAX_SELF_ENDPOINTS {
+            endpoints.remember(
+                SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], port as u16)),
+                later + SELF_DIAL_TTL,
+            );
+        }
+        assert_eq!(endpoints.0.len(), MAX_SELF_ENDPOINTS);
+        assert!(!endpoints.contains(local, later));
+        assert!(endpoints.contains("[2001:db8::1]:1".parse().unwrap(), later));
+    }
 
     #[test]
     fn candidate_roster_preserves_history_and_deduplicates_endpoints() {

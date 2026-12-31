@@ -13,7 +13,16 @@ python3 -m pip install -e ./python
 cargo build --locked --manifest-path rust/Cargo.toml
 ```
 
-Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
+For a local macOS installer build on an Apple Silicon Mac, install OpenSSL 3 and run the packaging script from the repository root:
+
+```sh
+brew install openssl@3
+bash packaging/macos/build-dmg.sh
+```
+
+The build writes `dist/rustle-sync-<version>-macos-arm64.dmg` and its `.sha256` checksum. For standalone Linux source builds, see [the Linux packaging guide](../packaging/linux/README.md). Development builds are not release packages; for released installations see [installation guide](installation.md).
+
+Maintain shared packaging inputs under [`resources/`](../resources/): Web UI files in [`assets/`](../resources/assets/) and the canonical SQLite schema in [`sql/`](../resources/sql/). Python and Rust link to these inputs from their source trees and bundle them in their distributions. Container builds under [`packaging/containers/`](../packaging/containers/) copy the inputs directly from this directory. For development on Windows, clone with Git symlink support enabled.
 
 | Area | Source |
 | --- | --- |
@@ -22,26 +31,86 @@ Maintain shared packaging inputs under [`resources/`](../resources/): Web UI fil
 | Daemon, management API, and web interface | [daemon.py](../python/rustle_sync/daemon.py), [http_api.py](../python/rustle_sync/http_api.py), [webui.py](../python/rustle_sync/webui.py) |
 | Local state and indexes | [store.py](../python/rustle_sync/store.py), [index.py](../python/rustle_sync/index.py), [sqlite_store.rs](../rust/src/daemon/sqlite_store.rs) |
 
+## Windows bootstrap (development only)
+
+Native Windows synchronization is not yet supported. For the first packaging
+step of [#110](https://github.com/zhongkechen/rustle-sync/issues/110), a Windows
+x64 runner builds and installs the Python wheel in a clean environment. With
+PowerShell 7 and Python 3.13 or 3.14 (x64), run from the repository root:
+
+```powershell
+./packaging/windows/test_python_wheel.ps1
+```
+
+The script stages the canonical Web UI assets, SQLite schema and TLS parameters
+from `resources/` even if Git checked out symlinks as regular files. It builds
+a wheel into a disposable directory, installs it outside the checkout and
+verifies the executable's version, help and command discovery, configuration
+inspection, and exact bundled resources. Runtime operations explicitly refuse
+to run before accessing state or starting network listeners. The Windows
+bootstrap workflow does not replace existing Linux/macOS gates or publish a
+release.
+
+The Windows MSVC Rust **inspection bootstrap** uses the same CLI argument
+definitions and startup config validator as the Unix daemon. On Windows x64,
+with PowerShell 7, Python 3.13 and rustup installed, execute:
+
+```powershell
+./packaging/windows/test_rust_cli.ps1
+```
+
+The script stages canonical Rust assets, SQL schema, TLS parameters and test
+vectors; builds and tests with `x86_64-pc-windows-msvc` and locked dependencies;
+checks the archive resource bytes and PE architecture; then runs the actual
+release-mode executable outside the checkout. Help, version and startup
+configuration inspection are available. All runtime operations refuse before
+opening state or keys or binding any listeners. This does not yet link the
+Unix-only OpenSSL/SQLite backend or run peer synchronization on Windows.
+It does not install or publish a release. Windows filesystem and network
+operations, backend dependencies, and full native interoperability remain
+future work tracked by
+[#109](https://github.com/zhongkechen/rustle-sync/issues/109).
+
+### Windows development CLI ZIP (not an installer or release)
+
+The first packaging fixture for [#121](https://github.com/zhongkechen/rustle-sync/issues/121)
+can validate a disposable development-only standalone CLI ZIP using the actual MSVC
+bootstrap executable from the preceding workflow:
+
+```powershell
+./packaging/windows/test_rust_cli.ps1 -ValidateDevelopmentZip
+```
+
+PR CI runs this optional check automatically. It validates the aligned source and
+executable versions, AMD64 PE32+ format, and packages the binary, MPL-2.0 license,
+development notice and machine-readable member digests. It verifies the SHA-256
+sidecar, exact member set and bytes, and runs the extracted executable in a fresh
+directory. For identical input bytes, ZIP output is deterministic, not a promise of
+bit-for-bit reproducible Rust compiler output. The standalone bootstrap does not
+need the dashboard/schema/TLS files: the staged source crate independently checks
+their canonical contents. The temporary archive is deleted at job cleanup; no
+artifact is signed, installed, uploaded to GitHub or published, and no PATH changes.
+
+For local development only, inspect an already built MSVC bootstrap and keep a
+disposable ZIP in a new directory:
+
+```powershell
+python packaging/windows/cli_bootstrap_zip.py ./rustle-sync.exe ./development-output
+```
+
+Optional `--tag vX.Y.Z --ref refs/tags/vX.Y.Z` arguments validate the proposed tag
+against source versions without creating any release. The development artifact is
+always marked as such, and the script refuses actual tag workflows as well as
+runtime-enabled binaries. Its SHA-256 is an integrity check, not proof of a trusted
+publisher. Public release packaging still requires a verified full daemon/CLI,
+tray integration and per-user installer, trusted Authenticode signing and
+timestamping followed by signature and final-checksum verification, then clean
+Windows VM install, sync, upgrade and uninstall tests. WinGet remains separate
+until the first direct-download release behavior is verified.
+
 ## GitHub issue and PR labels
 
-Label an issue by the work it requests and a pull request (PR) by what its diff actually delivers. Use one primary label when one applies.
-
-| Label | Issue | Pull request |
-| --- | --- | --- |
-| `bug` | Existing behavior is incorrect or has regressed. Include the expected behavior and what happened instead. | Corrects existing behavior, including a broken build, CI workflow, or test runner. A regression test that accompanies the fix does not change the label. |
-| `enhancement` | Requests a new capability or an extension to existing behavior. | Adds a capability, such as support for a new platform. Incidental fixes or documentation do not change the primary label. |
-| `documentation` | Requests a documentation correction, clarification, or design proposal. | Primarily changes documentation or proposes an ADR without implementing it. A PR that implements an ADR is classified by what the code does. |
-
-Classify a PR independently of the issue it links to. For example, a docs-only PR that clarifies a workaround for a bug is `documentation`, not `bug`. A dependency-only update, packaging cleanup, or test-coverage change need not receive any of these three labels.
-
-Add auxiliary scope labels alongside the primary label when applicable; they provide context and do not replace the primary label.
-
-| Category | Labels | Issue | Pull request |
-| --- | --- | --- | --- |
-| Platform | `linux`, `macos`, `windows` | Apply when a bug, feature, or behavior is specific to one or more operating systems (for example, OS-specific file watching, packaging, or CI). Omit for platform-agnostic work. | Apply when the diff targets one or more specific operating systems. Omit for cross-platform changes. |
-| Implementation | `rust`, `python` | Apply `rust` or `python` when the issue is specific to that implementation, or both when it explicitly tracks work across both codebases. Omit for implementation-agnostic items such as shared protocol design, Web UI assets, E2E harness, or general docs. | Apply `rust` or `python` when the diff changes that implementation's directory (`rust/` or `python/`), dependencies, packaging, or CI, or both when it updates both implementations. Omit when neither implementation is changed. |
-
-Combine primary and auxiliary labels as needed—for example, `bug` + `windows` + `rust` for a Windows-specific bug in the Rust daemon, `enhancement` + `macos` + `rust` + `python` for macOS support across both implementations, or `documentation` + `linux` for a docs-only PR about Linux behavior. When the repository begins tracking work for another operating system, add a matching lowercase platform label. Keep other applicable auxiliary labels such as `dependencies` and `accessibility`.
+See [GitHub issue and PR labels](../CONTRIBUTING.md#github-issue-and-pr-labels).
 
 ## Test organization
 
@@ -61,9 +130,17 @@ The Python tests don't require a third-party sync client. Check the results for 
 
 ## End-to-end tests
 
+The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. The display encoding does not change wire paths. Both daemons persist selections and exclusions as lowercase hex of the full relative local path bytes in the v1 folder configuration (ADR 0001), separate from the display string. The required credential-family `format` field distinguishes new records from pre-release records whose lists held ordinary filesystem strings. After validating existing registrations, daemons upgrade unformatted lists without guessing whether a literal filename is hex. For earlier Python volumes with surrogate-escaped invalid UTF-8 selections, first start and stop the updated Python daemon before handing the volume to Rust, because old JSON may contain isolated surrogates. Do not open an upgraded volume with an older development build. The regression exercises raw-byte and valid Unicode names together, selective download, local eviction, exact stored byte paths and restart. The actual-peer regression exercises UTF-8 Unicode and literal hex-looking names; the [Resilio filename encoding contract](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) specifies UTF-8. Independent Python daemon subprocess fixtures exercise all raw-byte names together for target-side selection, eviction and restart, plus target-to-fixture publication of the exact bytes. The protocol fixtures are reported separately from actual-peer interoperability.
+
+Standard folder registration and preference updates use the same REST preference parser: JSON booleans for flags and an integer from 0 to 4 for `transferpriority`. The canonical discovery fields `searchlan`, `searchdht`, `usetracker`, and `relay` take precedence over their aliases `search_lan`, `use_dht`, `use_tracker`, and `use_relay_server`. An initially paused share must not scan or synchronize before it is resumed. The management regression checks invalid registration, preference precedence, persistence after restart, and exact delivery only after resume.
+
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
 
 An open state channel answers file, node and availability queries from the tree advertised by its latest `get_root`. An interleaved channel can advertise a newer snapshot. The daemon regression opens both channels on one tunnel, changes the share between requests and verifies each signed tree against its own advertised root.
+
+Selective-sync availability uses the v4 nonempty live-file state byte `08` for intentionally unselected content without advertised pieces, `02` for wanted content awaiting pieces, and `01` for complete content. Selection and eviction change the availability digest without changing the signed manifest root; a restarted node reconstructs the same state from persisted selection. A reader interpreting `08` treats it as zero available pieces, not a deleted file. The wire lifecycle regression verifies these distinctions, signature preservation, omitted bitlists for matching digests, and actual selected-file transfer and local-only eviction.
+
+For read-only selective peers with an identical signed root, availability-only offers may be declined. A completed advertisement records only the observed root, remote availability digest, and exact local availability digest; it does not assert delivery. Unchanged polls skip the manifest only while locally selected files are complete. Changed availability, a different signed root, or missing/selected local data still triggers reconciliation. After a cached advertisement, the initiator briefly keeps the tunnel open for the other peer to initiate its own pull, including when only one side knows the other address. The inactive wait is two seconds, bounded by the existing operation deadline; ordinary non-advertising idle polls do not wait. Transient peer socket and redundant known-route connection failures remain in endpoint/verbose diagnostics while another peer has successfully reconciled the same share within a bounded health window. This window covers three maximum idle polls plus the socket timeout (51 seconds), or the operation timeout while an authenticated session is active (216 seconds). Discovery alone does not establish health. Expired evidence cannot suppress a continuing outage; local filesystem and protocol errors retain their normal handling.
 
 The CLI bulk-publish cases check the complete directory and file contents. `test_cli_bulk_publish_to_peer_daemon` sends 300 files. `test_cli_publish_payload_after_full_manifest_page` puts the only payload after a directory and 127 empty files. The Rust CLI opens a new state channel for each 128-entry offer page and checks signed snapshots before continuing. This page size is a sender choice, not a protocol limit.
 
@@ -90,6 +167,25 @@ Run E2E tests without `-O` or `PYTHONOPTIMIZE`. The runner refuses optimized tes
 python3 e2e/run.py --list
 python3 e2e/run.py --case def-read-only-peer-creates --list
 ```
+
+The shared black-box runner and its adapters do not import the daemon
+implementation. Directory-query, interleaved state-channel and selective
+availability wire probes run in isolated Python child processes; the runner
+still manages the real target daemon and observes its files and public API.
+The selective availability probe also uses the configured assisting peer.
+Install `./python` for these protocol fixtures even when testing the Rust target.
+Fixture failures fail the selected case and are not filtered.
+
+The offline split-index recovery cases also use an isolated Python subprocess
+to generate a synthetic signed D/E/F replica and key files. They run
+`decrypt` with the selected target CLI, never initialize a network peer,
+and check successful recovery, key and corruption rejection, and unchanged
+inputs. Select them with `--profile v2 --feature encrypted-replicas --case '*split_index*'`
+and inspect the ordinary JSON report or CI Summary. They test an index format
+contract, not interoperability with a running Resilio client or an actual
+Resilio snapshot.
+
+The changing-snapshot CLI fixture intentionally switches from the advertised signed root to a freshly scanned signed tree while a list is in progress, covering both a new file and a deletion tombstone. The client must reject the inconsistent snapshot with no stdout; only the read-only list readiness poll can request a fresh, fully verified listing within its existing deadline. Signature failures, partial stdout and persistent inconsistency still fail; non-polling operations and failed writes are never retried. This fixture tests the client and harness, not a third-party peer.
 
 The existing harness unit tests are white-box tests of the runner and its
 adapters, not a second black-box suite:
@@ -121,6 +217,48 @@ On Linux, `test_lan_discovery_syncs_without_known_hosts` uses IPv4 broadcast
 uses IPv4 multicast (mode 1). The existing LAN case retains multicast on macOS.
 Both tests use a fresh read-only join with an IPv4 loopback bind, one negotiated
 LAN port, and no known hosts, DHT, Tracker or Relay.
+
+Ordinary-share outbound contacts keep the normal polling cadence until
+authenticated, unchanged reconciliations have remained quiet for at least six
+seconds. The per-contact idle delay then grows to 6 and 12 seconds. A single
+unchanged snapshot during a publication burst is not sufficient. Changed
+local index/selection, configuration, a peer state notification or a non-idle
+reconciliation resets the quiet period; failure backoff remains independent.
+Incoming sessions keep their adaptive polling, checking local revision and
+notification hints at most every 500 ms.
+With no open tunnel, a remote-only change without a notification must wait
+for the next bounded poll (up to 12 seconds plus scheduling/transport delay).
+Recent direct-route observations remain valid across this intentional idle
+interval so that direct-to-relay churn is not introduced. This route grace is
+separate from the existing five-second roster recent-contact window; idle
+peers can appear offline between authenticated polls. The shared idle
+transport tests measure completed direct and outbound relay tunnels over 25
+seconds, verify actual delivery after local/remote edits, and keep the original
+relay-to-direct upgrade regression. Advanced and internal service shares
+retain their normal polling policy.
+
+The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
+requires an authenticated online IPv6 TCP peer and exact file bytes, and
+excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN
+discovery binds `::1`, so an IPv4 announcement cannot supply the peer
+address. Both backends attempt group multicast and, on explicitly selected
+loopback only, unicast to `::1` even when a multicast send succeeds.
+Each loopback unicast tries a fresh UDP source port so that repeated
+announcements can reach different listeners sharing the discovery port.
+If binding fails, it uses the existing socket. The ping still advertises
+the same TCP port. A successful send does not prove group delivery,
+and reused unicast sockets
+may deliver to only one listener; either peer can initiate the
+authenticated bidirectional session. Verbose logs report the multicast
+join or send result separately from the loopback unicast fallback, without
+claiming delivery or symmetric discovery. The case records the discovery
+destination, IPv6 peer address, connection direction and file result as
+separate observations. A control run keeps the same `::1` listeners and
+share settings but binds LAN discovery to `127.0.0.1`, which disables the
+IPv6 LAN socket; that control must not transfer the file or create an
+authenticated peer. Python records an outgoing peer as soon as the TCP
+session authenticates, matching incoming sessions and the Rust roster, so
+a completed transfer is visible together with the IPv6 contact.
 
 For outbound ordinary A/B TCP connections initiated from
 a fresh LAN announcement, remote Peer ID high nibble 0–1 selects SRP and
@@ -175,7 +313,7 @@ Assign each case to the earliest baseline whose **Personal entitlement** permits
 | `v3` | Features available with the Resilio Sync 3.1.3 Personal entitlement that are not available on the `v2` baseline. Examples include Personal-enabled advanced sharing, linked devices (M), and selective sync. Workflows combining capabilities use the earliest baseline that covers the whole workflow. Selecting `v3` also runs all `v2` cases. |
 | `rustle` or `all` (default) | Rustle Sync extensions, including DHT peer discovery and signed denial delivery over a replacement invitation substream. `rustle` and `all` still include every case eligible under `v2` and `v3`. |
 
-Run the five [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use an isolated BEP 5 bootstrap node and check file delivery with other discovery paths disabled. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
+Run the [DHT discovery cases](adr/0007-dht-peer-discovery.md#verification) with `--profile rustle --feature discovery --case '*dht*'`. They use isolated BEP 5 nodes to check DHT-only file delivery and self-connection filtering. A separate case enables a local Tracker to identify a previously discovered self address. The local HTTP settings test stays in `v3` because it checks DHT preferences on the target, including a linked-device identity, without contacting a peer.
 
 List case names before filtering. The example runs the Rust target with
 the Python peer installed during [setup](#set-up-a-checkout). Swap the
@@ -192,7 +330,16 @@ python3 e2e/run.py --profile v3 --target-adapter "$adapter" --peer-adapter "$ada
 python3 e2e/run.py --feature advanced --feature recovery --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"
 ```
 
-Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
+Add `--jobs 2` to run up to two cases concurrently, as Linux and macOS CI do
+inside each existing E2E job. The default is `--jobs 1` (serial). Each worker
+starts a fresh Python interpreter, enters its adapter contexts once and takes
+the next case when free. Workers coordinate dynamic port allocation in an explicit listener range outside
+the usual ephemeral client ports and probe both TCP and UDP. Use
+`--jobs 1` for adapters requiring a fixed LAN port or other exclusive resources.
+The parent writes one report in `--list` order. A worker crash, missing result,
+skip or failure makes the command fail.
+
+Add `-v` or `--verbose` to trace case boundaries, node lifecycle and waits on stderr. Parallel traces include a worker name. Times are relative to each case. Every 90 seconds within a case the runner prints Python thread stacks without interrupting the test.
 
 Use `--report-json /path/to/results.json` to record selected case names, features, elapsed times and observed outcomes. A case not reached (for example, if fixture setup fails) is marked `not-run`. The report contains neither endpoint commands nor raw diagnostics; the console log remains the source for individual assertion progress.
 The **Summary** tab of each Python or Rust CI run shows this table for each E2E job, including failed or unrun cases when a report is available.
@@ -200,9 +347,10 @@ The **Summary** tab of each Python or Rust CI run shows this table for each E2E 
 Use repeatable `--feature` to choose features, then use the names printed by `--list` for repeatable `--case` shell patterns.
 Quote wildcards, for example `--case 'advanced-*'`. The runner fails on
 unmatched patterns, failed tests or skipped selections. When supplied,
-`--timeout` overrides each readiness or sync polling wait across the catalog
-and workflows, and `--quiet-time` overrides how long they observe an unwanted
-transfer. With neither flag, catalog cases default to 60 and 5 seconds and
+`--timeout` sets the catalog readiness or sync polling wait and sets a minimum
+for workflow waits, leaving larger case-specific budgets intact.
+`--quiet-time` overrides how long they observe an unwanted transfer.
+With neither flag, catalog cases default to 60 and 5 seconds and
 workflows keep their case-specific defaults. These switches do not change
 protocol timers, socket I/O limits, subprocess limits, or the overall CI job
 deadline. All browser cases use the same Chromium or Google Chrome discovery
@@ -213,6 +361,35 @@ for readiness, creating and joining folders, and configuring known peers.
 Use absolute paths because child processes run in temporary directories.
 Command prefixes can contain multiple arguments and run without a shell.
 Only run trusted clients and adapters.
+
+### Directory and manifest query bounds
+
+Both backends accept at most 1,000 paths in each `get_nodes` or `get_files`
+request. Directory queries require at least one unique path, and an integral
+`from` offset from 0 through 1,048,576 inclusive. A response contains at most
+1,000 children across all requested paths; empty or exhausted paths consume no
+child slots. Every unfinished nonempty path advances at least one child; use
+its own returned `offset`, actual child count and `more` to continue.
+Manifest responses contain up to 256 entries; consume `get_files_next` until
+`more` is zero before starting another request. An empty manifest query
+returns no entries. The Python listing client batches wider path sets into
+1,000-path requests and shares one snapshot budget across all batches; the Rust
+client requests the entire snapshot using one root path. These are Rustle
+limits, not assumptions about third-party peer limits.
+
+For standard-share daemon reconciliation with an existing local tree and a
+different remote root, both clients walk verified `get_nodes` summaries,
+reuse matching local signed subtrees and request only differing prefixes.
+A changed directory's own record requires one recursive subtree query.
+The reconstructed snapshot excludes local-only paths and must reproduce the
+remote root before any installation. Since the Merkle digest excludes piece
+availability, a digest-checked `get_have_pieces` bitlist supplies the remote
+counts (including partial counts); it must agree with fetched records.
+If a peer omits this summary, advertises inconsistent data, or exceeds the
+128-page directory-walk budget, a new state channel uses the ordinary
+full-snapshot path and verifies its root and signatures. Empty initial
+syncs, advanced shares, and strict CLI snapshots still use full pulls.
+No wire extension or persisted index change is required.
 
 ### Advanced-share denial interoperability
 
@@ -259,7 +436,10 @@ payloads, a truncated stream and trailing data.
 A separate `state_notify` can arrive before the merge stream's `id`.
 It grants no access. Check `peer` and `share` against the tunnel even when
 an advanced `id` omits `pk`. Use the signed ACL to verify file signatures
-and write grants. Standard shares still require the public key.
+and write grants. Standard shares require a verified writer public key.
+A new reader may omit `pk` on its first request. Accept this only when the
+local key matches the share. Keep the tunnel identity and manifest signature
+checks in both directions.
 
 Members advertising `tunnel_revocation=1` can receive a tunnel rejection
 inside TLS. For other members the owner signals revocation during client
@@ -336,7 +516,11 @@ Use `--logs /private/directory` to inspect local daemon logs.
 
 An adapter may implement `suite_context(options)` for suite-scoped resources or
 `after_approval(timeout)` for member-specific lifecycle actions before the
-shared role and file assertions. An optional `mark_case_failed()` hook lets catalog
+shared role and file assertions. The ACL persistence case checks the pending
+request after the owner restarts, then waits for the approved member to report
+write access before creating the file. The member hook may reconnect using
+existing state, so the case alone does not prove automatic reconnection.
+An optional `mark_case_failed()` hook lets catalog
 adapters retain local diagnostics during cleanup after a failed scenario.
 
 #### Advanced membership actions
@@ -422,6 +606,13 @@ The sync cases change `.sync/IgnoreList` while the daemon is running and check t
 
 The complementary-source recovery case uses real signed metadata from interrupted downloads. It arranges even and odd pieces on two stopped source volumes and verifies that obsolete per-piece caches are ignored. With the publisher offline, the target must retain its first half across restart, finish from the other source alone, and report 100% after another restart.
 
+Both daemons use SQLite WAL with `synchronous=FULL` for the local state database.
+The daemon keeps a connection open while it holds the exclusive volume lock,
+so each durable commit does not require an immediate checkpoint.
+Keep the database on a filesystem supporting SQLite local shared-memory locks;
+copy the entire stopped storage volume, including any recovery sidecars, not just
+the main SQLite file. Do not copy a running database file directly.
+
 The daemon writes staged data at its final offsets in the receiving share's `.sync/<uppercase path SHA-1>.!sync` file. Hash each raw relative path component followed by a NUL, including the last component. The sparse file has no header; Rustle SQLite holds the signed metadata and durable prefix lengths. The older development-only `storage/pieces/` and `.sync/Parts/` layouts are not read. Downloads with bytes only in those old caches must fetch those bytes again; already installed files are unaffected. Final installation assembles and verifies a temporary file in the destination's own parent directory, then replaces the destination atomically.
 
 Run `python3 e2e/run.py --feature recovery --feature metadata --target-adapter "$adapter" --peer-adapter "$adapter" --target-command "$rs" --peer-command "$py"`
@@ -432,6 +623,8 @@ Use disposable data only.
 The selective A/B history case checks an independently decoded, authorized signature for every expected live file and tombstone before comparing the same volume after restart. The implementation suites exercise rollback and extension-field preservation by injecting faults directly into disposable SQLite volumes; the E2E job case exercises normal API and restart behavior.
 
 Stopped Resilio imports convert the per-share index to Rustle SQLite. For supported shares, `migrate` reads complete `.!sync` ranges at their final offsets and accepts only pieces matching the signed version. A stale bitmap does not prevent reuse of verified bytes; the report counts those pieces as `recovered_unmarked_pieces` within `verified_pieces`. Incomplete or unverified ranges still need downloading. Offline migration does not modify the source index or existing staged file. Once the imported share is resumed, Rustle owns its staging file and retires it after successful installation.
+
+For migrated selective shares, hydrated regular files and entries with reported or verified staged pieces are selected; other signed unhydrated files remain indexed without a local observation or a zero-progress transfer cache (`indexed_unhydrated_files`). Existing legacy `.rsls` markers are not treated as ordinary files. The selection is an inference from the stopped index rather than a guarantee of the original client's complete selection intent: review `selective_folders_need_review` before resuming, especially `selective_pending_without_verified_pieces`, which counts selections with no reusable verified ranges. F replicas have no selective-sync mode; an incompatible source flag is counted as `ciphertext_selective_folders_unsupported` and the imported F share remains a full ciphertext replica. The shared `test_migration_preserves_encrypted_selective_state` case generates synthetic signed D/E/F stopped indexes with hydrated, partially staged, pending-without-cache, placeholder and absent files, checks both dry-run and import reports, reads the v1 SQLite state and verifies the paused daemon after restart. It is a stopped-index fixture, not evidence of interoperability with a real Resilio snapshot.
 
 For each imported share, explicit startup `shared_folders[].use_tracker` and `use_relay_server` values override the corresponding stopped-state per-share preferences (`sett.folder_defaults.use_tracker` and `sett.folder_defaults.use_relay`). Missing values remain disabled; the import does not infer vendor defaults or import external endpoints. The destination starts paused. Invalid explicit persisted values are rejected rather than silently dropped.
 
@@ -520,10 +713,68 @@ do not exercise them. Repeat both handoff sequences with synthetic data.
       installation separately, then resume with the other daemon. A historical
       export must leave the live checkpoint and files untouched.
 
-## Publish to PyPI
+## Release versions and publishing
 
-Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `pypi.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
+Before the first upload, add a [PyPI pending Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for `rustle-sync`. Use owner `zhongkechen`, repository `rustle-sync`, workflow `release.yml`, and environment `pypi`. If the PyPI project already exists and you manage it, add the publisher in the project's settings instead. No PyPI token is stored in GitHub. Set up the GitHub `pypi` environment and add a reviewer if your repository plan supports it.
 
-Use **Actions → PyPI → Run workflow** to build and check packages without uploading. To publish, create a stable GitHub Release at the intended commit, with a tag matching the package version in `python/pyproject.toml` (for example, `v0.1.0`). The workflow publishes only after the full test suite and distribution checks pass. A prerelease, an ordinary push, or a manual workflow run won't upload to PyPI.
+Use a canonical SemVer tag for every GitHub Release: `vX.Y.Z`, `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N` or `vX.Y.Z-rc.N`. In `rust/Cargo.toml` omit the leading `v`; in both `python/pyproject.toml` and `python/rustle_sync/__init__.py` use the matching PEP 440 version (for example, `v0.5.0-alpha.2` maps to `0.5.0-alpha.2` and `0.5.0a2`). Beta maps to `bN`, release candidate to `rcN`. Stable tags are not marked as prereleases; alpha, beta and release candidates must be.
+
+The [Release workflow](../.github/workflows/release.yml) checks all three source versions, the tag/ref and the GitHub prerelease flag once. Its Linux and macOS jobs run the same test actions as CI on the release commit, including Rust formatting and mixed-implementation E2E tests.
+
+| Distribution | Required release checks |
+| --- | --- |
+| Standalone Linux binaries | Linux Python and Rust CI, native packaging and smoke tests on x86_64 and ARM64 |
+| PyPI and crates.io | Linux Python and Rust CI, plus distribution checks or the crate dry-run |
+| GHCR Python and Rust images | Linux Python and Rust CI, plus native image smoke tests on amd64 and arm64 |
+| macOS Apple Silicon DMG | macOS Python implementation tests and both mixed Rust/Python E2E cells (including Rust tests), plus DMG build and verification |
+| Homebrew tap (stable releases only) | Offline Homebrew checks, macOS cask/formula/service verification on self-hosted Apple Silicon and Linux formula verification, followed by an automated tap update PR in the `homebrew-tap` environment |
+
+Configure the `master` ruleset to require **Rust CI Gate**, **Python CI Gate**, **macOS CI Gate** and **Packaging CI Gate**. Add a new gate after its first successful run so PRs that do not yet report it are not left waiting, and remove the retired **Homebrew CI Gate** once **Packaging CI Gate** is active. Enforce CodeQL separately through **Require code scanning results**, with thresholds of Error for regular alerts and High or higher for security alerts.
+
+[Packaging CI](../.github/workflows/packaging-ci.yml) handles PR checks, path-filtered `master` push checks (including publishing the rolling `master` Python and Rust GHCR images), and manual read-only dry runs for all six packaging jobs (standalone Linux archives, Python and Rust container images, PyPI builds, crates.io dry runs and offline Homebrew checks). Linux archives and container images are tested on both architectures. PRs and manual runs never publish packages or images; only the `master` push container publish jobs receive `packages: write`.
+
+The four gates check individual results against the [full diff](../.github/ci/required.py). Selected jobs must succeed and all others must be skipped. A Python test change alone runs Python unit tests and macOS verification, skipping Linux E2E, DMG and image builds. A Homebrew formula template change selects offline tests in Packaging CI. Editing the DMG verifier also selects the native fixture in macOS CI. Mixed changes select the union. Run `python3 -m unittest discover -s .github/ci` to check selection and dependencies.
+
+Push workflows keep their path filters. Release checks run independently of PR selection. A failed check blocks publishing only for channels that depend on it; a macOS runner delay or test failure does not block Linux distributions or package registries. A release is not rolled back if another distribution job fails after a successful publication. The release runs on the tagged source. Changes on master do not retroactively replace the workflows for an existing tag.
+
+| Channel | Stable release | Prerelease |
+| --- | --- | --- |
+| PyPI | Publishes to PyPI | Publishes to PyPI (opt in with `pip install --pre rustle-sync` or an exact version) |
+| crates.io | Publishes crate | Publishes prerelease crate (opt in to the prerelease version) |
+| GHCR | Publishes SemVer-tagged Python and Rust images | Publishes SemVer-tagged Python and Rust images |
+| GitHub Release | Attaches verified Linux binaries and Apple Silicon DMG with checksums | Attaches verified Linux binaries and Apple Silicon DMG with checksums |
+| Homebrew tap | Verifies cask/formula on macOS and Linux, then proposes a tap update PR via the `homebrew-tap` environment | Skipped |
+
+Experimental features and prerelease packages do not establish stable compatibility guarantees. Existing GHCR master image builds continue to run independently of release gates.
+
+Before a release, verify the proposed event locally without creating a tag or uploading:
+
+```bash
+python3 packaging/check_release_version.py
+python3 packaging/check_release_version.py --tag v0.6.1 --ref refs/tags/v0.6.1 --prerelease false
+python3 -m unittest discover -s e2e/tests -p test_release_version.py
+```
+
+For read-only package dry-runs or downloadable Linux build artifacts, choose the intended branch in **Actions → Packaging CI → Run workflow** (builds and checks standalone Linux archives, container images without pushing, Python distributions with strict Twine checks, `cargo publish --locked --registry crates-io --dry-run` and offline Homebrew tests; never publishes). Ordinary pushes do not publish PyPI or crates.io packages; `master` pushes touching container inputs publish the rolling `master` GHCR images. Pull requests changing release workflows or version metadata also run the selected package checks without publishing, while the regular PR CI provides compatibility tests. Create a GitHub Release only when you intend to publish it. Check that the PyPI Trusted Publisher matches the publishing workflow, `release.yml`.
+
+## macOS runner routing
+
+The native macOS E2E job can run on an isolated Apple Silicon self-hosted runner while the independent DMG build continues on GitHub-hosted macOS in auto mode. Explicit self-hosted mode also routes owner-initiated CI DMG builds to the isolated runner; the E2E and DMG jobs may queue on the same machine. For Homebrew-only PRs, [macOS CI](../.github/workflows/macos-ci.yml) runs only the native DMG fixture test and can use the same self-hosted runner; when macOS E2E is also selected, auto mode keeps the fixture hosted to prioritize E2E, while explicit self-hosted mode queues the fixture there as well.
+
+For published releases, macOS compatibility checks, DMG builds and stable Homebrew validation require `self-hosted`, `macOS`, `ARM64` and the optional `MACOS_RUNNER_LABEL`. These jobs queue until a matching Mac is free, regardless of the regular CI setting `MACOS_RUNNER_MODE`. Only Ubuntu jobs get write access for attaching the DMG or proposing the Homebrew tap update PR. Install GitHub CLI on the isolated Mac and keep it clean for [Homebrew validation](../packaging/homebrew/README.md).
+
+CodeQL scans all five languages on every pull request. Actions, JavaScript/TypeScript, Python and Rust run on hosted Ubuntu. Swift uses `autobuild` and follows the macOS runner mode below for owner-initiated pushes, manual runs and scheduled scans on `master`, and for same-repository PRs opened and triggered by the owner. Other scans use GitHub-hosted `macos-15` with Xcode 26.3.
+
+On each eligible self-hosted Mac, install Rosetta 2 and a compatible Xcode 26 at `/Applications/Xcode.app`. Swift CodeQL sets `DEVELOPER_DIR` for the job only, so other jobs can keep using newer standalone command line tools. The pinned CodeQL version cannot trace builds on macOS 27 or with SDK 27 or Swift 6.4. Check the selected SDK and Intel compatibility in the toolchain step if extraction fails.
+
+Self-hosted CI reuses an available Rust stable toolchain with rustfmt. If rustup is missing, it uses the existing Homebrew rustup keg or installs that formula; it installs stable and rustfmt when needed. The workflow selects the toolchain explicitly without unlinking standalone Homebrew Rust or changing the user's default channel. Native arm64 is required for both tests and packaging.
+
+The default routing mode for ordinary CI is `auto`. For automatic selection, create a fine-grained token limited to this repository with **Administration: Read-only** and save it as the repository Actions secret `MACOS_RUNNER_READ_TOKEN`. The Ubuntu selector uses it solely to list runners; it is never passed to the Mac. With no credential, an unavailable inventory, an offline/busy runner or no matching Apple Silicon runner, the selector uses `macos-15`. An idle self-hosted runner must have the default `self-hosted`, `macOS` and `ARM64` labels. Optionally set the repository variable `MACOS_RUNNER_LABEL` to an additional label such as `rustle-macos`. Set `MACOS_RUNNER_MODE=hosted` to disable self-hosted routing or `MACOS_RUNNER_MODE=self-hosted` to select the isolated Mac explicitly without an inventory credential (this mode may queue while it is unavailable). Auto selection is a snapshot, not a reservation: another workflow can claim the runner before a job starts. Re-run with hosted mode if needed; a cancelled or failed test never counts as successful.
+
+Use only a disposable or isolated Mac/VM without personal data, persistent credentials, access to sensitive networks or signing keys; public repository workflows may be able to target registered self-hosted runners. The owner/same-repository/event checks in the selector are defense in depth, not an isolation boundary for untrusted workflow changes. GitHub [recommends using self-hosted runners only on private repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners). External fork PRs take the GitHub-hosted route in the checked-in workflow. Install Xcode Command Line Tools, Homebrew with OpenSSL 3, stable Rust and rustfmt, Python 3.13 (`brew install python@3.13`), Node and Chrome or Chromium. The self-hosted E2E job uses Python 3.13 from the runner user's PATH or Homebrew, installing the Homebrew formula if missing. It adds the standard Apple Silicon Homebrew and rustup paths for launchd services and creates a job-local virtual environment. Only GitHub-hosted machines run `actions/setup-python`; do not create or change permissions on `/Users/runner` on your Mac. Ensure the runner user can write its temporary directory and uses disposable test data. Only GitHub-hosted macOS E2E and DMG jobs use the remote Rust cache action. Self-hosted jobs reuse the persistent local Cargo registry and omit remote restore/save to avoid post-job cache timeouts; compilation, tests and artifact validation remain required.
+
+For physical cross-host interoperability, an installed DMG and minimum supported macOS acceptance, use the [manual macOS / Linux checklist](macos-linux-acceptance.md). Same-host CI does not replace those results.
+
+For a repeatable **manual** Windows released-client acceptance matrix (not a passing report), see the [Windows interoperability checklist](windows-released-client-acceptance.md).
 
 [Back to the documentation index](../README.md#more-documentation)

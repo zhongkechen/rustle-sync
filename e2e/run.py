@@ -9,11 +9,15 @@ from copy import deepcopy
 import faulthandler
 from fnmatch import fnmatchcase
 from importlib import import_module
+from itertools import zip_longest
+import multiprocessing
+from multiprocessing.connection import wait
 from pathlib import Path
 import sys
 import time
 import unittest
 
+import client_adapters
 from client_adapters import AdapterSpec, PeerAdapter, PeerSpec, TargetAdapter
 from fixtures import DaemonTestCase
 from profiles import FEATURES, PROFILES, select_cases
@@ -71,11 +75,13 @@ def main(argv=None):
     parser.add_argument("--profile", choices=(*PROFILES, "all"), default="all",
                         help="v2 only, v2+v3, or all (rustle)")
     parser.add_argument("--feature", choices=FEATURES, action="append", help="Select features (repeatable)")
+    parser.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="Run up to N cases in separate processes (default: 1, serial)")
     parser.add_argument("--list", action="store_true", help="List cases without starting clients")
     parser.add_argument("--case", action="append", metavar="PATTERN",
                         help="Select matching case names (repeatable shell-style patterns)")
     parser.add_argument("--timeout", type=float,
-                        help="Override seconds per readiness or sync check")
+                        help="Seconds per catalog wait; minimum for workflow readiness and sync waits")
     parser.add_argument("--quiet-time", type=float,
                         help="Override seconds for absence checks")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -89,6 +95,8 @@ def main(argv=None):
         parser.add_argument(f"--{role}-command", metavar="PATH",
                             help=f"Executable path for the {role} adapter, if needed")
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if sys.flags.optimize and not args.list:
         parser.error("E2E execution requires Python assertions; remove -O and unset PYTHONOPTIMIZE")
     timeout = 60 if args.timeout is None else args.timeout
@@ -148,11 +156,15 @@ def main(argv=None):
             parser.error(f"{role}: {error}")
         factory = AdapterSpec if role == "target" else PeerSpec
         specs.append((role, factory(adapter_class, options)))
+    args.jobs = min(args.jobs, len(entries))
+    if args.jobs > 1 and any(spec.adapter.required_lan_port is not None for role, spec in specs
+                             if role == "target" or needs_peer):
+        parser.error("adapters requiring a fixed LAN port must run with --jobs 1")
     if args.logs:
         args.logs.mkdir(parents=True, exist_ok=True)
 
     selected = unittest.TestSuite()
-    report = CaseReport(args.profile) if args.report_json else None
+    report = CaseReport(args.profile) if args.report_json or args.jobs > 1 else None
     for feature, name, kind, case in entries:
         if kind == "catalog":
             test = CatalogTests(method_name(case), specs=specs, timeout=timeout,
@@ -166,28 +178,154 @@ def main(argv=None):
         if report is not None:
             report.add(test, feature, name, kind, case, peer_fixture=fixture_peers.get(name))
 
-    size = selected.countTestCases()
+    try:
+        if args.jobs > 1:
+            return run_parallel(args, specs, needs_peer, selected, report)
+        status, count = run_suite(args, specs, needs_peer, selected, report)
+        return int(status or count != len(entries) or (report is not None and not report.require_pass()))
+    finally:
+        if args.report_json:
+            report.write(args.report_json)
+
+
+def run_suite(args, specs, needs_peer, selected, report):
     cls = VerboseResult if args.verbose else unittest.TextTestResult
     if report is not None:
         cls = result_type(cls, report)
+
+    class LeasedResult(cls):
+        def startTest(self, test):
+            # Keep leases until unittest has finished all endpoint cleanups.
+            # The suite's stack also handles an interrupted test runner.
+            self.port_scope = suite.enter_context(ExitStack())
+            self.port_scope.enter_context(client_adapters.port_lease_scope())
+            try:
+                super().startTest(test)
+            except BaseException:
+                self.port_scope.close()
+                raise
+
+        def stopTest(self, test):
+            try:
+                super().stopTest(test)
+            finally:
+                self.port_scope.close()
+
+    # In parallel the parent prints complete result lines as cases finish.
+    verbosity = 1 if args.verbose else (0 if args.jobs > 1 else 2)
+    runner = unittest.TextTestRunner(verbosity=verbosity, resultclass=LeasedResult)
+    with wait_overrides(timeout=args.timeout, quiet_time=args.quiet_time), ExitStack() as suite:
+        entered = []
+        for role, spec in specs:
+            if role == "peer" and not needs_peer:
+                continue
+            key = (spec.adapter, spec.options)
+            if key not in entered:
+                suite.enter_context(spec.adapter.suite_context(deepcopy(spec.options)))
+                entered.append(key)
+        result = runner.run(selected)
+    return int(not result.wasSuccessful() or bool(result.skipped)), result.testsRun
+
+
+def worker(pipe, args, specs, needs_peer, ports):
+    client_adapters.worker_ports = ports
+    report = CaseReport(args.profile)
+    assigned = 0
+
+    def run_cases(result):
+        nonlocal assigned
+        # Let unittest handle setup, subtests, cleanup and traceback formatting.
+        # Acknowledge the case before running it, then send its public row.
+        while (item := pipe.recv()) is not None:
+            test, row = item
+            assigned += 1
+            report.cases[id(test)] = row
+            pipe.send(None)
+            unittest.TestSuite([test])(result)
+            pipe.send(report.cases.pop(id(test)))
+
+    with pipe:
+        status, count = run_suite(args, specs, needs_peer, run_cases, report)
+    check_imports()
+    sys.exit(int(status or assigned != count))
+
+
+def run_parallel(args, specs, needs_peer, selected, report):
+    # Use fresh interpreters on both platforms. Keep one case in flight per
+    # worker so slow cases do not hold up a preassigned batch.
+    ctx = multiprocessing.get_context("spawn")
+    ports = ctx.Array("b", 65536)
+    started = time.monotonic()
+    # Spread adjacent browser and bulk I/O cases across the run without
+    # changing selection or the report order.
+    groups = {}
+    for test in selected:
+        groups.setdefault(report.cases[id(test)]["feature"], []).append(test)
+    pending = (test for batch in zip_longest(*groups.values()) for test in batch if test is not None)
+    active = {}
+    processes = []
+
+    def dispatch(pipe):
+        test = next(pending, None)
+        if test is None:
+            pipe.send(None)
+            pipe.close()
+            return
+        active[pipe] = test
+        pipe.send((test, report.cases[id(test)]))
+
     try:
-        runner = unittest.TextTestRunner(verbosity=1 if args.verbose else 2, resultclass=cls)
-        with wait_overrides(timeout=args.timeout, quiet_time=args.quiet_time), ExitStack() as suite:
-            entered = []
-            for role, spec in specs:
-                if role == "peer" and not needs_peer:
+        for index in range(args.jobs):
+            parent, child = ctx.Pipe()
+            process = ctx.Process(target=worker, name=f"e2e-{index + 1}",
+                                  args=(child, args, specs, needs_peer, ports))
+            process.start()
+            child.close()
+            processes.append(process)
+            dispatch(parent)
+        while active:
+            for pipe in wait(active):
+                test = active[pipe]
+                try:
+                    row = pipe.recv()
+                except (EOFError, ConnectionError):
+                    print(f"Worker exited before reporting {test.id()}", file=sys.stderr)
+                    if report.cases[id(test)]["result"] == "started":
+                        report.set_result(test, "error")
+                    del active[pipe]
+                    pipe.close()
                     continue
-                key = (spec.adapter, spec.options)
-                if key not in entered:
-                    suite.enter_context(spec.adapter.suite_context(deepcopy(spec.options)))
-                    entered.append(key)
-            result = runner.run(selected)
+                if row is None:
+                    report.set_result(test, "started")
+                    continue
+                del active[pipe]
+                report.cases[id(test)] = row
+                if not args.verbose:
+                    print(f"{test.id()} ... {row['result']}", file=sys.stderr)
+                dispatch(pipe)
+    except BaseException:
+        for process in processes:
+            process.terminate()
+        raise
     finally:
-        if report is not None:
-            report.write(args.report_json)
-    return int(not result.wasSuccessful() or bool(result.skipped) or result.testsRun != size or
-               (report is not None and not report.require_pass()))
+        for pipe in active:
+            pipe.close()
+        for process in processes:
+            process.join()
+
+    failed = any(p.exitcode != 0 for p in processes) or not report.require_pass()
+    passed = sum(row["result"] == "passed" for row in report.cases.values())
+    print(f"{passed}/{len(report.cases)} passed with {len(processes)} workers "
+          f"in {time.monotonic() - started:.3f}s ({'FAILED' if failed else 'OK'})", file=sys.stderr)
+    return int(failed)
+
+
+def check_imports():
+    if "rustle_sync" in sys.modules:
+        raise RuntimeError("The black-box runner imported the implementation into its own process")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    result = main()
+    check_imports()
+    sys.exit(result)

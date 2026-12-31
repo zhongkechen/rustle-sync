@@ -1,0 +1,49 @@
+name: Test the installed Python wheel
+description: Test the installed Python wheel
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13'
+    - name: Check source versions
+      shell: bash
+      run: python packaging/check_release_version.py
+    - name: Build and install the wheel in a fresh environment
+      shell: bash
+      run: |
+        python -m pip wheel --no-deps ./python -w "$RUNNER_TEMP/rustle-dist"
+        python -m venv "$RUNNER_TEMP/rustle-venv"
+        "$RUNNER_TEMP/rustle-venv/bin/python" -m pip install "$RUNNER_TEMP"/rustle-dist/*.whl
+    - name: Smoke-test the standalone signed-history benchmark
+      shell: bash
+      run: |
+        cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
+        "$RUNNER_TEMP/rustle-venv/bin/python" benchmarks/measure_tombstone_import.py \
+          --sender "$cli" --receiver "$cli" --entries 32 --live-entries 3 --timeout 60
+
+    - name: Check browser and JavaScript prerequisites
+      shell: bash
+      run: |
+        node --version
+        browser="$(PYTHONPATH=e2e python -c 'from browser_helpers import find_browser; print(find_browser() or "")')"
+        if [[ -z "$browser" ]]; then
+          echo "::error::Chromium or Google Chrome is required for dashboard E2E tests."
+          exit 1
+        fi
+        "$browser" --version
+
+    - name: Run all E2E profiles against the installed wheel
+      shell: bash
+      run: |
+        cli="$RUNNER_TEMP/rustle-venv/bin/rustle-sync"
+        adapter=rustle_adapter:RustleAdapter
+        "$RUNNER_TEMP/rustle-venv/bin/python" e2e/run.py --jobs 2 --profile all \
+          --target-adapter "$adapter" --peer-adapter "$adapter" \
+          --target-command "$cli" --peer-command "$cli" \
+          --report-json "$RUNNER_TEMP/e2e-results.json"
+
+    - name: Add E2E case results to job summary
+      if: ${{ always() }}
+      shell: bash
+      run: python e2e/reporting.py "$RUNNER_TEMP/e2e-results.json" >> "$GITHUB_STEP_SUMMARY"

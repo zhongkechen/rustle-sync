@@ -2,16 +2,21 @@
 
 """Unit, multi-device linking, HTTP API tests for M keys."""
 
+import json
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
+from threading import Thread
 import time
 import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from cryptography.hazmat.primitives import serialization
 
 from rustle_sync import Client
 from rustle_sync.daemon import Node
+from rustle_sync.http_api import ManagementServer
 from rustle_sync.master import (
     build_device_info, generate_identity, peer_id_base32, peer_id_from_base32,
     read_master_directory, write_bencode_atomic,
@@ -244,6 +249,12 @@ class MKeyIntegrationTests(unittest.TestCase):
                     timeout=15,
                 ))
 
+                owner_ids = {f.config.name: f.config.native_id for f in n_a.folders.values()}
+                self.assertTrue(all(value is not None for value in owner_ids.values()))
+                self.assertEqual({f.config.name: f.config.native_id for f in n_b.folders.values()}, owner_ids)
+                self.assertEqual({f.config.name: f.config.native_id for f in n_c.folders.values()}, owner_ids)
+                self.assertTrue(all(f.config.id != str(f.config.native_id) for f in n_b.folders.values()))
+
                 # 4. Rename Device B -> propagates to Device A
                 b_id = peer_id_base32(n_b.peer_id)
                 n_b.rename_master_device(b_id, "DevB-Laptop")
@@ -266,6 +277,23 @@ class MKeyIntegrationTests(unittest.TestCase):
                 self.assertEqual(st_b2["secret"], m_secret)
                 self.assertEqual(st_b2["defaultsynclevel"], 2)
                 self.assertEqual(st_b2["identity_name"], "Team Identity")
+                self.assertEqual({f.config.name: f.config.native_id for f in n_b.folders.values()}, owner_ids)
+
+                from rustle_sync.native_master_records import read_native_inventory
+                b_folder = next(f for f in n_b.folders.values() if f.config.name == "docs-gh")
+                n_b.update_folder(b_folder.config.id, path=None)
+                inventory = read_native_inventory(Path(n_b.master_folder.config.path), peer_id_base32(n_b.peer_id))
+                global_record, local_record = inventory[owner_ids["docs-gh"]]
+                self.assertFalse(global_record.removed)
+                self.assertFalse(local_record.added)
+                self.assertTrue(any(f.config.name == "docs-gh" for f in n_a.folders.values()))
+                a_folder = next(f for f in n_a.folders.values() if f.config.name == "docs-gh")
+                n_a.remove_folder_from_master(a_folder.config.id)
+                self.assertTrue(wait_until(lambda: all(
+                    {f.config.name for f in node.folders.values()} == {"vault-def"}
+                    for node in (n_a, n_b, n_c)), timeout=15))
+                self.assertEqual((dir_g / "plan.txt").read_bytes(), b"propagated G/H share content")
+                self.assertEqual((def_b / "docs-gh" / "plan.txt").read_bytes(), b"propagated G/H share content")
 
                 # 6. Disconnect Device C from master identity
                 disc = n_c.disconnect_master_folder()
@@ -276,6 +304,121 @@ class MKeyIntegrationTests(unittest.TestCase):
                     node.close()
                     store.close()
 
+
+class FolderApiMasterRejectionTests(unittest.TestCase):
+    def test_post_folders_rejects_master_flag_and_supplied_m_keys(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            share = root / "share"
+            share.mkdir()
+            store = Store(root / "store")
+            node = Node(store, {
+                "device_name": "folder-api",
+                "listening_address": "127.0.0.1",
+                "listening_port": 0,
+                "directory_root": str(root),
+                "folder_rescan_interval": 0.2,
+                "enable_utp": False,
+            })
+            node.start()
+            server = ManagementServer(("127.0.0.1", 0), node, {"api_key": "tok-m-folder"})
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            def api(method, path, payload=None):
+                body = json.dumps(payload).encode() if payload is not None else None
+                headers = {"X-Api-Key": "tok-m-folder"}
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                request = Request(base + path, data=body, headers=headers, method=method)
+                with urlopen(request, timeout=5) as response:
+                    return json.loads(response.read().decode())
+
+            def reject(payload):
+                try:
+                    api("POST", "/api/v2/folders", payload)
+                except HTTPError as error:
+                    self.assertEqual(error.code, 400)
+                    body = json.loads(error.read().decode())
+                    self.assertEqual(body["status"], 400)
+                    self.assertIn("master endpoint", body["error"])
+                    error.close()
+                    return
+                self.fail("POST /api/v2/folders accepted an identity-key request")
+
+            try:
+                reject({"path": str(share), "master": True, "force": True, "searchlan": False})
+                m_secret = StandardKey.generate(master=True).key.decode("ascii")
+                reject({"path": str(share), "secret": m_secret, "force": True, "searchlan": False})
+                m_link = "https://links.example.invalid/sharing/open/#r=folder&s=" + m_secret
+                reject({"path": str(share), "link": m_link, "force": True, "searchlan": False})
+                reject({"path": str(share), "secret": m_link, "force": True, "searchlan": False})
+                listing = api("GET", "/api/v2/folders")["data"]
+                self.assertEqual(listing["folders"], [])
+                self.assertEqual(listing["disconnectedfolders"], [])
+                self.assertFalse(api("GET", "/api/v2/master")["data"]["active"])
+                self.assertEqual(len(node.folders), 0)
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                node.close()
+                store.close()
+
+    def test_legacy_getmasterfolder_matches_unlinked_shape(self):
+        import base64
+        from urllib.parse import urlencode
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "state")
+            node = Node(store, {
+                "device_name": "legacy-api",
+                "listening_address": "127.0.0.1",
+                "listening_port": 0,
+                "directory_root": str(root),
+                "folder_rescan_interval": 0.2,
+                "enable_utp": False,
+            })
+            node.start()
+            server = ManagementServer(("127.0.0.1", 0), node, {"login": "admin", "password": "pw"})
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            basic = "Basic " + base64.b64encode(b"admin:pw").decode("ascii")
+            try:
+                token_req = Request(base + "/gui/token.html", headers={"Authorization": basic})
+                with urlopen(token_req, timeout=5) as resp:
+                    cookie = resp.headers.get("Set-Cookie", "").split(";", 1)[0]
+                    raw_token = resp.read().decode()
+                token = raw_token.split("</div>", 1)[0].rsplit(">", 1)[-1]
+
+                def legacy(action, **params):
+                    query = urlencode({"token": token, "action": action, **params})
+                    req = Request(
+                        f"{base}/gui/?{query}",
+                        headers={"Authorization": basic, "Cookie": cookie},
+                    )
+                    with urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode())
+
+                self.assertEqual(legacy("getmasterfolder"), {"status": 200, "value": {"secret": ""}})
+                legacy("setmfsecret", username="LegacyTest", searchlan="false")
+                active = legacy("getmasterfolder")
+                self.assertEqual(active["status"], 200)
+                self.assertEqual(active["value"]["identity_name"], "LegacyTest")
+                self.assertEqual(active["value"]["status"], 2)
+                legacy("disconnectmf")
+                self.assertEqual(legacy("getmasterfolder"), {"status": 200, "value": {"secret": ""}})
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                node.close()
+                store.close()
+
+
 class LocalFolderLabelTests(unittest.TestCase):
     def test_local_folder_labels_are_safe_components(self):
         from rustle_sync.master import local_folder_label
@@ -284,6 +427,131 @@ class LocalFolderLabelTests(unittest.TestCase):
             with self.subTest(label=invalid):
                 self.assertIsNone(local_folder_label(invalid))
         self.assertEqual(local_folder_label(" Résumés "), "Résumés")
+
+
+class MShareV3DirectTorrentTests(unittest.TestCase):
+    def test_m_key_tunnel_negotiates_36_byte_or_ciphertext_only(self):
+        import ipaddress
+        from rustle_sync.protocol import Tunnel, Wire
+
+        m_key = StandardKey.generate(master=True)
+        f_key = StandardKey(m_key.encrypt_key)
+
+        for label, client_key, expected_full in (
+            ("M-to-M", m_key, True),
+            ("F-to-M", f_key, False),
+        ):
+            with self.subTest(case=label):
+                left, right = socket.socketpair()
+                results = {}
+
+                def run_server():
+                    with right.makefile("rb") as inc, right.makefile("wb") as out:
+                        accepted = Tunnel.accept(
+                            Wire(inc, out),
+                            lambda share: m_key if share == m_key.share else None,
+                            bytes([2]) * 20,
+                        )
+                        results["server"] = accepted.full_encryption_auth
+
+                thread = Thread(target=run_server, daemon=True)
+                thread.start()
+                try:
+                    with left.makefile("rb") as inc, left.makefile("wb") as out:
+                        opened = Tunnel(
+                            Wire(inc, out),
+                            ipaddress.ip_address("127.0.0.1"),
+                            1234,
+                            client_key,
+                            peer_id=bytes([1]) * 20,
+                            verbose=False,
+                        )
+                        results["client"] = opened.full_encryption_auth
+                finally:
+                    thread.join(timeout=5)
+                    left.close()
+                    right.close()
+
+                self.assertEqual(results, {"client": expected_full, "server": expected_full})
+
+    def test_download_file_plain_encrypted_verifies_ciphertext_metadata(self):
+        from rustle_sync.codec import encode, sha
+        from rustle_sync.download import download_file
+        from rustle_sync.encrypted import (
+            encrypt_manifest_main, encrypt_path, encrypt_piece_metadata, encrypted_meta_hash,
+        )
+
+        m_key = StandardKey.generate(master=True)
+        plaintext = b"d4:name9:TestSharee"
+        logical_path = (b"folders", b"1", b"info.dat")
+        wire_path = encrypt_path(logical_path, m_key.enc_key)
+        info = encrypt_piece_metadata(
+            lambda off, amt: plaintext[off:off + amt], len(plaintext), 32768, m_key.enc_key,
+        )
+        plain_main = {
+            b"path": list(logical_path),
+            b"type": 1,
+            b"state": 1,
+            b"size": len(plaintext),
+            b"npieces": 1,
+            b"hash": encrypted_meta_hash(info),
+            b"owner": bytes([1]) * 20,
+            b"otime": 1,
+            b"time": 1,
+            b"mtime": 1,
+            b"perm": 0o644,
+            b"write_times": 1,
+        }
+        wire_main = encrypt_manifest_main(plain_main, m_key.enc_key)
+        entry = {b"main": wire_main, b"sig": m_key.sign_manifest(wire_main)}
+        digest = sha(encode(wire_main))
+        verifier = m_key.signer.public_key()
+
+        class FakeTunnel:
+            share = m_key.share
+            peer = bytes([9]) * 20
+            wire = type("W", (), {"content_limit": lambda *a, **kw: None})()
+
+            def __init__(self, payload):
+                self.payload = payload
+                self.sent = []
+                self.closed = False
+
+            def open(self):
+                return b"\x00\x00\x00\x01"
+
+            def mux(self, op, ch, data=b""):
+                if op == 3:
+                    self.sent.append(data)
+                elif op == 4:
+                    self.closed = True
+
+            def record(self, ch):
+                return {b"data": self.payload, b"meta": encode({b"info": info})}
+
+        fake = FakeTunnel(plaintext)
+        got = download_file(
+            fake, verifier, digest, entry,
+            encrypted=True, enc_key=m_key.enc_key,
+            plain_encrypted=True, login_path=logical_path,
+        )
+        self.assertEqual(got, plaintext)
+        self.assertTrue(fake.closed)
+        from rustle_sync.codec import decode
+        prefix = b"\x13BitTorrent proto v3"
+        self.assertTrue(fake.sent[0].startswith(prefix))
+        login = decode(fake.sent[0][len(prefix) + 4:])
+        self.assertEqual(login[b"f"], b"folders/1/info.dat")
+        self.assertEqual(login[b"i"], sha(m_key.share + b"\0".join(wire_path) + wire_main[b"hash"]))
+
+        tampered = FakeTunnel(b"d4:name9:Tamperede!")
+        with self.assertRaises(ValueError):
+            download_file(
+                tampered, verifier, digest, entry,
+                encrypted=True, enc_key=m_key.enc_key,
+                plain_encrypted=True, login_path=logical_path,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

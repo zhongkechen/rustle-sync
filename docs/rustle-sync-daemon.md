@@ -2,7 +2,7 @@
 
 English | [简体中文](rustle-sync-daemon.zh-CN.md)
 
-On Linux, install the Python daemon with `python3 -m pip install ./python` from the repository root. For a native build, see the [Rust daemon guide](../rust/README.md). Give each node its own state directory.
+Install Rustle Sync on Linux or Apple Silicon macOS using one of the [installation channels](installation.md), or build from a checkout (`python3 -m pip install ./python` for Python; see the [Rust daemon guide](../rust/README.md) for a native build). Give each node its own state directory.
 
 ```sh
 rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 127.0.0.1:8888
@@ -12,9 +12,24 @@ rustle-sync serve --storage "$PWD/.rustle-sync" --listen 127.0.0.1:36481 --http 
 
 For writable shares, the daemon remembers the actual directory behind the configured path. If a drive is unmounted or a different directory appears at the same path, the daemon stops scanning that share instead of propagating deletions. Restore the original mount to resume. If you intentionally moved the data to a new directory or filesystem, verify the files there before disconnecting and reconnecting the share to the new root.
 
+## Standalone Linux binary and systemd
+
+Download the x86_64 or aarch64 `.tar.gz` and matching `.sha256` from [GitHub Releases](https://github.com/zhongkechen/rustle-sync/releases). In the download directory run `sha256sum -c <archive>.sha256` followed by `tar -xzf <archive>` (substitute the actual filename). The bundled binary targets glibc 2.35+ and Linux 5.15+ (Ubuntu 22.04+, Debian 12+; not musl or glibc 2.34 on RHEL/Rocky 9). OpenSSL, SQLite and management assets are embedded.
+
+For long-running service deployment, the archive includes a [reference unit](../packaging/linux/rustle-sync.service). Install the verified executable at `/usr/local/bin/rustle-sync`, create the dedicated non-root user/group `rustle-sync`, and create `/etc/rustle-sync/config.json` readable by that account only and administrators (e.g. mode 0640). Use a writable dedicated `directory_root` such as `/srv/rustle-sync` outside home directories and grant only necessary access. The unit uses `StateDirectory=rustle-sync` and loopback management; configure the sync listener for remote peers if needed. Review and install the example at `/etc/systemd/system/rustle-sync.service`, then as administrator run `systemctl daemon-reload` and `systemctl enable --now rustle-sync.service`. Use `journalctl -u rustle-sync.service` for logs. See the [package instructions](../packaging/linux/README.md) for details.
+
 ## Startup configuration
 
-Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration. Replace the placeholder paths with directories you have permission to use:
+See the [configuration reference](configuration-reference.md) for all startup fields, types, fresh-state defaults, and persisted settings.
+
+Use `rustle-sync serve --config /path/to/config.json` to load a configuration file. Startup configuration files support JSONC comments (`//` and `/* ... */`). To generate a commented template or validate a file and print normalized standard JSON (with comments stripped), run:
+
+```sh
+rustle-sync serve --dump-sample-config > config.json
+rustle-sync serve --config /path/to/config.json --print-config
+```
+
+Replace the placeholder paths with directories you have permission to use:
 
 ```json
 {
@@ -29,9 +44,13 @@ Use `rustle-sync serve --config /path/to/config.json` to load JSON configuration
 }
 ```
 
+Both implementations validate the startup JSON before opening the state directory. Use JSON booleans for flags, JSON integers for ports and counts, and the documented string, object or array types; omit optional fields instead of setting them to `null`. Unknown field names (including nested configuration fields), duplicate alias spellings and invalid field types are rejected with the offending field path. A valid explicit command-line option still takes precedence over its JSON setting. This validation applies to the startup configuration, not the separately stored share state or downloaded Hub configuration.
+
+Pass `--verbose` to `rustle-sync serve` when troubleshooting to emit additional connection, reconcile, and incoming file-offer summaries in daemon logs. Keep real share keys, passwords, and tokens out of shared log excerpts.
+
 Authentication is required to bind the management interface to a non-loopback address. Configure `webui.login` with a password, or use `webui.api_key` for REST requests. Use TLS or a controlled tunnel for remote management. Never commit real credentials.
 
-Management requests are handled with bounded application concurrency. On Linux, accepted Rust management connections inherit the listener’s write timeout. macOS does not inherit it; the application concurrency limit still applies. Socket reads and TLS handshakes are handled separately from application requests. Use a trusted network or a rate-limited reverse proxy if remote management is required.
+Management requests are handled with bounded concurrency: each daemon accepts at most 64 simultaneous management connections, and the Rust daemon processes at most 16 application requests at once. Accepted connections use a 5-second idle read/write timeout, and TLS handshakes use a 5-second deadline on the connection worker rather than the listening socket. A stalled client, incomplete upload, or handshake that never starts therefore cannot freeze the management API or graceful shutdown. Long-poll event requests are recognized after query and form decoding, including percent-encoded `action` values. Use a trusted network or a rate-limited reverse proxy if remote management is required.
 
 ### Concurrent outgoing peers per share
 

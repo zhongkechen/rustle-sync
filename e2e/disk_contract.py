@@ -101,16 +101,18 @@ def _checked_rows(db, query, parameters):
 def stopped_data(node, query, parameters=()):
     """Inspect a stopped Rustle volume without recovering the original in place."""
     path = node.state / "rustle-sync.sqlite3"
-    journal = path.with_name(path.name + "-journal")
-    if not journal.is_file():
+    journals = [sidecar for suffix in ("-journal", "-wal")
+                if (sidecar := path.with_name(path.name + suffix)).is_file()]
+    if not journals:
         return data(node, query, parameters)
-    # A daemon interrupted during a transaction can leave a hot rollback
-    # journal. Even PRAGMA user_version then requires a writable connection.
-    # The next daemon startup must still see the exact interrupted volume.
+    # An interrupted daemon can leave a hot rollback journal or committed
+    # WAL frames absent from the main file. Recover only a private copy,
+    # including journal data but not the reconstructible WAL shared memory.
     with TemporaryDirectory() as directory:
         snapshot = Path(directory) / path.name
         shutil.copyfile(path, snapshot)
-        shutil.copyfile(journal, snapshot.with_name(journal.name))
+        for journal in journals:
+            shutil.copyfile(journal, snapshot.with_name(journal.name))
         with closing(sqlite3.connect(snapshot)) as db:
             db.execute("PRAGMA query_only=ON")
             return _checked_rows(db, query, parameters)

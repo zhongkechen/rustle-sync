@@ -8,6 +8,15 @@ import time
 
 
 IO_CHUNK = 64 * 1024
+SPEED_BUCKET_NS = 250_000_000
+SPEED_BUCKETS = 4
+
+
+def record_content(tunnel, size, *, uploading):
+    # Standalone clients and protocol-only fixtures have no daemon limiter.
+    limiter = getattr(getattr(tunnel, "wire", None), "upload" if uploading else "download", None)
+    if limiter is not None:
+        limiter.record(size)
 
 
 class TransferInterrupted(OSError):
@@ -21,6 +30,45 @@ class RateLimiter:
         self._waiters = deque()
         self._credit = 0.0
         self._updated = time.monotonic()
+        self._speed = deque()
+        self._session_speed = deque()
+        self._total = self._baseline = self._peak = 0
+
+    def _prune_speed(self, bucket):
+        while self._speed and self._speed[0][0] <= bucket - SPEED_BUCKETS:
+            self._speed.popleft()
+
+    def record(self, size):
+        if not size:
+            return
+        with self._condition:
+            bucket = time.monotonic_ns() // SPEED_BUCKET_NS
+            self._prune_speed(bucket)
+            self._total += size
+            for samples in (self._speed, self._session_speed):
+                while samples and samples[0][0] <= bucket - SPEED_BUCKETS:
+                    samples.popleft()
+                if samples and samples[-1][0] == bucket:
+                    samples[-1][1] += size
+                else:
+                    samples.append([bucket, size])
+            self._peak = max(self._peak, sum(n for _, n in self._session_speed))
+
+    def statistics(self, *, reset=False):
+        with self._condition:
+            if reset:
+                self._baseline = self._total
+                self._peak = 0
+                self._session_speed.clear()
+            return self._peak, self._total - self._baseline, self._total
+
+    def speed(self):
+        # Integer content bytes per second across the four latest quarters.
+        # No query-dependent sampling: readers cannot consume each other's data.
+        with self._condition:
+            bucket = time.monotonic_ns() // SPEED_BUCKET_NS
+            self._prune_speed(bucket)
+            return sum(size for _, size in self._speed)
 
     def chunk_size(self):
         limit = self.limit

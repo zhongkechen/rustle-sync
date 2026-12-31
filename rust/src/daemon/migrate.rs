@@ -8,7 +8,6 @@ use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use clap::Args;
 use ed25519_dalek::VerifyingKey;
 use rusqlite::Connection;
 use serde_json::Value as Json;
@@ -32,25 +31,7 @@ use super::{sqlite_store::SqliteStore, Config, Registration, Settings, State};
 type Report = BTreeMap<&'static str, usize>;
 type IndexFields<'a> = BTreeMap<u8, Field<'a>>;
 
-/// Import a stopped client's supported standard shares into a separate state directory.
-#[derive(Args)]
-pub struct Migration {
-    source: PathBuf,
-    output: PathBuf,
-    #[arg(long)]
-    config: Option<PathBuf>,
-    #[arg(long = "map", value_name = "OLD=NEW")]
-    maps: Vec<String>,
-    #[arg(long)]
-    dry_run: bool,
-}
-
-impl Migration {
-    /// Whether the migration only previews the import without publishing it.
-    pub fn is_dry_run(&self) -> bool {
-        self.dry_run
-    }
-}
+pub use crate::arguments::Migration;
 
 /// Validate source state and persist a new, paused Rust daemon state directory.
 pub fn migrate_state(options: Migration) -> Result<Report> {
@@ -177,8 +158,12 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                 .is_none_or(|startup| startup.share == key.share),
             "startup config and stopped state disagree on a share"
         );
+        let source_selective = flag(folder, "selective_sync", false);
+        if source_selective && key.kind == b'F' {
+            count(&mut report, "ciphertext_selective_folders_unsupported");
+        }
         let prefs = Preferences {
-            selective: flag(folder, "selective_sync", false) && key.kind != b'F',
+            selective: source_selective && key.kind != b'F',
             legacy_placeholders: true,
             usehosts: flag(folder, "use_known_hosts", true),
             deletetotrash: folder
@@ -233,6 +218,8 @@ pub fn migrate_state(options: Migration) -> Result<Report> {
                     .and_then(|value| key.verify_public(value))
             });
         let registration = Registration {
+            native_pending: false,
+            native_link: None,
             local_id: Some(source_id.to_string()),
             path: root.clone(),
             secret: secret.to_owned(),
@@ -578,7 +565,8 @@ fn import_entry(
             "existing file differs from the indexed predecessor"
         );
     }
-    import_pieces(
+    let reported_pieces = number(row, 0x0e, Some(0))?;
+    let verified = import_pieces(
         folder,
         path,
         row,
@@ -588,8 +576,27 @@ fn import_entry(
         before,
         report,
     )?;
+    let selected = reported_pieces != 0 || verified != 0;
+    if folder.preferences().selective && selected && verified == 0 {
+        count(report, "selective_pending_without_verified_pieces");
+    }
+    if verified == 0 && before.is_none() {
+        // No local observation and nothing to resume: retain the signed
+        // remote entry in the regular index, not a zero-progress partial
+        // which is omitted by the live Rust tree.
+        count(report, "indexed_unhydrated_files");
+        return Ok((
+            Some(ImportedRecord {
+                entry,
+                stamp: None,
+                info: Some(info),
+            }),
+            None,
+            selected,
+        ));
+    }
     count(report, "partial_files");
-    Ok((None, before, number(row, 0x0e, Some(0))? != 0))
+    Ok((None, before, selected))
 }
 
 fn metadata(db: &Connection, digest: &[u8], key: &ShareKey) -> Result<Value> {
@@ -664,9 +671,13 @@ fn import_pieces(
     (size, length): (usize, usize),
     predecessor: Option<Stamp>,
     report: &mut Report,
-) -> Result<()> {
+) -> Result<usize> {
+    let bitmap = row
+        .contains_key(&0x0f)
+        .then(|| value_bytes(row, 0x0f))
+        .transpose()?;
     let legacy = stage_name(path);
-    let mut candidates = Vec::new();
+    let mut candidates = vec![(vec![b".sync".to_vec(), legacy.into_bytes()], true)];
     if number(row, 0x26, Some(0))? & 0x100 != 0 {
         let mut marker = path.clone();
         marker
@@ -675,7 +686,6 @@ fn import_pieces(
             .extend(b".rsls");
         candidates.push((marker, false));
     }
-    candidates.push((vec![b".sync".to_vec(), legacy.into_bytes()], true));
     let mut partial = None;
     for (candidate, recover_unmarked) in candidates {
         match open_share_file(&folder.root, &candidate) {
@@ -688,12 +698,11 @@ fn import_pieces(
         }
     }
     let Some((mut partial, recover_unmarked)) = partial else {
-        return Ok(());
+        if predecessor.is_some() {
+            folder.import_piece_progress(entry, info, predecessor, &[])?;
+        }
+        return Ok(0);
     };
-    let bitmap = row
-        .contains_key(&0x0f)
-        .then(|| value_bytes(row, 0x0f))
-        .transpose()?;
     let key = &folder.key;
     let encrypted = info.data("pieces")?;
     let plain = key
@@ -756,5 +765,8 @@ fn import_pieces(
             count(report, "rejected_pieces");
         }
     }
-    folder.import_piece_progress(entry, info, predecessor, &ranges)
+    if !ranges.is_empty() || predecessor.is_some() {
+        folder.import_piece_progress(entry, info, predecessor, &ranges)?;
+    }
+    Ok(ranges.len())
 }

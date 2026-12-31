@@ -386,6 +386,7 @@ class DhtNode:
         bootstrap_nodes=(),
         shares_provider=None,
         on_peers=None,
+        on_external=None,
         announce_port_provider=None,
         implied_port: bool = False,
         refresh_interval: float = DEFAULT_REFRESH_INTERVAL,
@@ -400,6 +401,7 @@ class DhtNode:
         self.bootstrap_nodes = expand_bootstrap_nodes(bootstrap_nodes)
         self.shares_provider = shares_provider
         self.on_peers = on_peers
+        self.on_external = on_external
         self.announce_port_provider = announce_port_provider
         self.implied_port = bool(implied_port)
         self.refresh_interval = float(refresh_interval)
@@ -697,7 +699,9 @@ class DhtNode:
                 reply[b"nodes"] = encode_compact_nodes(self.routing.closest_nodes(info_hash, version=4, verified_only=True), version=4)
             if 6 in wants:
                 reply[b"nodes6"] = encode_compact_nodes(self.routing.closest_nodes(info_hash, version=6, verified_only=True), version=6)
-            self._send_krpc({b"t": tx, b"y": b"r", b"r": reply, b"v": CLIENT_VERSION}, sender)
+            if is_usable_peer_addr(sender[0], sender[1]):
+                self._send_krpc({b"t": tx, b"y": b"r", b"r": reply, b"v": CLIENT_VERSION,
+                                 b"ip": encode_compact_peer(sender[0], sender[1])}, sender)
             return
 
         if method == b"announce_peer":
@@ -745,6 +749,15 @@ class DhtNode:
             return None
         if reply.get(b"y") != b"r" or not isinstance(reply.get(b"r"), dict):
             return None
+        # The pending transaction and sender were matched in handle_datagram.
+        # Process our observed UDP endpoint before returning any peer values.
+        if method == b"get_peers" and self.on_external is not None and b"ip" in reply:
+            node_id = reply[b"r"].get(b"id")
+            if isinstance(node_id, bytes) and len(node_id) == NODE_ID_LEN:
+                with suppress(ValueError):
+                    address = decode_compact_peer(reply[b"ip"])
+                    if is_usable_peer_addr(*address):
+                        self.on_external(address)
         return reply[b"r"]
 
     def ping(self, addr: tuple[str, int], *, timeout: float | None = None) -> bytes | None:
@@ -841,7 +854,7 @@ class DhtNode:
                         with suppress(ValueError):
                             p_ip, p_port = decode_compact_peer(item)
                             if is_usable_peer_addr(p_ip, p_port):
-                                discovered[format_host_port(p_ip, p_port)] = None
+                                discovered[format_host_port(str(canonical_ip(p_ip)), p_port)] = None
                 nodes = decode_compact_nodes(resp.get(b"nodes", b""), version=4)
                 nodes.extend(decode_compact_nodes(resp.get(b"nodes6", b""), version=6))
                 for node in nodes:

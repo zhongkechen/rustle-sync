@@ -20,7 +20,7 @@ def wait_overrides(*, timeout=None, quiet_time=None):
 
 def wait_limit(default):
     timeout, _ = _overrides.get()
-    return default if timeout is None else timeout
+    return default if timeout is None else max(default, timeout)
 
 
 def quiet_window(default):

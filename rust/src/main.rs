@@ -4,7 +4,11 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use rustle_sync::daemon::{migrate_state, serve, Migration, Options};
+use rustle_sync::arguments::{Direct, Hub, Migration};
+#[cfg(unix)]
+use rustle_sync::daemon::{migrate_state, serve, Options};
+use rustle_sync::startup_config::{print_config, SAMPLE_CONFIG};
+#[cfg(unix)]
 use rustle_sync::{cli, decrypt, hub};
 
 #[derive(Parser)]
@@ -14,12 +18,13 @@ struct Cli {
     command: Command,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Subcommand)]
 enum Command {
     /// Run a one-shot command against a peer.
-    Cli(cli::Direct),
+    Cli(Direct),
     /// Host Tracker, relay, and configuration services.
-    Hub(hub::Hub),
+    Hub(Hub),
     /// Import a stopped client's signed share state.
     Migrate(Migration),
     /// Run a synchronization peer and its local management API.
@@ -39,6 +44,12 @@ enum Command {
         /// Maximum concurrent outgoing peers per share (1-16; default: 10).
         #[arg(long)]
         max_parallel_peers: Option<usize>,
+        /// Print a commented sample configuration JSONC file and exit.
+        #[arg(long)]
+        dump_sample_config: bool,
+        /// Parse and validate --config (stripping JSONC comments), print standard JSON, and exit.
+        #[arg(long)]
+        print_config: bool,
         #[arg(long)]
         verbose: bool,
     },
@@ -49,7 +60,7 @@ enum Command {
         /// Hex Ed25519 signing public key (required for E-key split replicas).
         #[arg(long)]
         public_key_file: Option<PathBuf>,
-        /// V1 daemon state directory, v1 database, or supported external SQLite database.
+        /// V1 daemon state directory, SQLite database, or replica .sync/Recovery directory.
         database: PathBuf,
         encrypted_folder: PathBuf,
         output: PathBuf,
@@ -77,7 +88,12 @@ fn configure_allocator() {}
 
 fn main() -> Result<()> {
     configure_allocator();
-    match Cli::parse().command {
+    run(Cli::parse().command)
+}
+
+#[cfg(unix)]
+fn run(command: Command) -> Result<()> {
+    match command {
         Command::Cli(options) => cli::run(options),
         Command::Hub(options) => hub::serve(options),
         Command::Migrate(options) => {
@@ -95,17 +111,30 @@ fn main() -> Result<()> {
             link_url,
             interval,
             max_parallel_peers,
+            dump_sample_config,
+            print_config: should_print_config,
             verbose,
-        } => serve(Options {
-            config,
-            storage,
-            listen,
-            http,
-            link_url,
-            interval,
-            max_parallel_peers,
-            verbose,
-        }),
+        } => {
+            if dump_sample_config {
+                print!("{SAMPLE_CONFIG}");
+                Ok(())
+            } else if should_print_config {
+                let value = print_config(config.as_deref())?;
+                println!("{value}");
+                Ok(())
+            } else {
+                serve(Options {
+                    config,
+                    storage,
+                    listen,
+                    http,
+                    link_url,
+                    interval,
+                    max_parallel_peers,
+                    verbose,
+                })
+            }
+        }
         Command::Decrypt {
             key_file,
             public_key_file,
@@ -124,10 +153,32 @@ fn main() -> Result<()> {
                 "Restored {} file(s), {} directory entries, and {} symbolic link(s).",
                 report.files, report.directories, report.symlinks
             );
+            if report.portable {
+                println!(
+                    "Portable F recovery cannot establish inventory completeness or freshness."
+                );
+            }
             if report.skipped_xattrs > 0 {
                 println!("Skipped {} extended attribute(s).", report.skipped_xattrs);
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(not(unix))]
+fn run(command: Command) -> Result<()> {
+    match command {
+        Command::Serve { dump_sample_config: true, .. } => {
+            print!("{SAMPLE_CONFIG}");
+            Ok(())
+        }
+        Command::Serve { config, print_config: true, .. } => {
+            println!("{}", print_config(config.as_deref())?);
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "Native Windows sync operations are not supported yet; only help, version, and startup configuration inspection are available."
+        ),
     }
 }

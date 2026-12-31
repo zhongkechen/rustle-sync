@@ -32,6 +32,18 @@
       <button id="btn-refresh" class="btn ghost" type="button">刷新</button>
       <button id="btn-diagnostics" class="btn ghost" type="button">状态与诊断</button>
       <button id="btn-settings" class="btn ghost" type="button">设置</button>
+      <select id="lang-select" class="input compact lang-select" aria-label="Language" title="语言 / Language">
+        <option value="zh-CN">简体中文</option>
+        <option value="zh-TW">繁體中文</option>
+        <option value="en">English</option>
+        <option value="es">Español</option>
+        <option value="fr">Français</option>
+        <option value="de">Deutsch</option>
+        <option value="pt">Português</option>
+        <option value="it">Italiano</option>
+        <option value="ja">日本語</option>
+        <option value="ko">한국어</option>
+      </select>
       <button id="btn-theme" class="btn ghost icon-btn" type="button" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
       <button id="btn-add-folder" class="btn primary" type="button">+ 添加共享</button>
     </div>
@@ -109,7 +121,6 @@
               <option value="D" selected>D / E / F — 加密共享（v3，默认，支持 F 密文副本）</option>
               <option value="G">G / H — SHA-256 标准共享（v4，53 字符）</option>
               <option value="A">A / B — 经典标准共享（v2，33 字符）</option>
-              <option value="M">M — 身份主服务共享密钥（v3 加密，33 字符）</option>
             </select>
           </label>
         </div>
@@ -203,6 +214,7 @@
             <h4>同步偏好</h4>
             <p class="small muted">同步模式：<strong id="detail-sync-mode" role="status">—</strong></p>
             <div class="checkbox-grid">
+              <label class="check"><input id="pref-selective" type="checkbox" disabled> 选择性同步</label>
               <label class="check"><input id="pref-paused" type="checkbox"> 暂停此共享</label>
               <label class="check"><input id="pref-searchlan" type="checkbox"> LAN 局域网发现</label>
               <label class="check"><input id="pref-searchdht" type="checkbox"> DHT 分布式发现</label>
@@ -213,6 +225,7 @@
               <label class="check"><input id="pref-placeholders" type="checkbox"> 显示 .rsls 占位符（仅影响占位文件）</label>
               <label class="check"><input id="pref-override" type="checkbox"> 只读端覆盖本地改动</label>
             </div>
+            <p class="small muted">启用选择性同步会保留已下载的文件；关闭后将下载全部可用文件。</p>
             <label class="field inline-field">
               <span>传输优先级</span>
               <select id="pref-priority" class="input compact">

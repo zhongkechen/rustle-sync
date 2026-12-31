@@ -17,6 +17,10 @@ use crate::bencode::{bytes, decode, dict, encode, int, Value};
 use crate::crypto::{random, ShareKey};
 use crate::folder::{now, visible_name, OpenDirectory, Preferences};
 
+use super::native_master_records::{
+    publish_native_record, read_native_inventory, remove_native_record, NativeDeviceFolderRecord,
+    NativeFolderRecord,
+};
 use super::{folder_view, KnownHost, Node, NotFound, Registered, Registration, RequestError};
 
 impl Node {
@@ -160,6 +164,8 @@ impl Node {
             .transpose()?
             .unwrap_or_default();
         let entry = Registration {
+            native_pending: false,
+            native_link: None,
             local_id: Some(super::sqlite_store::MASTER_ID.into()),
             path,
             name,
@@ -263,6 +269,7 @@ impl Node {
         ]);
         write(&device, b"info.dat", &info, &["last_seen"])?;
         let folders = device.child(b"folders", true)?;
+        let (_, remote_legacy) = master_advertisements(registered, &device_id)?;
         for (id, registration) in registered
             .persisted
             .folders
@@ -270,6 +277,11 @@ impl Node {
             .filter(|(_, entry)| entry.user_share() && !entry.disconnected)
         {
             let file = format!("{id}.dat");
+            if registration.native_link.is_none() && !remote_legacy.contains_key(id) {
+                // The refresh transaction publishes its authoritative native
+                // record first; legacy-only incoming shares remain compatible.
+                continue;
+            }
             if read(&folders, file.as_bytes())?
                 .is_some_and(|ad| ad.number_or("deleted", 0).ok() == Some(1))
             {
@@ -303,16 +315,47 @@ impl Node {
             .filter(|entry| entry.user_share())
             .ok_or(NotFound)?;
         let own = BASE32_NOPAD.encode(&self.peer);
-        let folders = root
-            .child(b"devices", true)?
-            .child(own.as_bytes(), true)?
-            .child(b"folders", true)?;
-        write(
-            &folders,
-            format!("{id}.dat").as_bytes(),
-            &folder_advertisement(registration, true),
-            &["time"],
-        )?;
+        let group = registered
+            .persisted
+            .master
+            .as_ref()
+            .context("missing master share")?;
+        let inventory = read_native_inventory(&root, &own)
+            .map_err(|_| RequestError(409, "Cannot verify linked folder mapping"))?;
+        let mut matching = Vec::new();
+        for (record, _) in inventory.values() {
+            let key = ShareKey::parse(std::str::from_utf8(&record.secret)?)?;
+            if hex::encode(&key.share) == id {
+                matching.push(record);
+            }
+        }
+        if let Some((mapped_group, native_id)) = &registration.native_link {
+            if mapped_group == group {
+                if matching.is_empty()
+                    && registration.native_pending
+                    && !inventory.contains_key(native_id)
+                {
+                    // Cancel an initial publication that never existed.
+                } else if matching.len() == 1
+                    && matching[0].ident == *native_id
+                    && matching[0].secret == registration.secret.as_bytes()
+                {
+                    remove_native_record(&root, matching[0])
+                        .map_err(|_| RequestError(409, "Cannot publish linked folder removal"))?;
+                } else {
+                    return Err(RequestError(
+                        409,
+                        "Cannot verify linked folder ID for global removal",
+                    )
+                    .into());
+                }
+            } else if !matching.is_empty() {
+                return Err(RequestError(409, "Conflicting linked folder mapping").into());
+            }
+        } else if !matching.is_empty() {
+            return Err(RequestError(409, "Ambiguous linked folder mapping").into());
+        }
+        write_legacy_removal(&root, &own, id, registration)?;
         let local_id = registration
             .local_id
             .clone()
@@ -373,6 +416,113 @@ impl Node {
         Ok(results)
     }
 
+    fn publish_native_master(
+        &self,
+        registered: &mut Registered,
+        master: &str,
+        own: &str,
+    ) -> Result<()> {
+        let Some(root) = master_root(registered)? else {
+            return Ok(());
+        };
+        if read(&root, b"identity.dat")?.is_none() {
+            return Ok(());
+        }
+        let inventory = read_native_inventory(&root, own)?;
+        let (_, legacy) = master_advertisements(registered, own)?;
+        let mut by_share = BTreeSet::new();
+        for (record, _) in inventory.values() {
+            let key = ShareKey::parse(std::str::from_utf8(&record.secret)?)?;
+            by_share.insert(hex::encode(&key.share));
+        }
+        let mut next = registered.persisted.clone();
+        let mut changed = false;
+        for (share, entry) in next
+            .folders
+            .iter_mut()
+            .filter(|(_, entry)| entry.user_share())
+        {
+            if entry.native_link.is_some()
+                || entry.disconnected
+                || by_share.contains(share)
+                || legacy.contains_key(share)
+            {
+                continue;
+            }
+            let Some(id) = entry
+                .local_id
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|id| entry.local_id.as_deref() == Some(id.to_string().as_str()))
+            else {
+                continue;
+            };
+            if inventory.contains_key(&id) {
+                continue;
+            }
+            entry.native_link = Some((master.to_owned(), id));
+            entry.native_pending = true;
+            changed = true;
+        }
+        if changed {
+            self.persist(&next)?;
+            registered.persisted = next.clone();
+        }
+        changed = false;
+        for entry in next.folders.values_mut().filter(|entry| entry.user_share()) {
+            let Some((group, id)) = &entry.native_link else {
+                continue;
+            };
+            if group != master {
+                continue;
+            }
+            let provisional;
+            let (record, create) = if let Some((record, _)) = inventory.get(id) {
+                if record.removed || record.secret != entry.secret.as_bytes() {
+                    continue;
+                }
+                (record, false)
+            } else if entry.native_pending && !entry.disconnected {
+                provisional = NativeFolderRecord {
+                    ident: *id,
+                    create_time: now(),
+                    name: entry.name.as_bytes().to_vec(),
+                    secret: entry.secret.as_bytes().to_vec(),
+                    removed: false,
+                };
+                (&provisional, true)
+            } else {
+                continue;
+            };
+            let old = inventory.get(&record.ident).and_then(|(_, m)| m.as_ref());
+            if entry.disconnected && old.is_none() && !entry.native_pending {
+                continue;
+            }
+            let mode = if entry.disconnected {
+                old.map_or(2, |m| m.mode)
+            } else if entry.prefs.selective {
+                1
+            } else {
+                2
+            };
+            let device = NativeDeviceFolderRecord {
+                ident: record.ident,
+                added: !entry.disconnected,
+                mode,
+            };
+            publish_native_record(&root, own, record, &device, create)?;
+            if entry.native_pending {
+                entry.native_pending = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist(&next)?;
+            registered.persisted = next;
+        }
+        Ok(())
+    }
+
     pub(super) fn refresh_master(&self) -> Result<()> {
         let mut registered = self.registered.lock().unwrap();
         let Some(master) = registered.persisted.master.clone() else {
@@ -381,20 +531,92 @@ impl Node {
         let mut new_folders = BTreeMap::new();
         let mut next = registered.persisted.clone();
         let settings = next.settings.clone().context("missing client settings")?;
-        let master = next.folders[&master].clone();
+        let master_id = master;
+        let master = next.folders[&master_id].clone();
         let own = BASE32_NOPAD.encode(&self.peer);
-        let (removed, advertisements) = master_advertisements(&registered, &own)?;
-        next.folders
-            .retain(|id, entry| !entry.user_share() || !removed.contains(id));
+        let (removed, mut advertisements) = master_advertisements(&registered, &own)?;
+        let mut native_removed = BTreeSet::new();
+        if let Some(root) = master_root(&registered)? {
+            if read(&root, b"identity.dat")?.is_some() {
+                let inventory = read_native_inventory(&root, &own)?;
+                let mut groups: BTreeMap<String, Vec<_>> = BTreeMap::new();
+                for (record, device) in inventory.into_values() {
+                    let key = ShareKey::parse(std::str::from_utf8(&record.secret)?)?;
+                    groups
+                        .entry(hex::encode(&key.share))
+                        .or_default()
+                        .push((record, device, key));
+                }
+                for (share, mut records) in groups {
+                    if let Some(entry) = next.folders.get(&share) {
+                        if let Some((group, id)) = &entry.native_link {
+                            if group == &master_id
+                                && records.iter().any(|(record, _, _)| {
+                                    record.ident == *id
+                                        && record.removed
+                                        && record.secret == entry.secret.as_bytes()
+                                })
+                            {
+                                if records.len() == 1 {
+                                    write_legacy_removal(&root, &own, &share, entry)?;
+                                }
+                                native_removed.insert(share.clone());
+                            }
+                        }
+                    }
+                    advertisements.remove(&share);
+                    if records.len() != 1 {
+                        continue;
+                    }
+                    let (record, device, key) = records.pop().expect("one record");
+                    if record.removed || device.as_ref().is_some_and(|d| !d.added) {
+                        continue;
+                    }
+                    let name = safe_folder_label(&record.name, &share);
+                    let mode = device
+                        .as_ref()
+                        .map_or(settings.default_sync, |d| d.mode as u8);
+                    advertisements.insert(
+                        share,
+                        FolderAdvertisement {
+                            key,
+                            name,
+                            updated: record.create_time,
+                            native_link: Some((master_id.clone(), record.ident)),
+                            native_mode: Some(mode),
+                        },
+                    );
+                }
+            }
+        }
+        next.folders.retain(|id, entry| {
+            !entry.user_share()
+                || (!native_removed.contains(id)
+                    && (!removed.contains(id)
+                        || entry
+                            .native_link
+                            .as_ref()
+                            .is_some_and(|(group, _)| group == &master_id)))
+        });
         for (share, advertisement) in advertisements {
             if next.folders.len() >= super::MAX_FOLDERS {
                 break;
             }
-            if removed.contains(&share) || next.folders.contains_key(&share) {
+            if removed.contains(&share)
+                || native_removed.contains(&share)
+                || next.folders.contains_key(&share)
+            {
                 continue;
             }
-            let FolderAdvertisement { name, key, .. } = advertisement;
-            let path = if settings.default_sync == 0 {
+            let FolderAdvertisement {
+                name,
+                key,
+                native_link,
+                native_mode,
+                ..
+            } = advertisement;
+            let mode = native_mode.unwrap_or(settings.default_sync);
+            let path = if mode == 0 {
                 None
             } else {
                 match available_folder_path(self, &next.folders, &settings.directory, &name, true) {
@@ -407,9 +629,11 @@ impl Node {
             };
             let disconnected = path.is_none();
             let mut prefs = master.prefs.clone();
-            prefs.selective = !disconnected && settings.default_sync == 1 && key.kind != b'F';
+            prefs.selective = !disconnected && mode == 1 && key.kind != b'F';
             prefs.deletetotrash = true;
             let mut entry = Registration {
+                native_pending: false,
+                native_link,
                 local_id: Some((u64::from_le_bytes(random()) >> 1).to_string()),
                 path: path.unwrap_or_default(),
                 name,
@@ -466,6 +690,7 @@ impl Node {
             }
             registered.folders.extend(new_folders);
         }
+        self.publish_native_master(&mut registered, &master_id, &own)?;
         self.publish_device(&registered)?;
         Ok(())
     }
@@ -475,15 +700,39 @@ struct FolderAdvertisement {
     key: ShareKey,
     name: String,
     updated: i64,
+    native_link: Option<(String, i64)>,
+    native_mode: Option<u8>,
+}
+
+fn write_legacy_removal(
+    root: &OpenDirectory,
+    peer: &str,
+    id: &str,
+    registration: &Registration,
+) -> Result<()> {
+    let folders = root
+        .child(b"devices", true)?
+        .child(peer.as_bytes(), true)?
+        .child(b"folders", true)?;
+    write(
+        &folders,
+        format!("{id}.dat").as_bytes(),
+        &folder_advertisement(registration, true),
+        &["time"],
+    )
 }
 
 fn folder_advertisement(folder: &Registration, deleted: bool) -> Value {
-    dict([
+    let mut value = dict([
         ("deleted", int(usize::from(deleted))),
         ("name", bytes(&folder.name)),
         ("secret", bytes(&folder.secret)),
         ("time", Value::Int(now())),
-    ])
+    ]);
+    if let Some((_, id)) = &folder.native_link {
+        value.put("native_id", Value::Int(*id));
+    }
+    value
 }
 
 fn master_advertisements(
@@ -532,14 +781,23 @@ fn master_advertisements(
             };
             if ad.number_or("deleted", 0).ok() == Some(1) {
                 removed.insert(share.to_owned());
-            } else if id != own {
+            } else if id != own && ad.field("native_id").is_err() {
                 let updated = ad.number_or("time", 0).unwrap_or_default();
                 if active
                     .get(share)
                     .is_none_or(|record| updated > record.updated)
                 {
                     let name = safe_folder_label(ad.data("name").unwrap_or_default(), share);
-                    active.insert(share.to_owned(), FolderAdvertisement { key, name, updated });
+                    active.insert(
+                        share.to_owned(),
+                        FolderAdvertisement {
+                            key,
+                            name,
+                            updated,
+                            native_link: None,
+                            native_mode: None,
+                        },
+                    );
                 }
             }
         }

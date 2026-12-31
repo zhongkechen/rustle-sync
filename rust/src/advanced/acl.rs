@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, ensure, Context, Result};
 use ed25519_dalek::VerifyingKey;
@@ -169,6 +169,23 @@ impl Acl {
     pub(super) fn active_grants<'a>(&'a self, user: &'a UserId) -> impl Iterator<Item = &'a Value> {
         self.grants(user)
             .filter(|entry| entry.num("state").ok() == Some(1))
+    }
+
+    pub(super) fn closed_signatures(&self, user: &UserId) -> BTreeSet<Vec<u8>> {
+        let mut known = BTreeSet::new();
+        for grant in self.grants(user) {
+            if grant.num("state").ok() != Some(2) {
+                continue;
+            }
+            if let Ok(items) = grant.field("valid_signatures").and_then(Value::list) {
+                for item in items {
+                    if let Ok(signature) = item.bytes() {
+                        known.insert(signature.to_vec());
+                    }
+                }
+            }
+        }
+        known
     }
 
     pub(super) fn write_since(&self, user: &UserId) -> Option<i64> {

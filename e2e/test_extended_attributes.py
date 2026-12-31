@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: MPL-2.0
 """Canonical extended attributes and local-copy safety."""
 
-from hashlib import sha1
+import errno
+from hashlib import sha1, sha256
 import os
 from pathlib import Path
+import sys
+import subprocess
 from tempfile import TemporaryDirectory
 
-from disk_contract import data, decode
+from disk_contract import data, decode, encode
+from client_adapters import cli_invocation
 
 from compat import allocate_ports
 from sync_scenarios import wait_for
@@ -207,6 +211,124 @@ def exercise_local_copy(target_command, peer_command, *, remount):
             writer.stop()
 
 class ExtendedAttributeTests(DaemonTestCase):
+    @requires_version("rustle", feature="encrypted-replicas")
+    def test_encrypted_replica_preserves_attributes_and_tombstones(self):
+        writer = self.start_node("attribute-writer", command=self.peer_command)
+        replica = self.start_node("attribute-ciphertext")
+        reader = self.start_node("attribute-reader", command=self.peer_command)
+        name = "user.rustle-private"
+        payload = b"regular file with separate metadata"
+        original = b"secret attribute\x00original"
+        updated = b"secret attribute\xffupdated"
+
+        def enable(node):
+            metadata = node.share / ".sync"
+            metadata.mkdir(exist_ok=True)
+            (metadata / "StreamsList").write_text(name + "\n")
+
+        owner = writer.control("share_create", path=str(writer.share), force=True,
+                               encrypted=True, searchlan=False, searchdht=False,
+                               usetracker=False, relay=False)
+        enable(writer)
+        stage = writer.root / "staged"
+        stage.write_bytes(payload)
+        setxattr(stage, name, original)
+        source = writer.share / "one"
+        stage.rename(source)
+        ciphertext = replica.add("def", owner["encryptsecret"])["id"]
+        replica.connect(ciphertext, writer)
+
+        def replica_attribute():
+            return next(((decode(raw), stamp) for _, raw, stamp in records(replica, ciphertext)
+                         if decode(raw)[b"main"][b"type"] == 5), None)
+
+        def committed(state, prior=None):
+            match = replica_attribute()
+            if match is None or match[0][b"main"][b"state"] != state:
+                return False
+            if prior is not None and match[0][b"sig"] == prior:
+                return False
+            if state == 1:
+                return match[1] is not None and any(
+                    decode(raw)[b"main"][b"type"] == 1 and stamp is not None
+                    for _, raw, stamp in records(replica, ciphertext))
+            return match[1] is None
+
+        wait_for("F replica commits encrypted attribute", 25, lambda: committed(1))
+        first, _ = replica_attribute()
+        wire = first[b"main"][b"path"]
+        self.assertNotIn(name.encode(), wire)
+        sidecar = replica.share / ".sync" / "EncryptedStreams" / sha256(encode(wire)).hexdigest()
+        self.assertEqual(sidecar.stat().st_size, len(original))
+        self.assertNotEqual(sidecar.read_bytes(), original)
+        setxattr(source, name, updated)
+        writer.control("share_rescan", id=owner["id"])
+        wait_for("F replica commits updated ciphertext attribute", 25,
+                 lambda: committed(1, first[b"sig"]))
+        second, _ = replica_attribute()
+        self.assertEqual(sidecar.stat().st_size, len(updated))
+        self.assertNotEqual(sidecar.read_bytes(), updated)
+
+        # Remove the writer and restart the F endpoint before recovery.
+        writer.stop()
+        replica.stop()
+        replica.start(10)
+        joined = reader.add("def", owner["rosecret"])
+        enable(reader)
+        reader.connect(joined["id"], replica)
+        received = reader.share / "one"
+        wait_for("E recovers content and updated attribute from F alone", 25,
+                 lambda: received.is_file() and received.read_bytes() == payload
+                 and name in listxattr(received) and getxattr(received, name) == updated)
+
+        def decrypt(output):
+            # Feed the disposable E key through stdin rather than persisting it or
+            # exposing it in argv. Both CLIs read the POSIX descriptor as a file.
+            return subprocess.run(cli_invocation(self.command, "decrypt", "--key-file", "/dev/stdin",
+                                  str(replica.state), str(replica.share), str(output)),
+                                  cwd=self.root, input=owner["rosecret"], capture_output=True,
+                                  text=True, timeout=20)
+
+        def offline(output):
+            result = decrypt(output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((output / "one").read_bytes(), payload)
+
+        reader.stop()
+        replica.stop()
+        self.assertEqual(replica.process.returncode, 0, "F fixture must stop cleanly before offline recovery")
+        output = self.root / "restored-attribute"
+        offline(output)
+        self.assertEqual(getxattr(output / "one", name), updated)
+        # A corrupted ciphertext stream is not silently skipped by offline
+        # restoration. The original snapshot remains intact after the probe.
+        saved = sidecar.read_bytes()
+        sidecar.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+        corrupt = self.root / "corrupt-attribute"
+        rejected = decrypt(corrupt)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertFalse(corrupt.exists())
+        sidecar.write_bytes(saved)
+
+        writer.start(10)
+        replica.start(10)
+        removexattr(source, name)
+        writer.control("share_rescan", id=owner["id"])
+        wait_for("F replica commits signed attribute tombstone", 25,
+                 lambda: committed(2, second[b"sig"]))
+        self.assertFalse(sidecar.exists())
+        writer.stop()
+        reader.start(10)
+        reader.connect(joined["id"], replica)
+        wait_for("E removes attribute from F tombstone", 25,
+                 lambda: received.is_file() and name not in listxattr(received))
+        reader.stop()
+        replica.stop()
+        self.assertEqual(replica.process.returncode, 0, "F fixture must stop cleanly before offline recovery")
+        deleted_output = self.root / "restored-without-attribute"
+        offline(deleted_output)
+        self.assertNotIn(name, listxattr(deleted_output / "one"))
+
     @requires_version("v2", feature="metadata")
     def test_ab_attribute_fingerprint_and_signed_deletion(self):
         exercise(self.command, "ab")
@@ -226,3 +348,76 @@ class ExtendedAttributeTests(DaemonTestCase):
     @requires_version("v2", feature="metadata")
     def test_remount_local_copy_recovers_attributes(self):
         exercise_local_copy(self.command, self.peer_command, remount=True)
+
+    @requires_version("v2", feature="metadata")
+    def test_oversized_extended_attribute_does_not_block_sync(self):
+        with TemporaryDirectory(prefix="rustle-xattr-oversized-") as tmp:
+            peer_port, http_port, other_peer, other_http = allocate_ports(4)
+            writer = self.command.make("writer", Path(tmp) / "writer", peer_port, http_port)
+            reader = self.peer_command.make("reader", Path(tmp) / "reader", other_peer, other_http)
+            if sys.platform == "darwin":
+                small_attrs = {
+                    "com.apple.metadata:_kMDItemUserTags": b"bplist00\xa1\x01_\x10\x05Green\x08\x0a\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12",
+                    "com.apple.FinderInfo": b"TEXTttxt" + b"\x00" * 24,
+                }
+                large_name = "com.apple.ResourceFork"
+            else:
+                small_attrs = {"user.rustle-small": b"small-xattr-value"}
+                large_name = "user.rustle-oversized"
+            streams_list = "\n".join([*small_attrs.keys(), large_name]) + "\n"
+            payload = b"file carrying bounded and oversized xattrs"
+            sibling_payload = b"unrelated sibling must still sync"
+            oversized = b"R" * (65536 + 4096)
+
+            def enable(root):
+                (root / ".sync").mkdir(parents=True, exist_ok=True)
+                (root / ".sync" / "StreamsList").write_text(streams_list)
+
+            try:
+                writer.start(10)
+                reader.start(10)
+                enable(writer.share)
+                owner = writer.add("ab")
+                joined = reader.add("ab", owner["read_key"])
+                enable(reader.share)
+                reader.connect(joined["id"], writer)
+                writer.connect(owner["id"], reader)
+
+                staged = writer.root / "staged-oversized"
+                staged.write_bytes(payload)
+                for attr_name, attr_value in small_attrs.items():
+                    setxattr(staged, attr_name, attr_value)
+                wrote_oversized = False
+                try:
+                    setxattr(staged, large_name, oversized)
+                    wrote_oversized = True
+                except OSError as error:
+                    if sys.platform == "darwin" or error.errno not in (
+                        errno.ENOSPC, errno.E2BIG, errno.EOPNOTSUPP,
+                    ):
+                        raise
+                staged.rename(writer.share / "tagged.bin")
+                (writer.share / "sibling.txt").write_bytes(sibling_payload)
+                writer.control("share_rescan", id=owner["id"])
+
+                replica = reader.share / "tagged.bin"
+                sibling_replica = reader.share / "sibling.txt"
+
+                def synced():
+                    if not replica.is_file() or replica.read_bytes() != payload:
+                        return False
+                    if not sibling_replica.is_file() or sibling_replica.read_bytes() != sibling_payload:
+                        return False
+                    names = set(listxattr(replica))
+                    return all(
+                        name in names and getxattr(replica, name) == val
+                        for name, val in small_attrs.items()
+                    )
+
+                wait_for("small xattrs and sibling file synced", 20, synced)
+                assert large_name not in listxattr(replica)
+                if wrote_oversized:
+                    assert getxattr(writer.share / "tagged.bin", large_name) == oversized
+            finally:
+                reader.stop()
+                writer.stop()
