@@ -2,15 +2,21 @@ name: Windows storage primitives
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, windows/native-root-identity]
     paths:
       - '.github/workflows/windows-storage-primitives.yml'
       - 'e2e/platform/**'
       - 'python/rustle_sync/storage_lock.py'
       - 'python/rustle_sync/windows_identity.py'
+      - 'python/rustle_sync/windows_browse.py'
+      - 'python/rustle_sync/windows_names.py'
+      - 'python/rustle_sync/windows_paths.py'
       - 'python/rustle_sync/windows_file_io.py'
       - 'rust/src/storage_lock.rs'
       - 'rust/src/windows_identity.rs'
+      - 'rust/src/windows_browse.rs'
+      - 'rust/src/windows_names.rs'
+      - 'rust/src/folder/windows_paths.rs'
       - 'rust/src/windows_file_io.rs'
   push:
     branches: [master]
@@ -19,9 +25,15 @@ on:
       - 'e2e/platform/**'
       - 'python/rustle_sync/storage_lock.py'
       - 'python/rustle_sync/windows_identity.py'
+      - 'python/rustle_sync/windows_browse.py'
+      - 'python/rustle_sync/windows_names.py'
+      - 'python/rustle_sync/windows_paths.py'
       - 'python/rustle_sync/windows_file_io.py'
       - 'rust/src/storage_lock.rs'
       - 'rust/src/windows_identity.rs'
+      - 'rust/src/windows_browse.rs'
+      - 'rust/src/windows_names.rs'
+      - 'rust/src/folder/windows_paths.rs'
       - 'rust/src/windows_file_io.rs'
   workflow_dispatch:
 

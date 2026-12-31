@@ -6,7 +6,7 @@ This deliberately does not resolve files, prove containment, or authorize I/O.
 Native handle/volume checks still have to enforce the configured root.
 """
 
-from .volume import windows_component_error
+from .windows_names import windows_component_error
 
 
 def windows_server_path(raw):

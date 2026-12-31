@@ -53,11 +53,19 @@ mod udp_listener;
 #[cfg(unix)]
 mod utp;
 #[cfg(windows)]
+#[allow(dead_code)]
+mod windows_browse;
+#[cfg(windows)]
 #[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
 mod windows_file_io;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod windows_identity;
+mod windows_names;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "folder/windows_paths.rs"]
+mod windows_paths;
 #[cfg(unix)]
 mod wire;
 

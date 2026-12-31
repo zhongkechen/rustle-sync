@@ -4,7 +4,7 @@
 //! not a file identity or containment check; native handles must enforce
 //! those independently before any filesystem operation.
 
-use super::volume::windows_component_error;
+use crate::windows_names::windows_component_error;
 
 pub(crate) fn valid_windows_directory_component(name: &str) -> bool {
     windows_component_error(name.as_bytes(), 255).is_none()

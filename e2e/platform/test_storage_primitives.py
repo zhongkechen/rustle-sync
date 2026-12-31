@@ -39,6 +39,20 @@ identity = source_module("windows_identity")
 
 
 def child(mode, path, *args):
+    if mode.startswith("browse"):
+        browse = source_module("windows_browse")
+        try:
+            if mode == "browse-drives":
+                print("\n".join(browse.local_drive_roots()))
+            else:
+                canonical, available, read, write, exec, rows = browse.browse(path, args[0], args[1:])
+                print(f"{canonical}\t{available}\t{int(read)}\t{int(write)}\t{int(exec)}")
+                for kind, name, full in rows:
+                    print(f"{kind}\t{name}\t{full}")
+            return 0
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 4
     if mode in ("root-observe", "root-verify", "root-hold"):
         try:
             with identity.open_root(path, *args) as token:
@@ -400,6 +414,91 @@ class StoragePrimitives(unittest.TestCase):
         self.assertEqual(py[0], py[1])
         self.assertNotEqual(py[0], py[2])
         self.assertEqual(py[3:], ["unknown"] * 5)
+
+    def test_native_windows_read_only_directory_browse(self):
+        if os.name != "nt":
+            self.skipTest("native Windows browse requires Windows")
+        import csv
+        # Checkout-drive fixture avoids runner-provided short TEMP aliases.
+        with tempfile.TemporaryDirectory(prefix="browse fixture 测试 ", dir=ROOT) as temporary:
+            base = Path(temporary).resolve(strict=True)
+            allowed = base / "Allowed 目录"
+            outside = base / "Outside"
+            protected = allowed / "Private"
+            listed = allowed / "Browse 测试"
+            for directory in (allowed, outside, protected, listed):
+                directory.mkdir()
+            (listed / "Child 空格").mkdir()
+            (listed / "file 文件.txt").write_bytes(b"untouched")
+            (outside / "private.txt").write_bytes(b"not listed")
+            junction = listed / "foreign"
+            subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+                           check=True, capture_output=True, text=True, timeout=15)
+
+            def invoke(language, mode, *args, want=0):
+                result = subprocess.run(self.command(language, mode, *args), capture_output=True,
+                                        encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                                        timeout=15)
+                self.assertEqual(result.returncode, want, result.stderr)
+                return result.stdout.splitlines()
+
+            try:
+                drives = [invoke(language, "browse-drives", base) for language in ("python", "rust")]
+                self.assertEqual(*drives)
+                self.assertIn(base.anchor.upper(), drives[0])
+                if len(drives[0]) > 1:
+                    print("Additional fixed drive enumerated; separate directory not provisioned", flush=True)
+                else:
+                    print("Only one fixed drive on this runner; second-drive contents not exercised", flush=True)
+                results = []
+                for language in ("python", "rust"):
+                    rows = invoke(language, "browse", listed, allowed, protected)
+                    header = rows[0].split("\t")
+                    self.assertEqual(header[0], str(listed))
+                    self.assertGreater(int(header[1]), 0)
+                    self.assertEqual(header[2:], ["1", "1", "1"])
+                    self.assertEqual(rows[1:], [
+                        f"dir\tChild 空格\t{listed / 'Child 空格'}",
+                        f"file\tfile 文件.txt\t{listed / 'file 文件.txt'}",
+                    ])
+                    results.append(rows[1:])
+                    for denied, root, excluded in ((outside, allowed, ()), (junction, allowed, ()),
+                                                  (protected, allowed, (protected,)),
+                                                  (allowed, allowed, (protected,)),
+                                                  (r"\\unavailable.invalid\share", allowed, ()),
+                                                  (str(base.drive) + "relative", allowed, ()),
+                                                  (str(listed) + ":stream", allowed, ())):
+                        invoke(language, "browse", denied, root, *excluded, want=4)
+                self.assertEqual(*results)
+                import ctypes
+                from ctypes import wintypes
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+                kernel.GetShortPathNameW.restype = wintypes.DWORD
+                short = ctypes.create_unicode_buffer(32768)
+                count = kernel.GetShortPathNameW(str(listed), short, len(short))
+                if count and count < len(short) and short.value.lower() != str(listed).lower():
+                    for language in ("python", "rust"):
+                        invoke(language, "browse", short.value, allowed, want=4)
+                else:
+                    print("8.3 alias unavailable on this NTFS fixture; no alias pass claimed", flush=True)
+                sid = next(csv.reader([subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"],
+                                                               text=True).strip()]))[1]
+                # Deny adding files/subdirectories, not reading. Modify only
+                # this disposable fixture ACL, then restore for cleanup.
+                subprocess.run(["icacls", str(listed), "/deny", f"*{sid}:(WD,AD)"],
+                               check=True, capture_output=True, timeout=15)
+                try:
+                    for language in ("python", "rust"):
+                        header = invoke(language, "browse", listed, allowed)[0].split("\t")
+                        self.assertEqual(header[2:], ["1", "0", "1"])
+                finally:
+                    subprocess.run(["icacls", str(listed), "/remove:d", f"*{sid}"],
+                                   check=True, capture_output=True, timeout=15)
+                self.assertEqual((listed / "file 文件.txt").read_bytes(), b"untouched")
+                self.assertEqual((outside / "private.txt").read_bytes(), b"not listed")
+            finally:
+                junction.rmdir()
 
     def test_native_windows_root_restart_rename_and_replacement(self):
         if os.name != "nt":

@@ -193,7 +193,7 @@ def _directory_token(kernel, handle):
 
 
 @contextmanager
-def open_root(path, expected=None):
+def open_root_handle(path, expected=None, access=0x81):
     """Pin the terminal directory and deny rename/delete until context exit.
 
     No ancestor traversal or registered .sync/ID verification is implied.
@@ -229,7 +229,7 @@ def open_root(path, expected=None):
     # because attribute-only opens do not enforce share restrictions.
     # Share read/write but not delete, BACKUP_SEMANTICS,
     # OPEN_REPARSE_POINT, OPEN_NO_RECALL. No content reads or writes.
-    handle = kernel.CreateFileW(os.fspath(path), 0x81, 3, None, 3, 0x02300000, None)
+    handle = kernel.CreateFileW(os.fspath(path), access | 0x81, 3, None, 3, 0x02300000, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -240,6 +240,13 @@ def open_root(path, expected=None):
             raise OSError("Windows root changed while being observed")
         if expected is not None and expected != first:
             raise OSError("Windows root identity changed; preserve existing state")
-        yield first
+        yield handle, first
     finally:
         kernel.CloseHandle(handle)
+
+
+@contextmanager
+def open_root(path, expected=None):
+    """Pin a directory and yield its native identity only."""
+    with open_root_handle(path, expected) as (_, token):
+        yield token
