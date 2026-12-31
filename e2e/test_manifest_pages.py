@@ -12,7 +12,7 @@ from http_helpers import legacy_session
 from manifest_wire_peer import exchange
 from rustle_adapter import rustle_spec
 from profiles import requires_version
-from sync_scenarios import wait_for
+from sync_scenarios import wait_for, write
 
 
 def serve_fixture():
@@ -118,6 +118,61 @@ def manifest_download_summary(receiver, fid, paths):
 
 class ManifestPageTests(DaemonTestCase):
     port_pairs = 4
+
+    @requires_version("v3", feature="selective-sync")
+    def test_selective_same_root_uses_availability_without_refetch(self):
+        # Only target-side diagnostics and state are asserted; the assisting
+        # owner can be any compatible client, including the native reference.
+        owner = self.start_node("availability-owner", command=self.peer_command)
+        target = self.start_node("availability-target", serve_args=("--verbose",))
+        share = owner.add("ab")
+        files = {"wanted.txt": b"selected later", "other.txt": b"stay unselected"}
+        for name, payload in files.items():
+            write(owner, name, payload)
+        fid = target.http("POST", "folders", {
+            "path": str(target.share), "secret": share["read_key"], "selectivesync": True,
+            "searchlan": False, "searchdht": False, "usetracker": False, "relay": False,
+        })["id"]
+        route = f"folders/{fid}"
+        target.connect(fid, owner)
+        wait_for("signed selective index", 25,
+                 lambda: signed_history_matches(target, fid, dict.fromkeys(files, 1)))
+        self.assertFalse(any((target.share / name).exists() for name in files))
+        target.stop()
+        def signed_rows():
+            return {path: (decode(entry)[b"main"], decode(entry)[b"sig"])
+                    for path, entry in saved_index(target, fid)}
+        before = signed_rows()
+        offset = target.log.stat().st_size
+        target.start(10)
+
+        def reconciles():
+            with target.log.open("rb") as log:
+                log.seek(offset)
+                return [line for line in log.read().decode(errors="replace").splitlines()
+                        if "Peer reconcile:" in line and "root_match=true" in line]
+
+        wait_for("same-root compact availability", 30, lambda: any(
+            "mode=availability fetched=0" in line for line in reconciles()))
+        wait_for("settled same-root idle reconciliation", 30, lambda: any(
+            "mode=idle fetched=0" in line for line in reconciles()))
+        self.assertEqual(signed_rows(), before)
+        self.assertFalse(any((target.share / name).exists() for name in files))
+        wanted = next(row for row in target.http("GET", route + "/files")["files"]
+                      if row["path"] == "wanted.txt")
+        target.http("PATCH", f"{route}/files/{wanted['id']}", {"download": True})
+        dest = target.share / "wanted.txt"
+        wait_for("new selection without a different root", 25,
+                 lambda: dest.is_file() and dest.read_bytes() == files["wanted.txt"])
+        self.assertEqual(signed_rows(), before)
+        self.assertFalse((target.share / "other.txt").exists())
+        self.assertTrue(reconciles())
+        self.assertTrue(all("fetched=0" in line for line in reconciles()))
+        # A changed signed root still requires normal authenticated metadata.
+        write(owner, "new.txt", b"new version")
+        wait_for("new signed entry", 25, lambda: signed_history_matches(
+            target, fid, dict.fromkeys((*files, "new.txt"), 1)))
+        self.assertFalse((target.share / "new.txt").exists())
 
     @requires_version("v2", feature="sync", peer_fixture="read-only directory wire client")
     def test_directory_query_budget_and_manifest_path_limits(self):

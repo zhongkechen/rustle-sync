@@ -228,6 +228,30 @@ forced Relay tests, including verified actual transport, stalled peer
 shutdown and resource cleanup. The protected Docker child-pipe path and
 listener binding/advertised port policy are separate issues.
 
+### Same-root selective reconciliation
+
+For ordinary A/B sessions, the two directions of availability are independent:
+a response's `prev_hash` is the last validated summary observed from that
+peer for the signed root, not an echo of its request. A changed local
+availability is sent back even if the peer omitted its unchanged bitlist.
+Only a complete, digest-checked bitlist with the correct root, record
+order and piece-count bounds is cached (64 peers, up to 128 KiB each per
+folder). A hash-only reply can reuse a validated summary for that peer and
+root; it cannot supply new counts. Unsupported or missing summaries use the
+existing signed manifest fallback.
+
+A standard B selective reader with the same signed root can reconcile
+availability without directory or file-manifest requests. With no unmet
+local demand, it neither clones nor reapplies old signed history; real
+piece offers still use the existing transfer path. New selections and
+concurrent root changes retain the normal installation and signed metadata
+checks. An unchanged notification is ignored only for a settled selective
+reader whose signed root, cached peer digest and local availability still
+match; changed or unknown hints wake synchronization. This targets repeated
+allocation on idle reconciliation, not initial concurrent manifest imports
+or all retained allocator pages. Other share types retain the existing
+reconciliation path. See #517 for allocator and long-idle measurements.
+
 ## End-to-end tests
 
 The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. The display encoding does not change wire paths. Both daemons persist selections and exclusions as lowercase hex of the full relative local path bytes in the v1 folder configuration (ADR 0001), separate from the display string. The required credential-family `format` field distinguishes new records from pre-release records whose lists held ordinary filesystem strings. After validating existing registrations, daemons upgrade unformatted lists without guessing whether a literal filename is hex. For earlier Python volumes with surrogate-escaped invalid UTF-8 selections, first start and stop the updated Python daemon before handing the volume to Rust, because old JSON may contain isolated surrogates. Do not open an upgraded volume with an older development build. The regression exercises raw-byte and valid Unicode names together, selective download, local eviction, exact stored byte paths and restart. The actual-peer regression exercises UTF-8 Unicode and literal hex-looking names; the [Resilio filename encoding contract](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) specifies UTF-8. Independent Python daemon subprocess fixtures exercise all raw-byte names together for target-side selection, eviction and restart, plus target-to-fixture publication of the exact bytes. The protocol fixtures are reported separately from actual-peer interoperability.
