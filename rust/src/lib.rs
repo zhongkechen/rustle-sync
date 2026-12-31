@@ -38,10 +38,10 @@ mod management_http;
 mod peer;
 #[cfg(any(unix, all(windows, test)))]
 mod rate;
-#[cfg(any(unix, all(windows, test)))]
-mod schedule;
 #[cfg(unix)]
 mod relay;
+#[cfg(any(unix, all(windows, test)))]
+mod schedule;
 mod socket_wait;
 mod storage_lock;
 mod tcp_listener;
