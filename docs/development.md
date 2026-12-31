@@ -128,7 +128,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 The Python tests don't require a third-party sync client. Check the results for platform-specific tests that were skipped.
 
-### Windows transport bridge foundation
+### Windows transport bridge and UDP socket foundation
 
 The internal Rust uTP and Relay byte streams use a common bridge abstraction.
 Unix keeps its anonymous socket pair. Windows uses a temporary listener bound
@@ -140,8 +140,17 @@ pair. This does not change remote peer addresses or select TCP as the remote
 transport. The Python implementation already uses the portable
 `socket.socketpair()` interface; no wire change is needed.
 
+The Windows uTP/DHT listener creates its own exclusive UDP socket, explicitly
+clearing `IPV6_V6ONLY` for an unspecified IPv6 address before binding. Failure
+to enable dual-stack operation is returned as an error instead of silently
+yielding an IPv6-only listener. Explicit addresses stay in their original
+family. The existing Unix bind and IPv4-mapped peer-address conversion remain
+unchanged. DHT and uTP can clone the same listener handle. LAN multicast
+sockets keep their separate reuse policy. The uTP closed-window EOF probe
+also uses the platform bridge without consuming any pending bytes.
+
 Until the full Windows backend builds and runs, the **same production Rust
-module and unit tests** can be compiled and executed on native Windows using
+modules and unit tests** can be compiled and executed on native Windows using
 the temporary standalone manifest:
 
 ```powershell
@@ -150,7 +159,11 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 
 The [Windows transport bridge check](../.github/workflows/windows-bridge.yml)
 runs these unit tests, including exclusive binding, wrong-connector rejection,
-deadline, nonblocking reads, large transfer and half-close. It neither runs a
+deadline, nonblocking reads, large transfer and half-close. The UDP tests use
+real IPv4 and IPv6 loopback datagrams in both directions on a single wildcard
+socket, check the unchanged source port through cloned handles, and test
+explicit-family binding; there is no alternate listener or skipped family.
+The check neither runs a
 Windows daemon nor demonstrates Windows peer connectivity. Keep issue #116
 open for native daemon integration, socket and interface/route discovery,
 network changes and full cross-platform E2E. Once the normal Rust suite runs
@@ -182,6 +195,68 @@ the child fixture nor shim establishes Windows synchronization support.
 
 The management file list uses the raw byte path for identity and merging partial progress. In its JSON `name` and `path` fields, each invalid UTF-8 byte is represented by `\xNN` (lowercase hexadecimal); valid UTF-8 characters are unchanged. A literal backslash is not permitted in indexed names, so these displays are distinct. File IDs still hash the original byte path. The display encoding does not change wire paths. Both daemons persist selections and exclusions as lowercase hex of the full relative local path bytes in the v1 folder configuration (ADR 0001), separate from the display string. The required credential-family `format` field distinguishes new records from pre-release records whose lists held ordinary filesystem strings. After validating existing registrations, daemons upgrade unformatted lists without guessing whether a literal filename is hex. For earlier Python volumes with surrogate-escaped invalid UTF-8 selections, first start and stop the updated Python daemon before handing the volume to Rust, because old JSON may contain isolated surrogates. Do not open an upgraded volume with an older development build. The regression exercises raw-byte and valid Unicode names together, selective download, local eviction, exact stored byte paths and restart. The actual-peer regression exercises UTF-8 Unicode and literal hex-looking names; the [Resilio filename encoding contract](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) specifies UTF-8. Independent Python daemon subprocess fixtures exercise all raw-byte names together for target-side selection, eviction and restart, plus target-to-fixture publication of the exact bytes. The protocol fixtures are reported separately from actual-peer interoperability.
 
+**Windows filename policy foundation (development only).**
+
+The ordinary-file namespace policy for [#111](https://github.com/zhongkechen/rustle-sync/issues/111)
+accepts only UTF-8 byte components that can be represented without rewriting
+their Unicode spelling in ordinary Win32 paths. It rejects device names
+(including DOS device names with extensions and superscript COM/LPT digits),
+alternate-stream colons, forbidden punctuation/control characters, trailing
+spaces/dots and components exceeding the conservative NTFS limit of 255 UTF-16
+code units (or a smaller supplied volume limit). The policy does not apply
+Windows constraints to Linux or macOS and does not change wire names or
+Unicode normalization. Internal metadata aliases are still protected by the
+directory's observed name-equivalence rules. The shared fixture
+[`windows-names.json`](../resources/test-vectors/windows-names.json) contains
+valid and invalid protocol byte sequences used by both implementations.
+
+When the Windows name policy is selected in the daemon's existing volume
+behavior, an unrepresentable ordinary file is isolated before path I/O:
+the signed record remains under its exact original bytes, a newer signed
+version can update that record, and a signed remote deletion clears the
+conflict without deleting a local alias. Scans cannot infer deletion from
+the invalid name, and warnings are reconstructed from the index after
+restart. The tests exercise this policy on disposable host directories,
+not Windows filesystem behavior. Native Windows support still requires
+handle-based directory traversal, volume/length and per-directory case
+sensitivity queries, short-name and reparse-point alias checks (#112),
+safe namespace separation for named streams (#114), and equivalent checks
+in direct CLI, migration, and offline decryption. Do not claim NTFS or
+Windows peer support from these policy tests. See Microsoft's
+[Win32 naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+and [path limits](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
+
+**Windows server-path policy foundation (development only).** [#118](https://github.com/zhongkechen/rustle-sync/issues/118)
+builds on the ordinary filename component policy above. The shared vectors
+[`windows-server-paths.json`](../resources/test-vectors/windows-server-paths.json)
+exercise drive-absolute paths (`C:\Reports`), UNC paths with both server and share
+(`\\server\share\Reports`), spaces, Unicode and UTF-16 component limits. The
+lexical parser permits slash separators and a trailing separator but rejects
+drive-relative paths (`C:Reports`), root-relative paths, incomplete UNC paths,
+device namespaces, explicit extended path prefixes, empty interior components,
+dot segments and unrepresentable names. Its display helper strips an internal
+canonical drive or UNC extended prefix only after confirming the result is an
+ordinary representable path. Neither helper establishes physical containment,
+case/short-name identity or reparse-point safety; those require native
+handle-based filesystem checks (#112/#113). Do not treat these lexical tests as
+native Windows/UNC tests or enable the Windows daemon based on them.
+
+The legacy directory actions use the Windows lexical policy for explicit
+Windows inputs and display paths; the server still enforces its configured
+directory root. The add-share hint and reconnect prompt now request
+`/api/v2/client/suggestedfolderpath` instead of concatenating paths with the
+browser's separators. A missing or unsuitable default leaves the hint blank.
+A creation hint avoids existing directories; an `existing: true` reconnect
+hint selects only an existing ordinary child that is not another active share
+or daemon storage. Hints never create directories or authorize filesystem
+operations; the user can explicitly choose a different existing directory. The
+real browser workflow
+checks that an occupied default produces a distinct suggestion, manually
+reconnects to the original directory and verifies preserved data after restart.
+Native Windows access/capacity metrics, drive selection, UNC availability,
+overlap discovery through junctions, all REST/CLI/configuration entry points
+and real NTFS/SMB I/O remain open in #118.
+
 Standard folder registration and preference updates use the same REST preference parser: JSON booleans for flags and an integer from 0 to 4 for `transferpriority`. The canonical discovery fields `searchlan`, `searchdht`, `usetracker`, and `relay` take precedence over their aliases `search_lan`, `use_dht`, `use_tracker`, and `use_relay_server`. An initially paused share must not scan or synchronize before it is resumed. The management regression checks invalid registration, preference precedence, persistence after restart, and exact delivery only after resume.
 
 The signed-manifest regression runs as `--case test_large_signed_manifest_pages` in the same runner. Use a Python environment with `./python` installed for the fixture writer, even when the receiver is Rust. The fixture changes only the writer's page size (256, 512, or 513 entries) and is identified in the JSON report and CI Summary. When selecting only this case, the configured peer is not started or initialized. This result covers the target's boundary handling, not interoperability with the selected peer; `test_large_standard_share_index_from_peer` separately uses the configured peer. The 16 MiB wire record cap still applies; both receivers also bound a manifest pull to 256 MiB of canonical metadata and 2,097,152 entries. This aggregate bound may defer synchronization of extremely large indexes; it does not limit file payload sizes.
@@ -205,6 +280,40 @@ Chromium (or Google Chrome) and Node.js. The advanced-sharing and signed A/B his
 | Select a feature and run a target/peer pairing | [Feature matrix](#select-a-profile) |
 | Drive a client with a different management API | [External adapters](#external-adapters) |
 | Check a feature's on-disk contract | [Local storage checks](#verify-local-storage) |
+
+### Windows console shutdown foundation
+
+The shared runner distinguishes graceful stop from process crashes. On Linux
+and macOS it requests `SIGTERM`. On Windows it starts an owned console process
+group and requests `CTRL_BREAK_EVENT`; `Popen.terminate()` and `kill()` are
+forced process termination there. The management shutdown assertions still
+require exit code zero, not a fallback kill. The runner reports a forced
+fallback and fails a Windows graceful endpoint stop if it had to force exit.
+
+The native **Windows shutdown primitives** job tests real, isolated child
+processes under CPython 3.13/3.14 and an MSVC-compiled fixture using the Rust
+console handler, with actual listener ports, graceful completion markers and
+forced exits. This verifies the handlers and runner lifecycle only: full
+Windows daemon execution, launcher process-tree ownership, sign-out/close
+deadlines, disk metrics and synchronization recovery are not certified by
+these fixtures. The ordinary E2E suite still requires Linux or macOS.
+
+### Windows launcher ownership foundation
+
+The initial native launcher component in [packaging/windows](../packaging/windows)
+holds an exclusive handle to an instance-lock file in its own per-user state
+directory, separate from daemon data. It launches only its selected executable
+with explicit config, storage and IPv4 loopback management port; it never
+attaches to or stops an independent daemon. A port already in use is an error.
+A child must own the listener in the Windows TCP table before a custom HTTP
+or HTTPS URL is exposed; this does not yet certify HTTP/TLS readiness.
+
+The Windows CI uses a standalone disposable native executable with the daemon
+console handler from the shutdown foundation to verify ownership, normal exit,
+port release and instance lock release. It does not install or launch a full
+Windows daemon or tray UI. Configuration parsing, private ACL provisioning,
+log retention, HTTP/TLS readiness, tray controls, startup preferences, child
+process trees and sign-out/crash recovery remain open work.
 
 ### Discover tests
 

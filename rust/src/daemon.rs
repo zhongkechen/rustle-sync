@@ -3,10 +3,10 @@
 //! Foreground daemon and its REST management interface.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -44,6 +44,8 @@ use crate::startup_config::{self, read_config};
 pub use crate::startup_config::{print_config, SAMPLE_CONFIG};
 mod watch;
 mod web;
+#[cfg(windows)]
+mod windows_shutdown;
 
 use discovery::{Discovered, Discovery};
 use jobs::Job;
@@ -83,6 +85,7 @@ fn dht_refresh_interval(configured: Option<f64>) -> Result<Duration> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
+#[cfg(unix)]
 extern "C" fn stop_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
 }
@@ -2460,13 +2463,26 @@ fn route_request_internal(
                 .as_str()
                 .and_then(master::local_folder_label)
                 .ok_or(RequestError(400, "Invalid folder name"))?;
-            let target =
+            let existing = body
+                .get("existing")
+                .map(|value| value.as_bool().context("existing must be a boolean"))
+                .transpose()?
+                .unwrap_or(false);
+            let target = if existing {
+                master::existing_folder_path(node, &state.persisted.folders, dir, name)?.ok_or(
+                    RequestError(
+                        400,
+                        "No existing directory is available beneath the default folder path",
+                    ),
+                )?
+            } else {
                 master::available_folder_path(node, &state.persisted.folders, dir, name, false)?
                     .ok_or(RequestError(
                         400,
                         "No safe directory is available beneath the default folder path",
-                    ))?;
-            Ok(json!({"path": target}))
+                    ))?
+            };
+            Ok(json!({"path": web::display_server_path(&target)?}))
         }
         (Method::Get | Method::Patch | Method::Put, ["client"]) => {
             if method != &Method::Get {
@@ -3185,13 +3201,7 @@ pub fn serve(options: Options) -> Result<()> {
         .mode(0o700)
         .create(&storage)?;
     let storage = storage.canonicalize()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .write(true)
-        .open(storage.join("daemon.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("daemon storage is already in use")?;
+    let _lock = crate::storage_lock::lock_storage(&storage)?;
     match fs::symlink_metadata(storage.join("state.json")) {
         Ok(_) => bail!("Legacy Rust volume is not supported; v1 requires a separate volume"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3354,6 +3364,7 @@ pub fn serve(options: Options) -> Result<()> {
     // Apply any already-visible linked-folder tombstones before serving peers.
     node.log(node.refresh_master());
     // The handlers only set a lock-free flag. The main loop owns shutdown.
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop_signal as *const () as libc::sighandler_t);
         libc::signal(
@@ -3361,6 +3372,8 @@ pub fn serve(options: Options) -> Result<()> {
             stop_signal as *const () as libc::sighandler_t,
         );
     }
+    #[cfg(windows)]
+    windows_shutdown::install().context("install Windows console shutdown handler")?;
     let network_check = config.network_check_interval.unwrap_or(5.0);
     ensure!(
         (0.0..=86400.0).contains(&network_check),

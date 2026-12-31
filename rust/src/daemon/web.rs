@@ -981,14 +981,32 @@ fn legacy_hosts(value: &Value) -> Value {
     json!(hosts)
 }
 
+pub(super) fn display_server_path(path: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        crate::folder::windows_paths::windows_display_path(
+            path.to_str().context("Non-Unicode Windows server path")?,
+        )
+        .map_err(anyhow::Error::msg)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_str().context("Non-Unicode server path")?.to_owned())
+    }
+}
+
 fn directory_action(node: &Node, action: &str, fields: &BTreeMap<String, String>) -> Result<Value> {
     use rustix::fs::{access, statvfs, Access};
 
-    let raw = fields
-        .get("dir")
-        .or_else(|| fields.get("path"))
-        .map(|path| Path::new(path))
-        .unwrap_or(&node.directory);
+    let raw = fields.get("dir").or_else(|| fields.get("path"));
+    #[cfg(windows)]
+    let normalized = raw
+        .map(|path| crate::folder::windows_paths::windows_server_path(path))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    #[cfg(windows)]
+    let raw = normalized.as_ref();
+    let raw = raw.map(|path| Path::new(path)).unwrap_or(&node.directory);
     ensure!(raw.is_absolute(), "an absolute server path is required");
     let path = match raw.canonicalize() {
         Ok(path) => path,
@@ -1007,8 +1025,9 @@ fn directory_action(node: &Node, action: &str, fields: &BTreeMap<String, String>
     );
     match action {
         "adddir" => {
+            let displayed = display_server_path(&path)?;
             fs::create_dir(&path)?;
-            Ok(json!({"status": 200, "path": path}))
+            Ok(json!({"status": 200, "path": displayed}))
         }
         "getattr" => Ok(
             json!({"status": 200, "read": access(&path, Access::READ_OK).is_ok(), "write": access(&path, Access::WRITE_OK).is_ok(),
@@ -1023,7 +1042,11 @@ fn directory_action(node: &Node, action: &str, fields: &BTreeMap<String, String>
             let mut folders = Vec::new();
             let mut files = Vec::new();
             for path in entries {
-                let value = json!({"name": path.file_name().unwrap_or_default().to_string_lossy(), "path": path.to_string_lossy()});
+                #[cfg(windows)]
+                let displayed = display_server_path(&path)?;
+                #[cfg(not(windows))]
+                let displayed = path.to_string_lossy();
+                let value = json!({"name": path.file_name().unwrap_or_default().to_string_lossy(), "path": displayed});
                 if path.is_dir() {
                     folders.push(value);
                 } else if files_requested && path.is_file() {

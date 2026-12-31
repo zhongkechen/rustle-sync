@@ -7,6 +7,7 @@ on:
       - '.github/workflows/windows-bridge.yml'
       - 'rust/platform-tests/bridge/**'
       - 'rust/src/bridge_stream.rs'
+      - 'rust/src/udp_listener.rs'
       - 'rust/src/process_bridge.rs'
       - 'rust/src/cli/docker.rs'
       - 'python/rustle_sync/process_bridge.py'
@@ -17,6 +18,7 @@ on:
       - '.github/workflows/windows-bridge.yml'
       - 'rust/platform-tests/bridge/**'
       - 'rust/src/bridge_stream.rs'
+      - 'rust/src/udp_listener.rs'
       - 'rust/src/process_bridge.rs'
       - 'rust/src/cli/docker.rs'
       - 'python/rustle_sync/process_bridge.py'
@@ -40,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test the production bridge module
+      - name: Test production bridge and UDP modules
         shell: pwsh
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
