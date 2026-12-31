@@ -77,7 +77,7 @@ from .tracker import (
 from .tree import is_sync_path
 from .utp import UtpEndpoint
 from .volume import windows_component_error
-from .watch import DirectoryWatcher
+from .watch import create_directory_watcher
 
 
 log = logging.getLogger(__name__)
@@ -623,12 +623,7 @@ class Node:
                 timeout=float(config.get("upnp_timeout", 2.0)),
             )
         self.workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rustle-sync-sync")
-        self.watcher = None
-        if use_watcher:
-            try:
-                self.watcher = DirectoryWatcher()
-            except (AttributeError, OSError) as error:
-                log.warning("File notifications are unavailable; using periodic scans: %s", error)
+        self.watcher = create_directory_watcher(use_watcher)
 
     def start(self):
         # Apply already-visible linked-folder tombstones before opening peer

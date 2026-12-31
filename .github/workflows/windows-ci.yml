@@ -5,6 +5,8 @@ on:
     branches: [master]
     paths:
       - 'python/rustle_sync/windows_watch.py'
+      - 'python/rustle_sync/watch.py'
+      - 'python/rustle_sync/daemon.py'
       - 'python/tests/test_windows_watch.py'
       - 'python/rustle_sync/windows_stream_policy.py'
       - 'python/tests/test_windows_stream_policy.py'
@@ -16,6 +18,8 @@ on:
     branches: [master]
     paths:
       - 'python/rustle_sync/windows_watch.py'
+      - 'python/rustle_sync/watch.py'
+      - 'python/rustle_sync/daemon.py'
       - 'python/tests/test_windows_watch.py'
       - 'python/rustle_sync/windows_stream_policy.py'
       - 'python/tests/test_windows_stream_policy.py'
@@ -52,7 +56,9 @@ jobs:
         run: |
           python -c "import os, platform; assert os.name == 'nt' and platform.machine().upper() in ('AMD64','X86_64'); print(platform.platform())"
       - name: Run native notification and cancellation checks
-        run: python -m unittest discover -s python/tests -p test_windows_watch.py -v
+        run: |
+          $env:PYTHONPATH = "python"
+          python -m unittest discover -s python/tests -p test_windows_watch.py -v
 
   named-stream-policy:
     name: Native Windows ADS policy
