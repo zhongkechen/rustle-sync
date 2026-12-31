@@ -17,3 +17,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["fs", "net"] }
+
+[[bin]]
+name = "bridge-pipe-fixture"
+path = "pipe_fixture.rs"
+test = false
