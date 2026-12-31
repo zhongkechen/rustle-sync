@@ -8,6 +8,7 @@ from ipaddress import ip_address
 from threading import Event
 
 from rustle_sync.codec import decode, encode
+from rustle_sync.hub import HubServer
 from rustle_sync.hub_io import ConnectionBudget, Output, records
 from rustle_sync.relay import (
     MAX_RELAY_ROUTES_PER_IP, MAX_RELAY_ROUTES_PER_PEER, OP_ACCEPT, OP_CLOSE, OP_CONNECT,
@@ -53,6 +54,26 @@ def connect_relay(port, peer_id):
 
 
 class HubBookkeepingTests(unittest.TestCase):
+    def test_failed_later_hub_bind_releases_earlier_tracker_tcp_and_udp(self):
+        # Relay's bind fails after the actual Tracker has allocated TCP and
+        # its uTP/UDP listener. A failed Hub constructor must release both.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as relay:
+            relay.bind(("127.0.0.1", 0))
+            relay.listen()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve_tcp:
+                reserve_tcp.bind(("127.0.0.1", 0))
+                tracker = reserve_tcp.getsockname()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve_udp:
+                    reserve_udp.bind(tracker)
+            with self.assertRaises(OSError):
+                HubServer(tracker_address=tracker, relay_address=relay.getsockname(), conf_address=None)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reclaimed_tcp:
+                reclaimed_tcp.bind(tracker)
+                reclaimed_tcp.listen()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reclaimed_udp:
+                    reclaimed_udp.bind(tracker)
+                    self.assertEqual(reclaimed_tcp.getsockname(), reclaimed_udp.getsockname())
+
     def test_connection_budget_reuses_released_capacity(self):
         budget = ConnectionBudget(2, 1)
         self.assertTrue(budget.acquire("127.0.0.1"))

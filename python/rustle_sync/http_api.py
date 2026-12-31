@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import secrets
 import socket
-import socketserver
 import sqlite3
 import ssl
 import sys
@@ -30,6 +29,7 @@ from .daemon import ManagementError, endpoint, host_list, validate_default_sync_
 from .diagnostics import PREFERENCES, integer, preferences
 from .protocol import StandardKey
 from .schedule import rate
+from .socket_binding import bind_tcp_server
 from .windows_paths import windows_display_path, windows_server_path
 from .share_links import parse_folder_link
 from .tracker import format_host_port
@@ -210,7 +210,7 @@ class ManagementServer(ThreadingHTTPServer):
         self.cookie = f"GUID_{secrets.token_hex(8)}_{self.server_port}"
 
     def server_bind(self):
-        socketserver.TCPServer.server_bind(self)
+        bind_tcp_server(self)
         host, port = self.server_address[:2]
         self.server_name = host
         self.server_port = port

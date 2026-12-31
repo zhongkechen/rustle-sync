@@ -113,7 +113,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 
 Python 测试不需要第三方同步客户端。请留意结果中是否有平台相关用例被跳过。
 
-### Windows 传输桥接和 UDP 套接字基础
+### Windows 传输桥接和监听套接字基础
 
 Rust 的 uTP 和 Relay 内部字节流使用同一个桥接抽象。Unix 仍使用匿名套接字对。
 Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
@@ -122,26 +122,41 @@ Windows 使用仅绑定 IPv4 回环地址的临时监听器（绑定前启用
 这不改变远端对端地址，也不将远端传输方式切换为 TCP。Python 已使用可移植的
 `socket.socketpair()` 接口，无需改变网络协议。
 
-Windows 的 uTP/DHT 监听器创建自己的独占 UDP 套接字；绑定未指定 IPv6 地址前显式清除
-`IPV6_V6ONLY`。如果无法启用双栈则返回错误，而非静默返回仅支持 IPv6 的监听器。
-显式地址保持原来的地址族。现有 Unix 绑定以及 IPv4 映射的对端地址转换保持不变。
-DHT 和 uTP 可以克隆同一监听器句柄。LAN 组播套接字保留独立的复用策略。
+Windows 上，两种实现的普通对等端及 Hub 监听器均使用独占 TCP、UDP 套接字。
+普通竞争绑定以及 WinSock 的 `SO_REUSEADDR` 均不能夺取已占用端口。
+明确请求双栈的 IPv6 通配地址在绑定前清除 `IPV6_V6ONLY`，启用失败时返回错误。
+显式地址保持原地址族；启用 IPv6 时，对等端的 IPv4 通配地址可尝试双栈，失败后退回原 IPv4
+通配地址。在 Windows 上禁用 IPv6 且指定 IPv6 通配地址时，TCP 和 UDP 均限制为 IPv6。
+Unix 保留原监听选项，LAN 组播及广播套接字仍使用独立复用策略。
+同一数字端口的 TCP 和 UDP 可以同时由对等端持有；uTP UDP 端口被占用时可退回同地址族的自动分配端口。
+Windows 上 Tracker 在发布前必须同时保留实际 TCP/UDP 端口（没有独立公布的 UDP 回退端口）。
+省略 `dht_port` 或指定实际 uTP 端口时，DHT 和 uTP 复用同一套接字；指定 0 或其他可用端口时使用独立套接字。
 uTP 在窗口关闭时通过平台桥接探测 EOF，不消费待处理的字节。
+
+发生端口冲突时，应核对实际占用进程、地址族以及 TCP/UDP 绑定（例如 Windows 的
+`Get-NetTCPConnection` 和 `Get-NetUDPEndpoint` 中的 `LocalPort`；不要终止不属于自己的进程）。
+双栈通配地址同时保留两个地址族；两个限定地址族的套接字可在相同数字端口共存。
+查看启动日志与 `/sync.conf`，不要把配置值或请求的 0 当成实际绑定端口。
+独立 DHT 端口不可用或两次 uTP 绑定均失败时，现有守护进程的失败策略存在差异
+（Rust 返回错误，Python 记录监听不可用）；原生启动/关闭的协调及失败策略一致仍属 #557 待办。
 
 在完整 Windows 后端可构建和运行之前，可以用临时的独立 manifest 在原生 Windows
 编译并执行**相同的生产 Rust 模块及单元测试**：
 
 ```powershell
 cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --target x86_64-pc-windows-msvc
+python -m unittest discover -s python/tests -p test_socket_binding.py -v
 ```
 
 [Windows 传输桥接检查](../.github/workflows/windows-bridge.yml)运行这些单元测试，
 覆盖独占绑定、拒绝错误连接、建立连接的截止时间、非阻塞读取、大数据传输和半关闭。
 UDP 测试在同一通配监听套接字上使用真实的 IPv4、IPv6 回环数据报进行双向通信，通过克隆的句柄
 核对源端口不变，并测试显式地址族绑定；没有其他监听器作为回退，也不跳过任一地址族。
-这不是 Windows 守护进程或对端互操作测试；#116 仍需完成原生守护进程集成、套接字及
-网络接口与路由发现、网络变化和完整跨平台 E2E。正常 Rust 测试集可在 Windows 运行后，
-即可直接通过该测试集执行这些用例。
+两种语言的 TCP/UDP 绑定测试覆盖实际跨地址族端口竞争、限定地址族共存、回环数据、UDP 回退/复用/独立端口选择，
+以及没有活跃连接时释放并重新绑定监听器。Rust 还检查 Tracker 组合分配失败后释放其 TCP 套接字。
+这些是生产模块测试，不是运行中的 Windows 守护进程或已安装 Hub；#557 与 #116 仍须完成原生已安装客户端/Hub E2E、
+活跃连接关闭并重新绑定、公布端口和失败策略验收、网络接口与路由发现及网络变化。
+正常 Rust 测试集可在 Windows 运行后，即可直接通过该测试集执行这些用例。
 
 
 ### Direct CLI Docker 进程桥接基础

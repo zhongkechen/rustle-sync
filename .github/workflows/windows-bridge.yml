@@ -13,6 +13,9 @@ on:
       - 'python/rustle_sync/process_bridge.py'
       - 'python/rustle_sync/protocol.py'
       - 'python/tests/test_process_bridge.py'
+      - 'rust/src/tcp_listener.rs'
+      - 'python/rustle_sync/socket_binding.py'
+      - 'python/tests/test_socket_binding.py'
   pull_request:
     paths:
       - '.github/workflows/windows-bridge.yml'
@@ -24,6 +27,9 @@ on:
       - 'python/rustle_sync/process_bridge.py'
       - 'python/rustle_sync/protocol.py'
       - 'python/tests/test_process_bridge.py'
+      - 'rust/src/tcp_listener.rs'
+      - 'python/rustle_sync/socket_binding.py'
+      - 'python/tests/test_socket_binding.py'
   workflow_dispatch:
 
 permissions:
@@ -42,7 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test production bridge and UDP modules
+      - name: Test production bridge, TCP and UDP modules
         shell: pwsh
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
@@ -57,3 +63,24 @@ jobs:
       - name: Test the production Python process bridge
         shell: pwsh
         run: python -m unittest discover -s python/tests -p test_process_bridge.py -v
+
+  native-python-bindings:
+    name: WinSock Python listeners / ${{ matrix.python }} / Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test production Python listener bindings
+        shell: pwsh
+        run: |
+          python -m unittest discover -s python/tests -p test_socket_binding.py -v
+          exit $LASTEXITCODE
