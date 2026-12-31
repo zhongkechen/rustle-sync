@@ -69,6 +69,24 @@ def child(mode, path, *args):
         except (OSError, ValueError) as error:
             print(str(error), file=sys.stderr)
             return 4
+    if mode.startswith("install"):
+        install = source_module("windows_install")
+        try:
+            with install.WindowsInstallParent(path) as parent:
+                expected = parent.identity
+                if mode == "install-wrong":
+                    expected = (expected[0], bytes([expected[1][0] ^ 1]) + expected[1][1:])
+                if mode == "install-hold":
+                    print("pinned", flush=True)
+                    if not sys.stdin.read(1):
+                        return 2
+                parent.install_verified(expected, args[0], args[1], b"Z" * 1_048_577)
+            return 0
+        except BlockingIOError:
+            return 3
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 4
     try:
         with storage_lock.lock_storage(path):
             print("locked", flush=True)
@@ -363,6 +381,73 @@ class StoragePrimitives(unittest.TestCase):
         # can replace safely after both sources release their handles.
         os.replace(temporary, path)
         self.assertEqual(path.read_bytes(), b"verified candidate placeholder")
+
+    def test_native_windows_install_verified_no_clobber(self):
+        if os.name != "nt":
+            self.skipTest("native Windows installation requires Windows")
+        for language in ("python", "rust"):
+            with self.subTest(language=language):
+                parent = self.root / language
+                parent.mkdir()
+                stage = parent / "rustle-stage-test"
+                target = parent / "new.bin"
+
+                def install(mode="install", destination=target.name, want=0):
+                    result = subprocess.run(self.command(language, mode, parent, stage.name, destination),
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, want, result.stderr)
+
+                install("install-wrong", want=4)
+                self.assertEqual(list(parent.iterdir()), [])
+                stage.write_bytes(b"existing staging file")
+                install(want=4)
+                self.assertEqual(stage.read_bytes(), b"existing staging file")
+                stage.unlink()
+                install(destination="bad:stream", want=4)
+                self.assertEqual(list(parent.iterdir()), [])
+
+                # A separate process holds the actual destination directory.
+                # Create a concurrent local file after pinning, before commit.
+                process = subprocess.Popen(self.command(language, "install-hold", parent,
+                                                         stage.name, target.name),
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True)
+                self.addCleanup(self.cleanup, process)
+                received = queue.Queue()
+                threading.Thread(target=lambda: received.put(process.stdout.readline().strip()),
+                                 daemon=True).start()
+                self.assertEqual(received.get(timeout=15), "pinned")
+                with self.assertRaises(OSError):
+                    parent.rename(self.root / (language + "-moved"))
+                target.write_bytes(b"local concurrent edit")
+                process.stdin.write("x")
+                process.stdin.flush()
+                self.assertEqual(process.wait(timeout=15), 4, process.stderr.read())
+                self.assertEqual(target.read_bytes(), b"local concurrent edit")
+                self.assertFalse(stage.exists())
+
+                # An occupied directory has an explicit pending result. Retry
+                # only after the native conflicting handle is released.
+                import ctypes
+                from ctypes import wintypes
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                               wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+                kernel.CreateFileW.restype = wintypes.HANDLE
+                kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel.CloseHandle.restype = wintypes.BOOL
+                held = kernel.CreateFileW(str(parent), 0x40000000, 0, None, 3, 0x02000000, None)
+                self.assertNotEqual(held, ctypes.c_void_p(-1).value)
+                try:
+                    install(want=3)
+                finally:
+                    self.assertTrue(kernel.CloseHandle(held))
+                self.assertEqual(target.read_bytes(), b"local concurrent edit")
+                target.unlink()
+                install()
+                self.assertEqual(target.read_bytes(), b"Z" * 1_048_577)
+                self.assertFalse(stage.exists())
+                self.assertEqual(list(parent.iterdir()), [target])
 
     def test_native_windows_file_id_and_change_time(self):
         if os.name != "nt":

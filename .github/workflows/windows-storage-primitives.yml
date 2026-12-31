@@ -9,9 +9,11 @@ on:
       - 'python/rustle_sync/storage_lock.py'
       - 'python/rustle_sync/windows_identity.py'
       - 'python/rustle_sync/windows_file_io.py'
+      - 'python/rustle_sync/windows_install.py'
       - 'rust/src/storage_lock.rs'
       - 'rust/src/windows_identity.rs'
       - 'rust/src/windows_file_io.rs'
+      - 'rust/src/windows_install.rs'
   push:
     branches: [master]
     paths:
@@ -20,9 +22,11 @@ on:
       - 'python/rustle_sync/storage_lock.py'
       - 'python/rustle_sync/windows_identity.py'
       - 'python/rustle_sync/windows_file_io.py'
+      - 'python/rustle_sync/windows_install.py'
       - 'rust/src/storage_lock.rs'
       - 'rust/src/windows_identity.rs'
       - 'rust/src/windows_file_io.rs'
+      - 'rust/src/windows_install.rs'
   workflow_dispatch:
 
 permissions:

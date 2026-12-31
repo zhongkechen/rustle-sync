@@ -56,6 +56,9 @@ mod utp;
 #[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
 mod windows_file_io;
 #[cfg(windows)]
+#[allow(dead_code)] // Foundation; no native daemon installation yet.
+mod windows_install;
+#[cfg(windows)]
 #[allow(dead_code)]
 mod windows_identity;
 #[cfg(unix)]
