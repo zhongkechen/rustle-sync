@@ -3,6 +3,7 @@
 """Operating-system listener tests against the production binding module."""
 
 import contextlib
+import errno
 import importlib.util
 from ipaddress import ip_address
 import os
@@ -32,6 +33,26 @@ class TCPServer(socketserver.TCPServer):
 
     def server_bind(self):
         binding.bind_tcp_server(self, dual_wildcard=self.dual_wildcard)
+
+
+def reserve_udp_blocker_and_tcp(stack, host, family):
+    # TCP and UDP ephemeral/excluded port ranges are independent. Reserve
+    # an actual UDP blocker, then select a port also available to TCP. Keep
+    # rejected UDP reservations held until the fixture exits so the OS does
+    # not immediately recycle a port forbidden to TCP. Retry only bind-time
+    # occupancy or Windows' port reservation denial during fixture setup.
+    for _ in range(32):
+        blocker = stack.enter_context(binding.open_udp_socket((host, 0), family))
+        port = blocker.getsockname()[1]
+        try:
+            tcp = stack.enter_context(TCPServer((host, port), family))
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) not in (10013, 10048):
+                raise
+            last_error = exc
+            continue
+        return blocker, tcp
+    raise AssertionError("Could not reserve a TCP port with a UDP blocker") from last_error
 
 
 def exchange(server, address):
@@ -97,9 +118,8 @@ class ListenerBindingTests(unittest.TestCase):
     def test_udp_fallback_actual_shared_explicit_and_zero_ports(self):
         for host, family in [("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)]:
             with self.subTest(host=host), contextlib.ExitStack() as stack:
-                blocker = stack.enter_context(binding.open_udp_socket((host, 0), family))
+                blocker, tcp = reserve_udp_blocker_and_tcp(stack, host, family)
                 port = blocker.getsockname()[1]
-                tcp = stack.enter_context(TCPServer((host, port), family))
                 bound = tcp.server_address[:2]
                 self.assertEqual(bound, (host, port))
                 utp = stack.enter_context(binding.bind_peer_udp(
@@ -163,6 +183,54 @@ class ListenerBindingTests(unittest.TestCase):
                             source.sendto(b"separate", (host, port))
                             self.assertEqual(udp.recvfrom(32), (b"separate", source.getsockname()))
 
+
+
+# Real IP Helper inventory, tested without requiring the full native daemon.
+from ipaddress import ip_address
+
+adapter_spec = importlib.util.spec_from_file_location(
+    "windows_adapters", Path(__file__).resolve().parents[1] / "rustle_sync" / "windows_adapters.py",
+)
+adapters = importlib.util.module_from_spec(adapter_spec)
+adapter_spec.loader.exec_module(adapters)
+
+
+class AdapterInventoryTests(unittest.TestCase):
+    def test_deterministic_selection_and_route_precedence(self):
+        def addr(address, prefix, index, name):
+            return adapters.Address(ip_address(address), prefix, index,
+                                    index if address.startswith("fe80:") else 0,
+                                    name, f"adapter-{index}")
+        addresses = [addr("192.0.2.10", 24, 4, "网络"), addr("192.0.2.2", 24, 4, "网络"),
+                     addr("fe80::1", 64, 4, "网络"), addr("fe80::1", 64, 8, "Other")]
+        result = adapters.select(addresses, "网络", False)
+        self.assertEqual(result.address, ip_address("192.0.2.2"))
+        self.assertEqual(result.broadcast(), ip_address("192.0.2.255"))
+        self.assertEqual(adapters.select(addresses, "fe80::1%Other", True).scope, 8)
+        for value in ("fe80::1", "fe80::1%99", "missing"):
+            self.assertIsNone(adapters.select(addresses, value, True))
+        routes = [adapters.Route(1, 99, ip_address("203.0.113.1")),
+                  adapters.Route(20, 4, ip_address("192.0.2.1"))]
+        self.assertEqual(adapters.gateway(routes, addresses), ip_address("192.0.2.1"))
+        self.assertIsNone(adapters.gateway(routes, addresses, index=99))
+        self.assertEqual(adapters.gateway([], [], explicit=ip_address("198.51.100.1")),
+                         ip_address("198.51.100.1"))
+
+    if os.name == "nt":
+        def test_native_inventory_contains_bindable_loopback(self):
+            addresses = adapters.addresses()
+            for host, family in [("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)]:
+                with self.subTest(host=host):
+                    address = adapters.select(addresses, host, family == socket.AF_INET6)
+                    self.assertIsNotNone(address)
+                    self.assertTrue(address.index and address.name and address.id)
+                    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                        sock.bind((host, 0))
+            self.assertTrue(all(a.prefix <= a.address.max_prefixlen for a in addresses))
+            routes = adapters.routes()
+            gateway = adapters.gateway(routes, addresses)
+            if gateway is not None:
+                self.assertIn(gateway, [r.gateway for r in routes])
 
 if __name__ == "__main__":
     unittest.main()

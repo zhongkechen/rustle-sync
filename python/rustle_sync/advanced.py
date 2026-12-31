@@ -580,6 +580,24 @@ class AdvancedKey:
             raise ValueError("File has no matching advanced write grant")
         verify_manifest_signature(wire_main, signature, {wire_main[b"user"]: public})
 
+    def verify_manifest_allow_unauthorized(self, signature, wire_main):
+        """Authenticate a remote snapshot entry from an active member even if it lacks a write grant.
+
+        Returns False only for validly signed entries from an active member
+        with no matching write grant. Unknown or revoked signers and invalid
+        signatures still raise.
+        """
+        public = self.manifest_key(signature, wire_main)
+        if public is not None:
+            verify_manifest_signature(wire_main, signature, {wire_main[b"user"]: public})
+            return True
+        user = wire_main.get(b"user")
+        entry = self.entries().get(user) if isinstance(user, bytes) and len(user) == 32 else None
+        if entry is None or entry[b"main"][b"type"] != 1 or entry[b"main"][b"state"] != 1:
+            raise ValueError("File has no matching advanced write grant")
+        verify_manifest_signature(wire_main, signature, {user: entry[b"main"][b"public_keys"][b"file"]})
+        return False
+
     def accept_acl(self, document):
         verify_document(document, self.enrollment.root)
         with self.lock:

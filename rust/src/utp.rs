@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Result};
 
 use crate::bridge_stream::{self, BridgeStream};
-use crate::crypto::random;
-use crate::udp_listener::bind_udp;
+use crate::os_random::random;
 pub(crate) use crate::udp_listener::wire_target;
+use crate::udp_listener::{bind_udp, canonical_address};
 
 const DATA: u8 = 0;
 const FIN: u8 = 1;
@@ -229,6 +229,23 @@ impl Endpoint {
         Ok(self.socket.try_clone()?)
     }
 
+    /// The native test harness owns the receiver and must bound its idle
+    /// wait on the actual socket used by recv_from, not a duplicated handle.
+    #[cfg(test)]
+    pub(crate) fn run_until_idle(
+        self: Arc<Self>,
+        incoming: Option<Handler>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.socket.set_read_timeout(Some(timeout))?;
+        self.run(incoming, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_test_links(&self) -> usize {
+        self.links.lock().unwrap().len()
+    }
+
     pub(crate) fn punch(&self, address: SocketAddr) {
         let target = wire_target(self.local, address);
         let _ = self.socket.send_to(&[0], target);
@@ -263,7 +280,7 @@ impl Endpoint {
         let mut resets = ResetBudget::new(Instant::now());
         loop {
             let (len, address) = self.socket.recv_from(&mut data)?;
-            let address = crate::tracker::canonical_address(address);
+            let address = canonical_address(address);
             let Some(packet) = Packet::parse(&data[..len]) else {
                 if len > 1 {
                     if let Some(pending) = self.datagrams.lock().unwrap().get(&address) {

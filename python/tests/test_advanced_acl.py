@@ -278,6 +278,58 @@ class AdvancedMembershipTests(unittest.TestCase):
     def member_key(self):
         return AdvancedKey(Enrollment(self.enrollment.root, self.member_certificate, self.granted), self.member)
 
+    def test_verify_manifest_allow_unauthorized_preserves_auth_checks(self):
+        import time
+
+        local_owner = Identity.generate(b"owner2")
+        local_member = Identity.generate(b"member2")
+        outsider = Identity.generate(b"outsider")
+        authority, enrollment = DirectAuthority.create(local_owner, b"o" * 20)
+        owner_key = AdvancedKey(enrollment, local_owner)
+        read_doc = authority.update_member(
+            owner_key, local_member.user, "read", [],
+            identity={b"name": local_member.name, b"public_keys": local_member.public_keys()},
+        )
+        owner_key.accept_acl(read_doc)
+
+        def sign(who, name, timestamp):
+            main = {b"path": [name], b"user": who.user, b"time": timestamp}
+            return main, who.file.sign(encode(main))
+
+        demoted_main, demoted_sig = sign(local_member, b"demoted-local.txt", 100)
+        with self.assertRaisesRegex(ValueError, "no matching advanced write grant"):
+            owner_key.verify_manifest(None, demoted_sig, demoted_main)
+        self.assertFalse(owner_key.verify_manifest_allow_unauthorized(demoted_sig, demoted_main))
+
+        bad_sig = bytes([demoted_sig[0] ^ 0xFF]) + demoted_sig[1:]
+        with self.assertRaises(Exception):
+            owner_key.verify_manifest_allow_unauthorized(bad_sig, demoted_main)
+
+        outsider_main, outsider_sig = sign(outsider, b"outsider.txt", 100)
+        with self.assertRaisesRegex(ValueError, "no matching advanced write grant"):
+            owner_key.verify_manifest_allow_unauthorized(outsider_sig, outsider_main)
+
+        revoked_doc = authority.update_member(owner_key, local_member.user, "revoked", [])
+        owner_key.accept_acl(revoked_doc)
+        with self.assertRaisesRegex(ValueError, "no matching advanced write grant"):
+            owner_key.verify_manifest_allow_unauthorized(demoted_sig, demoted_main)
+
+        owner_main, owner_sig = sign(local_owner, b"demotion-barrier.txt", int(time.time()) + 1)
+        self.assertTrue(owner_key.verify_manifest_allow_unauthorized(owner_sig, owner_main))
+
+    def test_advanced_folders_never_enter_standard_metadata_import_gate(self):
+        with TemporaryDirectory() as temp, closing(Store(Path(temp) / "state")) as store:
+            for name, key in (("owner", self.owner_key), ("member", self.member_key())):
+                root = Path(temp) / name
+                root.mkdir()
+                for selective in (False, True):
+                    config = FolderConfig(name + str(selective), "", name, str(root), selective=selective)
+                    store.put_folder(config)
+                    folder = Folder(config, store, b"m" * 20, key=key)
+                    self.assertFalse(folder.metadata_only_reader())
+                    self.assertTrue(folder.try_metadata_import(b"R" * 20))
+                    folder.finish_metadata_import(b"R" * 20)
+
     def test_advanced_mtls_enforces_tls_1_2_minimum_in_both_roles(self):
         member = self.member_key()
         owner = AdvancedKey(Enrollment(self.enrollment.root, self.enrollment.access, self.granted), self.owner)

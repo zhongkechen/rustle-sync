@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(feature = "windows-native-deps-probe")]
+mod native_dependency_probe;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use rustle_sync::arguments::{Direct, Hub, Migration, StorageProtection};
@@ -21,6 +24,9 @@ struct Cli {
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "windows-native-deps-probe")]
+    #[command(hide = true)]
+    NativeDependencyProbe,
     /// Run a one-shot command against a peer.
     Cli(Direct),
     /// Host Tracker, relay, and configuration services.
@@ -97,6 +103,8 @@ fn main() -> Result<()> {
 #[cfg(unix)]
 fn run(command: Command) -> Result<()> {
     match command {
+        #[cfg(feature = "windows-native-deps-probe")]
+        Command::NativeDependencyProbe => native_dependency_probe::run(),
         Command::Cli(options) => cli::run(options),
         Command::Hub(options) => hub::serve(options),
         Command::Migrate(options) => {
@@ -176,6 +184,8 @@ fn run(command: Command) -> Result<()> {
 #[cfg(not(unix))]
 fn run(command: Command) -> Result<()> {
     match command {
+        #[cfg(feature = "windows-native-deps-probe")]
+        Command::NativeDependencyProbe => native_dependency_probe::run(),
         Command::Serve { dump_sample_config: true, .. } => {
             print!("{SAMPLE_CONFIG}");
             Ok(())

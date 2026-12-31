@@ -573,6 +573,19 @@ impl Advanced {
         Ok(())
     }
 
+    /// Authenticate a remote snapshot entry from an active member even if its
+    /// write grant was removed or revoked. Returns `Ok(false)` only when the
+    /// member is still active and the Ed25519 signature is valid; unknown or
+    /// revoked signers and invalid signatures still fail.
+    pub(crate) fn verify_allow_unauthorized(&self, entry: &Value) -> Result<bool> {
+        let state = self.state.read().unwrap();
+        let main = entry.field("main")?;
+        let signature = entry.data("sig")?;
+        let (public, authorized) = state.0.manifest_signer(main, signature)?;
+        public.verify_strict(&encode(main), &Signature::from_slice(signature)?)?;
+        Ok(authorized)
+    }
+
     pub(crate) fn active(&self, user: &UserId) -> bool {
         self.state.read().unwrap().0.active(user)
     }
@@ -1191,6 +1204,77 @@ mod tests {
         assert_eq!(identity.user, loaded.user);
         assert_eq!(identity.public(), loaded.public());
         assert_eq!(identity.private()?, loaded.private()?);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_allow_unauthorized_distinguishes_demoted_from_revoked_and_invalid() -> Result<()> {
+        use rusqlite::Connection;
+
+        let volume = tempfile::tempdir()?;
+        let db = Connection::open(volume.path().join("rustle-sync.sqlite3"))?;
+        db.execute_batch(include_str!("daemon/storage_schema.sql"))?;
+        db.execute("INSERT INTO folders VALUES ('share', '{}')", [])?;
+        let member_id = Identity::create(b"member")?;
+        let outsider_id = Identity::create(b"outsider")?;
+        let identity = member_id.public();
+        db.execute(
+            "INSERT INTO advanced_shares VALUES ('share', ?1)",
+            rusqlite::params![encode(&dict([
+                (
+                    "acl",
+                    dict([
+                        ("entries", Value::List(Vec::new())),
+                        ("hash", bytes([0u8; 20])),
+                    ]),
+                ),
+                (
+                    "members",
+                    Value::Dict([(member_id.user.to_vec(), identity.clone())].into()),
+                ),
+            ]))],
+        )?;
+        let owner = test_owner(volume.path().to_owned())?;
+        owner.update_member([1; 20], member_id.user, "read", Some(&identity), vec![])?;
+
+        let sign = |who: &Identity, name: &[u8], time: i64| -> Result<Value> {
+            let main = dict([
+                ("path", Value::List(vec![bytes(name)])),
+                ("user", bytes(who.user)),
+                ("time", Value::Int(time)),
+            ]);
+            let sig = who.file.sign(&encode(&main)).to_bytes();
+            Ok(dict([("main", main), ("sig", bytes(sig))]))
+        };
+
+        // Active read-only member, valid signature, no write grant:
+        // strict verify rejects, verify_allow_unauthorized returns Ok(false).
+        let demoted = sign(&member_id, b"demoted-local.txt", 100)?;
+        assert!(owner.verify(&demoted).is_err());
+        assert!(!owner.verify_allow_unauthorized(&demoted)?);
+
+        // Tampered signature from active read-only member must still fail.
+        let mut tampered = demoted.clone();
+        let mut bad_sig = tampered.data("sig")?.to_vec();
+        bad_sig[0] ^= 0xff;
+        tampered.put("sig", bytes(bad_sig));
+        assert!(owner.verify_allow_unauthorized(&tampered).is_err());
+
+        // Unknown signer must still fail.
+        let outsider = sign(&outsider_id, b"outsider.txt", 100)?;
+        assert!(owner.verify_allow_unauthorized(&outsider).is_err());
+
+        // Revoked member without write grant must still fail.
+        owner.update_member([1; 20], member_id.user, "revoked", None, vec![])?;
+        assert!(owner.verify_allow_unauthorized(&demoted).is_err());
+
+        // Owner with active write grant returns Ok(true).
+        let owned = sign(
+            &owner.identity,
+            b"demotion-barrier.txt",
+            crate::folder::now() + 1,
+        )?;
+        assert!(owner.verify_allow_unauthorized(&owned)?);
         Ok(())
     }
 }

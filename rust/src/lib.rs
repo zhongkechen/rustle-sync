@@ -34,8 +34,12 @@ mod links;
 mod local_clock;
 #[cfg(unix)]
 mod management_http;
+mod os_random;
 #[cfg(unix)]
 mod peer;
+mod process_bridge;
+#[cfg_attr(windows, allow(dead_code))] // Windows daemon integration remains gated.
+mod process_metrics;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod protected_credentials;
@@ -48,10 +52,12 @@ pub mod protected_object;
 #[cfg(all(unix, feature = "protected-db"))]
 #[doc(hidden)]
 pub mod protected_selection;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, test)))]
 mod rate;
 #[cfg(unix)]
 mod relay;
+#[cfg(any(unix, all(windows, test)))]
+mod schedule;
 mod socket_wait;
 mod storage_lock;
 mod tcp_listener;
@@ -62,18 +68,36 @@ mod transfer;
 #[cfg(unix)]
 mod udp_limits;
 mod udp_listener;
-#[cfg(unix)]
+#[cfg_attr(windows, allow(dead_code))] // Transport foundation; daemon remains gated.
 mod utp;
 #[cfg(unix)]
 pub mod volume_key;
+#[cfg(windows)]
+mod windows_adapters;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod windows_browse;
 #[cfg(windows)]
 #[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
 mod windows_file_io;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod windows_identity;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; no native daemon installation yet.
+mod windows_install;
+mod windows_names;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "folder/windows_paths.rs"]
+mod windows_paths;
 #[cfg(unix)]
 mod wire;
 
-#[cfg(test)]
+#[cfg(windows)]
+#[allow(dead_code)] // Read-only name observation foundation.
+mod windows_name_observation;
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)] // Foundation; not enabled by the daemon.
 mod windows_stream_policy;
