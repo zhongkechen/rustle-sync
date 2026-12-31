@@ -40,7 +40,7 @@ from .protocol import (
 )
 from .publish import V2, V3, V2Upload, v3_reply
 from .resume import download_v2, download_v2_bytes
-from .tree import Tree, is_sync_path, newer
+from .tree import ManifestCursor, Tree, is_sync_path, newer
 
 log = logging.getLogger(__name__)
 
@@ -113,8 +113,7 @@ class Channel:
     kind: str = ""
     buffer: bytearray = field(default_factory=bytearray)
     tree: Tree | None = None
-    files: list = field(default_factory=list)
-    offset: int = 0
+    manifest: ManifestCursor | None = None
     upload: V2Upload | None = None
     sent_v3: bool = False
     path: tuple = ()
@@ -416,8 +415,7 @@ class PeerSession:
             # An incoming offer or another channel can refresh the session tree
             # between get_root and the queries for this particular snapshot.
             channel.tree = self.tree
-            channel.files = []
-            channel.offset = 0
+            channel.manifest = None
             root = {b"m": b"root", b"hash": channel.tree.root, b"time": now,
                     b"your_time": message.get(b"time", 0), b"extra": {}}
             if self.advanced is not None:
@@ -475,11 +473,12 @@ class PeerSession:
                 if (not isinstance(paths, list) or len(paths) > MAX_QUERY_PATHS
                         or any(not isinstance(path, bytes) for path in paths)):
                     raise ValueError("Invalid manifest query")
-                channel.files = (channel.tree or self.tree).query(paths)
-                channel.offset = 0
-            page = channel.files[channel.offset:channel.offset + FILE_PAGE]
-            channel.offset += len(page)
-            send(channel_id, {b"m": b"files", b"files": page, b"more": len(channel.files) - channel.offset})
+                channel.manifest = (channel.tree or self.tree).manifest_cursor(paths)
+            page = channel.manifest.page(FILE_PAGE) if channel.manifest is not None else []
+            remaining = channel.manifest.remaining if channel.manifest is not None else 0
+            if not remaining:
+                channel.manifest = None
+            send(channel_id, {b"m": b"files", b"files": page, b"more": remaining})
             self.mark_last_sync()
         elif kind == b"get_have_pieces":
             if self.advanced is not None and not self.advanced.active(self.tunnel.wire.sock.advanced_user):

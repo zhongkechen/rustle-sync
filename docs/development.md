@@ -505,6 +505,8 @@ folder index lock between batches. Placeholder reconciliation is coalesced
 across the incoming update, rather than repeated for each row.
 
 
+For the separate manifest-serving cursor experiment with a stopped signed history, see the [benchmark and measured results](../benchmarks/tombstone_manifest.md).
+
 ## Verify local storage
 
 Inspect or seed internal storage only on nodes using the target implementation. Verify peers through public interfaces and observable behavior. An explicit stopped-volume handoff checks the target volume, not a separate peer’s internal storage.
