@@ -85,6 +85,7 @@ Rustle Sync, Resilio Sync, and Syncthing all sync files between peers without re
 - [Advanced sharing](docs/rustle-sync-usage.md#advanced-sharing): invitations, approvals, and per-member permissions.
 - [Hub guide](docs/rustle-sync-hub.md): self-host Tracker, Relay, DHT bootstrap, and the share-link landing page.
 - [Command-line usage](python/docs/cli.md): shared Rust/Python `cli`, `decrypt`, and `migrate` commands (list, pull, resume, publish, delete, offline F-replica recovery, and state migration).
+- [Management HTTP API reference](docs/management-api.md): authenticated REST status, configuration, share and transfer automation.
 - [Python API](python/docs/python-api.md): use Rustle Sync from Python.
 
 ### Development & contributing
