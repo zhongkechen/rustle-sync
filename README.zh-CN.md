@@ -85,6 +85,7 @@ Rustle Sync、Resilio Sync 和 Syncthing 都可在对端之间同步文件，无
 - [高级共享](docs/rustle-sync-usage.zh-CN.md#高级共享)：邀请、审批和逐成员授权。
 - [Hub 指南](docs/rustle-sync-hub.zh-CN.md)：自建 Tracker、中继、DHT 引导和分享链接落地页。
 - [命令行用法](python/docs/cli.zh-CN.md)：Rust 与 Python 共用的 `cli`、`decrypt` 和 `migrate` 命令（列举、拉取、续传、发布、删除、F 副本离线恢复与状态迁移）。
+- [管理 HTTP API 参考](docs/management-api.zh-CN.md)：认证、REST 状态查询、配置、共享及传输自动化。
 - [Python API](python/docs/python-api.zh-CN.md)：在 Python 程序中使用 Rustle Sync。
 
 ### 开发与贡献
