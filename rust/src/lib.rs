@@ -64,6 +64,9 @@ mod windows_file_io;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod windows_identity;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; no native daemon installation yet.
+mod windows_install;
 mod windows_names;
 #[cfg(windows)]
 #[allow(dead_code)]

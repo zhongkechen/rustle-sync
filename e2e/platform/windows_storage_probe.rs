@@ -14,6 +14,9 @@ mod windows_file_io;
 #[path = "../../rust/src/windows_identity.rs"]
 mod windows_identity;
 #[cfg(windows)]
+#[path = "../../rust/src/windows_install.rs"]
+mod windows_install;
+#[cfg(windows)]
 #[path = "../../rust/src/windows_names.rs"]
 mod windows_names;
 #[cfg(windows)]
@@ -180,6 +183,37 @@ fn main() {
                 io::ErrorKind::WouldBlock => 3,
                 io::ErrorKind::Unsupported => 5,
                 _ => 4,
+            });
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if mode.starts_with("install") {
+        let result = (|| -> io::Result<()> {
+            let parent = windows_install::WindowsInstallParent::open(Path::new(&args[2]))?;
+            let mut expected = parent.identity();
+            if mode == "install-wrong" {
+                expected.1[0] ^= 1;
+            }
+            if mode == "install-hold" {
+                println!("pinned");
+                io::stdout().flush()?;
+                io::stdin().read_exact(&mut [0u8])?;
+            }
+            let data = vec![0x5a; 1_048_577];
+            parent.install_verified(
+                expected,
+                args[3].to_str().unwrap(),
+                args[4].to_str().unwrap(),
+                &data,
+            )
+        })();
+        if let Err(error) = result {
+            eprintln!("installation refused: {error}");
+            std::process::exit(if error.kind() == io::ErrorKind::WouldBlock {
+                3
+            } else {
+                4
             });
         }
         return;
