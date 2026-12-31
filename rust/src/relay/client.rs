@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, SyncSender},
@@ -14,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 
+use crate::bridge_stream::{self, BridgeStream};
 use crate::crypto::random;
 use crate::tracker::{self, Endpoint};
 use crate::wire::{PeerId, Stream};
@@ -24,7 +24,7 @@ type ChannelId = (PeerId, u32);
 pub(super) type Incoming = Arc<dyn Fn(Stream, PeerId) + Send + Sync>;
 
 struct Channel {
-    bridge: UnixStream,
+    bridge: BridgeStream,
     accept: Option<SyncSender<bool>>,
     delivery: SyncSender<Vec<u8>>,
 }
@@ -132,7 +132,7 @@ impl Client {
             self.alive() && channels.len() < 32 && !channels.contains_key(&id),
             "relay channel unavailable"
         );
-        let (app, mut bridge) = UnixStream::pair()?;
+        let (app, mut bridge) = bridge_stream::pair()?;
         bridge.set_write_timeout(Some(Duration::from_secs(15)))?;
         let mut outbound = bridge.try_clone()?;
         let (delivery, queue) = mpsc::sync_channel::<Vec<u8>>(256);

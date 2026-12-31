@@ -2,7 +2,6 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
@@ -14,6 +13,9 @@ use openssl::ssl::{ErrorCode, SslAlert, SslStream};
 use subtle::ConstantTimeEq;
 
 use crate::bencode::{bytes, decode, dict, frame, int, Value, MAX_RECORD};
+#[cfg(test)]
+use crate::bridge_stream;
+use crate::bridge_stream::BridgeStream;
 use crate::crypto::{random, sha1};
 
 const MODULUS: &str = concat!(
@@ -252,8 +254,8 @@ fn receive_plain(stream: &mut Stream) -> Result<Value> {
 
 pub(crate) enum Stream {
     Tcp(TcpStream),
-    Relayed(UnixStream, SocketAddr),
-    Utp(UnixStream, SocketAddr),
+    Relayed(BridgeStream, SocketAddr),
+    Utp(BridgeStream, SocketAddr),
     Docker(crate::cli::docker::DockerStream),
     Tls(Box<SslStream<TcpStream>>),
 }
@@ -295,6 +297,7 @@ impl Stream {
     // as a peer failure: corroborate the OS error with nonblocking EOF.
     // The one-byte MSG_PEEK never consumes an unread protocol frame.
     fn socket_option_error(&self, error: io::Error) -> anyhow::Error {
+        #[cfg(unix)]
         if error.raw_os_error() == Some(libc::EINVAL) {
             use rustix::net::{recv, RecvFlags};
             let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
@@ -355,9 +358,16 @@ impl Stream {
         match self {
             Self::Tcp(stream) => stream.peek(&mut [0]),
             Self::Relayed(stream, _) | Self::Utp(stream, _) => {
-                rustix::net::recv(stream, &mut [0][..], rustix::net::RecvFlags::PEEK)
-                    .map(|(_, length)| length)
-                    .map_err(Into::into)
+                #[cfg(unix)]
+                {
+                    rustix::net::recv(stream, &mut [0][..], rustix::net::RecvFlags::PEEK)
+                        .map(|(_, length)| length)
+                        .map_err(Into::into)
+                }
+                #[cfg(windows)]
+                {
+                    stream.peek(&mut [0])
+                }
             }
             Self::Docker(stream) => {
                 rustix::net::recv(&stream.socket, &mut [0][..], rustix::net::RecvFlags::PEEK)
@@ -404,10 +414,10 @@ impl Stream {
     }
 
     pub(crate) fn advanced_opening(mut self, length: [u8; 4]) -> Result<(TcpStream, [u8; 32])> {
-        ensure!(
-            u32::from_be_bytes(length) == 44,
-            "invalid advanced TLS opening length"
-        );
+        let length = u32::from_be_bytes(length);
+        if length != 44 {
+            return Err(InvalidOpeningLength(length).into());
+        }
         let mut greeting = [0; 44];
         read_exact(&mut self, &mut greeting)?;
         let share = decode(&greeting)?.data("share")?.try_into()?;
@@ -417,6 +427,18 @@ impl Stream {
         }
     }
 }
+
+/// Keep the ordinary error text independent of the untrusted opening bytes.
+#[derive(Debug)]
+pub(crate) struct InvalidOpeningLength(pub(crate) u32);
+
+impl std::fmt::Display for InvalidOpeningLength {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("invalid advanced TLS opening length")
+    }
+}
+
+impl std::error::Error for InvalidOpeningLength {}
 
 impl Read for Stream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
@@ -1236,7 +1258,7 @@ fn socket_bytes(address: SocketAddr) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
-    let (a, b) = UnixStream::pair()?;
+    let (a, b) = bridge_stream::pair()?;
     let endpoint = |socket, local, remote| Tunnel {
         stream: Stream::Relayed(socket, "127.0.0.1:1".parse().unwrap()),
         tx: None,
@@ -1258,7 +1280,7 @@ pub(crate) fn test_tunnels(share: &[u8]) -> Result<(Tunnel, Tunnel)> {
 
 #[test]
 fn invalid_socket_option_is_transient_only_after_confirmed_eof() -> Result<()> {
-    let (socket, mut remote) = UnixStream::pair()?;
+    let (socket, mut remote) = bridge_stream::pair()?;
     let stream = Stream::Relayed(socket, "127.0.0.1:1".parse()?);
     let invalid_option = || io::Error::from_raw_os_error(libc::EINVAL);
     let live = stream.socket_option_error(invalid_option());

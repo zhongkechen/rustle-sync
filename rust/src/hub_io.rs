@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, SyncSender},
@@ -14,6 +13,9 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
+#[cfg(test)]
+use crate::bridge_stream;
+use crate::bridge_stream::BridgeStream;
 use crate::wire::Stream;
 
 #[derive(Default)]
@@ -55,7 +57,7 @@ impl Drop for Permit {
 
 enum ControlSocket {
     Tcp(TcpStream),
-    Unix(UnixStream),
+    Bridge(BridgeStream),
 }
 
 struct Control {
@@ -68,7 +70,7 @@ impl Control {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             let _ = match &self.socket {
                 ControlSocket::Tcp(socket) => socket.shutdown(Shutdown::Both),
-                ControlSocket::Unix(socket) => socket.shutdown(Shutdown::Both),
+                ControlSocket::Bridge(socket) => socket.shutdown(Shutdown::Both),
             };
         }
     }
@@ -83,7 +85,7 @@ impl Output {
     pub(crate) fn start(mut writer: Stream, limit: usize) -> io::Result<Arc<Self>> {
         let socket = match &writer {
             Stream::Tcp(socket) => ControlSocket::Tcp(socket.try_clone()?),
-            Stream::Utp(socket, _) => ControlSocket::Unix(socket.try_clone()?),
+            Stream::Utp(socket, _) => ControlSocket::Bridge(socket.try_clone()?),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -148,7 +150,7 @@ mod tests {
     #[test]
     fn a_single_output_writer_preserves_normal_record_order() -> io::Result<()> {
         use std::io::Read;
-        let (output, mut input) = UnixStream::pair()?;
+        let (output, mut input) = bridge_stream::pair()?;
         input.set_read_timeout(Some(Duration::from_secs(1)))?;
         let output = Output::start(Stream::Utp(output, "127.0.0.1:1234".parse().unwrap()), 8)?;
         assert!(output.send(b"first".to_vec()));
@@ -162,7 +164,7 @@ mod tests {
 
     #[test]
     fn write_failure_closes_the_output_stream() -> io::Result<()> {
-        let (output, input) = UnixStream::pair()?;
+        let (output, input) = bridge_stream::pair()?;
         drop(input);
         let output = Output::start(Stream::Utp(output, "127.0.0.1:1234".parse().unwrap()), 8)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(1);

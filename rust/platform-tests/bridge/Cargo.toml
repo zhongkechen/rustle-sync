@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MPL-2.0
+
+# Exercise the production module before the remaining Windows daemon ports
+# can compile. No stand-in implementation, no native daemon-support claim.
+[package]
+name = "rustle-bridge-platform-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../src/bridge_stream.rs"
+
+[target.'cfg(windows)'.dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
