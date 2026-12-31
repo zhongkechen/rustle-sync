@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use crate::management_http::{Header, Method, Request, Response, Server};
 use anyhow::{anyhow, ensure, Context, Result};
-use clap::Args;
 use data_encoding::BASE64;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,38 +18,7 @@ const PAGE: &[u8] = include_bytes!("../assets/link.html");
 const STYLE: &[u8] = include_bytes!("../assets/link.css");
 const SCRIPT: &[u8] = include_bytes!("../assets/link.js");
 
-/// Options for a self-hosted Rustle Sync hub.
-#[derive(Args)]
-pub struct Hub {
-    #[arg(long, default_value = "0.0.0.0:3000")]
-    tracker: String,
-    #[arg(long, default_value = "0.0.0.0:3001")]
-    relay: String,
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    conf: String,
-    #[arg(long)]
-    dht: Option<String>,
-    #[arg(long)]
-    public_host: Option<String>,
-    #[arg(long)]
-    public_host6: Option<String>,
-    #[arg(long, default_value_t = 3600)]
-    refresh: u64,
-    #[arg(long, default_value_t = 600.0)]
-    peer_ttl: f64,
-    #[arg(long)]
-    no_tracker: bool,
-    #[arg(long)]
-    no_relay: bool,
-    #[arg(long)]
-    no_conf: bool,
-    #[arg(long, default_value = "/link")]
-    link_path: String,
-    #[arg(long)]
-    no_link: bool,
-    #[arg(long)]
-    verbose: bool,
-}
+pub use crate::arguments::Hub;
 
 /// Run a Tracker, relay and synchronization configuration server.
 pub fn serve(args: Hub) -> Result<()> {
