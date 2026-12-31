@@ -16,6 +16,7 @@ import time
 
 from .socket_binding import bind_tcp_server
 from .hub_io import BoundedTCPServer, ConnectionBudget, Output, keepalive, records
+from .socket_wait import connection_alive
 from .tracker import ServiceEndpoint, normalize_endpoints, parse_host_port, relay_selection_key, select_endpoint
 
 
@@ -558,15 +559,6 @@ def _unique_ips(ips):
     return (first,) if first == second else (first, second)
 
 
-def _connection_alive(sock):
-    try:
-        poller = select.poll()
-        poller.register(sock, select.POLLHUP | select.POLLERR | select.POLLNVAL)
-        return not poller.poll(0)
-    except (OSError, ValueError):
-        return False
-
-
 class _RouteBook:
     def __init__(self):
         self.entries = {}
@@ -618,7 +610,7 @@ class _RelayClientSession:
         self.ip = ip
 
     def alive(self):
-        return not self.output.closed.is_set() and _connection_alive(self.output.sock)
+        return not self.output.closed.is_set() and connection_alive(self.output.sock)
 
     def send_frame(self, opcode, peer_id, conn_id, payload=b""):
         return self.output.send(pack_relay_frame(opcode, peer_id, conn_id, payload))

@@ -3,6 +3,8 @@
 //! Private bidirectional byte streams used inside the relay and uTP bridges.
 //! These endpoints are not peers and do not replace remote peer addresses.
 
+use std::io;
+
 #[cfg(unix)]
 pub(crate) type BridgeStream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
@@ -19,22 +21,47 @@ pub(crate) fn pair() -> std::io::Result<(BridgeStream, BridgeStream)> {
     }
 }
 
-/// Probe a bridge endpoint already configured as nonblocking. A pending
-/// byte or WouldBlock is not EOF. Never consume buffered application data.
-pub(crate) fn nonblocking_eof(stream: &BridgeStream) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadState {
+    Idle,
+    Data,
+    Eof,
+}
+
+/// For the **single owner of the nonblocking bridge endpoint** only (uTP).
+/// The bridge is already nonblocking; on Windows MSG_PEEK has no per-call
+/// DONTWAIT equivalent. Never toggle mode on a shared socket to probe it.
+pub(crate) fn nonblocking_bridge_state(socket: &BridgeStream) -> io::Result<ReadState> {
     #[cfg(unix)]
-    {
-        rustix::net::recv(
-            stream,
-            &mut [0][..],
-            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
-        )
-        .is_ok_and(|(_, n)| n == 0)
-    }
+    let result = rustix::net::recv(
+        socket,
+        &mut [0][..],
+        rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+    )
+    .map(|(_, n)| n)
+    .map_err(io::Error::from);
     #[cfg(windows)]
-    {
-        stream.peek(&mut [0]).is_ok_and(|n| n == 0)
+    let result = socket.peek(&mut [0]);
+
+    match result {
+        Ok(0) => Ok(ReadState::Eof),
+        Ok(_) => Ok(ReadState::Data),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(ReadState::Idle)
+        }
+        Err(error) => Err(error),
     }
+}
+
+/// Retain the existing bridge regression API against the shared production probe.
+#[cfg(test)]
+pub(crate) fn nonblocking_eof(stream: &BridgeStream) -> bool {
+    nonblocking_bridge_state(stream).is_ok_and(|state| state == ReadState::Eof)
 }
 
 // Exercise the same TCP fallback on Unix in unit tests, while production
