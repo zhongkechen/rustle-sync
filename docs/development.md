@@ -160,6 +160,18 @@ seconds, verify actual delivery after local/remote edits, and keep the original
 relay-to-direct upgrade regression. Advanced and internal service shares
 retain their normal polling policy.
 
+Periodic Tracker, LAN and DHT refreshes of an already observed route do not
+reset its failed-connection retry timer. A new or reappearing route can be
+considered independently, and network changes invalidate old direct retry
+state. Outbound candidates attributed to one known peer of one share are
+tried without overlapping direct dial workers; independent peer IDs and
+anonymous/manual routes are not globally suppressed. Relay fallback retains
+its independent lease, and authentication still verifies the observed
+identity. The shared Tracker regression counts real refused TCP attempts
+under repeated announcements, holds two freshly advertised forwarding routes
+before authentication, requires only one active dial, then releases the gate
+and verifies exact file delivery from the selected peer.
+
 The IPv6 loopback LAN case repeats with fresh peers in both startup orders,
 requires an authenticated online IPv6 TCP peer and exact file bytes, and
 excludes known hosts, DHT, Tracker and Relay. Listeners bind `::1` and LAN

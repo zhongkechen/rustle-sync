@@ -580,6 +580,10 @@ const OUTBOUND_IDLE_WARMUP: Duration = Duration::from_secs(6);
 struct Contacts {
     active: HashSet<ContactKey>,
     started: HashMap<ContactKey, ContactAttempt>,
+    // Do not spawn simultaneous workers for different advertised direct
+    // routes of one identified peer. Anonymous/manual addresses remain
+    // independent, and the lease is released before relay fallback.
+    active_direct: HashMap<RelayContactKey, ContactKey>,
     // A relay reaches a peer ID, not one of its advertised addresses.
     // Keep its lease and idle/backoff history independent of direct routes.
     relays: HashMap<RelayContactKey, (bool, ContactAttempt)>,
@@ -589,6 +593,50 @@ struct Contacts {
 }
 
 impl Contacts {
+    fn begin_direct(&mut self, key: &ContactKey, peer: Option<PeerId>) -> bool {
+        let owner = peer.map(|peer| (key.0.clone(), peer));
+        if owner
+            .as_ref()
+            .is_some_and(|owner| self.active_direct.contains_key(owner))
+            || !self.active.insert(key.clone())
+        {
+            return false;
+        }
+        if let Some(owner) = owner {
+            self.active_direct.insert(owner, key.clone());
+        }
+        true
+    }
+
+    fn release_direct(&mut self, key: &ContactKey, owner: Option<&RelayContactKey>) {
+        if let Some(owner) = owner {
+            // The old worker may have switched to relay and another direct
+            // route may already own this peer. Only release our own lease.
+            if self.active_direct.get(owner) == Some(key) {
+                self.active_direct.remove(owner);
+            }
+        }
+    }
+
+    fn forget_failed_route(&mut self, key: &ContactKey) {
+        // An active attempt is already testing reachability. Successful idle
+        // contacts retain their polling cadence even on a fresh announcement.
+        if !self.active.contains(key)
+            && self
+                .started
+                .get(key)
+                .is_some_and(|attempt| attempt.failures > 0)
+        {
+            self.started.remove(key);
+        }
+    }
+
+    fn forget_inactive_failures(&mut self) {
+        let active = &self.active;
+        self.started
+            .retain(|key, attempt| active.contains(key) || attempt.failures == 0);
+    }
+
     fn begin_relay(
         &mut self,
         key: &RelayContactKey,
@@ -1321,6 +1369,8 @@ impl Node {
                 *current = snapshot;
                 routes = current_routes;
                 self.network_reloads.fetch_add(1, Ordering::AcqRel);
+                drop(current);
+                self.contacts.lock().unwrap().forget_inactive_failures();
                 self.wake_sync();
             }
         }
@@ -1624,7 +1674,7 @@ impl Node {
                 .filter(|(id, _, _)| id == candidate.id)
                 .count()
                 >= self.max_parallel_peers
-            || !contacts.active.insert(key.clone())
+            || !contacts.begin_direct(&key, candidate.peer)
         {
             return;
         }
@@ -1658,7 +1708,15 @@ impl Node {
             {
                 let mut contacts = node.contacts.lock().unwrap();
                 contacts.active.remove(&key);
-                if let Some(attempt) = contacts.started.get_mut(&key) {
+                let owner = peer.map(|peer| (key.0.clone(), peer));
+                contacts.release_direct(&key, owner.as_ref());
+                if node.network_reloads.load(Ordering::Acquire) != revision.2
+                    && !matches!(&result, Ok(Some(_)))
+                {
+                    // A dial from the previous network must not install a
+                    // stale failure backoff after a network reload.
+                    contacts.started.remove(&key);
+                } else if let Some(attempt) = contacts.started.get_mut(&key) {
                     if unchanged && matches!(&result, Ok(Some(true))) {
                         attempt.finish_idle(Instant::now(), revision);
                     } else {
@@ -1696,6 +1754,12 @@ impl Node {
             }
             node.log(result.map(|_| ()));
         });
+    }
+
+    fn fresh_direct_observation(&self, share: &str, address: SocketAddr, utp_only: bool) {
+        let key = (share.to_owned(), KnownHost::from(address).id(), utp_only);
+        self.contacts.lock().unwrap().forget_failed_route(&key);
+        self.wake_sync();
     }
 
     fn contact_revision(&self, folder: &Folder) -> ContactRevision {
@@ -1818,6 +1882,9 @@ impl Node {
         }
         if let Some(peer) = &peer_route {
             let mut contacts = self.contacts.lock().unwrap();
+            // No more direct dials this attempt. Relay fallback must not
+            // prevent a different advertised route from trying a direct upgrade.
+            contacts.release_direct(&route, Some(peer));
             if contacts.preferred_direct.get(peer) == Some(&route) {
                 contacts.preferred_direct.remove(peer);
             }
@@ -4037,6 +4104,61 @@ mod management_io_tests {
         node.connect(queued, folder, None, false, None, false, false)?;
         assert!(accept.join().expect("control listener thread"));
         Ok(())
+    }
+
+    #[test]
+    fn known_direct_attempts_are_single_flight_and_relay_releases_only_its_lease() {
+        let mut contacts = Contacts::default();
+        let peer = [1; 20];
+        let owner = ("share".to_owned(), peer);
+        let primary = ("share".to_owned(), "primary".to_owned(), false);
+        let alternate = ("share".to_owned(), "alternate".to_owned(), true);
+        let independent = ("share".to_owned(), "other".to_owned(), false);
+        let third = ("share".to_owned(), "third".to_owned(), false);
+        let anonymous = ("share".to_owned(), "anonymous".to_owned(), false);
+        assert!(contacts.begin_direct(&primary, Some(peer)));
+        assert!(!contacts.begin_direct(&alternate, Some(peer)));
+        assert!(contacts.begin_direct(&independent, Some([2; 20])));
+        assert!(contacts.begin_direct(&anonymous, None));
+        assert!(!contacts.begin_direct(&anonymous, None));
+
+        // Primary switched to relay before its worker finished.
+        contacts.release_direct(&primary, Some(&owner));
+        assert!(contacts.begin_direct(&alternate, Some(peer)));
+        contacts.release_direct(&primary, Some(&owner));
+        assert!(!contacts.begin_direct(&third, Some(peer)));
+        contacts.release_direct(&alternate, Some(&owner));
+        contacts.active.remove(&primary);
+        assert!(contacts.begin_direct(&third, Some(peer)));
+    }
+
+    #[test]
+    fn rediscovery_and_network_change_forget_only_inactive_failed_routes() {
+        let now = Instant::now();
+        let mut contacts = Contacts::default();
+        let failed = ("share".to_owned(), "failed".to_owned(), false);
+        let active = ("share".to_owned(), "active".to_owned(), false);
+        let successful = ("share".to_owned(), "success".to_owned(), false);
+        for key in [&failed, &active, &successful] {
+            let mut attempt = ContactAttempt::new(now);
+            attempt.finish(now, *key == successful);
+            contacts.started.insert(key.clone(), attempt);
+        }
+        contacts.active.insert(active.clone());
+        contacts.forget_failed_route(&active);
+        contacts.forget_failed_route(&successful);
+        assert!(contacts.started.contains_key(&active));
+        assert!(contacts.started.contains_key(&successful));
+        contacts.forget_failed_route(&failed);
+        assert!(!contacts.started.contains_key(&failed));
+
+        let mut attempt = ContactAttempt::new(now);
+        attempt.finish(now, false);
+        contacts.started.insert(failed.clone(), attempt);
+        contacts.forget_inactive_failures();
+        assert!(!contacts.started.contains_key(&failed));
+        assert!(contacts.started.contains_key(&active));
+        assert!(contacts.started.contains_key(&successful));
     }
 
     #[test]

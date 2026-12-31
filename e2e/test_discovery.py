@@ -237,6 +237,130 @@ class DiscoveryTests(DaemonTestCase):
             and counts["alternate"] > 0 and bool(alternate_bytes)
         ))
 
+    @requires_version("v2", feature="discovery")
+    def test_tracker_refresh_preserves_retry_and_serializes_unverified_routes(self):
+        # Every advertised route belongs to one real selected peer; only the
+        # target receives these addresses. A rejected TCP connection supplies
+        # real retry evidence and the forwarding gates make simultaneous
+        # unauthenticated attempts observable, without judging the peer.
+        key = exchange({"operation": "generate"})
+        share = bytes.fromhex(key["share"])
+        registered = Event()
+        advertise_new = Event()
+        release = Event()
+        lock = Lock()
+        registrations = {}
+        target_id = None
+        failed_times = []
+        alternative_times = []
+        replies = 0
+
+        def compact(port):
+            return socket.inet_aton(LOOPBACK) + struct.pack("!H", port)
+
+        class Tracker(socketserver.StreamRequestHandler):
+            def handle(self):
+                nonlocal replies
+                self.request.settimeout(5)
+                try:
+                    while header := self.rfile.read(4):
+                        size = struct.unpack("!I", header)[0]
+                        if size == 0:
+                            continue
+                        if size > 8192:
+                            return
+                        request = decode(self.rfile.read(size))
+                        if request.get(b"m") != b"get_peers":
+                            return
+                        peers = []
+                        if request.get(b"share") == share:
+                            pid = request[b"peer"]
+                            with lock:
+                                if target_id is None:
+                                    registrations["source"] = pid
+                                    registered.set()
+                                elif pid == target_id and pid != registrations.get("source"):
+                                    item = {b"p": registrations["source"], b"a": compact(failed_port)}
+                                    if advertise_new.is_set():
+                                        item[b"la_list"] = encode([compact(port) for port in alternate_ports])
+                                    peers = [item]
+                                    replies += 1
+                        reply = encode({b"m": b"peers", b"share": request[b"share"], b"peers": peers})
+                        self.wfile.write(struct.pack("!I", len(reply)) + reply)
+                except (OSError, EOFError):
+                    return
+
+        server = socketserver.ThreadingTCPServer((LOOPBACK, 0), Tracker)
+        server.daemon_threads = True
+        tracker = self.serve_fixture(server)
+        config = {"enable_dht": False, "lan_discovery": False, "enable_utp": False,
+                  "folder_config": {"trackers": [{"addr": f"{LOOPBACK}:{tracker}"}]},
+                  "tunnel_protocols": ["tcp"]}
+        prefs = {"searchlan": False, "searchdht": False, "usetracker": True, "relay": False}
+        source = self.start_node("retry-source", command=self.peer_command, **config)
+        source.control("share_join", path=str(source.share), secret=key["write_key"], **prefs)
+
+        # Count a genuine connection accepted and immediately closed.
+        failed, _ = count_downstream_from(source.peer_port)
+
+        def reject(request, address):
+            with lock:
+                failed_times.append(time.monotonic())
+            return False
+
+        failed.verify_request = reject
+        failed_port = self.serve_fixture(failed)
+        alternate_ports = []
+        for _ in range(2):
+            alternate, _ = count_downstream_from(source.peer_port, release=release)
+
+            def gate(request, address):
+                with lock:
+                    alternative_times.append(time.monotonic())
+                return True
+
+            alternate.verify_request = gate
+            alternate_ports.append(self.serve_fixture(alternate))
+        self.addCleanup(release.set)
+        wait_for("source registered on isolated Tracker", 10, registered.is_set)
+        target = self.start_node("retry-target", tracker_protocols=["tcp"], tracker_refresh_interval=0.5,
+                                 folder_rescan_interval=0.5, max_parallel_peers=4, **config)
+        tested_peer_id = bytes.fromhex(target.http("GET", "client")["peerid"])
+        with lock:
+            target_id = tested_peer_id
+        folder = target.http("POST", "folders", {
+            "secret": key["read_key"], "path": str(target.share), **prefs,
+        })
+        self.assertEqual(target.http("GET", f"folders/{folder['id']}/knownhosts")["knownhosts"], [])
+        payload = b"retry recovery via newly advertised route"
+        (source.share / "retry.txt").write_bytes(payload)
+        wait_for("two failed connections and repeated Tracker replies", 12,
+                 lambda: len(failed_times) >= 2 and replies >= 3)
+        with lock:
+            self.assertGreaterEqual(failed_times[1] - failed_times[0], 1.8,
+                                    "unchanged advertisements canceled initial backoff")
+
+        # The second failure requires a four-second backoff. Keep the Tracker
+        # replying during the observation window; retry state must stay intact.
+        observe_for("unchanged advertisements cannot reset retry backoff", 1.4,
+                    lambda: self.assertEqual(len(failed_times), 2))
+
+        # Newly advertised alternatives must be considered immediately even
+        # while that failed endpoint is cooling down. Hold traffic before
+        # authentication, so suppression cannot merely be an already verified
+        # direct session. There should be one, not two, outbound candidate dials.
+        advertise_new.set()
+        wait_for("first new candidate dial", 8, lambda: bool(alternative_times))
+        observe_for("one unauthenticated candidate for the same peer", 1.2,
+                    lambda: self.assertEqual(len(alternative_times), 1))
+        release.set()
+        wait_for("delivery over freshly discovered candidate", 15, lambda: (
+            (target.share / "retry.txt").is_file()
+            and (target.share / "retry.txt").read_bytes() == payload
+            and target.http("GET", "client/session")["completed_outbound_tunnels"] >= 1
+        ))
+        print("Retry backoff maintained; one outstanding direct dial before authentication", flush=True)
+
     @requires_version("rustle", feature="discovery")
     def test_dht_rechecks_cached_candidates_after_tracker_observation(self):
         with socket.socket() as mapped:

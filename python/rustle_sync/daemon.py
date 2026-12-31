@@ -828,6 +828,7 @@ class Node:
             now = time.monotonic()
         for folder in matching:
             should_rescan = False
+            reset_hosts = []
             with self.lock:
                 peers = self._dht_candidates(folder.config.id, now)
                 self.dht_peers[folder.config.id] = peers
@@ -840,9 +841,12 @@ class Node:
                     prev = peers.get(addr, 0.0)
                     if len(peers) < 256 or addr in peers:
                         peers[addr] = now
-                        if prev == 0.0 or now - prev >= 30:
+                        if prev == 0.0:
+                            reset_hosts.extend((addr, f"utp:{addr}"))
                             should_rescan = True
-            if self._reset_host_backoff(folder, filtered):
+            # Repeated get_peers replies for the same live observation must
+            # not cancel the connection failure backoff.
+            if self._reset_host_backoff(folder, reset_hosts):
                 should_rescan = True
             if self.utp is not None and "utp" in self.tunnel_protocols and "tcp" not in self.tunnel_protocols:
                 for addr in filtered:
@@ -1153,19 +1157,25 @@ class Node:
                         "direct_ok_at": 0.0,
                     }
                     reset_hosts.extend(hosts)
-                    reset_hosts.extend(f"utp:{u}" for u in utp_hosts)
+                    reset_hosts.extend(f"utp:{u}" for u in (*hosts, *utp_hosts))
                     punch_targets.extend(utp_hosts)
                     should_rescan = True
                 else:
-                    merged = tuple(dict.fromkeys((*hosts, *existing["hosts"])))
-                    merged_utp = tuple(dict.fromkeys((*utp_hosts, *existing.get("utp_hosts", ()))))
-                    if merged != existing["hosts"] or merged_utp != existing.get("utp_hosts", ()):
+                    old_hosts = existing["hosts"]
+                    old_utp = existing.get("utp_hosts", ())
+                    merged = tuple(dict.fromkeys((*hosts, *old_hosts)))
+                    merged_utp = tuple(dict.fromkeys((*utp_hosts, *old_utp)))
+                    new_hosts = set(hosts) - set(old_hosts)
+                    new_utp = (set(hosts) | set(utp_hosts)) - (set(old_hosts) | set(old_utp))
+                    if new_hosts or new_utp:
                         should_rescan = True
                     existing["hosts"] = merged
                     existing["utp_hosts"] = merged_utp
                     existing["seen"] = now
-                    reset_hosts.extend(hosts)
-                    reset_hosts.extend(f"utp:{u}" for u in utp_hosts)
+                    # Liveness refreshes and ordering changes are not new
+                    # reachability evidence. Only new routes reset retry state.
+                    reset_hosts.extend(new_hosts)
+                    reset_hosts.extend(f"utp:{u}" for u in new_utp)
                     punch_targets.extend(utp_hosts)
         if punch_targets and self.utp is not None and "utp" in self.tunnel_protocols:
             for target in dict.fromkeys(punch_targets):
@@ -1251,7 +1261,8 @@ class Node:
             with self.lock:
                 peers = self.discoveries.setdefault(folder.config.id, {})
                 now = time.monotonic()
-                previous = peers.get(address, 0)
+                previous = peers.get(address)
+                previous_id = self.discovery_peer_ids.get(folder.config.id, {}).get(address)
                 self.discoveries[folder.config.id] = {key: seen for key, seen in peers.items() if now - seen < 30}
                 if len(self.discoveries[folder.config.id]) < 128 or address in peers:
                     self.discoveries[folder.config.id][address] = now
@@ -1262,8 +1273,13 @@ class Node:
                 }
                 if address in current and peer_id is not None:
                     self.discovery_peer_ids[folder.config.id][address] = peer_id
-            cleared = self._reset_host_backoff(folder, (address,))
-            if now - previous >= 30 or cleared:
+                # Only a newly observed/reappearing address or changed known
+                # identity is grounds to reset retry history. Keep a live route's
+                # failure backoff despite repeated LAN broadcasts.
+                fresh = address in current and (previous is None or now - previous >= 30
+                                                 or (peer_id is not None and peer_id != previous_id))
+            if fresh:
+                self._reset_host_backoff(folder, (address, f"utp:{address}"))
                 self.rescan(folder.config.id)
 
     def folder_peer_statuses(self, folder):
