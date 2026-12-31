@@ -19,6 +19,7 @@ mod management_http;
 mod peer;
 mod rate;
 mod relay;
+mod socket_wait;
 mod tracker;
 mod transfer;
 mod udp_limits;

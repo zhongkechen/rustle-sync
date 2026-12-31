@@ -1106,13 +1106,13 @@ impl Node {
     }
 
     fn accept_standard_tls(self: &Arc<Self>, socket: TcpStream) -> Result<()> {
+        use crate::socket_wait::{self, Interest};
         use data_encoding::BASE32_NOPAD;
         use openssl::dh::Dh;
         use openssl::ssl::{
             ErrorCode, Ssl, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
             SslStream, SslVersion,
         };
-        use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -1164,23 +1164,18 @@ impl Node {
             );
             let flags = match tls.accept() {
                 Ok(()) => break,
-                Err(error) if error.code() == ErrorCode::WANT_READ => PollFlags::IN,
-                Err(error) if error.code() == ErrorCode::WANT_WRITE => PollFlags::OUT,
+                Err(error) if error.code() == ErrorCode::WANT_READ => Interest::Read,
+                Err(error) if error.code() == ErrorCode::WANT_WRITE => Interest::Write,
                 Err(error) => {
                     return Err(anyhow::anyhow!(
                         "standard TLS-PSK authentication failed: {error}"
                     ))
                 }
             };
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(1));
-            let timeout = Timespec::try_from(remaining)?;
-            let mut fds = [PollFd::new(tls.get_ref(), flags)];
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            }
+            socket_wait::wait_tcp_until(tls.get_ref(), flags, deadline, || {
+                self.stopping.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire)
+            })
+            .context("standard TLS-PSK handshake interrupted")?;
         }
         tls.get_ref().set_nonblocking(false)?;
         let folder = selected

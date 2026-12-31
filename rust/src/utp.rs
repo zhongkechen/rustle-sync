@@ -591,12 +591,8 @@ impl Connection {
             if !self.local_fin && used >= self.cwnd.min(self.window) {
                 // A peeking read detects EOF even when the data window is closed,
                 // without discarding application bytes still queued for delivery.
-                if rustix::net::recv(
-                    &self.bridge,
-                    &mut [0][..],
-                    rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
-                )
-                .is_ok_and(|(_, n)| n == 0)
+                if crate::socket_wait::nonblocking_bridge_state(&self.bridge)?
+                    == crate::socket_wait::ReadState::Eof
                 {
                     let next = self.next;
                     self.transmit(socket, address, FIN, next, &[])?;

@@ -46,6 +46,7 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 socket2 = { version = "0.6.7", features = ["all"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
 
 # The debug E2E publisher verifies every signed manifest page. Optimize the
 # existing curve dependency so the same checks fit the bounded bulk case.
