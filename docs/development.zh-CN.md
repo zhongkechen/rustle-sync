@@ -140,6 +140,25 @@ cargo test --locked --manifest-path rust/platform-tests/bridge/Cargo.toml --targ
 
 管理文件列表使用原始字节路径标识文件并合并分片进度。JSON 的 `name` 和 `path` 字段中，每个无效 UTF-8 字节表示为 `\xNN`（小写十六进制）；有效 UTF-8 字符不变。索引文件名不允许反斜杠，因此这些显示名称互不冲突。文件 ID 仍根据原始字节路径计算哈希。该显示编码不改变网络路径。两种守护进程都按 ADR 0001，将选择和排除路径的完整本地相对路径字节持久化为 v1 目录配置中的小写十六进制，独立于显示名称。必需的凭据类型字段 `format` 区分新记录和仍以普通文件系统字符串存放路径的预发布记录。守护进程在验证现有注册后升级无格式字段的列表，不猜测文件名是否为十六进制。旧版 Python 存储卷中若含用代理转义表示的无效 UTF-8 选中路径，需先用新版 Python 启动并停止，再切换至 Rust，因为旧 JSON 可能含孤立代理码位。不要用旧开发版打开已升级的卷。回归测试覆盖原始字节和有效 Unicode 文件名同时存在时的选择下载、本地驱逐、准确持久化字节路径及重启。 真实对端测试覆盖有效 UTF-8 Unicode 文件名及看似十六进制的字面文件名；[Resilio 文件名编码说明](https://help.resilio.com/hc/en-us/articles/205450355-My-files-don-t-sync) 要求 UTF-8。独立的 Python 守护进程子进程夹具覆盖全部原始字节路径的目标端选择、驱逐、重启及由目标端发布精确字节的反向传输。协议夹具与真实对端互操作结果分开报告。
 
+**Windows 文件名策略基础（仅开发）。**
+
+[#111](https://github.com/zhongkechen/rustle-sync/issues/111) 的普通文件命名空间策略只接受
+可以在常规 Win32 路径中无损表示的 UTF-8 字节组件，不重写 Unicode 拼写。策略拒绝设备名
+（包括带扩展名的 DOS 设备名以及 COM/LPT 的上标数字）、备用数据流冒号、非法标点和控制字符、
+末尾空格或点，以及超过保守 NTFS 上限 255 个 UTF-16 代码单元（或显式指定的更小卷限制）的组件。
+该策略不将 Windows 限制施加到 Linux 或 macOS，也不更改协议名称或 Unicode 规范化规则。
+内部元数据的别名仍由目录实测的名称等价规则保护。Rust 和 Python 共同使用
+[`windows-names.json`](../resources/test-vectors/windows-names.json) 中的有效及无效协议字节向量。
+
+当 daemon 的卷行为选择 Windows 命名策略时，不可表示的普通文件会在路径 I/O 之前被隔离：
+保留原始字节和签名记录，允许更新为更新的已签名版本，远端已签名删除仅清除冲突而不删除本地别名。
+扫描不能因该不兼容名称推断删除；重启后从索引重建警告。测试在临时宿主文件系统目录中验证策略，
+不是 Windows 文件系统行为测试。Windows 原生支持仍需要基于文件句柄的目录遍历、卷和长度查询、
+每目录大小写敏感性查询、短名称与重解析点别名检查（#112），命名数据流的独立安全命名空间（#114），
+以及直接 CLI、迁移和离线解密的同等检查。不能以这些策略测试证明支持 NTFS 或 Windows peer。
+参见 Microsoft 的 [Win32 命名规则](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
+和 [路径长度限制](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation)。
+
 标准共享的 REST 注册和偏好更新使用相同的偏好解析规则：开关使用 JSON 布尔值，`transferpriority` 使用 0 到 4 的整数。发现相关的规范字段 `searchlan`、`searchdht`、`usetracker` 和 `relay` 优先于别名 `search_lan`、`use_dht`、`use_tracker` 和 `use_relay_server`。初始暂停的共享在恢复前不得扫描或同步。管理回归用例验证无效注册、偏好优先级、重启后的持久化，以及恢复后才收到完整文件。
 
 签名清单回归由同一测试入口运行，使用 `--case test_large_signed_manifest_pages` 单独选中。即使接收端是 Rust，也请在安装了 `./python` 的 Python 环境中运行，以启动发送端测试夹具。夹具仅调整发送端的每页条目数（256、512 或 513），并在 JSON 报告和 CI Summary 中明确标注。只选中该用例时，不启动或初始化指定的对端。其结果只验证被测接收端处理分页边界的行为，不证明与指定对端互通；`test_large_standard_share_index_from_peer` 则使用指定的对端。单条网络记录仍受 16 MiB 限制，两种接收端还将一次清单拉取限制为 256 MiB 的规范编码元数据和 2,097,152 条记录。该总量上限可能使极大的索引暂缓同步，但不限制文件内容的大小。
