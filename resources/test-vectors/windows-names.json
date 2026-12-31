@@ -1,0 +1,291 @@
+{
+  "components": [
+    {
+      "label": "ordinary",
+      "hex": "726561646d652e747874",
+      "reason": null
+    },
+    {
+      "label": "case variant",
+      "hex": "524541444d452e747874",
+      "reason": null
+    },
+    {
+      "label": "NFC",
+      "hex": "636166c3a9",
+      "reason": null
+    },
+    {
+      "label": "NFD",
+      "hex": "63616665cc81",
+      "reason": null
+    },
+    {
+      "label": "non-BMP",
+      "hex": "e69687e5ad97f09f98802e747874",
+      "reason": null
+    },
+    {
+      "label": "multiple dots",
+      "hex": "612e2e62",
+      "reason": null
+    },
+    {
+      "label": "leading dot",
+      "hex": "2e68696464656e",
+      "reason": null
+    },
+    {
+      "label": "leading space",
+      "hex": "2066696c65",
+      "reason": null
+    },
+    {
+      "label": "internal exact alias",
+      "hex": "2e73796e63",
+      "reason": null
+    },
+    {
+      "label": "internal case variant",
+      "hex": "2e53594e43",
+      "reason": null
+    },
+    {
+      "label": "empty",
+      "hex": "",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "dot",
+      "hex": "2e",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "parent",
+      "hex": "2e2e",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "non-UTF8",
+      "hex": "66696c656e616d65ff",
+      "reason": "non-UTF-8 component"
+    },
+    {
+      "label": "UTF8 surrogate",
+      "hex": "eda080",
+      "reason": "non-UTF-8 component"
+    },
+    {
+      "label": "slash",
+      "hex": "612f62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "backslash",
+      "hex": "615c62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "colon stream",
+      "hex": "613a73747265616d",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "NUL byte",
+      "hex": "610062",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "control",
+      "hex": "611f62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "question",
+      "hex": "613f62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "asterisk",
+      "hex": "612a62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "pipe",
+      "hex": "617c62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "quote",
+      "hex": "612262",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "less-than",
+      "hex": "613c62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "greater-than",
+      "hex": "613e62",
+      "reason": "invalid Windows filename character or component"
+    },
+    {
+      "label": "trailing dot",
+      "hex": "6e616d652e",
+      "reason": "trailing space or dot"
+    },
+    {
+      "label": "trailing space",
+      "hex": "6e616d6520",
+      "reason": "trailing space or dot"
+    },
+    {
+      "label": "internal trailing dot",
+      "hex": "2e73796e632e",
+      "reason": "trailing space or dot"
+    },
+    {
+      "label": "internal trailing space",
+      "hex": "2e53594e4320",
+      "reason": "trailing space or dot"
+    },
+    {
+      "label": "device CON",
+      "hex": "434f4e",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device PRN",
+      "hex": "70726e2e747874",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device AUX",
+      "hex": "4175582e6c6f67",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device NUL",
+      "hex": "4e554c2e7461722e677a",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device with space before extension",
+      "hex": "6e756c202e747874",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device COM1",
+      "hex": "636f6d31",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device LPT9",
+      "hex": "4c7054392e657874",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device COM superscript",
+      "hex": "636f6dc2b92e747874",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device LPT superscript",
+      "hex": "4c5054c2b2",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device third superscript",
+      "hex": "636f6dc2b32e666f6f",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device console input",
+      "hex": "434f4e494e24",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device console output",
+      "hex": "636f6e6f7574242e747874",
+      "reason": "reserved Windows device name"
+    },
+    {
+      "label": "device-looking prefix",
+      "hex": "434f4e534f4c452e747874",
+      "reason": null
+    },
+    {
+      "label": "device-looking serial",
+      "hex": "434f4d31302e747874",
+      "reason": null
+    },
+    {
+      "label": "device-looking auxiliary",
+      "hex": "415558494c49415259",
+      "reason": null
+    },
+    {
+      "label": "255 UTF16 units",
+      "hex": "f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f988078",
+      "reason": null
+    },
+    {
+      "label": "256 UTF16 units",
+      "hex": "f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880f09f9880",
+      "reason": "component exceeds destination UTF-16 name limit"
+    },
+    {
+      "label": "255 BMP non-ASCII",
+      "hex": "e7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958c",
+      "reason": null
+    },
+    {
+      "label": "256 BMP non-ASCII",
+      "hex": "e7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958ce7958c",
+      "reason": "component exceeds destination UTF-16 name limit"
+    }
+  ],
+  "aliases": [
+    {
+      "hex": "2e73796e63",
+      "insensitive": false,
+      "reserved": true
+    },
+    {
+      "hex": "2e53594e43",
+      "insensitive": false,
+      "reserved": false
+    },
+    {
+      "hex": "2e53594e43",
+      "insensitive": true,
+      "reserved": true
+    },
+    {
+      "hex": "2e53796e6341726368697665",
+      "insensitive": false,
+      "reserved": true
+    },
+    {
+      "hex": "2e53594e4341524348495645",
+      "insensitive": true,
+      "reserved": true
+    },
+    {
+      "hex": "6f7264696e6172792e627473",
+      "insensitive": false,
+      "reserved": true
+    },
+    {
+      "hex": "6f7264696e6172792e425453",
+      "insensitive": true,
+      "reserved": true
+    },
+    {
+      "hex": "524541444d45",
+      "insensitive": true,
+      "reserved": false
+    }
+  ]
+}

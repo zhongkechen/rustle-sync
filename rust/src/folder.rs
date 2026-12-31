@@ -14,7 +14,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use rustix::fs::{self as unix, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -913,6 +913,33 @@ impl Folder {
         volume
     }
 
+    /// The Windows port will select this policy when its native filesystem
+    /// operations are ready. Tests can explicitly select it on a Unix volume.
+    fn windows_names_enabled(&self) -> bool {
+        cfg!(windows)
+            || (cfg!(test)
+                && self
+                    .volume_override
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|v| v.windows_names))
+    }
+
+    fn restore_windows_name_conflicts(&self, index: &Index, volume: VolumeBehavior) -> Result<()> {
+        if volume.windows_names {
+            for record in index.entries.values() {
+                let logical = self.key.logical(record.entry.field("main")?)?;
+                if logical.num("state")? == 1 && logical.num("type")? != 5 {
+                    let path = read_path(logical.field("path")?)?;
+                    if let Some(message) = volume.unrepresentable_message(&path) {
+                        self.remember_conflict(path, message);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn name_conflict_message(&self) -> Option<String> {
         self.name_conflicts.lock().unwrap().values().next().cloned()
     }
@@ -1304,6 +1331,9 @@ impl Folder {
             } else {
                 None
             };
+            if self.windows_names_enabled() {
+                self.restore_windows_name_conflicts(&index, self.volume())?;
+            }
             if self.key.kind == b'F' {
                 // Recover warnings from the signed index even when the
                 // writer is unavailable after restart.
@@ -1368,6 +1398,7 @@ impl Folder {
             live_paths: Vec::new(),
         };
         scan.volume = self.volume();
+        self.restore_windows_name_conflicts(&index, scan.volume)?;
         scan.live_paths = index
             .entries
             .values()
@@ -1394,6 +1425,12 @@ impl Folder {
             let path = read_path(logical.field("path")?)?;
             let is_attribute = logical.num("type")? == 5;
             if rules.excludes(&path)
+                || scan.volume.windows_names
+                    && scan.volume.unrepresentable_path(if is_attribute {
+                        &path[..path.len() - 1]
+                    } else {
+                        &path
+                    })
                 || logical.num("state")? != 1
                 || self.name_conflicts.lock().unwrap().contains_key(wire)
                 || self.name_conflicts.lock().unwrap().contains_key(&path)
@@ -1836,6 +1873,11 @@ impl Folder {
         path: &'a RelativePath,
         create: bool,
     ) -> Result<(OpenDirectory, &'a [u8])> {
+        if self.windows_names_enabled() {
+            if let Some(message) = self.volume().unrepresentable_message(path) {
+                bail!("{message}");
+            }
+        }
         let mut root = OpenDirectory::root(&self.root)?;
         let (name, parents) = path.split_last().context("missing file path")?;
         for part in parents {
@@ -1904,7 +1946,8 @@ impl Folder {
         } else {
             None
         };
-        let unrepresentable = length_error.is_some() || volume.unrepresentable_path(&disk_path);
+        let name_error = length_error.or_else(|| volume.unrepresentable_message(&disk_path));
+        let unrepresentable = name_error.is_some();
         if !self.running()
             || !self.visible_on_volume(&disk_path)
             || logical.num("type")? == 5
@@ -1950,9 +1993,11 @@ impl Folder {
             }
         }
         if unrepresentable {
-            let conflict = (logical.num("state")? == 1).then(|| {
-                length_error.unwrap_or_else(|| volume::unrepresentable_message(&disk_path))
-            });
+            let conflict = if logical.num("state")? == 1 {
+                name_error
+            } else {
+                None
+            };
             return Ok(Some(ApplyPlan {
                 wire_path,
                 disk_path,
@@ -2123,7 +2168,9 @@ impl Folder {
                 .logical(record.entry.field("main")?)?
                 .field("path")?,
         )?;
-        if self.key.kind == b'F' && self.volume().encrypted_name_error(&disk).is_some() {
+        if self.windows_names_enabled() && self.volume().unrepresentable_path(&disk)
+            || self.key.kind == b'F' && self.volume().encrypted_name_error(&disk).is_some()
+        {
             return Ok(false);
         }
         let (parent, name) = self.parent(&disk, false)?;
@@ -3122,7 +3169,9 @@ impl Scan<'_> {
                 continue;
             }
             prefix.push(name.clone());
-            if !self.rules.excludes(prefix) {
+            if !self.rules.excludes(prefix)
+                && !(self.volume.windows_names && self.volume.unrepresentable_path(prefix))
+            {
                 self.observe(dir, prefix, &name)?;
             }
             prefix.pop();
@@ -4468,6 +4517,7 @@ mod volume_name_tests {
             unicode_normalizing: false,
             utf8_only: false,
             name_max: None,
+            windows_names: false,
         };
         let key = ShareKey::generate(Some(2), None)?;
         let key_text = key.text.clone();
@@ -4532,6 +4582,7 @@ mod volume_name_tests {
             unicode_normalizing: false,
             utf8_only: false,
             name_max: None,
+            windows_names: false,
         });
         fs::write(root.join("README.md"), b"destination")?;
         folder.scan()?;
@@ -4565,6 +4616,7 @@ mod volume_name_tests {
             unicode_normalizing: true,
             utf8_only: false,
             name_max: None,
+            windows_names: false,
         });
         let local: String = "café.txt".nfc().collect();
         let remote: String = "café.txt".nfd().collect();
@@ -4600,6 +4652,7 @@ mod volume_name_tests {
             unicode_normalizing: false,
             utf8_only: false,
             name_max: None,
+            windows_names: false,
         });
         fs::create_dir(root.join(".sync"))?;
         fs::write(root.join(".sync").join("ID"), b"keep-metadata")?;
@@ -4719,6 +4772,92 @@ mod volume_name_tests {
     }
 
     #[test]
+    fn windows_name_policy_preserves_signed_history_and_local_file() -> Result<()> {
+        // A real directory with the Windows policy selected tests index safety,
+        // not the underlying Win32/NTFS filesystem semantics.
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("share");
+        fs::create_dir(&root)?;
+        let storage = temp.path().join("index");
+        let rw = ShareKey::generate(Some(2), None)?;
+        let volume = VolumeBehavior {
+            windows_names: true,
+            ..VolumeBehavior::default()
+        };
+        let open = || -> Result<Folder> {
+            Ok(Folder::new(
+                root.clone(),
+                ShareKey::parse(&rw.text)?,
+                storage.clone(),
+                [2; 20],
+                false,
+                Preferences::default(),
+            )?
+            .with_volume_behavior(volume))
+        };
+        let folder = open()?;
+        fs::write(root.join("document"), b"local")?;
+        folder.scan()?;
+        let bad_bytes = b"document.";
+        let bad_path = vec![bad_bytes.to_vec()];
+        let bad = signed_file(&rw, &[bad_bytes], 12, 1)?;
+        assert!(folder.begin(&bad)?.is_none());
+        assert!(folder
+            .name_conflict_message()
+            .unwrap()
+            .contains("trailing space or dot"));
+        assert!(!root.join(OsStr::from_bytes(bad_bytes)).exists());
+        assert_eq!(fs::read(root.join("document"))?, b"local");
+
+        let mut new_main = bad.field("main")?.clone();
+        new_main.put("time", int(201));
+        new_main.put("otime", int(2));
+        let updated = rw.sign(new_main.clone())?;
+        assert!(folder.begin(&updated)?.is_none());
+        assert_eq!(
+            folder.index.lock().unwrap().entries[&bad_path]
+                .entry
+                .data("sig")?,
+            updated.data("sig")?
+        );
+        let sibling = signed_file(&rw, &[b"sibling.txt"], 0, 0)?;
+        folder.apply_without_data(&sibling)?;
+        folder.scan()?;
+        drop(folder);
+
+        let restarted = open()?;
+        restarted.scan()?;
+        assert!(restarted
+            .name_conflict_message()
+            .unwrap()
+            .contains("trailing space or dot"));
+        assert!(!restarted.materialized(&bad_path, updated.data("sig")?)?);
+        {
+            let index = restarted.index.lock().unwrap();
+            let retained = &index.entries[&bad_path].entry;
+            assert_eq!(retained.data("sig")?, updated.data("sig")?);
+            assert_eq!(read_path(retained.field("main")?.field("path")?)?, bad_path);
+            assert_eq!(retained.field("main")?.num("state")?, 1);
+        }
+        new_main.put("state", int(2));
+        new_main.put("size", int(0));
+        new_main.put("time", int(202));
+        new_main.put("otime", int(3));
+        let deleted = rw.sign(new_main)?;
+        restarted.apply_without_data(&deleted)?;
+        assert!(restarted.name_conflict_message().is_none());
+        assert_eq!(
+            restarted.index.lock().unwrap().entries[&bad_path]
+                .entry
+                .data("sig")?,
+            deleted.data("sig")?
+        );
+        assert_eq!(fs::read(root.join("document"))?, b"local");
+        assert!(root.join("sibling.txt").is_file());
+        Ok(())
+    }
+
+    #[test]
     fn unrepresentable_non_utf8_path_is_isolated_on_utf8_only_volume() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("share");
@@ -4730,6 +4869,7 @@ mod volume_name_tests {
             unicode_normalizing: false,
             utf8_only: true,
             name_max: None,
+            windows_names: false,
         };
         let folder = Folder::new(
             root.clone(),
@@ -4833,6 +4973,7 @@ mod volume_name_tests {
             unicode_normalizing: false,
             utf8_only: false,
             name_max: None,
+            windows_names: false,
         });
         fs::write(root.join("foo.txt"), b"rename-payload")?;
         folder.scan()?;

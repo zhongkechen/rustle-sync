@@ -30,6 +30,8 @@ mod hub_io;
 mod lan;
 #[cfg(unix)]
 mod links;
+#[cfg(any(unix, all(windows, test)))]
+mod local_clock;
 #[cfg(unix)]
 mod management_http;
 #[cfg(unix)]
@@ -38,6 +40,7 @@ mod peer;
 mod rate;
 #[cfg(unix)]
 mod relay;
+mod storage_lock;
 mod tcp_listener;
 #[cfg(unix)]
 mod tracker;
@@ -48,6 +51,9 @@ mod udp_limits;
 mod udp_listener;
 #[cfg(unix)]
 mod utp;
+#[cfg(windows)]
+#[allow(dead_code)] // Foundation; integrate when the Windows filesystem port is ready.
+mod windows_identity;
 #[cfg(unix)]
 mod wire;
 

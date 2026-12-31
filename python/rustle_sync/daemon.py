@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import signal
 import socket
 import socketserver
 from threading import BoundedSemaphore, Event, RLock, Thread
@@ -60,12 +59,13 @@ from .master import (
 )
 from .nat import DEFAULT_LEASE_DURATION, NATPMP_PORT, PortMapper, SSDP_MULTICAST
 from .peer import accept_peer, sync_peer, sync_peer_connection
+from .shutdown import install_handlers, wait_for_stop
 from .protocol import (
     DEFAULT_COMPRESS_DELAY_SIZE, DEFAULT_COMPRESS_DELAY_TIME,
     LocalPeerError, SocketWire, StandardKey,
 )
 from .relay import RelayPool
-from .schedule import rate, schedule_rules
+from .schedule import current_rule, rate, schedule_rules
 from .share_links import encode_folder_link, normalize_link_url
 from .store import FolderConfig, FileRecord, Store
 from .socket_binding import bind_tcp_server, bind_peer_udp, dht_uses_peer_socket
@@ -3332,12 +3332,9 @@ class Node:
 
     def _refresh_transfer_policy(self):
         download, upload = self.rates["dlrate"], self.rates["ulrate"]
-        if self.schedule_enabled and self.rules:
-            now = localtime()
-            for rule in self.rules:
-                if rule.day == now.tm_wday and rule.start <= now.tm_hour < rule.end:
-                    download, upload = rule.down_limit, rule.up_limit
-                    break
+        rule = current_rule(self.schedule_enabled, self.rules, localtime)
+        if rule is not None:
+            download, upload = rule.down_limit, rule.up_limit
         self.schedule_paused = download == upload == 0
         paused = self.manual_paused or self.schedule_paused
         directions_changed = (download == 0, upload == 0) != (self.download.limit == 0, self.upload.limit == 0)
@@ -3481,17 +3478,13 @@ def serve_main(args):
     try:
         node = Node(store, config)
         with ManagementServer(endpoint(web.get("listen", "127.0.0.1:8888"), allow_zero=True), node, web) as http:
-            def stopped(*_):
-                node.stopping.set()
-
-            signal.signal(signal.SIGINT, stopped)
-            signal.signal(signal.SIGTERM, stopped)
+            stop_requested = install_handlers()
             node.start()
             worker = Thread(target=http.serve_forever, name="rustle-sync-http", daemon=True)
             worker.start()
             print(f"Management HTTP {format_host_port(http.server_address[0], http.server_address[1])}", flush=True)
             print(f"Peer TCP {format_host_port(node.peer_server.server_address[0], node.peer_port)}", flush=True)
-            node.stopping.wait()
+            wait_for_stop(node.stopping, stop_requested)
             http.shutdown()
             worker.join()
     finally:

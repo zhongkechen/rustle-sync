@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 
-"""Validate the management API's weekly transfer rules."""
+"""Validate and select the management API's weekly transfer rules."""
 
 from dataclasses import dataclass
 
@@ -41,3 +41,17 @@ def schedule_rules(values):
             raise ValueError("Schedule rules on the same day cannot overlap")
         end_by_day[rule.day] = rule.end
     return rules
+
+
+def current_rule(enabled, rules, read_clock):
+    """Select by local civil time; an unavailable clock uses global limits."""
+    if not enabled or not rules:
+        return None
+    try:
+        local = read_clock()
+    except (OSError, OverflowError, ValueError):
+        return None
+    if not (0 <= local.tm_wday < 7 and 0 <= local.tm_hour < 24):
+        return None
+    return next((rule for rule in rules
+                 if rule.day == local.tm_wday and rule.start <= local.tm_hour < rule.end), None)
