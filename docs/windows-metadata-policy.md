@@ -37,8 +37,7 @@ Reserve an explicit opt-in namespace of **new user-owned** streams:
   Reject the unnamed `::$DATA` stream, other types, malformed syntax, Unicode,
   mixed case, and any name outside this namespace. Do not fold or mangle
   names. A noncanonical spelling on a case-insensitive destination must be
-  treated as unresolved until the future handle-based adapter verifies the
-  actual enumeration and absence of aliases.
+  treated as unresolved until the native helper verifies the actual enumeration and rejects aliases.
 - The existing stream payload bound is nonempty data of at most 64 KiB.
   Empty, oversized and unrepresentable metadata remain local; rejection is
   **not** evidence of a deletion.
@@ -61,13 +60,35 @@ distinguish missing stream from inaccessible file/volume. Do not abort unrelated
 file scanning because one stream cannot be represented. Do not delete an
 alias or convert a stream to an ordinary file as a fallback.
 
-The policy source and 88 shared name vectors are tested in both languages;
-the Rust source is test-only until integration, and the Python source is not
-selected by the daemon. Native Windows CI uses disposable ordinary files to
-verify enumeration (Python), stream add/edit/remove (both languages), and
-unchanged ordinary bytes. Linux tests check that the mapped xattr name works
-on a real disposable local file. These are primitive checks, not transfer
-tests. Integration still requires #111–#113, Windows filesystem handles and
-storage identity, cross-language NTFS and Unix peers, unsupported-volume and
-permission/error controls, restart/handoff and complete local access-rights
-preservation.
+## Native helper (development only)
+
+Both implementations now expose an inactive NTFS helper. It accepts an
+ordinary drive-absolute local NTFS file, preflights reparse/offline attributes
+and holds ordinary directory and file handles denying delete sharing. A
+reopen can require the same exact parent and file volume/file IDs. An
+enumeration uses a bounded 1 MiB handle query; owned stream values must be
+nonempty and at most 64 KiB. Invalid owned values, ASCII case aliases,
+sharing violations, incomplete enumeration and unsupported volumes return
+errors rather than absent attributes. The read opens the named stream
+without write/delete sharing and rechecks identity and size. Unowned
+streams are not returned or changed. New streams use create-new semantics
+rather than resolving an existing case alias.
+
+The write and remove helpers are for **private, caller-owned staging files
+only**, with no concurrent namespace writers, not live synchronized files.
+They refuse hardlinked staging files, use validated named-stream handles,
+flush and verify writes, and remove only the selected stream. On failure
+discard the stage; these operations do not atomically replace a live file,
+authorize a share root, or preserve existing destination ACLs. The caller
+must still enforce the opt-in StreamsList rules and existing signed metadata
+and deletion protections before publication.
+
+The native Windows CI fixture exercises add/edit/remove, complete enumeration,
+unreadable and invalid values, hardlinks, case aliases, replacement identities,
+unchanged ordinary bytes and a separate local-only stream, and reads in a
+fresh process with the retained identity. The Linux tests check that the
+mapped xattr name works on a real disposable file. These are primitive
+checks, not transfer tests. Integration still requires #111–#113, verified
+share roots, storage observations, cross-language NTFS and Unix peers,
+actual permission and unsupported-volume acceptance, full daemon restart/
+handoff, and local access-rights preservation.

@@ -11,6 +11,7 @@ import sys
 import unicodedata
 
 from .ignore import INTERNAL_NAMES, internal_name
+from .windows_names import windows_component_error
 
 
 PROBE_PREFIX = ".rustle-sync-volume-"
@@ -25,29 +26,6 @@ def _utf8(name):
 
 def _ascii_lower(name):
     return bytes(byte + 32 if 65 <= byte <= 90 else byte for byte in name)
-
-
-def windows_component_error(name, limit=255):
-    """Return the ordinary Win32 filename rejection reason; never rewrite wire bytes."""
-    text = _utf8(name)
-    if text is None:
-        return "non-UTF-8 component"
-    if not text or text in (".", "..") or any(
-        ord(ch) < 32 or ch in '<>:"/\\|?*' for ch in text
-    ):
-        return "invalid Windows filename character or component"
-    if text.endswith((" ", ".")):
-        return "trailing space or dot"
-    # DOS device names are reserved even with an extension or spaces before
-    # it; ¹²³ are also recognized as COM/LPT digits by Win32.
-    stem = text.partition(".")[0].rstrip(" ").encode("utf-8").upper().decode("utf-8")
-    if stem in ("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") or (
-        len(stem) == 4 and stem[:3] in ("COM", "LPT") and stem[3] in "123456789¹²³"
-    ):
-        return "reserved Windows device name"
-    if sum(1 + (ord(ch) > 0xffff) for ch in text) > limit:
-        return "component exceeds destination UTF-16 name limit"
-    return None
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 """Portable notification tests plus real native Windows filesystem probes."""
 
-import importlib.util
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -10,16 +9,13 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
 import unittest
+from unittest.mock import patch
 
-# Exercise the notification primitive without importing the still POSIX-only
-# daemon/runtime. These tests also cover the source in the ordinary Linux/macOS
-# suites. Native tests are defined only on Windows, so no simulated passes or
-# unsupported-host skips are reported.
-spec = importlib.util.spec_from_file_location(
-    "windows_watch", Path(__file__).resolve().parents[1] / "rustle_sync" / "windows_watch.py",
-)
-watch = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(watch)
+from rustle_sync import watch as selection
+from rustle_sync import windows_watch as watch
+
+# The production selector and native watcher can be imported independently
+# of the still platform-gated daemon. Native tests use actual Win32 handles.
 
 
 def notification(*entries):
@@ -56,6 +52,34 @@ class WindowsNotificationTests(unittest.TestCase):
                      internal + b"\0" * 20, notification((1, "..\\escape"))):
             with self.subTest(data=data):
                 self.assertTrue(watch._needs_scan(data))
+
+    def test_disabled_or_unavailable_watcher_does_not_start(self):
+        with patch.object(selection, "DirectoryWatcher", side_effect=OSError("test unavailable")) as new:
+            self.assertIsNone(selection.create_directory_watcher(False))
+            new.assert_not_called()
+            self.assertIsNone(selection.create_directory_watcher(True))
+            new.assert_called_once_with()
+
+    def test_invalidated_scan_callback_cannot_register_stale_root(self):
+        scheduler = watch.WindowsWatcher()
+        with scheduler.scan("share") as old_scan:
+            scheduler.forget("share")
+            old_scan("obsolete")
+            with scheduler.scan("share") as new_scan:
+                new_scan("new")
+            self.assertEqual(scheduler._roots["share"][0], "new")
+        first = scheduler._roots["share"]
+        with scheduler.scan("share") as scan:
+            scan("new")
+        self.assertEqual(first, scheduler._roots["share"])
+        scheduler.forget("share")
+        with scheduler.scan("share") as scan:
+            scan("new")
+        self.assertNotEqual(first, scheduler._roots["share"])
+        scheduler.close()
+        with scheduler.scan("share") as scan:
+            scan("after-close")
+        self.assertFalse(scheduler._roots)
 
     def test_retry_and_root_replacement_with_explicit_test_double(self):
         # Scripted failures test the scheduler only, not kernel delivery.
@@ -170,6 +194,125 @@ if os.name == "nt":
                 self.assertFalse(handle.pending)
                 self.assertIsNone(handle.handle)
                 self.assertIsNone(handle.event)
+
+        def test_native_daemon_selector_recovers_initial_gap_pause_and_reconfigure(self):
+            self.assertIs(selection.DirectoryWatcher, watch.WindowsWatcher)
+            self.assertIsNone(selection.create_directory_watcher(False))
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp) / "root"
+                other = Path(tmp) / "other"
+                root.mkdir()
+                other.mkdir()
+                scheduler = selection.create_directory_watcher(True)
+                self.assertIsInstance(scheduler, watch.WindowsWatcher)
+                stop, changes = Event(), Queue()
+                thread = Thread(target=scheduler.run, args=(stop, changes.put))
+                # Use the scan callback just as Folder.scan does. The edit is
+                # made after registration but before the native thread arms.
+                with scheduler.scan("share") as scan:
+                    scan(root)
+                (root / "registration-gap").write_bytes(b"initial")
+                thread.start()
+                try:
+                    self.assertEqual(changes.get(timeout=5), {"share"})
+                    self.assertEqual((root / "registration-gap").read_bytes(), b"initial")
+                    scheduler.forget("share")
+                    (root / "while-paused").write_bytes(b"paused")
+                    # The same path registered again still needs a fresh
+                    # baseline even if the notification thread didn't see the
+                    # intermediate forget.
+                    with scheduler.scan("share") as scan:
+                        scan(root)
+                    self.assertEqual(changes.get(timeout=5), {"share"})
+                    self.assertEqual((root / "while-paused").read_bytes(), b"paused")
+                    scheduler.forget("share")
+                    with scheduler.scan("share") as stale:
+                        scheduler.forget("share")
+                        stale(root)
+                        with scheduler.scan("share") as scan:
+                            scan(other)
+                    self.assertEqual(changes.get(timeout=5), {"share"})
+                    # Wait for reconfiguration hints to settle; changes to the
+                    # previous root must no longer be delivered.
+                    deadline = monotonic() + 5
+                    while monotonic() < deadline:
+                        try:
+                            changes.get(timeout=0.4)
+                        except Empty:
+                            break
+                    else:
+                        self.fail("Reconfigured watch did not settle")
+                    (root / "stale").write_bytes(b"old")
+                    with self.assertRaises(Empty):
+                        changes.get(timeout=0.4)
+                    (other / "new").write_bytes(b"new")
+                    self.assertEqual(changes.get(timeout=5), {"share"})
+                    self.assertEqual((other / "new").read_bytes(), b"new")
+                finally:
+                    scheduler.close()
+                    stop.set()
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+
+        def test_native_atomic_changes_and_independent_busy_roots(self):
+            with TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                a, b = base / "a", base / "b"
+                a.mkdir()
+                b.mkdir()
+                (a / ".sync").mkdir()
+                scheduler = selection.create_directory_watcher(True)
+                changes, stop = Queue(), Event()
+                thread = Thread(target=scheduler.run, args=(stop, changes.put))
+
+                def quiet():
+                    deadline = monotonic() + 5
+                    while monotonic() < deadline:
+                        try:
+                            changes.get(timeout=0.4)
+                        except Empty:
+                            return
+                    self.fail("Root notifications did not settle")
+
+                with scheduler.scan("a") as scan:
+                    scan(a)
+                with scheduler.scan("b") as scan:
+                    scan(b)
+                thread.start()
+                try:
+                    initial = set()
+                    deadline = monotonic() + 5
+                    while initial != {"a", "b"} and monotonic() < deadline:
+                        initial.update(changes.get(timeout=max(0.1, deadline - monotonic())))
+                    self.assertEqual(initial, {"a", "b"})
+                    quiet()
+                    nested = base / "nested"
+                    nested.mkdir()
+                    for i in range(80):
+                        (nested / str(i)).write_bytes(b"busy")
+                    nested.rename(a / "nested")
+                    self.assertEqual(changes.get(timeout=5), {"a"})
+                    quiet()
+                    staging = base / "staging"
+                    staging.write_bytes(b"atomic save")
+                    os.replace(staging, a / "nested" / "0")
+                    self.assertEqual(changes.get(timeout=5), {"a"})
+                    quiet()
+                    os.utime(a / "nested" / "0", (10_000, 10_000))
+                    self.assertEqual(changes.get(timeout=5), {"a"})
+                    quiet()
+                    (a / ".sync" / "StreamsList").write_text("*", encoding="utf-8")
+                    self.assertEqual(changes.get(timeout=5), {"a"})
+                    quiet()
+                    (b / "independent").write_bytes(b"b")
+                    self.assertEqual(changes.get(timeout=5), {"b"})
+                    self.assertEqual((a / "nested" / "0").read_bytes(), b"atomic save")
+                    self.assertEqual(len(list((a / "nested").iterdir())), 80)
+                finally:
+                    scheduler.close()
+                    stop.set()
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
 
         def test_native_registration_recovery_and_root_identity(self):
             with TemporaryDirectory() as tmp:
