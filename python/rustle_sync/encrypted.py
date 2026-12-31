@@ -3,6 +3,7 @@
 """Cryptographic primitives and manifest/content helpers for D/E/F encrypted shares."""
 
 import base64
+from hashlib import sha256
 import struct
 from secrets import compare_digest
 
@@ -335,6 +336,15 @@ def decrypt_epart(epart: bytes, entry_time: int, enc_key: bytes) -> dict:
     return inner
 
 
+def ciphertext_stream_path(wire_path):
+    """Opaque storage location for a type-5 payload on a ciphertext-only F peer.
+
+    A wire attribute path is a child of a regular file, so it cannot be
+    materialized at the wire path itself. Hash only the already encrypted path.
+    """
+    return (b".sync", b"EncryptedStreams", sha256(encode(list(wire_path))).hexdigest().encode("ascii"))
+
+
 def encrypt_manifest_main(plain_main: dict, enc_key: bytes) -> dict:
     """Convert a logical plaintext `main` manifest into its wire encrypted `main` form."""
     entry_type = plain_main[b"type"]
@@ -343,7 +353,7 @@ def encrypt_manifest_main(plain_main: dict, enc_key: bytes) -> dict:
     inner = {b"type": entry_type}
     if b"write_times" in plain_main:
         inner[b"write_times"] = plain_main[b"write_times"]
-    if entry_type in (1, 2) and b"acl" in plain_main:
+    if entry_type in (1, 2, 3) and b"acl" in plain_main:
         inner[b"acl"] = plain_main[b"acl"]
     if entry_type == 1:
         if b"mtime" in plain_main:
@@ -415,7 +425,7 @@ def decrypt_manifest_main(wire_main: dict, enc_key: bytes) -> dict:
     }
     if b"write_times" in inner:
         plain[b"write_times"] = inner[b"write_times"]
-    if real_type in (1, 2) and b"acl" in inner:
+    if real_type in (1, 2, 3) and b"acl" in inner:
         plain[b"acl"] = inner[b"acl"]
     if real_type == 1:
         plain[b"size"] = wire_main.get(b"size", 0)

@@ -2,7 +2,7 @@
 
 English | [简体中文](cli.zh-CN.md)
 
-On Linux with Python 3.13 or later, install from the repository root:
+The `cli`, `decrypt`, and `migrate` subcommands work identically in both the Rust and Python executables on Linux and Apple Silicon macOS. Install a released package or binary from [Quick Start](../../docs/installation.md), or install the Python package from a repository checkout with Python 3.13 or later:
 
 ```sh
 python3 -m pip install ./python
@@ -22,8 +22,23 @@ rustle-sync cli --peer 192.0.2.10:36481 --key-file ./write-key --peer-id-file ./
 | `list [--all]` | Lists and verifies the share manifest. `--all` includes entries other than regular files as well as deletion records. |
 | `pull OUTPUT [--cache CACHE] [--delete]` | Downloads a directory snapshot. The piece cache can be reused on later runs. Only use `--delete` if you want remote deletion records to remove local entries. |
 | `resume PATH OUTPUT CACHE [--fallback-peer HOST:PORT]` | Resumes a download for one path relative to the share. Repeat `--fallback-peer` to specify more than one alternate source. |
-| `publish SOURCE [--remote-path PATH] [--replace]` | Publishes a file or directory tree. Only use `--replace` if you intend to overwrite existing entries. |
+| `publish SOURCE [--remote-path PATH] [--replace]` | Publishes a file or directory tree. Managed selective-sync placeholders cannot be explicitly published and are omitted from directory publication. Only use `--replace` if you intend to overwrite existing entries. |
 | `delete PATH [--recursive]` | Publishes a deletion record for an entry in the share. Deleting a nonempty directory requires `--recursive`. |
+
+Both executables emit the same tab-separated listing on stdout, without
+connection diagnostics. `list` returns only live regular files, with columns
+`PATH	SIZE	HAVE/PIECES` (size in bytes and counts of available/total pieces).
+`list --all` returns `TYPE	STATE	PATH	SIZE	HAVE/PIECES`, with
+`file`, `dir`, `symlink` or `xattr` types and `live` or `deleted` states.
+Symlink rows append a tab and `-> TARGET`. Rows are sorted by the complete
+logical byte path. Paths and targets use quoted UTF-8 strings: printable Unicode
+remains readable, while tabs/newlines, quotes, control and directional characters,
+selected invisible spaces, and invalid UTF-8 bytes (the latter as `\udcXX`) are
+escaped, preserving distinct paths and one line per row. For example, a symlink row is:
+
+```text
+symlink	live	'alias'	0	0/0	-> 'note.txt'
+```
 
 When a peer closes a v2 file channel before sending any reply, `pull` retries
 that file request once on a fresh channel in the same tunnel. A partial or
@@ -48,8 +63,12 @@ The destination's parent must exist, and the destination must be new or empty.
 The command reads only local state, does not modify the replica, and only
 publishes the output directory after recovery succeeds. It restores live
 files and directories, including empty files, and relative symlinks that stay
-inside the output. It does not restore deleted versions, incomplete files or
-extended attributes. An F key alone cannot decrypt.
+inside the output. It does not restore deleted versions or incomplete files.
+Database-backed recovery from a Rustle Sync v1 SQLite database also restores
+supported extended attributes on filesystems that support them (reporting any
+skipped attributes when the destination filesystem does not); split-format
+database recovery and portable `.sync/Recovery` recovery skip extended
+attributes. An F key alone cannot decrypt.
 
 Recovery verifies each split index entry's Ed25519 manifest signature. A D key supplies
 the signing public key. For an E key with a split database, pass
@@ -57,6 +76,35 @@ the signing public key. For an E key with a split database, pass
 key as 64 hexadecimal characters. It must match the E key's share identity. A v1 database
 can still supply its stored public key. Unsigned split indexes cannot be restored. A valid
 signature does not establish that the snapshot is complete or current.
+
+### Portable F recovery without daemon state
+
+Both implementations publish committed F-replica ciphertext and signed
+wire entries to `.sync/Recovery/` during a completed local scan. Before stopping
+a replica, allow a full rescan after synchronization and check that
+`.sync/Recovery/CURRENT` selects the intended generation. A failed publication
+does not replace the previous selection. Copy the complete
+`.sync/Recovery/` directory to a trusted device, preserving its location inside
+the replica directory. No daemon database, local volume unlock credential or
+mutable ciphertext files are needed:
+
+```sh
+rustle-sync decrypt --key-file ./recovery-key ./ciphertext/.sync/Recovery ./ciphertext ./recovered
+```
+
+A D or E key is required; the stored verification key must match that share.
+The command checks signatures, signed ciphertext piece hashes, local block
+digests and restored plaintext hashes. It refuses invalid selectors,
+signatures, missing blocks and corrupt data without publishing partial output.
+Portable recovery skips extended attributes; if you need them, retain the
+Rustle Sync state database and use database-backed recovery above.
+F authenticates individual signed entries, not their global inventory;
+an untrusted copy may omit records or replay older signed records or
+generations. Keep separate trusted backups of recovery generations.
+The index is bounded to 16 MiB and the bencode node limit. An incomplete
+replica or failed publication retains the previous generation, if any.
+At least one signed entry is required. Immutable blocks are retained without
+automatic garbage collection, so reserve disk space for history.
 
 ## Migrate a stopped client's state
 

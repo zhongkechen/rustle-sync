@@ -4,6 +4,7 @@
 from contextlib import suppress
 from contextvars import ContextVar
 import hashlib
+from multiprocessing import current_process
 import sys
 import os
 from pathlib import Path
@@ -27,7 +28,13 @@ test_start = ContextVar("test_start", default=None)
 def progress(message):
     start = test_start.get()
     if start is not None:
-        print(f"[e2e +{time.monotonic() - start:.3f}s] {message}", file=sys.stderr, flush=True)
+        process = current_process()
+        prefix = "e2e" if process.name == "MainProcess" else process.name
+        print(f"[{prefix} +{time.monotonic() - start:.3f}s] {message}", file=sys.stderr, flush=True)
+
+
+class WaitTimeout(RuntimeError):
+    """A readiness predicate did not become true within its deadline."""
 
 
 def wait_for(description, timeout, check):
@@ -36,7 +43,7 @@ def wait_for(description, timeout, check):
     deadline = time.monotonic() + timeout
     while not check():
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"Timed out waiting for {description}")
+            raise WaitTimeout(f"Timed out waiting for {description}")
         time.sleep(0.1)
     progress(f"READY {description}")
 

@@ -322,6 +322,65 @@ class ArchiveAndPieceContractTests(DaemonTestCase):
         self.assertEqual(archived.read_bytes(), payload)
 
     @requires_version("v2", feature="archive")
+    def test_preexisting_archive_is_discovered_and_restored(self):
+        target = self.start_node("legacy-archive-target", sync_trash_ttl=0)
+        peer = self.start_node("legacy-archive-peer", command=self.peer_command)
+        legacy = target.share / ".sync" / "Archive" / "nested"
+        legacy.mkdir(parents=True)
+        source = legacy / "old.txt"
+        source.write_bytes(b"legacy before registration")
+        os.utime(source, (1, 1))
+        older = legacy / "1000000000000000000-old.txt"
+        older.write_bytes(b"older legacy version")
+        outside = target.root / "outside.txt"
+        outside.write_bytes(b"not an archive")
+        (legacy / "link.txt").symlink_to(outside)
+        created = target.add("ab")
+        fid = created["id"]
+        route = f"folders/{fid}/archive"
+
+        def versions():
+            return target.http("GET", route)["versions"]
+
+        entries = versions()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({row["path"] for row in entries}, {"nested/old.txt"})
+        self.assertEqual({row["reason"] for row in entries}, {"legacy"})
+        ids = {Path(row["archive_path"]).name: row["id"] for row in entries}
+        self.assertEqual(set(ids), {source.name, older.name})
+        self.assertEqual({row["id"] for row in versions()}, set(ids.values()))
+        target.stop()
+        rows = data(target, "SELECT id, path, stored, reason, stamp FROM archives WHERE folder=?",
+                    (fid,))
+        self.assertEqual(len(rows), 2)
+        marker = f"archive-index:{fid}:{os.fsencode(target.share).hex()}"
+        [(value,)] = data(target, "SELECT value FROM settings WHERE name=?", (marker,))
+        self.assertIs(json.loads(value), True)
+        for ident, path, stored, reason, stamp in rows:
+            self.assertEqual(path, b"nested/old.txt")
+            archived = legacy / os.fsdecode(stored.split(b"/")[-1])
+            self.assertEqual(ids[archived.name], ident)
+            self.assertEqual(reason, "legacy")
+            st = archived.stat()
+            self.assertEqual(decode(stamp), [st.st_dev, st.st_ino, st.st_size,
+                                             st.st_mtime_ns, st.st_ctime_ns])
+        target.start(10)
+        self.assertEqual({row["id"] for row in versions()}, set(ids.values()))
+        joined = peer.add("ab", created["read_key"])
+        target.connect(fid, peer)
+        peer.connect(joined["id"], target)
+        target.http("POST", f"{route}/{ids[source.name]}/restore", {})
+        restored = target.share / "nested" / "old.txt"
+        self.assertEqual(restored.read_bytes(), b"legacy before registration")
+        wait_for("legacy restored file published to peer", 20,
+                 lambda: (peer.share / "nested" / "old.txt").is_file()
+                 and (peer.share / "nested" / "old.txt").read_bytes() == source.read_bytes())
+        self.assertEqual(source.read_bytes(), b"legacy before registration")
+        self.assertEqual(older.read_bytes(), b"older legacy version")
+        self.assertEqual(outside.read_bytes(), b"not an archive")
+        self.assertEqual({row["id"] for row in versions()}, set(ids.values()))
+
+    @requires_version("v2", feature="archive")
     def test_archive_retention_preserves_tombstones_and_legacy_files(self):
         owner = self.start_node("owner", command=self.peer_command)
         reader = self.start_node("reader", sync_trash_ttl=0)
@@ -353,7 +412,20 @@ class ArchiveAndPieceContractTests(DaemonTestCase):
                                         (fid, b"expired")).rowcount, 1)
         reader.start(10)
         archive = f"folders/{fid}/archive"
-        [item] = [row for row in reader.http("GET", archive)["versions"] if row["path"] == "expired"]
+        entries = reader.http("GET", archive)["versions"]
+        [item] = [row for row in entries if row["path"] == "expired"]
+        [imported] = [row for row in entries if row["path"] == "legacy.txt"]
+        self.assertEqual(imported["reason"], "legacy")
+        self.assertEqual(Path(imported["archive_path"]).read_bytes(), b"pre-upgrade copy")
+        # Age the imported row as well as the managed row. Legacy retention
+        # must not depend on the time elapsed since the first archive listing.
+        reader.stop()
+        with closing(sqlite3.connect(reader.state / "rustle-sync.sqlite3")) as db, db:
+            self.assertEqual(db.execute("UPDATE archives SET archived_at=1 WHERE folder=? AND id=?",
+                                        (fid, imported["id"])).rowcount, 1)
+        reader.start(10)
+        self.assertEqual([row["id"] for row in reader.http("GET", archive)["versions"]
+                          if row["path"] == "legacy.txt"], [imported["id"]])
         managed = Path(item["archive_path"])
         self.assertEqual(managed.read_bytes(), b"managed old copy")
         status, _, body = raw_request(reader.http_port, "POST", f"/api/v2/{archive}/{item['id']}/restore")
@@ -367,6 +439,8 @@ class ArchiveAndPieceContractTests(DaemonTestCase):
         reader.stop()
         self.assertEqual(data(reader, "SELECT id FROM archives WHERE folder=? AND path=?", (fid, b"expired")), [])
         self.assertEqual(legacy.read_bytes(), b"pre-upgrade copy")
+        self.assertEqual(data(reader, "SELECT id,reason FROM archives WHERE folder=? AND path=?",
+                              (fid, b"legacy.txt")), [(imported["id"], "legacy")])
         self.assertEqual(tombstone(), signature)
         self.assertFalse(replica.exists())
 

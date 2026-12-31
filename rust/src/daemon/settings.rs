@@ -116,12 +116,8 @@ impl Settings {
 
     pub(super) fn apply_policy(&self, node: &Node, manual: bool) {
         let (download, upload) = self.effective_rates();
-        node.rates.download.update(download);
-        node.rates.upload.update(upload);
-        node.paused.store(
-            manual || download == 0 && upload == 0,
-            std::sync::atomic::Ordering::Release,
-        );
+        node.rates
+            .apply_policy(&node.paused, manual, download, upload);
     }
 
     pub(super) fn view(&self, node: &Node) -> Value {

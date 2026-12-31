@@ -30,6 +30,32 @@ const MAX_HASHES: usize = 4096;
 const MAX_PENDING: usize = 512;
 const TOKEN_EPOCH: Duration = Duration::from_secs(300);
 const RECEIVE_TIMEOUT: Duration = Duration::from_millis(200);
+const PUBLIC_BOOTSTRAP_NODES: [&str; 3] = [
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+];
+
+pub(crate) fn expand_bootstrap_nodes(items: Vec<String>) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for item in items {
+        let text = item.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let seeds: &[&str] = if text.eq_ignore_ascii_case("public") {
+            &PUBLIC_BOOTSTRAP_NODES
+        } else {
+            std::slice::from_ref(&text)
+        };
+        for seed in seeds {
+            if !result.iter().any(|existing| existing.as_str() == *seed) {
+                result.push((*seed).to_owned());
+            }
+        }
+    }
+    result
+}
 
 pub(crate) struct Dht {
     socket: UdpSocket,
@@ -165,6 +191,7 @@ impl Dht {
         announcement: impl Fn() -> (u16, bool),
         shares: impl Fn() -> BTreeSet<InfoHash>,
         configured_seeds: impl Fn() -> Vec<SocketAddr>,
+        observed: impl Fn(SocketAddr),
         discovered: impl Fn(InfoHash, SocketAddr),
     ) -> Result<()> {
         let mut packet = [0; 4096];
@@ -222,7 +249,14 @@ impl Dht {
                     let _ = self.request(address, &data, &active, &discovered);
                 }
                 Ok(b"r") => {
-                    let _ = self.response(address, &data, &active, announcement(), &discovered);
+                    let _ = self.response(
+                        address,
+                        &data,
+                        &active,
+                        announcement(),
+                        &observed,
+                        &discovered,
+                    );
                 }
                 _ => {}
             }
@@ -439,10 +473,11 @@ impl Dht {
         let _: PeerId = args.data("id")?.try_into()?;
         self.validate_contact(address);
         let mut result = dict([("id", bytes(self.node))]);
-        match data.data("q")? {
+        let method = data.data("q")?;
+        match method {
             b"ping" => {}
             b"find_node" | b"get_peers" => {
-                let is_lookup = data.data("q")? == b"get_peers";
+                let is_lookup = method == b"get_peers";
                 let target: PeerId = args
                     .data(if is_lookup { "info_hash" } else { "target" })?
                     .try_into()?;
@@ -530,10 +565,11 @@ impl Dht {
                 )
             }
         }
-        self.send(
-            address,
-            &dict([("t", bytes(tx)), ("y", bytes(b"r")), ("r", result)]),
-        )
+        let mut reply = dict([("t", bytes(tx)), ("y", bytes(b"r")), ("r", result)]);
+        if method == b"get_peers" {
+            reply.put("ip", bytes(compact(address)));
+        }
+        self.send(address, &reply)
     }
 
     fn response(
@@ -542,6 +578,7 @@ impl Dht {
         data: &Value,
         active: &BTreeSet<InfoHash>,
         (port, implied): (u16, bool),
+        observed: &impl Fn(SocketAddr),
         discovered: &impl Fn(InfoHash, SocketAddr),
     ) -> Result<()> {
         let ticket: [u8; 8] = data.data("t")?.try_into()?;
@@ -557,6 +594,11 @@ impl Dht {
         let Some(info) = info else { return Ok(()) };
         if !active.contains(&info) {
             return Ok(());
+        }
+        // Only a matched get_peers reply can tell us how this node saw
+        // our UDP socket. Learn it before processing the same reply's values.
+        if let Some(external) = data.data("ip").ok().and_then(|raw| expand(raw, None)) {
+            observed(external);
         }
         if let Some(values) = response.get("values").or_else(|| response.get("values6")) {
             for compact in values.list()?.iter().take(64) {
@@ -618,6 +660,25 @@ fn bucket_index(own: PeerId, other: PeerId) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_bootstrap_is_explicit_and_deduplicated() {
+        assert!(expand_bootstrap_nodes(vec![]).is_empty());
+        let seeds = expand_bootstrap_nodes(vec![
+            "127.0.0.1:6881".into(),
+            " PUBLIC ".into(),
+            "router.bittorrent.com:6881".into(),
+        ]);
+        assert_eq!(
+            seeds,
+            [
+                "127.0.0.1:6881",
+                "router.bittorrent.com:6881",
+                "dht.transmissionbt.com:6881",
+                "router.utorrent.com:6881",
+            ]
+        );
+    }
 
     #[test]
     fn xor_buckets_partition_routing_ids_by_leading_differing_bit() {

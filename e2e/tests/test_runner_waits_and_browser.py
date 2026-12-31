@@ -26,12 +26,12 @@ class RunnerOptionTests(unittest.TestCase):
             def test_add_share_workflow(self):
                 # The policy must reach waits called by a workflow or its helper.
                 # An already-expired check must not sleep or retry.
-                with patch("sync_scenarios.time.monotonic", side_effect=[0, 12.5]), \
+                with patch("sync_scenarios.time.monotonic", side_effect=[0, 80]), \
                         patch("sync_scenarios.time.sleep") as sleep:
                     with self.assertRaisesRegex(RuntimeError, "Timed out waiting"):
                         wait_for("fixture", 80, lambda: False)
                     sleep.assert_not_called()
-                observed.append(("workflow", wait_limit(80), quiet_window(3)))
+                observed.append(("workflow", wait_limit(80), wait_limit(10), quiet_window(3)))
 
         def catalog(cases, specs, *, timeout, quiet_time, logs):
             observed.append(("catalog", timeout, quiet_time))
@@ -45,7 +45,7 @@ class RunnerOptionTests(unittest.TestCase):
                                    "--target-adapter", adapter, "--peer-adapter", adapter,
                                    "--timeout", "12.5", "--quiet-time", "2.5"]), 0)
 
-        self.assertEqual(observed, [("catalog", 12.5, 2.5), ("workflow", 12.5, 2.5)])
+        self.assertEqual(observed, [("catalog", 12.5, 2.5), ("workflow", 80, 12.5, 2.5)])
         self.assertEqual((wait_limit(80), quiet_window(3)), (80, 3))
 
     def test_inherited_workflow_defaults_are_unchanged_without_flags(self):

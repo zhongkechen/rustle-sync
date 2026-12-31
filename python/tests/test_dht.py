@@ -2,6 +2,7 @@
 
 """Unit, multi-hop Kademlia, IPv6, Hub sync.conf, and daemon integration tests for BEP-5/BEP-32 DHT."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import secrets
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 import unittest
 
-from rustle_sync.daemon import Node
+from rustle_sync.daemon import MAX_SELF_ENDPOINTS, OBSERVATION_TTL, Node
 from rustle_sync.dht import (
     K_BUCKET_SIZE,
     PUBLIC_BOOTSTRAP_NODES,
@@ -143,7 +144,8 @@ class DhtCodecAndTableTests(unittest.TestCase):
 class DhtProtocolTests(unittest.TestCase):
     def test_krpc_ping_announce_invalid_token_and_implied_port(self):
         server = DhtNode(bind_address=("127.0.0.1", 0), query_timeout=1.0).start()
-        client = DhtNode(bind_address=("127.0.0.1", 0), query_timeout=1.0).start()
+        observations = []
+        client = DhtNode(bind_address=("127.0.0.1", 0), query_timeout=1.0, on_external=observations.append).start()
         try:
             self.assertEqual(client.ping(("127.0.0.1", server.port)), server.node_id)
 
@@ -160,6 +162,7 @@ class DhtProtocolTests(unittest.TestCase):
             # Valid get_peers -> announce_peer with implied_port=1 stores client's UDP source port
             resp = client._query(("127.0.0.1", server.port), b"get_peers", {b"info_hash": ih})
             self.assertIsNotNone(resp)
+            self.assertEqual(observations, [("127.0.0.1", client.port)])
             tok = resp[b"token"]
             ok = client._query(
                 ("127.0.0.1", server.port),
@@ -249,6 +252,40 @@ class DhtProtocolTests(unittest.TestCase):
 
 
 class DhtDaemonIntegrationTests(unittest.TestCase):
+    def test_self_endpoints_are_exact_canonical_bounded_and_temporary(self):
+        config = {"listening_address": "127.0.0.1", "external_port": 4444, "enable_utp": False}
+        with TemporaryDirectory() as tmp, closing(Store(Path(tmp))) as store, closing(Node(store, config)) as node:
+            node._observe_external(("::ffff:192.0.2.42", 1234))
+            now = time.monotonic()
+            self.assertTrue(node._is_self_endpoint("192.0.2.42:1234", now))
+            self.assertTrue(node._is_self_endpoint("[::ffff:192.0.2.42]:4444", now))
+            self.assertFalse(node._is_self_endpoint("192.0.2.42:1235", now))
+            self.assertFalse(node._is_self_endpoint("192.0.2.43:4444", now))
+            self.assertFalse(node._is_self_endpoint("192.0.2.42:1234", now + OBSERVATION_TTL))
+            for invalid in (("::", 1), ("0.0.0.0", 1), ("ff02::1", 1), ("192.0.2.43", 0)):
+                node._observe_external(invalid)
+            self.assertEqual(len(node._self_endpoints), 2)
+            for port in range(1, MAX_SELF_ENDPOINTS + 1):
+                node._record_self_endpoint(("2001:db8::1", port))
+            self.assertEqual(len(node._self_endpoints), MAX_SELF_ENDPOINTS)
+            self.assertFalse(node._is_self_endpoint("192.0.2.42:1234", now))
+            self.assertTrue(node._is_self_endpoint("[2001:db8::1]:1", time.monotonic()))
+
+    def test_dht_refresh_and_port_defaults(self):
+        with TemporaryDirectory() as tmp, closing(Store(Path(tmp))) as store:
+            config = {"listening_address": "127.0.0.1", "enable_utp": True}
+            with closing(Node(store, config)) as node:
+                self.assertEqual(node.dht.refresh_interval, 180)
+                self.assertIs(node.dht.utp_endpoint, node.utp)
+                self.assertFalse(node.dht.implied_port)
+                self.assertEqual(node._dht_announce_port(), node.advertised_port)
+            for seconds in (0.1, 86400):
+                with self.subTest(seconds=seconds), closing(Node(store, {**config, "dht_refresh_interval": seconds})) as node:
+                    self.assertEqual(node.dht.refresh_interval, seconds)
+            for invalid in (0.09, 86401, float("nan"), float("inf"), True, "300"):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "dht_refresh_interval"):
+                    Node(store, {**config, "dht_refresh_interval": invalid})
+
     def test_hub_sync_conf_and_decentralized_gh_and_def_sync(self):
         """Two daemons with NO known_hosts, NO LAN, NO Tracker, NO Relay sync G/H and D/E purely via DHT."""
         key_g = StandardKey.generate(version=4)

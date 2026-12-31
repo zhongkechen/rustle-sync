@@ -11,11 +11,16 @@ import sys
 from .filesystem import open_source, safe_name
 
 
+MAX_XATTR = 65536
 _XATTR_NOFOLLOW = 0x0001
 _XATTR_CREATE = 0x0002
 _NO_XATTR_ERRNOS = frozenset(
     code for code in (getattr(errno, "ENODATA", None), getattr(errno, "ENOATTR", 93)) if code is not None
 )
+
+
+class _OversizedXattr(Exception):
+    """Raised internally when an extended attribute exceeds MAX_XATTR."""
 
 
 def _darwin_xattr_libc():
@@ -53,7 +58,7 @@ def _has_xattr():
     return all(hasattr(os, name) for name in ("listxattr", "getxattr", "setxattr", "removexattr"))
 
 
-def _listxattr(target, *, follow_symlinks=True):
+def _listxattr(target, *, follow_symlinks=True, max_size=None):
     if _DARWIN_LIBC is not None:
         raw_path = os.fsencode(target)
         options = 0 if follow_symlinks else _XATTR_NOFOLLOW
@@ -63,6 +68,8 @@ def _listxattr(target, *, follow_symlinks=True):
                 _raise_errno()
             if size == 0:
                 return []
+            if max_size is not None and size > max_size:
+                raise _OversizedXattr(size)
             buf = ctypes.create_string_buffer(size)
             actual = _DARWIN_LIBC.listxattr(raw_path, buf, size, options)
             if actual < 0:
@@ -72,11 +79,15 @@ def _listxattr(target, *, follow_symlinks=True):
             return [name for name in buf.raw[:actual].split(b"\0") if name]
         _raise_errno()
     if isinstance(target, int):
-        return [os.fsencode(name) for name in os.listxattr(target)]
-    return [os.fsencode(name) for name in os.listxattr(target, follow_symlinks=follow_symlinks)]
+        names = [os.fsencode(name) for name in os.listxattr(target)]
+    else:
+        names = [os.fsencode(name) for name in os.listxattr(target, follow_symlinks=follow_symlinks)]
+    if max_size is not None and sum(len(name) + 1 for name in names) > max_size:
+        raise _OversizedXattr(sum(len(name) + 1 for name in names))
+    return names
 
 
-def _getxattr(target, attr_name, *, follow_symlinks=True):
+def _getxattr(target, attr_name, *, follow_symlinks=True, max_size=None):
     raw_name = os.fsencode(attr_name)
     if _DARWIN_LIBC is not None:
         if isinstance(target, int):
@@ -86,6 +97,8 @@ def _getxattr(target, attr_name, *, follow_symlinks=True):
                     _raise_errno()
                 if size == 0:
                     return b""
+                if max_size is not None and size > max_size:
+                    raise _OversizedXattr(size)
                 buf = ctypes.create_string_buffer(size)
                 actual = _DARWIN_LIBC.fgetxattr(target, raw_name, buf, size, 0, 0)
                 if actual < 0:
@@ -102,6 +115,8 @@ def _getxattr(target, attr_name, *, follow_symlinks=True):
                 _raise_errno()
             if size == 0:
                 return b""
+            if max_size is not None and size > max_size:
+                raise _OversizedXattr(size)
             buf = ctypes.create_string_buffer(size)
             actual = _DARWIN_LIBC.getxattr(raw_path, raw_name, buf, size, 0, options)
             if actual < 0:
@@ -111,8 +126,12 @@ def _getxattr(target, attr_name, *, follow_symlinks=True):
             return buf.raw[:actual]
         _raise_errno()
     if isinstance(target, int):
-        return os.getxattr(target, raw_name)
-    return os.getxattr(target, raw_name, follow_symlinks=follow_symlinks)
+        value = os.getxattr(target, raw_name)
+    else:
+        value = os.getxattr(target, raw_name, follow_symlinks=follow_symlinks)
+    if max_size is not None and len(value) > max_size:
+        raise _OversizedXattr(len(value))
+    return value
 
 
 def _setxattr(target, attr_name, value, *, flags=0, follow_symlinks=True):
@@ -202,7 +221,9 @@ def list_xattrs(target, rules):
     if not rules or not _has_xattr():
         return {}
     try:
-        names = _listxattr(target, follow_symlinks=False)
+        names = _listxattr(target, follow_symlinks=False, max_size=MAX_XATTR)
+    except _OversizedXattr:
+        return {}
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES) or _xattr_unsupported(error):
             return {}
@@ -213,12 +234,14 @@ def list_xattrs(target, rules):
         if not rules.includes(raw_name):
             continue
         try:
-            value = _getxattr(target, raw_name, follow_symlinks=False)
+            value = _getxattr(target, raw_name, follow_symlinks=False, max_size=MAX_XATTR)
+        except _OversizedXattr:
+            continue
         except OSError as error:
             if error.errno in (errno.ENOENT, errno.EACCES) or error.errno in _NO_XATTR_ERRNOS or _xattr_unsupported(error):
                 continue
             raise
-        if value:
+        if value and len(value) <= MAX_XATTR:
             result[raw_name] = value
     return result
 
@@ -228,12 +251,14 @@ def read_xattr(target, attr_name):
     if not _has_xattr() or not safe_name(attr_name):
         return None
     try:
-        value = _getxattr(target, attr_name, follow_symlinks=False)
+        value = _getxattr(target, attr_name, follow_symlinks=False, max_size=MAX_XATTR)
+    except _OversizedXattr:
+        return None
     except OSError as error:
         if error.errno == errno.ENOENT or error.errno in _NO_XATTR_ERRNOS or _xattr_unsupported(error):
             return None
         raise
-    return value if value else None
+    return value if value and len(value) <= MAX_XATTR else None
 
 
 def confirms_xattr_absence(root, parent, attr_name):
@@ -243,7 +268,9 @@ def confirms_xattr_absence(root, parent, attr_name):
     try:
         with open_source(root, parent) as file:
             try:
-                return not _getxattr(file.fileno(), attr_name)
+                return not _getxattr(file.fileno(), attr_name, max_size=MAX_XATTR)
+            except _OversizedXattr:
+                return False
             except OSError as error:
                 return error.errno in _NO_XATTR_ERRNOS
     except (OSError, ValueError):
@@ -253,7 +280,7 @@ def confirms_xattr_absence(root, parent, attr_name):
 
 def write_xattr(target, attr_name, value, *, create_only=False):
     """Set a non-empty xattr on `target` without following symlinks. Returns False if unsupported."""
-    if not _has_xattr() or not safe_name(attr_name) or not value:
+    if not _has_xattr() or not safe_name(attr_name) or not value or len(value) > MAX_XATTR:
         return False
     try:
         if create_only:

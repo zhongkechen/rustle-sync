@@ -34,6 +34,7 @@ MODULUS = bytes.fromhex(
 MAX_RECORD = 16 * 1024 * 1024
 MAX_SUBSTREAM_BUFFER = MAX_RECORD + 64
 SESSION_BUFFER_BUDGET = 2 * MAX_SUBSTREAM_BUFFER
+IO_TIMEOUT = 15.0
 OPERATION_TIMEOUT = 180.0
 VERSION = b"3.1.3"
 HEARTBEAT_INTERVAL = 20.0
@@ -92,8 +93,16 @@ class Wire:
         self.outgoing.flush()
 
 
+def socket_io(call, *args):
+    try:
+        return call(*args)
+    except (BlockingIOError, BrokenPipeError, TimeoutError, ConnectionRefusedError) as error:
+        error.peer_transient_io = True
+        raise
+
+
 class SocketWire:
-    def __init__(self, sock, timeout=15, *, download=None, upload=None, cancelled=None):
+    def __init__(self, sock, timeout=IO_TIMEOUT, *, download=None, upload=None, cancelled=None):
         self.sock = sock
         self.timeout = timeout
         self.download = download
@@ -119,10 +128,12 @@ class SocketWire:
         while len(data) < size:
             remaining = min(self.timeout, deadline - time.monotonic())
             if remaining <= 0:
-                raise TimeoutError("Timed out waiting for peer bytes")
-            self.sock.settimeout(remaining)
+                error = TimeoutError("Timed out waiting for peer bytes")
+                error.peer_transient_io = True
+                raise error
+            socket_io(self.sock.settimeout, remaining)
             amount = min(size - len(data), IO_CHUNK)
-            chunk = self.sock.recv(min(amount, limiter.chunk_size()) if limiter is not None else amount)
+            chunk = socket_io(self.sock.recv, min(amount, limiter.chunk_size()) if limiter is not None else amount)
             if not chunk:
                 raise EOFError("Peer closed the connection")
             if limiter is not None:
@@ -133,14 +144,14 @@ class SocketWire:
         return bytes(data)
 
     def write(self, data):
-        self.sock.settimeout(self.timeout)
+        socket_io(self.sock.settimeout, self.timeout)
         if not self.authenticated or self.upload is None:
-            self.sock.sendall(data)
+            socket_io(self.sock.sendall, data)
             return
         remaining = memoryview(data)
         while remaining:
             size = self.upload.acquire(min(len(remaining), IO_CHUNK), self.cancelled)
-            self.sock.sendall(remaining[:size])
+            socket_io(self.sock.sendall, remaining[:size])
             remaining = remaining[size:]
 
 
@@ -166,7 +177,7 @@ class StreamCipher:
         return result
 
 
-def authenticate(wire, password, *, share=None):
+def _authenticate(wire, password, *, share=None):
     key = password if isinstance(password, StandardKey) else None
     if share is None:
         share = key.share if key is not None else sha(password)
@@ -180,8 +191,15 @@ def authenticate(wire, password, *, share=None):
     size, modulus = len(MODULUS), uint(MODULUS)
     if len(server_pub) > size or not 0 < uint(server_pub) < modulus or len(salt) != 16:
         raise ValueError("Invalid SRP offer")
+    full_encryption_auth = False
     if key is not None:
-        password = key.srp_password(offer.get(b"type"))
+        peer_type = offer.get(b"type")
+        password = key.srp_password(peer_type)
+        full_encryption_auth = (
+            key.enc_key is not None
+            and not key.is_ciphertext_only
+            and peer_type != _SRP_CIPHERTEXT_ONLY
+        )
     private = secrets.randbits(256) + modulus.bit_length()
     public = number(pow(2, private, modulus))
     multiplier = uint(sha(MODULUS + (2).to_bytes(size, "big")))
@@ -200,10 +218,21 @@ def authenticate(wire, password, *, share=None):
         answer[b"resp"], sha(public + proof + session)
     ):
         raise ValueError("SRP responder proof did not verify")
-    return share, StreamCipher(session[:20], nonce), StreamCipher(session[20:], answer[b"nonce"])
+    return (
+        share,
+        StreamCipher(session[:20], nonce),
+        StreamCipher(session[20:], answer[b"nonce"]),
+        session,
+        full_encryption_auth,
+    )
 
 
-def authenticate_responder(wire, get_password):
+def authenticate(wire, password, *, share=None):
+    share, tx, rx, session, _ = _authenticate(wire, password, share=share)
+    return share, tx, rx, session
+
+
+def _authenticate_responder(wire, get_password):
     if wire.read(6) != b"RESSN\x00":
         raise ValueError("Expected the standard-share SRP greeting")
     opening = read_dictionary(wire.read, limit=4096)
@@ -216,11 +245,18 @@ def authenticate_responder(wire, get_password):
     size, modulus = len(MODULUS), uint(MODULUS)
     salt = secrets.token_bytes(16)
     offer = {b"salt": salt}
+    full_encryption_auth = False
     if isinstance(password, StandardKey):
         key = password
         if key.is_ciphertext_only:
             offer[b"type"] = _SRP_CIPHERTEXT_ONLY
-        password = key.srp_password(opening.get(b"type"))
+        peer_type = opening.get(b"type")
+        password = key.srp_password(peer_type)
+        full_encryption_auth = (
+            key.enc_key is not None
+            and not key.is_ciphertext_only
+            and peer_type != _SRP_CIPHERTEXT_ONLY
+        )
     private = secrets.randbits(256) + modulus.bit_length()
     multiplier = uint(sha(MODULUS + (2).to_bytes(size, "big")))
     verifier = pow(2, uint(sha(salt + sha(share + b":" + password))), modulus)
@@ -242,7 +278,18 @@ def authenticate_responder(wire, get_password):
         raise ValueError("SRP initiator proof did not verify")
     nonce = secrets.token_bytes(16)
     wire.write(frame({b"nonce": nonce, b"resp": sha(peer_public + proof + session)}))
-    return share, StreamCipher(session[20:], nonce), StreamCipher(session[:20], initiator_nonce)
+    return (
+        share,
+        StreamCipher(session[20:], nonce),
+        StreamCipher(session[:20], initiator_nonce),
+        session,
+        full_encryption_auth,
+    )
+
+
+def authenticate_responder(wire, get_password):
+    share, tx, rx, session, _ = _authenticate_responder(wire, get_password)
+    return share, tx, rx, session
 
 
 def read_dictionary(read, *, limit):
@@ -273,6 +320,14 @@ def decode_record_sized(raw):
 
 class SubstreamClosed(EOFError):
     """The peer explicitly closed a single channel of the active tunnel."""
+
+
+class LocalPeerError(ValueError):
+    """A direct dial reached a peer with our own ID."""
+
+    def __init__(self, address, port):
+        super().__init__("Cannot sync with the local peer ID")
+        self.endpoint = (str(address), port)
 
 
 class Tunnel:
@@ -310,18 +365,21 @@ class Tunnel:
         self._tx_mux_buf = bytearray()
         self._tx_mux_since = 0.0
         self._rx_mux_buf = bytearray()
+        self._rx_heartbeats = 0
         self.compressed_tx_frames = 0
         self.compressed_rx_frames = 0
         self.compressed_tx_raw_bytes = 0
         self.compressed_tx_wire_bytes = 0
         if secure_share is None:
-            if isinstance(password, StandardKey):
-                password = password.for_manifest_transport()
-            self.share, self.tx, self.rx = authenticate(wire, password, share=share)
+            self.share, self.tx, self.rx, session, self.full_encryption_auth = _authenticate(
+                wire, password, share=share,
+            )
+            self.invite_binding = sha256(session)
             if verbose:
                 print("SRP proof verified", flush=True)
         else:
-            self.share, self.tx, self.rx = secure_share, None, None
+            self.share, self.tx, self.rx, self.full_encryption_auth = secure_share, None, None, False
+            self.invite_binding = None
         self.peer = generate_peer_id() if peer_id is None else peer_id
         self.last_tx = time.monotonic()
         wire_addr = getattr(address, "ipv4_mapped", None) or address
@@ -334,11 +392,15 @@ class Tunnel:
             code = hello.get(b"code")
             if secure_share is not None and code in (ADVANCED_ACCESS_REVOKED, 0x800F):
                 raise AdvancedAccessRevoked("Advanced access revoked by the authenticated peer")
+            if hello.get(b"p") == self.peer:
+                raise LocalPeerError(wire_addr, port)
             detail = hello.get(b"message", b"").decode("utf-8", "replace")
             raise ValueError(f"Peer rejected tunnel_connect (code={code}): {detail}")
         if hello.get(b"m") != b"tunnel_accept" or len(hello[b"p"]) != 20:
             raise ValueError("Expected tunnel_accept")
         self.remote_peer = hello[b"p"]
+        if self.remote_peer == self.peer:
+            raise LocalPeerError(wire_addr, port)
         self.pending = {}
         self.extra_buffered = None
         if verbose:
@@ -368,20 +430,26 @@ class Tunnel:
         tunnel._tx_mux_buf = bytearray()
         tunnel._tx_mux_since = 0.0
         tunnel._rx_mux_buf = bytearray()
+        tunnel._rx_heartbeats = 0
         tunnel.compressed_tx_frames = 0
         tunnel.compressed_rx_frames = 0
         tunnel.compressed_tx_raw_bytes = 0
         tunnel.compressed_tx_wire_bytes = 0
-        def transport_key(share):
-            key = get_password(share)
-            return key.for_manifest_transport() if isinstance(key, StandardKey) else key
-
         if secure_share is None:
-            tunnel.share, tunnel.tx, tunnel.rx = authenticate_responder(wire, transport_key)
+            tunnel.share, tunnel.tx, tunnel.rx, session, tunnel.full_encryption_auth = _authenticate_responder(
+                wire, get_password,
+            )
+            tunnel.invite_binding = sha256(session)
         else:
-            tunnel.share, tunnel.tx, tunnel.rx = secure_share, None, None
+            tunnel.share, tunnel.tx, tunnel.rx, tunnel.full_encryption_auth = secure_share, None, None, False
+            tunnel.invite_binding = None
         hello = read_dictionary(tunnel.read, limit=4096)
-        if hello[b"m"] != b"tunnel_connect" or len(hello[b"p"]) != 20 or hello[b"p"] == peer_id:
+        if hello[b"m"] != b"tunnel_connect" or len(hello[b"p"]) != 20:
+            raise ValueError("Invalid tunnel_connect")
+        if hello[b"p"] == peer_id:
+            # The dialer knows the actual destination of a hairpin connection.
+            # Reject explicitly so it can recognize itself instead of seeing EOF.
+            tunnel.send(frame({b"m": b"error", b"p": peer_id}))
             raise ValueError("Invalid tunnel_connect")
         if reject_revoked:
             tunnel.send(frame({b"m": b"error", b"code": ADVANCED_ACCESS_REVOKED,
@@ -502,6 +570,11 @@ class Tunnel:
                 self.mux(2, source)
         raise ValueError("No matching tunnel frame")
 
+    def _received_heartbeat(self):
+        self._rx_heartbeats += 1
+        if self._rx_heartbeats >= 64:
+            raise ValueError("Too many consecutive tunnel heartbeats")
+
     def _fill_rx_mux(self, min_bytes, deadline):
         if self._rx_mux_buf is None:
             self._rx_mux_buf = bytearray()
@@ -512,7 +585,10 @@ class Tunnel:
             length = mux_frame_length(header)
             op = header[5]
             payload = self.read(length - 10, deadline=deadline)
-            if op == 5:
+            if op == 5 and self._rx_mux_buf:
+                # An outer heartbeat cannot become bytes of a partially
+                # inflated inner frame. Finish that frame before yielding.
+                self._received_heartbeat()
                 continue
             if op == 6:
                 if not self.allow_compressed_rx:
@@ -537,7 +613,7 @@ class Tunnel:
                 self._rx_mux_buf.extend(payload)
         raise ValueError("Too many fragmented frames or tunnel heartbeats")
 
-    def read_frame(self, *, deadline=None):
+    def read_frame(self, *, deadline=None, yield_heartbeat=False):
         if deadline is None:
             deadline = time.monotonic() + OPERATION_TIMEOUT
         if self._tx_mux_buf:
@@ -555,7 +631,11 @@ class Tunnel:
             payload = bytes(self._rx_mux_buf[10:length])
             del self._rx_mux_buf[:length]
             if op == 5:
+                self._received_heartbeat()
+                if yield_heartbeat:
+                    return op, channel, payload
                 continue
+            self._rx_heartbeats = 0
             return op, channel, payload
         raise ValueError("Too many consecutive tunnel heartbeats")
 
@@ -626,8 +706,8 @@ def open_state(tunnel, public, password, local_root=None, *, version=VERSION,
     if advanced_key is None:
         hash_fn = sha256 if len(password) == 32 else sha
         check_pk = (lambda pk: len(pk) == 32 and hash_fn(pk) == password) if verify_public is None else verify_public
-        remote_public = remote[b"pk"]
-        if not check_pk(remote_public):
+        remote_public = remote.get(b"pk")
+        if remote_public is None or not check_pk(remote_public):
             if share_public is None or not check_pk(share_public):
                 raise ValueError("Remote identity does not match the authorized share")
             remote_public = share_public
@@ -825,10 +905,10 @@ class StandardKey:
 ShareKey = StandardKey
 
 
-def open_share(wire, address, port, key, *, peer_id=None):
+def open_share(wire, address, port, key, *, peer_id=None, verbose=True):
     material = StandardKey(key)
     public = material.public or Ed25519PrivateKey.generate().public_key().public_bytes_raw()
-    tunnel = Tunnel(wire, address, port, material, peer_id=peer_id)
+    tunnel = Tunnel(wire, address, port, material, peer_id=peer_id, verbose=verbose)
     channel, verifier, tree_hash = open_state(
         tunnel, public, material.password, bytes(material.digest_size),
         verify_public=material.verify_public,

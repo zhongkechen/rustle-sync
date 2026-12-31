@@ -20,8 +20,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::crypto::{random, read_path, sha1, ShareKey};
-use crate::folder::{display_path, visible_name, ArchiveDestinationExcluded, Folder, Preferences};
+use crate::crypto::{random, read_path, sha1, RelativePath, ShareKey};
+use crate::folder::{visible_name, ArchiveDestinationExcluded, Folder, Preferences};
 use crate::lan::Lan;
 use crate::peer::Session;
 use crate::rate::Rates;
@@ -35,8 +35,13 @@ mod jobs;
 mod master;
 mod migrate;
 mod nat;
+// Experimental format codec; do not change live M-key registration yet.
+#[allow(dead_code)]
+mod native_master_records;
 mod settings;
 pub(crate) mod sqlite_store;
+use crate::startup_config::{self, read_config};
+pub use crate::startup_config::{print_config, SAMPLE_CONFIG};
 mod watch;
 mod web;
 
@@ -67,6 +72,15 @@ fn rescan_interval(option: Option<f64>, configured: Option<f64>) -> Result<Durat
 
 fn sync_interval(rescan: Duration) -> Duration {
     rescan.min(MAX_SYNC_INTERVAL)
+}
+
+fn dht_refresh_interval(configured: Option<f64>) -> Result<Duration> {
+    let seconds = configured.unwrap_or(180.0);
+    ensure!(
+        (0.1..=86400.0).contains(&seconds),
+        "invalid DHT refresh interval"
+    );
+    Ok(Duration::from_secs_f64(seconds))
 }
 
 extern "C" fn stop_signal(_signal: libc::c_int) {
@@ -205,6 +219,7 @@ struct StartupFolder {
 
 #[derive(Clone, Default, Deserialize)]
 struct WebUi {
+    context: Option<String>,
     listen: Option<String>,
     api_key: Option<String>,
     login: Option<String>,
@@ -282,6 +297,10 @@ struct Registration {
     secret: String,
     #[serde(default)]
     local_id: Option<String>,
+    #[serde(default)]
+    native_link: Option<(String, i64)>,
+    #[serde(default)]
+    native_pending: bool,
     hosts: Vec<KnownHost>,
     #[serde(default)]
     name: String,
@@ -378,6 +397,7 @@ struct Node {
     direct_upgrade_interval: Duration,
     sync_interval: Duration,
     discovered_peers: Mutex<Discovered>,
+    self_endpoints: Mutex<discovery::SelfEndpoints>,
     lan_discovered_peers: Mutex<Discovered>,
     peer_history: Arc<Mutex<PeerHistory>>,
     diagnostics: Arc<diagnostics::Diagnostics>,
@@ -415,24 +435,214 @@ type PeerHistory = BTreeMap<(Vec<u8>, PeerId), PeerStatus>;
 struct PeerStatus {
     name: Option<String>,
     sessions: usize,
+    direct_sessions: usize,
     last_seen: i64,
     transport: &'static str,
     address: Option<SocketAddr>,
     last_direct: Option<Instant>,
+    last_reconciled: Option<Instant>,
+}
+
+fn peer_contact_status(
+    history: &PeerHistory,
+    share: &[u8],
+    peer: Option<PeerId>,
+) -> (bool, bool, Option<Instant>) {
+    peer.and_then(|peer| {
+        let status = history.get(&(share.to_vec(), peer))?;
+        Some((
+            status.sessions != 0,
+            status.sessions != 0 && status.direct_sessions == 0,
+            status.last_direct,
+        ))
+    })
+    .unwrap_or_default()
+}
+
+/// The authenticated session already decided whether its failure was
+/// actionable for the folder. Preserve that decision through connect().
+#[derive(Debug)]
+struct PeerSessionFailure(String);
+impl std::fmt::Display for PeerSessionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Render diagnostics as a single bounded stderr line, without interpreting
+/// peer-controlled text as terminal control characters.
+fn verbose_peer_error(error: &anyhow::Error) -> String {
+    if let Some(opening) = error.downcast_ref::<crate::wire::InvalidOpeningLength>() {
+        return format!("{error}: length={} prefix=0x{:08x}", opening.0, opening.0);
+    }
+    let text = format!("{error:#}");
+    let mut safe = String::new();
+    for ch in text.chars().take(512) {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            safe.extend(ch.escape_default());
+        } else {
+            safe.push(ch);
+        }
+    }
+    if text.chars().count() > 512 {
+        safe.push_str("...");
+    }
+    // Preserve the I/O kind even when the underlying error has its own text.
+    if let Some(io) = error.downcast_ref::<io::Error>() {
+        format!("{:?}: {safe}", io.kind())
+    } else {
+        safe
+    }
+}
+
+struct SessionExit {
+    started: Instant,
+    transport: &'static str,
+    incoming: bool,
+    peer_tag: String,
+    address: Option<SocketAddr>,
+}
+
+impl SessionExit {
+    fn new(tunnel: &Tunnel, incoming: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            transport: tunnel.transport(),
+            incoming,
+            peer_tag: hex::encode(&tunnel.remote[..4]),
+            address: tunnel.address(),
+        }
+    }
+
+    fn summary(&self, result: &Result<bool>) -> String {
+        let direction = if self.incoming { "inbound" } else { "outbound" };
+        let address = self
+            .address
+            .map_or_else(|| "unknown".to_owned(), |addr| addr.to_string());
+        let outcome = match result {
+            Ok(_) => "ok".to_owned(),
+            Err(error) => format!("error: {}", verbose_peer_error(error)),
+        };
+        format!(
+            "Peer session ended: transport={} direction={direction} peer={} remote={address} elapsed_ms={} outcome={outcome}",
+            self.transport,
+            self.peer_tag,
+            self.started.elapsed().as_millis(),
+        )
+    }
+}
+
+// Contact health is not the UI's five-second online indicator. Allow
+// three missed idle polls and a bounded in-flight operation, but never
+// let a stale or merely discovered peer mask a folder-wide outage.
+fn healthy_peer(peer: &PeerStatus, now: Instant) -> bool {
+    let grace = 3 * crate::peer::MAX_IDLE_POLL
+        + if peer.sessions > 0 {
+            crate::wire::OPERATION_TIMEOUT
+        } else {
+            crate::wire::IO_TIMEOUT
+        };
+    peer.last_reconciled
+        .is_some_and(|last| now.saturating_duration_since(last) < grace)
+}
+
+fn alternate_healthy_peer(
+    history: &PeerHistory,
+    share: &[u8],
+    failed: Option<PeerId>,
+    failed_addresses: &[SocketAddr],
+    now: Instant,
+) -> bool {
+    history.iter().any(|((id, peer_id), peer)| {
+        id == share
+            && Some(*peer_id) != failed
+            && !peer
+                .address
+                .is_some_and(|address| failed_addresses.contains(&address))
+            && healthy_peer(peer, now)
+    })
+}
+
+fn redundant_peer_error(
+    history: &PeerHistory,
+    id: &(Vec<u8>, PeerId),
+    error: &anyhow::Error,
+) -> bool {
+    error.is::<crate::wire::PeerTransientIo>()
+        && alternate_healthy_peer(history, &id.0, Some(id.1), &[], Instant::now())
 }
 
 type ContactKey = (String, String, bool);
+type ContactRevision = (u64, u64, usize, bool, bool);
+type RelayContactKey = (String, PeerId);
+const OUTBOUND_IDLE_WARMUP: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
 struct Contacts {
     active: HashSet<ContactKey>,
     started: HashMap<ContactKey, ContactAttempt>,
+    // A relay reaches a peer ID, not one of its advertised addresses.
+    // Keep its lease and idle/backoff history independent of direct routes.
+    relays: HashMap<RelayContactKey, (bool, ContactAttempt)>,
+    // Last successful outbound direct route. Keep it preferred between polls,
+    // but discard it on failure or when its discovery disappears.
+    preferred_direct: HashMap<RelayContactKey, ContactKey>,
 }
+
+impl Contacts {
+    fn begin_relay(
+        &mut self,
+        key: &RelayContactKey,
+        now: Instant,
+        revision: ContactRevision,
+    ) -> bool {
+        if self.relays.len() >= 8192 && !self.relays.contains_key(key) {
+            self.relays.retain(|_, (active, attempt)| {
+                *active || now.saturating_duration_since(attempt.started) < Duration::from_secs(600)
+            });
+            if self.relays.len() >= 8192 {
+                return false;
+            }
+        }
+        let (active, attempt) = self
+            .relays
+            .entry(key.clone())
+            .or_insert_with(|| (false, ContactAttempt::new(now)));
+        if *active || attempt.waiting(now) || attempt.idle_waiting(now, revision) {
+            return false;
+        }
+        *active = true;
+        attempt.started = now;
+        true
+    }
+
+    fn finish_relay(
+        &mut self,
+        key: &RelayContactKey,
+        now: Instant,
+        revision: ContactRevision,
+        unchanged: bool,
+        result: &Result<Option<bool>>,
+    ) {
+        if let Some((active, attempt)) = self.relays.get_mut(key) {
+            *active = false;
+            if unchanged && matches!(result, Ok(Some(true))) {
+                attempt.finish_idle(now, revision);
+            } else {
+                attempt.finish(now, matches!(result, Ok(Some(_))));
+            }
+        }
+    }
+}
+
+const MAX_CONTACT_BACKOFF_SECS: u64 = 300;
+const MAX_DIRECT_UPGRADE_SHIFT: u32 = 5;
 
 struct ContactAttempt {
     started: Instant,
     failures: u32,
     retry_at: Option<Instant>,
+    idle: Option<(ContactRevision, u8, Instant, Instant)>,
 }
 
 impl ContactAttempt {
@@ -441,18 +651,54 @@ impl ContactAttempt {
             started: now,
             failures: 0,
             retry_at: None,
+            idle: None,
         }
     }
 
     fn finish(&mut self, now: Instant, succeeded: bool) {
+        self.idle = None;
         if succeeded {
             self.failures = 0;
             self.retry_at = None;
         } else {
-            self.failures = (self.failures + 1).min(6);
-            // Match the existing Python direct-contact retry range.
-            self.retry_at = Some(now + Duration::from_secs((1u64 << self.failures).min(60)));
+            self.failures = (self.failures + 1).min(9);
+            // Match the Python direct-contact retry range (capped at 5 minutes).
+            self.retry_at = Some(
+                now + Duration::from_secs((1u64 << self.failures).min(MAX_CONTACT_BACKOFF_SECS)),
+            );
         }
+    }
+
+    fn direct_upgrade_delay(&self, base: Duration) -> Duration {
+        if base.is_zero() || self.failures == 0 {
+            return base;
+        }
+        let scale = 1u32 << self.failures.min(MAX_DIRECT_UPGRADE_SHIFT);
+        let ceiling = Duration::from_secs(MAX_CONTACT_BACKOFF_SECS).max(base);
+        base.saturating_mul(scale).min(ceiling)
+    }
+
+    fn finish_idle(&mut self, now: Instant, revision: ContactRevision) {
+        let previous = self
+            .idle
+            .filter(|(previous, _, _, _)| *previous == revision);
+        let first = previous.map_or(now, |(_, _, _, first)| first);
+        let (streak, due) = if now.saturating_duration_since(first) < OUTBOUND_IDLE_WARMUP {
+            // An unchanged snapshot can occur during a burst of peer
+            // publications. Keep normal polling until it stays quiet.
+            (0, now)
+        } else {
+            let streak = previous.map_or(1, |(_, count, _, _)| count.saturating_add(1).min(2));
+            (streak, now + crate::peer::idle_poll(streak))
+        };
+        self.failures = 0;
+        self.retry_at = None;
+        self.idle = Some((revision, streak, due, first));
+    }
+
+    fn idle_waiting(&self, now: Instant, revision: ContactRevision) -> bool {
+        self.idle
+            .is_some_and(|(previous, _, due, _)| previous == revision && now < due)
     }
 
     fn waiting(&self, now: Instant) -> bool {
@@ -467,6 +713,9 @@ struct Contact<'a> {
     peer: Option<PeerId>,
     utp_only: bool,
     tracker_seen: Option<Instant>,
+    standard_lan: bool,
+    // Anonymous DHT contacts differ from explicitly configured known hosts.
+    dht_only: bool,
 }
 
 impl Contact<'_> {
@@ -524,6 +773,7 @@ impl Node {
                 prefs,
                 posix_fs_acl_mode,
             )?;
+            folder.revalidate_staged_pieces()?;
             folders.insert(id.clone(), Arc::new(folder));
         }
         let effective = persisted.settings.get_or_insert(settings);
@@ -584,6 +834,7 @@ impl Node {
             direct_upgrade_interval: Duration::from_secs_f64(direct_upgrade),
             sync_interval,
             discovered_peers: Mutex::new(Discovered::new()),
+            self_endpoints: Mutex::default(),
             lan_discovered_peers: Mutex::new(Discovered::new()),
             peer_history: Arc::new(Mutex::new(BTreeMap::new())),
             sync_max_time_diff: config.sync_max_time_diff.unwrap_or_default(),
@@ -634,15 +885,31 @@ impl Node {
             !root.starts_with(&self.storage) && !self.storage.starts_with(&root),
             "folder and daemon storage must be separate"
         );
-        let link = input.link.as_deref().map(links::parse_folder).transpose()?;
         ensure!(
-            link.is_none() || input.secret.is_none(),
-            "provide a link or a key"
+            input.master != Some(true),
+            "add identity keys through the master endpoint"
         );
+        let secret = input
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let explicit_link = input
+            .link
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let secret_is_link = secret
+            .is_some_and(|value| value.starts_with("http://") || value.starts_with("https://"));
+        let link_text = explicit_link.or(secret.filter(|_| secret_is_link));
+        if let (Some(link), Some(secret)) = (link_text, secret) {
+            ensure!(secret == link, "provide a link or a key");
+        }
+        let link = link_text.map(links::parse_folder).transpose()?;
         let (key, link_name, link_hosts) = match link {
             Some(link) => (link.key, link.name, link.hosts),
             None => (
-                match input.secret.as_deref().filter(|key| !key.is_empty()) {
+                match secret {
                     Some(secret) => ShareKey::parse(secret)?,
                     None => ShareKey::generate(input.version, input.encrypted)?,
                 },
@@ -715,6 +982,8 @@ impl Node {
             "unsupported standard share key"
         );
         let entry = Registration {
+            native_pending: false,
+            native_link: None,
             local_id: Some(
                 previous
                     .and_then(|old| old.local_id.clone())
@@ -723,15 +992,28 @@ impl Node {
             path: root.clone(),
             secret: key.text.clone(),
             name,
-            hosts: if let Some(hosts) = &input.known_hosts {
-                master::known_hosts(hosts)?
-            } else if link_hosts.is_empty() {
-                previous.map(|old| old.hosts.clone()).unwrap_or_default()
-            } else {
-                link_hosts
+            hosts: {
+                let supplied = input
+                    .known_hosts
+                    .as_ref()
+                    .map(master::known_hosts)
+                    .transpose()?;
+                let mut hosts = link_hosts
                     .iter()
                     .map(|text| KnownHost::parse(text))
-                    .collect::<Result<_>>()?
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(supplied) = supplied {
+                    for host in supplied {
+                        if !hosts.iter().any(|existing| existing.id() == host.id()) {
+                            hosts.push(host);
+                        }
+                    }
+                    hosts
+                } else if hosts.is_empty() {
+                    previous.map(|old| old.hosts.clone()).unwrap_or_default()
+                } else {
+                    hosts
+                }
             },
             disconnected: false,
             job: None,
@@ -779,6 +1061,7 @@ impl Node {
                 link: None,
                 version: None,
                 encrypted: None,
+                master: None,
                 name: None,
                 selective: share.selective_sync,
                 // Explicit startup configuration intentionally registers existing data.
@@ -842,6 +1125,9 @@ impl Node {
         let prefix = stream.prefix()?;
         if prefix != *b"RESS" {
             ensure!(expected.is_none(), "advanced shares require direct TCP");
+            if crate::wire::is_bittorrent_opening(&prefix) {
+                return Ok(());
+            }
             let (socket, share) = stream.advanced_opening(prefix)?;
             return self.accept_advanced(socket, share);
         }
@@ -879,7 +1165,7 @@ impl Node {
             return self.serve_invitation(tunnel);
         };
         self.configure_tunnel(&mut tunnel);
-        self.sync_session(tunnel, folder, true)
+        self.sync_session(tunnel, folder, true).map(|_| ())
     }
 
     fn standard_psk_folder(&self, share: &[u8]) -> Option<Arc<Folder>> {
@@ -998,7 +1284,7 @@ impl Node {
             "standard TLS-PSK share unavailable"
         );
         self.configure_tunnel(&mut tunnel);
-        self.sync_session(tunnel, folder, true)
+        self.sync_session(tunnel, folder, true).map(|_| ())
     }
 
     fn schedule(self: Arc<Self>, interval: Duration) {
@@ -1006,9 +1292,9 @@ impl Node {
             let generation = *self.changes.0.lock().unwrap();
             self.apply_policy(&self.registered.lock().unwrap().persisted);
             if !self.paused.load(Ordering::Acquire) {
+                self.log(self.refresh_master());
                 self.tick();
                 self.schedule_advanced();
-                self.log(self.refresh_master());
             }
             let guard = self.changes.0.lock().unwrap();
             let _wait = self
@@ -1084,6 +1370,15 @@ impl Node {
                             continue;
                         }
                         let scan = folder.scan();
+                        if !roots.contains(&folder.root)
+                            || changed.as_ref().is_some_and(|event| {
+                                event
+                                    .as_ref()
+                                    .is_none_or(|paths| paths.contains(&folder.root))
+                            })
+                        {
+                            folder.notify_sync();
+                        }
                         let suspect_root = scan
                             .as_ref()
                             .is_err_and(|error| error.is::<crate::folder::RootUnavailable>());
@@ -1093,13 +1388,29 @@ impl Node {
                                     self.diagnostics
                                         .observe_folder_error(id.into(), Some(error));
                                 }
-                            } else if self.diagnostics.folder_error(id)
-                                == json!(crate::folder::RootUnavailable.to_string())
+                            } else if let Some(message) = folder
+                                .install_error_message()
+                                .map(str::to_owned)
+                                .or_else(|| folder.name_conflict_message())
                             {
+                                self.diagnostics.observe_folder_error(
+                                    id.into(),
+                                    Some(&anyhow::anyhow!(message)),
+                                );
+                            } else if {
+                                let previous = self.diagnostics.folder_error(id);
+                                previous == json!(crate::folder::RootUnavailable.to_string())
+                                    || previous == json!(crate::folder::NO_CLOBBER_UNSUPPORTED)
+                                    || previous.as_str().is_some_and(|message| {
+                                        message.starts_with("Cannot store encrypted name:")
+                                    })
+                            } {
                                 self.diagnostics.clear_folder(id);
                             }
                         }
-                        self.log(scan.and_then(|_| folder.finish_cached()));
+                        self.log(scan.and_then(|_| {
+                            folder.finish_cached(|| self.rates.download_commit(&self.paused))
+                        }));
                         if expire && !suspect_root {
                             self.log(folder.expire_archive(retention));
                         }
@@ -1173,19 +1484,40 @@ impl Node {
                     peer: None,
                     utp_only: false,
                     tracker_seen: None,
+                    standard_lan: false,
+                    dht_only: false,
                 });
             }
         }
         {
             let mut attempts = self.contacts.lock().unwrap();
             if attempts.started.len() >= 8192 {
-                let Contacts { active, started } = &mut *attempts;
+                let Contacts {
+                    active, started, ..
+                } = &mut *attempts;
                 started.retain(|key, attempt| {
                     state.folders.contains_key(&key.0)
                         && attempt.started.elapsed() < Duration::from_secs(600)
                         || active.contains(key)
                 });
             }
+            let known_routes: HashSet<_> = candidates
+                .iter()
+                .filter_map(|candidate| {
+                    Some(((candidate.id.to_owned(), candidate.peer?), candidate.key()))
+                })
+                .collect();
+            attempts
+                .preferred_direct
+                .retain(|peer, route| known_routes.contains(&(peer.clone(), route.clone())));
+            candidates.retain(|candidate| {
+                candidate.peer.is_none_or(|peer| {
+                    attempts
+                        .preferred_direct
+                        .get(&(candidate.id.to_owned(), peer))
+                        .is_none_or(|route| *route == candidate.key())
+                })
+            });
             candidates.sort_by_cached_key(|contact| {
                 attempts
                     .started
@@ -1233,7 +1565,16 @@ impl Node {
             !entry.disconnected && entry.prefs.searchlan && !entry.prefs.paused
         }) {
             self.observe_lan_peer(&id, remote, address);
-            self.start_contact(&id, address.into(), &state.folders[&id], Some(remote));
+            self.start_contact_using(Contact {
+                id: &id,
+                host: address.into(),
+                folder: &state.folders[&id],
+                peer: Some(remote),
+                utp_only: false,
+                tracker_seen: None,
+                standard_lan: state.persisted.folders[&id].user_share(),
+                dht_only: false,
+            });
         }
     }
 
@@ -1251,23 +1592,28 @@ impl Node {
             peer: expected,
             utp_only: false,
             tracker_seen: None,
+            standard_lan: false,
+            dht_only: false,
         });
     }
 
     fn start_contact_using(self: &Arc<Self>, candidate: Contact<'_>) {
         let key = candidate.key();
         let (active, relaying, _) = self.contact_status(candidate.folder, candidate.peer);
+        let revision = self.contact_revision(candidate.folder);
         let mut contacts = self.contacts.lock().unwrap();
         let now = Instant::now();
         let attempt = contacts.started.get(&key);
         let defer = if active {
-            // Keep direct upgrades on their configured cadence while a relay
+            // Back off direct upgrades on repeated failures while a relay
             // session is already serving the peer.
             !relaying
-                || attempt
-                    .is_some_and(|a| now.duration_since(a.started) < self.direct_upgrade_interval)
+                || attempt.is_some_and(|a| {
+                    now.duration_since(a.started)
+                        < a.direct_upgrade_delay(self.direct_upgrade_interval)
+                })
         } else {
-            attempt.is_some_and(|a| a.waiting(now))
+            attempt.is_some_and(|a| a.waiting(now) || a.idle_waiting(now, revision))
         };
         if defer {
             return;
@@ -1294,19 +1640,38 @@ impl Node {
             peer,
             utp_only,
             tracker_seen,
+            standard_lan,
+            dht_only,
             ..
         } = candidate;
         let node = Arc::clone(self);
         thread::spawn(move || {
-            let result = node.connect(host, folder, peer, utp_only, tracker_seen);
+            let result = node.connect(
+                host,
+                Arc::clone(&folder),
+                peer,
+                utp_only,
+                tracker_seen,
+                standard_lan,
+                dht_only,
+            );
+            let unchanged = node.contact_revision(&folder) == revision;
             {
                 let mut contacts = node.contacts.lock().unwrap();
                 contacts.active.remove(&key);
                 if let Some(attempt) = contacts.started.get_mut(&key) {
-                    attempt.finish(Instant::now(), matches!(&result, Ok(true)));
+                    if unchanged && matches!(&result, Ok(Some(true))) {
+                        attempt.finish_idle(Instant::now(), revision);
+                    } else {
+                        attempt.finish(Instant::now(), matches!(&result, Ok(Some(_))));
+                    }
                 }
             }
             if let Err(error) = &result {
+                if error.is::<PeerSessionFailure>() {
+                    node.log(result.map(|_| ()));
+                    return;
+                }
                 let local = node
                     .registered
                     .lock()
@@ -1317,11 +1682,32 @@ impl Node {
                     .filter(|entry| entry.user_share() && !entry.disconnected)
                     .and_then(|entry| entry.local_id.clone());
                 if let Some(id) = local {
-                    node.diagnostics.observe_folder_error(id, Some(error));
+                    let suppressed = error.is::<crate::wire::PeerTransientIo>()
+                        && alternate_healthy_peer(
+                            &node.peer_history.lock().unwrap(),
+                            &folder.key.share,
+                            peer,
+                            &[],
+                            Instant::now(),
+                        );
+                    if !suppressed {
+                        node.diagnostics.observe_folder_error(id, Some(error));
+                    }
                 }
             }
             node.log(result.map(|_| ()));
         });
+    }
+
+    fn contact_revision(&self, folder: &Folder) -> ContactRevision {
+        let (index, hint) = folder.sync_revision();
+        (
+            index,
+            hint,
+            self.network_reloads.load(Ordering::Acquire),
+            self.rates.download.enabled(),
+            self.rates.upload.enabled(),
+        )
     }
 
     fn contact_status(
@@ -1329,16 +1715,7 @@ impl Node {
         folder: &Folder,
         peer: Option<PeerId>,
     ) -> (bool, bool, Option<Instant>) {
-        peer.and_then(|peer| {
-            let history = self.peer_history.lock().unwrap();
-            let status = history.get(&(folder.key.share.clone(), peer))?;
-            Some((
-                status.sessions != 0,
-                status.transport == "relay",
-                status.last_direct,
-            ))
-        })
-        .unwrap_or_default()
+        peer_contact_status(&self.peer_history.lock().unwrap(), &folder.key.share, peer)
     }
 
     fn connect(
@@ -1348,15 +1725,52 @@ impl Node {
         expected: Option<PeerId>,
         utp_only: bool,
         tracker_seen: Option<Instant>,
-    ) -> Result<bool> {
+        standard_lan: bool,
+        dht_only: bool,
+    ) -> Result<Option<bool>> {
+        let route = (hex::encode(&folder.key.share), host.id(), utp_only);
+        let peer_route = expected.map(|peer| (route.0.clone(), peer));
+        let direct_active = || {
+            let (active, relaying, _) = self.contact_status(&folder, expected);
+            active && !relaying
+        };
+        let remember_direct = |result: &Result<bool>| {
+            if let Some(peer) = &peer_route {
+                let mut contacts = self.contacts.lock().unwrap();
+                if result.is_ok() {
+                    contacts
+                        .preferred_direct
+                        .insert(peer.clone(), route.clone());
+                } else if contacts.preferred_direct.get(peer) == Some(&route) {
+                    contacts.preferred_direct.remove(peer);
+                }
+            }
+        };
+        let mut self_dial = None;
+        let mut skipped_self = false;
         if self.tcp_enabled && !utp_only {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
+                    // A Tracker observation can arrive after tick() took its
+                    // discovery snapshot but before this worker starts dialing.
+                    if dht_only && self.is_self_endpoint(address, Instant::now()) {
+                        skipped_self = true;
+                        continue;
+                    }
+                    if direct_active() {
+                        return Ok(Some(false));
+                    }
                     if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(2))
                     {
-                        match self.connect_tunnel(stream.into(), &folder, expected) {
+                        match self.connect_tunnel(stream.into(), &folder, expected, standard_lan) {
                             Ok(tunnel) => {
-                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                                let result = self.sync_session(tunnel, folder, false);
+                                remember_direct(&result);
+                                return result.map(Some);
+                            }
+                            Err(error) if error.is::<crate::wire::LocalPeerError>() => {
+                                self.record_self_endpoint(address);
+                                self_dial = Some(address);
                             }
                             Err(error) => self.log(Err(error)),
                         }
@@ -1371,15 +1785,42 @@ impl Node {
         {
             if let Ok(addresses) = host.addresses() {
                 for address in addresses {
+                    if self_dial == Some(address) {
+                        continue;
+                    }
+                    // Revalidate again before uTP fallback, not just TCP.
+                    if dht_only && self.is_self_endpoint(address, Instant::now()) {
+                        skipped_self = true;
+                        continue;
+                    }
+                    if direct_active() {
+                        return Ok(Some(false));
+                    }
                     if let Ok(stream) = endpoint.connect(address) {
-                        match self.connect_tunnel(Stream::Utp(stream, address), &folder, expected) {
+                        match self.connect_tunnel(
+                            Stream::Utp(stream, address),
+                            &folder,
+                            expected,
+                            false,
+                        ) {
                             Ok(tunnel) => {
-                                return self.sync_session(tunnel, folder, false).map(|()| true)
+                                let result = self.sync_session(tunnel, folder, false);
+                                remember_direct(&result);
+                                return result.map(Some);
+                            }
+                            Err(error) if error.is::<crate::wire::LocalPeerError>() => {
+                                self.record_self_endpoint(address);
                             }
                             Err(error) => self.log(Err(error)),
                         }
                     }
                 }
+            }
+        }
+        if let Some(peer) = &peer_route {
+            let mut contacts = self.contacts.lock().unwrap();
+            if contacts.preferred_direct.get(peer) == Some(&route) {
+                contacts.preferred_direct.remove(peer);
             }
         }
         let (active, _, direct) = self.contact_status(&folder, expected);
@@ -1389,16 +1830,53 @@ impl Node {
                 && folder.preferences().relay
                 && tracker_seen.is_some_and(|seen| seen.elapsed() >= self.relay_fallback_delay)
                 && direct.is_none_or(|last| {
-                    last.elapsed() >= self.relay_fallback_delay.max(3 * self.sync_interval)
+                    last.elapsed()
+                        >= self.relay_fallback_delay.max(3 * self.sync_interval).max(
+                            Duration::from_secs(crate::peer::DIRECT_ROUTE_RECENT_SECONDS),
+                        )
                 })
         }) {
-            let clients = self.relay_clients.lock().unwrap().clone();
-            for client in clients {
-                if let Ok(stream) = client.connect(remote) {
-                    let tunnel = self.connect_tunnel(stream, &folder, expected)?;
-                    return self.sync_session(tunnel, folder, false).map(|()| true);
-                }
+            // Track the relay fallback once per share and peer, even when
+            // several Tracker addresses or transports reach this branch.
+            // Do not prevent the independent direct connection attempts.
+            let key = (hex::encode(&folder.key.share), remote);
+            let revision = self.contact_revision(&folder);
+            if !self
+                .contacts
+                .lock()
+                .unwrap()
+                .begin_relay(&key, Instant::now(), revision)
+            {
+                // A deferred relay is not a failed direct route. Reconsider
+                // it on the normal tick so a changed revision can wake it.
+                return Ok(Some(false));
             }
+            let result = (|| {
+                let clients = self.relay_clients.lock().unwrap().clone();
+                for client in clients {
+                    if let Ok(stream) = client.connect(remote) {
+                        let tunnel = self.connect_tunnel(stream, &folder, expected, false)?;
+                        return self
+                            .sync_session(tunnel, Arc::clone(&folder), false)
+                            .map(Some);
+                    }
+                }
+                Ok(None)
+            })();
+            let unchanged = self.contact_revision(&folder) == revision;
+            self.contacts.lock().unwrap().finish_relay(
+                &key,
+                Instant::now(),
+                revision,
+                unchanged,
+                &result,
+            );
+            return result;
+        }
+        if dht_only && skipped_self {
+            // An invalidated discovery is not a failed attempt; do not
+            // penalize an explicitly configured contact with the same key.
+            return Ok(Some(false));
         }
         if expected.is_none() && !active {
             let id = hex::encode(&folder.key.share);
@@ -1417,11 +1895,24 @@ impl Node {
                 })
                 .and_then(|entry| entry.local_id.clone());
             if let Some(id) = local {
+                let addresses: Vec<_> = host.addresses().map(Iterator::collect).unwrap_or_default();
+                let redundant = !addresses.is_empty()
+                    && alternate_healthy_peer(
+                        &self.peer_history.lock().unwrap(),
+                        &folder.key.share,
+                        None,
+                        &addresses,
+                        Instant::now(),
+                    );
                 let error = anyhow::anyhow!("Could not connect to known peer {}", host.id());
-                self.diagnostics.observe_folder_error(id, Some(&error));
+                if redundant {
+                    self.log(Err(error));
+                } else {
+                    self.diagnostics.observe_folder_error(id, Some(&error));
+                }
             }
         }
-        Ok(active)
+        Ok(active.then_some(false))
     }
 
     fn connect_tunnel(
@@ -1429,12 +1920,26 @@ impl Node {
         stream: Stream,
         folder: &Folder,
         expected: Option<PeerId>,
+        standard_lan: bool,
     ) -> Result<Tunnel> {
         let mut tunnel = if folder.key.advanced.is_some() {
             let Stream::Tcp(socket) = stream else {
                 bail!("advanced shares require direct TCP")
             };
             self.connect_advanced(socket, folder)?
+        } else if standard_lan
+            && matches!(folder.key.kind, b'A' | b'B')
+            && expected.is_some_and(|id| id[0] >> 4 >= 2)
+        {
+            let Stream::Tcp(socket) = stream else {
+                bail!("standard TLS-PSK requires direct TCP")
+            };
+            Tunnel::connect_standard_tls(
+                socket,
+                self.peer,
+                &folder.key.share,
+                &folder.key.password,
+            )?
         } else {
             Tunnel::connect(stream, self.peer, &folder.key.share, folder.credential())?
         };
@@ -1455,8 +1960,10 @@ impl Node {
         }
     }
 
-    fn sync_session(&self, tunnel: Tunnel, folder: Arc<Folder>, incoming: bool) -> Result<()> {
+    fn sync_session(&self, tunnel: Tunnel, folder: Arc<Folder>, incoming: bool) -> Result<bool> {
+        let exit = self.verbose.then(|| SessionExit::new(&tunnel, incoming));
         let id = (tunnel.share.clone(), tunnel.remote);
+        let direct = tunnel.transport() != "relay";
         {
             let mut peers = self.peer_history.lock().unwrap();
             if peers.len() >= 4096 {
@@ -1467,12 +1974,15 @@ impl Node {
                 let status = peers.entry(id.clone()).or_insert(PeerStatus {
                     name: None,
                     sessions: 0,
+                    direct_sessions: 0,
                     last_seen: 0,
                     transport: tunnel.transport(),
                     address: tunnel.address(),
                     last_direct: None,
+                    last_reconciled: None,
                 });
                 status.sessions += 1;
+                status.direct_sessions += usize::from(direct);
                 status.last_seen = crate::folder::now();
                 status.transport = tunnel.transport();
                 status.address = tunnel.address();
@@ -1503,11 +2013,13 @@ impl Node {
         let inspect_files = local_id.is_some() && folder.key.kind != b'F';
         let mut session = Session::new(
             tunnel,
-            folder,
+            Arc::clone(&folder),
             Arc::clone(&self.paused),
             Arc::clone(&self.rates),
         );
         session.policy(device, self.sync_max_time_diff);
+        session.idle_backoff(local_id.is_some());
+        session.verbose(self.verbose);
         let history = Arc::clone(&self.peer_history);
         let peer_key = id.clone();
         session.on_peer_name(Box::new(move |name| {
@@ -1515,6 +2027,13 @@ impl Node {
                 if status.name.as_deref() != Some(name) {
                     status.name = Some(name.to_owned());
                 }
+            }
+        }));
+        let history = Arc::clone(&self.peer_history);
+        let peer_key = id.clone();
+        session.on_reconciled(Box::new(move || {
+            if let Some(status) = history.lock().unwrap().get_mut(&peer_key) {
+                status.last_reconciled = Some(Instant::now());
             }
         }));
         if inspect_files {
@@ -1527,21 +2046,59 @@ impl Node {
         let result = session.run(incoming);
         let compressed_tx_bytes = session.compressed_tx_bytes();
         drop(session);
-        self.diagnostics.count_completed(compressed_tx_bytes);
-        if let Some(id) = local_id {
-            self.diagnostics
-                .observe_folder_error(id, result.as_ref().err());
+        self.diagnostics
+            .count_completed(compressed_tx_bytes, incoming);
+        if let Some(local_id) = local_id {
+            // Suppress only a transient transport error from one authenticated
+            // peer while another has recently reconciled this same share,
+            // including verified peers between idle polls. Keep its retry
+            // and verbose diagnostics; do not clear an existing folder error
+            // just because this failure is routine.
+            let suppress = result.as_ref().err().is_some_and(|error| {
+                redundant_peer_error(&self.peer_history.lock().unwrap(), &id, error)
+            });
+            if let Some(message) = folder.install_error_message() {
+                self.diagnostics
+                    .observe_folder_error(local_id, Some(&anyhow::anyhow!(message)));
+            } else if !suppress {
+                // A successful metadata reconciliation does not imply that
+                // a destination name conflict has been resolved.
+                let conflict = result
+                    .is_ok()
+                    .then(|| folder.name_conflict_message())
+                    .flatten()
+                    .map(anyhow::Error::msg);
+                self.diagnostics
+                    .observe_folder_error(local_id, result.as_ref().err().or(conflict.as_ref()));
+            }
         }
         if let Some(status) = self.peer_history.lock().unwrap().get_mut(&id) {
             status.sessions = status.sessions.saturating_sub(1);
+            status.direct_sessions = status.direct_sessions.saturating_sub(usize::from(direct));
             status.last_seen = crate::folder::now();
+            if direct
+                && (result.is_ok()
+                    || result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| error.downcast_ref::<io::Error>())
+                        .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof))
+            {
+                status.last_direct = Some(Instant::now());
+            }
         }
-        result
+        if let Some(exit) = exit {
+            eprintln!("{}", exit.summary(&result));
+        }
+        result.map_err(|error| {
+            let context = PeerSessionFailure(error.to_string());
+            error.context(context)
+        })
     }
 
     fn peer_statuses(&self, share: &[u8], unavailable: bool) -> Vec<Value> {
         self.peer_history.lock().unwrap().iter().filter(|((id, peer), _)| id == share && peer != &self.peer).map(|((_, peer), data)| {
-            let online = data.sessions > 0 || (crate::folder::now() - data.last_seen) < 5;
+            let online = data.sessions > 0 || (crate::folder::now() - data.last_seen) < crate::peer::PEER_RECENT_SECONDS;
             json!({"id": hex::encode(peer), "name": data.name, "online": online && !unavailable && !self.paused.load(Ordering::Acquire),
                 "transport": data.transport, "address": data.address.map(|addr| addr.to_string()), "lastseen": data.last_seen})
         }).collect()
@@ -1550,11 +2107,11 @@ impl Node {
     fn log(&self, result: Result<()>) {
         if self.verbose {
             if let Err(error) = result {
-                if !error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::UnexpectedEof)
-                {
-                    eprintln!("Peer session ended: {error:#}");
+                // Authenticated synchronization sessions already report their
+                // full exit summary, including UnexpectedEof. Other transport
+                // failures (before authentication) still need a diagnostic.
+                if !error.is::<PeerSessionFailure>() {
+                    eprintln!("Peer session ended: {}", verbose_peer_error(&error));
                 }
             }
         }
@@ -1570,6 +2127,7 @@ struct AddFolder {
     known_hosts: Option<Value>,
     version: Option<u8>,
     encrypted: Option<bool>,
+    master: Option<bool>,
     name: Option<String>,
     #[serde(rename = "selectivesync", alias = "selective_sync")]
     selective: Option<bool>,
@@ -1637,14 +2195,22 @@ fn folder_view(
             .lock()
             .unwrap()
             .range((key.share.clone(), [0; 20])..=(key.share.clone(), [u8::MAX; 20]))
-            .filter(|(_, status)| status.sessions > 0 || now - status.last_seen < 5)
+            .filter(|(_, status)| {
+                status.sessions > 0 || now - status.last_seen < crate::peer::PEER_RECENT_SECONDS
+            })
             .count()
     };
     view["onlinepeerscount"] = json!(online);
     view["lastsync"] = json!(mounted.map_or(0, |folder| folder.last_sync.load(Ordering::Relaxed)));
-    view["error"] = node
-        .diagnostics
-        .folder_error(registration.local_id.as_deref().unwrap_or(&id));
+    view["error"] = mounted
+        .and_then(|folder| folder.install_error_message())
+        .map_or_else(
+            || {
+                node.diagnostics
+                    .folder_error(registration.local_id.as_deref().unwrap_or(&id))
+            },
+            |message| json!(message),
+        );
     view["iswritable"] = json!(key.can_write());
     view["synclevel"] = json!(if registration.disconnected {
         0
@@ -1758,7 +2324,7 @@ fn handle(request: Request, node: &Node, auth: &Management) {
         return;
     };
     if !auth.authorized(&request) {
-        web::unauthorized(request);
+        web::unauthorized(request, auth.has_basic());
         return;
     }
     let mut body = Vec::new();
@@ -1912,6 +2478,9 @@ fn route_request_internal(
                     node.persist(&next)?;
                     registered.persisted = next;
                     node.apply_policy(&registered.persisted);
+                    for folder in registered.folders.values() {
+                        folder.notify_sync();
+                    }
                     node.wake_sync();
                 }
             }
@@ -2265,6 +2834,9 @@ fn folder_request(
         if method != &Method::Get {
             node.persist(&next)?;
             registered.persisted = next;
+            if let Some(folder) = registered.folders.get(id) {
+                folder.notify_sync();
+            }
             node.wake_sync();
         }
         return Ok(result);
@@ -2295,7 +2867,19 @@ fn folder_request(
             serde_json::to_value(&folder.prefs)?
         };
         let old = registered.folders.get(id);
-        let current = transition_mount(node, old, &next.folders[id], key, || node.persist(&next))?;
+        let replacement = &next.folders[id];
+        // Persist selection before publishing the selective preference: existing
+        // regular files keep their selected status across a daemon restart.
+        if let Some(old) = old.filter(|old| {
+            !details.prefs.selective
+                && replacement.prefs.selective
+                && !replacement.disconnected
+                && old.root == replacement.path
+                && body["clear"] != true
+        }) {
+            old.seed_selection_from_observations(&replacement.prefs)?;
+        }
+        let current = transition_mount(node, old, replacement, key, || node.persist(&next))?;
         let displaced = old
             .filter(|old| current.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new)))
             .cloned();
@@ -2387,6 +2971,7 @@ fn folder_request(
             drop(registered);
             if !node.paused.load(Ordering::Acquire) {
                 folder.scan()?;
+                folder.notify_sync();
                 node.wake_sync();
             }
             Ok(json!({"folderid": folder_id}))
@@ -2402,8 +2987,18 @@ fn folder_request(
                     .get("download")
                     .and_then(Value::as_bool)
                     .context("download must be a boolean")?;
-                if !folder.select(id, download, body["remove"] == true)? {
+                let remove = body.get("remove").map_or(Ok(false), |flag| {
+                    flag.as_bool().context("remove must be a boolean")
+                })?;
+                ensure!(!remove || !download, "removal requires download=false");
+                if remove && !folder.key.can_write() {
+                    return Err(Forbidden.into());
+                }
+                if !folder.select(id, download, remove)? {
                     return Err(NotFound.into());
+                }
+                if remove {
+                    return Ok(json!({"id": id, "removed": true}));
                 }
             }
             let files = file_views(&folder)?;
@@ -2480,21 +3075,48 @@ fn file_views(folder: &Folder) -> Result<Vec<Value>> {
         let (path, row) = file_view(folder, &logical, progress)?;
         files.insert(path, row);
     }
-    Ok(files.into_values().collect())
+    let mut rows: Vec<_> = files.into_values().collect();
+    rows.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    Ok(rows)
+}
+
+// A visible path cannot contain a literal backslash. Escape each invalid
+// UTF-8 byte, preserving every valid Unicode character (including U+FFFD).
+// The display form is unambiguous, but the raw byte path remains the key.
+fn management_file_name(mut raw: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut display = String::new();
+    loop {
+        match std::str::from_utf8(raw) {
+            Ok(text) => {
+                display.push_str(text);
+                return display;
+            }
+            Err(error) => {
+                let (valid, invalid) = raw.split_at(error.valid_up_to());
+                display.push_str(std::str::from_utf8(valid).expect("valid UTF-8 prefix"));
+                let count = error.error_len().unwrap_or(invalid.len());
+                for byte in &invalid[..count] {
+                    write!(&mut display, "\\x{byte:02x}").expect("write to String");
+                }
+                raw = &invalid[count..];
+            }
+        }
+    }
 }
 
 fn file_view(
     folder: &Folder,
     logical: &crate::bencode::Value,
     progress: usize,
-) -> Result<(String, Value)> {
+) -> Result<(RelativePath, Value)> {
     let path = read_path(logical.field("path")?)?;
     let id = hex::encode(sha1(&[&path.join(&b'/')]));
-    let name = String::from_utf8_lossy(path.last().context("file has no name")?).into_owned();
+    let name = management_file_name(path.last().context("file has no name")?);
     let selected = folder.selected(&path);
-    let path = display_path(path);
+    let display = management_file_name(&path.join(&b'/'));
     let mut row = json!({
-        "id": id, "path": path, "name": name, "size": logical.number_or("size", 0)?,
+        "id": id, "path": display, "name": name, "size": logical.number_or("size", 0)?,
         "type": logical.num("type")?, "progress": progress, "selectedfordownload": selected,
     });
     if let Some(link) = logical.get("link") {
@@ -2527,8 +3149,9 @@ fn decode_query(value: &str) -> Result<Vec<u8>> {
 fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(path) => {
-            let config: Config =
-                serde_json::from_value(read_config(path)?).context("invalid daemon config")?;
+            let value = read_config(path)?;
+            startup_config::validate(&value)?;
+            let config: Config = serde_json::from_value(value).context("invalid daemon config")?;
             ensure!(
                 config.posix_fs_acl_mode <= 2,
                 "posix_fs_acl_mode must be an integer from 0 to 2"
@@ -2537,47 +3160,6 @@ fn load_config(path: Option<&Path>) -> Result<Config> {
         }
         None => Ok(Config::default()),
     }
-}
-
-fn read_config(path: &Path) -> Result<Value> {
-    let data = fs::read(path)?;
-    let mut decoded = Vec::with_capacity(data.len());
-    let mut position = 0;
-    let mut quoted = false;
-    while let Some(&byte) = data.get(position) {
-        let following = data.get(position + 1).copied();
-        match (quoted, byte, following) {
-            (true, b'\\', Some(next)) => {
-                decoded.extend([byte, next]);
-                position += 2;
-            }
-            (_, b'"', _) => {
-                quoted = !quoted;
-                decoded.push(byte);
-                position += 1;
-            }
-            (false, b'/', Some(b'/')) => {
-                position += data[position..]
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .unwrap_or(data.len() - position);
-                decoded.push(b' ');
-            }
-            (false, b'/', Some(b'*')) => {
-                let end = data[position + 2..]
-                    .windows(2)
-                    .position(|pair| pair == b"*/")
-                    .context("unterminated config comment")?;
-                position += end + 4;
-                decoded.push(b' ');
-            }
-            _ => {
-                decoded.push(byte);
-                position += 1;
-            }
-        }
-    }
-    Ok(serde_json::from_slice(&decoded).context("invalid startup JSON configuration")?)
 }
 
 /// Run the daemon until the process is stopped.
@@ -2690,6 +3272,7 @@ pub fn serve(options: Options) -> Result<()> {
     let peer_endpoint = peer.local_addr()?;
     let rescan = rescan_interval(options.interval, config.folder_rescan_interval)?;
     let sync = sync_interval(rescan);
+    let dht_interval = dht_refresh_interval(config.dht_refresh_interval)?;
     let utp = if config.enable_utp.unwrap_or(true)
         && (Protocols::allows(config.tunnel_protocols.as_ref(), "utp")
             || Protocols::allows(config.tracker_protocols.as_ref(), "utp"))
@@ -2711,15 +3294,20 @@ pub fn serve(options: Options) -> Result<()> {
             .flat_map(tracker::Endpoint::addresses)
             .map(str::to_owned),
     );
-    let shared_udp = config.dht_port.is_none() && utp.is_some();
-    sqlite_store::SqliteStore::initialize(&storage, None)?;
+    let dht_bootstrap = crate::dht::expand_bootstrap_nodes(dht_bootstrap);
+    // Compare with the actual uTP binding, which can differ from the TCP port.
+    let shared_udp = match (&utp, config.dht_port) {
+        (Some(endpoint), Some(port)) => endpoint.address()?.port() == port,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    // Hold a connection under the volume lock for the daemon lifetime.
+    // Otherwise short-lived worker connections checkpoint the WAL on every
+    // last close, turning small-file commits back into synchronous rewrites.
+    let _store = sqlite_store::SqliteStore::initialize(&storage, None)?;
+    _store.enable_wal()?;
     let mut dht = if config.enable_dht.unwrap_or(true) {
-        let seconds = config.dht_refresh_interval.unwrap_or(180.0);
         let timeout = config.dht_query_timeout.unwrap_or(2.0);
-        ensure!(
-            (0.1..=86400.0).contains(&seconds),
-            "invalid DHT refresh interval"
-        );
         ensure!(
             timeout.is_finite() && timeout > 0.0 && timeout <= 86400.0,
             "invalid DHT query timeout"
@@ -2736,7 +3324,7 @@ pub fn serve(options: Options) -> Result<()> {
                 socket,
                 random(),
                 &dht_bootstrap,
-                Duration::from_secs_f64(seconds),
+                dht_interval,
                 Duration::from_secs(600),
                 Duration::from_secs_f64(timeout),
             )?
@@ -2763,6 +3351,8 @@ pub fn serve(options: Options) -> Result<()> {
         utp,
     )?);
     node.configure_shares(&config)?;
+    // Apply any already-visible linked-folder tombstones before serving peers.
+    node.log(node.refresh_master());
     // The handlers only set a lock-free flag. The main loop owns shutdown.
     unsafe {
         libc::signal(libc::SIGINT, stop_signal as *const () as libc::sighandler_t);
@@ -2802,7 +3392,7 @@ pub fn serve(options: Options) -> Result<()> {
         if config.enable_ipv6.unwrap_or(true) && peer_endpoint.is_ipv6() && lan_mode & 1 != 0 {
             lan.push((
                 true,
-                Lan::open_v6(config.lan_port, config.lan_group6, interface)?,
+                Lan::open_v6(config.lan_port, config.lan_group6, interface, node.verbose)?,
             ));
         }
     }
@@ -2861,7 +3451,7 @@ pub fn serve(options: Options) -> Result<()> {
                 let service = if let Some(open) = initial.take() {
                     Ok(open)
                 } else if ipv6 {
-                    Lan::open_v6(port, group6, lan_bind.as_deref())
+                    Lan::open_v6(port, group6, lan_bind.as_deref(), discovery.verbose)
                 } else {
                     Lan::open(lan_mode, port, group, lan_bind.as_deref()).map(Some)
                 };
@@ -2875,6 +3465,7 @@ pub fn serve(options: Options) -> Result<()> {
                             !discovery.stopping.load(Ordering::Acquire)
                                 && discovery.network_reloads.load(Ordering::Acquire) == generation
                         },
+                        discovery.verbose,
                     )),
                     Ok(None) => {}
                     Err(error) => discovery.log(Err(error)),
@@ -2894,6 +3485,7 @@ pub fn serve(options: Options) -> Result<()> {
                 || state.dht_announcement(shared_udp),
                 || state.dht_shares(),
                 || state.dht_configured.lock().unwrap().clone(),
+                |address| state.observe_external(address),
                 |hash, address| state.dht_found(hash, address),
             );
             state.log(result);
@@ -2908,7 +3500,7 @@ pub fn serve(options: Options) -> Result<()> {
     let sample_node = Arc::clone(&node);
     let diagnostic_sampler = thread::spawn(move || {
         while !sample_node.stopping.load(Ordering::Acquire) {
-            sample_node.diagnostics.sample(&sample_node.storage);
+            sample_node.diagnostics.sample(&sample_node);
             sample_node.diagnostics.flush();
             for _ in 0..50 {
                 if sample_node.stopping.load(Ordering::Acquire) {
@@ -2983,8 +3575,12 @@ pub fn serve(options: Options) -> Result<()> {
         let _ = worker.join();
     }
     node.paused.store(true, Ordering::Release);
+    // Reconciliation threads may still be unwinding local no-clobber or
+    // archive staging errors. Close admission and wait for their private
+    // staging cleanup, not network sessions or detached HTTP clients.
+    crate::folder::drain_local_staging();
     let _ = diagnostic_sampler.join();
-    node.diagnostics.flush();
+    node.diagnostics.flush_shutdown();
     if let Some(mapping) = mapping {
         let _ = mapping.join();
     }
@@ -3017,7 +3613,7 @@ fn route_snapshot() -> Option<Vec<u8>> {
     }
     #[cfg(target_os = "macos")]
     {
-        nat::default_gateway().map(|ip| ip.octets().to_vec())
+        nat::route_snapshot()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -3028,6 +3624,200 @@ fn route_snapshot() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod management_io_tests {
     use super::*;
+
+    #[test]
+    fn verbose_session_exit_describes_success_and_error_without_full_peer_id() -> Result<()> {
+        let (tunnel, _remote) = crate::wire::test_tunnels(b"fixture")?;
+        let exit = SessionExit::new(&tunnel, true);
+        let common =
+            "transport=relay direction=inbound peer=02020202 remote=127.0.0.1:1 elapsed_ms=";
+        let ok = exit.summary(&Ok(true));
+        assert!(ok.contains(common));
+        assert!(ok.ends_with(" outcome=ok"));
+        assert!(!ok.contains(&hex::encode(tunnel.remote)));
+        let eof = exit.summary(&Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()));
+        assert!(eof.contains(common));
+        assert!(eof.contains("outcome=error: UnexpectedEof:"));
+        let other = exit.summary(&Err(anyhow::anyhow!("invalid frame\nsecond line\x1b")));
+        assert!(other.ends_with("outcome=error: invalid frame\\nsecond line\\u{1b}"));
+        assert!(!other.contains('\n'));
+        assert!(!other.contains('\x1b'));
+        assert!(SessionExit::new(&tunnel, false)
+            .summary(&Ok(false))
+            .contains("direction=outbound"));
+        Ok(())
+    }
+
+    #[test]
+    fn verbose_rejected_opening_only_adds_numeric_prefix_to_stderr_formatter() -> Result<()> {
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let prefix = [0x01, 0x02, 0x03, 0x04];
+        let error = Stream::Relayed(stream, "127.0.0.1:1".parse()?)
+            .advanced_opening(prefix)
+            .expect_err("unexpectedly accepted opening");
+        assert_eq!(error.to_string(), "invalid advanced TLS opening length");
+        assert_eq!(
+            verbose_peer_error(&error),
+            "invalid advanced TLS opening length: length=16909060 prefix=0x01020304"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pre_authentication_transport_failure_has_peer_io_context() -> Result<()> {
+        let (socket, remote) = std::os::unix::net::UnixStream::pair()?;
+        drop(remote);
+        let key = ShareKey::generate(Some(2), None)?;
+        let result = Tunnel::connect(
+            Stream::Relayed(socket, "127.0.0.1:12345".parse()?),
+            crate::crypto::generate_peer_id(),
+            &key.share,
+            crate::wire::Credential::plain(key.password.clone()),
+        );
+        let error = result.err().context("closed peer unexpectedly accepted")?;
+        assert!(error.is::<crate::wire::PeerTransientIo>(), "{error:#}");
+        let underlying = error
+            .downcast_ref::<io::Error>()
+            .context("closed peer must retain the underlying I/O error")?;
+        // On macOS the kernel may reject setsockopt on a closed socket
+        // before the greeting write. Compare the actual OS error with an
+        // independent, identical socket setup rather than relaxing it.
+        let (mut control, closed) = std::os::unix::net::UnixStream::pair()?;
+        drop(closed);
+        let expected = control
+            .set_write_timeout(Some(crate::wire::IO_TIMEOUT))
+            .and_then(|()| std::io::Write::write_all(&mut control, b"RESSN\0"))
+            .expect_err("control socket has no peer");
+        assert!(
+            expected.kind() == io::ErrorKind::BrokenPipe
+                || (cfg!(target_os = "macos") && expected.raw_os_error() == Some(libc::EINVAL)),
+            "unexpected OS error from control: {expected:?}"
+        );
+        assert_eq!(underlying.kind(), expected.kind(), "{error:#}");
+        assert_eq!(
+            underlying.raw_os_error(),
+            expected.raw_os_error(),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn contact_status_uses_live_direct_sessions_not_last_transport() {
+        let mut history = PeerHistory::new();
+        let share = vec![1; 20];
+        let peer = [2; 20];
+        let last_direct = Some(Instant::now());
+        history.insert(
+            (share.clone(), peer),
+            PeerStatus {
+                name: None,
+                sessions: 2,
+                direct_sessions: 1,
+                last_seen: 0,
+                transport: "relay", // Last opened tunnel does not describe all live sessions.
+                address: None,
+                last_direct,
+                last_reconciled: None,
+            },
+        );
+        assert_eq!(
+            peer_contact_status(&history, &share, Some(peer)),
+            (true, false, last_direct)
+        );
+        assert_eq!(
+            peer_contact_status(&history, &share, None),
+            (false, false, None)
+        );
+        assert_eq!(
+            peer_contact_status(&history, &[9; 20], Some(peer)),
+            (false, false, None)
+        );
+        assert_eq!(
+            peer_contact_status(&history, &share, Some([9; 20])),
+            (false, false, None)
+        );
+        let status = history.get_mut(&(share.clone(), peer)).unwrap();
+        status.sessions -= 1;
+        status.direct_sessions -= 1;
+        status.transport = "tcp"; // Last direct session closed; a relay remains.
+        assert_eq!(
+            peer_contact_status(&history, &share, Some(peer)),
+            (true, true, last_direct)
+        );
+        history.get_mut(&(share.clone(), peer)).unwrap().sessions = 0;
+        assert_eq!(
+            peer_contact_status(&history, &share, Some(peer)),
+            (false, false, last_direct)
+        );
+    }
+
+    #[test]
+    fn transient_peer_alert_requires_recent_other_reconciliation() -> Result<()> {
+        let mut history = PeerHistory::new();
+        let share = vec![1; 20];
+        let current = (share.clone(), [1; 20]);
+        let other = (share.clone(), [2; 20]);
+        let status = |last_reconciled| PeerStatus {
+            name: None,
+            sessions: 1,
+            direct_sessions: 1,
+            last_seen: crate::folder::now(),
+            transport: "tcp",
+            address: None,
+            last_direct: None,
+            last_reconciled,
+        };
+        let (mut tunnel, remote) = crate::wire::test_tunnels(&share)?;
+        drop(remote);
+        let error = tunnel.mux(3, [0; 4], b"peer closed").unwrap_err();
+        assert!(error.is::<crate::wire::PeerTransientIo>());
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.insert(current.clone(), status(Some(Instant::now())));
+        history.insert((vec![2; 20], [2; 20]), status(Some(Instant::now())));
+        history.insert(other.clone(), status(None));
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().last_reconciled =
+            Some(Instant::now() - Duration::from_secs(31));
+        assert!(redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().sessions = 0;
+        assert!(redundant_peer_error(&history, &current, &error));
+        let now = Instant::now();
+        let grace = 3 * crate::peer::MAX_IDLE_POLL + crate::wire::IO_TIMEOUT;
+        history.get_mut(&other).unwrap().last_reconciled = Some(now - grace);
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().sessions = 1;
+        assert!(redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().last_reconciled =
+            Some(now - 3 * crate::peer::MAX_IDLE_POLL - crate::wire::OPERATION_TIMEOUT);
+        assert!(!redundant_peer_error(&history, &current, &error));
+        history.get_mut(&other).unwrap().last_reconciled = Some(Instant::now());
+        assert!(redundant_peer_error(&history, &current, &error));
+        let addr = "127.0.0.1:12345".parse()?;
+        history.get_mut(&other).unwrap().address = Some(addr);
+        assert!(!alternate_healthy_peer(
+            &history,
+            &share,
+            Some(current.1),
+            &[addr],
+            now
+        ));
+        assert!(alternate_healthy_peer(
+            &history,
+            &share,
+            Some(current.1),
+            &[],
+            now
+        ));
+        let local = anyhow::Error::new(io::Error::from(io::ErrorKind::WouldBlock));
+        assert!(!redundant_peer_error(&history, &current, &local));
+        assert!(!redundant_peer_error(
+            &history,
+            &current,
+            &anyhow!("bad signature")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn posix_owner_mapping_requires_explicit_integer_mode() -> Result<()> {
@@ -3064,14 +3854,94 @@ mod management_io_tests {
     }
 
     #[test]
+    fn late_observed_dht_endpoint_is_not_dialed_but_known_host_still_is() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let storage = tmp.path().join("state");
+        let root = tmp.path().join("share");
+        fs::create_dir(&storage)?;
+        fs::create_dir(&root)?;
+        let _store = sqlite_store::SqliteStore::initialize(&storage, None)?;
+        let bound = TcpListener::bind("127.0.0.1:0")?;
+        let mapped = TcpListener::bind("127.0.0.1:0")?;
+        mapped.set_nonblocking(true)?;
+        let address = mapped.local_addr()?;
+        let config = Config::default();
+        let node = Node::load(
+            storage,
+            tmp.path().canonicalize()?,
+            false,
+            Settings::startup(&config)?,
+            bound.local_addr()?,
+            "127.0.0.1:0".parse()?,
+            &Options::default(),
+            &config,
+            None,
+            Vec::new(),
+            Duration::from_secs(1),
+            None,
+        )?;
+        let folder = Arc::new(Folder::new(
+            root,
+            ShareKey::generate(Some(2), None)?,
+            tmp.path().join("index"),
+            node.peer,
+            false,
+            Preferences::default(),
+        )?);
+
+        // The queued address predates the observation. At the connection
+        // boundary the listener must remain untouched.
+        let queued: KnownHost = address.into();
+        node.observe_external(address);
+        assert_eq!(
+            node.connect(
+                queued.clone(),
+                Arc::clone(&folder),
+                None,
+                false,
+                None,
+                false,
+                true
+            )?,
+            Some(false)
+        );
+        assert_eq!(
+            mapped.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // The same address supplied as an explicit host is not anonymous DHT
+        // data. Close the accepted control connection immediately so no peer
+        // protocol or external traffic is needed.
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match mapped.accept() {
+                    Ok(_) => return true,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => return false,
+                }
+            }
+        });
+        node.connect(queued, folder, None, false, None, false, false)?;
+        assert!(accept.join().expect("control listener thread"));
+        Ok(())
+    }
+
+    #[test]
     fn failed_contacts_back_off_from_completion_and_success_resets() {
         let mut now = Instant::now();
         let mut attempt = ContactAttempt::new(now);
         assert!(!attempt.waiting(now));
-        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+        for seconds in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
             // A connection may take longer than its retry delay; wait after
             // completion rather than spending the interval in the handshake.
-            now += Duration::from_secs(70);
+            now += Duration::from_secs(310);
             attempt.finish(now, false);
             let due = now + Duration::from_secs(seconds);
             assert!(attempt.waiting(due - Duration::from_millis(1)));
@@ -3085,12 +3955,121 @@ mod management_io_tests {
     }
 
     #[test]
+    fn direct_upgrade_delay_backs_off_and_resets_on_success() {
+        let mut now = Instant::now();
+        let base = Duration::from_secs(10);
+        let mut attempt = ContactAttempt::new(now);
+        assert_eq!(attempt.direct_upgrade_delay(base), Duration::from_secs(10));
+        for seconds in [20, 40, 80, 160, 300, 300] {
+            now += Duration::from_secs(seconds);
+            attempt.finish(now, false);
+            assert_eq!(
+                attempt.direct_upgrade_delay(base),
+                Duration::from_secs(seconds)
+            );
+        }
+        attempt.finish(now, true);
+        assert_eq!(attempt.direct_upgrade_delay(base), base);
+        assert_eq!(attempt.direct_upgrade_delay(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn idle_contacts_back_off_only_for_unchanged_revisions() {
+        let now = Instant::now();
+        let revision = (1, 2, 3, true, true);
+        let mut attempt = ContactAttempt::new(now);
+        attempt.finish_idle(now, revision);
+        assert!(!attempt.idle_waiting(now, revision));
+        attempt.finish_idle(now + Duration::from_secs(3), revision);
+        assert!(!attempt.idle_waiting(now + Duration::from_secs(3), revision));
+        let now = now + OUTBOUND_IDLE_WARMUP;
+        attempt.finish_idle(now, revision);
+        assert!(attempt.idle_waiting(now + Duration::from_secs(5), revision));
+        assert!(!attempt.idle_waiting(now + Duration::from_secs(6), revision));
+        let now = now + Duration::from_secs(6);
+        attempt.finish_idle(now, revision);
+        assert!(attempt.idle_waiting(now + Duration::from_secs(11), revision));
+        assert!(!attempt.idle_waiting(now + Duration::from_secs(12), revision));
+        for changed in [
+            (2, 2, 3, true, true),
+            (1, 3, 3, true, true),
+            (1, 2, 4, true, true),
+            (1, 2, 3, true, false),
+        ] {
+            assert!(!attempt.idle_waiting(now, changed));
+        }
+        attempt.finish(now, false);
+        assert!(!attempt.idle_waiting(now, revision));
+        assert!(attempt.waiting(now));
+        attempt.finish(now, true);
+        assert!(!attempt.waiting(now));
+        attempt.finish_idle(now, revision);
+        assert!(!attempt.idle_waiting(now, revision));
+        // Even a single new revision during the quiet interval restarts it.
+        let changed = (2, 2, 3, true, true);
+        let now = now + Duration::from_secs(3);
+        attempt.finish_idle(now, changed);
+        let now = now + Duration::from_secs(3);
+        attempt.finish_idle(now, changed);
+        assert!(!attempt.idle_waiting(now, changed));
+        let now = now + Duration::from_secs(3);
+        attempt.finish_idle(now, changed);
+        assert!(attempt.idle_waiting(now, changed));
+    }
+
+    #[test]
+    fn relay_fallback_lease_and_idle_history_are_shared_by_peer_not_route() {
+        let mut contacts = Contacts::default();
+        let key = ("share".to_owned(), [1; 20]);
+        let other_peer = ("share".to_owned(), [2; 20]);
+        let other_share = ("other".to_owned(), [1; 20]);
+        let now = Instant::now();
+        let revision = (1, 2, 3, true, true);
+        let changed = (1, 3, 3, true, true);
+        assert!(contacts.begin_relay(&key, now, revision));
+        // A second advertised endpoint of the same peer cannot initiate
+        // another relay, but a different authenticated peer/share may.
+        assert!(!contacts.begin_relay(&key, now, revision));
+        assert!(contacts.begin_relay(&other_peer, now, revision));
+        assert!(contacts.begin_relay(&other_share, now, revision));
+        contacts.finish_relay(&key, now, revision, true, &Ok(Some(true)));
+        let now = now + OUTBOUND_IDLE_WARMUP;
+        assert!(contacts.begin_relay(&key, now, revision));
+        contacts.finish_relay(&key, now, revision, true, &Ok(Some(true)));
+        assert!(!contacts.begin_relay(&key, now + Duration::from_secs(5), revision));
+        assert!(contacts.begin_relay(&key, now + Duration::from_secs(5), changed));
+        contacts.finish_relay(
+            &key,
+            now + Duration::from_secs(5),
+            changed,
+            false,
+            &Ok(None),
+        );
+        assert!(!contacts.begin_relay(&key, now + Duration::from_secs(6), changed));
+        assert!(contacts.begin_relay(&key, now + Duration::from_secs(7), changed));
+    }
+
+    #[test]
     fn outbound_peer_limit_defaults_to_ten_and_enforces_the_supported_range() -> Result<()> {
         assert_eq!(outbound_peer_limit(None)?, 10);
         assert_eq!(outbound_peer_limit(Some(1))?, 1);
         assert_eq!(outbound_peer_limit(Some(16))?, 16);
         assert!(outbound_peer_limit(Some(0)).is_err());
         assert!(outbound_peer_limit(Some(17)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dht_refresh_defaults_to_three_minutes_and_accepts_fractional_seconds() -> Result<()> {
+        assert_eq!(dht_refresh_interval(None)?, Duration::from_secs(180));
+        assert_eq!(dht_refresh_interval(Some(0.1))?, Duration::from_millis(100));
+        assert_eq!(
+            dht_refresh_interval(Some(86400.0))?,
+            Duration::from_secs(86400)
+        );
+        for invalid in [0.09, 86401.0, f64::NAN, f64::INFINITY] {
+            assert!(dht_refresh_interval(Some(invalid)).is_err());
+        }
         Ok(())
     }
 
@@ -3110,6 +4089,15 @@ mod management_io_tests {
 
         assert!(rescan_interval(Some(0.05), None).is_err());
         assert!(rescan_interval(None, Some(90000.0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sample_config_strips_comments_and_validates() -> Result<()> {
+        let decoded = startup_config::strip_json_comments(SAMPLE_CONFIG.as_bytes())?;
+        let value: Value = serde_json::from_slice(&decoded)?;
+        assert_eq!(value, json!({}));
+        startup_config::validate(&value)?;
         Ok(())
     }
 }

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+// The draft protocol fixtures are part of the Unix-only backend; the
+// Windows inspection bootstrap intentionally has no synchronization runtime.
+#![cfg(unix)]
+
 use rustle_sync::advanced_pq_history::{
     classify_acl_revision, closed_grant_cutoff, AclResult, Cutoff,
 };

@@ -15,6 +15,7 @@ CONTRACTS = {
     "ciphertext_replica_contract": ("v2", "encrypted-replicas"),
     "lan_discovery_contract": ("v2", "discovery"),
     "placeholder_contract": ("v3", "selective-sync"),
+    "ordinary_suffix_placeholder_contract": ("rustle", "selective-sync"),
     "link_hub_contract": ("v3", "links"),
     "link_join_contract": ("v3", "links"),
 }

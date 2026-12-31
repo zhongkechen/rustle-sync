@@ -8,16 +8,13 @@ from pathlib import Path
 import shlex
 import socket
 
-from client_adapters import LOOPBACK
+from client_adapters import LOOPBACK, reserve_port
 
 
 def allocate_ports(count=4):
     # Hold all reservations at once to avoid handing out the same port.
     with ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
-        for sock in sockets:
-            sock.bind((LOOPBACK, 0))
-        return [sock.getsockname()[1] for sock in sockets]
+        return [reserve_port(stack, LOOPBACK, socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)]
 
 
 def connect_pair(target, peer, creator_role, share_format, scenario, timeout):

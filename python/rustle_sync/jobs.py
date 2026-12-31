@@ -19,6 +19,7 @@ from .placeholders import read_marker
 from .protocol import StandardKey
 from .share_links import MAX_LINK, encode_web_link
 from .tracker import format_host_port, parse_host_port
+from .tree import is_sync_path
 
 from .state_contract import JOB_FIELDS, JOB_REQUIRED, read_record, write_record
 
@@ -259,6 +260,9 @@ def stage_source_paths(sources: list[dict] | tuple[dict, ...], staging_dir: Path
             raise FileNotFoundError(f"Source path no longer exists: {src}")
         top_name = _deduplicate_name(entry.get("tree_path") or src.name, used_top)
         snapshots: list[dict] = []
+        if (not is_sync_path((os.fsencode(src.name),))
+                or not is_sync_path((os.fsencode(top_name),))):
+            raise ValueError("Source name is not eligible for transfer")
 
         if src.is_file():
             if read_marker(src.parent, (os.fsencode(src.name),)) is not None:
@@ -280,15 +284,19 @@ def stage_source_paths(sources: list[dict] | tuple[dict, ...], staging_dir: Path
             dir_root = staging_dir / top_name
             dir_root.mkdir(parents=True, exist_ok=True)
             for current, dirs, files in os.walk(src):
-                dirs.sort()
                 files.sort()
                 cur_path = Path(current)
                 rel_dir = cur_path.relative_to(src)
+                prefix = tuple(os.fsencode(part) for part in (top_name, *rel_dir.parts))
+                dirs[:] = sorted(dname for dname in dirs
+                                 if is_sync_path((*prefix, os.fsencode(dname)))
+                                 and not (cur_path / dname).is_symlink())
                 for dname in dirs:
                     (dir_root / rel_dir / dname).mkdir(parents=True, exist_ok=True)
                 for fname in files:
                     fpath = cur_path / fname
-                    if (not fpath.is_file() or fpath.is_symlink()
+                    if (not is_sync_path((*prefix, os.fsencode(fname)))
+                            or not fpath.is_file() or fpath.is_symlink()
                             or read_marker(cur_path, (os.fsencode(fname),)) is not None):
                         continue
                     st = fpath.stat()

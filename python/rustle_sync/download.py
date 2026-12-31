@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .codec import decode, frame, rolling_checksum, sha
-from .encrypted import decrypt_file_data, decrypt_manifest_main
+from .bandwidth import record_content
+from .codec import decode, encode, frame, rolling_checksum, sha
+from .encrypted import decrypt_file_data, decrypt_manifest_main, encrypt_file_data
 from .filesystem import (
     apply_metadata, destination, ensure_directory, manifest_mode, remove_entry, safe_name,
     safe_share_symlink, write_file, write_symlink,
@@ -26,6 +27,7 @@ V3_MAX_SIZE = 1048576
 
 def download_file(
     tunnel, public_key, expected_hash, entry, *, return_info=False, encrypted=None, enc_key=None,
+    plain_encrypted=False, login_path=None,
     hash_fn=sha, digest_size=20, sign_raw=False,
 ):
     main = entry[b"main"]
@@ -33,22 +35,33 @@ def download_file(
     is_encrypted = (b"epart" in main) if encrypted is None else bool(encrypted)
     channel = tunnel.open()
     path = main[b"path"]
+    request_path = login_path if (plain_encrypted and login_path is not None) else path
     login = {
-        b"f": b"/".join(path), b"i": hash_fn(tunnel.share + b"\0".join(path) + main[b"hash"]),
+        b"f": b"/".join(request_path), b"i": hash_fn(tunnel.share + b"\0".join(path) + main[b"hash"]),
         b"p": tunnel.peer, b"s": tunnel.share, b"sig": entry[b"sig"],
     }
     tunnel.mux(3, channel, b"\x13BitTorrent proto v3" + frame(login))
     reply = tunnel.record(channel)
     data, info = reply[b"data"], decode(reply[b"meta"])[b"info"]
+    record_content(tunnel, len(data), uploading=False)
     validate_metadata(main, info, encrypted=is_encrypted, hash_fn=hash_fn, digest_size=digest_size)
     piece_size = info[b"piece length"]
     if len(data) != info[b"length"]:
         raise ValueError("File size or piece length mismatch")
-    parts = [data[i:i + piece_size] for i in range(0, len(data), piece_size)]
+    if plain_encrypted:
+        if not is_encrypted or enc_key is None:
+            raise ValueError("Plaintext encrypted v3 transfer requires an encrypted share key")
+        try:
+            hashed_data = encrypt_file_data(data, info, enc_key)
+        except OSError as error:
+            raise ValueError("File piece hashes did not verify against the encrypted metadata") from error
+    else:
+        hashed_data = data
+    parts = [hashed_data[i:i + piece_size] for i in range(0, len(hashed_data), piece_size)]
     pieces = b"".join(map(hash_fn, parts))
     if pieces != info[b"pieces"] or len(pieces) != digest_size * main[b"npieces"]:
         raise ValueError("File piece hashes did not verify against the signed manifest")
-    if is_encrypted and enc_key is not None:
+    if is_encrypted and enc_key is not None and not plain_encrypted:
         data = decrypt_file_data(data, info, enc_key)
     elif not is_encrypted and b"rp" in info:
         checksums = b"".join(map(rolling_checksum, parts))
@@ -83,16 +96,35 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
     deleted_symlinks = []
     deleted_dirs = []
 
+    plain_manifest = (
+        material.encrypted
+        and getattr(tunnel, "full_encryption_auth", False)
+        and material.enc_key is not None
+    )
     for wire_path, entry, digest in snapshot_entries(
         tunnel, channel, root,
         include_dirs=True, include_deleted=delete, include_symlinks=True, include_xattrs=True,
         hash_fn=material.hash_fn, digest_size=material.digest_size,
     ):
-        verify_entry(entry, verifier, digest, hash_fn=material.hash_fn, sign_raw=material.sign_raw)
+        verify_entry(
+            entry, verifier, digest, hash_fn=material.hash_fn, sign_raw=material.sign_raw,
+            enc_key=material.enc_key if plain_manifest else None,
+        )
         main = entry[b"main"]
         if material.enc_key is not None:
-            logical = decrypt_manifest_main(main, material.enc_key)
-            path = tuple(logical[b"path"])
+            if plain_manifest:
+                if b"epart" in main:
+                    raise ValueError("Plaintext D/E session offer must not contain epart")
+                from .encrypted import encrypt_manifest_main
+                logical = main
+                path = tuple(logical[b"path"])
+                wire_main = encrypt_manifest_main(main, material.enc_key)
+                entry = {**entry, b"main": wire_main}
+                wire_path = tuple(wire_main[b"path"])
+                digest = material.hash_fn(encode(wire_main))
+            else:
+                logical = decrypt_manifest_main(main, material.enc_key)
+                path = tuple(logical[b"path"])
         else:
             logical = main
             path = wire_path
@@ -144,7 +176,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
             print(f"Skipped file without all pieces on this peer: {path!r}", flush=True)
             skipped += 1
             continue
-        elif material.encrypted or size > V3_MAX_SIZE:
+        elif (material.encrypted and not (material.is_master and plain_manifest)) or size > V3_MAX_SIZE:
             cache_ctx = nullcontext(Path(cache)) if cache is not None else TemporaryDirectory()
             with cache_ctx as cache_dir:
                 if download_v2(
@@ -160,6 +192,7 @@ def pull(wire, address, port, key, output, *, peer_id=None, delete=False, cache=
             data = download_file(
                 tunnel, verifier, digest, entry,
                 encrypted=material.encrypted, enc_key=material.enc_key,
+                plain_encrypted=plain_manifest, login_path=path if plain_manifest else None,
                 hash_fn=material.hash_fn, digest_size=material.digest_size, sign_raw=material.sign_raw,
             )
         out, changed = write_file(
