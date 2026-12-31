@@ -37,6 +37,7 @@ mod management_http;
 mod os_random;
 #[cfg(unix)]
 mod peer;
+mod process_bridge;
 #[cfg(unix)]
 mod rate;
 #[cfg(unix)]
